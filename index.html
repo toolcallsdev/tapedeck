@@ -90,6 +90,8 @@
     box-shadow: var(--shadow); background: #111418;
   }
   .window img { display: block; width: 100%; height: auto; }
+  .film { display: block; }
+  figcaption { text-align: center; color: var(--ink-3); font-size: 14px; margin-top: 14px; }
 
   .first { max-width: 620px; margin: 96px auto 0; text-align: center; }
   .first h2 {
@@ -136,9 +138,10 @@
       </section>
 
       <figure class="shot">
-        <div class="window">
-          <img src="/assets/discover.jpg" width="1440" height="900" alt="The tapedeck Mac app on its Discover page: quick picks, mixes and the song that's playing" fetchpriority="high">
-        </div>
+        <a class="window film" href="https://github.com/codeclawd/tapedeck/releases/download/v0.1.0/tapedeck-film.mp4">
+          <img src="/assets/film.webp" width="960" height="540" alt="A 15-second film of the tapedeck Mac app: setup in one window, Discover, search, and the phone layout" fetchpriority="high">
+        </a>
+        <figcaption>Click for the version with sound.</figcaption>
       </figure>
 
       <section class="first">

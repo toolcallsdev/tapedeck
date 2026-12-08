@@ -4,7 +4,7 @@
 //! scroll in, and the loading / empty states.
 
 use super::El;
-use crate::app::{App, Hover, Menu, Message, RowAct, download_item, list_id, open_route};
+use crate::app::{App, Hover, Menu, Message, Route, RowAct, download_item, list_id, open_route};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill};
@@ -136,7 +136,7 @@ impl App {
     /// [`App::track_row`] drawn at opacity `a` (an unliked row fading out).
     pub(crate) fn track_row_faded<'a>(&'a self, i: usize, t: &'a Track, c: Cols, artists: bool, extra: Option<El<'a>>, a: f32) -> El<'a> {
         let h = Hover::Row(i);
-        let menu_open = self.menu == Some(Menu::Row(i));
+        let menu_open = self.menu.is_some_and(|m| m.on_row(i));
         let hovered = self.hover == Some(h) || menu_open;
         let playing = self.is_playing(t);
         let error = t.video_id.as_ref().and_then(|v| self.row_errors.get(v));
@@ -231,7 +231,11 @@ impl App {
             Act::Queue => small(icon::QUEUE, Some(Message::Enqueue(t.clone(), true))),
             Act::More => {
                 let toggle = Message::OpenMenu(if menu_open { None } else { Some(Menu::Row(i)) });
-                let menu = menu_open.then(|| self.row_menu(i, t));
+                let menu = match self.menu {
+                    Some(Menu::AddTo(j)) if j == i => Some(self.add_to_menu(t)),
+                    Some(Menu::Row(j)) if j == i => Some(self.row_menu(i, t)),
+                    _ => None,
+                };
                 w::popup(small(icon::MORE, Some(toggle)), menu, Message::OpenMenu(None)).into()
             }
         }
@@ -254,12 +258,36 @@ impl App {
         if t.artist_id.is_some() {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
+        // Playlists exist for people, not agent tokens (their list answers 403).
+        if t.kind == Kind::Song && t.video_id.is_some() && !self.playlists_forbidden() {
+            rows.push(item(icon::PLAYLIST, "Add to playlist", RowAct::AddTo));
+        }
+        if matches!(self.route, Route::MyPlaylist(_)) {
+            rows.push(w::menu_row(icon::TRASH, "Remove from playlist", th::DANGER, Message::RowAction(i, RowAct::Remove)));
+        }
         if self.is_owner() {
             rows.push(item(icon::EYE_SLASH, "Hide from agents", RowAct::Hide));
         }
         if let Some(job) = t.job.filter(|_| self.is_owner()) {
             rows.push(w::menu_row(icon::UNDO, "Undo this download", th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
         }
+        w::menu_box(rows)
+    }
+
+    /// "Add to playlist": the newest playlists, then "New playlist" (made with this song in it).
+    fn add_to_menu<'a>(&'a self, t: &'a Track) -> El<'a> {
+        let lists = self.my_playlists.ready().map_or(&[][..], |v| v.as_slice());
+        let here = match &self.route {
+            Route::MyPlaylist(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut rows: Vec<El<'a>> = lists
+            .iter()
+            .filter(|p| Some(p.id.as_str()) != here)
+            .take(th::ADD_MENU_ROWS)
+            .map(|p| w::menu_row(icon::PLAYLIST, p.name.as_str(), th::TEXT, Message::AddToPlaylist(p.id.clone(), t.clone())))
+            .collect();
+        rows.push(w::menu_row(icon::PLUS, "New playlist", th::TEXT, Message::NewPlaylist(Some(t.clone()))));
         w::menu_box(rows)
     }
 

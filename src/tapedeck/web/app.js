@@ -736,6 +736,8 @@ const IMPORT_GUIDE = [
 // Files a browser picks out of an unpacked export folder: the library files, never play history or videos.
 const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activity|container activity|comments|live chats)/i;
 const IMPORT_FILE_MAX = 50 * 1024 * 1024, IMPORT_SEND_MAX = 140 * 1024 * 1024, IMPORT_FILES_MAX = 20000;
+const IMPORT_ZIP_MAX = 4 * 1024 ** 3;  // the server's limit for one zip
+let importSending = false;  // one upload at a time, across visits to the page
 const libraryLike = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
 const wantedFile = (f) => libraryLike(f) && f.size <= IMPORT_FILE_MAX;
 const base64 = async (f) => {  // bytes that must arrive exactly: zips inside an export, UTF-16 text exports
@@ -760,6 +762,7 @@ function planExport(files) {
 async function sendExport(files) {
   let res, skipped = [];
   if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
+    if (files[0].size > IMPORT_ZIP_MAX) throw new Error("That file is larger than 4 GB. In Google Takeout, untick videos and export again.");
     res = await fetch("/api/my/import", { method: "POST", body: files[0], headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/zip" } });
   } else {
     const plan = planExport(files);
@@ -833,6 +836,7 @@ async function importView(phone = false) {
   clearTimeout(importTimer);
   const live = fresh();
   const status = h("div", { class: "imp-status" });
+  const note = h("p", { class: "muted imp-note", hidden: true });  // what an upload left out; progress polls don't touch it
   const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,.txt,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
   const dirIn = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: () => go([...dirIn.files]) });
   const drop = h("div", { class: "imp-drop", tabindex: "0" }, icon("arrow-circle-down"),
@@ -847,31 +851,34 @@ async function importView(phone = false) {
   drop.addEventListener("drop", async (e) => {
     e.preventDefault();
     drop.classList.remove("over");
-    if (sending) return;
+    if (importSending) return;
     try { go(await droppedFiles(e.dataTransfer)); }
     catch (err) { status.replaceChildren(h("p", { class: "error", text: err.message })); }
   });
-  let sending = false;  // one upload at a time: a second drop or click waits for the first to answer
   function busy(on) {
-    sending = on;
+    importSending = on;
     drop.classList.toggle("busy", on);
     drop.querySelectorAll("button").forEach((b) => { b.disabled = on; });
   }
   async function go(files) {
-    if (!files.length || sending) return;
+    if (!files.length || importSending) return;
     busy(true);
+    note.hidden = true;
     status.replaceChildren(h("p", { class: "muted", text: "Reading your export…" }));
     try {
       const { job, skipped } = await sendExport(files);
+      busy(false);
       show(job);
-      if (skipped.length && here()) status.append(h("p", { class: "muted", text: `Skipped as too large: ${skipped.join(", ")}` }));
-    } catch (err) { if (here()) status.replaceChildren(h("p", { class: "error", text: err.message })); }
-    busy(false);
+      if (skipped.length && here()) { note.textContent = `Skipped as too large: ${skipped.join(", ")}`; note.hidden = false; }
+    } catch (err) {
+      busy(false);
+      if (here()) status.replaceChildren(h("p", { class: "error", text: err.message }));
+    }
     zipIn.value = ""; dirIn.value = "";
   }
   const here = () => live() && location.hash.startsWith("#/import");
   function show(job) {
-    if (!here()) return;
+    if (!here() || (importSending && !(job && job.state === "matching"))) return;  // keep "still uploading" up
     drop.hidden = job && job.state === "matching";
     status.replaceChildren(job ? importProgress(job) : "");
     if (job && job.state === "matching") importTimer = setTimeout(poll, 1500);
@@ -881,9 +888,13 @@ async function importView(phone = false) {
     h(phone ? "h4" : "h2", {}, icon(g.ic), ` ${g.name}`),
     h("ol", {}, g.steps.map((t) => h("li", { text: t }))),
     h("a", { href: g.link, target: "_blank", rel: "noopener", class: "imp-link" }, g.linkText, " ", icon("link")))));
+  if (importSending) {  // came back while an upload from an earlier visit is still on its way
+    drop.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    status.replaceChildren(h("p", { class: "muted", text: "Your export is still uploading. This page updates when it lands." }));
+  }
   const intro = h("p", { class: "imp-intro", text: "Leaving Spotify, Apple Music or YouTube Music? Ask the service for a copy of your data, then drop it here. Your playlists, liked songs and followed artists come over in one go." });
   const top = phone ? [pNav("#/library"), pTitle("Bring your library")] : [page("Bring your library")];
-  view.replaceChildren(...top, h("div", { class: phone ? "imp phone" : "imp" }, intro, drop, status, guide));
+  view.replaceChildren(...top, h("div", { class: phone ? "imp phone" : "imp" }, intro, drop, status, note, guide));
   if (phone) view.classList.add("p-pg");
   try { show(await api("/api/my/import")); } catch { /* no import yet, or offline: the page still works */ }
 }

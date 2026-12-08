@@ -59,3 +59,15 @@ def test_too_large_files_are_reported_and_a_huge_folder_is_refused_before_readin
 def test_the_file_picker_offers_text_exports():
     picker = re.search(r'accept: "([^"]+)"', APP.read_text()[APP.read_text().index("async function importView"):])
     assert picker and ".txt" in picker.group(1).split(",")
+
+
+def test_a_zip_over_the_server_limit_is_refused_before_uploading():
+    got = _run('return await sendExport([big("takeout.zip", 5 * 1024 ** 3)]);')
+    assert "larger than 4 GB" in got["error"] and got["reads"] == []
+
+
+def test_the_skipped_note_lives_outside_the_progress_area():
+    src = APP.read_text()
+    view = src[src.index("async function importView"):src.index("const vImport")]
+    assert "status, note, guide" in view, "progress polls replace `status`; the note must not be inside it"
+    assert "let importSending" in src[:src.index("async function importView")], "one upload at a time across visits"

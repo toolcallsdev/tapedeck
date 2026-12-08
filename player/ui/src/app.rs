@@ -31,6 +31,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// Whether the keyboard shortcuts tip was shown already (it is shown once, ever).
+    fn shortcuts_shown(&self) -> bool {
+        false
+    }
+    fn save_shortcuts_shown(&self) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -175,6 +180,8 @@ pub enum Message {
     PlayRow(usize),
     /// Play item `.1` of feed shelf `.0` and queue the rest of the shelf.
     PlayShelf(usize, usize),
+    /// An empty page's button: play the first Discover shelf with a few songs in it.
+    PlayMix,
     Enqueue(Track, bool),
     QueueJump(usize),
     QueueMove(usize, usize),
@@ -336,6 +343,18 @@ pub(crate) struct Offline {
     pub checking: bool,
 }
 
+/// The shelf "Play a mix" plays: the first with at least three songs, and the index of its first song.
+pub(crate) fn mix_shelf(feed: &Feed) -> Option<(usize, usize)> {
+    feed.shelves.iter().enumerate().find_map(|(si, s)| {
+        let songs = s.items.iter().filter(|t| t.kind == Kind::Song && t.video_id.is_some()).count();
+        let first = s.items.iter().position(|t| t.kind == Kind::Song && t.video_id.is_some())?;
+        (songs >= 3).then_some((si, first))
+    })
+}
+
+/// Said once, on the first song the app plays.
+pub(crate) const SHORTCUTS_TIP: &str = "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.";
+
 /// What a failed song's row and toast say, from the audio error.
 pub(crate) fn play_error(e: &str) -> &'static str {
     if e.contains("502") || e.contains("403") || e.contains("refused") {
@@ -353,6 +372,7 @@ fn needs_server(m: &Message) -> bool {
             | Message::PlayNextAll(_)
             | Message::PlayRow(_)
             | Message::PlayShelf(..)
+            | Message::PlayMix
             | Message::PlayHistory(_)
             | Message::Download(..)
             | Message::DownloadMany(..)
@@ -504,6 +524,10 @@ pub struct App {
     pub bench: Option<Bench>,
     /// Dev only: print the time from ⌘K to the pane's first frame.
     pub perf: bool,
+    /// Dev only (with `perf`): when the playing track was loaded, until its first sound is printed.
+    first_sound: Option<Instant>,
+    /// The shortcuts tip was considered this run (shown, or already shown before).
+    tip_said: bool,
 }
 
 /// What a background task failed with, as one line for the UI.
@@ -650,6 +674,8 @@ impl App {
             pane_perf: None,
             bench: None,
             perf: false,
+            first_sound: None,
+            tip_said: false,
         };
         let task = if signed_in {
             Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status()])
@@ -1024,6 +1050,7 @@ impl App {
                         tasks.push(self.load_lyrics());
                     }
                     if self.perf {
+                        self.first_sound = Some(t0);
                         eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
                     }
                 }
@@ -1637,6 +1664,10 @@ impl App {
                 let fx = self.queue.play_list(&rows, i, self.position);
                 self.run(fx)
             }
+            Message::PlayMix => match self.feed.ready().and_then(mix_shelf) {
+                Some((si, ii)) => self.update(Message::PlayShelf(si, ii)),
+                None => self.go(Route::Discover),
+            },
             Message::PlayShelf(si, ii) => {
                 let Some(s) = self.feed.ready().and_then(|f| f.shelves.get(si)) else { return Task::none() };
                 let Some(t) = s.items.get(ii).cloned() else { return Task::none() };
@@ -2383,10 +2414,21 @@ impl App {
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
     fn tick(&mut self) -> Task<Message> {
         self.position = self.audio.position();
+        if self.position > 0.0
+            && let Some(t0) = self.first_sound.take()
+        {
+            eprintln!("perf: first sound {:.0} ms after the track was loaded", t0.elapsed().as_secs_f64() * 1e3);
+        }
         let mut fx = Vec::new();
+        let mut tip = Task::none();
         if !self.reported_playing && self.audio.is_playing() && self.position > 0.0 {
             self.reported_playing = true;
             fx.extend(self.queue.on_playing());
+            if !self.tip_said && !self.store.shortcuts_shown() {
+                self.store.save_shortcuts_shown();
+                tip = self.toast(SHORTCUTS_TIP.to_owned());
+            }
+            self.tip_said = true; // once per run even where nothing is saved (dev runs)
             if let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) {
                 self.row_errors.remove(&v);
             }
@@ -2415,10 +2457,10 @@ impl App {
                 None => format!("Can't play: {e}"),
             };
             if self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg) {
-                return Task::batch([self.run(fx), self.error_toast(msg, Message::RetryPlay)]);
+                return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
-        self.run(fx)
+        Task::batch([self.run(fx), tip])
     }
 
     /// One display frame while something animates (or the scroll benchmark runs).
@@ -2966,6 +3008,8 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        /// What `position()` answers: above 0 once "audio" is sounding.
+        pub pos: f64,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
@@ -2983,7 +3027,7 @@ mod tests {
             self.0.borrow_mut().volumes.push(v);
         }
         fn position(&self) -> f64 {
-            0.0
+            self.0.borrow().pos
         }
         fn duration(&self) -> Option<f64> {
             Some(200.0)
@@ -3003,6 +3047,7 @@ mod tests {
     struct Store {
         volume: Option<f32>,
         saved: Rc<RefCell<Vec<f32>>>,
+        tip_shown: Rc<RefCell<bool>>,
     }
 
     impl SessionStore for Store {
@@ -3017,6 +3062,12 @@ mod tests {
         }
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
+        }
+        fn shortcuts_shown(&self) -> bool {
+            *self.tip_shown.borrow()
+        }
+        fn save_shortcuts_shown(&self) {
+            *self.tip_shown.borrow_mut() = true;
         }
     }
 
@@ -3116,7 +3167,7 @@ mod tests {
     #[test]
     fn saved_volume_comes_back_and_a_drag_saves_once() {
         let saved = Rc::new(RefCell::new(Vec::new()));
-        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone() });
+        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone(), ..Default::default() });
         assert_eq!(app.volume, 0.3);
         assert_eq!(calls.borrow().volumes.last(), Some(&0.3));
         let _ = app.update(Message::Volume(0.2));
@@ -3665,6 +3716,55 @@ mod tests {
         // Header-to-header pitch measured in design/final/discover.png: 223 px after quick picks, 277 after a cover shelf.
         assert_eq!(shelf_height("genius-mix") + th::SECTION_GAP, 223.0);
         assert!((shelf_height("moment") + th::SECTION_GAP - 277.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn play_a_mix_plays_the_first_shelf_with_songs() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayMix);
+        assert_eq!(app.route, Route::Discover, "no feed yet: the button goes to Discover");
+        let mut f = feed();
+        let lists = tapedeck_core::Shelf {
+            id: "catalog-mood-chill".into(),
+            title: "Chill".into(),
+            subtitle: None,
+            items: vec![Track { title: "A list".into(), kind: Kind::Playlist, playlist_id: Some("RDx".into()), ..Default::default() }],
+        };
+        f.shelves.insert(0, lists);
+        assert_eq!(mix_shelf(&f), Some((1, 0)), "a shelf of playlists is not a mix");
+        app.feed = Load::Ready(f);
+        let _ = app.update(Message::PlayMix);
+        assert_eq!(calls.borrow().loads, 1);
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.clone()).as_deref(), Some("genius-mix0"));
+        assert_eq!(app.playing_from.as_deref(), Some("Quick picks"));
+    }
+
+    #[test]
+    fn the_shortcuts_tip_shows_on_the_first_sound_and_never_again() {
+        let store = Store::default();
+        let shown = store.tip_shown.clone();
+        let (mut app, calls) = test_app_with(store);
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.is_none(), "not before the song sounds");
+        calls.borrow_mut().pos = 0.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == SHORTCUTS_TIP));
+        assert!(*shown.borrow());
+        let _ = app.update(Message::ToastClose);
+        calls.borrow_mut().pos = 0.0;
+        let _ = app.update(Message::Next);
+        calls.borrow_mut().pos = 0.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.is_none(), "said once only");
+    }
+
+    #[test]
+    fn the_first_launch_has_autoplay_on_and_half_volume() {
+        let (app, calls) = test_app();
+        assert!(app.queue.autoplay());
+        assert_eq!(app.volume, DEFAULT_VOLUME);
+        assert_eq!(calls.borrow().volumes.first(), Some(&0.5));
     }
 
     #[test]

@@ -55,6 +55,16 @@ class FakeYTM:
         return [{"title": "Quick picks", "items": [self._t("homeAAAAAAA", "Home song", "Home Artist")]},
                 {"title": "Throwbacks", "items": [self._t("homeBBBBBBB", "Old song", "Old Artist")]}]
 
+    def catalog(self):
+        """YouTube Music's public rows: trending songs, a new album, a mood playlist."""
+        self.calls.append(("catalog",))
+        return [{"id": "catalog-trending", "title": "Trending now",
+                 "items": [self._t(f"trend{i:06d}", f"Trend {i}", f"Star{i}") for i in range(8)]},
+                {"id": "catalog-new", "title": "New albums and singles",
+                 "items": [Track(title="Fresh", artists=["Newcomer"], album="Fresh", album_id="MPREb_fresh", kind="album")]},
+                {"id": "catalog-mood-chill", "title": "Chill",
+                 "items": [Track(title="Coffee Shop Blend", kind="playlist", playlist_id="RDCLAK5uy_chill")]}]
+
     def search(self, q, limit=10):
         self.calls.append(("search", q))
         return [self._t("searchAAAAA", f"{q} hit", "Private Person"), self._t("searchBBBBB", f"{q} other", "Public Person")]
@@ -109,6 +119,21 @@ class FakeVisitor:
     def home(self, limit=6):
         return [{"title": "Quick picks", "items": [
             Track(title="Mine", artists=["Home Artist"], video_id="mineAAAAAAA", kind="song")]}]
+
+
+class _NoCover:
+    status_code, headers = 404, {"content-type": "text/html"}
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _no_real_covers(monkeypatch):
+    """/api/feed warms covers in the background (server.warm_covers): never from the real network in tests."""
+    from tapedeck import server
+    monkeypatch.setattr(server, "_fetch_cover", lambda u: _NoCover())
+    monkeypatch.setattr(server, "_cover_failed", {})  # a failure one test's feed warmed must not leak into the next
 
 
 @pytest.fixture

@@ -6,7 +6,7 @@ use super::El;
 use super::parts::{empty, page, page_head};
 use crate::app::{App, Hover, Load, Message, Route};
 use crate::theme::{self as th, icon};
-use crate::widgets::{self as w, Pill, Tone};
+use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, column, container, mouse_area, row};
 use iced::{Background, Length, Padding};
 use tapedeck_core::Job;
@@ -39,7 +39,12 @@ impl App {
         let head = page_head("Activity", "Downloads into your Navidrome library", Space::new().into());
         let body = match &self.jobs {
             Load::Ready(j) if j.is_empty() => {
-                empty(icon::DOWNLOAD, "No downloads yet", "Downloads you or an agent start show up here.", None)
+                empty(
+                    icon::DOWNLOAD,
+                    "No downloads yet",
+                    "Downloads you or an agent start show up here.",
+                    Some(w::pill(None, "Search music", &[Cap::Cmd, Cap::K("K")], Pill::Primary, false, Some(Message::CommandPalette(true)))),
+                )
             }
             Load::Ready(j) => {
                 let now = crate::when::now_secs();

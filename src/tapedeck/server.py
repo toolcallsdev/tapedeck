@@ -19,6 +19,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -47,6 +48,11 @@ _covers: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
 _covers_lock = threading.Lock()
 _covers_inflight: dict[str, threading.Event] = {}
 COVER_MAX_BYTES = 5 * 1024 * 1024
+COVERS_KEPT = 400
+CARD_PX = 300  # the size the web app asks for on Discover cards (app.js `cover(t)` and `pArt(t, 300)`)
+_warming: set[str] = set()
+_cover_failed: dict[str, float] = {}  # upstream cover URL -> when warming it last failed
+COVER_RETRY = 3600
 _HTTP: requests.Session | None = None
 _HTTP_LOCK = threading.Lock()
 _ORIG_REQUESTS_GET = requests.get
@@ -284,7 +290,9 @@ def r_spotify(request):
 
 # ---- personal ------------------------------------------------------------------------------
 def r_feed(request):
-    return ok(deck(request).feed(refresh=request.query_params.get("refresh") == "1"))
+    feed = deck(request).feed(refresh=request.query_params.get("refresh") == "1")
+    _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
+    return ok(feed)
 
 
 def r_library(request):
@@ -713,16 +721,21 @@ def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
     return gone
 
 
-def r_cover(request):
-    """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
-    u = request.query_params.get("u", "")
+def _cover_url(u: str, size: int) -> str:
+    """The upstream URL for `u` at `size` px (JPEG, never WebP); ValueError for a host we don't proxy."""
     if not COVER_HOSTS.match(u):
         raise ValueError("cover host not allowed")
-    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = re.sub(r"=w\d+-h\d+.*$", f"=w{size}-h{size}-l90-rj", u)
     u = u.replace("/vi_webp/", "/vi/").replace(".webp", ".jpg")
     if re.match(r"^https://i\d?\.ytimg\.com/vi/[^/?#]+/[^/?#.]+$", u):
         u += ".jpg"  # feed thumbnails sometimes come as ".../hq720" with no extension; YouTube 404s those
+    return u
+
+
+def _cover(u: str) -> tuple[bytes, str, str] | str:
+    """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
+    per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
+    the upstream has no usable image."""
     hit = None
     wait_ev = None
     owner = False
@@ -741,42 +754,97 @@ def r_cover(request):
         wait_ev.wait(timeout=16)
         wait_ev = None
     if hit:
-        data, ctype, etag = hit
-    else:
-        try:
-            disk_hit = _cover_disk_read(u)
-            if disk_hit:
-                data, ctype, etag = disk_hit
-            else:
-                r = _fetch_cover(u)
-                try:
-                    ctype = r.headers.get("content-type", "").split(";")[0]
-                    if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
-                        return ok({"error": f"cover unavailable ({r.status_code} {ctype})"}, 502)
-                    buf = bytearray()
-                    for chunk in r.iter_content(64 * 1024):
-                        buf.extend(chunk)
-                        if len(buf) > COVER_MAX_BYTES:
-                            return ok({"error": "cover too large"}, 502)
-                    data = bytes(buf)
-                finally:
-                    r.close()
-                etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-                _cover_disk_write(u, data)
+        return hit
+    try:
+        disk_hit = _cover_disk_read(u)
+        if disk_hit:
+            data, ctype, etag = disk_hit
+        else:
+            r = _fetch_cover(u)
+            try:
+                ctype = r.headers.get("content-type", "").split(";")[0]
+                if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
+                    return f"cover unavailable ({r.status_code} {ctype})"
+                buf = bytearray()
+                for chunk in r.iter_content(64 * 1024):
+                    buf.extend(chunk)
+                    if len(buf) > COVER_MAX_BYTES:
+                        return "cover too large"
+                data = bytes(buf)
+            finally:
+                r.close()
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+            _cover_disk_write(u, data)
+        with _covers_lock:
+            _covers[u] = (data, ctype, etag)
+            while len(_covers) > COVERS_KEPT:
+                _covers.popitem(last=False)
+        return data, ctype, etag
+    finally:
+        if owner:
             with _covers_lock:
-                _covers[u] = (data, ctype, etag)
-                while len(_covers) > 400:
-                    _covers.popitem(last=False)
-        finally:
-            if owner:
-                with _covers_lock:
-                    ev = _covers_inflight.pop(u, None)
-                if ev:
-                    ev.set()
+                ev = _covers_inflight.pop(u, None)
+            if ev:
+                ev.set()
+
+
+def r_cover(request):
+    """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
+    got = _cover(_cover_url(request.query_params.get("u", ""), size))
+    if isinstance(got, str):
+        return ok({"error": got}, 502)
+    data, ctype, etag = got
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"}
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"})
-    return Response(data, media_type=ctype,
-                    headers={"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"})
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type=ctype, headers=headers)
+
+
+def warm_covers(feed: dict, size: int = CARD_PX) -> int:
+    """Fetch a feed's card covers into the cache before a browser asks. A browser opens at most 6 connections to
+    the server, and a first Discover asks for ~70 covers; while those are fetched upstream the song you tap waits
+    behind them (measured 2026-12-08, fresh server: first sound 2.7-3.9 s, 0.87 s with covers blocked).
+    Returns how many were fetched now."""
+    urls = []
+    for s in feed.get("shelves") or []:
+        for t in s.get("items") or []:
+            c = t.get("cover")
+            if c and COVER_HOSTS.match(c):
+                u = _cover_url(c, size)
+                with _covers_lock:
+                    failed = _cover_failed.get(u)
+                    if u in _covers or u in _warming or (failed and time.monotonic() - failed < COVER_RETRY):
+                        continue  # cached, being fetched, or failed lately (asked again after COVER_RETRY)
+                    _warming.add(u)
+                urls.append(u)
+
+    def one(u):
+        try:
+            ok_ = not isinstance(_cover(u), str)
+        except requests.RequestException:
+            ok_ = False
+        try:
+            with _covers_lock:
+                if ok_:
+                    _cover_failed.pop(u, None)
+                else:
+                    _cover_failed[u] = time.monotonic()
+                    if len(_cover_failed) > 2000:  # bounded: forget the oldest half
+                        for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
+                            _cover_failed.pop(k, None)
+            return ok_
+        finally:
+            with _covers_lock:
+                _warming.discard(u)
+    if not urls:
+        return 0
+    with ThreadPoolExecutor(4, thread_name_prefix="tapedeck-covers") as pool:
+        return sum(pool.map(one, urls))
+
+
+def _warm_later(feed: dict) -> None:
+    threading.Thread(target=lambda: _quiet(lambda: warm_covers(feed)), name="tapedeck-covers", daemon=True).start()
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -824,7 +892,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
-            threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
+            threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         async with mcp_app.router.lifespan_context(mcp_app):
             yield

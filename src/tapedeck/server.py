@@ -197,14 +197,17 @@ def _note_remote(scope) -> None:
 
 def client_ip(request: Request) -> str:
     """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
-    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback."""
+    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback, and only on a
+    server set up behind Serve (TAPEDECK_BEHIND_TAILSCALE_SERVE=1, which the Mac app writes): anywhere else any
+    local process or same-host proxy could send those headers with a fresh address and never reach the limit."""
     peer = request.client.host if request.client else "?"
     hd = request.headers
     # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
     # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
     via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
     fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
-    if not (peer in LOOPBACK and via_tailscale and fwd):
+    behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE") == "1"
+    if not (behind_serve and peer in LOOPBACK and via_tailscale and fwd):
         return peer
     # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
     with contextlib.suppress(ValueError):
@@ -505,16 +508,24 @@ _login_lock = threading.Lock()
 
 
 LOGIN_TABLE_MAX = 10_000
+# Wrong passwords per username: 10 per 15 minutes from any address, then that username waits. It doesn't depend on
+# the client address, so rotating addresses (or a proxy that hides them) can't keep guessing one account.
+ACCOUNT_WINDOW, ACCOUNT_MAX_FAILS = 900.0, 10
+_account_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+
+
+def _recent(table: "OrderedDict[str, list[float]]", key: str, now: float, window: float) -> list[float]:
+    fails = [t for t in table.get(key, []) if now - t < window]
+    table[key] = fails
+    table.move_to_end(key)
+    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen keys.
+    while len(table) > LOGIN_TABLE_MAX:
+        table.popitem(last=False)
+    return fails
 
 
 def _recent_fails(ip: str, now: float) -> list[float]:
-    fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
-    _login_fails[ip] = fails
-    _login_fails.move_to_end(ip)
-    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen addresses.
-    while len(_login_fails) > LOGIN_TABLE_MAX:
-        _login_fails.popitem(last=False)
-    return fails
+    return _recent(_login_fails, ip, now, LOGIN_WINDOW)
 
 
 async def r_login(request):
@@ -526,18 +537,26 @@ async def r_login(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
+    account = username.strip().lower()[:64]
     with _login_lock:
-        fails = _recent_fails(ip, time.time())
+        now = time.time()
+        fails = _recent_fails(ip, now)
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        slot = time.time()
+        tries = _recent(_account_fails, account, now, ACCOUNT_WINDOW)
+        if len(tries) >= ACCOUNT_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
+        slot = now
         fails.append(slot)
+        tries.append(slot)
     store = Store()
     name = await run_in_threadpool(store.check_login, username, password)  # scrypt: off the event loop
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
-    with _login_lock, contextlib.suppress(ValueError):
-        _login_fails.get(ip, []).remove(slot)
+    with _login_lock:
+        for table, key in ((_login_fails, ip), (_account_fails, account)):
+            with contextlib.suppress(ValueError):
+                table.get(key, []).remove(slot)
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 

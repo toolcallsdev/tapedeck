@@ -4,7 +4,7 @@ import json
 import pytest
 from starlette.testclient import TestClient
 
-from tapedeck import apple, importer, service
+from tapedeck import apple, importer, service, spotify
 from tapedeck.models import Track
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -195,3 +195,57 @@ def test_agents_cannot_read_rename_delete_or_import_a_playlist(client):
     assert client.post("/api/my/playlists/import", json={"link": "https://music.youtube.com/playlist?list=PLx"},
                        headers=ha).status_code == 403
     assert client.get(f"/api/my/playlists/{pid}", headers=H).json()["name"] == "Mine", "the owner's playlist is untouched"
+
+
+# ---- private, deleted and un-shareable links get an answer a person can act on -----------------------------------
+class PrivateYTM:
+    def playlist_tracks(self, playlist_id, limit=100):
+        # What ytmusicapi raises for a private or missing playlist (probe 2026-12-08).
+        raise KeyError("Unable to find 'contents' using path ['contents', 'twoColumnBrowseResultsRenderer']")
+
+
+def test_private_youtube_playlist_says_how_to_share_it():
+    with pytest.raises(ValueError) as e:
+        importer.read_link("https://music.youtube.com/playlist?list=PLzzzzzzzzzzzzzzzzzzzzzzzz", PrivateYTM())
+    msg = str(e.value)
+    assert "private" in msg and "doesn't exist" in msg
+    assert "Public or Unlisted" in msg and "KeyError" not in msg and "contents" not in msg
+
+
+def test_youtube_liked_music_link_is_explained():
+    with pytest.raises(ValueError, match="Liked"):
+        importer.read_link("https://music.youtube.com/playlist?list=LM", PrivateYTM())
+
+
+def _spotify_error_page():
+    data = {"props": {"pageProps": {"status": 404, "title": "Page not found", "description": "", "links": []}},
+            "page": "/playlist/[id]"}
+    return f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+
+
+def test_private_spotify_playlist_says_make_public():
+    with pytest.raises(ValueError) as e:
+        spotify.parse_embed(_spotify_error_page())
+    msg = str(e.value)
+    assert "private" in msg and "Make public" in msg and "format" not in msg
+
+
+def test_a_real_spotify_page_change_still_says_so():
+    with pytest.raises(ValueError, match="format"):
+        spotify.parse_embed("<html>no data at all</html>")
+
+
+def test_spotify_liked_songs_link_is_explained():
+    with pytest.raises(ValueError) as e:
+        importer.read_link("https://open.spotify.com/collection/tracks", FakeYTM())
+    assert "Liked Songs" in str(e.value)
+
+
+def test_private_apple_playlist_says_how_to_share(monkeypatch):
+    class R:
+        status_code = 404
+        content = b""
+    monkeypatch.setattr(apple.requests, "get", lambda *a, **k: R())
+    with pytest.raises(ValueError) as e:
+        apple.fetch("https://music.apple.com/us/playlist/my-mix/pl.u-zzzzzzzzzzzzzz")
+    assert "Share Playlist" in str(e.value) and "Copy Link" in str(e.value)

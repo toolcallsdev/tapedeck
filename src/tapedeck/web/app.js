@@ -31,12 +31,39 @@ async function api(path, opts = {}) {
       headers: { Authorization: `Bearer ${TOKEN}`, ...(opts.body ? { "Content-Type": "application/json" } : {}) },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
-  } catch (err) { setOffline(true); throw err; }  // the server could not be reached at all
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    setOffline(true);
+    throw err;
+  }  // the server could not be reached at all
   setOffline(false);
   if (res.status === 401) { signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+const SWR = new Map();
+// Cached answers belong to the session that fetched them: a feed fetched by one person and landing after they signed
+// out (or a feed left from before) must never show to the next person on this browser.
+const who = () => { let h = 0; for (const c of TOKEN) h = (h * 31 + c.charCodeAt(0)) | 0; return String(h); };
+function swrRead(key, persist = false) {
+  if (SWR.has(key)) { const e = SWR.get(key); return e && e.who === who() ? e.val : null; }
+  if (persist) {
+    try {
+      const raw = localStorage.getItem(`tapedeck.swr.${key}`);
+      if (raw) {
+        const e = JSON.parse(raw);  // { who, val }; an untagged entry from an older version never matches
+        if (e && e.who === who()) { SWR.set(key, e); return e.val; }
+      }
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+function swrWrite(key, val, persist = false) {
+  SWR.set(key, { who: who(), val });
+  if (persist) {
+    try { localStorage.setItem(`tapedeck.swr.${key}`, JSON.stringify({ who: who(), val })); } catch { /* quota */ }
+  }
 }
 const cover = (t, s = 300) => (t && t.cover ? `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}` : "");
 const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
@@ -62,6 +89,10 @@ function signOut() {
   closeQueue();
   if (PHONE()) pCloseAll();
   localStorage.removeItem("tapedeck.token");
+  localStorage.removeItem("tapedeck.swr.feed");
+  SWR.clear();
+  fresh();  // nothing still loading may draw once signed out
+  if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   $("#app").hidden = true;
   $("#login").hidden = false;
@@ -214,22 +245,32 @@ function load(i, autoplay = true) {
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
 }
 // Footer + full-screen player show whatever is current (or nothing).
+const UI = {
+  tCur: $("#t-cur"), tDur: $("#t-dur"), seek: $("#seek"),
+  fsTCur: $("#fs-t-cur"), fsTDur: $("#fs-t-dur"), fsSeek: $("#fs-seek"),
+  capProg: $("#cap-prog"),
+  pnpTCur: $("#pnp-t-cur"), pnpTDur: $("#pnp-t-dur"), pnpSeek: $("#pnp-seek"),
+  psTCur: $("#ps-t-cur"), psTDur: $("#ps-t-dur"), psSeek: $("#ps-seek"),
+};
 function renderNow() {
   const t = current();
-  $("#np-title").textContent = t ? t.title : "Nothing playing";
-  $("#np-artist").textContent = t ? artistsOf(t) : "";
-  const img = $("#np-cover");
-  img.hidden = !(t && t.cover);
-  if (t && t.cover) img.src = cover(t, 120);
-  $("#np-like").disabled = !t;
-  $("#np-like").classList.toggle("on", !!(t && t.liked));
-  $("#fs-like").disabled = !t;
-  $("#fs-like").classList.toggle("on", !!(t && t.liked));
-  $("#fs-title").textContent = t ? t.title : "Nothing playing";
-  $("#fs-artist").textContent = t ? artistsOf(t) : "";
-  const art = $("#fs-art");
-  art.hidden = !(t && t.cover);  // no cover: the plain panel behind it shows, never a broken image
-  if (t && t.cover) art.src = cover(t, 800);
+  const isPhone = PHONE();
+  if (!isPhone) {
+    $("#np-title").textContent = t ? t.title : "Nothing playing";
+    $("#np-artist").textContent = t ? artistsOf(t) : "";
+    const img = $("#np-cover");
+    img.hidden = !(t && t.cover);
+    if (t && t.cover) img.src = cover(t, 120);
+    $("#np-like").disabled = !t;
+    $("#np-like").classList.toggle("on", !!(t && t.liked));
+    $("#fs-like").disabled = !t;
+    $("#fs-like").classList.toggle("on", !!(t && t.liked));
+    $("#fs-title").textContent = t ? t.title : "Nothing playing";
+    $("#fs-artist").textContent = t ? artistsOf(t) : "";
+    const art = $("#fs-art");
+    art.hidden = !(t && t.cover);  // no cover: the plain panel behind it shows, never a broken image
+    if (t && t.cover && !$("#fs").hidden) art.src = cover(t, 800);
+  }
   document.title = t ? `${t.title} · tapedeck` : "tapedeck";
   if ("mediaSession" in navigator) {
     navigator.mediaSession.metadata = t ? new MediaMetadata({
@@ -239,11 +280,19 @@ function renderNow() {
   }
   markPlaying();
   renderQueue();
-  if (PHONE()) pNow();
+  if (isPhone) pNow();
 }
-function setPlayIcon(playing) {
-  for (const b of [$("#toggle"), $("#fs-toggle")]) { b.replaceChildren(icon(playing ? "pause" : "play")); b.title = playing ? "Pause" : "Play"; }
-  for (const b of document.querySelectorAll("[data-toggle]")) { b.replaceChildren(ficon(playing ? "pause" : "play")); b.setAttribute("aria-label", playing ? "Pause" : "Play"); }
+function setPlayIcon(playing, loading = false) {
+  for (const b of [$("#toggle"), $("#fs-toggle")]) {
+    b.replaceChildren(icon(playing ? "pause" : "play"));
+    b.title = playing ? "Pause" : "Play";
+    b.classList.toggle("loading", loading);
+  }
+  for (const b of document.querySelectorAll("[data-toggle]")) {
+    b.replaceChildren(ficon(playing ? "pause" : "play"));
+    b.setAttribute("aria-label", playing ? "Pause" : "Play");
+    b.classList.toggle("loading", loading);
+  }
 }
 function next() { leaveCurrent(); if (P.i + 1 < P.queue.length) load(P.i + 1); else topUp(true); }
 function prev() { if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
@@ -252,21 +301,33 @@ function markPlaying() {
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
 }
 
+audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(!audio.paused, true); });
+audio.addEventListener("waiting", () => { if (current()) setPlayIcon(!audio.paused, true); });  // still playing: Pause stays
+audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
+audio.addEventListener("loadeddata", () => { if (audio.paused) setPlayIcon(false, false); });
+audio.addEventListener("canplay", () => { if (!audio.paused) setPlayIcon(true, false); });
 audio.addEventListener("playing", () => {
-  setPlayIcon(true);
+  setPlayIcon(true, false);
+  syncPosition();
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
 });
-audio.addEventListener("pause", () => setPlayIcon(false));
+audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); });
 audio.addEventListener("timeupdate", () => {
   const d = audio.duration || 0, c = audio.currentTime || 0;
-  syncPosition();
-  for (const id of ["", "fs-"]) {
-    $(`#${id}t-cur`).textContent = fmt(c) || "0:00";
-    $(`#${id}t-dur`).textContent = fmt(d) || "0:00";
-    if (!seeking) $(`#${id}seek`).value = d ? Math.round((c / d) * 1000) : 0;
+  const isPhone = PHONE();
+  if (!isPhone) {
+    const fc = fmt(c) || "0:00", fd = fmt(d) || "0:00", v = d ? Math.round((c / d) * 1000) : 0;
+    UI.tCur.textContent = fc;
+    UI.tDur.textContent = fd;
+    if (!seeking) UI.seek.value = v;
+    if (!$("#fs").hidden) {
+      UI.fsTCur.textContent = fc;
+      UI.fsTDur.textContent = fd;
+      if (!seeking) UI.fsSeek.value = v;
+    }
   }
   if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
-  if (PHONE()) pProgress(c, d);
+  if (isPhone) pProgress(c, d);
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
@@ -342,7 +403,7 @@ function queueRow(t, k) {
     const g = queueList.children[Math.max(0, Math.min(to, P.queue.length - 1))];
     if (g) g.querySelector(".q-grip").focus();
   });
-  const thumb = t.cover ? h("img", { class: "q-thumb", src: cover(t, 80), alt: "" }) : h("div", { class: "q-thumb" });
+  const thumb = t.cover ? h("img", { class: "q-thumb", src: cover(t, 80), alt: "", loading: "lazy", decoding: "async" }) : h("div", { class: "q-thumb" });
   if (t.cover) thumb.addEventListener("error", () => thumb.replaceWith(h("div", { class: "q-thumb" })));
   return h("li", { class: `q-row${k === P.i ? " now" : ""}`, "data-k": k },
     grip, thumb,
@@ -395,8 +456,11 @@ const fsOpen = () => !fs.hidden;
 function openFs() {
   if (P.i < 0 || fsOpen()) return;
   closeMenu();
+  const t = current();
+  if (t && t.cover) $("#fs-art").src = cover(t, 800);
   fsReturn = document.activeElement;
   fs.hidden = false;
+  audio.dispatchEvent(new Event("timeupdate"));  // fill times and seek now: hidden, it skipped every update
   $("#app").inert = true;  // keep focus and clicks inside the player until it closes
   $("#fs-close").focus();
 }
@@ -433,7 +497,7 @@ async function download(items, label) {
   try {
     const job = await api("/api/downloads", { method: "POST", body: { items, label } });
     toast(`Queued download #${job.id}: ${job.label}`);
-    pollBusy();
+    pollBusy(true);  // a new job always refreshes the badge, whatever the 15 s throttle says
   } catch (err) { toast(err.message, true); }
 }
 async function hide(rule) {
@@ -533,17 +597,28 @@ function page(title, ...tools) { return h("div", { class: "toolbar" }, h("h1", {
 
 // ---------- views ----------
 async function vDiscover(refresh = false) {
+  const live = fresh();
   const btn = h("button", { class: "btn", onclick: () => vDiscover(true) }, icon("arrow-clockwise"), "Refresh");
-  view.replaceChildren(page("Discover", btn), ...loadingShelves());
-  try {
-    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+  const draw = (feed) => {
     const intro = feed.cold_start ? h("p", { class: "muted", text: "Genius learns from what you play here. Until then, these are YouTube Music's shelves, fetched with no account." }) : null;
     view.replaceChildren(...[page("Discover", btn), intro, ...feed.shelves.map(shelf)].filter(Boolean));
-  } catch (err) { view.replaceChildren(page("Discover", btn), failed(err, () => vDiscover(true))); }
+    markPlaying();
+  };
+  const cached = !refresh ? swrRead("feed", true) : null;
+  if (cached) draw(cached);
+  else view.replaceChildren(page("Discover", btn), ...loadingShelves());
+  try {
+    const asked = TOKEN;
+    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+    if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
+    swrWrite("feed", feed, true);
+    if (live()) draw(feed);
+  } catch (err) { if (live() && !cached) view.replaceChildren(page("Discover", btn), failed(err, () => vDiscover(true))); }
 }
 
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
 let searchState = { q: "", kind: "songs" };
+let searchAbort = null;
 function vSearch() {
   const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
   const tabs = h("div", { class: "tabs" }, ["songs", "albums", "artists"].map((k) =>
@@ -556,10 +631,13 @@ function vSearch() {
     tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.textContent.toLowerCase() === searchState.kind));
     const q = searchState.q;
     if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a public Spotify playlist, album or track link.")); return; }
+    if (searchAbort) searchAbort.abort();
+    searchAbort = new AbortController();
+    const { signal } = searchAbort;
     results.replaceChildren(h("p", { class: "muted", text: "Searching…" }));
     try {
       if (SPOTIFY.test(q)) {
-        const sp = await api(`/api/spotify?link=${encodeURIComponent(q)}`);
+        const sp = await api(`/api/spotify?link=${encodeURIComponent(q)}`, { signal });
         results.replaceChildren(
           h("div", { class: "panel" }, h("h2", {}, icon("spotify-logo"), ` ${sp.name}`),
             h("p", { text: `${sp.tracks.length} songs${sp.truncated ? " (Spotify's public page lists only the first 100)" : ""}. Each one is matched to YouTube Music on the server; songs without a confident match are skipped, never guessed.` }),
@@ -567,10 +645,10 @@ function vSearch() {
           trackTable(sp.tracks, { numbers: true }));
         return;
       }
-      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30`);
+      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30`, { signal });
       if (!items.length) return results.replaceChildren(empty("magnifying-glass", `Nothing found for "${q}".`));
       results.replaceChildren(searchState.kind === "songs" ? trackTable(items, { alone: true }) : h("div", { class: "row", style: "grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" }, items.map((t) => card(t, items))));
-    } catch (err) { results.replaceChildren(failed(err, run)); }
+    } catch (err) { if (!err || err.name !== "AbortError") results.replaceChildren(failed(err, run)); }
   }
   run();
 }
@@ -638,8 +716,11 @@ async function undo(j) {
   try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${r.removed} file(s)`); (PHONE() ? pActivity : vActivity)(); }
   catch (err) { toast(err.message, true); }
 }
-let busyTimer = null;
-async function pollBusy() {
+let busyTimer = null, lastBusyAt = 0;
+async function pollBusy(force = false) {
+  const now = Date.now();
+  if (!force && now - lastBusyAt < 15000) return;
+  lastBusyAt = now;
   clearTimeout(busyTimer);
   try {
     const jobs = await api("/api/jobs?limit=20");
@@ -649,7 +730,7 @@ async function pollBusy() {
     $("#tab-badge").hidden = !n;
     $("#tab-badge").textContent = n;
     if (PHONE()) pJobs(jobs);
-    if (n) busyTimer = setTimeout(pollBusy, 4000);
+    if (n) busyTimer = setTimeout(() => pollBusy(true), 4000);
   } catch { /* the badge is best-effort */ }
 }
 
@@ -725,6 +806,8 @@ document.body.classList.toggle("phone", PHONE());
 phoneQuery.addEventListener("change", () => {
   document.body.classList.toggle("phone", PHONE());
   closeMenu();
+  renderNow();  // the side that was hidden skipped its updates while the other one showed
+  audio.dispatchEvent(new Event("timeupdate"));  // times and seek too, even while paused
   if (PHONE()) pNow();
   if (!$("#app").hidden) route();
 });
@@ -732,10 +815,10 @@ phoneQuery.addEventListener("change", () => {
 let viewSeq = 0;
 const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
 
-function pArt(t, size, cls = "") {
+function pArt(t, size, cls = "", eager = false) {
   const src = cover(t, size);
   if (!src) return h("div", { class: `p-art ${cls}` });
-  const img = h("img", { class: `p-art ${cls}`, src, alt: "", loading: "lazy" });
+  const img = h("img", { class: `p-art ${cls}`, src, alt: "", loading: eager ? "eager" : "lazy", decoding: "async" });
   img.addEventListener("error", () => img.replaceWith(h("div", { class: `p-art ${cls}` })));
   return img;
 }
@@ -786,10 +869,7 @@ function pFailed(title, err, retry) {
 // Discover: Quick picks (Genius's "genius-mix" shelf) as four rows with Play all; every other shelf scrolls sideways.
 async function pDiscover(refresh = false) {
   const live = fresh(), head = pHead("Discover");
-  view.replaceChildren(head, pSkeleton());
-  try {
-    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
-    if (!live()) return;
+  const draw = (feed) => {
     const parts = [head];
     if (feed.cold_start) parts.push(h("p", { class: "p-intro", text: "Genius learns from what you play here. Until then, these are YouTube Music's shelves, fetched with no account." }));
     for (const s of feed.shelves) {
@@ -803,7 +883,17 @@ async function pDiscover(refresh = false) {
     if (parts.length === 1) parts.push(pEmpty("sparkle", "Nothing here yet", "Discover fills in once YouTube Music answers. Pull down to try again."));
     view.replaceChildren(...parts);
     markPlaying();
-  } catch (err) { if (live()) view.replaceChildren(head, pFailed("Could not load Discover", err, () => pDiscover(true))); }
+  };
+  const cached = !refresh ? swrRead("feed", true) : null;
+  if (cached) draw(cached);
+  else view.replaceChildren(head, pSkeleton());
+  try {
+    const asked = TOKEN;
+    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+    if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
+    swrWrite("feed", feed, true);
+    if (live()) draw(feed);
+  } catch (err) { if (live() && !cached) view.replaceChildren(head, pFailed("Could not load Discover", err, () => pDiscover(true))); }
 }
 // Pull to refresh on Discover: from the top of the page, drag down 70 px and let go.
 let pullFrom = null;
@@ -825,8 +915,15 @@ function pNow() {
   for (const pre of ["cap", "pnp", "ps"]) {
     $(`#${pre}-title`).textContent = t.title;
     $(`#${pre}-artist`).textContent = artistsOf(t);
-    const img = $(`#${pre}-cover`), src = cover(t, pre === "pnp" ? 700 : 120);
-    if (src) img.src = src; else img.removeAttribute("src");
+  }
+  const capImg = $("#cap-cover"), capSrc = cover(t, 120);
+  if (capSrc) capImg.src = capSrc; else capImg.removeAttribute("src");
+  if (!pnp.hidden) {
+    const s = cover(t, 700);
+    if (s) $("#pnp-cover").src = s; else $("#pnp-cover").removeAttribute("src");
+  }
+  if (!psheet.hidden) {
+    if (capSrc) $("#ps-cover").src = capSrc; else $("#ps-cover").removeAttribute("src");
   }
   $("#pnp-from").textContent = P.from ? `Playing from ${P.from}` : "Now Playing";
   const liked = isLiked(t);
@@ -845,15 +942,21 @@ function pNow() {
   pProgress(audio.currentTime || 0, audio.duration || 0);
 }
 function pProgress(c, d) {
-  $("#cap-prog").style.width = `${d ? Math.min(100, (c / d) * 100) : 0}%`;
-  for (const pre of ["pnp", "ps"]) {
-    $(`#${pre}-t-cur`).textContent = fmt(c) || "0:00";
-    $(`#${pre}-t-dur`).textContent = fmt(d) || "0:00";
-    const seek = $(`#${pre}-seek`);
-    if (!seeking) seek.value = d ? Math.round((c / d) * 1000) : 0;
-    seek.style.setProperty("--pct", `${seek.value / 10}%`);
+  UI.capProg.style.transform = `scaleX(${d ? Math.min(1, c / d) : 0})`;
+  const fc = fmt(c) || "0:00", fd = fmt(d) || "0:00", v = d ? Math.round((c / d) * 1000) : 0;
+  if (!pnp.hidden) {
+    UI.pnpTCur.textContent = fc;
+    UI.pnpTDur.textContent = fd;
+    if (!seeking) UI.pnpSeek.value = v;
+    UI.pnpSeek.style.setProperty("--pct", `${UI.pnpSeek.value / 10}%`);
   }
-  pLyricLine(c);
+  if (!psheet.hidden) {
+    UI.psTCur.textContent = fc;
+    UI.psTDur.textContent = fd;
+    if (!seeking) UI.psSeek.value = v;
+    UI.psSeek.style.setProperty("--pct", `${UI.psSeek.value / 10}%`);
+  }
+  if (pOpen()) pLyricLine(c);
 }
 for (const id of ["#pnp-seek", "#ps-seek"]) $(id).addEventListener("input", (e) => e.target.style.setProperty("--pct", `${e.target.value / 10}%`));
 for (const pre of ["pnp", "ps"]) {
@@ -889,10 +992,13 @@ const pOpen = () => !pnp.hidden || !psheet.hidden;
 function pOpenNow() {
   if (P.i < 0 || !pnp.hidden) return;
   closeMenu();
+  const t = current();
+  if (t && t.cover) $("#pnp-cover").src = cover(t, 700); else $("#pnp-cover").removeAttribute("src");
   $("#app").inert = true;
   slideUp(pnp);
+  pProgress(audio.currentTime || 0, audio.duration || 0);
   $("#toast").classList.add("low");  // a toast already showing moves clear of the transport
-  pLoadLyrics(current());
+  pLoadLyrics(t);
   $("#pnp-close").focus();
 }
 function pCloseNow(from = 0) {
@@ -906,8 +1012,11 @@ function pCloseNow(from = 0) {
 function pOpenSheet(tab) {
   if (P.i < 0) return;
   if (tab === "lyrics" && LY.data === false) tab = "queue";
+  const t = current();
+  if (t && t.cover) $("#ps-cover").src = cover(t, 120); else $("#ps-cover").removeAttribute("src");
   pTab = tab;
   if (psheet.hidden) slideUp(psheet);
+  pProgress(audio.currentTime || 0, audio.duration || 0);
   pSheetTab();
   $("#ps-close").focus();
 }
@@ -1626,6 +1735,7 @@ function pRoute(name, id) {
 
 // ---------- router ----------
 function route() {
+  fresh();  // every page change makes earlier in-flight views stale, desktop pages included
   closeMenu();
   const [, name = "discover", id] = location.hash.split("/");
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
@@ -1642,8 +1752,13 @@ function start() {
   $("#login").hidden = true;
   $("#app").hidden = false;
   route();
-  pollBusy();
+  pollBusy(true);
   if (PHONE()) pLoadLikes();
 }
-if (TOKEN) api("/api/whoami").then((w) => (w.scope === "owner" ? start() : signOut())).catch(signOut);
-else signOut();
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+if (TOKEN) {
+  start();
+  api("/api/whoami").then((w) => { if (w.scope !== "owner") signOut(); }).catch(() => {});
+} else signOut();

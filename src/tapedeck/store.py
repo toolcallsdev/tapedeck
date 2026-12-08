@@ -5,9 +5,11 @@ Everything stays in the local SQLite file. Nothing here is ever sent anywhere.
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -26,7 +28,25 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     db = sqlite3.connect(path or config.data_dir() / "tapedeck.db", timeout=10, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA cache_size=-16000")
+    db.execute("PRAGMA mmap_size=134217728")
+    db.execute("PRAGMA busy_timeout=10000")
     return db
+
+
+def _db_key(path: Path) -> tuple[Path, int, int]:
+    resolved = path.resolve()
+    try:
+        st = os.stat(resolved)
+        return (resolved, st.st_dev, st.st_ino)
+    except OSError:
+        return (resolved, 0, 0)
+
+
+_STORE_INITED: set[tuple[Path, int, int]] = set()
+_STORE_LOCK = threading.Lock()
 
 
 def artist_key(name: str | None) -> str:
@@ -66,7 +86,13 @@ def verify_password(password: str, stored: str) -> bool:
     return secrets.compare_digest(dk.hex(), want)
 
 
-_DUMMY_HASH = hash_password("timing-equaliser")  # unknown usernames cost the same as wrong passwords
+# A fixed, valid scrypt hash (of "timing-equaliser", same parameters as hash_password): unknown usernames cost one
+# scrypt like real ones from the very first login, and importing tapedeck.store costs nothing.
+_DUMMY_HASH = "scrypt$16384$8$1$d9afe4476f40da1898328ce397f5b768$fe22d1f54e16a0ce21ea67a24df0189f8ac68ae0ced8ea1a2a42c080921b1877"
+
+
+def _dummy_hash() -> str:
+    return _DUMMY_HASH
 
 
 class Store:
@@ -74,32 +100,42 @@ class Store:
     "owner" is the person behind the env owner token. Agent permissions and the account list are shared."""
 
     def __init__(self, path: Path | None = None, account: str = OWNER):
-        self.db = connect(path)
+        self._path = (path or config.data_dir() / "tapedeck.db").resolve()
+        self.db = connect(self._path)
         self.account = account
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
-                                               album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
-                                               account TEXT NOT NULL DEFAULT 'owner');
-            CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
-            CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
-                                                ref TEXT, label TEXT, created REAL,
-                                                account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key));
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL);
-            CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,
-                                               pw TEXT NOT NULL, created REAL);
-            CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL);
-            CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
-                                                       playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL,
-                                                       track TEXT NOT NULL, added REAL);
-            CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id);
-            CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,
-                                                  source TEXT, source_url TEXT, state TEXT NOT NULL DEFAULT 'ready',
-                                                  missed TEXT, created REAL, updated REAL);
-            CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
-            CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
-        """)
-        self._migrate()
+        key = _db_key(self._path)
+        if key not in _STORE_INITED:
+            with _STORE_LOCK:
+                key = _db_key(self._path)
+                if key not in _STORE_INITED:
+                    self.db.executescript("""
+                    CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
+                                                       album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
+                                                       account TEXT NOT NULL DEFAULT 'owner');
+                    CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
+                    CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
+                                                        ref TEXT, label TEXT, created REAL,
+                                                        account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key));
+                    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,
+                                                       pw TEXT NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+                                                               playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL,
+                                                               track TEXT NOT NULL, added REAL);
+                    CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id);
+                    CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,
+                                                          source TEXT, source_url TEXT, state TEXT NOT NULL DEFAULT 'ready',
+                                                          missed TEXT, created REAL, updated REAL);
+                    CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
+                    CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
+                    """)
+                    self._migrate()
+                    _STORE_INITED.add(_db_key(self._path))
+
+    def close(self) -> None:
+        self.db.close()
 
     def _migrate(self) -> None:
         """0.2.0 databases had no accounts: their events and rules become the owner's."""
@@ -122,6 +158,7 @@ class Store:
                 COMMIT;
             """)
         self.db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
         self.db.commit()
 
     # ---- accounts ---------------------------------------------------------------------------
@@ -142,12 +179,15 @@ class Store:
         """A person's legacy account token, or a sign-in session (any account, the owner included)."""
         if not token:
             return None
+        # No cache: `tapedeck account remove/password` changes logins from another process, and the indexed lookup
+        # costs ~26 us (a cache saved ~5 us, measured 2026-12-08).
         h = _hash(token)
         row = self.db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone()
-        if row:
-            return row[0]
-        row = self.db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
-        return row[0] if row else None
+        name = row[0] if row else None
+        if not name:
+            row = self.db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
+            name = row[0] if row else None
+        return name
 
     def accounts(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
@@ -188,7 +228,7 @@ class Store:
         """The account behind a username and password, or None. Same cost whether or not the user exists."""
         row = self.db.execute("SELECT account, pw FROM logins WHERE username=?",
                               ((username or "").strip().lower(),)).fetchone()
-        good = verify_password(password or "", row[1] if row else _DUMMY_HASH)
+        good = verify_password(password or "", row[1] if row else _dummy_hash())
         return row[0] if row and good else None
 
     def new_session(self, account: str) -> str:
@@ -278,10 +318,20 @@ class Store:
                 self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, pid))
         return cur.rowcount > 0
 
+    def fail_importing_playlists(self) -> int:
+        """At server start, for every account: an import left running by the previous process will never finish.
+        Mark it failed so the app shows Retry instead of a spinner forever."""
+        cur = self.db.execute("UPDATE playlists SET state='failed', updated=? WHERE state='importing'", (time.time(),))
+        self.db.commit()
+        return cur.rowcount
+
     def add_playlist_items(self, pid: str, tracks: list[dict]) -> int:
-        """Append songs in order after the last one already there."""
+        """Append songs in order after the last one already there. Raises LookupError when this account has no
+        playlist `pid` (deleted while an import was still filling it)."""
         with self.db:
-            top = self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+            if not self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone():
+                raise LookupError("no such playlist")
+            top =self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
                                   (self.account, pid)).fetchone()[0]
             now = time.time()
             self.db.executemany(
@@ -388,23 +438,30 @@ class Store:
         with a 14-day half-life; a like adds 2 and a download you kept adds 1.5 (both without decay)."""
         now = now or time.time()
         out: dict[str, dict] = {}
+        verdict: dict[str, str] = {}
         for r in self.db.execute("SELECT * FROM events WHERE account=? ORDER BY ts", (self.account,)):
-            w = WEIGHT.get(r["event"])
-            entry = out.setdefault(r["video_id"], {"score": 0.0, "track": {}})
-            entry["track"] = {"video_id": r["video_id"], "title": r["title"],
+            ev = r["event"]
+            vid = r["video_id"]
+            if ev in ("like", "unlike", "dislike"):
+                verdict[vid] = ev
+            w = WEIGHT.get(ev)
+            entry = out.setdefault(vid, {"score": 0.0, "track": {}})
+            entry["track"] = {"video_id": vid, "title": r["title"],
                               "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
                               "album": r["album"], "album_id": r["album_id"], "artist_id": r["artist_id"],
                               "cover": r["cover"]}
             if w is not None:
                 age_days = max(0.0, (now - r["ts"]) / 86400)
                 entry["score"] += w * math.pow(0.5, age_days / HALF_LIFE_DAYS)
-        for vid in self.liked():
-            out.setdefault(vid, {"score": 0.0, "track": {"video_id": vid}})["score"] += 2.0
+        for vid, ev in verdict.items():
+            if ev == "like":
+                out.setdefault(vid, {"score": 0.0, "track": {"video_id": vid}})["score"] += 2.0
         for vid in owned:
             if vid in out:
                 out[vid]["score"] += 1.5
-        for vid in self.disliked():
-            out.pop(vid, None)
+        for vid, ev in verdict.items():
+            if ev == "dislike":
+                out.pop(vid, None)
         return out
 
     def top_artists(self, owned: set[str] = frozenset(), n: int = 10, exclude=None) -> list[dict]:

@@ -171,6 +171,7 @@ pub enum Message {
     FeedLoaded(Result<Feed, String>),
     RefreshFeed,
     SearchInput(String),
+    SearchFire(u64, String, Option<&'static str>),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(Result<Album, String>),
     ArtistLoaded(Result<Artist, String>),
@@ -1311,12 +1312,16 @@ impl App {
                 self.load_my_playlist(id)
             }
             Route::Library => {
-                self.library = Load::Loading;
+                if !matches!(self.library, Load::Ready(_)) {
+                    self.library = Load::Loading;
+                }
                 Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
             }
             Route::Likes => {
                 self.unliked.clear();
-                self.likes = Load::Loading;
+                if !matches!(self.likes, Load::Ready(_)) {
+                    self.likes = Load::Loading;
+                }
                 Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
             }
             Route::NowPlaying => self.load_lyrics(),
@@ -1330,8 +1335,12 @@ impl App {
                 Task::batch([self.load_status(), self.load_jobs()])
             }
             Route::Privacy => {
-                self.permissions = Load::Loading;
-                self.rules = Load::Loading;
+                if !matches!(self.permissions, Load::Ready(_)) {
+                    self.permissions = Load::Loading;
+                }
+                if !matches!(self.rules, Load::Ready(_)) {
+                    self.rules = Load::Loading;
+                }
                 let c2 = c.clone();
                 Task::batch([
                     Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
@@ -1427,23 +1436,9 @@ impl App {
         if !matches!(self.search, Load::Ready(_)) {
             self.search = Load::Loading;
         }
-        let c = self.client.clone();
         let kind = self.palette.filter.kind();
-        // Debounce: only the latest keystroke after 150 ms reaches the server.
-        Task::perform(
-            async move {
-                sleep(Duration::from_millis(150)).await;
-                match kind {
-                    None => c.search(&q, 12).await.map_err(err),
-                    Some(k) => c.search_kind(&q, k, 20).await.map_err(err).map(|v| match k {
-                        "songs" => SearchAll { songs: v, ..Default::default() },
-                        "albums" => SearchAll { albums: v, ..Default::default() },
-                        _ => SearchAll { artists: v, ..Default::default() },
-                    }),
-                }
-            },
-            move |r| Message::SearchDone(seq, r),
-        )
+        // Debounce: wait 150 ms before issuing the HTTP request; SearchFire drops stale keystrokes.
+        Task::perform(sleep(Duration::from_millis(150)), move |_| Message::SearchFire(seq, q.clone(), kind))
     }
 
     /// Run a pane action on an item; returns the follow-up task.
@@ -1697,6 +1692,25 @@ impl App {
             Message::SearchInput(q) => {
                 self.search_q = q;
                 self.search()
+            }
+            Message::SearchFire(seq, q, kind) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
+                let c = self.client.clone();
+                Task::perform(
+                    async move {
+                        match kind {
+                            None => c.search(&q, 12).await.map_err(err),
+                            Some(k) => c.search_kind(&q, k, 20).await.map_err(err).map(|v| match k {
+                                "songs" => SearchAll { songs: v, ..Default::default() },
+                                "albums" => SearchAll { albums: v, ..Default::default() },
+                                _ => SearchAll { artists: v, ..Default::default() },
+                            }),
+                        }
+                    },
+                    move |r| Message::SearchDone(seq, r),
+                )
             }
             Message::SearchDone(seq, r) => {
                 if seq != self.search_seq {
@@ -3303,9 +3317,17 @@ impl App {
             _ => None,
         });
         let mut subs = vec![keys];
-        // Poll audio 20x a second while something is queued; nothing ticks when idle.
+        // Poll audio while a song is queued: 10 Hz on Now Playing (synced lyrics), 4 Hz elsewhere, 1 Hz while
+        // paused so a load error, a missing audio device or a seek while paused still shows.
         if self.queue.current().is_some() {
-            subs.push(iced::time::every(Duration::from_millis(50)).map(Message::Tick));
+            let ms = if !self.audio.is_playing() {
+                1000
+            } else if self.route == Route::NowPlaying {
+                100
+            } else {
+                250
+            };
+            subs.push(iced::time::every(Duration::from_millis(ms)).map(Message::Tick));
         }
         if self.animating() {
             subs.push(window::frames().map(Message::Frame));

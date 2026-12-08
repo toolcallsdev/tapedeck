@@ -136,6 +136,8 @@ class Visitor:
 class YTM:
     """One shared instance in the server: a lock keeps requests paced, and small TTL caches keep the UI fast."""
 
+    _cache_lock = threading.Lock()  # replaced per instance in __init__; covers instances made without it (tests)
+
     def __init__(self, gap: float = 1.0):
         self.api = YTMusic(proxies=config.proxies())
         self.gap = gap

@@ -162,6 +162,7 @@ async function checkSetup() {
   $("#password").autocomplete = SETUP ? "new-password" : "current-password";
   for (const el of document.querySelectorAll("#login .setup-only")) el.hidden = !SETUP;
   $("#password2").required = SETUP;
+  $("#setup-code").required = SETUP;
 }
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -170,7 +171,8 @@ $("#login-form").addEventListener("submit", async (e) => {
     const res = await fetch(SETUP ? "/api/setup" : "/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: $("#username").value.trim(), password: $("#password").value }),
+      body: JSON.stringify({ username: $("#username").value.trim(), password: $("#password").value,
+                             ...(SETUP ? { code: $("#setup-code").value.trim() } : {}) }),
     });
     const data = await res.json().catch(() => ({}));
     if (SETUP && res.status === 409) checkSetup();  // someone already made the login: show the sign-in card
@@ -178,6 +180,7 @@ $("#login-form").addEventListener("submit", async (e) => {
     TOKEN = data.token;
     $("#password").value = "";
     $("#password2").value = "";
+    $("#setup-code").value = "";
     localStorage.setItem("tapedeck.token", TOKEN);
     start();
   } catch (err) {

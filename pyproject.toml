@@ -1,6 +1,6 @@
 [project]
 name = "tapedeck"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-hosted music backend: search YouTube Music and Spotify, stream, download into Navidrome. No Google or Spotify account. Web UI, HTTP API and MCP server."
 readme = "README.md"
 license = "GPL-3.0-or-later"

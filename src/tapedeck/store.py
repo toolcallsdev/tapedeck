@@ -250,6 +250,10 @@ class Store:
             self.db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, account, hash_password(password), time.time()))
             self.db.execute("DELETE FROM sessions WHERE account=?", (account,))
 
+    def has_username(self, username: str) -> bool:
+        return self.db.execute("SELECT 1 FROM logins WHERE username=?",
+                               ((username or "").strip().lower(),)).fetchone() is not None
+
     def login_for(self, account: str) -> str | None:
         row = self.db.execute("SELECT username FROM logins WHERE account=?", (account,)).fetchone()
         return row[0] if row else None

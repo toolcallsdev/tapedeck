@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -197,14 +198,17 @@ def _note_remote(scope) -> None:
 
 def client_ip(request: Request) -> str:
     """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
-    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback."""
+    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback, and only on a
+    server set up behind Serve (TAPEDECK_BEHIND_TAILSCALE_SERVE=1, which the Mac app writes): anywhere else any
+    local process or same-host proxy could send those headers with a fresh address and never reach the limit."""
     peer = request.client.host if request.client else "?"
     hd = request.headers
     # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
     # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
     via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
     fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
-    if not (peer in LOOPBACK and via_tailscale and fwd):
+    behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE", "").strip().lower() in ("1", "true", "yes")
+    if not (behind_serve and peer in LOOPBACK and via_tailscale and fwd):
         return peer
     # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
     with contextlib.suppress(ValueError):
@@ -515,16 +519,28 @@ _login_lock = threading.Lock()
 
 
 LOGIN_TABLE_MAX = 10_000
+# Wrong passwords per username: 10 per 15 minutes from any address, then that username waits. It doesn't depend on
+# the client address, so rotating addresses (or a proxy that hides them) can't keep guessing one account.
+ACCOUNT_WINDOW, ACCOUNT_MAX_FAILS = 900.0, 10
+# Real usernames and made-up ones are kept apart with the same limit and the same reply: a flood of made-up names can
+# only push out other made-up names (the real table holds at most one row per account), and a guesser can't tell
+# which names exist from when the 429 comes.
+_account_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+_unknown_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+
+
+def _recent(table: "OrderedDict[str, list[float]]", key: str, now: float, window: float) -> list[float]:
+    fails = [t for t in table.get(key, []) if now - t < window]
+    table[key] = fails
+    table.move_to_end(key)
+    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen keys.
+    while len(table) > LOGIN_TABLE_MAX:
+        table.popitem(last=False)
+    return fails
 
 
 def _recent_fails(ip: str, now: float) -> list[float]:
-    fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
-    _login_fails[ip] = fails
-    _login_fails.move_to_end(ip)
-    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen addresses.
-    while len(_login_fails) > LOGIN_TABLE_MAX:
-        _login_fails.popitem(last=False)
-    return fails
+    return _recent(_login_fails, ip, now, LOGIN_WINDOW)
 
 
 async def r_login(request):
@@ -536,18 +552,27 @@ async def r_login(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
+    store = Store()
+    account = username.strip().lower()[:64]
+    names = _account_fails if store.has_username(username) else _unknown_fails
     with _login_lock:
-        fails = _recent_fails(ip, time.time())
+        now = time.time()
+        fails = _recent_fails(ip, now)
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        slot = time.time()
+        tries = _recent(names, account, now, ACCOUNT_WINDOW)
+        if len(tries) >= ACCOUNT_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
+        slot = now
         fails.append(slot)
-    store = Store()
+        tries.append(slot)
     name = await run_in_threadpool(store.check_login, username, password)  # scrypt: off the event loop
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
-    with _login_lock, contextlib.suppress(ValueError):
-        _login_fails.get(ip, []).remove(slot)
+    with _login_lock:
+        for table, key in ((_login_fails, ip), (names, account)):
+            with contextlib.suppress(ValueError):
+                table.get(key, []).remove(slot)
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 
@@ -559,9 +584,10 @@ def r_remote(request):
     return ok({"last": _remote})
 
 
-# First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
-# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, only until the owner has a
-# login, and only to a browser on the home network or tailnet, so a port opened to the internet can't be claimed.
+# First run: a fresh Docker install has no owner login and no shell, so a browser creates it. Only a server started
+# with TAPEDECK_SETUP=open offers this, only until the owner has a login, only to a browser on the home network or
+# tailnet, and only with the one-time code the server prints in its log at start. The code is what stops a stranger
+# behind a reverse proxy (every visitor looks local there): only someone who can read the server's log has it.
 _setup_lock = threading.Lock()
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT range); not "private" to Python
 
@@ -582,6 +608,50 @@ def _setup_needed(store: Store) -> bool:
     return os.environ.get("TAPEDECK_SETUP") == "open" and store.login_for(OWNER) is None
 
 
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I: it's read from a log and typed by hand
+
+
+def _code_path() -> Path:
+    return config.data_dir() / "setup-code"
+
+
+def _norm_code(code: str) -> str:
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def setup_code() -> str | None:
+    """The one-time first-run code (XXXX-XXXX-XXXX, ~60 bits), kept in <data>/setup-code (mode 600) until the owner
+    login exists. None, and any old file removed, when setup is closed."""
+    path = _code_path()
+    with _setup_lock:
+        if not _setup_needed(Store()):
+            path.unlink(missing_ok=True)
+            return None
+        with contextlib.suppress(OSError):
+            old = path.read_text().strip()
+            if len(_norm_code(old)) == 12:
+                return old
+        raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
+        code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
+        try:
+            path.unlink(missing_ok=True)  # an empty or damaged file: replace it
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(code + "\n")
+        except OSError as e:  # read-only data folder, a folder in the way: start anyway, setup stays closed
+            print(f"First-run setup code could not be saved ({e}); fix {path} and restart", file=sys.stderr, flush=True)
+            return None
+        return code
+
+
+def announce_setup_code() -> str | None:
+    """At start: print the code where the owner will look (the container log), every start until it is used."""
+    code = setup_code()
+    if code:
+        print(f"First-run setup code: {code}  (enter it on the Create login page)", file=sys.stderr, flush=True)
+    return code
+
+
 def r_setup_needed(request):
     return ok({"needed": _from_home_network(request) and _setup_needed(Store())})
 
@@ -594,19 +664,40 @@ async def r_setup(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     if not _from_home_network(request):
         return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
+    # No lockout on wrong codes: behind a proxy every visitor shares one address, so a limit would let a stranger lock
+    # the owner out. The code has ~60 random bits and a wrong one costs no scrypt, so guessing it online is hopeless.
+    given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
+
+    def code_ok() -> bool:
+        try:
+            expected = _norm_code(_code_path().read_text())
+        except OSError:
+            expected = ""
+        return bool(expected and given and hmac.compare_digest(given.encode(), expected.encode()))
 
     def claim():
+        if os.environ.get("TAPEDECK_SETUP") != "open":
+            return "closed"
+        if not code_ok():  # checked first: a flood of wrong codes opens no database and never waits on the lock
+            return "bad code" if Store().login_for(OWNER) is None else "closed"
         store = Store()
         with _setup_lock:  # check and set together, so two first visitors can't both win
             if not _setup_needed(store):
-                return None
+                return "closed"
+            if not code_ok():  # the first claim may have used it a moment ago
+                return "bad code"
             store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
+            with contextlib.suppress(OSError):  # one use only; a file that won't go is removed at the next start
+                _code_path().unlink(missing_ok=True)
         return store.new_session(OWNER)
 
-    token = await run_in_threadpool(claim)  # scrypt: off the event loop
-    if not token:
+    result = await run_in_threadpool(claim)  # scrypt: off the event loop
+    if result == "closed":
         return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
-    return ok({"token": token, "account": OWNER, "username": username.strip().lower()})
+    if result == "bad code":
+        return JSONResponse({"error": "wrong setup code. Find it in the Tapedeck log (it says \"First-run setup "
+                                      "code\"); if it isn't there, restart Tapedeck"}, 403)
+    return ok({"token": result, "account": OWNER, "username": username.strip().lower()})
 
 
 def r_logout(request):
@@ -1017,5 +1108,6 @@ def _quiet(fn):
 def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     import uvicorn
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
+    announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning")

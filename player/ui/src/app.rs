@@ -4648,8 +4648,11 @@ mod tests {
             let _ = app.update(Message::Go(Route::Library));
             let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r0", "c")])));
             let list = app.pl_sync.list.0;
+            app.list_view.0 = 120.0;
             let r = Err("server said 500".into());
             let _ = app.update(if remove { Message::RemovedFromPlaylist(r) } else { Message::Renamed(r) });
+            // Entering a page scrolls it to the top: the Library the user moved to is left alone.
+            assert_eq!(app.list_view.0, 120.0, "Library is not re-entered (remove: {remove})");
             assert!(matches!(app.library, Load::Ready(_)), "Library is not reloaded (remove: {remove})");
             assert_eq!(app.route, Route::Library);
             assert!(app.pl_sync.list.0 > list && PlSync::busy(app.pl_sync.list), "the list reloads (remove: {remove})");

@@ -511,7 +511,11 @@ LOGIN_TABLE_MAX = 10_000
 # Wrong passwords per username: 10 per 15 minutes from any address, then that username waits. It doesn't depend on
 # the client address, so rotating addresses (or a proxy that hides them) can't keep guessing one account.
 ACCOUNT_WINDOW, ACCOUNT_MAX_FAILS = 900.0, 10
+# Real usernames and made-up ones are kept apart with the same limit and the same reply: a flood of made-up names can
+# only push out other made-up names (the real table holds at most one row per account), and a guesser can't tell
+# which names exist from when the 429 comes.
 _account_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+_unknown_fails: "OrderedDict[str, list[float]]" = OrderedDict()
 
 
 def _recent(table: "OrderedDict[str, list[float]]", key: str, now: float, window: float) -> list[float]:
@@ -538,15 +542,14 @@ async def r_login(request):
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
     store = Store()
-    # Only real usernames are counted: made-up ones have nothing to protect, and can't fill the table and push a real
-    # one's count out. The reply and the scrypt cost are the same either way, so this tells a guesser nothing.
-    account = username.strip().lower() if store.has_username(username) else None
+    account = username.strip().lower()[:64]
+    names = _account_fails if store.has_username(username) else _unknown_fails
     with _login_lock:
         now = time.time()
         fails = _recent_fails(ip, now)
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        tries = _recent(_account_fails, account, now, ACCOUNT_WINDOW) if account else []
+        tries = _recent(names, account, now, ACCOUNT_WINDOW)
         if len(tries) >= ACCOUNT_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
         slot = now
@@ -556,9 +559,9 @@ async def r_login(request):
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
     with _login_lock:
-        for table, key in ((_login_fails, ip), (_account_fails, account)):
+        for table, key in ((_login_fails, ip), (names, account)):
             with contextlib.suppress(ValueError):
-                table.get(key, []).remove(slot)  # account None: .get gives [] and nothing is removed
+                table.get(key, []).remove(slot)
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 
@@ -619,10 +622,14 @@ def setup_code() -> str | None:
                 return old
         raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
         code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
-        path.unlink(missing_ok=True)  # an empty or damaged file: replace it
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(code + "\n")
+        try:
+            path.unlink(missing_ok=True)  # an empty or damaged file: replace it
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(code + "\n")
+        except OSError as e:  # read-only data folder, a folder in the way: start anyway, setup stays closed
+            print(f"First-run setup code could not be saved ({e}); fix {path} and restart", file=sys.stderr, flush=True)
+            return None
         return code
 
 
@@ -650,19 +657,27 @@ async def r_setup(request):
     # the owner out. The code has ~60 random bits and a wrong one costs no scrypt, so guessing it online is hopeless.
     given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
 
+    def code_ok() -> bool:
+        try:
+            expected = _norm_code(_code_path().read_text())
+        except OSError:
+            expected = ""
+        return bool(expected and given and hmac.compare_digest(given.encode(), expected.encode()))
+
     def claim():
+        if os.environ.get("TAPEDECK_SETUP") != "open":
+            return "closed"
+        if not code_ok():  # checked first: a flood of wrong codes opens no database and never waits on the lock
+            return "bad code" if Store().login_for(OWNER) is None else "closed"
         store = Store()
         with _setup_lock:  # check and set together, so two first visitors can't both win
             if not _setup_needed(store):
                 return "closed"
-            try:
-                expected = _norm_code(_code_path().read_text())
-            except OSError:
-                expected = ""
-            if not (expected and given and hmac.compare_digest(given.encode(), expected.encode())):
+            if not code_ok():  # the first claim may have used it a moment ago
                 return "bad code"
             store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
-            _code_path().unlink(missing_ok=True)  # one use only
+            with contextlib.suppress(OSError):  # one use only; a file that won't go is removed at the next start
+                _code_path().unlink(missing_ok=True)
         return store.new_session(OWNER)
 
     result = await run_in_threadpool(claim)  # scrypt: off the event loop

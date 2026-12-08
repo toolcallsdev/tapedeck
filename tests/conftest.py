@@ -187,4 +187,5 @@ def _fresh_login_limits():
     from tapedeck import server
     server._login_fails.clear()
     server._account_fails.clear()
+    server._unknown_fails.clear()
     yield

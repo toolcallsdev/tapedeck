@@ -167,6 +167,24 @@ def test_no_code_is_made_once_the_owner_has_a_login(deck_env, monkeypatch, capsy
     assert "setup code" not in capsys.readouterr().err
 
 
+def test_without_a_code_file_setup_creates_nothing(client, monkeypatch):
+    from tapedeck import config
+    code = _open_setup(monkeypatch)
+    (config.data_dir() / "setup-code").unlink()  # removed by hand, or the server never started
+    assert _claim(client, code).status_code == 403
+    assert _claim(client, "").status_code == 403
+    assert client.get("/api/setup").json() == {"needed": True}
+
+
+def test_an_unwritable_code_file_does_not_stop_the_server(deck_env, monkeypatch, capsys):
+    from tapedeck import config
+    from tapedeck.server import announce_setup_code
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    (config.data_dir() / "setup-code").mkdir()  # a folder in the way
+    assert announce_setup_code() is None
+    assert "could not be saved" in capsys.readouterr().err
+
+
 def test_setup_stays_closed_when_the_owner_already_has_a_login(client, monkeypatch):
     from tapedeck.store import Store
     Store().set_login("owner", "boss", "secret123")

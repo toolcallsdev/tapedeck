@@ -23,6 +23,7 @@ def make(deck_env, monkeypatch):
     server.forget_remote()
     server._login_fails.clear()
     server._account_fails.clear()
+    server._unknown_fails.clear()
     # The Mac app writes this for every server it installs, so Tailscale Serve's forwarded address is used.
     monkeypatch.setenv("TAPEDECK_BEHIND_TAILSCALE_SERVE", "1")
     made = []
@@ -180,3 +181,16 @@ def test_made_up_usernames_cannot_push_a_real_one_out_of_the_limit(make, monkeyp
     assert set(server._account_fails) == {"boss"}
     r = make("192.168.4.1").post("/api/login", json={"username": "boss", "password": "secret123"})
     assert r.status_code == 429, "the real username is still limited"
+
+
+def test_a_made_up_username_is_limited_the_same_way(make):
+    """Otherwise the first 429 would tell a guesser which usernames exist."""
+    from tapedeck.store import Store
+    Store().set_login("owner", "boss", "secret123")
+    replies = {}
+    for name in ("boss", "nobody-here"):
+        for i in range(server.ACCOUNT_MAX_FAILS):
+            assert make(f"192.168.5.{i}").post("/api/login", json={"username": name, "password": "x"}).status_code == 401
+        r = make("192.168.6.1").post("/api/login", json={"username": name, "password": "x"})
+        replies[name] = (r.status_code, r.json())
+    assert replies["boss"] == replies["nobody-here"] and replies["boss"][0] == 429

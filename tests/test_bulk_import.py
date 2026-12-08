@@ -574,11 +574,9 @@ def test_finished_import_workers_are_let_go(ytm):
     done = threading.Thread(target=lambda: None)
     done.start()
     done.join()
-    service._imports.append(done)
-    store = Store(account="owner")
-    iid = store.start_import("spotify", [], [{"title": "Panama", "artists": ["Van Halen"]}], [])
-    service._start_bulk(iid, "owner", ytm)
-    assert done not in service._imports
+    service._imports.append(("owner", done))
+    service.Deck("owner").import_library(exports.Export.from_files(spotify_files()))
+    assert done not in [t for _, t in service._imports]
     service.wait_imports()
 
 
@@ -681,11 +679,11 @@ def test_a_playlist_link_import_lets_finished_workers_go_too(ytm, monkeypatch):
     done = threading.Thread(target=lambda: None)
     done.start()
     done.join()
-    service._imports.append(done)
+    service._imports.append(("owner", done))
     monkeypatch.setattr(ytm, "playlist_tracks", lambda pid, limit=100: (
         {"title": "Gym"}, [Track(title="Lift", artists=["X"], video_id="lllllllllll")]), raising=False)
     service.Deck("owner").import_playlist("https://music.youtube.com/playlist?list=PLgym")
-    assert done not in service._imports
+    assert done not in [t for _, t in service._imports]
     service.wait_imports()
 
 
@@ -732,3 +730,13 @@ def test_the_youtube_music_cache_survives_many_threads_past_its_size_limit():
     for t in threads:
         t.join()
     assert errors == [], errors[:1]
+
+
+def test_a_restart_fails_link_imports_but_leaves_resumable_library_imports_importing(deck_env, tmp_path):
+    """main fails every playlist left "importing" at start; a library import's playlists resume instead."""
+    s = Store(tmp_path / "t.db")
+    link = s.create_playlist("From a link", source="spotify", source_url="https://x", state="importing")
+    iid = s.start_import("spotify", [("k", "From an export", [{"title": "a", "artists": ["x"]}])], [], [])
+    lib_pid = s.pending_items(iid, 1)[0]["target"]
+    assert s.fail_importing_playlists() == 1
+    assert (s.playlist_meta(link)["state"], s.playlist_meta(lib_pid)["state"]) == ("failed", "importing")

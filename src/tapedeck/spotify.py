@@ -5,7 +5,7 @@ import re
 import requests
 
 from . import config
-from .models import Track
+from .models import Track, Unreachable
 
 LINK = re.compile(r"(?:open\.spotify\.com/(?:intl-[\w-]+/)?|spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})")
 NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL)
@@ -35,6 +35,7 @@ def parse_embed(html: str) -> tuple[str, list[Track], bool]:
 
 NOT_SHARED = ("Spotify won't show this playlist: it's private or it was deleted. In Spotify, open the playlist, "
               "select ⋯ then Make public, and paste the link again.")
+DOWN = "Spotify didn't answer. Try again in a moment."
 
 
 def _parse(html: str) -> tuple[str, list[Track], bool]:
@@ -44,8 +45,11 @@ def _parse(html: str) -> tuple[str, list[Track], bool]:
     except (AttributeError, KeyError, TypeError, json.JSONDecodeError) as e:
         raise ValueError("Spotify embed page has no track data; the page format may have changed") from e
     # A private or deleted playlist gets Spotify's own error page: a `status` and no `state` (probe 2026-12-08).
-    if "state" not in props and "status" in props:
-        raise ValueError(NOT_SHARED)
+    # Any other status on that page (a 500, a 429) is Spotify having trouble, not the playlist's settings.
+    if "state" not in props:
+        if props.get("status") in (None, 403, 404):
+            raise ValueError(NOT_SHARED)
+        raise Unreachable(DOWN)
     try:
         entity = props["state"]["data"]["entity"]
     except (AttributeError, KeyError, TypeError, json.JSONDecodeError) as e:

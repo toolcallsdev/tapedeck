@@ -7,7 +7,9 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import base64
 import contextlib
+import hashlib
 import hmac
+import http.cookiejar
 import json
 import logging
 import os
@@ -19,15 +21,19 @@ from collections import OrderedDict
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, QueryParams
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, config, exports, service, spotify, stream
+from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
 
@@ -36,9 +42,93 @@ logger = logging.getLogger("tapedeck")
 WEB = Path(__file__).parent / "web"
 COVER_HOSTS = re.compile(r"^https://(lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|yt3\.ggpht\.com|"
                          r"i\.ytimg\.com|i\d?\.ytimg\.com|image-cdn-[a-z0-9-]+\.spotifycdn\.com|i\.scdn\.co)/")
-_covers: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()
+_covers: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
 _covers_lock = threading.Lock()
+_covers_inflight: dict[str, threading.Event] = {}
 COVER_MAX_BYTES = 5 * 1024 * 1024
+_HTTP: requests.Session | None = None
+_HTTP_LOCK = threading.Lock()
+_ORIG_REQUESTS_GET = requests.get
+
+
+def _http_get(url: str, **kwargs):
+    """Use the pooled Session in production; honor monkeypatched requests.get in tests."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _http_session().get(url, **kwargs)
+
+
+class _YtDlpErrorMiddleware:
+    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            if _is_ytdlp_error(exc):
+                resp = _upstream(Request(scope, receive), exc)
+                await resp(scope, receive, send)
+                return
+            raise
+
+
+def _is_ytdlp_error(exc: BaseException) -> bool:
+    """yt-dlp's DownloadError/ExtractorError or a subclass (GeoRestrictedError, UnsupportedError, ...), checked by
+    class name so yt_dlp itself is never imported just to answer an error."""
+    return any(c.__name__ in ("DownloadError", "ExtractorError") and c.__module__.startswith("yt_dlp")
+               for c in type(exc).__mro__)
+
+
+def _http_session() -> requests.Session:
+    global _HTTP
+    if _HTTP is None:
+        with _HTTP_LOCK:
+            if _HTTP is None:
+                s = requests.Session()
+                # Shared by every user and CDN: never keep or replay a cookie (tapedeck stays anonymous upstream).
+                s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                _HTTP = s
+    return _HTTP
+
+
+class _CachedStaticFiles(StaticFiles):
+    """Long-lived immutable cache for fonts/icons, short cache for JS/CSS, no-cache for HTML/SW."""
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            p = path.lower()
+            if p.endswith((".woff2", ".png", ".ico", ".jpg", ".webp")):
+                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif p in ("", ".", "index.html", "sw.js", "manifest.webmanifest") or p.endswith(".html"):
+                resp.headers["Cache-Control"] = "no-cache"
+            elif p.endswith((".js", ".css")):
+                # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+class _SelectiveGZip:
+    """Compress JSON/HTML/CSS/JS while leaving /api/stream/* untouched so audio streams aren't buffered."""
+
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=500)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
 
 
 def tokens() -> dict[str, str]:
@@ -410,7 +500,7 @@ def r_stream(request):
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-"}
     up = None
     for attempt in (0, 1):
-        up = requests.get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
         if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True)
@@ -430,7 +520,7 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from up.iter_content(64 * 1024)
+            yield from up.iter_content(128 * 1024)
         finally:
             up.close()
 
@@ -438,8 +528,70 @@ def r_stream(request):
 
 
 def _fetch_cover(u: str):
-    return requests.get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
-                        allow_redirects=False, stream=True)
+    return _http_get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
+                     allow_redirects=False, stream=True)
+
+
+def _cover_disk_path(u: str) -> Path:
+    d = config.data_dir() / "covers"
+    h = hashlib.sha256(u.encode()).hexdigest()[:32]
+    return d / h
+
+
+def _cover_disk_read(u: str) -> tuple[bytes, str, str] | None:
+    p = _cover_disk_path(u)
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        ctype = "image/jpeg"
+    elif raw[:4] == b"\x89PNG":
+        ctype = "image/png"
+    else:
+        return None
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    return raw, ctype, etag
+
+
+def _cover_disk_write(u: str, data: bytes) -> None:
+    try:
+        p = _cover_disk_path(u)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(p)
+    except OSError:
+        return
+    global _cover_disk_writes
+    _cover_disk_writes += 1
+    if _cover_disk_writes % 50 == 0:
+        _cover_disk_prune(p.parent)
+
+
+COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
+_cover_disk_writes = 0
+
+
+def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
+    """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return 0
+    stamped = []
+    for f in entries:
+        if f.suffix == ".tmp":
+            continue  # another worker is still writing it
+        with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
+            stamped.append((f.stat().st_mtime, f))
+    files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
+    gone = 0
+    for f in files[: max(0, len(files) - keep)]:
+        with contextlib.suppress(OSError):
+            f.unlink()
+            gone += 1
+    return gone
 
 
 def r_cover(request):
@@ -452,29 +604,60 @@ def r_cover(request):
     u = u.replace("/vi_webp/", "/vi/").replace(".webp", ".jpg")
     if re.match(r"^https://i\d?\.ytimg\.com/vi/[^/?#]+/[^/?#.]+$", u):
         u += ".jpg"  # feed thumbnails sometimes come as ".../hq720" with no extension; YouTube 404s those
-    with _covers_lock:
-        hit = _covers.get(u)
-        if hit:
-            _covers.move_to_end(u)
-    if hit:
-        data, ctype = hit
-    else:
-        r = _fetch_cover(u)
-        ctype = r.headers.get("content-type", "").split(";")[0]
-        if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
-            r.close()
-            return ok({"error": f"cover unavailable ({r.status_code} {ctype})"}, 502)
-        data = b""
-        for chunk in r.iter_content(64 * 1024):
-            data += chunk
-            if len(data) > COVER_MAX_BYTES:
-                r.close()
-                return ok({"error": "cover too large"}, 502)
+    hit = None
+    wait_ev = None
+    owner = False
+    while True:
         with _covers_lock:
-            _covers[u] = (data, ctype)
-            while len(_covers) > 400:
-                _covers.popitem(last=False)
-    return Response(data, media_type=ctype, headers={"Cache-Control": "private, max-age=86400"})
+            hit = _covers.get(u)
+            if hit:
+                _covers.move_to_end(u)
+                break
+            wait_ev = _covers_inflight.get(u)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _covers_inflight[u] = wait_ev
+                owner = True
+                break
+        wait_ev.wait(timeout=16)
+        wait_ev = None
+    if hit:
+        data, ctype, etag = hit
+    else:
+        try:
+            disk_hit = _cover_disk_read(u)
+            if disk_hit:
+                data, ctype, etag = disk_hit
+            else:
+                r = _fetch_cover(u)
+                try:
+                    ctype = r.headers.get("content-type", "").split(";")[0]
+                    if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
+                        return ok({"error": f"cover unavailable ({r.status_code} {ctype})"}, 502)
+                    buf = bytearray()
+                    for chunk in r.iter_content(64 * 1024):
+                        buf.extend(chunk)
+                        if len(buf) > COVER_MAX_BYTES:
+                            return ok({"error": "cover too large"}, 502)
+                    data = bytes(buf)
+                finally:
+                    r.close()
+                etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+                _cover_disk_write(u, data)
+            with _covers_lock:
+                _covers[u] = (data, ctype, etag)
+                while len(_covers) > 400:
+                    _covers.popitem(last=False)
+        finally:
+            if owner:
+                with _covers_lock:
+                    ev = _covers_inflight.pop(u, None)
+                if ev:
+                    ev.set()
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"})
+    return Response(data, media_type=ctype,
+                    headers={"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"})
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -501,6 +684,8 @@ def _blocked(request, exc):
 
 
 def _internal(request, exc):
+    if _is_ytdlp_error(exc):
+        return _upstream(request, exc)
     logger.exception("internal error", exc_info=exc)
     return JSONResponse({"error": "internal error"}, 500)
 
@@ -515,6 +700,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports()  # a library import the last run left half done carries on
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
@@ -566,14 +752,14 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/cover", r_cover, methods=get),
         *mcp_app.routes,
     ]
-    import yt_dlp
-    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={
+    app = Starlette(routes=routes, lifespan=lifespan,
+                    middleware=[Middleware(_YtDlpErrorMiddleware)],
+                    exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
-        requests.RequestException: _upstream, yt_dlp.utils.DownloadError: _upstream,
-        yt_dlp.utils.ExtractorError: _upstream})
-    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
-    return Auth(app, toks)
+        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        requests.RequestException: _upstream})
+    app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
+    return Auth(_SelectiveGZip(app), toks)
 
 
 def _quiet(fn):

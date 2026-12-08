@@ -9,13 +9,11 @@ import shlex
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from concurrent.futures import ThreadPoolExecutor
-
 import requests
-from ytmusicapi.exceptions import YTMusicError
 
 from . import bulk, config, exports, importer, navidrome, outside, spotify, stream
 from .genius import _song_key, build
@@ -137,7 +135,10 @@ def _report_loop():
         try:
             if not shared_visitor().report_play(vid):
                 logger.info("YouTube Music gave no play report URL for %s", vid)
-        except (requests.RequestException, YTMusicError, OSError, KeyError, ValueError, TypeError) as e:
+        except Exception as e:
+            if not (isinstance(e, (requests.RequestException, OSError, KeyError, ValueError, TypeError))
+                    or type(e).__module__.startswith("ytmusicapi")):
+                raise
             # one line, no traceback: bot checks on a VPN exit fail many reports in a row
             logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__, e)
         finally:
@@ -476,17 +477,41 @@ def _ensure_worker() -> None:
 
 
 # ---- the facade -----------------------------------------------------------------------------
-_imports: list[threading.Thread] = []
+_imports: list[tuple[str, threading.Thread]] = []  # (account, thread) of every import still running
 _imports_lock = threading.Lock()
+IMPORTS_MAX = 3  # imports running at once on this server, all accounts together; each runs 6 matching threads
+ONE_IMPORT = "A playlist is still importing. Wait for it to finish, then paste the next link."
+BUSY = "Tapedeck is importing other playlists right now. Try again in a minute."
+
+
+def _check_import_room(account: str) -> None:
+    """Raise Conflict (409) when `account` already has an import running or the server is at IMPORTS_MAX.
+    Call with `_imports_lock` held. Finished imports are dropped from the list here."""
+    _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+    if any(a == account for a, _ in _imports):
+        raise Conflict(ONE_IMPORT)
+    if len(_imports) >= IMPORTS_MAX:
+        raise Conflict(BUSY)
 
 
 def wait_imports(timeout: float = 30) -> None:
     """Block until every playlist import started so far has finished (tests, and a clean shutdown)."""
     with _imports_lock:
-        running = list(_imports)
-        _imports.clear()
+        running = [t for _, t in _imports]
     for t in running:
         t.join(timeout)
+    with _imports_lock:
+        _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+
+
+def fail_interrupted_imports() -> int:
+    """At server start: an import the previous process was running will never finish. Mark it failed (the app
+    offers Retry, which imports the same link again)."""
+    s = Store()
+    try:
+        return s.fail_importing_playlists()
+    finally:
+        s.close()
 
 
 def _forget_feeds(account: str) -> None:
@@ -499,35 +524,29 @@ def _forget_feeds(account: str) -> None:
         _feeds.pop(cache_key, None)
 
 
-def _start_bulk(iid: int, account: str, ytm: YTM | None = None) -> None:
-    """Match import `iid` on a background thread (registered so tests and shutdown can wait for it)."""
+def _bulk_thread(iid: int, account: str, ytm: YTM | None = None) -> threading.Thread:
+    """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`."""
     def run():
         bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached,
                  cached=lambda store, t: store.xmatch_get(match_key(t))[0])
         _forget_feeds(account)  # imported likes and artists show in the next feed
 
-    _start_import_thread(run, f"bulk-import-{iid}")
-
-
-def _start_import_thread(run, name: str) -> None:
-    """Start an import worker, registered so tests and shutdown can wait for it. Finished ones are let go, so a
-    long-running server keeps only live workers."""
-    t = threading.Thread(target=run, name=name, daemon=True)
-    with _imports_lock:
-        _imports[:] = [x for x in _imports if x.is_alive()]
-        _imports.append(t)
-    t.start()
+    return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
 
 
 def resume_imports() -> int:
-    """At start: carry on with every library import a stopped server left half done."""
+    """At start: carry on with every library import a stopped server left half done. These are owed, so they don't
+    wait for room under IMPORTS_MAX (finished ones are let go when the next import is checked)."""
     try:
         todo = Store.unfinished_imports()
     except Exception:
         logger.exception("couldn't look for unfinished imports")
         return 0
     for iid, account in todo:
-        _start_bulk(iid, account)
+        t = _bulk_thread(iid, account)
+        with _imports_lock:
+            _imports.append((account, t))
+        t.start()
     return len(todo)
 
 
@@ -835,8 +854,11 @@ class Deck:
 
     def _serve(self, base: dict) -> dict:
         shelves = self.filter.feed(base["shelves"])
+        owned = self.log.owned()
+        liked = self.store.liked()
         for s in shelves:
-            s["items"] = self._catalog(s["items"])
+            items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
+            s["items"] = self.filter.catalog(items, owned, liked)
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
 
     def _library_rows(self) -> list[dict]:
@@ -917,24 +939,35 @@ class Deck:
         self._owner_only("playlists")
         if not isinstance(link, str) or not link.strip():
             raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
+        with _imports_lock:  # fail fast, before reading the link
+            _check_import_room(self.account)
         source, name, wanted, truncated = importer.read_link(link, self.ytm)
         if not wanted:
             raise ValueError("That playlist has no songs Tapedeck can read")
-        pid = self.store.create_playlist(_playlist_name(name), source=source, source_url=link.strip(), state="importing")
+        name = _playlist_name(name)
         account, ytm = self.account, self.ytm
 
         def run():  # fill() logs a failure and marks the playlist "failed" itself
             importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
 
-        _start_import_thread(run, f"import-{pid}")
+        with _imports_lock:  # check again: another import may have started while the link was read
+            _check_import_room(account)
+            pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
+            t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
+            _imports.append((account, t))
+            t.start()
         return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
                 "truncated": truncated}
 
+
     def check_import_free(self) -> None:
-        """Before an upload is read: people only, one import at a time."""
+        """Before an upload is read: people only, one import at a time per person (a playlist link or a library),
+        and room on the server."""
         self._owner_only("library imports")
         if self.store.importing():
             raise Conflict("An import is already running. Wait for it to finish, then try again.")
+        with _imports_lock:
+            _check_import_room(self.account)
 
     def import_library(self, export: "exports.Export") -> dict:
         """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
@@ -946,11 +979,15 @@ class Deck:
         likes = [t.to_dict() for t in lib.likes]
         if not (playlists or likes or lib.artists):
             raise ValueError("That export has no playlists, liked songs or artists Tapedeck can read")
-        try:
-            iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
-        except ImportRunning as e:  # two uploads at once: the second one stops here
-            raise Conflict(str(e)) from e
-        _start_bulk(iid, self.account, self.ytm)
+        with _imports_lock:  # check again and start under the lock: a link import may have started meanwhile
+            _check_import_room(self.account)
+            try:
+                iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
+            except ImportRunning as e:  # two uploads at once: the second one stops here
+                raise Conflict(str(e)) from e
+            t = _bulk_thread(iid, self.account, self.ytm)
+            _imports.append((self.account, t))
+            t.start()
         return self.store.import_summary(iid)
 
     def library_import(self) -> dict | None:

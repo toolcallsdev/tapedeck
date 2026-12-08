@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -548,9 +549,10 @@ def r_remote(request):
     return ok({"last": _remote})
 
 
-# First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
-# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, only until the owner has a
-# login, and only to a browser on the home network or tailnet, so a port opened to the internet can't be claimed.
+# First run: a fresh Docker install has no owner login and no shell, so a browser creates it. Only a server started
+# with TAPEDECK_SETUP=open offers this, only until the owner has a login, only to a browser on the home network or
+# tailnet, and only with the one-time code the server prints in its log at start. The code is what stops a stranger
+# behind a reverse proxy (every visitor looks local there): only someone who can read the server's log has it.
 _setup_lock = threading.Lock()
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT range); not "private" to Python
 
@@ -571,6 +573,46 @@ def _setup_needed(store: Store) -> bool:
     return os.environ.get("TAPEDECK_SETUP") == "open" and store.login_for(OWNER) is None
 
 
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I: it's read from a log and typed by hand
+
+
+def _code_path() -> Path:
+    return config.data_dir() / "setup-code"
+
+
+def _norm_code(code: str) -> str:
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def setup_code() -> str | None:
+    """The one-time first-run code (XXXX-XXXX-XXXX, ~60 bits), kept in <data>/setup-code (mode 600) until the owner
+    login exists. None, and any old file removed, when setup is closed."""
+    path = _code_path()
+    with _setup_lock:
+        if not _setup_needed(Store()):
+            path.unlink(missing_ok=True)
+            return None
+        with contextlib.suppress(OSError):
+            old = path.read_text().strip()
+            if len(_norm_code(old)) == 12:
+                return old
+        raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
+        code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
+        path.unlink(missing_ok=True)  # an empty or damaged file: replace it
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(code + "\n")
+        return code
+
+
+def announce_setup_code() -> str | None:
+    """At start: print the code where the owner will look (the container log), every start until it is used."""
+    code = setup_code()
+    if code:
+        print(f"First-run setup code: {code}  (enter it on the Create login page)", file=sys.stderr, flush=True)
+    return code
+
+
 def r_setup_needed(request):
     return ok({"needed": _from_home_network(request) and _setup_needed(Store())})
 
@@ -583,19 +625,44 @@ async def r_setup(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     if not _from_home_network(request):
         return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
+    given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
+    # Wrong codes share the sign-in limit, and a slot is taken BEFORE checking, so parallel guesses can't slip past.
+    ip = client_ip(request)
+    with _login_lock:
+        fails = _recent_fails(ip, time.time())
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong setup codes; try again in a few minutes"}, 429)
+        slot = time.time()
+        fails.append(slot)
 
     def claim():
         store = Store()
         with _setup_lock:  # check and set together, so two first visitors can't both win
             if not _setup_needed(store):
-                return None
+                return "closed"
+            try:
+                expected = _norm_code(_code_path().read_text())
+            except OSError:
+                expected = ""
+            if not (expected and given and hmac.compare_digest(given.encode(), expected.encode())):
+                return "bad code"
             store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
+            _code_path().unlink(missing_ok=True)  # one use only
         return store.new_session(OWNER)
 
-    token = await run_in_threadpool(claim)  # scrypt: off the event loop
-    if not token:
+    result = None
+    try:
+        result = await run_in_threadpool(claim)  # scrypt: off the event loop
+    finally:
+        if result != "bad code":  # only a wrong code counts against the address (a short password doesn't)
+            with _login_lock, contextlib.suppress(ValueError):
+                _login_fails.get(ip, []).remove(slot)
+    if result == "closed":
         return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
-    return ok({"token": token, "account": OWNER, "username": username.strip().lower()})
+    if result == "bad code":
+        return JSONResponse({"error": "wrong setup code. Find it in the Tapedeck log (it says \"First-run setup "
+                                      "code\"); if it isn't there, restart Tapedeck"}, 403)
+    return ok({"token": result, "account": OWNER, "username": username.strip().lower()})
 
 
 def r_logout(request):
@@ -962,5 +1029,6 @@ def _quiet(fn):
 def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     import uvicorn
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
+    announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning")

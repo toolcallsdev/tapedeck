@@ -920,12 +920,16 @@ class Deck:
         return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
                 "truncated": truncated}
 
-    def import_library(self, export: "exports.Export") -> dict:
-        """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
-        work list, and match it in the background. The client polls `library_import` for progress."""
+    def check_import_free(self) -> None:
+        """Before an upload is read: people only, one import at a time."""
         self._owner_only("library imports")
         if self.store.importing():
             raise Conflict("An import is already running. Wait for it to finish, then try again.")
+
+    def import_library(self, export: "exports.Export") -> dict:
+        """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
+        work list, and match it in the background. The client polls `library_import` for progress."""
+        self.check_import_free()
         with export:  # every file is read here; the zips and temporary files close after
             lib = exports.read(export)
         playlists = [(p.key, _playlist_name(p.name), [t.to_dict() for t in p.songs]) for p in lib.playlists if p.songs]

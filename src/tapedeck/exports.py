@@ -28,7 +28,7 @@ MAX_TOTAL = 512 * 1024 * 1024   # everything read from one export, so a zip bomb
 MAX_ENTRIES = 200_000           # files listed across the export and the zips inside it
 MAX_DEPTH = 2                   # zips inside zips: Apple's export goes outer → Apple_Media_Services → Tracks.json.zip
 MAX_NESTED = 20                 # zips inside zips opened per export (Apple's: 2, or a few "Part N of M")
-NESTED_MAX = 2 * 1024 ** 3      # one zip inside a zip, copied out once to a temporary file
+NESTED_MAX = 2 * 1024 ** 3      # every zip inside a zip of one export together, copied out once to temporary files
 READ_SUFFIXES = (".json", ".csv", ".xml", ".txt")
 
 
@@ -144,16 +144,17 @@ class _Walk:
         self.temp = functools.partial(tempfile.SpooledTemporaryFile, max_size=32 * 1024 * 1024)
         self.entries = 0
         self.nested = 0
+        self.spooled = 0
 
     def spool(self, z: zipfile.ZipFile, info: zipfile.ZipInfo):
         """Copy a zip inside a zip out once (memory up to 32 MB, then a temporary file), so reading its files
-        doesn't decompress the outer entry again on every seek. Stops at NESTED_MAX whatever the entry claims."""
+        doesn't decompress the outer entry again on every seek. Stops once this export's copies pass NESTED_MAX,
+        whatever the entries claim."""
         f = self.stack.enter_context(self.temp())
-        copied = 0
         with z.open(info) as src:
             while chunk := src.read(1024 * 1024):
-                copied += len(chunk)
-                if copied > NESTED_MAX:
+                self.spooled += len(chunk)
+                if self.spooled > NESTED_MAX:
                     raise ValueError("A zip inside that export is too large")
                 f.write(chunk)
         f.seek(0)
@@ -171,7 +172,7 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
         name = _clean(prefix + info.filename)
         low = name.lower()
         if low.endswith(".zip"):  # Apple's export is a zip of zips
-            if depth >= MAX_DEPTH or info.file_size > NESTED_MAX:
+            if depth >= MAX_DEPTH or walk.spooled + info.file_size > NESTED_MAX:
                 continue
             walk.nested += 1
             if walk.nested > MAX_NESTED:

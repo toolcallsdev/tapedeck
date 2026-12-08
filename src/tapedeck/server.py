@@ -204,6 +204,7 @@ async def r_my_import(request):
         return ok(await _thread(lambda: deck(request).library_import()))
     d = deck(request)
     d._owner_only("library imports")  # before reading a large body
+    d.check_import_free()
     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if ctype == "application/json":
         raw = bytearray()

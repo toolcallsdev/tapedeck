@@ -330,3 +330,19 @@ def test_only_a_few_zips_inside_a_zip_are_opened(tmp_path, monkeypatch):
     (tmp_path / "many.zip").write_bytes(buf.getvalue())
     with pytest.raises(ValueError, match="too many zips"):
         exports.Export.from_path(tmp_path / "many.zip")
+
+
+def test_all_zips_inside_one_export_share_one_copy_budget(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as zi:
+        zi.writestr("x.json", b"{}" + b" " * 3000)
+    monkeypatch.setattr(exports, "NESTED_MAX", len(inner.getvalue()) * 2 + 10)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i in range(4):
+            z.writestr(f"part{i}.zip", inner.getvalue())
+    (tmp_path / "parts.zip").write_bytes(buf.getvalue())
+    names = exports.Export.from_path(tmp_path / "parts.zip").names()
+    assert names == ["part0.zip/x.json", "part1.zip/x.json"], "the third copy would pass the budget, so it is skipped"

@@ -34,6 +34,10 @@ def artist_key(name: str | None) -> str:
     return key(name)
 
 
+class ImportRunning(Exception):
+    """This account already has an import matching."""
+
+
 def _label(want: dict) -> str:
     """How a missed song or artist is listed: "Title — Artist", or the artist's name."""
     if "name" in want:
@@ -317,7 +321,12 @@ class Store:
         """playlists: (source key, name, songs). A playlist imported before from the same service and key is reused,
         so importing the same export again only adds what is new."""
         now = time.time()
+        if self.db.in_transaction:
+            self.db.commit()
+        self.db.execute("BEGIN IMMEDIATE")  # the running-import check and the insert can't interleave with another
         with self.db:
+            if self.db.execute("SELECT 1 FROM imports WHERE account=? AND state='matching'", (self.account,)).fetchone():
+                raise ImportRunning("An import is already running. Wait for it to finish, then try again.")
             cur = self.db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
                                   (self.account, service, "matching", now, now))
             iid = cur.lastrowid
@@ -408,8 +417,10 @@ class Store:
                                           (iid,)).fetchall():
                 missed = [_label(json.loads(r[0])) for r in self.db.execute(
                     "SELECT want FROM import_items WHERE import_id=? AND target=? AND state='miss' ORDER BY seq", (iid, pid))]
+                unsettled = self.db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
+                                            " state='pending'", (iid, pid)).fetchone()
                 self.db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
-                                ("ready" if state == "done" else "failed", json.dumps(missed) if missed else None, now,
+                                ("failed" if unsettled else "ready", json.dumps(missed) if missed else None, now,
                                  self.account, pid))
             self.db.execute("UPDATE imports SET state=?, error=?, updated=? WHERE id=?", (state, error, now, iid))
 

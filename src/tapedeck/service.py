@@ -22,7 +22,7 @@ from .genius import _song_key, build
 from .library import Log, download
 from .models import Track
 from .privacy import Filter, key
-from .store import OWNER, Store
+from .store import OWNER, ImportRunning, Store
 from .ytm import YTM, Visitor, _item, _track, cover_url
 
 logger = logging.getLogger("tapedeck")
@@ -936,7 +936,10 @@ class Deck:
         likes = [t.to_dict() for t in lib.likes]
         if not (playlists or likes or lib.artists):
             raise ValueError("That export has no playlists, liked songs or artists Tapedeck can read")
-        iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
+        try:
+            iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
+        except ImportRunning as e:  # two uploads at once: the second one stops here
+            raise Conflict(str(e)) from e
         _start_bulk(iid, self.account, self.ytm)
         return self.store.import_summary(iid)
 

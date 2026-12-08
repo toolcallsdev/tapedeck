@@ -323,10 +323,12 @@ impl Client {
         let req = self.http.post(self.url("api/my/import", &[]));
         let mut req = match upload {
             crate::export::Upload::Zip(bytes) => req.header(reqwest::header::CONTENT_TYPE, "application/zip").body(bytes),
-            crate::export::Upload::Files(files) => {
+            crate::export::Upload::Files { files, zips } => {
                 let map: serde_json::Map<String, serde_json::Value> =
                     files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
-                req.json(&json!({ "files": map }))
+                let zips: serde_json::Map<String, serde_json::Value> =
+                    zips.into_iter().map(|(k, v)| (k, serde_json::Value::String(crate::export::base64(&v)))).collect();
+                req.json(&json!({ "files": map, "zips": zips }))
             }
         };
         if let Some(t) = &self.token {

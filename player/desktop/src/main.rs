@@ -374,7 +374,7 @@ fn save_shot(path: &str, s: &window::Screenshot) {
         eprintln!("capture failed: bad buffer");
         return;
     };
-    let scale = s.scale_factor as f32;
+    let scale = s.scale_factor;
     let one_x = if scale > 1.01 {
         let hi = path.strip_suffix(".png").map_or_else(|| format!("{path}@2x.png"), |p| format!("{p}@2x.png"));
         match img.save(&hi) {

@@ -5,6 +5,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 (agents). /mcp always runs in agent scope, whichever token is used. Media players can't set headers, so
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
+import base64
 import contextlib
 import hmac
 import json
@@ -218,10 +219,16 @@ async def r_my_import(request):
             raise ValueError("body must be JSON") from e
         if not isinstance(data, dict):
             raise ValueError("body must be a JSON object")
-        files = data.get("files")
+        files, zips = data.get("files"), data.get("zips") or {}
         if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
             raise ValueError('files must be {"path": "text"}')
-        export = exports.Export.from_files({k: v.encode() for k, v in files.items()})
+        if not isinstance(zips, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in zips.items()):
+            raise ValueError('zips must be {"path": "base64"}')
+        try:
+            raw_zips = {k: base64.b64decode(v, validate=True) for k, v in zips.items()}
+        except ValueError as e:
+            raise ValueError("zips must be base64") from e
+        export = exports.Export.from_files({k: v.encode() for k, v in files.items()}, raw_zips)
         return ok(await _thread(lambda: d.import_library(export)), 201)
     tmp = config.data_dir() / "import-upload"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -503,6 +510,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     async def lifespan(app):
         service.reconcile_jobs()
         service.resume_imports()  # a library import the last run left half done carries on
+        for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
+            left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()

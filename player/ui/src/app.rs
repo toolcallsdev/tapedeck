@@ -290,10 +290,12 @@ pub enum Message {
     ImportChoose,
     /// A chosen or dropped export to read and send.
     ImportPath(std::path::PathBuf),
-    /// A file dropped on the window.
+    /// A file dropped on the window (one message per file).
     FileDropped(std::path::PathBuf),
-    ImportSent(Result<ImportJob, String>),
-    ImportLoaded(Result<Option<ImportJob>, String>),
+    /// The drop has settled: send everything dropped together as one import.
+    DropsSettled,
+    ImportSent(Result<Box<ImportJob>, String>),
+    ImportLoaded(Result<Option<Box<ImportJob>>, String>),
     ImportPoll(Instant),
     /// Open a web page in the browser (the desktop shell handles it).
     OpenLink(&'static str),
@@ -435,6 +437,9 @@ pub struct App {
     /// or why it failed (`true` = an error).
     pub(crate) import: Load<Option<ImportJob>>,
     pub(crate) import_note: Option<(bool, String)>,
+    /// Files dropped in one go, gathered until the drop settles; and a progress request in flight.
+    import_drops: Vec<std::path::PathBuf>,
+    import_polling: bool,
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
@@ -585,6 +590,8 @@ impl App {
             status: Load::Idle,
             import: Load::Idle,
             import_note: None,
+            import_drops: Vec::new(),
+            import_polling: false,
             checking: false,
             lyrics: None,
             lyric_line: (None, now),
@@ -653,9 +660,10 @@ impl App {
         (y.youtube == Some(false)).then(|| y.detail.clone().unwrap_or_default())
     }
 
-    fn load_import(&self) -> Task<Message> {
+    fn load_import(&mut self) -> Task<Message> {
+        self.import_polling = true;
         let c = self.client.clone();
-        Task::perform(async move { c.library_import().await.map_err(err) }, Message::ImportLoaded)
+        Task::perform(async move { c.library_import().await.map(|j| j.map(Box::new)).map_err(err) }, Message::ImportLoaded)
     }
 
     /// An import is matching on the server: the Import page polls it.
@@ -664,7 +672,7 @@ impl App {
     }
 
     /// Read a chosen export off the main thread (a zip can be hundreds of MB), then send it.
-    fn send_export(&mut self, path: std::path::PathBuf) -> Task<Message> {
+    fn send_export(&mut self, paths: Vec<std::path::PathBuf>) -> Task<Message> {
         if self.import_running() {
             self.import_note = Some((true, "An import is already running. Wait for it to finish.".to_owned()));
             return Task::none();
@@ -675,10 +683,10 @@ impl App {
             async move {
                 let (tx, rx) = iced::futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(tapedeck_core::export::read(&path));
+                    let _ = tx.send(tapedeck_core::export::read_many(&paths));
                 });
                 let upload = rx.await.map_err(|_| "Tapedeck stopped reading that file.".to_owned())??;
-                c.import_library(upload).await.map_err(err)
+                c.import_library(upload).await.map(Box::new).map_err(err)
             },
             Message::ImportSent,
         )
@@ -1095,6 +1103,9 @@ impl App {
                 self.load_jobs()
             }
             Route::Import => {
+                if matches!(self.import_note, Some((true, _))) {
+                    self.import_note = None; // an old error doesn't greet you on the way back
+                }
                 if !matches!(self.import, Load::Ready(_)) {
                     self.import = Load::Loading;
                 }
@@ -1753,16 +1764,25 @@ impl App {
                 Err(e) => Task::batch([self.toast(format!("Rule not removed: {e}")), self.enter(Route::Privacy)]),
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
-            Message::ImportPath(p) => self.send_export(p),
+            Message::ImportPath(p) => self.send_export(vec![p]),
             Message::FileDropped(p) => {
+                // Several files dropped together arrive one message each: gather them, then send one import.
+                self.import_drops.push(p);
+                if self.import_drops.len() > 1 {
+                    return Task::none();
+                }
+                Task::perform(sleep(Duration::from_millis(250)), |_| Message::DropsSettled)
+            }
+            Message::DropsSettled => {
                 // A drop anywhere is meant as an import: show the page and start.
+                let paths = std::mem::take(&mut self.import_drops);
                 let go = if self.route == Route::Import { Task::none() } else { self.go(Route::Import) };
-                Task::batch([go, self.send_export(p)])
+                Task::batch([go, self.send_export(paths)])
             }
             Message::ImportSent(r) => match r {
                 Ok(job) => {
                     self.import_note = None;
-                    self.import = Load::Ready(Some(job));
+                    self.import = Load::Ready(Some(*job));
                     Task::none()
                 }
                 Err(e) => {
@@ -1771,14 +1791,19 @@ impl App {
                 }
             },
             Message::ImportLoaded(r) => {
+                self.import_polling = false;
                 match r {
-                    Ok(j) => self.import = Load::Ready(j),
-                    // A failed poll keeps what is on screen; the next tick tries again.
-                    Err(_) if matches!(self.import, Load::Ready(_)) => {}
+                    Ok(j) => self.import = Load::Ready(j.map(|b| *b)),
+                    // A failed poll keeps what is on screen and the next tick tries again; signed out still signs out.
+                    Err(e) if matches!(self.import, Load::Ready(_)) => {
+                        let keep = self.import.clone();
+                        return self.failed_or_signed_out(e, move |a, _| a.import = keep);
+                    }
                     Err(e) => return self.failed_or_signed_out(e, |a, e| a.import = Load::Failed(e)),
                 }
                 Task::none()
             }
+            Message::ImportPoll(_) if self.import_polling => Task::none(), // the last answer hasn't come back yet
             Message::ImportPoll(_) => self.load_import(),
             Message::StatusLoaded(r) => match r {
                 Ok(s) => {
@@ -3572,5 +3597,30 @@ mod tests {
         // Header-to-header pitch measured in design/final/discover.png: 223 px after quick picks, 277 after a cover shelf.
         assert_eq!(shelf_height("genius-mix") + th::SECTION_GAP, 223.0);
         assert!((shelf_height("moment") + th::SECTION_GAP - 277.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn files_dropped_together_are_one_import_and_old_errors_clear() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FileDropped("/x/Playlist1.json".into()));
+        let _ = app.update(Message::FileDropped("/x/YourLibrary.json".into()));
+        assert_eq!(app.import_drops.len(), 2, "both files wait for the drop to settle");
+        let _ = app.update(Message::DropsSettled);
+        assert!(app.import_drops.is_empty());
+        assert_eq!(app.route, Route::Import);
+        assert_eq!(app.import_note, Some((false, "Reading your export…".to_owned())), "one import started");
+        app.import_note = Some((true, "That zip is larger than 1 GB.".to_owned()));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::Import));
+        assert_eq!(app.import_note, None);
+    }
+
+    #[test]
+    fn a_progress_poll_waits_for_the_last_answer() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        assert!(app.import_polling);
+        let _ = app.update(Message::ImportLoaded(Ok(None)));
+        assert!(!app.import_polling);
     }
 }

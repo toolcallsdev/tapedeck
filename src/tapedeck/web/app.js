@@ -735,7 +735,13 @@ const IMPORT_GUIDE = [
 ];
 // Files a browser picks out of an unpacked export folder: the library files, never play history or videos.
 const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activity|container activity|comments|live chats)/i;
-const wantedFile = (f) => /\.(json|csv|xml|txt)$/i.test(f.name) && f.size < 50 * 1024 * 1024 && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
+const wantedFile = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && f.size < 50 * 1024 * 1024 && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
+const base64 = async (f) => {  // a zip inside an unpacked export (Apple's Tracks.json.zip)
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
 const n = (x) => Number(x || 0).toLocaleString();
 
 async function sendExport(files) {
@@ -745,9 +751,13 @@ async function sendExport(files) {
   } else {
     const picked = files.filter(wantedFile);
     if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
-    const out = {};
-    for (const f of picked) out[f.webkitRelativePath || f.name] = await f.text();
-    res = await fetch("/api/my/import", { method: "POST", body: JSON.stringify({ files: out }), headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" } });
+    const out = {}, zips = {};
+    for (const f of picked) {
+      const path = f.webkitRelativePath || f.name;
+      if (/\.zip$/i.test(f.name)) zips[path] = await base64(f);
+      else out[path] = await f.text();
+    }
+    res = await fetch("/api/my/import", { method: "POST", body: JSON.stringify({ files: out, zips }), headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" } });
   }
   if (res.status === 401) { signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
@@ -827,13 +837,14 @@ async function importView(phone = false) {
     catch (err) { status.replaceChildren(h("p", { class: "error", text: err.message })); }
     zipIn.value = ""; dirIn.value = "";
   }
+  const here = () => live() && location.hash.startsWith("#/import");
   function show(job) {
-    if (!live()) return;
+    if (!here()) return;
     drop.hidden = job && job.state === "matching";
     status.replaceChildren(job ? importProgress(job) : "");
     if (job && job.state === "matching") importTimer = setTimeout(poll, 1500);
   }
-  async function poll() { try { show(await api("/api/my/import")); } catch { importTimer = setTimeout(poll, 5000); } }
+  async function poll() { try { show(await api("/api/my/import")); } catch { if (here() && TOKEN) importTimer = setTimeout(poll, 5000); } }
   const guide = h("div", { class: "imp-guide" }, IMPORT_GUIDE.map((g) => h("section", { class: phone ? "p-box pad" : "panel" },
     h(phone ? "h4" : "h2", {}, icon(g.ic), ` ${g.name}`),
     h("ol", {}, g.steps.map((t) => h("li", { text: t }))),

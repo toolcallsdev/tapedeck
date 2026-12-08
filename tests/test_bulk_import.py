@@ -346,3 +346,75 @@ def test_all_zips_inside_one_export_share_one_copy_budget(tmp_path, monkeypatch)
     (tmp_path / "parts.zip").write_bytes(buf.getvalue())
     names = exports.Export.from_path(tmp_path / "parts.zip").names()
     assert names == ["part0.zip/x.json", "part1.zip/x.json"], "the third copy would pass the budget, so it is skipped"
+
+
+# ---- review findings: rate limits, one stubborn song, two uploads at once, odd files -------------------------------
+def test_a_rate_limit_retries_and_is_not_cached_but_a_404_is_a_miss(ytm, monkeypatch):
+    from ytmusicapi.exceptions import YTMusicServerError
+    answers = [YTMusicServerError("Server returned HTTP 429: Too Many Requests.\n"),
+               YTMusicServerError("Server returned HTTP 404: Not Found.\n")]
+
+    def song(video_id):
+        raise LookupError(f"YouTube Music has no track with id {video_id}") from answers.pop(0)
+    monkeypatch.setattr(ytm, "song", song)
+    store = Store(account="owner")
+    iid = store.start_import("youtube", [("k", "Mix", [{"title": "", "video_id": "zzzzzzzzzzz"}])], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
+    assert (store.import_summary(iid)["missed"], len(waits)) == (["zzzzzzzzzzz"], 1), "429 waited, 404 missed"
+
+
+def test_one_song_that_always_errors_becomes_a_miss_without_stalling(ytm, monkeypatch):
+    real = ytm.match
+
+    def match(want):
+        if want.title == "Cursed":
+            raise KeyError("contents")  # an answer ytmusicapi can't parse, every time
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
+    store = Store(account="owner")
+    songs = [{"title": t, "artists": ["X"]} for t in ("Cursed", "Panama", "Jump")]
+    iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
+    job = store.import_summary(iid)
+    assert (job["songs"]["matched"], job["missed"], waits) == (2, ["Cursed — X"], [])
+
+
+def test_two_imports_can_not_start_at_once(deck_env):
+    from tapedeck.store import ImportRunning
+    a, b = Store(account="owner"), Store(account="owner")
+    a.start_import("spotify", [("k", "Mix", [{"title": "x", "artists": ["y"]}])], [], [])
+    with pytest.raises(ImportRunning):
+        b.start_import("spotify", [("k", "Mix", [{"title": "x", "artists": ["y"]}])], [], [])
+    assert len(a.playlists()) == 1
+    assert Store(account="sam").start_import("spotify", [], [{"title": "x", "artists": ["y"]}], []), \
+        "another person can import at the same time"
+
+
+@pytest.mark.parametrize("files", [
+    {"Spotify Account Data/Playlist1.json": b'{"playlists": [{"name": "x", "items": ["x", 3, null]}]}'},
+    {"Takeout/YouTube and YouTube Music/playlists/x-videos.csv": b"Video ID,T\n" + b"a" * 200_000 + b",x\n"},
+])
+def test_odd_files_import_or_fail_with_a_message_not_a_500(client, files):
+    r = client.post("/api/my/import", json={"files": {k: v.decode() for k, v in files.items()}}, headers=H)
+    assert r.status_code == 400 and "error" in r.json()
+
+
+def test_a_folder_upload_can_carry_apples_zipped_tracks_file(client):
+    import base64
+    import io
+    import json as js
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Apple Music Library Tracks.json", js.dumps(
+            [{"Track Identifier": 1, "Title": "Panama", "Artist": "Van Halen", "Favorite Status - Track": True}]))
+    lists = js.dumps([{"Container Type": "Playlist", "Title": "Gym", "Playlist Item Identifiers": [1]}])
+    r = client.post("/api/my/import", headers=H, json={
+        "files": {"Apple Music Activity/Apple Music Library Playlists.json": lists},
+        "zips": {"Apple Music Activity/Apple Music Library Tracks.json.zip": base64.b64encode(buf.getvalue()).decode()}})
+    assert r.status_code == 201, r.text
+    service.wait_imports()
+    job = client.get("/api/my/import", headers=H).json()
+    assert (job["service"], job["playlists"], job["songs"]["matched"], job["likes"]["matched"]) == ("apple", 1, 1, 1)

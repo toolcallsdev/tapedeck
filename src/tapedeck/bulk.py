@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 BATCH = 12          # items matched, then written in one transaction
 WORKERS = 6         # lookups in flight; the shared YTM client still paces every request
 BACKOFF = (15, 30, 60, 120, 300)
-GIVE_UP_AFTER = 20  # failed batches in a row (about 1.5 hours) before the import is marked failed
+GIVE_UP_AFTER = 20  # batches in a row where every lookup failed (about 1.5 hours) before the import is marked failed
+ITEM_TRIES = 5      # one song that keeps failing while others match is settled as a miss after this many tries
 
 
 def _video(ytm, store, want: dict) -> dict | None:
@@ -66,15 +67,19 @@ def _artist(ytm, store, want: dict) -> dict | None:
     return hit
 
 
-def _network(e: Exception) -> bool:
+def _network(e: BaseException) -> bool:
+    """A failure worth retrying: no connection, a timeout, or YouTube answering with an error (429, 5xx). ytmusicapi
+    raises YTMusicServerError for every HTTP status from 400; only 400 and 404 mean the thing isn't there."""
     import requests
+    from ytmusicapi.exceptions import YTMusicServerError
+    if isinstance(e, YTMusicServerError):
+        return not any(f"HTTP {code}" in str(e) for code in (400, 404))
     return isinstance(e, (requests.RequestException, OSError, TimeoutError))
 
 
 def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
         stop: threading.Event | None = None, sleep=time.sleep) -> str:
     """Settle every pending item of import `iid`, then close it. Returns the final state."""
-    store = open_store(account)
     local = threading.local()
 
     def thread_store():
@@ -96,8 +101,12 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             logger.warning("lookup for import %s item %s failed; will retry", iid, item["seq"], exc_info=True)
             return False, None
 
-    fails = 0
+    fails = 0                   # batches in a row where nothing settled: YouTube Music is down or refusing us
+    good = 0                    # batches that settled something: proof lookups work
+    tries: dict[int, int] = {}  # failed tries per item
+    first: dict[int, int] = {}  # `good` when the item first failed
     try:
+        store = open_store(account)
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix=f"bulk-{iid}") as ex:
             while not (stop and stop.is_set()):
                 items = store.pending_items(iid, BATCH)
@@ -105,15 +114,24 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                     break
                 results = list(ex.map(resolve, items))
                 settled = [(item, hit) for item, (ok, hit) in zip(items, results, strict=True) if ok]
+                failed = [item for item, (ok, _) in zip(items, results, strict=True) if not ok]
+                for item in failed:
+                    first.setdefault(item["seq"], good)
+                    tries[item["seq"]] = tries.get(item["seq"], 0) + 1
+                if settled:
+                    good += 1
+                # A song that keeps failing while other lookups work is the problem itself, not the network.
+                stubborn = [i for i in failed if first[i["seq"]] < good]
+                settled += [(i, None) for i in stubborn if tries[i["seq"]] >= ITEM_TRIES]
                 if settled:
                     store.settle_items(iid, settled)
-                if len(settled) < len(items):
-                    fails = 0 if settled else fails + 1
+                if failed and len(stubborn) < len(failed) and not any(ok for ok, _ in results):
+                    fails += 1
                     if fails >= GIVE_UP_AFTER:
                         store.finish_import(iid, "failed", "YouTube Music stopped answering. Import again to finish.")
                         return "failed"
-                    sleep(BACKOFF[min(fails, len(BACKOFF) - 1)])
-                else:
+                    sleep(BACKOFF[min(fails - 1, len(BACKOFF) - 1)])
+                elif any(ok for ok, _ in results):
                     fails = 0
         if stop and stop.is_set():
             return "matching"  # resumes on the next start
@@ -121,5 +139,8 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
         return "done"
     except Exception as e:
         logger.exception("import %s failed", iid)
-        store.finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")
+        try:
+            open_store(account).finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")
+        except Exception:  # the database itself is the problem; the next start resumes the import
+            logger.exception("couldn't mark import %s failed", iid)
         return "failed"

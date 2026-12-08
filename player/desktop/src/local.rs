@@ -585,10 +585,10 @@ fn parse_lsof(out: &str) -> Vec<Listener> {
     for l in out.lines() {
         if let Some(p) = l.strip_prefix('p') {
             pid = p.parse().ok();
-        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid) {
-            if let Ok(uid) = u.parse() {
-                found.push(Listener { pid, uid });
-            }
+        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid)
+            && let Ok(uid) = u.parse()
+        {
+            found.push(Listener { pid, uid });
         }
     }
     found

@@ -65,8 +65,16 @@ class Export:
         self.close()
 
     @classmethod
-    def from_files(cls, files: dict[str, bytes]) -> "Export":
-        return cls({_clean(p): (lambda b=b: b) for p, b in files.items() if _clean(p)})
+    def from_files(cls, files: dict[str, bytes], zips: dict[str, bytes] | None = None) -> "Export":
+        """Files picked out of an unpacked export folder; `zips` are zips inside it (Apple's Tracks.json.zip)."""
+        out = {_clean(p): (lambda b=b: b) for p, b in files.items() if _clean(p)}
+        walk = _Walk()
+        for p, b in (zips or {}).items():
+            try:
+                out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(io.BytesIO(b))), _clean(p) + "/", 1, walk))
+            except zipfile.BadZipFile:
+                continue
+        return cls(out, walk.stack)
 
     @classmethod
     def from_path(cls, path: Path) -> "Export":
@@ -189,8 +197,13 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
 
 def read(export: Export) -> Library:
     """Whichever service this export is from, as a Library. Raises ValueError for anything else."""
+    csv.field_size_limit(MAX_FILE)  # a long field (a playlist description) is fine; the default stops at 128 KB
     for detect in (_spotify, _apple_privacy, _apple_xml, _takeout):
-        lib = detect(export)
+        try:
+            lib = detect(export)
+        except (zipfile.BadZipFile, csv.Error, UnicodeError, EOFError) as e:  # a damaged or odd file: say so, no 500
+            raise ValueError(f"Part of that export is damaged or unreadable ({type(e).__name__}). "
+                             "Download it again and retry.") from e
         if lib is not None:
             return lib
     raise ValueError("Tapedeck can't find a Spotify, Apple Music or YouTube Music library in that export")
@@ -240,7 +253,7 @@ def _spotify(export: Export) -> Library | None:
                 continue
             songs = []
             for item in p.get("items") or []:
-                t = (item or {}).get("track")
+                t = item.get("track") if isinstance(item, dict) else None
                 if not isinstance(t, dict):  # a podcast episode, an audiobook or a file from the phone
                     continue
                 tr = _track(t.get("trackName"), t.get("artistName"), _str(t.get("albumName")),

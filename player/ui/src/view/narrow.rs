@@ -4,7 +4,7 @@
 //! has its own narrow page; other routes reuse the wide page. The player is one column
 //! with a bottom panel for the current lyric lines or Up next.
 
-use super::{El, sub_line};
+use super::El;
 use crate::app::{App, Load, Menu, Message, NpTab, QUICK_PICKS, RowAct, Route, is_rows_shelf, open_route};
 use crate::covers::{PX_LARGE, PX_SHELF, PX_SMALL};
 use crate::theme::{self as th, icon};
@@ -254,9 +254,9 @@ impl App {
             Some(t) => self.cover_faded(t, PX_LARGE, th::COVER_NP_390, th::R_NP_COVER_390, fade),
             None => w::cover(None, th::COVER_NP_390, th::R_NP_COVER_390, 1.0),
         };
-        let (title, sub) = match cur {
-            Some(t) => (t.title.clone(), sub_line(t)),
-            None => ("Nothing playing".to_owned(), String::new()),
+        let (title, sub): (String, El<'_>) = match cur {
+            Some(t) => (t.title.clone(), self.sub_links(t, th::NP_SUB_390, fade, true, 1)),
+            None => ("Nothing playing".to_owned(), Space::new().height(th::NP_SUB_390.line).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => {
@@ -267,7 +267,7 @@ impl App {
             None => Space::new().width(th::TOUCH_NP).into(),
         };
         let meta = row![
-            column![w::one(title, th::NP_TITLE_390, th::fade(th::TEXT, fade)), w::one(sub, th::NP_SUB_390, th::fade(th::TEXT_2, fade))].width(Length::Fill),
+            column![w::one(title, th::NP_TITLE_390, th::fade(th::TEXT, fade)), sub].width(Length::Fill),
             heart,
         ]
         .align_y(iced::Center);

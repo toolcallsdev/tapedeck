@@ -8,7 +8,7 @@ use crate::theme::{self as th, motion};
 use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
 use iced::{Color, Event, Point, Size, Subscription, Task, window};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
@@ -52,6 +52,8 @@ const HEALTH_AFTER: Duration = Duration::from_millis(600);
 const DEFAULT_VOLUME: f32 = 0.5;
 /// A volume change is saved once it has settled this long (a drag writes once).
 const VOLUME_SAVE_AFTER: Duration = Duration::from_millis(400);
+/// Untimed or missing lyrics are asked for once more after this wait (or when Now Playing opens, if sooner).
+const LYRICS_RETRY_AFTER: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
@@ -101,6 +103,9 @@ pub enum Hover {
     Column(usize),
     Queue(usize),
     Row(usize),
+    /// Part `.1` of the artist · album line under the playing song's title, on surface `.0` (the wide Now
+    /// Playing column, the phone-width player, the side column and the capsule are each their own).
+    Sub(u8, usize),
 }
 
 /// A floating menu: a list row's "more" menu.
@@ -196,6 +201,8 @@ pub enum Message {
     LibraryLoaded(Result<Vec<Track>, String>),
     LikesLoaded(Result<Vec<Track>, String>),
     LyricsLoaded(String, Result<Option<Lyrics>, String>),
+    /// The wait before asking once more for a song's untimed or missing lyrics is over.
+    LyricsRetry(String),
     CoverLoaded(Key, Result<iced::widget::image::Handle, String>),
     TintLoaded(String, Result<Option<(Color, Color)>, String>),
     // Playback
@@ -663,6 +670,8 @@ pub struct App {
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
+    /// Songs whose lyrics were asked for a second time (at most once per song).
+    pub(crate) lyrics_retried: HashSet<String>,
     pub(crate) lyric_line: (Option<usize>, Instant),
     pub(crate) covers: Covers,
     pub(crate) tint: Tint,
@@ -853,6 +862,7 @@ impl App {
             import_session: 0,
             checking: false,
             lyrics: None,
+            lyrics_retried: HashSet::new(),
             lyric_line: (None, now),
             covers: Covers::default(),
             tint: Tint { from: fallback, to: fallback, start: now, cover: None },
@@ -1452,12 +1462,37 @@ impl App {
     fn load_lyrics(&mut self) -> Task<Message> {
         let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) else { return Task::none() };
         if self.lyrics.as_ref().is_some_and(|(v, _)| *v == id) {
-            return Task::none();
+            // Opening Now Playing again asks once more for untimed or missing lyrics (if the wait hasn't yet).
+            return self.retry_lyrics();
         }
         self.lyrics = Some((id.clone(), Load::Loading));
+        self.ask_lyrics(id)
+    }
+
+    fn ask_lyrics(&self, id: String) -> Task<Message> {
         let c = self.client.clone();
         let id2 = id.clone();
         Task::perform(async move { c.lyrics(&id).await.map_err(err) }, move |r| Message::LyricsLoaded(id2.clone(), r))
+    }
+
+    /// The playing song's lyrics came back untimed, empty or not at all, and were not asked for twice yet.
+    /// The server keeps such an answer only when every source answered, so a second ask can find timed lyrics.
+    fn lyrics_worth_retry(&self) -> Option<String> {
+        let (id, l) = self.lyrics.as_ref()?;
+        let weak = match l {
+            Load::Ready(Some(l)) => !l.synced,
+            Load::Ready(None) | Load::Failed(_) => true,
+            Load::Idle | Load::Loading => false,
+        };
+        let playing = self.queue.current().and_then(|t| t.video_id.as_deref()) == Some(id.as_str());
+        (weak && playing && !self.lyrics_retried.contains(id)).then(|| id.clone())
+    }
+
+    /// Ask once more for the playing song's lyrics; what is shown stays until the answer comes.
+    fn retry_lyrics(&mut self) -> Task<Message> {
+        let Some(id) = self.lyrics_worth_retry() else { return Task::none() };
+        self.lyrics_retried.insert(id.clone());
+        self.ask_lyrics(id)
     }
 
     fn go(&mut self, route: Route) -> Task<Message> {
@@ -1869,6 +1904,7 @@ impl App {
                 self.rules = Load::Idle;
                 self.status = Load::Idle;
                 self.lyrics = None;
+                self.lyrics_retried.clear();
                 self.liked.clear();
                 self.whoami = None;
                 self.menu = None;
@@ -2089,10 +2125,27 @@ impl App {
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.likes = Load::Failed(e)),
             },
             Message::LyricsLoaded(id, r) => {
-                if self.lyrics.as_ref().is_some_and(|(v, _)| *v == id) {
-                    self.lyrics = Some((id, r.map_or_else(Load::Failed, Load::Ready)));
+                // An answer for a song whose lyrics are no longer shown is dropped.
+                let keep = match &self.lyrics {
+                    // An answer that found less keeps what is shown: nothing or a failure never replaces lyrics,
+                    // and untimed lyrics never replace timed ones (a late first ask can land after the retry).
+                    Some((v, have)) if *v == id => match (have, &r) {
+                        (Load::Ready(Some(h)), Ok(Some(n))) => h.synced && !n.synced,
+                        (Load::Ready(Some(_)), _) => true,
+                        _ => false,
+                    },
+                    _ => return Task::none(),
+                };
+                if !keep {
+                    self.lyrics = Some((id.clone(), r.map_or_else(Load::Failed, Load::Ready)));
                 }
-                Task::none()
+                match self.lyrics_worth_retry() {
+                    Some(_) => Task::perform(sleep(LYRICS_RETRY_AFTER), move |_| Message::LyricsRetry(id.clone())),
+                    None => Task::none(),
+                }
+            }
+            Message::LyricsRetry(id) => {
+                if self.lyrics.as_ref().is_some_and(|(v, _)| *v == id) { self.retry_lyrics() } else { Task::none() }
             }
             Message::CoverLoaded(k, r) => {
                 self.covers.arrived(k, r);
@@ -4088,6 +4141,91 @@ mod tests {
         let _ = app.update(Message::SleepTimer(None));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    fn lyrics_of(synced: bool) -> Lyrics {
+        Lyrics { source: "lrclib".into(), synced, lines: vec![tapedeck_core::LyricLine { t: synced.then_some(1.0), text: "la".into() }] }
+    }
+
+    /// The server does not keep untimed lyrics when a source failed, so a second ask can find timed ones.
+    /// Untimed lyrics are asked for once more after a wait; timed ones are not; answers and waits for a
+    /// song that is no longer the lyrics' song change nothing.
+    #[test]
+    fn untimed_lyrics_are_asked_for_once_more() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert!(matches!(&app.lyrics, Some((v, Load::Loading)) if v == "v1"));
+        // Untimed: a wait before the second ask is scheduled.
+        assert!(app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false))))).units() > 0);
+        // The wait is over: one more ask, and the plain lyrics stay on screen meanwhile.
+        assert!(app.update(Message::LyricsRetry("v1".into())).units() > 0);
+        assert!(app.lyrics_retried.contains("v1"));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if !l.synced));
+        // Untimed again: no third ask, by a wait or by the timer firing twice.
+        assert_eq!(app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false))))).units(), 0);
+        assert_eq!(app.update(Message::LyricsRetry("v1".into())).units(), 0);
+        // A second ask that fails keeps the plain lyrics instead of "No lyrics".
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Err("timeout".into())));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(_))))));
+
+        // Next song, timed lyrics: nothing more is asked.
+        let _ = app.update(Message::Next);
+        assert!(matches!(&app.lyrics, Some((v, Load::Loading)) if v == "v2"));
+        // A late answer for the previous song is dropped.
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        assert!(matches!(&app.lyrics, Some((v, Load::Loading)) if v == "v2"));
+        assert_eq!(app.update(Message::LyricsLoaded("v2".into(), Ok(Some(lyrics_of(true))))).units(), 0);
+        assert_eq!(app.update(Message::LyricsRetry("v2".into())).units(), 0);
+        assert!(!app.lyrics_retried.contains("v2"));
+
+        // Untimed, then another song starts before the wait is over: the old wait asks nothing.
+        let _ = app.update(Message::PlayList(vec![song("v3", "c")], 0));
+        assert!(app.update(Message::LyricsLoaded("v3".into(), Ok(Some(lyrics_of(false))))).units() > 0);
+        let _ = app.update(Message::PlayList(vec![song("v4", "c")], 0));
+        assert_eq!(app.update(Message::LyricsRetry("v3".into())).units(), 0);
+        assert!(!app.lyrics_retried.contains("v3"));
+        assert!(matches!(&app.lyrics, Some((v, Load::Loading)) if v == "v4"));
+    }
+
+    /// Reopening Now Playing before the wait is over asks then; the wait ending later asks nothing more.
+    #[test]
+    fn untimed_answer_never_replaces_timed_lyrics() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        // The retry found timed lyrics; a late untimed answer from an earlier ask for the same song arrives after.
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false)))));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
+        // Timed lyrics still replace untimed ones.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false)))));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
+    }
+
+    #[test]
+    fn reopening_now_playing_asks_for_failed_lyrics_once() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Err("LRCLIB down".into())));
+        let _ = app.update(Message::Back);
+        assert!(app.lyrics_retried.is_empty());
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert!(app.lyrics_retried.contains("v1"));
+        assert!(matches!(&app.lyrics, Some((v, Load::Failed(_))) if v == "v1"));
+        assert_eq!(app.update(Message::LyricsRetry("v1".into())).units(), 0);
+        // The second answer is timed: it replaces the failure.
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
+        // Closing and opening again asks nothing.
+        let _ = app.update(Message::Back);
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
     }
 
     /// "Sleep at the end of this song" on the last song: when it ends, nothing else starts. Autoplay is not

@@ -22,7 +22,12 @@
 //!                                   and how long each track change holds the UI thread
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
-//!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
+//!   TAPEDECK_ANYWHERE=guide|check[:serve|:funnel]  open Listen Anywhere on the guide or the connection check,
+//!                                   then press Turn On (serve) or the public switch (funnel)
+//!   TAPEDECK_TAILSCALE=<path|none>  the tailscale CLI to use (a stand-in script), or none for "not installed"
+//!                                   (`player/desktop/dev/fake-tailscale` with FAKE_TS=<state> stands in for it)
+//!   TAPEDECK_ANYWHERE_REACHABLE=1   treat the secure address as answering (the stand-in's address can't)
+//!   TAPEDECK_SIZE=<w>x<h>          window size (default 1440x900)
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
@@ -121,6 +126,7 @@ impl AudioBackend for NoAudio {
     }
 }
 
+mod anywhere;
 mod local;
 mod menu;
 mod setup;
@@ -281,6 +287,21 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
+    if let Some(v) = env("TAPEDECK_ANYWHERE") {
+        let (screen, press) = v.split_once(':').map_or((v.as_str(), ""), |(a, b)| (a, b));
+        let mut open = |view| tasks.push(Task::done(Msg::Setup(setup::Msg::AnywhereOpen(view))));
+        match screen {
+            "guide" => open(setup::View::Guide),
+            "check" => open(setup::View::Check),
+            _ => {}
+        }
+        // Press a button once the first look at Tailscale is in (`guide:serve`, `check:funnel`).
+        match press {
+            "serve" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFix(anywhere::Fix::Serve)))),
+            "funnel" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFunnel(true)))),
+            _ => {}
+        }
+    }
     (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
 }
 
@@ -344,7 +365,7 @@ fn save_shot(path: &str, s: &window::Screenshot) {
         eprintln!("capture failed: bad buffer");
         return;
     };
-    let scale = s.scale_factor as f32;
+    let scale = s.scale_factor;
     let one_x = if scale > 1.01 {
         let hi = path.strip_suffix(".png").map_or_else(|| format!("{path}@2x.png"), |p| format!("{p}@2x.png"));
         match img.save(&hi) {

@@ -60,6 +60,47 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
 
 
 OPEN_PATHS = ("/api/health", "/api/login")
+LOOPBACK = ("127.0.0.1", "::1")
+
+# The last request that reached us through Tailscale (Serve or Funnel), for the Mac app's "your phone is
+# connected" moment. In memory only: it answers "has a phone got through since the server started?".
+_remote: dict | None = None
+
+
+def forget_remote() -> None:
+    global _remote
+    _remote = None
+
+
+def _device(ua: str) -> str:
+    ua = ua.lower()
+    for key, name in (("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android phone")):
+        if key in ua:
+            return name
+    return "computer"
+
+
+def _note_remote(scope) -> None:
+    """Tailscale Serve proxies to 127.0.0.1 and adds Tailscale-User-Login for tailnet visitors
+    (https://tailscale.com/kb/1312/serve, "Identity headers"; it strips copies a client sends) or
+    Tailscale-Funnel-Request for internet ones (ipn/ipnlocal/serve.go). Anyone else talking to us directly
+    isn't loopback, so a LAN client can't fake a visit. Called only for signed-in /api/ requests."""
+    global _remote
+    client = scope.get("client") or ("", 0)
+    if client[0] not in LOOPBACK or scope["path"] == "/api/health":
+        return
+    hd = Headers(scope=scope)
+    via = "tailnet" if hd.get("tailscale-user-login") else "internet" if hd.get("tailscale-funnel-request") else None
+    if via:
+        _remote = {"at": time.time(), "via": via, "device": _device(hd.get("user-agent", ""))}
+
+
+def client_ip(request: Request) -> str:
+    """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
+    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback."""
+    peer = request.client.host if request.client else "?"
+    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return fwd[:64] if peer in LOOPBACK and fwd else peer
 
 
 class Auth:
@@ -80,6 +121,8 @@ class Auth:
                 state = scope.setdefault("state", {})
                 state["scope"] = "agent" if path.startswith("/mcp") else w[0]
                 state["account"] = OWNER if path.startswith("/mcp") else w[1]
+                if path.startswith("/api/"):
+                    _note_remote(scope)  # signed in: a scanner on a public address doesn't count as your phone
         await self.app(scope, receive, send)
 
 
@@ -263,7 +306,13 @@ _login_fails: dict[str, list[float]] = {}
 _login_lock = threading.Lock()
 
 
+LOGIN_TABLE_MAX = 10_000
+
+
 def _recent_fails(ip: str, now: float) -> list[float]:
+    if len(_login_fails) > LOGIN_TABLE_MAX:  # many addresses (Funnel is on the internet): drop the quiet ones
+        for k in [k for k, v in _login_fails.items() if not v or now - v[-1] >= LOGIN_WINDOW]:
+            del _login_fails[k]
     fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
     _login_fails[ip] = fails
     return fails
@@ -272,7 +321,7 @@ def _recent_fails(ip: str, now: float) -> list[float]:
 async def r_login(request):
     """Username + password -> a session token for this device. 401 on a wrong pair, 429 when rate-limited."""
     data = await body(request)
-    ip = request.client.host if request.client else "?"
+    ip = client_ip(request)
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
         return JSONResponse({"error": "username and password are required"}, 400)
@@ -291,6 +340,14 @@ async def r_login(request):
     with _login_lock, contextlib.suppress(ValueError):
         _login_fails.get(ip, []).remove(slot)
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
+
+
+def r_remote(request):
+    """The last visit through Tailscale, for the Mac app's Listen Anywhere screen. Owner only."""
+    # Person accounts also get the "owner" scope; this is the Mac owner's view only.
+    if request.state.scope != "owner" or request.state.account != OWNER:
+        raise PermissionError("owner only")
+    return ok({"last": _remote})
 
 
 def r_logout(request):
@@ -440,6 +497,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
+        Route("/api/remote", r_remote, methods=get),
         Route("/api/search", r_search, methods=get),
         Route("/api/album/{id}", r_album, methods=get),
         Route("/api/lyrics/{id}", r_lyrics, methods=get),

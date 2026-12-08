@@ -585,10 +585,10 @@ fn parse_lsof(out: &str) -> Vec<Listener> {
     for l in out.lines() {
         if let Some(p) = l.strip_prefix('p') {
             pid = p.parse().ok();
-        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid) {
-            if let Ok(uid) = u.parse() {
-                found.push(Listener { pid, uid });
-            }
+        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid)
+            && let Ok(uid) = u.parse()
+        {
+            found.push(Listener { pid, uid });
         }
     }
     found
@@ -633,6 +633,20 @@ pub fn token_works(port: u16, token: &str) -> bool {
 
 fn token_works_if(port: u16, token: &str, owner_ok: impl Fn(u16) -> bool) -> bool {
     owner_ok(port) && http_get(loopback(port), "/api/whoami", Some(token)).is_some_and(|(code, _)| code == 200)
+}
+
+/// The PID listening on `port` (this user's processes only), for the keep-awake assertion.
+pub fn listener_pid(port: u16) -> Option<i32> {
+    listeners(port).first().map(|l| l.pid)
+}
+
+/// GET `path` from the local server with the owner token. The token goes only to a listener that passes
+/// `token_target_ok`, unless `trusted` (the dev harness, which was handed its own server and token).
+pub fn owner_get(port: u16, path: &str, token: &str, trusted: bool) -> Option<(u16, String)> {
+    if !trusted && !token_target_ok(port) {
+        return None;
+    }
+    http_get(loopback(port), path, Some(token))
 }
 
 pub fn healthy(port: u16) -> bool {

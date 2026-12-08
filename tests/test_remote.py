@@ -1,0 +1,90 @@
+"""Listen anywhere: the server notices a phone that came in through Tailscale, and the login limit sees the real client."""
+import pytest
+from starlette.testclient import TestClient
+
+from tapedeck import server
+from tapedeck.server import create_app
+
+OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
+IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
+
+
+def h(tok):
+    return {"Authorization": f"Bearer {tok}"}
+
+
+@pytest.fixture
+def make(deck_env):
+    server.forget_remote()
+    server._login_fails.clear()
+    made = []
+
+    def _make(host):
+        c = TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False), client=(host, 50000))
+        made.append(c.__enter__())
+        return made[-1]
+    yield _make
+    for c in made:
+        c.__exit__(None, None, None)
+    server.forget_remote()
+
+
+def test_a_phone_through_tailscale_serve_is_seen(make):
+    proxy = make("127.0.0.1")  # tailscale serve proxies to 127.0.0.1
+    assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
+    proxy.get("/", headers={"Tailscale-User-Login": "jane@example.com", "User-Agent": IPHONE})  # not signed in yet
+    assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
+    proxy.get("/api/whoami", headers={**h(OWNER), "Tailscale-User-Login": "jane@example.com", "User-Agent": IPHONE})
+    last = proxy.get("/api/remote", headers=h(OWNER)).json()["last"]
+    assert last["via"] == "tailnet" and last["device"] == "iPhone" and last["at"] > 0
+
+
+def test_funnel_visits_are_marked_internet(make):
+    proxy = make("127.0.0.1")
+    android = {"Tailscale-Funnel-Request": "?1", "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile"}
+    proxy.get("/", headers=android)  # an internet scanner on the public address
+    proxy.get("/api/feed", headers=android)  # no token: 401
+    assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
+    proxy.get("/api/whoami", headers={**h(OWNER), **android})
+    last = proxy.get("/api/remote", headers=h(OWNER)).json()["last"]
+    assert last["via"] == "internet" and last["device"] == "Android phone"
+
+
+def test_health_checks_and_spoofed_lan_headers_do_not_count(make):
+    proxy, lan = make("127.0.0.1"), make("192.168.1.50")
+    proxy.get("/api/health", headers={"Tailscale-User-Login": "me@example.com"})  # the Mac's own self-check
+    lan.get("/api/whoami", headers={**h(OWNER), "Tailscale-User-Login": "me@example.com"})  # a LAN client can't fake a phone
+    assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
+
+
+def test_remote_is_owner_only(make):
+    from tapedeck.store import Store
+    c = make("127.0.0.1")
+    assert c.get("/api/remote").status_code == 401
+    assert c.get("/api/remote", headers=h(AGENT)).status_code == 403
+    sara = Store().add_account("sara")  # a family member's account is "owner" scope too, but not the Mac's owner
+    assert c.get("/api/remote", headers=h(sara)).status_code == 403
+
+
+def test_login_failure_table_stays_bounded(make, monkeypatch):
+    monkeypatch.setattr(server, "LOGIN_TABLE_MAX", 50)
+    old = 0.0  # long outside the window
+    server._login_fails.update({f"10.0.{i // 250}.{i % 250}": [old] for i in range(200)})
+    c = make("127.0.0.1")
+    c.post("/api/login", json={"username": "x", "password": "y"}, headers={"X-Forwarded-For": "100.64.0.1"})
+    assert len(server._login_fails) <= 50
+
+
+def test_login_limit_keys_on_the_forwarded_client_behind_the_proxy(make):
+    proxy = make("127.0.0.1")
+    bad = {"username": "nobody", "password": "wrong"}
+    for _ in range(server.LOGIN_MAX_FAILS):
+        assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.9"}).status_code == 401
+    assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.9"}).status_code == 429
+    # Someone else behind the same proxy is not locked out by that one client.
+    assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.10"}).status_code == 401
+    # A LAN client can't dodge its own limit with a made-up header.
+    lan = make("192.168.1.50")
+    for _ in range(server.LOGIN_MAX_FAILS):
+        lan.post("/api/login", json=bad, headers={"X-Forwarded-For": "1.2.3.4"})
+    assert lan.post("/api/login", json=bad, headers={"X-Forwarded-For": "5.6.7.8"}).status_code == 429

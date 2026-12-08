@@ -1,9 +1,10 @@
 //! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
+use crate::anywhere::{self as aw, Fix, Line, Outcome, Snapshot, Step as AwStep};
 use crate::local::{self, LocalError, Mode, Paths, PortState};
 use crate::menu;
-use iced::widget::{Space, button, column, container, row, stack, text, text_input};
+use iced::widget::{Space, button, column, container, image, row, stack, text, text_input};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -46,6 +47,36 @@ const MISMATCH: &str = "The two passwords don't match.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
 const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
+const ANYWHERE_BTN: &str = "Listen Anywhere";
+const ANYWHERE: &str = "Listen anywhere";
+const ANYWHERE_WHY: &str = "Tapedeck runs on this Mac, not on our servers. That's why there are no ads and no Tapedeck account. \
+To play it on your phone away from home (at work, in the car, on cellular), your phone needs a private line to this Mac. \
+An app called Tailscale makes that line. You sign in to Tailscale, not to us.";
+const ANYWHERE_REMOTE: &str =
+    "Listen Anywhere works when Tapedeck's server runs on this Mac. This Mac uses a server on another computer, so set it up there.";
+const INTERNAL: &str = "Something went wrong while talking to Tailscale. Try again.";
+const STEP_TITLES: [&str; 4] = ["Get Tailscale on this Mac", "Sign in to Tailscale", "Turn on your secure address", "Connect your phone"];
+const INSTALL_BODY: &str = "Download Tailscale, open the file and follow its steps. This page moves on by itself once it's installed.";
+const SIGN_IN_BODY: &str = "Open Tailscale and sign in. Remember which account you use: your phone signs in with the same one.";
+const TURN_ON_BODY: &str = "Tailscale is installed but switched off.";
+const SECURE_BODY: &str = "This gives Tapedeck a private https:// address. Only devices signed in to your Tailscale can open it.";
+const HTTPS_BODY: &str = "Tailscale needs one setting on first: HTTPS certificates. Click the button, then click Enable HTTPS on the page that opens. \
+This page carries on by itself when you're done.";
+const PHONE_STEPS: [&str; 3] = [
+    "Install Tailscale on your phone (App Store or Google Play).",
+    "Sign in with the same account you used on this Mac.",
+    "Point your phone's camera at this code and open the link.",
+];
+const WAITING: &str = "Waiting for your phone…";
+const CONNECTED_TIP: &str = "Tapedeck now plays on your phone wherever you are. Tip: in Safari, tap Share › Add to Home Screen \
+so Tapedeck opens like an app.";
+const FUNNEL_TITLE: &str = "Listen without the Tailscale app";
+const FUNNEL_BODY: &str = "For a phone that can't install Tailscale. Your address opens from anywhere on the internet, \
+still behind your Tapedeck username and password. Leave it off if you don't need it.";
+const FUNNEL_FIRST: &str = "Tailscale will ask you to allow this for your account the first time.";
+const OFF_BODY: &str = "Stop sharing Tapedeck over Tailscale. Your phone then only works at home again.";
+const FUNNEL_ASK: &str = "Anyone who finds the address can see the sign-in page and try passwords. Tapedeck slows down \
+wrong guesses, but a strong password matters now. Make it public?";
 
 /// F6: the server counts as down after 3 failed polls (5 s apart) and 20 s since the first failure.
 const DOWN_POLLS: u32 = 3;
@@ -78,6 +109,8 @@ pub struct Prepared {
     upgrade_failed: bool,
 }
 
+// The player's messages pass through here on every tick; boxing them would allocate for each one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
     App(AppMsg),
@@ -101,6 +134,46 @@ pub enum Msg {
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
     Removed(Result<(), String>),
+    /// Listen anywhere: open the guide or the connection check.
+    AnywhereOpen(View),
+    AnywhereClose,
+    AnywhereTick,
+    /// A snapshot and the command generation it was taken in (older ones are dropped).
+    AnywhereGot(u64, Box<Snapshot>),
+    AnywhereFix(Fix),
+    AnywhereOpenLink,
+    AnywhereFunnel(bool),
+    AnywhereFunnelConfirm(bool),
+    AnywhereOff,
+    AnywhereDone(Outcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Guide,
+    Check,
+}
+
+/// The "Listen anywhere" overlay while it is open.
+#[derive(Default)]
+struct Anywhere {
+    view: Option<View>,
+    snap: Option<Snapshot>,
+    gathering: bool,
+    /// A Tailscale command is running; the label says which.
+    busy: Option<&'static str>,
+    /// A link Tailscale printed and is waiting on (turn on HTTPS or Funnel).
+    link: Option<String>,
+    error: Option<String>,
+    /// Asking "make it public?" before Funnel goes on.
+    ask_funnel: bool,
+    qr: Option<(String, image::Handle)>,
+    /// The last secure-address command was the public one (Funnel).
+    last_public: bool,
+    /// After the person turns on HTTPS, finish by ourselves, once per link.
+    auto_resume: bool,
+    /// Bumped when a Tailscale command finishes, so a look taken before it can't overwrite the new state.
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -178,6 +251,9 @@ pub struct Setup {
     upgrade_failed: bool,
     /// The owner's username, shown on the ready card next to the phone address.
     username: Option<String>,
+    anywhere: Anywhere,
+    /// Dev harness: the server port and token it was handed (`TAPEDECK_URL`, `TAPEDECK_TOKEN`).
+    dev_target: Option<(u16, String)>,
 }
 
 /// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
@@ -361,9 +437,14 @@ impl Setup {
             intel_note: None,
             upgrade_failed: false,
             username: None,
+            anywhere: Anywhere::default(),
+            dev_target: None,
         };
         s.refresh_intel_note();
         if dev {
+            let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let port = env("TAPEDECK_URL").and_then(|u| u.rsplit(':').next()?.trim_end_matches('/').parse().ok());
+            s.dev_target = port.zip(env("TAPEDECK_TOKEN"));
             return (s, Task::none());
         }
         let task = match mode {
@@ -651,12 +732,173 @@ impl Setup {
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
+            Msg::AnywhereOpen(v) => {
+                self.anywhere.view = Some(v);
+                self.anywhere.error = None;
+                self.anywhere.ask_funnel = false;
+                self.ready = false;
+                self.gather()
+            }
+            Msg::AnywhereClose => {
+                self.anywhere.view = None;
+                Task::none()
+            }
+            Msg::AnywhereTick => self.gather(),
+            Msg::AnywhereGot(generation, snap) => {
+                self.anywhere.gathering = false;
+                if generation != self.anywhere.generation {
+                    return self.gather(); // taken before the last command finished
+                }
+                if let Some(url) = snap.url.clone().filter(|u| self.anywhere.qr.as_ref().is_none_or(|(q, _)| q != u)) {
+                    self.anywhere.qr = aw::qr_rgba(&url, 8).map(|(side, px)| (url, image::Handle::from_rgba(side, side, px)));
+                }
+                // HTTPS just came on in Tailscale's settings: finish turning on the address by itself.
+                let resume = self.anywhere.view.is_some()
+                    && self.anywhere.auto_resume
+                    && snap.ts.https
+                    && snap.served().is_none()
+                    && self.anywhere.busy.is_none();
+                // Funnel now allowed: the link is done; the switch works on the next click.
+                if self.anywhere.last_public && snap.ts.funnel_ok {
+                    self.anywhere.link = None;
+                }
+                self.anywhere.snap = Some(*snap);
+                if resume {
+                    self.anywhere.auto_resume = false;
+                    self.anywhere.link = None;
+                    return self.serve(false);
+                }
+                Task::none()
+            }
+            // One Tailscale command at a time: a second click while one runs does nothing.
+            Msg::AnywhereFix(_) | Msg::AnywhereOff | Msg::AnywhereFunnel(_) | Msg::AnywhereFunnelConfirm(true)
+                if self.anywhere.busy.is_some() =>
+            {
+                Task::none()
+            }
+            Msg::AnywhereFix(fix) => match fix {
+                Fix::Download => {
+                    aw::open(aw::MAC_DOWNLOAD);
+                    Task::none()
+                }
+                Fix::OpenApp => {
+                    aw::open_app();
+                    Task::none()
+                }
+                Fix::TurnOn => self.tailscale("Turning on Tailscale…", aw::turn_on),
+                // Re-running keeps the address as public or private as it was.
+                Fix::Serve => {
+                    let public = self.anywhere.snap.as_ref().and_then(Snapshot::served).is_some_and(|s| s.funnel);
+                    self.serve(public)
+                }
+                Fix::KeepAwake => {
+                    let port = self.target().0;
+                    self.anywhere.busy = Some("Keeping your Mac awake…");
+                    // Only for Tapedeck's own server: the pid must be the one answering its health check.
+                    blocking(move || match local::listener_pid(port).filter(|_| local::healthy(port)) {
+                        Some(pid) if aw::keep_awake(pid) => Outcome::Done,
+                        _ => Outcome::Failed("Tapedeck couldn't keep this Mac awake. Open System Settings › Energy and turn on \"Prevent automatic sleeping\".".into()),
+                    })
+                    .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+                }
+                Fix::ShowCode => {
+                    self.anywhere.view = Some(View::Guide);
+                    Task::none()
+                }
+            },
+            Msg::AnywhereOpenLink => {
+                aw::open(self.anywhere.link.as_deref().unwrap_or(aw::ADMIN_DNS));
+                Task::none()
+            }
+            Msg::AnywhereFunnel(on) => {
+                if on {
+                    self.anywhere.ask_funnel = true;
+                    Task::none()
+                } else {
+                    self.serve(false)
+                }
+            }
+            Msg::AnywhereFunnelConfirm(yes) => {
+                self.anywhere.ask_funnel = false;
+                if yes { self.serve(true) } else { Task::none() }
+            }
+            Msg::AnywhereOff => {
+                let (Some(cli), Some(served)) = (aw::cli(), self.anywhere.snap.as_ref().and_then(Snapshot::served)) else {
+                    return Task::none();
+                };
+                self.anywhere.busy = Some("Turning off your secure address…");
+                blocking(move || aw::serve_off(&cli, served.port))
+                    .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+            }
+            Msg::AnywhereDone(o) => {
+                self.anywhere.busy = None;
+                self.anywhere.generation += 1;
+                match o {
+                    Outcome::Done => {
+                        self.anywhere.link = None;
+                        self.anywhere.error = None;
+                    }
+                    Outcome::Link(url) => {
+                        // Resume by ourselves only for a fresh HTTPS link, never in a loop.
+                        self.anywhere.auto_resume = !self.anywhere.last_public && self.anywhere.link.as_deref() != Some(&url);
+                        self.anywhere.link = Some(url);
+                    }
+                    Outcome::Failed(e) => self.anywhere.error = Some(if e.is_empty() { INTERNAL.into() } else { e }),
+                }
+                self.gather()
+            }
         }
+    }
+
+    /// The local server's port and the owner token for `/api/remote` (the harness's own when it runs).
+    fn target(&self) -> (u16, Option<String>, bool) {
+        match &self.dev_target {
+            Some((port, token)) => (*port, Some(token.clone()), true),
+            None => {
+                let token = std::fs::read_to_string(&self.p.env).ok().as_deref().and_then(local::owner_token);
+                (local::port(&self.p), token, false)
+            }
+        }
+    }
+
+    fn gather(&mut self) -> Task<Msg> {
+        if self.anywhere.gathering || self.anywhere.view.is_none() {
+            return Task::none();
+        }
+        self.anywhere.gathering = true;
+        let (port, token, trusted) = self.target();
+        let generation = self.anywhere.generation;
+        blocking(move || aw::gather(aw::cli().as_ref(), port, token.as_deref(), trusted))
+            .map(move |s| Msg::AnywhereGot(generation, Box::new(s.unwrap_or_default())))
+    }
+
+    fn tailscale(&mut self, label: &'static str, f: fn(&aw::Cli) -> Outcome) -> Task<Msg> {
+        let Some(cli) = aw::cli() else { return Task::none() };
+        self.anywhere.busy = Some(label);
+        self.anywhere.error = None;
+        blocking(move || f(&cli)).map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+    }
+
+    /// Turn on the secure address (tailnet only), or with `public` make it reachable from the internet (Funnel).
+    fn serve(&mut self, public: bool) -> Task<Msg> {
+        let Some(cli) = aw::cli() else { return Task::none() };
+        let local = self.target().0;
+        self.anywhere.last_public = public;
+        self.anywhere.busy = Some(if public { "Making it public…" } else { "Turning on your secure address…" });
+        self.anywhere.error = None;
+        // The port is picked inside, from a fresh look, never from a snapshot seconds old.
+        blocking(move || aw::secure(&cli, local, public))
+            .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
     }
 
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
+            menu::Action::Anywhere if local || self.dev => Task::done(Msg::AnywhereOpen(View::Guide)),
+            menu::Action::Anywhere => {
+                menu::info(ANYWHERE_REMOTE);
+                Task::none()
+            }
             menu::Action::IntelNote => {
                 menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
                 Task::none()
@@ -684,11 +926,15 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let menu = iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick);
-        if self.dev {
-            return menu;
+        let mut subs = vec![iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick)];
+        if !self.dev {
+            subs.push(iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll));
         }
-        Subscription::batch([menu, iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll)])
+        // The guide moves on by itself (Tailscale installed, signed in, a phone connected): look every 3 s.
+        if self.anywhere.view.is_some() {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Msg::AnywhereTick));
+        }
+        Subscription::batch(subs)
     }
 }
 
@@ -929,7 +1175,7 @@ impl Setup {
         let body = row![
             ico(th::icon::CHECK_CIRCLE, 20.0, th::ACCENT),
             column![t(READY, th::TITLE, th::TEXT), lan].spacing(th::S4).width(Length::Fill),
-            pill("Got it", false, Msg::DismissReady),
+            column![pill(ANYWHERE_BTN, true, Msg::AnywhereOpen(View::Guide)), pill("Got it", false, Msg::DismissReady)].spacing(th::S8),
         ]
         .spacing(th::S12)
         .align_y(iced::Center);
@@ -939,6 +1185,207 @@ impl Setup {
             ..Default::default()
         });
         container(c).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: 96.0, ..Padding::ZERO }).into()
+    }
+}
+
+impl Setup {
+    fn anywhere_view(&self, v: View) -> El<'_> {
+        let a = &self.anywhere;
+        let tab = |label: &'static str, this: View| -> El<'_> {
+            let on = this == v;
+            button(t(label, th::BUTTON, if on { th::TEXT } else { th::TEXT_2 }))
+                .padding([6.0, 14.0])
+                .style(move |_, _| button::Style {
+                    background: on.then_some(Background::Color(th::FILL_3)),
+                    border: th::radius(th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Msg::AnywhereOpen(this))
+                .into()
+        };
+        let head = row![
+            ico(th::icon::LINK, 24.0, th::ACCENT),
+            t(ANYWHERE, th::PAGE_TITLE, th::TEXT).width(Length::Fill),
+            tab("Set up", View::Guide),
+            tab("Check", View::Check),
+            pill("Done", false, Msg::AnywhereClose),
+        ]
+        .spacing(th::S12)
+        .align_y(iced::Center);
+        let mut body = column![head].spacing(th::S20);
+        let Some(snap) = &a.snap else {
+            return card(body.push(t("Looking for Tailscale…", th::BODY, th::TEXT_2)), 640.0);
+        };
+        body = match v {
+            View::Guide => body.push(t(ANYWHERE_WHY, th::BODY, th::TEXT_2)).push(self.guide(snap)),
+            View::Check => body.push(self.check_view(snap)),
+        };
+        if let Some(b) = a.busy {
+            body = body.push(row![ico(th::icon::REFRESH, 16.0, th::ACCENT), t(b, th::BODY, th::TEXT)].spacing(th::S8));
+        }
+        if let Some(e) = &a.error {
+            body = body.push(row![ico(th::icon::WARNING, 16.0, th::WARN), t(e.as_str(), th::BODY_SM, th::TEXT).width(Length::Fill)].spacing(th::S8));
+        }
+        card(body, 640.0)
+    }
+
+    fn guide<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let step = aw::step(snap);
+        let at = match step {
+            AwStep::Install => 0,
+            AwStep::SignIn | AwStep::TurnOn => 1,
+            AwStep::Secure => 2,
+            AwStep::Phone | AwStep::Connected => 3,
+        };
+        let done_all = step == AwStep::Connected;
+        let lines = STEP_TITLES.iter().enumerate().map(|(i, title)| -> El<'a> {
+            let (glyph, color, ink) = if i < at || done_all {
+                (th::icon::CHECK_CIRCLE, th::ACCENT, th::TEXT_2)
+            } else if i == at {
+                (th::icon::CARET_RIGHT, th::ACCENT, th::TEXT)
+            } else {
+                (th::icon::NOTE, th::TEXT_3, th::TEXT_3)
+            };
+            row![ico(glyph, 16.0, color), t(format!("{}. {title}", i + 1), th::TITLE, ink)].spacing(th::S12).into()
+        });
+        let busy = self.anywhere.busy.is_some();
+        let act = |label: &'a str, m: Msg| if busy { pill(label, true, Msg::AnywhereTick) } else { pill(label, true, m) };
+        let now: El<'a> = match step {
+            AwStep::Install => column![t(INSTALL_BODY, th::BODY, th::TEXT), act("Download Tailscale", Msg::AnywhereFix(Fix::Download))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::SignIn => column![t(SIGN_IN_BODY, th::BODY, th::TEXT), act("Open Tailscale", Msg::AnywhereFix(Fix::OpenApp))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::TurnOn => column![t(TURN_ON_BODY, th::BODY, th::TEXT), act("Turn On Tailscale", Msg::AnywhereFix(Fix::TurnOn))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::Secure if self.anywhere.link.is_some() => column![
+                t(HTTPS_BODY, th::BODY, th::TEXT),
+                row![pill("Open Tailscale Settings", true, Msg::AnywhereOpenLink), pill("Try Again", false, Msg::AnywhereFix(Fix::Serve))]
+                    .spacing(th::S8)
+            ]
+            .spacing(th::S12)
+            .into(),
+            AwStep::Secure => column![t(SECURE_BODY, th::BODY, th::TEXT), act("Turn On", Msg::AnywhereFix(Fix::Serve))].spacing(th::S12).into(),
+            AwStep::Phone => self.phone_view(snap),
+            AwStep::Connected => {
+                let device = snap.visit.as_ref().map_or("phone", |v| v.device.as_str());
+                let device = if device == "computer" { "device" } else { device };
+                column![
+                    row![ico(th::icon::SPARKLE, 28.0, th::ACCENT), t(format!("Your {device} is connected!"), th::PAGE_TITLE, th::TEXT)]
+                        .spacing(th::S12)
+                        .align_y(iced::Center),
+                    t(CONNECTED_TIP, th::BODY, th::TEXT_2),
+                    row![pill("Done", true, Msg::AnywhereClose), pill("Check Connection", false, Msg::AnywhereOpen(View::Check))].spacing(th::S8),
+                ]
+                .spacing(th::S12)
+                .into()
+            }
+        };
+        let panel = container(now).padding(th::S16).width(Length::Fill).style(|_| container::Style {
+            background: Some(th::FILL_1.into()),
+            border: th::border(th::LINE_2, th::R_BOX),
+            ..Default::default()
+        });
+        column![column(lines).spacing(th::S8), panel].spacing(th::S16).into()
+    }
+
+    fn phone_view<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let code: El<'a> = match &self.anywhere.qr {
+            Some((_, h)) => container(image(h.clone()).width(208).height(208)).padding(6).style(|_| container::Style {
+                background: Some(Color::WHITE.into()),
+                border: th::radius(th::R_BOX),
+                ..Default::default()
+            })
+            .into(),
+            None => Space::new().width(220).height(220).into(),
+        };
+        let steps = PHONE_STEPS.iter().enumerate().map(|(i, s)| -> El<'a> {
+            row![t(format!("{}", i + 1), th::TITLE, th::ACCENT).width(14), t(*s, th::BODY, th::TEXT).width(Length::Fill)].spacing(th::S8).into()
+        });
+        let url = snap.url.as_deref().unwrap_or("");
+        let side = column![t("On your phone:", th::TITLE, th::TEXT)]
+            .extend(steps)
+            .push(t(url, th::SECONDARY, th::ACCENT).font(th::MONO))
+            .push(row![ico(th::icon::REFRESH, 14.0, th::TEXT_3), t(WAITING, th::SECONDARY, th::TEXT_3)].spacing(th::S8))
+            .push(snap.visit_error.map(|code| {
+                t(format!("Tapedeck can't tell when your phone connects (its server answered {code}). Restart the server from the Tapedeck menu."), th::SECONDARY, th::WARN)
+            }))
+            .push((!snap.ts.phones.is_empty()).then(|| {
+                t(format!("{} is on Tailscale. Now scan the code.", snap.ts.phones.join(", ")), th::SECONDARY, th::TEXT_2)
+            }))
+            .spacing(th::S8)
+            .width(Length::Fill);
+        row![code, side].spacing(th::S20).align_y(iced::Center).into()
+    }
+
+    fn check_view<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let busy = self.anywhere.busy.is_some();
+        let lines = aw::check(snap).into_iter().map(|l| -> El<'a> {
+            let (glyph, color, msg, fix) = match l {
+                Line::Good(m) => (th::icon::CHECK_CIRCLE, th::ACCENT, m, None),
+                Line::Bad(m, f) => (th::icon::WARNING, th::WARN, m, Some(f)),
+            };
+            let label = |f: &Fix| match f {
+                Fix::Download => "Get Tailscale",
+                Fix::OpenApp => "Open Tailscale",
+                Fix::TurnOn => "Turn On",
+                Fix::Serve => "Turn On",
+                Fix::KeepAwake => "Keep Awake",
+                Fix::ShowCode => "Show Code",
+            };
+            row![ico(glyph, 18.0, color), t(msg, th::BODY, th::TEXT).width(Length::Fill)]
+                .push(fix.filter(|_| !busy).map(|f| pill(label(&f), false, Msg::AnywhereFix(f))))
+                .spacing(th::S12)
+                .align_y(iced::Center)
+                .into()
+        });
+        let mut col = column(lines).spacing(th::S14);
+        if let Some(served) = snap.served() {
+            let state = if served.funnel { "On" } else { "Off" };
+            let toggle = pill(state, served.funnel, Msg::AnywhereFunnel(!served.funnel));
+            let mut adv = column![
+                row![t(FUNNEL_TITLE, th::TITLE, th::TEXT).width(Length::Fill), toggle].align_y(iced::Center),
+                t(FUNNEL_BODY, th::SECONDARY, th::TEXT_2)
+            ]
+            .spacing(th::S6);
+            if self.anywhere.ask_funnel {
+                adv = adv.push(
+                    container(
+                        column![
+                            row![ico(th::icon::WARNING, 16.0, th::WARN), t(FUNNEL_ASK, th::BODY_SM, th::TEXT).width(Length::Fill)].spacing(th::S8),
+                            row![pill("Make It Public", true, Msg::AnywhereFunnelConfirm(true)), pill("Cancel", false, Msg::AnywhereFunnelConfirm(false))]
+                                .spacing(th::S8)
+                        ]
+                        .spacing(th::S12),
+                    )
+                    .padding(th::S12)
+                    .style(|_| container::Style {
+                        background: Some(th::FILL_1.into()),
+                        border: th::border(th::fade(th::WARN, 0.5), th::R_BOX),
+                        ..Default::default()
+                    }),
+                );
+            }
+            if !snap.ts.funnel_ok && !served.funnel {
+                adv = adv.push(t(FUNNEL_FIRST, th::SECONDARY_SM, th::TEXT_3));
+            }
+            if self.anywhere.link.is_some() {
+                adv = adv.push(pill("Open Tailscale Settings", false, Msg::AnywhereOpenLink));
+            }
+            adv = adv.push(
+                row![t(OFF_BODY, th::SECONDARY, th::TEXT_2).width(Length::Fill), pill("Turn Off", false, Msg::AnywhereOff)]
+                    .spacing(th::S12)
+                    .align_y(iced::Center),
+            );
+            col = col.push(container(Space::new().height(1)).width(Length::Fill).style(|_| container::Style {
+                background: Some(th::LINE.into()),
+                ..Default::default()
+            }));
+            col = col.push(t("Advanced", th::SECONDARY_SM, th::TEXT_3)).push(adv);
+        }
+        col.into()
     }
 }
 
@@ -956,6 +1403,17 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
             let mut l = stack![player];
             if let Some(f) = &s.fault {
                 let scrim = container(card(fault_body(f, false), 520.0))
+                    .center(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
+                l = l.push(El::from(scrim).map(wrap));
+            } else if let Some(v) = s.anywhere.view {
+                        // Over the live player, so the card is solid (PANEL is see-through and covers on a plain backdrop only).
+                let solid = container(s.anywhere_view(v)).style(|_| container::Style {
+                    background: Some(th::SOLID.into()),
+                    border: th::border(th::LINE_2, th::R_PANEL),
+                    ..Default::default()
+                });
+                let scrim = container(solid)
                     .center(Length::Fill)
                     .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
                 l = l.push(El::from(scrim).map(wrap));

@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, fs};
 use tapedeck_ui::{Session, SessionStore};
@@ -343,35 +344,119 @@ fn to_trash(path: &Path) -> Result<(), LocalError> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
+    if cfg!(test) {
+        // Tests never fill the real Trash: they delete, and only inside the temp folder.
+        let tmp = fs::canonicalize(std::env::temp_dir())?;
+        assert!(resolved(path).starts_with(&tmp), "test tried to trash {}", path.display());
+        if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
+        return Ok(());
+    }
     use trash::macos::{DeleteMethod, TrashContextExtMacos};
     let mut ctx = trash::TrashContext::default();
     ctx.set_delete_method(DeleteMethod::NsFileManager);
     ctx.delete(path).map_err(|e| LocalError::Io(format!("{}: {e}", path.display())))
 }
 
-/// Unpack the runtime for `arch` (`std::env::consts::ARCH`) into `runtime/<build>-<arch>`, check it, stop the old
-/// server, switch `current`, and keep only the previous build. The old server keeps running if the new runtime fails
-/// its check.
-pub fn install_runtime(bundle_resources: &Path, p: &Paths, arch: &str) -> Result<(), LocalError> {
+/// Installing the runtime for `arch` (`std::env::consts::ARCH`) is two steps: `stage_runtime` unpacks and checks it
+/// (safe to run before the person continues), then `activate_runtime` stops the old server, moves it to
+/// `runtime/<build>-<arch>`, switches `current`, and keeps only the previous build. The old server keeps running if
+/// the new runtime fails its check.
+///
+/// A runtime unpacked and checked in `runtime/<build>.staged`, not yet in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub build: String,
+    pub dir: PathBuf,
+}
+
+/// `Unpack::progress` values past the unpack's 0..=1000 (per mille of the archive read by tar).
+const CHECKING: u32 = 1001;
+const STAGED: u32 = 1002;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Percent of the archive tar has read.
+    Unpacking(u8),
+    /// The import check (the first run of the new files, which macOS scans).
+    Checking,
+    Done,
+}
+
+fn progress_of(v: u32) -> Progress {
+    match v {
+        CHECKING => Progress::Checking,
+        STAGED.. => Progress::Done,
+        n => Progress::Unpacking((n.min(1000) / 10) as u8),
+    }
+}
+
+/// `tar -xJf -` with the archive fed over a pipe, so `progress` can count what tar has read. (Reading from a pipe
+/// also keeps tar from copying the archive's quarantine onto every file.)
+fn untar(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
+    use std::process::Stdio;
+    let total = fs::metadata(archive)?.len().max(1);
+    let mut src = fs::File::open(archive)?;
+    let mut child = Command::new("/usr/bin/tar")
+        .args(["-xJf", "-", "-C"])
+        .arg(into)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut feed_err = None;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut sent = 0u64;
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    feed_err = Some(e);
+                    break;
+                }
+            };
+            // A tar that stopped early closes the pipe; its own message below says why.
+            if stdin.write_all(&buf[..n]).is_err() {
+                break;
+            }
+            sent += n as u64;
+            progress.store((sent * 1000 / total) as u32, Ordering::Relaxed);
+        }
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(LocalError::Io(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    match feed_err {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+/// Unpack and check the bundled runtime into `runtime/<build>.staged` without touching the running server or
+/// `current`, so it can run while the person is still on the first setup screen. A complete `.staged` folder
+/// from an earlier run (it only gets that name after its check) is used as it is.
+pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &AtomicU32) -> Result<Staged, LocalError> {
     let (archive, meta) = runtime_files(bundle_resources, arch)
         .ok_or_else(|| LocalError::Io(format!("this copy of Tapedeck has no server for {arch} Macs")))?;
     let meta = fs::read_to_string(meta)?;
     let build = runtime_stamp(&meta).ok_or_else(|| LocalError::Runtime("runtime json has no build or arch".into()))?;
     let root = runtime_root(p);
     fs::create_dir_all(&root)?;
-    let partial = root.join(format!("{build}.partial"));
+    let staged = Staged { dir: root.join(format!("{build}.staged")), build };
+    if staged.dir.is_dir() {
+        progress.store(STAGED, Ordering::Relaxed);
+        return Ok(staged);
+    }
+    let partial = root.join(format!("{}.partial", staged.build));
     to_trash(&partial)?;
     fs::create_dir_all(&partial)?;
-    let out = Command::new("/usr/bin/tar")
-        .arg("-xJf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&partial)
-        .output()?;
-    if !out.status.success() {
+    if let Err(e) = untar(&archive, &partial, progress) {
         let _ = to_trash(&partial);
-        return Err(LocalError::Io(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        return Err(e);
     }
+    progress.store(CHECKING, Ordering::Relaxed);
     strip_quarantine(&partial);
     if quarantined_anywhere(&partial) {
         let _ = to_trash(&partial);
@@ -383,6 +468,70 @@ pub fn install_runtime(bundle_resources: &Path, p: &Paths, arch: &str) -> Result
         let err = String::from_utf8_lossy(&smoke.stderr);
         return Err(LocalError::Runtime(err.lines().last().unwrap_or("import failed").to_owned()));
     }
+    fs::rename(&partial, &staged.dir)?;
+    progress.store(STAGED, Ordering::Relaxed);
+    Ok(staged)
+}
+
+/// Moves a staged runtime nobody will use (the person chose "Connect to a server") to the Trash.
+pub fn discard_staged(s: &Staged) -> Result<(), LocalError> {
+    to_trash(&s.dir)
+}
+
+/// True when the bundle carries a runtime for this CPU that differs from the installed one.
+pub fn runtime_needed(bundle_resources: &Path, p: &Paths, arch: &str) -> bool {
+    let Some((_, meta)) = runtime_files(bundle_resources, arch) else { return false };
+    let Ok(bundled) = fs::read_to_string(meta) else { return false };
+    needs_runtime_update(&bundled, fs::read_to_string(p.runtime.join("RUNTIME.json")).ok().as_deref())
+}
+
+/// `stage_runtime` on its own thread: started when the app opens, waited for once the person clicks Continue.
+pub struct Unpack {
+    progress: AtomicU32,
+    result: Mutex<Option<Result<Staged, LocalError>>>,
+    done: Condvar,
+    pub started: Instant,
+}
+
+impl Unpack {
+    pub fn start(bundle_resources: PathBuf, p: Paths, arch: &'static str) -> Arc<Self> {
+        let u = Arc::new(Unpack {
+            progress: AtomicU32::new(0),
+            result: Mutex::new(None),
+            done: Condvar::new(),
+            started: Instant::now(),
+        });
+        let worker = Arc::clone(&u);
+        std::thread::spawn(move || {
+            let r = stage_runtime(&bundle_resources, &p, arch, &worker.progress);
+            let took = worker.started.elapsed().as_secs_f32();
+            eprintln!("setup: runtime {} in {took:.1} s", if r.is_ok() { "unpacked and checked" } else { "unpack failed" });
+            *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            worker.done.notify_all();
+        });
+        u
+    }
+
+    pub fn progress(&self) -> Progress {
+        progress_of(self.progress.load(Ordering::Relaxed))
+    }
+
+    /// Blocks until the unpack ends. Run it off the UI thread.
+    pub fn wait(&self) -> Result<Staged, LocalError> {
+        let mut r = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = r.as_ref() {
+                return r.clone();
+            }
+            r = self.done.wait(r).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Stop the old server, move the staged runtime to `runtime/<build>`, switch `current`, and keep only the
+/// previous build.
+pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
+    let (root, build) = (runtime_root(p), staged.build.clone());
     let dest = root.join(&build);
     let previous = current_build(p);
     if previous.as_deref() != Some(build.as_str()) {
@@ -393,7 +542,7 @@ pub fn install_runtime(bundle_resources: &Path, p: &Paths, arch: &str) -> Result
     if previous.as_deref() == Some(build.as_str()) {
         to_trash(&dest)?;
     }
-    fs::rename(&partial, &dest)?;
+    fs::rename(&staged.dir, &dest)?;
     point_current(p, &build)?;
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -585,10 +734,10 @@ fn parse_lsof(out: &str) -> Vec<Listener> {
     for l in out.lines() {
         if let Some(p) = l.strip_prefix('p') {
             pid = p.parse().ok();
-        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid) {
-            if let Ok(uid) = u.parse() {
-                found.push(Listener { pid, uid });
-            }
+        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid)
+            && let Ok(uid) = u.parse()
+        {
+            found.push(Listener { pid, uid });
         }
     }
     found
@@ -649,7 +798,8 @@ pub fn wait_healthy(port: u16, secs: u64) -> Result<(), LocalError> {
         if start.elapsed() >= Duration::from_secs(secs) {
             return Err(LocalError::NotHealthy);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // A cold server answers ~1.5 s after launch; a 500 ms poll added up to half a second to setup.
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1233,6 +1383,53 @@ mod tests {
         let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, uid: me }], me, None);
         assert!(token_works_if(port, "owner-token-secret", same_user));
         assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
+    }
+
+    #[test]
+    fn progress_reads_percent_then_checking_then_done() {
+        assert_eq!(progress_of(0), Progress::Unpacking(0));
+        assert_eq!(progress_of(425), Progress::Unpacking(42));
+        assert_eq!(progress_of(1000), Progress::Unpacking(100));
+        assert_eq!(progress_of(CHECKING), Progress::Checking);
+        assert_eq!(progress_of(STAGED), Progress::Done);
+    }
+
+    #[test]
+    fn a_broken_archive_fails_the_unpack_and_leaves_nothing_staged() {
+        let home = fs::canonicalize(tmp("broken-archive")).unwrap();
+        let res = home.join("Resources");
+        fs::create_dir_all(&res).unwrap();
+        let (archive, meta) = runtime_files(&res, std::env::consts::ARCH).unwrap();
+        fs::write(&archive, vec![7u8; 300_000]).unwrap();
+        fs::write(meta, r#"{"build":"bad","arch":"test"}"#).unwrap();
+        let p = paths(&home);
+        let err = Unpack::start(res, p.clone(), std::env::consts::ARCH).wait().unwrap_err();
+        assert!(matches!(&err, LocalError::Io(m) if m.starts_with("tar:")), "{err:?}");
+        assert!(!runtime_root(&p).join("bad-test.staged").exists() && !runtime_root(&p).join("bad-test.partial").exists());
+    }
+
+    /// Timing only: `TAPEDECK_PERF_RES=<folder with runtime-<arch>.tar.xz/.json> cargo test -p tapedeck-desktop
+    /// stage_real_runtime -- --ignored --nocapture`. Unpacks into `TAPEDECK_PERF_HOME` (a temporary home).
+    #[test]
+    #[ignore]
+    fn stage_real_runtime() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_PERF_RES").expect("TAPEDECK_PERF_RES"));
+        let home = PathBuf::from(std::env::var("TAPEDECK_PERF_HOME").expect("TAPEDECK_PERF_HOME"));
+        assert!(home.join("Library").exists() || fs::read_dir(&home).map(|mut d| d.next().is_none()).unwrap_or(true));
+        let p = paths(&home);
+        let u = Unpack::start(res, p.clone(), std::env::consts::ARCH);
+        let mut last = None;
+        while u.progress() != Progress::Done {
+            let now = u.progress();
+            if last != Some(now) && (matches!(now, Progress::Unpacking(n) if n % 10 == 0) || now == Progress::Checking) {
+                eprintln!("{:6.2} s  {now:?}", u.started.elapsed().as_secs_f32());
+                last = Some(now);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let staged = u.wait().unwrap();
+        eprintln!("{:6.2} s  staged {}", u.started.elapsed().as_secs_f32(), staged.dir.display());
+        assert!(!quarantined_anywhere(&staged.dir));
     }
 
     #[test]

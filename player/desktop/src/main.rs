@@ -18,8 +18,9 @@
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
 //!   TAPEDECK_TOUR=<n>               show the first-run tour at stop n (1-5)
 //!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
-//!   TAPEDECK_PERF=1                 print the time from opening the command pane to its first presented frame, by stage,
-//!                                   and how long each track change holds the UI thread
+//!   TAPEDECK_PERF=1                 print the time from process start to the first frame, the time from opening the
+//!                                   command pane to its first presented frame, by stage, and how long each track
+//!                                   change holds the UI thread
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
 //!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
@@ -135,6 +136,8 @@ struct Desktop {
     drag: Option<(usize, f32)>,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
+    /// `TAPEDECK_PERF`: still waiting for the first frame.
+    awaiting_first_frame: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +149,11 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    FirstFrame,
 }
+
+/// When `main` started, for the first-frame timing.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn after(secs: f64, m: Msg) -> Task<Msg> {
     Task::perform(
@@ -281,7 +288,8 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
+    let awaiting_first_frame = app.perf;
+    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame }, Task::batch(tasks))
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
@@ -327,6 +335,14 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
             d.app.bench = Some(Bench { start: None, frames: Vec::with_capacity(2000), secs: 5.0, px_per_s: 1400.0, done: false });
             Task::none()
         }
+        Msg::FirstFrame => {
+            if std::mem::take(&mut d.awaiting_first_frame)
+                && let Some(t0) = STARTED.get()
+            {
+                eprintln!("perf: first frame {:.0} ms after start", t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Task::none()
+        }
         Msg::Capture => window::latest().and_then(window::screenshot).map(Msg::Captured),
         Msg::Captured(s) => {
             if let Some(path) = &d.shot {
@@ -344,7 +360,7 @@ fn save_shot(path: &str, s: &window::Screenshot) {
         eprintln!("capture failed: bad buffer");
         return;
     };
-    let scale = s.scale_factor as f32;
+    let scale = s.scale_factor;
     let one_x = if scale > 1.01 {
         let hi = path.strip_suffix(".png").map_or_else(|| format!("{path}@2x.png"), |p| format!("{p}@2x.png"));
         match img.save(&hi) {
@@ -378,7 +394,11 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    Subscription::batch([d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)])
+    let mut subs = vec![d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)];
+    if d.awaiting_first_frame {
+        subs.push(window::frames().map(|_| Msg::FirstFrame));
+    }
+    Subscription::batch(subs)
 }
 
 /// The dev harness is driving this run (captures, benches, timings), or the caller asked for quiet.
@@ -484,6 +504,7 @@ mod quiet {
 }
 
 fn main() -> iced::Result {
+    let _ = STARTED.set(std::time::Instant::now());
     let quiet = quiet_mode();
     if quiet {
         quiet::rerun_in_bundle();

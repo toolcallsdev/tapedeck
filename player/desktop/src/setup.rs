@@ -1,11 +1,12 @@
 //! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
-use crate::local::{self, LocalError, Mode, Paths, PortState};
+use crate::local::{self, LocalError, Mode, Paths, PortState, Progress, Unpack};
 use crate::menu;
 use iced::widget::{Space, button, column, container, row, stack, text, text_input};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
@@ -18,6 +19,7 @@ const REMOTE: &str = "Connect to a server";
 const REMOTE_SUB: &str = "Use a Tapedeck server you already run on another computer.";
 const CONTINUE: &str = "Continue";
 const STEP_UNPACK: &str = "Unpacking Tapedeck…";
+const STEP_CHECK: &str = "Checking Tapedeck…";
 const STEP_START: &str = "Starting the server…";
 const STEP_SIGN_IN: &str = "Signing you in…";
 const USING_FOLDER: &str = "Using your music folder:";
@@ -78,6 +80,9 @@ pub struct Prepared {
     upgrade_failed: bool,
 }
 
+/// `App` carries the player's own message by value, as every `.map(Msg::App)` hands it over; boxing it would
+/// change each of those call sites for no measured gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
     App(AppMsg),
@@ -157,6 +162,13 @@ enum Stage {
 pub struct Setup {
     p: Paths,
     home: PathBuf,
+    /// `Contents/Resources` when the app runs from a bundle (it holds the runtime archives).
+    res: Option<PathBuf>,
+    /// The runtime unpack under way: started when the first setup screen opens, so the person's reading time
+    /// covers it; handed to `prepare` on Continue.
+    unpack: Option<Arc<Unpack>>,
+    /// When the app opened, for the setup timing lines.
+    opened: Instant,
     dev: bool,
     stage: Stage,
     mode: Option<Mode>,
@@ -242,8 +254,15 @@ fn tour_marker(p: &Paths) -> PathBuf {
     p.support.join("tour-shown")
 }
 
-/// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade.
-fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBuf>) -> Result<Prepared, Fault> {
+/// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade. `unpack` is the
+/// runtime unpack already under way (started when the app opened); it is waited for instead of unpacking again.
+fn prepare(
+    p: Paths,
+    home: PathBuf,
+    library: Option<PathBuf>,
+    res: Option<PathBuf>,
+    unpack: Option<Arc<Unpack>>,
+) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
     let env_text = std::fs::read_to_string(&p.env).ok();
     let lib = library
@@ -287,7 +306,11 @@ fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBu
         return Ok(Prepared::default());
     }
     let previous = local::current_build(&p).filter(|_| installed.is_some());
-    match local::install_runtime(&res, &p, std::env::consts::ARCH) {
+    let staged = match unpack {
+        Some(u) => u.wait(),
+        None => local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()),
+    };
+    match staged.and_then(|s| local::activate_runtime(&p, &s)) {
         Ok(()) => Ok(Prepared { previous, ..Default::default() }),
         Err(LocalError::Runtime(_)) if previous.is_some() => Ok(Prepared { upgrade_failed: true, ..Default::default() }),
         Err(e) => Err(fail(e)),
@@ -337,12 +360,19 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
 impl Setup {
     /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
     pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
-        let home = local::home();
+        Self::boot_at(local::home(), bundle_resources(), dev, signed_in)
+    }
+
+    /// `boot` for a given home folder and `Contents/Resources` (tests use a temporary home).
+    fn boot_at(home: PathBuf, res: Option<PathBuf>, dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
         let p = local::paths(&home);
         let mode = local::read_mode(&p);
         let mut s = Setup {
             p,
             home,
+            res,
+            unpack: None,
+            opened: Instant::now(),
             dev,
             stage: Stage::Off,
             mode,
@@ -378,6 +408,8 @@ impl Setup {
                     existing,
                     folder_error: false,
                 });
+                // First run: unpack while the person reads this screen (and maybe changes the folder).
+                s.unpack = s.start_unpack();
                 Task::none()
             }
         };
@@ -390,11 +422,33 @@ impl Setup {
         self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
     }
 
+    /// A background unpack of the bundled runtime, when the bundle's differs from the installed one.
+    fn start_unpack(&self) -> Option<Arc<Unpack>> {
+        let res = self.res.as_ref()?;
+        let arch = std::env::consts::ARCH;
+        local::runtime_needed(res, &self.p, arch).then(|| Unpack::start(res.clone(), self.p.clone(), arch))
+    }
+
     fn run(&mut self) -> Task<Msg> {
         self.stage = Stage::Working(Step::Unpacking);
         self.fault = None;
-        let (p, home, lib) = (self.p.clone(), self.home.clone(), self.library.clone());
-        blocking(move || prepare(p, home, lib, bundle_resources())).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+        // The unpack started at app open, or (upgrade, Try Again) a new one; kept here so the view shows its
+        // progress, and dropped when `prepare` returns.
+        if self.unpack.is_none() {
+            self.unpack = self.start_unpack();
+        }
+        let (p, home, lib, res, unpack) =
+            (self.p.clone(), self.home.clone(), self.library.clone(), self.res.clone(), self.unpack.clone());
+        blocking(move || prepare(p, home, lib, res, unpack)).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+    }
+
+    /// One setup timing line: since Continue (first run) and since the app opened.
+    fn log_step(&self, what: &str) {
+        let opened = self.opened.elapsed().as_secs_f32();
+        match self.continued {
+            Some(t0) => eprintln!("setup: {what} {:.1} s after Continue, {opened:.1} s after the app opened", t0.elapsed().as_secs_f32()),
+            None => eprintln!("setup: {what} {opened:.1} s after the app opened"),
+        }
     }
 
     /// Signs in, then shows the F8 notice if the runtime upgrade failed.
@@ -462,6 +516,14 @@ impl Setup {
                     }
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
+                    // The runtime unpacked in the background is not needed: Trash it once the unpack ends.
+                    if let Some(u) = self.unpack.take() {
+                        std::thread::spawn(move || {
+                            if let Ok(s) = u.wait() {
+                                let _ = local::discard_staged(&s);
+                            }
+                        });
+                    }
                     return app.update(AppMsg::Go(Route::Login)).map(Msg::App);
                 }
                 if c.existing.is_none() && protected(&self.home, &c.folder) {
@@ -475,16 +537,24 @@ impl Setup {
                 self.continued = Some(Instant::now());
                 self.run()
             }
-            Msg::Prepared(Err(f)) | Msg::Started(Err(f)) => {
+            Msg::Prepared(Err(f)) => {
+                self.unpack = None;
+                self.fault = Some(f);
+                Task::none()
+            }
+            Msg::Started(Err(f)) => {
                 self.fault = Some(f);
                 Task::none()
             }
             Msg::Prepared(Ok(prep)) => {
+                self.unpack = None;
+                self.log_step("runtime ready");
                 self.stage = Stage::Working(Step::Starting);
                 let p = self.p.clone();
                 blocking(move || start(p, prep)).map(|r| Msg::Started(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::Started(Ok(prep)) => {
+                self.log_step("server answering");
                 self.refresh_intel_note();
                 self.upgrade_failed = prep.upgrade_failed;
                 if prep.reused {
@@ -866,8 +936,17 @@ impl Setup {
         card(body, 520.0)
     }
 
+    /// "Unpacking Tapedeck… 42%" while tar reads the archive, then "Checking Tapedeck…" during the import check.
+    fn unpack_label(&self) -> String {
+        match self.unpack.as_ref().map(|u| u.progress()) {
+            Some(Progress::Unpacking(pct)) => format!("{STEP_UNPACK} {pct}%"),
+            Some(Progress::Checking) => STEP_CHECK.to_owned(),
+            Some(Progress::Done) | None => STEP_UNPACK.to_owned(),
+        }
+    }
+
     fn working_view(&self, step: Step) -> El<'_> {
-        let line = |s: Step, label: &'static str| -> El<'_> {
+        let line = |s: Step, label: String| -> El<'_> {
             let order = |x: Step| x as u8;
             let (glyph, color) = if order(s) < order(step) {
                 (th::icon::CHECK_CIRCLE, th::ACCENT)
@@ -881,7 +960,11 @@ impl Setup {
         };
         let mut body = column![row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12)]
             .push(intel_note_box(self.intel_note))
-            .push(column![line(Step::Unpacking, STEP_UNPACK), line(Step::Starting, STEP_START), line(Step::SigningIn, STEP_SIGN_IN)]
+            .push(column![
+                line(Step::Unpacking, self.unpack_label()),
+                line(Step::Starting, STEP_START.to_owned()),
+                line(Step::SigningIn, STEP_SIGN_IN.to_owned())
+            ]
                 .spacing(th::S12))
         .spacing(th::S20);
         if let Some(f) = &self.fault {
@@ -993,6 +1076,71 @@ mod tests {
         assert_eq!(form("ak", "", "").check(), Err(NO_PASSWORD));
         assert_eq!(form("ak", "secret1", "secret2").check(), Err(MISMATCH));
         assert_eq!(form(" AK ", "secret1", "secret1").check(), Ok(("ak".to_owned(), "secret1".to_owned())));
+    }
+
+    /// A temporary home, and a `Contents/Resources` holding a tiny runtime for this CPU whose `bin/python3`
+    /// passes the import check. Nothing here touches launchd or the real home.
+    fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
+        let (home, res, src) = (base.join("home"), base.join("Resources"), base.join("runtime"));
+        for d in [&home, &res, &src.join("bin")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let py = src.join("bin/python3");
+        std::fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
+        std::fs::write(src.join("RUNTIME.json"), json).unwrap();
+        let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
+        let ok = std::process::Command::new("/usr/bin/tar").arg("-cJf").arg(&archive).arg("-C").arg(&src).arg(".").status();
+        assert!(ok.unwrap().success());
+        std::fs::write(meta, json).unwrap();
+        (home, res)
+    }
+
+    /// The tester's "slow to load": the runtime used to unpack only after Continue. It now unpacks while the
+    /// first screen shows, and nothing is switched or started until the person continues.
+    #[test]
+    fn first_run_unpacks_while_the_choose_screen_shows() {
+        let (home, res) = fake_bundle("boot");
+        let (s, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(matches!(s.stage, Stage::Choose(_)), "the first screen is up");
+        let u = s.unpack.clone().expect("the unpack starts when the app opens, before Continue");
+        let staged = u.wait().unwrap();
+        assert_eq!(u.progress(), Progress::Done);
+        assert!(staged.dir.join("bin/python3").is_file() && staged.dir.join("RUNTIME.json").is_file());
+        let p = local::paths(&home);
+        assert_eq!(local::current_build(&p), None, "nothing is switched before Continue");
+        assert!(!p.plist.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
+    }
+
+    #[test]
+    fn no_unpack_without_a_first_run_screen() {
+        let (home, res) = fake_bundle("no-boot");
+        for (dev, signed_in) in [(true, false), (false, true)] {
+            let (s, _) = Setup::boot_at(home.clone(), Some(res.clone()), dev, signed_in);
+            assert!(s.unpack.is_none(), "dev={dev} signed_in={signed_in}");
+        }
+        local::write_mode(&local::paths(&home), Mode::Remote).unwrap();
+        let (s, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(s.unpack.is_none(), "remote mode");
+        let (s, _) = Setup::boot_at(home, None, false, false);
+        assert!(s.unpack.is_none(), "no bundle (cargo run)");
+    }
+
+    /// A person who quit on the first screen gets the finished unpack back instead of a second tar.
+    #[test]
+    fn a_finished_unpack_is_reused_and_can_be_discarded() {
+        let (home, res) = fake_bundle("reuse");
+        let p = local::paths(&home);
+        let first = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH).wait().unwrap();
+        std::fs::write(first.dir.join("marker"), "").unwrap();
+        let again = local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()).unwrap();
+        assert_eq!(again, first);
+        assert!(again.dir.join("marker").exists(), "reused, not unpacked again");
+        local::discard_staged(&again).unwrap();
+        assert!(!again.dir.exists());
     }
 
 }

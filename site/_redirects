@@ -1,1 +1,4 @@
 /download https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck.dmg 302
+/download/mac https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck.dmg 302
+/download/windows https://github.com/toolcallsdev/tapedeck/releases/download/desktop-0.1.0-preview/Tapedeck-0.1.0-windows-x86_64.zip 302
+/download/linux https://github.com/toolcallsdev/tapedeck/releases/download/desktop-0.1.0-preview/Tapedeck-0.1.0-linux-x86_64.tar.gz 302

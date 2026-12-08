@@ -8,7 +8,7 @@ Kept apart from the Profile page's weekly stats (`/api/profile`, another branch)
 import re
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from .store import Store, artist_key
 
@@ -42,8 +42,8 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
     """tz_offset_min: the listener's JS `Date.getTimezoneOffset()` (minutes behind UTC), so months follow their clock."""
     start, end, label = _range(period)
     shift = timedelta(minutes=tz_offset_min)
-    lo = (start.replace(tzinfo=timezone.utc) + shift).timestamp()
-    hi = (end.replace(tzinfo=timezone.utc) + shift).timestamp()
+    lo = (start.replace(tzinfo=UTC) + shift).timestamp()
+    hi = (end.replace(tzinfo=UTC) + shift).timestamp()
     rows = store.db.execute(
         "SELECT ts, video_id, title, artist, cover, event, duration FROM events"
         " WHERE account=? AND event IN ('play','finish') AND NOT imported AND ts>=? AND ts<? ORDER BY ts",
@@ -64,7 +64,7 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
                 untimed += 1
             continue
         plays[vid] += 1
-        local = datetime.fromtimestamp(r["ts"], timezone.utc) - shift
+        local = datetime.fromtimestamp(r["ts"], UTC) - shift
         days[local.strftime("%Y-%m-%d")] += 1
         for name in (n.strip() for n in (r["artist"] or "").split(",")):
             if name:

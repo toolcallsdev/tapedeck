@@ -774,7 +774,7 @@ impl Setup {
                 self.anywhere.view = Some(v);
                 self.anywhere.error = None;
                 self.anywhere.ask_funnel = false;
-                self.ready = false;
+                // The ready card stays: the overlay draws over it, and dismissing it later still starts the tour.
                 self.gather()
             }
             Msg::AnywhereClose => {
@@ -932,7 +932,11 @@ impl Setup {
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
-            menu::Action::Anywhere if local || self.dev => Task::done(Msg::AnywhereOpen(View::Guide)),
+            // Not over first-run setup or an error screen: it would open hidden and pop up later.
+            menu::Action::Anywhere if (local || self.dev) && matches!(self.stage, Stage::Off) && self.fault.is_none() => {
+                Task::done(Msg::AnywhereOpen(View::Guide))
+            }
+            menu::Action::Anywhere if local || self.dev => Task::none(),
             menu::Action::Anywhere => {
                 menu::info(ANYWHERE_REMOTE);
                 Task::none()

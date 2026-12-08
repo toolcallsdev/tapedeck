@@ -111,3 +111,13 @@ def test_funnel_visitors_cannot_claim_first_run_setup(make, monkeypatch):
     assert proxy.get("/api/setup", headers=funnel).json() == {"needed": False}
     assert proxy.post("/api/setup", json={"username": "me", "password": "secret123"}, headers=funnel).status_code == 403
     assert proxy.get("/api/setup").json() == {"needed": True}, "the Mac itself still can"
+
+
+def test_ipv6_clients_share_their_64_for_the_login_limit(make):
+    proxy = make("127.0.0.1")
+    bad = {"username": "nobody", "password": "wrong"}
+    for i in range(server.LOGIN_MAX_FAILS):
+        proxy.post("/api/login", json=bad, headers=ts(f"2001:db8:1:2::{i + 1:x}"))
+    # A new address in the same /64 is still limited; another /64 is not.
+    assert proxy.post("/api/login", json=bad, headers=ts("2001:db8:1:2::ffff")).status_code == 429
+    assert proxy.post("/api/login", json=bad, headers=ts("2001:db8:1:3::1")).status_code == 401

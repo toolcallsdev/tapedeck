@@ -194,8 +194,14 @@ def client_ip(request: Request) -> str:
     # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
     # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
     via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
-    fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()
-    return fwd[:64] if peer in LOOPBACK and via_tailscale and fwd else peer
+    fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
+    if not (peer in LOOPBACK and via_tailscale and fwd):
+        return peer
+    # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
+    with contextlib.suppress(ValueError):
+        if ipaddress.ip_address(fwd).version == 6:
+            return str(ipaddress.ip_network(f"{fwd}/64", strict=False))
+    return fwd
 
 
 class Auth:

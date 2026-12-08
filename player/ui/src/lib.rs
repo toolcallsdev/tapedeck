@@ -7,6 +7,7 @@ mod coach;
 pub mod covers;
 pub mod onboard;
 mod palette;
+pub mod sleep;
 pub mod theme;
 mod tint;
 mod view;

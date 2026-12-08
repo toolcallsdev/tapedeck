@@ -64,6 +64,11 @@ impl Queue {
     pub fn is_auto(&self, video_id: &str) -> bool {
         self.auto.contains(video_id)
     }
+    /// Which list the Autoplay answers belong to (an answer for another one is dropped).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn is_fetching(&self) -> bool {
         self.fetching
     }

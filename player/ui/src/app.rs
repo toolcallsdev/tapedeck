@@ -3,6 +3,7 @@
 
 use crate::covers::{self, Covers, Key, PX_LARGE, PX_SHELF, PX_SMALL, PX_TINT};
 use crate::palette::{self, Action, Filter, PItem, YtLink};
+use crate::sleep::{Sleep, Step, Timer};
 use crate::theme::{self as th, motion};
 use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
@@ -32,6 +33,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// The speaker the user picked last (`None`: the system default).
+    fn output_device(&self) -> Option<String> {
+        None
+    }
+    fn save_output_device(&self, _: Option<&str>) {}
     /// Whether the keyboard shortcuts tip was shown already (it is shown once, ever).
     fn shortcuts_shown(&self) -> bool {
         false
@@ -125,6 +131,8 @@ pub enum RowAct {
     Hide,
     /// Undo the download job that wrote this library song (owner only).
     Undo(i64),
+    /// Copy a link friends can open without Tapedeck.
+    CopyLink,
     /// Open the "Add to playlist" menu for this row.
     AddTo,
     /// Take this row out of the open playlist.
@@ -215,6 +223,14 @@ pub enum Message {
     /// The seek rail was let go: seek to where it was dragged.
     SeekRelease,
     Volume(f32),
+    /// Open or close the speaker menu beside the volume.
+    SpeakerMenu(bool),
+    /// Play on this speaker (`None`: the system default), and remember it.
+    PickSpeaker(Option<String>),
+    /// Start a sleep timer, or turn it off.
+    SleepTimer(Option<Sleep>),
+    /// Copy the song's (album's, playlist's) link and title.
+    CopyLink(Track),
     /// Save the volume if no change came after change number `.0`.
     SaveVolume(u64),
     ToggleMute,
@@ -579,6 +595,15 @@ pub struct Bench {
 }
 
 pub struct App {
+    /// The backend can pick a speaker (the desktop app; a browser can't): show the speaker button.
+    pub speaker_picker: bool,
+    /// The speaker menu is open with these speakers.
+    pub(crate) speakers: Option<Vec<String>>,
+    /// A running sleep timer, and the share of the volume it plays at now.
+    pub(crate) sleep: Option<Timer>,
+    sleep_gain: f32,
+    /// The sleep timer stopped at the end of a song: stay there (no Autoplay, no next song) until Play.
+    held_at_end: bool,
     pub(crate) client: Client,
     store: Box<dyn SessionStore>,
     pub(crate) audio: Box<dyn AudioBackend>,
@@ -773,9 +798,17 @@ impl App {
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
         let mut audio = audio;
         audio.set_volume(volume);
+        if let Some(speaker) = store.output_device() {
+            audio.set_output_device(Some(speaker));
+        }
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let mut app = Self {
+            speaker_picker: false,
+            speakers: None,
+            sleep: None,
+            sleep_gain: 1.0,
+            held_at_end: false,
             client,
             store,
             audio,
@@ -1096,6 +1129,21 @@ impl App {
         self.position
     }
 
+    /// The song playing or paused now (for the system's Now Playing).
+    pub fn current_track(&self) -> Option<&Track> {
+        self.queue.current()
+    }
+
+    /// Audio is playing (not paused).
+    pub fn audio_playing(&self) -> bool {
+        self.audio.is_playing()
+    }
+
+    /// The playing song's length once the audio knows it.
+    pub fn audio_duration(&self) -> Option<f64> {
+        self.audio.duration()
+    }
+
     /// The position the seek rail and time show: where it is dragged, else where audio is.
     pub(crate) fn shown_position(&self) -> f64 {
         self.seek_drag.unwrap_or(self.position)
@@ -1340,6 +1388,7 @@ impl App {
         for fx in effects {
             match fx {
                 Effect::Load { video_id, play, .. } => {
+                    self.held_at_end = false;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
                     if !play {
@@ -1380,6 +1429,10 @@ impl App {
                 }
                 Effect::Pause => self.audio.pause(),
                 Effect::Stop => {
+                    // Nothing left to play: a sleep timer would otherwise fire on whatever plays next.
+                    self.sleep = None;
+                    self.sleep_gain = 1.0;
+                    self.audio.set_volume(self.volume);
                     self.audio.pause();
                     self.position = 0.0;
                     tasks.push(self.retint());
@@ -1678,6 +1731,13 @@ impl App {
                 Some(t) => self.update(Message::Like(t)),
                 None => Task::none(),
             },
+            Action::CopyLink => match track {
+                Some(t) => {
+                    self.close_palette();
+                    self.update(Message::CopyLink(t))
+                }
+                None => Task::none(),
+            },
             Action::GoAlbum => match track.and_then(|t| t.album_id) {
                 Some(id) => self.go(Route::Album(id)),
                 None => Task::none(),
@@ -1776,6 +1836,11 @@ impl App {
                 let base = self.login.0.clone();
                 self.store.clear();
                 self.audio.pause();
+                self.sleep = None;
+                self.sleep_gain = 1.0;
+                self.held_at_end = false;
+                self.speakers = None;
+                self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
                 self.queue = Queue::default();
                 self.position = 0.0;
@@ -2118,10 +2183,17 @@ impl App {
             Message::Prev => match self.queue.prev(self.position) {
                 Some(fx) => self.run(fx),
                 None => {
+                    self.held_at_end = false;
                     self.audio.seek(0.0);
                     Task::none()
                 }
             },
+            Message::TogglePlay if self.held_at_end && !self.audio.is_playing() => {
+                // Stopped by the sleep timer at the end of a song: Play goes on to the next one.
+                self.held_at_end = false;
+                let fx = self.queue.next(self.position);
+                self.run(fx)
+            }
             Message::TogglePlay => {
                 if self.audio.is_playing() {
                     self.audio.pause();
@@ -2131,6 +2203,8 @@ impl App {
                 Task::none()
             }
             Message::Seek(s) => {
+                // Held at the end by the sleep timer, then moved back into the song: Play resumes there.
+                self.held_at_end = false;
                 self.audio.seek(s);
                 self.position = s;
                 self.seek_drag = None;
@@ -2143,6 +2217,35 @@ impl App {
             Message::SeekRelease => match self.seek_drag.take() {
                 Some(s) => self.update(Message::Seek(s)),
                 None => Task::none(),
+            },
+            Message::SpeakerMenu(open) => {
+                self.speakers = open.then(|| self.audio.output_devices());
+                Task::none()
+            }
+            Message::PickSpeaker(name) => {
+                self.speakers = None;
+                self.audio.set_output_device(name.clone());
+                self.store.save_output_device(name.as_deref());
+                self.toast(match name {
+                    Some(n) => format!("Playing on {n}"),
+                    None => "Playing on the Mac's current speaker".into(),
+                })
+            }
+            Message::SleepTimer(choice) => {
+                self.speakers = None;
+                // The timer runs on the playback tick, which only runs while something is queued.
+                if choice.is_some() && self.queue.current().is_none() {
+                    return self.toast("Play something first, then set the sleep timer".into());
+                }
+                self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
+                self.sleep_gain = 1.0;
+                self.audio.set_volume(self.volume);
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(Instant::now()));
+                self.toast(label)
+            }
+            Message::CopyLink(t) => match t.share_text() {
+                Some(text) => Task::batch([iced::clipboard::write(text), self.toast("Link copied".into())]),
+                None => self.toast("This has no link to share".into()),
             },
             Message::Volume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
@@ -3030,6 +3133,7 @@ impl App {
             },
             RowAct::Hide => self.update(Message::Hide(t)),
             RowAct::Undo(job) => self.update(Message::UndoJob(job)),
+            RowAct::CopyLink => self.update(Message::CopyLink(t)),
             // Both need the row's index; `Message::RowAction` handles them.
             RowAct::AddTo | RowAct::Remove => Task::none(),
         }
@@ -3181,7 +3285,29 @@ impl App {
         }
         let dur = self.duration();
         fx.extend(self.queue.on_progress(self.position, dur));
-        if self.audio.is_finished() {
+        let finished = self.audio.is_finished();
+        // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
+        // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
+        let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
+        if let Some(timer) = self.sleep.filter(|_| !slept) {
+            match timer.step(Instant::now()) {
+                Step::Stop => slept = true,
+                Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
+                    self.sleep_gain = g;
+                    self.audio.set_volume(self.volume * g);
+                }
+                Step::Gain(_) => {}
+            }
+        }
+        if slept {
+            self.sleep = None;
+            self.sleep_gain = 1.0;
+            self.audio.pause();
+            self.audio.set_volume(self.volume);
+            self.held_at_end |= finished;
+            return self.run(fx);
+        }
+        if finished && !self.held_at_end {
             fx.extend(self.queue.on_ended());
         }
         // Lyric line change starts its 180 ms highlight.
@@ -3369,6 +3495,10 @@ impl App {
             K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
+                Task::none()
+            }
+            K::Named(Named::Escape) if self.speakers.is_some() => {
+                self.speakers = None;
                 Task::none()
             }
             K::Named(Named::Escape) => {
@@ -3787,6 +3917,10 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub pauses: usize,
+        pub speaker: Option<String>,
+        pub finished: bool,
+        pub paused: bool,
         /// What `position()` answers: above 0 once "audio" is sounding.
         pub pos: f64,
     }
@@ -3795,12 +3929,29 @@ mod tests {
 
     impl AudioBackend for FakeAudio {
         fn load(&mut self, _: &str) {
-            self.0.borrow_mut().loads += 1;
+            let mut c = self.0.borrow_mut();
+            c.loads += 1;
+            c.paused = false;
         }
-        fn play(&mut self) {}
-        fn pause(&mut self) {}
+        fn play(&mut self) {
+            self.0.borrow_mut().paused = false;
+        }
+        fn pause(&mut self) {
+            let mut c = self.0.borrow_mut();
+            c.pauses += 1;
+            c.paused = true;
+        }
         fn seek(&mut self, s: f64) {
             self.0.borrow_mut().seeks.push(s);
+        }
+        fn output_devices(&self) -> Vec<String> {
+            vec!["MacBook Pro Speakers".into(), "Kitchen (AirPlay)".into()]
+        }
+        fn output_device(&self) -> Option<String> {
+            self.0.borrow().speaker.clone()
+        }
+        fn set_output_device(&mut self, name: Option<String>) {
+            self.0.borrow_mut().speaker = name;
         }
         fn set_volume(&mut self, v: f32) {
             self.0.borrow_mut().volumes.push(v);
@@ -3812,10 +3963,10 @@ mod tests {
             Some(200.0)
         }
         fn is_playing(&self) -> bool {
-            true
+            !self.0.borrow().paused
         }
         fn is_finished(&self) -> bool {
-            false
+            self.0.borrow().finished
         }
         fn error(&self) -> Option<String> {
             None
@@ -3826,6 +3977,7 @@ mod tests {
     struct Store {
         volume: Option<f32>,
         saved: Rc<RefCell<Vec<f32>>>,
+        speaker: Rc<RefCell<Option<String>>>,
         tip_shown: Rc<RefCell<bool>>,
     }
 
@@ -3841,6 +3993,12 @@ mod tests {
         }
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
+        }
+        fn output_device(&self) -> Option<String> {
+            self.speaker.borrow().clone()
+        }
+        fn save_output_device(&self, name: Option<&str>) {
+            *self.speaker.borrow_mut() = name.map(str::to_owned);
         }
         fn shortcuts_shown(&self) -> bool {
             *self.tip_shown.borrow()
@@ -3886,6 +4044,117 @@ mod tests {
             },
             false,
         )
+    }
+
+    #[test]
+    fn picked_speaker_is_used_and_remembered() {
+        let store = Store::default();
+        let saved = store.speaker.clone();
+        *saved.borrow_mut() = Some("Kitchen (AirPlay)".into());
+        let (mut app, calls) = test_app_with(store);
+        // The saved speaker is asked for at start.
+        assert_eq!(calls.borrow().speaker.as_deref(), Some("Kitchen (AirPlay)"));
+        let _ = app.update(Message::SpeakerMenu(true));
+        assert_eq!(app.speakers.as_ref().map(Vec::len), Some(2));
+        let _ = app.update(Message::PickSpeaker(None));
+        assert!(app.speakers.is_none(), "picking closes the menu");
+        assert_eq!(calls.borrow().speaker, None);
+        assert_eq!(*saved.borrow(), None);
+        let _ = app.update(Message::PickSpeaker(Some("MacBook Pro Speakers".into())));
+        assert_eq!(saved.borrow().as_deref(), Some("MacBook Pro Speakers"));
+    }
+
+    #[test]
+    fn sleep_timer_fades_then_pauses_and_puts_the_volume_back() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::Volume(0.8));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some());
+        // Five seconds left: half the volume.
+        app.sleep = Some(Timer::At(Instant::now() + Duration::from_secs(5)));
+        let _ = app.update(Message::Tick(Instant::now()));
+        let v = *calls.borrow().volumes.last().unwrap();
+        assert!((v - 0.4).abs() < 0.03, "{v}");
+        assert_eq!(calls.borrow().pauses, 0);
+        // Time is up.
+        app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().pauses, 1);
+        assert_eq!(*calls.borrow().volumes.last().unwrap(), 0.8);
+        assert!(app.sleep.is_none());
+        // Turned off before it ran out: nothing pauses, the volume is as set.
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(30))));
+        let _ = app.update(Message::SleepTimer(None));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    /// "Sleep at the end of this song" on the last song: when it ends, nothing else starts. Autoplay is not
+    /// fetched (its answer would start playing), and no next song is loaded, until Play.
+    #[test]
+    fn end_of_song_sleep_is_not_woken_by_autoplay() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        calls.borrow_mut().finished = true;
+        for _ in 0..3 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(calls.borrow().paused);
+        assert!(app.sleep.is_none());
+        // Autoplay's answer (to the prefetch made when the song started) lands while asleep: it must only
+        // queue its songs, not start one.
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        assert_eq!(calls.borrow().loads, loads, "a song started while asleep");
+        assert!(calls.borrow().paused);
+        // Play goes on to the next song.
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(calls.borrow().loads, loads + 1);
+        assert!(!calls.borrow().paused);
+    }
+
+    /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
+    #[test]
+    fn seeking_back_after_a_sleep_hold_resumes_the_song() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        calls.borrow_mut().finished = true;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(calls.borrow().paused);
+        let _ = app.update(Message::Seek(30.0));
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(calls.borrow().loads, loads, "skipped to the next song");
+        assert!(!calls.borrow().paused);
+    }
+
+    #[test]
+    fn sleep_timer_needs_something_playing_and_closes_the_menu() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SpeakerMenu(true));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_none(), "nothing queued: the timer would never run");
+        assert!(app.speakers.is_none());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some());
+        let _ = app.update(Message::SignOut);
+        assert!(app.sleep.is_none() && app.speakers.is_none());
+    }
+
+    #[test]
+    fn copy_link_needs_a_link() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::CopyLink(song("v1", "c")));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Link copied"));
+        let _ = app.update(Message::CopyLink(Track { title: "x".into(), ..Default::default() }));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "This has no link to share"));
     }
 
     #[test]

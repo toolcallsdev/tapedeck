@@ -133,6 +133,9 @@ impl App {
         if t.artist_id.is_some() {
             sheet.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
+        if t.share_link().is_some() {
+            sheet.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
+        }
         let more = w::icon_button_sized(w::ico(icon::MORE, th::ICON_SM, th::TEXT_2), th::TOUCH, Some(toggle));
         let more: El<'a> = w::popup(more, open.then(|| w::menu_box(sheet)), Message::OpenMenu(None)).into();
         let title_c = if self.is_playing(t) { th::ACCENT } else { th::TEXT };

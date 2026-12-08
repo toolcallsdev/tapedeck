@@ -810,6 +810,9 @@ pub mod icon {
     pub const WIFI: char = '\u{e4ea}';
     pub const YOUTUBE: char = '\u{e4fc}';
     pub const APPLE: char = '\u{e516}';
+    pub const SPEAKER_HIFI: char = '\u{ea08}';
+    pub const TIMER: char = '\u{e492}';
+    pub const EXPORT: char = '\u{eaf0}';
     pub const PLAYLIST: char = '\u{e6aa}';
     pub const SHUFFLE: char = '\u{e422}';
     pub const PENCIL: char = '\u{e3b4}';

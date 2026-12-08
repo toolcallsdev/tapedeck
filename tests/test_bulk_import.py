@@ -652,3 +652,38 @@ def test_one_song_stuck_on_an_outage_does_not_slow_the_rest(ytm, monkeypatch):
     job = store.import_summary(iid)
     assert (job["songs"]["matched"], job["missed"]) == (59, []), "the stuck song is never a miss"
     assert len(waits) <= 3 and max(waits) <= 60, f"batches that made progress didn't pause: {waits}"
+
+
+def test_one_odd_row_or_an_id_like_header_does_not_hide_a_takeout_file():
+    files = {
+        "t/bibliotheque.csv": b"Identifiant,Titre,Album,Artiste 1\n"  # an 11-letter header word, like a video id
+                              b"aaaaaaaaaaa,Chanson,Album,Chanteuse\nbbbbbbbbbbb,Sans artiste,Album\n"
+                              b"ccccccccccc,Autre,Album,Quelqu'un\n",
+    }
+    lib = exports.read(exports.Export.from_files(files))
+    assert [t.title for t in lib.likes] == ["Chanson", "Sans artiste", "Autre"]
+
+
+def test_a_text_export_with_old_mac_line_endings_reads(tmp_path):
+    rows = "\r".join(["Name\tArtist\tAlbum"] + [f"Song {i}\tSinger\tAlbum" for i in range(400)]) + "\r"
+    lib = exports.read(exports.Export.from_files({"Long.txt": b"\xff\xfe" + rows.encode("utf-16-le")}))
+    assert len(lib.playlists[0].songs) == 400
+
+
+def test_looking_through_heads_has_a_budget(monkeypatch):
+    monkeypatch.setattr(exports, "PEEK_TOTAL", 5000)
+    files = {f"x/f{i}.csv": b"a,b\n" + b"1,2\n" * 500 for i in range(10)}
+    with pytest.raises(ValueError, match="too many files to look through"):
+        exports.read(exports.Export.from_files(files))
+
+
+def test_a_playlist_link_import_lets_finished_workers_go_too(ytm, monkeypatch):
+    done = threading.Thread(target=lambda: None)
+    done.start()
+    done.join()
+    service._imports.append(done)
+    monkeypatch.setattr(ytm, "playlist_tracks", lambda pid, limit=100: (
+        {"title": "Gym"}, [Track(title="Lift", artists=["X"], video_id="lllllllllll")]), raising=False)
+    service.Deck("owner").import_playlist("https://music.youtube.com/playlist?list=PLgym")
+    assert done not in service._imports
+    service.wait_imports()

@@ -31,6 +31,7 @@ MAX_NESTED = 20                 # zips inside zips opened per export (Apple's: 2
 NESTED_MAX = 2 * 1024 ** 3      # every zip inside a zip of one export together, copied out once to temporary files
 READ_SUFFIXES = (".json", ".csv", ".xml", ".txt")
 HEAD = 64 * 1024                # what a reader looks at to decide whether a file is one of the library files
+PEEK_TOTAL = 256 * 1024 * 1024  # all the heads looked at in one export (200,000 entries x 64 KB would be 12 GB)
 Opener = Callable[[], BinaryIO]
 
 
@@ -56,6 +57,7 @@ class Export:
     def __init__(self, files: dict[str, Opener], stack: ExitStack | None = None):
         self.files = files
         self.total = 0
+        self.peeked = 0
         self._stack = stack or ExitStack()  # the zips and temporary files the openers keep open
 
     def close(self) -> None:
@@ -123,13 +125,17 @@ class Export:
     def head(self, name: str, n: int = HEAD) -> bytes:
         """The first `n` bytes, to tell a library file from anything else without reading all of it."""
         with self.files[name]() as f:
-            return f.read(n)
+            data = f.read(n)
+        self.peeked += len(data)
+        if self.peeked > PEEK_TOTAL:
+            raise ValueError("That export has too many files to look through. Choose the export your music service sent you.")
+        return data
 
     def head_text(self, name: str, n: int = HEAD) -> str:
-        """The head as text, cut back to its last whole line."""
+        """The head as text, cut back to its last whole line (any line ending: \n, \r\n or \r), lines joined by \n."""
         raw = self.head(name, n)
-        text = _decode(raw)
-        return text if len(raw) < n else text[:max(text.rfind("\n"), 0)]
+        lines = _decode(raw).splitlines()
+        return "\n".join(lines if len(raw) < n else lines[:-1])
 
     def read(self, name: str) -> bytes:
         data = _read_capped(self.files[name]())
@@ -139,7 +145,8 @@ class Export:
         return data
 
     def text(self, name: str) -> str:
-        return _decode(self.read(name))
+        """The whole file as text, line endings made \n (a text export may use \r alone)."""
+        return "\n".join(_decode(self.read(name)).splitlines())
 
     def json(self, name: str):
         try:
@@ -450,18 +457,20 @@ def _playlist_title(path: str) -> str:
 
 
 def _takeout_kind(rows: list[list[str]]) -> tuple[str, int] | None:
-    """("subs" | "library" | "playlist", the header row's index) from a CSV's first rows, or None."""
-    for i, r in enumerate(rows[:12]):
-        nxt = [x for x in rows[i + 1:i + 4] if x and any(c.strip() for c in x)]
-        if not r or not nxt:
+    """("subs" | "library" | "playlist", the header row's index) from a CSV's first rows, or None. Takeout always
+    writes a header first; an older playlist export puts a playlist block, a blank line, then the video header. A
+    file is judged by at least half of the rows under the header, so one odd row (a song with no artist) doesn't hide it."""
+    heads = [0] + [i + 1 for i, r in enumerate(rows[:12]) if not any(c.strip() for c in r)]
+    for h in heads:
+        data = [r for r in rows[h + 1:h + 6] if any(c.strip() for c in r)]
+        if h >= len(rows) or not data:
             continue
-        if all(len(x) >= 3 and _CHANNEL_ID.match(x[0].strip()) for x in nxt):
-            return "subs", i
-        if not _VIDEO_ID.match(r[0].strip()) and all(_VIDEO_ID.match(x[0].strip()) for x in nxt):
-            if all(len(x) >= 4 and x[1].strip() for x in nxt):
-                return "library", i
-            if all(len(x) <= 3 for x in nxt):
-                return "playlist", i
+        most = (len(data) + 1) // 2  # at least half
+        if sum(len(r) >= 3 and bool(_CHANNEL_ID.match(r[0].strip())) for r in data) >= most:
+            return "subs", h
+        ids = [r for r in data if _VIDEO_ID.match(r[0].strip())]
+        if len(ids) >= most:
+            return ("library" if sum(len(r) >= 4 for r in ids) >= (len(ids) + 1) // 2 else "playlist"), h
     return None
 
 

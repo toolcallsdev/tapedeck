@@ -506,9 +506,15 @@ def _start_bulk(iid: int, account: str, ytm: YTM | None = None) -> None:
                  cached=lambda store, t: store.xmatch_get(match_key(t))[0])
         _forget_feeds(account)  # imported likes and artists show in the next feed
 
-    t = threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
+    _start_import_thread(run, f"bulk-import-{iid}")
+
+
+def _start_import_thread(run, name: str) -> None:
+    """Start an import worker, registered so tests and shutdown can wait for it. Finished ones are let go, so a
+    long-running server keeps only live workers."""
+    t = threading.Thread(target=run, name=name, daemon=True)
     with _imports_lock:
-        _imports[:] = [x for x in _imports if x.is_alive()]  # a long-running server keeps only live workers
+        _imports[:] = [x for x in _imports if x.is_alive()]
         _imports.append(t)
     t.start()
 
@@ -920,10 +926,7 @@ class Deck:
         def run():  # fill() logs a failure and marks the playlist "failed" itself
             importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
 
-        t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
-        with _imports_lock:
-            _imports.append(t)
-        t.start()
+        _start_import_thread(run, f"import-{pid}")
         return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
                 "truncated": truncated}
 

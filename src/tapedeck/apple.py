@@ -64,7 +64,9 @@ def fetch(link: str) -> tuple[str, list[Track]]:
         raise ValueError(f"Not an Apple Music playlist or album link: {link}")
     resp = requests.get(url, headers={"User-Agent": config.UA}, timeout=20)
     if resp.status_code == 404:
-        raise ValueError("Apple Music could not find this playlist, or it is not public")
+        raise ValueError("Apple Music won't show this playlist: it's private or it doesn't exist. On iPhone, touch and "
+                         "hold the playlist and tap Share Playlist; on a Mac, select it, click More then Share then "
+                         "Copy Link. Paste that link here.")
     resp.raise_for_status()
     # Apple sends no charset, so requests would guess Latin-1 and turn "Today’s Hits" into "Todayâs Hits".
     return parse_page(resp.content.decode("utf-8", errors="replace"))

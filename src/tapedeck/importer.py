@@ -32,14 +32,31 @@ def classify(link: str) -> tuple[str, str] | None:
     return None
 
 
+YT_NOT_SHARED = ("YouTube Music won't show this playlist: it's private or it doesn't exist. In YouTube Music, open "
+                 "the playlist, select the pencil (Edit), set its privacy to Public or Unlisted, select Save, and paste "
+                 "the link again.")
+YT_LIKED = ("Your Liked Music is private to your account, so a link to it can't be read. In YouTube Music, add the "
+            "songs to a playlist, set it to Public or Unlisted, and paste that playlist's link.")
+SPOTIFY_LIKED = ("Liked Songs can't be read from a link. In Spotify, select Create then Playlist, add your liked songs "
+                 "to it, and paste that playlist's link.")
+
+
 def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
     """(source, name, tracks, truncated). YouTube tracks are ready to play; the others still need matching."""
+    if re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?collection/tracks", link):
+        raise ValueError(SPOTIFY_LIKED)
     kind = classify(link)
     if not kind:
         raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
     source, ref = kind
     if source == "youtube":
-        meta, tracks = ytm.playlist_tracks(ref, limit=YT_IMPORT_LIMIT)
+        if ref == "LM":
+            raise ValueError(YT_LIKED)
+        try:
+            meta, tracks = ytm.playlist_tracks(ref, limit=YT_IMPORT_LIMIT)
+        except (KeyError, IndexError, TypeError) as e:
+            # ytmusicapi can't find the page's contents: YouTube Music shows nothing for a private or missing list.
+            raise ValueError(YT_NOT_SHARED) from e
         return source, meta.get("title") or "YouTube Music playlist", tracks, False
     if source == "spotify":
         name, tracks, truncated = spotify.fetch(ref)

@@ -120,6 +120,10 @@
   }
   .first p { color: var(--ink-2); font-size: 17px; line-height: 1.6; margin-top: 14px; }
   .first kbd { font-family: inherit; font-weight: 500; color: var(--ink); }
+  .first a, .hero .compat a { color: var(--ink); text-underline-offset: 3px; }
+  .steps { text-align: left; max-width: 520px; margin: 18px auto 0; padding-left: 1.4em; color: var(--ink-2); font-size: 17px; line-height: 1.6; }
+  .steps li { margin-top: 8px; padding-left: 4px; }
+  .steps li::marker { color: var(--ink); font-weight: 600; }
 
   footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 96px 0 40px; color: var(--ink-3); font-size: 14px; }
   footer a { text-decoration: none; }
@@ -155,6 +159,7 @@
         <p class="sub">Search any song, play it ad-free and keep it in your own library. Set up in one window.</p>
         <a class="cta" href="/download"><i class="ph ph-apple-logo" aria-hidden="true"></i>Download for Mac</a>
         <p class="compat">Free and open source. macOS 13 or newer, Apple silicon and Intel.</p>
+        <p class="compat"><a href="#first">macOS blocks the first launch. Here's the 30-second fix.</a></p>
       </section>
 
       <figure class="shot">
@@ -166,9 +171,16 @@
         </div>
       </figure>
 
-      <section class="first">
+      <section class="first" id="first">
         <h2>Opening it the first time</h2>
-        <p>tapedeck isn't signed by Apple yet, so macOS stops the first launch. Open <kbd>System Settings</kbd>, then <kbd>Privacy &amp; Security</kbd>, and click <kbd>Open Anyway</kbd>. After that it opens like any other app.</p>
+        <p>tapedeck isn't notarized by Apple, so the first time you open it macOS says it can't check it and won't open it. That's expected. You allow it once:</p>
+        <ol class="steps">
+          <li>Drag tapedeck to Applications and open it once. macOS stops it; close the message.</li>
+          <li>Choose <kbd>Apple menu</kbd> &gt; <kbd>System Settings</kbd>, then click <kbd>Privacy &amp; Security</kbd> in the sidebar.</li>
+          <li>Scroll down to <kbd>Security</kbd> and click <kbd>Open Anyway</kbd> next to tapedeck. The button shows for about an hour after step 1.</li>
+          <li>Enter your Mac login password, then click <kbd>OK</kbd>. If the warning shows again, click <kbd>Open</kbd>.</li>
+        </ol>
+        <p>After that it opens like any other app. <a href="https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac">Apple's guide to this screen</a>.</p>
       </section>
     </main>
 

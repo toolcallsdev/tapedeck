@@ -99,8 +99,12 @@ def client_ip(request: Request) -> str:
     """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
     X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback."""
     peer = request.client.host if request.client else "?"
-    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return fwd[:64] if peer in LOOPBACK and fwd else peer
+    hd = request.headers
+    # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
+    # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
+    via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
+    fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()
+    return fwd[:64] if peer in LOOPBACK and via_tailscale and fwd else peer
 
 
 class Auth:
@@ -302,7 +306,7 @@ def r_whoami(request):
 
 # Wrong passwords: 8 per client address per 10 minutes, then 429 until the window passes.
 LOGIN_WINDOW, LOGIN_MAX_FAILS = 600.0, 8
-_login_fails: dict[str, list[float]] = {}
+_login_fails: "OrderedDict[str, list[float]]" = OrderedDict()  # least recently used first
 _login_lock = threading.Lock()
 
 
@@ -310,11 +314,12 @@ LOGIN_TABLE_MAX = 10_000
 
 
 def _recent_fails(ip: str, now: float) -> list[float]:
-    if len(_login_fails) > LOGIN_TABLE_MAX:  # many addresses (Funnel is on the internet): drop the quiet ones
-        for k in [k for k, v in _login_fails.items() if not v or now - v[-1] >= LOGIN_WINDOW]:
-            del _login_fails[k]
     fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
     _login_fails[ip] = fails
+    _login_fails.move_to_end(ip)
+    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen addresses.
+    while len(_login_fails) > LOGIN_TABLE_MAX:
+        _login_fails.popitem(last=False)
     return fails
 
 

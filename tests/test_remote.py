@@ -9,6 +9,11 @@ OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
 IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
 
 
+def ts(addr):
+    """What Tailscale Serve adds to a request it proxies for a tailnet user."""
+    return {"X-Forwarded-For": addr, "Tailscale-User-Login": "jane@example.com"}
+
+
 def h(tok):
     return {"Authorization": f"Bearer {tok}"}
 
@@ -68,21 +73,29 @@ def test_remote_is_owner_only(make):
 
 def test_login_failure_table_stays_bounded(make, monkeypatch):
     monkeypatch.setattr(server, "LOGIN_TABLE_MAX", 50)
-    old = 0.0  # long outside the window
-    server._login_fails.update({f"10.0.{i // 250}.{i % 250}": [old] for i in range(200)})
+    import time
+    recent = time.time()  # all still inside the window: pruning quiet ones alone would keep every one
+    server._login_fails.update({f"10.0.{i // 250}.{i % 250}": [recent] for i in range(200)})
     c = make("127.0.0.1")
-    c.post("/api/login", json={"username": "x", "password": "y"}, headers={"X-Forwarded-For": "100.64.0.1"})
+    c.post("/api/login", json={"username": "x", "password": "y"}, headers=ts("100.64.0.1"))
     assert len(server._login_fails) <= 50
+    assert "100.64.0.1" in server._login_fails, "the address just seen is kept; the least recent go"
 
 
 def test_login_limit_keys_on_the_forwarded_client_behind_the_proxy(make):
     proxy = make("127.0.0.1")
     bad = {"username": "nobody", "password": "wrong"}
     for _ in range(server.LOGIN_MAX_FAILS):
-        assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.9"}).status_code == 401
-    assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.9"}).status_code == 429
+        assert proxy.post("/api/login", json=bad, headers=ts("100.64.0.9")).status_code == 401
+    assert proxy.post("/api/login", json=bad, headers=ts("100.64.0.9")).status_code == 429
     # Someone else behind the same proxy is not locked out by that one client.
-    assert proxy.post("/api/login", json=bad, headers={"X-Forwarded-For": "100.64.0.10"}).status_code == 401
+    assert proxy.post("/api/login", json=bad, headers=ts("100.64.0.10")).status_code == 401
+    # Without Tailscale's marker, a made-up header on loopback is ignored (keyed on 127.0.0.1, not 5.6.7.8).
+    local = make("127.0.0.1")
+    server._login_fails.clear()
+    for _ in range(server.LOGIN_MAX_FAILS):
+        local.post("/api/login", json=bad, headers={"X-Forwarded-For": "1.2.3.4"})
+    assert local.post("/api/login", json=bad, headers={"X-Forwarded-For": "5.6.7.8"}).status_code == 429
     # A LAN client can't dodge its own limit with a made-up header.
     lan = make("192.168.1.50")
     for _ in range(server.LOGIN_MAX_FAILS):

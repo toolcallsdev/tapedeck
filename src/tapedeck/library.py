@@ -2,15 +2,17 @@
 import re
 import shutil
 import tempfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
 import requests
-import yt_dlp
-from mutagen.mp4 import MP4, MP4Cover
 
 from . import config
+
+_LOG_INITED: set[tuple[Path, int, int]] = set()
+_LOG_LOCK = threading.Lock()
 
 FORMAT = "140/bestaudio[ext=m4a]"  # AAC m4a: plays natively on iOS, no re-encode
 
@@ -27,6 +29,7 @@ def target_path(root: Path, album_artist: str, album: str, track: int | None, ti
 
 
 def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
+    from mutagen.mp4 import MP4, MP4Cover
     m = MP4(path)
     fields = {"\xa9nam": "title", "\xa9ART": "artist", "\xa9alb": "album", "aART": "album_artist",
               "\xa9day": "year", "\xa9cmt": "comment"}
@@ -43,6 +46,7 @@ def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
 
 
 def fetch_audio(video_id: str, workdir: Path) -> tuple[Path, dict]:
+    import yt_dlp
     opts = config.ytdl_opts(format=FORMAT, outtmpl=str(workdir / "%(id)s.%(ext)s"), noprogress=True, retries=10)
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=True)
@@ -68,24 +72,33 @@ class Log:
                 "failed": "INTEGER", "error": "TEXT", "finished": "TEXT"}
 
     def __init__(self, path: Path | None = None):
-        from .store import connect
-        self.db = connect(path)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS files (job INTEGER, video_id TEXT, spotify_id TEXT,
-                           path TEXT UNIQUE, created TEXT)""")
-        self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT)")
-        for table, cols in (("files", self.FILE_COLS), ("jobs", self.JOB_COLS)):  # phase-1 DBs lack these
-            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
-            for name, typ in cols.items():
-                if name not in have:
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-        # phase-1 jobs: give them a status and real counts so the UI can show and undo them
-        self.db.execute("""UPDATE jobs SET status='done',
-                           done=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id),
-                           total=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id), failed=0
-                           WHERE status IS NULL""")
-        # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
-        self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
-        self.db.commit()
+        from .store import _db_key, connect
+        db_path = (path or config.data_dir() / "tapedeck.db").resolve()
+        self.db = connect(db_path)
+        key = _db_key(db_path)
+        if key not in _LOG_INITED:
+            with _LOG_LOCK:
+                key = _db_key(db_path)
+                if key not in _LOG_INITED:
+                    self.db.execute("""CREATE TABLE IF NOT EXISTS files (job INTEGER, video_id TEXT, spotify_id TEXT,
+                                       path TEXT UNIQUE, created TEXT)""")
+                    self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT)")
+                    for table, cols in (("files", self.FILE_COLS), ("jobs", self.JOB_COLS)):  # phase-1 DBs lack these
+                        have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                        for name, typ in cols.items():
+                            if name not in have:
+                                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+                    # phase-1 jobs: give them a status and real counts so the UI can show and undo them
+                    self.db.execute("""UPDATE jobs SET status='done',
+                                       done=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id),
+                                       total=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id), failed=0
+                                       WHERE status IS NULL""")
+                    # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
+                    self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
+                    self.db.execute("CREATE INDEX IF NOT EXISTS files_vid ON files(video_id)")
+                    self.db.execute("CREATE INDEX IF NOT EXISTS files_job ON files(job)")
+                    self.db.commit()
+                    _LOG_INITED.add(_db_key(db_path))
 
     def ask(self, job: int, video_ids: list[str]) -> None:
         self.db.executemany("INSERT OR IGNORE INTO asked VALUES (?,?)", [(job, v) for v in video_ids if v])

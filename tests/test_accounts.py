@@ -223,3 +223,20 @@ def test_a_person_sees_only_their_own_download_jobs(client, sara):
     service.Deck("owner", account="sara").log.new_job(label="sara's", actor="sara", status="done")
     assert [j["label"] for j in client.get("/api/jobs", headers=h(sara)).json()] == ["sara's"]
     assert len(client.get("/api/jobs", headers=h(OWNER)).json()) == 2
+
+
+def test_a_login_removed_by_another_process_stops_working_at_once(tmp_path):
+    """`tapedeck account remove` / `account password` run as their own process, so the server never hears about
+    the change. A token lookup must ask the database every time, or a removed person keeps their access."""
+    import sqlite3
+    s = Store(tmp_path / "t.db")
+    tok = s.add_account("sara")
+    sess = s.new_session("sara")
+    assert s.account_for_token(tok) == "sara" and s.account_for_token(sess) == "sara"
+    other = sqlite3.connect(tmp_path / "t.db")  # another process: the CLI
+    other.execute("DELETE FROM accounts WHERE name='sara'")
+    other.execute("DELETE FROM sessions WHERE account='sara'")
+    other.commit()
+    other.close()
+    assert s.account_for_token(tok) is None
+    assert s.account_for_token(sess) is None

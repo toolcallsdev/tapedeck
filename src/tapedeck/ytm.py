@@ -7,7 +7,16 @@ import string
 import threading
 import time
 
-from ytmusicapi import YTMusic
+YTMusic = None
+
+
+def _ytmusic(**kw):
+    global YTMusic
+    if YTMusic is None:
+        from ytmusicapi import YTMusic as _YTMusic
+        YTMusic = _YTMusic
+    return YTMusic(**kw)
+
 
 from . import config
 from .match import best, norm
@@ -97,7 +106,7 @@ class Visitor:
     and a new session carrying only the saved id kept it."""
 
     def __init__(self, path, pace):
-        self.api = YTMusic(proxies=config.proxies())
+        self.api = _ytmusic(proxies=config.proxies())
         self._pace = pace  # the shared YTM pacing: these calls count against the same budget
         saved = path.read_text().strip() if path.exists() else ""
         if saved:
@@ -137,11 +146,26 @@ class YTM:
     """One shared instance in the server: a lock keeps requests paced, and small TTL caches keep the UI fast."""
 
     def __init__(self, gap: float = 1.0):
-        self.api = YTMusic(proxies=config.proxies())
+        self._api = None
         self.gap = gap
         self._lock = threading.Lock()
         self._last = 0.0
         self._cache: dict[tuple, tuple[float, object]] = {}
+        # Its own lock, not `_lock`: `_pace` sleeps while holding that one, and a cache hit must not wait for it.
+        # Every read, insert and eviction takes this lock; imports call in from several threads at once.
+        self._cache_lock = threading.Lock()
+
+    @property
+    def api(self):
+        if self._api is None:
+            with self._lock:
+                if self._api is None:
+                    self._api = _ytmusic(proxies=config.proxies())
+        return self._api
+
+    @api.setter
+    def api(self, value):
+        self._api = value
 
     def _pace(self):  # at most one request per `gap` seconds, across threads
         with self._lock:
@@ -151,15 +175,17 @@ class YTM:
             self._last = time.monotonic()
 
     def _cached(self, key: tuple, ttl: float, fn):
-        hit = self._cache.get(key)
+        with self._cache_lock:
+            hit = self._cache.get(key)
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
         self._pace()
-        val = fn()
-        self._cache[key] = (time.monotonic(), val)
-        if len(self._cache) > 500:  # crude bound; oldest first
-            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
-                self._cache.pop(k, None)
+        val = fn()  # outside the lock: a slow upstream call must not block other threads' cache hits
+        with self._cache_lock:
+            self._cache[key] = (time.monotonic(), val)
+            if len(self._cache) > 500:  # crude bound; oldest first
+                for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+                    del self._cache[k]
         return val
 
     def search(self, query: str, limit: int = 10) -> list[Track]:
@@ -211,7 +237,7 @@ class YTM:
         return tracks
 
     def playlist_tracks(self, playlist_id: str, limit: int = 100) -> tuple[dict, list[Track]]:
-        p = self._cached(("playlist", playlist_id), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
+        p = self._cached(("playlist", playlist_id, limit), 1800,lambda: self.api.get_playlist(playlist_id, limit=limit))
         return p, [_track(t) for t in p.get("tracks") or [] if t.get("videoId")]
 
     def artist(self, channel_id: str) -> dict:

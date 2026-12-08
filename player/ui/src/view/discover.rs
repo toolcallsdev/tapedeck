@@ -54,15 +54,16 @@ impl App {
         let above = ys.get(first).copied().unwrap_or(th::PAGE_HEAD) - th::PAGE_HEAD;
         let below = (self.shelf_y.1 - ys.get(last).copied().unwrap_or(self.shelf_y.1)).max(0.0);
         let bottom_pad = if self.column_shown() { th::S24 } else { th::CAPSULE_CLEARANCE };
-        let shelves = feed.shelves[first..last].iter().enumerate().map(|(k, s)| {
+        let shelves = iced::widget::keyed_column(feed.shelves[first..last].iter().enumerate().map(|(k, s)| {
             let si = first + k;
-            container(if is_rows_shelf(&s.id) { self.quick_picks(si, s) } else { self.cover_shelf(si, s) })
-                .height(shelf_height(&s.id) + th::SECTION_GAP)
-                .into()
-        });
-        let content = column![header, Space::new().height(above)]
-            .extend(shelves)
-            .push(Space::new().height(below + bottom_pad))
+            (
+                si,
+                container(if is_rows_shelf(&s.id) { self.quick_picks(si, s) } else { self.cover_shelf(si, s) })
+                    .height(shelf_height(&s.id) + th::SECTION_GAP)
+                    .into(),
+            )
+        }));
+        let content = column![header, Space::new().height(above), shelves, Space::new().height(below + bottom_pad)]
             .padding(Padding { top: th::LIST_TOP, right: 0.0, bottom: 0.0, left: th::PANEL_INSET_L - th::S8 });
         scrollable(content)
             .id(discover_id())

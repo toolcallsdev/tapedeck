@@ -130,6 +130,8 @@ fn share_links_open_without_tapedeck() {
     assert_eq!(album.share_link().as_deref(), Some("https://music.youtube.com/browse/MPREb_x"));
     let pl = t(serde_json::json!({ "kind": "playlist", "title": "Mix", "playlist_id": "VLPLabc" }));
     assert_eq!(pl.share_text().as_deref(), Some("Mix\nhttps://music.youtube.com/playlist?list=PLabc"));
+    let own = t(serde_json::json!({ "kind": "playlist", "title": "Mine", "playlist_id": "td-0a1b2c3d4e5f" }));
+    assert_eq!(own.share_link(), None);
     let nothing = t(serde_json::json!({ "title": "Local file" }));
     assert_eq!(nothing.share_text(), None);
 }

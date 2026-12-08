@@ -47,8 +47,9 @@ impl Track {
         match self.kind {
             Kind::Song => self.video_id.as_ref().map(|v| format!("https://song.link/y/{v}")),
             Kind::Album => self.album_id.as_ref().map(|a| format!("{YTM}/browse/{a}")),
+            // Tapedeck's own playlists ("td-") live only on this server: there is no public link.
             Kind::Playlist => {
-                let id = self.playlist_id.as_deref()?;
+                let id = self.playlist_id.as_deref().filter(|id| !id.starts_with("td-"))?;
                 Some(format!("{YTM}/playlist?list={}", id.strip_prefix("VL").unwrap_or(id)))
             }
             Kind::Artist => self.artist_id.as_ref().map(|a| format!("{YTM}/channel/{a}")),

@@ -4615,6 +4615,7 @@ dependencies = [
  "tapedeck-core",
  "tapedeck-ui",
  "trash",
+ "url",
 ]
 
 [[package]]

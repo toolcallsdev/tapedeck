@@ -38,6 +38,13 @@ const MAX_MANIFEST: u64 = 64 * 1024;
 /// Far above a real DMG (about 160 MB); stops a bad manifest from filling the disk.
 const MAX_DMG: u64 = 1 << 30;
 const APP_NAME: &str = "Tapedeck.app";
+/// latest.json itself is not signed (only the DMG is), so its addresses must stay inside the owner's GitHub
+/// releases: the DMG under `…/releases/download/`, the page the banner opens under `…/releases/`.
+const DMG_PATH: &str = "/toolcallsdev/tapedeck/releases/download/";
+const NOTES_PATH: &str = "/toolcallsdev/tapedeck/releases/";
+/// Hosts a release download may be redirected through (`curl -I` on a v0.1.0 asset, 2026-12-08: github.com sends
+/// it to release-assets.githubusercontent.com; objects.githubusercontent.com is GitHub's older asset host).
+const DOWNLOAD_HOSTS: [&str; 3] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
 
 const READY: &str = "is ready to install.";
 const INSTALL: &str = "Install";
@@ -84,18 +91,40 @@ pub fn is_newer(m: &Manifest, current: &Installed) -> bool {
     compare((&m.version, &m.build), (&current.version, &current.build)) == Cmp::Greater
 }
 
-pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
+fn loopback(u: &url::Url) -> bool {
+    matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// `s` as an https URL on github.com whose path starts with `path` (after the parser resolves `..` and percent
+/// escapes), with no user, password or port. `test` (`TAPEDECK_UPDATE_URL` is set) also allows http(s) on loopback.
+/// Anything else (`file:`, `javascript:`, another app's URL scheme, another host or repo) is `None`.
+pub fn release_url(s: &str, path: &str, test: bool) -> Option<url::Url> {
+    let u = url::Url::parse(s).ok()?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    if test && matches!(u.scheme(), "http" | "https") && loopback(&u) {
+        return Some(u);
+    }
+    (u.scheme() == "https" && u.host_str() == Some("github.com") && u.port().is_none() && u.path().starts_with(path)).then_some(u)
+}
+
+/// `test`: see `release_url`.
+pub fn parse_manifest(text: &str, test: bool) -> Result<Manifest, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the update information is not valid JSON ({e})"))?;
     let s = |k: &str| {
         v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("the update information has no {k}"))
     };
+    let url = release_url(&s("url")?, DMG_PATH, test).ok_or("the update's download address is not in Tapedeck's GitHub releases")?;
+    // Only ever opened in the browser: a bad one falls back to the releases page instead of refusing the update.
+    let notes = v["notes_url"].as_str().and_then(|n| release_url(n, NOTES_PATH, test));
     let m = Manifest {
         version: s("version")?,
         build: s("build")?,
-        url: s("url")?,
+        url: url.to_string(),
         sha256: s("sha256")?.to_ascii_lowercase(),
         size: v["size"].as_u64().filter(|&n| n > 0).ok_or("the update information has no size")?,
-        notes_url: s("notes_url")?,
+        notes_url: notes.map_or_else(|| RELEASES_PAGE.to_owned(), |u| u.to_string()),
         signature: s("signature")?,
     };
     if version_parts(&m.version).is_none() {
@@ -222,17 +251,35 @@ pub fn cache_dir() -> PathBuf {
     local::home().join("Library/Caches/Tapedeck/updates")
 }
 
-fn http(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+/// Redirects stay on https GitHub hosts (`test`: loopback too), at most 10.
+pub fn redirect_ok(u: &url::Url, test: bool) -> bool {
+    (test && loopback(u))
+        || (u.scheme() == "https" && u.port().is_none() && u.host_str().is_some_and(|h| DOWNLOAD_HOSTS.contains(&h)))
+}
+
+fn http(timeout: Duration, test: bool) -> Result<reqwest::blocking::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(move |a| {
+        if !redirect_ok(a.url(), test) {
+            let to = a.url().host_str().unwrap_or("?").to_owned();
+            a.error(format!("redirected to {to}, which is not GitHub"))
+        } else if a.previous().len() >= 10 {
+            a.error("too many redirects")
+        } else {
+            a.follow()
+        }
+    });
     reqwest::blocking::Client::builder()
         .user_agent(concat!("Tapedeck/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .redirect(policy)
         .build()
         .map_err(|e| e.to_string())
 }
 
-pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
-    let resp = http(Duration::from_secs(20))?.get(url).send().map_err(|e| format!("can't reach the update server ({e})"))?;
+/// `test`: `TAPEDECK_UPDATE_URL` is set (see `release_url`).
+pub fn fetch_manifest(url: &str, test: bool) -> Result<Manifest, String> {
+    let resp = http(Duration::from_secs(20), test)?.get(url).send().map_err(|e| format!("can't reach the update server ({e})"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(NO_MANIFEST.into());
     }
@@ -241,7 +288,7 @@ pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
     }
     let mut body = String::new();
     resp.take(MAX_MANIFEST).read_to_string(&mut body).map_err(|e| format!("can't read the update information ({e})"))?;
-    parse_manifest(&body)
+    parse_manifest(&body, test)
 }
 
 /// Phases of an install, for the banner.
@@ -256,11 +303,11 @@ pub struct Job {
 }
 
 /// Streams the DMG to `<dir>/<name>.part`, then renames it. Never writes more than the manifest's size.
-fn download(m: &Manifest, dir: &Path, job: &Job) -> Result<PathBuf, String> {
+fn download(m: &Manifest, dir: &Path, job: &Job, test: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     let name = format!("Tapedeck-{}-{}.dmg", m.version, m.build);
     let (part, dest) = (dir.join(format!("{name}.part")), dir.join(&name));
-    let mut resp = http(Duration::from_secs(60))?.get(&m.url).send().map_err(|e| format!("the download didn't start ({e})"))?;
+    let mut resp = http(Duration::from_secs(60), test)?.get(&m.url).send().map_err(|e| format!("the download didn't start ({e})"))?;
     if !resp.status().is_success() {
         return Err(format!("the download server answered {}", resp.status()));
     }
@@ -376,11 +423,13 @@ fn detach(mount: &Path) {
 }
 
 /// Download, verify, attach, install, detach. Runs on a worker thread.
-pub fn install(m: &Manifest, target: &Path, cache: &Path, key: &PublicKey, allow_http: bool, job: &Job) -> Result<(), String> {
-    if !allow_http && !m.url.starts_with("https://") {
-        return Err("the update's address is not https".into());
+/// `test`: `TAPEDECK_UPDATE_URL` is set (see `release_url`).
+pub fn install(m: &Manifest, target: &Path, cache: &Path, key: &PublicKey, test: bool, job: &Job) -> Result<(), String> {
+    // parse_manifest checked this already; checked again so no other caller can skip it.
+    if release_url(&m.url, DMG_PATH, test).is_none() {
+        return Err("the update's download address is not in Tapedeck's GitHub releases".into());
     }
-    let dmg = download(m, cache, job)?;
+    let dmg = download(m, cache, job, test)?;
     job.phase.store(VERIFYING, Ordering::Relaxed);
     if let Err(e) = verify_file(&dmg, m, key) {
         let _ = fs::remove_file(&dmg);
@@ -445,8 +494,9 @@ pub fn due(last: Option<SystemTime>, now: SystemTime) -> bool {
     last.is_none_or(|t| now.duration_since(t).map_or(true, |d| d >= CHECK_EVERY))
 }
 
+/// `url` comes from `release_url` (https github.com) or is `RELEASES_PAGE`; `--` keeps it from being read as an option.
 fn open_url(url: &str) {
-    let _ = Command::new("/usr/bin/open").arg(url).spawn();
+    let _ = Command::new("/usr/bin/open").arg("--").arg(url).spawn();
 }
 
 // ---------------------------------------------------------------- the banner
@@ -479,7 +529,8 @@ enum Banner {
 
 pub struct Updater {
     url: String,
-    allow_http: bool,
+    /// `TAPEDECK_UPDATE_URL` is set: loopback http(s) addresses are allowed (`release_url`).
+    test_manifest: bool,
     test_app: bool,
     auto: bool,
     cache: PathBuf,
@@ -496,7 +547,7 @@ impl Updater {
         let url_override = env("TAPEDECK_UPDATE_URL");
         let test_app = env("TAPEDECK_UPDATE_APP").map(PathBuf::from);
         let u = Updater {
-            allow_http: url_override.is_some(),
+            test_manifest: url_override.is_some(),
             url: url_override.clone().unwrap_or_else(|| MANIFEST_URL.into()),
             test_app: test_app.is_some(),
             auto: env("TAPEDECK_UPDATE_AUTO").is_some_and(|v| v != "0"),
@@ -542,8 +593,8 @@ impl Updater {
                     return Task::none();
                 }
                 self.checking = true;
-                let url = self.url.clone();
-                crate::setup::blocking(move || fetch_manifest(&url)).map(move |r| Msg::Checked {
+                let (url, test) = (self.url.clone(), self.test_manifest);
+                crate::setup::blocking(move || fetch_manifest(&url, test)).map(move |r| Msg::Checked {
                     manual,
                     result: r.unwrap_or_else(|| Err("the check stopped unexpectedly".into())),
                 })
@@ -593,7 +644,7 @@ impl Updater {
                 };
                 self.job = Arc::default();
                 self.banner = Banner::Working(m.clone());
-                let (cache, job, http) = (self.cache.clone(), Arc::clone(&self.job), self.allow_http);
+                let (cache, job, http) = (self.cache.clone(), Arc::clone(&self.job), self.test_manifest);
                 crate::setup::blocking(move || install(&m, &target, &cache, &key, http, &job))
                     .map(|r| Msg::Installed(r.unwrap_or_else(|| Err("the install stopped unexpectedly".into()))))
             }
@@ -776,10 +827,10 @@ mod tests {
         Manifest {
             version: "0.2.0".into(),
             build: "20261207000000".into(),
-            url: "https://example.invalid/Tapedeck-0.2.0-20261207000000.dmg".into(),
+            url: format!("https://github.com{DMG_PATH}v0.2.0/Tapedeck-0.2.0-20261207000000.dmg"),
             sha256: sha(PAYLOAD),
             size: PAYLOAD.len() as u64,
-            notes_url: "https://example.invalid/notes".into(),
+            notes_url: format!("https://github.com{NOTES_PATH}tag/v0.2.0"),
             signature: SIG.into(),
         }
     }
@@ -808,17 +859,18 @@ mod tests {
 
     #[test]
     fn manifest_parses_and_rejects_bad_fields() {
+        let f = fixture_manifest();
         let good = serde_json::json!({
-            "version": "0.2.0", "build": "20261207000000", "url": "https://x/T.dmg",
-            "sha256": sha(PAYLOAD).to_uppercase(), "size": 95, "notes_url": "https://x/n", "signature": SIG,
+            "version": "0.2.0", "build": "20261207000000", "url": f.url,
+            "sha256": sha(PAYLOAD).to_uppercase(), "size": 95, "notes_url": f.notes_url, "signature": SIG,
         });
-        let m = parse_manifest(&good.to_string()).unwrap();
+        let m = parse_manifest(&good.to_string(), false).unwrap();
         assert_eq!((m.version.as_str(), m.size, m.sha256.as_str()), ("0.2.0", 95, sha(PAYLOAD).as_str()));
-        assert_eq!(m.signature, SIG);
+        assert_eq!((m.url.as_str(), m.notes_url.as_str(), m.signature.as_str()), (f.url.as_str(), f.notes_url.as_str(), SIG));
         let with = |k: &str, v: serde_json::Value| {
             let mut j = good.clone();
             j[k] = v;
-            parse_manifest(&j.to_string())
+            parse_manifest(&j.to_string(), false)
         };
         assert!(with("sha256", "abc".into()).unwrap_err().contains("checksum"));
         assert!(with("version", "v0.2".into()).unwrap_err().contains("version"));
@@ -826,7 +878,69 @@ mod tests {
         assert!(with("size", 0.into()).unwrap_err().contains("size"));
         assert!(with("size", (MAX_DMG + 1).into()).unwrap_err().contains("larger"));
         assert!(with("signature", serde_json::Value::Null).unwrap_err().contains("signature"));
-        assert!(parse_manifest("<html>").is_err());
+        assert!(parse_manifest("<html>", false).is_err());
+    }
+
+    /// latest.json is not signed: its two addresses must stay in the owner's GitHub releases. A bad download
+    /// address refuses the manifest; a bad page address falls back to the releases page (it is only opened).
+    #[test]
+    fn manifest_addresses_outside_tapedecks_github_releases_are_refused() {
+        let f = fixture_manifest();
+        let manifest = |url: &str, notes: &str| {
+            let j = serde_json::json!({
+                "version": "0.2.0", "build": "20261207000000", "url": url, "sha256": sha(PAYLOAD),
+                "size": 95, "notes_url": notes, "signature": SIG,
+            });
+            parse_manifest(&j.to_string(), false)
+        };
+        let bad = [
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "x-apple.systempreferences:com.apple.preference.security",
+            "vnc://evil.example",
+            "http://github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://evil.example/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://github.com.evil.example/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://github.com@evil.example/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://user@github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://github.com:8443/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg",
+            "https://github.com/someone/else/releases/download/v0.2.0/T.dmg",
+            "https://github.com/toolcallsdev/tapedeck/releases/download/../../../../someone/else/T.dmg",
+            "https://github.com/toolcallsdev/tapedeck/releases/download/%2e%2e/%2e%2e/%2e%2e/%2e%2e/x/y/T.dmg",
+            "http://127.0.0.1:8000/T.dmg",
+        ];
+        for b in bad {
+            let e = manifest(b, &f.notes_url).unwrap_err();
+            assert!(e.contains("not in Tapedeck's GitHub releases"), "{b}: {e}");
+            let m = manifest(&f.url, b).unwrap();
+            assert_eq!(m.notes_url, RELEASES_PAGE, "{b}");
+        }
+        // The page may be any release page; the download must be a release asset.
+        assert!(manifest(&format!("https://github.com{NOTES_PATH}tag/v0.2.0"), &f.notes_url).is_err());
+        assert_eq!(manifest(&f.url, "https://github.com/toolcallsdev/tapedeck/releases").unwrap().notes_url, RELEASES_PAGE);
+        // A test manifest (TAPEDECK_UPDATE_URL) may use loopback, and still nothing else.
+        let local = |url: &str| {
+            let j = serde_json::json!({
+                "version": "0.2.0", "build": "1", "url": url, "sha256": sha(PAYLOAD), "size": 95, "notes_url": url,
+                "signature": SIG,
+            });
+            parse_manifest(&j.to_string(), true)
+        };
+        assert_eq!(local("http://127.0.0.1:8000/good/T.dmg").unwrap().notes_url, "http://127.0.0.1:8000/good/T.dmg");
+        assert!(local("file:///tmp/T.dmg").is_err());
+        assert!(local("http://evil.example/T.dmg").is_err());
+    }
+
+    #[test]
+    fn downloads_only_follow_redirects_to_github() {
+        let ok = |s: &str, test: bool| redirect_ok(&url::Url::parse(s).unwrap(), test);
+        assert!(ok("https://release-assets.githubusercontent.com/github-production-release-asset/1/x?sig=y", false));
+        assert!(ok("https://github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/latest.json", false));
+        assert!(!ok("http://release-assets.githubusercontent.com/x", false));
+        assert!(!ok("https://evil.example/x", false));
+        assert!(!ok("file:///etc/passwd", false));
+        assert!(!ok("http://127.0.0.1:8000/x", false));
+        assert!(ok("http://127.0.0.1:8000/x", true));
     }
 
     #[test]

@@ -14,6 +14,12 @@ to the Trash.
 
 No Apple Developer account is involved. The minisign key is the only thing that proves an update came from you.
 
+`latest.json` itself is not signed, so the app limits what it may point at: the DMG address must be an https
+`github.com/toolcallsdev/tapedeck/releases/download/…` asset (downloads may redirect only to GitHub's asset hosts),
+and the page the banner opens must be under `github.com/toolcallsdev/tapedeck/releases/`. Any other download
+address refuses the update; any other page address falls back to the latest release page. If the repo moves again,
+change `DMG_PATH` and `NOTES_PATH` in `update.rs` in a release before the move.
+
 ## One-time setup: the release key
 
 Do this once, before you build the first release that contains the updater. Until then
@@ -54,7 +60,7 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
    It signs the DMG, checks the signature with `tapedeck-update.pub` (so a wrong secret key stops here), and writes
    `latest.json` and `<dmg>.minisig` next to the DMG. The manifest points at
    `https://github.com/toolcallsdev/tapedeck/releases/download/v<version>/Tapedeck-<version>-<build>.dmg`; set
-   `TAPEDECK_RELEASE_URL` if you upload it under another name.
+   `TAPEDECK_RELEASE_URL` if you upload it under another name (it must stay under that `releases/download/` path).
 4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg` and `latest.json`. Both must be on
    the release marked Latest, because the app reads `releases/latest/download/latest.json`. If the README or the
    website links `Tapedeck.dmg`, upload a second copy under that name too.

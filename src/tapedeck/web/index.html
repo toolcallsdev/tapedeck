@@ -21,14 +21,17 @@
   <div id="login" class="login" hidden>
     <form id="login-form" class="login-card">
       <h1><i class="ph ph-vinyl-record"></i> tapedeck</h1>
-      <p class="p-sub">Sign in to your music server.</p>
+      <p id="login-sub" class="p-sub">Sign in to your music server.</p>
       <label for="username">Username</label>
       <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="password">Password</label>
       <input id="password" type="password" autocomplete="current-password" required>
-      <p class="hint">Forgot it? On the server<span class="p-run">, run</span>: <code>tapedeck account password owner</code></p>
+      <label for="password2" class="setup-only" hidden>Password again</label>
+      <input id="password2" class="setup-only" type="password" autocomplete="new-password" hidden>
+      <p id="login-hint" class="hint">Forgot it? On the server<span class="p-run">, run</span>: <code>tapedeck account password owner</code></p>
+      <p id="setup-hint" class="hint" hidden>First run: choose the username and password you will sign in with. You become the owner of this server.</p>
       <p id="login-error" class="error" hidden></p>
-      <button type="submit" class="btn primary">Sign in</button>
+      <button id="login-btn" type="submit" class="btn primary">Sign in</button>
     </form>
   </div>
 

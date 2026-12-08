@@ -59,7 +59,7 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     return ("owner", name) if name else None
 
 
-OPEN_PATHS = ("/api/health", "/api/login")
+OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
 
 
 class Auth:
@@ -293,6 +293,40 @@ async def r_login(request):
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 
+# First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
+# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, and only until the owner has a login.
+_setup_lock = threading.Lock()
+
+
+def _setup_needed(store: Store) -> bool:
+    return os.environ.get("TAPEDECK_SETUP") == "open" and store.login_for(OWNER) is None
+
+
+def r_setup_needed(request):
+    return ok({"needed": _setup_needed(Store())})
+
+
+async def r_setup(request):
+    """Set the owner's username and password on first run; 409 once the owner has one. Returns a session token."""
+    data = await body(request)
+    username, password = data.get("username"), data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return JSONResponse({"error": "username and password are required"}, 400)
+
+    def claim():
+        store = Store()
+        with _setup_lock:  # check and set together, so two first visitors can't both win
+            if not _setup_needed(store):
+                return None
+            store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
+        return store.new_session(OWNER)
+
+    token = await run_in_threadpool(claim)  # scrypt: off the event loop
+    if not token:
+        return JSONResponse({"error": "this server already has an owner login; sign in instead"}, 409)
+    return ok({"token": token, "account": OWNER, "username": username.strip().lower()})
+
+
 def r_logout(request):
     """Ends the session the request was made with (env tokens can't be ended this way)."""
     auth = request.headers.get("authorization", "")
@@ -437,6 +471,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     routes = [
         Route("/api/health", r_health, methods=get),
         Route("/api/login", r_login, methods=["POST"]),
+        Route("/api/setup", r_setup_needed, methods=get),
+        Route("/api/setup", r_setup, methods=["POST"]),
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),

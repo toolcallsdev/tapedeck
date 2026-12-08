@@ -111,6 +111,16 @@ tapedeck serve                        # listens on 0.0.0.0:4540
 
 Open `http://<your-server>:4540` and sign in. The server listens on every network interface by default. Tokens and logins protect it, but keep it on your LAN or a VPN such as Tailscale, or pass `--host 127.0.0.1`. On macOS, [`deploy/com.tapedeck.server.plist`](deploy/com.tapedeck.server.plist) runs the server as a launchd agent. Change the paths in it to your home folder first.
 
+### Docker
+
+```sh
+docker run -d --name tapedeck -p 4540:4540 \
+  -v tapedeck-data:/data -v /path/to/your/music:/music \
+  ghcr.io/toolcallsdev/tapedeck:0.2.0
+```
+
+The image runs as uid 1000, so `/path/to/your/music` must be writable by that user. On first start it makes its own random owner and agent tokens in `/data`. Open `http://<your-server>:4540`: the first visit asks you to create the owner login. Until you do, anyone who can reach the port can claim it, so open it right after starting the container. Print the agent token with `docker exec tapedeck tapedeck token --show agent`.
+
 ## Connect an AI agent (MCP)
 
 tapedeck serves [Model Context Protocol](https://modelcontextprotocol.io/) over Streamable HTTP at `/mcp`. Agents always get the privacy-filtered view.

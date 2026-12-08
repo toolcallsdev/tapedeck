@@ -92,3 +92,36 @@ def test_mcp_lists_tools_and_runs_them_in_agent_scope(client, tmp_path):
     payload = res.get("structuredContent") or json.loads(res["content"][0]["text"])
     rows = payload.get("result", payload) if isinstance(payload, dict) else payload
     assert rows == []
+
+
+# ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------
+def test_setup_is_closed_unless_the_server_was_started_with_it(client, monkeypatch):
+    monkeypatch.delenv("TAPEDECK_SETUP", raising=False)
+    assert client.get("/api/setup").json() == {"needed": False}
+    r = client.post("/api/setup", json={"username": "me", "password": "secret123"})
+    assert r.status_code == 409
+    assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 401
+
+
+def test_setup_creates_the_owner_login_once(client, monkeypatch):
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    assert client.get("/api/setup").json() == {"needed": True}
+    assert client.post("/api/setup", json={"username": "me", "password": "short"}).status_code == 400
+    r = client.post("/api/setup", json={"username": "Me", "password": "secret123"})
+    assert r.status_code == 200, r.text
+    who = client.get("/api/whoami", headers=h(r.json()["token"])).json()
+    assert (who["scope"], who["account"], who["username"]) == ("owner", "owner", "me")
+    # from now on it is closed: nobody else can take over the owner account
+    assert client.get("/api/setup").json() == {"needed": False}
+    assert client.post("/api/setup", json={"username": "evil", "password": "secret999"}).status_code == 409
+    assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 200
+    assert client.post("/api/login", json={"username": "evil", "password": "secret999"}).status_code == 401
+
+
+def test_setup_stays_closed_when_the_owner_already_has_a_login(client, monkeypatch):
+    from tapedeck.store import Store
+    Store().set_login("owner", "boss", "secret123")
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    assert client.get("/api/setup").json() == {"needed": False}
+    assert client.post("/api/setup", json={"username": "boss", "password": "other999"}).status_code == 409
+    assert client.post("/api/login", json={"username": "boss", "password": "secret123"}).status_code == 200

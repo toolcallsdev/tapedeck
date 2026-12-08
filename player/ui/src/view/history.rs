@@ -3,7 +3,7 @@
 //! Only lines in or near the viewport are built.
 
 use super::El;
-use super::parts::{empty, page, page_head};
+use super::parts::{empty, mix_button, page, page_head};
 use crate::app::{App, HRow, Hover, Load, Message, Route};
 use crate::covers::PX_SMALL;
 use crate::theme::{self as th, icon};
@@ -32,7 +32,7 @@ impl App {
         let tools = w::pill(Some(icon::TRASH), clear, &[], Pill::GhostDanger, true, has.then_some(Message::HistoryClear));
         let head = page_head("History", "What you played. Genius learns from it.", tools);
         let body = match &self.history_list {
-            Load::Ready(l) if l.is_empty() => empty(icon::CLOCK_BACK, "Nothing played yet", "Songs you play show up here, by day.", None),
+            Load::Ready(l) if l.is_empty() => empty(icon::CLOCK_BACK, "Nothing played yet", "Songs you play show up here, by day.", Some(mix_button())),
             Load::Ready(l) => self.history_lines(l),
             Load::Failed(e) => self.failure(e, Message::Go(Route::History)),
             _ => self.skeleton_rows(th::SKEL_ROWS),

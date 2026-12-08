@@ -15,6 +15,8 @@ use tapedeck_core::{ImportStarted, MyPlaylist, Pick, TasteSuggest, Track};
 
 /// Steps in the progress dots.
 pub const STEPS: usize = 6;
+/// What the welcome calls the computer Tapedeck runs on.
+const THIS: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 /// How often the playlists step re-reads an import that is still matching songs.
 pub const IMPORT_POLL_MS: u64 = 1500;
 /// Reads of an import before the step stops watching it (about ten minutes); it keeps filling on the server.
@@ -364,7 +366,16 @@ impl App {
                 o.playlist = None;
                 o.polls = 0;
                 o.poll_fails = 0;
-                Task::perform(async move { c.import_playlist(&link).await.map_err(err) }, move |r| answer(Msg::Imported(r)))
+                let ask = async move {
+                    c.import_playlist(&link).await.map_err(|e| match e {
+                        // The server allows one import per person at a time (and a few on the server).
+                        tapedeck_core::Error::Status(409) => {
+                            "Another playlist is still importing. Wait for it to finish, then press Return again.".to_owned()
+                        }
+                        e => err(e),
+                    })
+                };
+                Task::perform(ask, move |r| answer(Msg::Imported(r)))
             }
             Msg::Imported(r) => {
                 let poll = r.is_ok();
@@ -785,17 +796,18 @@ pub fn welcome<'a, M: Clone + 'a>(tiles: Vec<Element<'a, M>>, start: Option<M>, 
         container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style { background: Some(g), ..Default::default() })
     };
     let logo = row![ico(icon::VINYL, th::ICON_LOGO, th::TEXT), t("tapedeck", th::BRAND, th::TEXT)].spacing(th::BRAND_GAP).align_y(iced::Center);
-    let fact = |glyph: char, s: &'a str| -> Element<'a, M> {
+    let fact = |glyph: char, s: String| -> Element<'a, M> {
         row![ico(glyph, th::ICON, th::ACCENT), t(s, th::BODY, th::TEXT)].spacing(th::S12).align_y(iced::Center).height(th::WELCOME_FACT_H).into()
     };
     let mut copy = column![
         title(&[("Every song you love. ", false), ("No ads.", true)], th::HERO),
         Space::new().height(th::S14),
-        t("Tapedeck plays the whole YouTube Music catalog, from your own Mac.", th::BODY, th::TEXT_2).width(th::WELCOME_SUB_W),
+        t(format!("Tapedeck plays the whole YouTube Music catalog, from your own {THIS}."), th::BODY, th::TEXT_2)
+            .width(th::WELCOME_SUB_W),
         Space::new().height(th::S20),
-        fact(icon::PROHIBIT, "No ads, ever"),
-        fact(icon::USER_CIRCLE, "No Google, Spotify or Apple account"),
-        fact(icon::HARD_DRIVES, "Music you keep is saved on this Mac"),
+        fact(icon::PROHIBIT, "No ads, ever".into()),
+        fact(icon::USER_CIRCLE, "No Google, Spotify or Apple account".into()),
+        fact(icon::HARD_DRIVES, format!("Music you keep is saved on this {THIS}")),
     ]
     .width(th::WELCOME_COPY_W);
     if let Some(e) = extra {

@@ -522,10 +522,10 @@ pub fn toggle<'a>(on: bool, press: Option<Message>) -> Element<'a, Message> {
     button(track).padding(0).style(|_, _| button::Style::default()).on_press_maybe(press).into()
 }
 
-/// One menu row (34 high): icon, label in `color`.
-pub fn menu_row<'a>(glyph: char, label: impl text::IntoFragment<'a>, color: Color, on: Message) -> Element<'a, Message> {
+/// One menu row (34 high): icon, label in `color` on one line (a long playlist name ends in "…").
+pub fn menu_row<'a>(glyph: char, label: impl Into<Cow<'a, str>>, color: Color, on: Message) -> Element<'a, Message> {
     button(
-        container(row![ico(glyph, th::ICON_SM, th::TEXT_2), t(label, th::BODY_SM, color)].spacing(th::PANE_ROW_GAP).align_y(iced::Center))
+        container(row![ico(glyph, th::ICON_SM, th::TEXT_2), one(label, th::BODY_SM, color)].spacing(th::PANE_ROW_GAP).align_y(iced::Center))
             .center_y(th::MENU_ROW),
     )
     .padding([0.0, th::ROW_PAD_X])
@@ -800,6 +800,23 @@ pub fn fmt_total(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding 7: "Add to playlist" lists playlist names; a long one stays on its 34 px line, cut with "…".
+    #[test]
+    fn menu_rows_cut_long_names_on_one_line() {
+        type P = <iced::Renderer as core_text::Renderer>::Paragraph;
+        let label_w = th::MENU_W - 2.0 * th::S6 - 2.0 * th::ROW_PAD_X - th::ICON_SM - th::PANE_ROW_GAP;
+        let name = "Songs I keep coming back to on long night drives along the coast in the summer";
+        let shown = fit::<P>(name, th::BODY_SM, label_w);
+        assert!(shown.ends_with('…') && shown.len() < name.len(), "{shown}");
+        assert!(text_width(&shown, th::BODY_SM) <= label_w + 0.5);
+        assert_eq!(fit::<P>("Road trip", th::BODY_SM, label_w), "Road trip");
+        // `menu_row` draws its label with that one-line text, not wrapping `t(…)`.
+        let src = include_str!("widgets.rs").replace("\r\n", "\n"); // Windows checks out CRLF
+        let body = &src[src.find("pub fn menu_row").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("one(label, th::BODY_SM, color)") && !body.contains("t(label"), "{body}");
+    }
 
     #[test]
     fn skeleton_pulse_runs_one_to_low_and_back() {

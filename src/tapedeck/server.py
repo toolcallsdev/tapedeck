@@ -5,28 +5,40 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 (agents). /mcp always runs in agent scope, whichever token is used. Media players can't set headers, so
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
+import base64
 import contextlib
+import hashlib
 import hmac
+import http.cookiejar
+import ipaddress
 import json
 import logging
 import os
+import platform
 import re
+import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, QueryParams
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, config, service, spotify, stream
-from .service import Conflict, Deck, NotFound
+from . import __version__, config, exports, service, spotify, stream
+from .models import Unreachable
+from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
 
 logger = logging.getLogger("tapedeck")
@@ -34,9 +46,98 @@ logger = logging.getLogger("tapedeck")
 WEB = Path(__file__).parent / "web"
 COVER_HOSTS = re.compile(r"^https://(lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|yt3\.ggpht\.com|"
                          r"i\.ytimg\.com|i\d?\.ytimg\.com|image-cdn-[a-z0-9-]+\.spotifycdn\.com|i\.scdn\.co)/")
-_covers: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()
+_covers: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
 _covers_lock = threading.Lock()
+_covers_inflight: dict[str, threading.Event] = {}
 COVER_MAX_BYTES = 5 * 1024 * 1024
+COVERS_KEPT = 400
+CARD_PX = 300  # the size the web app asks for on Discover cards (app.js `cover(t)` and `pArt(t, 300)`)
+_warming: set[str] = set()
+_cover_failed: dict[str, float] = {}  # upstream cover URL -> when warming it last failed
+COVER_RETRY = 3600
+_HTTP: requests.Session | None = None
+_HTTP_LOCK = threading.Lock()
+_ORIG_REQUESTS_GET = requests.get
+
+
+def _http_get(url: str, **kwargs):
+    """Use the pooled Session in production; honor monkeypatched requests.get in tests."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _http_session().get(url, **kwargs)
+
+
+class _YtDlpErrorMiddleware:
+    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            if _is_ytdlp_error(exc):
+                resp = _upstream(Request(scope, receive), exc)
+                await resp(scope, receive, send)
+                return
+            raise
+
+
+def _is_ytdlp_error(exc: BaseException) -> bool:
+    """yt-dlp's DownloadError/ExtractorError or a subclass (GeoRestrictedError, UnsupportedError, ...), checked by
+    class name so yt_dlp itself is never imported just to answer an error."""
+    return any(c.__name__ in ("DownloadError", "ExtractorError") and c.__module__.startswith("yt_dlp")
+               for c in type(exc).__mro__)
+
+
+def _http_session() -> requests.Session:
+    global _HTTP
+    if _HTTP is None:
+        with _HTTP_LOCK:
+            if _HTTP is None:
+                s = requests.Session()
+                # Shared by every user and CDN: never keep or replay a cookie (tapedeck stays anonymous upstream).
+                s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                _HTTP = s
+    return _HTTP
+
+
+class _CachedStaticFiles(StaticFiles):
+    """Long-lived immutable cache for fonts/icons, short cache for JS/CSS, no-cache for HTML/SW."""
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            p = path.lower()
+            if p.endswith((".woff2", ".png", ".ico", ".jpg", ".webp")):
+                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif p in ("", ".", "index.html", "sw.js", "manifest.webmanifest") or p.endswith(".html"):
+                resp.headers["Cache-Control"] = "no-cache"
+            elif p.endswith((".js", ".css")):
+                # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+class _SelectiveGZip:
+    """Compress JSON/HTML/CSS/JS while leaving /api/stream/* untouched so audio streams aren't buffered."""
+
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=500)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
 
 
 def tokens() -> dict[str, str]:
@@ -59,7 +160,61 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     return ("owner", name) if name else None
 
 
-OPEN_PATHS = ("/api/health", "/api/login")
+OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
+LOOPBACK = ("127.0.0.1", "::1")
+
+# The last request that reached us through Tailscale (Serve or Funnel), for the Mac app's "your phone is
+# connected" moment. In memory only: it answers "has a phone got through since the server started?".
+_remote: dict | None = None
+
+
+def forget_remote() -> None:
+    global _remote
+    _remote = None
+
+
+def _device(ua: str) -> str:
+    ua = ua.lower()
+    for key, name in (("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android phone")):
+        if key in ua:
+            return name
+    return "computer"
+
+
+def _note_remote(scope) -> None:
+    """Tailscale Serve proxies to 127.0.0.1 and adds Tailscale-User-Login for tailnet visitors
+    (https://tailscale.com/kb/1312/serve, "Identity headers"; it strips copies a client sends) or
+    Tailscale-Funnel-Request for internet ones (ipn/ipnlocal/serve.go). Anyone else talking to us directly
+    isn't loopback, so a LAN client can't fake a visit. Called only for signed-in /api/ requests."""
+    global _remote
+    client = scope.get("client") or ("", 0)
+    if client[0] not in LOOPBACK or scope["path"] == "/api/health":
+        return
+    hd = Headers(scope=scope)
+    via = "tailnet" if hd.get("tailscale-user-login") else "internet" if hd.get("tailscale-funnel-request") else None
+    if via:
+        _remote = {"at": time.time(), "via": via, "device": _device(hd.get("user-agent", ""))}
+
+
+def client_ip(request: Request) -> str:
+    """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
+    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback, and only on a
+    server set up behind Serve (TAPEDECK_BEHIND_TAILSCALE_SERVE=1, which the Mac app writes): anywhere else any
+    local process or same-host proxy could send those headers with a fresh address and never reach the limit."""
+    peer = request.client.host if request.client else "?"
+    hd = request.headers
+    # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
+    # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
+    via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
+    fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
+    behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE", "").strip().lower() in ("1", "true", "yes")
+    if not (behind_serve and peer in LOOPBACK and via_tailscale and fwd):
+        return peer
+    # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
+    with contextlib.suppress(ValueError):
+        if ipaddress.ip_address(fwd).version == 6:
+            return str(ipaddress.ip_network(f"{fwd}/64", strict=False))
+    return fwd
 
 
 class Auth:
@@ -80,6 +235,8 @@ class Auth:
                 state = scope.setdefault("state", {})
                 state["scope"] = "agent" if path.startswith("/mcp") else w[0]
                 state["account"] = OWNER if path.startswith("/mcp") else w[1]
+                if path.startswith("/api/"):
+                    _note_remote(scope)  # signed in: a scanner on a public address doesn't count as your phone
         await self.app(scope, receive, send)
 
 
@@ -138,7 +295,9 @@ def r_spotify(request):
 
 # ---- personal ------------------------------------------------------------------------------
 def r_feed(request):
-    return ok(deck(request).feed(refresh=request.query_params.get("refresh") == "1"))
+    feed = deck(request).feed(refresh=request.query_params.get("refresh") == "1")
+    _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
+    return ok(feed)
 
 
 def r_library(request):
@@ -192,6 +351,66 @@ async def r_my_playlist_import(request):
     return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
 
 
+IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
+IMPORT_FILES_MAX = 200 * 1024 ** 2
+
+
+def _json_export(raw: bytes) -> "exports.Export":
+    """The JSON a browser or the Mac app sends for an unpacked folder, as an Export. Runs on a worker thread."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise ValueError("body must be JSON") from e
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    files, binary, zips = data.get("files") or {}, data.get("raw") or {}, data.get("zips") or {}
+    for what, m in (("files", files), ("raw", binary), ("zips", zips)):
+        if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
+            raise BadRequest(f'{what} must be {{"path": "{"text" if what == "files" else "base64"}"}}')
+    try:
+        decoded = {k: base64.b64decode(v, validate=True) for k, v in binary.items()}
+        raw_zips = {k: base64.b64decode(v, validate=True) for k, v in zips.items()}
+    except ValueError as e:
+        raise ValueError("raw and zips must be base64") from e
+    return exports.Export.from_files({**{k: v.encode() for k, v in files.items()}, **decoded}, raw_zips)
+
+
+async def r_my_import(request):
+    """GET: the latest library import and its progress. POST: start one, from the export zip as the raw body
+    (Content-Type application/zip), or from JSON picked out of a folder: {"files": {"path/in/export": "text"},
+    "raw": {path: base64} for files whose bytes matter (a UTF-16 text export), "zips": {path: base64}}."""
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).library_import()))
+    d = deck(request)
+    d._owner_only("library imports")  # before reading a large body
+    d.check_import_free()
+    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if ctype == "application/json":
+        raw = bytearray()
+        async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
+            raw += chunk
+            if len(raw) > IMPORT_FILES_MAX:
+                raise ValueError("Those files are too large to be a music library")
+        # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with the import.
+        return ok(await _thread(lambda: d.import_library(_json_export(bytes(raw)))), 201)
+    tmp = config.data_dir() / "import-upload"
+    tmp.mkdir(parents=True, exist_ok=True)
+    path = tmp / f"{secrets.token_hex(8)}.zip"
+    try:
+        size = 0
+        with path.open("wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > IMPORT_MAX:
+                    raise ValueError("That file is larger than 4 GB. In Google Takeout, leave out videos.")
+                f.write(chunk)
+        if not size:
+            raise ValueError("Choose the zip file your music service sent you")
+        return ok(await _thread(lambda: d.import_library(exports.Export.from_path(path))), 201)
+    finally:
+        path.unlink(missing_ok=True)  # everything needed is in the database once the import has started
+
+
 def r_playlist_forget(request):
     return ok({"removed": deck(request).drop_playlist(request.path_params["pid"])})
 
@@ -238,6 +457,7 @@ def r_autoplay(request):
 
 async def r_event(request):
     data = await body(request)
+    _note(request)
     await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
     return ok({"ok": True})
 
@@ -301,38 +521,190 @@ def r_whoami(request):
 
 # Wrong passwords: 8 per client address per 10 minutes, then 429 until the window passes.
 LOGIN_WINDOW, LOGIN_MAX_FAILS = 600.0, 8
-_login_fails: dict[str, list[float]] = {}
+_login_fails: "OrderedDict[str, list[float]]" = OrderedDict()  # least recently used first
 _login_lock = threading.Lock()
 
 
-def _recent_fails(ip: str, now: float) -> list[float]:
-    fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
-    _login_fails[ip] = fails
+LOGIN_TABLE_MAX = 10_000
+# Wrong passwords per username: 10 per 15 minutes from any address, then that username waits. It doesn't depend on
+# the client address, so rotating addresses (or a proxy that hides them) can't keep guessing one account.
+ACCOUNT_WINDOW, ACCOUNT_MAX_FAILS = 900.0, 10
+# Real usernames and made-up ones are kept apart with the same limit and the same reply: a flood of made-up names can
+# only push out other made-up names (the real table holds at most one row per account), and a guesser can't tell
+# which names exist from when the 429 comes.
+_account_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+_unknown_fails: "OrderedDict[str, list[float]]" = OrderedDict()
+
+
+def _recent(table: "OrderedDict[str, list[float]]", key: str, now: float, window: float) -> list[float]:
+    fails = [t for t in table.get(key, []) if now - t < window]
+    table[key] = fails
+    table.move_to_end(key)
+    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen keys.
+    while len(table) > LOGIN_TABLE_MAX:
+        table.popitem(last=False)
     return fails
+
+
+def _recent_fails(ip: str, now: float) -> list[float]:
+    return _recent(_login_fails, ip, now, LOGIN_WINDOW)
 
 
 async def r_login(request):
     """Username + password -> a session token for this device. 401 on a wrong pair, 429 when rate-limited."""
     data = await body(request)
-    ip = request.client.host if request.client else "?"
+    ip = client_ip(request)
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
         return JSONResponse({"error": "username and password are required"}, 400)
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
+    store = Store()
+    account = username.strip().lower()[:64]
+    names = _account_fails if store.has_username(username) else _unknown_fails
     with _login_lock:
-        fails = _recent_fails(ip, time.time())
+        now = time.time()
+        fails = _recent_fails(ip, now)
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        slot = time.time()
+        tries = _recent(names, account, now, ACCOUNT_WINDOW)
+        if len(tries) >= ACCOUNT_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
+        slot = now
         fails.append(slot)
-    store = Store()
+        tries.append(slot)
     name = await run_in_threadpool(store.check_login, username, password)  # scrypt: off the event loop
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
-    with _login_lock, contextlib.suppress(ValueError):
-        _login_fails.get(ip, []).remove(slot)
+    with _login_lock:
+        for table, key in ((_login_fails, ip), (names, account)):
+            with contextlib.suppress(ValueError):
+                table.get(key, []).remove(slot)
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
+
+
+def r_remote(request):
+    """The last visit through Tailscale, for the Mac app's Listen Anywhere screen. Owner only."""
+    # Person accounts also get the "owner" scope; this is the Mac owner's view only.
+    if request.state.scope != "owner" or request.state.account != OWNER:
+        raise PermissionError("owner only")
+    return ok({"last": _remote})
+
+
+# First run: a fresh Docker install has no owner login and no shell, so a browser creates it. Only a server started
+# with TAPEDECK_SETUP=open offers this, only until the owner has a login, only to a browser on the home network or
+# tailnet, and only with the one-time code the server prints in its log at start. The code is what stops a stranger
+# behind a reverse proxy (every visitor looks local there): only someone who can read the server's log has it.
+_setup_lock = threading.Lock()
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT range); not "private" to Python
+
+
+def _from_home_network(request: Request) -> bool:
+    # Tailscale Funnel delivers internet visitors from 127.0.0.1, marked with this header (ipn/ipnlocal/serve.go):
+    # they are not on the home network, whatever their address looks like.
+    if request.headers.get("tailscale-funnel-request"):
+        return False
+    try:
+        ip = ipaddress.ip_address(request.client.host if request.client else "")
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
+
+
+def _setup_needed(store: Store) -> bool:
+    return os.environ.get("TAPEDECK_SETUP") == "open" and store.login_for(OWNER) is None
+
+
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I: it's read from a log and typed by hand
+
+
+def _code_path() -> Path:
+    return config.data_dir() / "setup-code"
+
+
+def _norm_code(code: str) -> str:
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def setup_code() -> str | None:
+    """The one-time first-run code (XXXX-XXXX-XXXX, ~60 bits), kept in <data>/setup-code (mode 600) until the owner
+    login exists. None, and any old file removed, when setup is closed."""
+    path = _code_path()
+    with _setup_lock:
+        if not _setup_needed(Store()):
+            path.unlink(missing_ok=True)
+            return None
+        with contextlib.suppress(OSError):
+            old = path.read_text().strip()
+            if len(_norm_code(old)) == 12:
+                return old
+        raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
+        code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
+        try:
+            path.unlink(missing_ok=True)  # an empty or damaged file: replace it
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(code + "\n")
+        except OSError as e:  # read-only data folder, a folder in the way: start anyway, setup stays closed
+            print(f"First-run setup code could not be saved ({e}); fix {path} and restart", file=sys.stderr, flush=True)
+            return None
+        return code
+
+
+def announce_setup_code() -> str | None:
+    """At start: print the code where the owner will look (the container log), every start until it is used."""
+    code = setup_code()
+    if code:
+        print(f"First-run setup code: {code}  (enter it on the Create login page)", file=sys.stderr, flush=True)
+    return code
+
+
+def r_setup_needed(request):
+    return ok({"needed": _from_home_network(request) and _setup_needed(Store())})
+
+
+async def r_setup(request):
+    """Set the owner's username and password on first run; 409 once the owner has one. Returns a session token."""
+    data = await body(request)
+    username, password = data.get("username"), data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return JSONResponse({"error": "username and password are required"}, 400)
+    if not _from_home_network(request):
+        return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
+    # No lockout on wrong codes: behind a proxy every visitor shares one address, so a limit would let a stranger lock
+    # the owner out. The code has ~60 random bits and a wrong one costs no scrypt, so guessing it online is hopeless.
+    given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
+
+    def code_ok() -> bool:
+        try:
+            expected = _norm_code(_code_path().read_text())
+        except OSError:
+            expected = ""
+        return bool(expected and given and hmac.compare_digest(given.encode(), expected.encode()))
+
+    def claim():
+        if os.environ.get("TAPEDECK_SETUP") != "open":
+            return "closed"
+        if not code_ok():  # checked first: a flood of wrong codes opens no database and never waits on the lock
+            return "bad code" if Store().login_for(OWNER) is None else "closed"
+        store = Store()
+        with _setup_lock:  # check and set together, so two first visitors can't both win
+            if not _setup_needed(store):
+                return "closed"
+            if not code_ok():  # the first claim may have used it a moment ago
+                return "bad code"
+            store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
+            with contextlib.suppress(OSError):  # one use only; a file that won't go is removed at the next start
+                _code_path().unlink(missing_ok=True)
+        return store.new_session(OWNER)
+
+    result = await run_in_threadpool(claim)  # scrypt: off the event loop
+    if result == "closed":
+        return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
+    if result == "bad code":
+        return JSONResponse({"error": "wrong setup code. Find it in the Tapedeck log (it says \"First-run setup "
+                                      "code\"); if it isn't there, restart Tapedeck"}, 403)
+    return ok({"token": result, "account": OWNER, "username": username.strip().lower()})
 
 
 def r_logout(request):
@@ -343,12 +715,54 @@ def r_logout(request):
 
 
 def r_health(request):
-    return ok({"ok": True, "name": "tapedeck", "version": __version__})
+    out = {"ok": True, "name": "tapedeck", "version": __version__}
+    if platform.system() == "Darwin":  # the phone app then says "Your Mac is asleep or off" when it can't reach us
+        out["host"] = "mac"
+    return ok(out)
+
+
+# Devices listening: client address -> last time it fetched audio or reported a play. The Mac app shows the count
+# ("Serving music · 2 devices listening"). Loopback is the Mac itself, not another device.
+LISTEN_WINDOW = 600.0
+_listening: dict[str, float] = {}
+_listening_lock = threading.Lock()
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost"
+    mapped = getattr(ip, "ipv4_mapped", None)  # ::ffff:127.0.0.1
+    return ip.is_loopback or bool(mapped and mapped.is_loopback)
+
+
+def note_listener(host: str, now: float) -> None:
+    if not host or _is_loopback(host):
+        return
+    with _listening_lock:
+        _listening[host] = now
+        for k in [k for k, t in _listening.items() if now - t > LISTEN_WINDOW]:
+            del _listening[k]
+
+
+def _note(request) -> None:
+    note_listener(request.client.host if request.client else "", time.time())
+
+
+def r_listeners(request):
+    if request.state.scope != "owner" or request.state.account != OWNER:
+        raise PermissionError("only the owner can see who is listening")
+    now = time.time()
+    with _listening_lock:
+        n = sum(1 for t in _listening.values() if now - t <= LISTEN_WINDOW)
+    return ok({"devices": n})
 
 
 # ---- media proxies ---------------------------------------------------------------------------
 def r_stream(request):
     vid = request.path_params["id"]
+    _note(request)
     kind, src = deck(request).stream_source(vid)
     if kind == "file":
         r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
@@ -364,7 +778,7 @@ def r_stream(request):
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-"}
     up = None
     for attempt in (0, 1):
-        up = requests.get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
         if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True)
@@ -384,7 +798,7 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from up.iter_content(64 * 1024)
+            yield from up.iter_content(128 * 1024)
         finally:
             up.close()
 
@@ -392,43 +806,196 @@ def r_stream(request):
 
 
 def _fetch_cover(u: str):
-    return requests.get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
-                        allow_redirects=False, stream=True)
+    return _http_get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
+                     allow_redirects=False, stream=True)
 
 
-def r_cover(request):
-    """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
-    u = request.query_params.get("u", "")
+def _cover_disk_path(u: str) -> Path:
+    d = config.data_dir() / "covers"
+    h = hashlib.sha256(u.encode()).hexdigest()[:32]
+    return d / h
+
+
+def _cover_disk_read(u: str) -> tuple[bytes, str, str] | None:
+    p = _cover_disk_path(u)
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        ctype = "image/jpeg"
+    elif raw[:4] == b"\x89PNG":
+        ctype = "image/png"
+    else:
+        return None
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    return raw, ctype, etag
+
+
+def _cover_disk_write(u: str, data: bytes) -> None:
+    try:
+        p = _cover_disk_path(u)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(p)
+    except OSError:
+        return
+    global _cover_disk_writes
+    _cover_disk_writes += 1
+    if _cover_disk_writes % 50 == 0:
+        _cover_disk_prune(p.parent)
+
+
+COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
+_cover_disk_writes = 0
+
+
+def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
+    """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return 0
+    stamped = []
+    for f in entries:
+        if f.suffix == ".tmp":
+            continue  # another worker is still writing it
+        with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
+            stamped.append((f.stat().st_mtime, f))
+    files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
+    gone = 0
+    for f in files[: max(0, len(files) - keep)]:
+        with contextlib.suppress(OSError):
+            f.unlink()
+            gone += 1
+    return gone
+
+
+def _cover_url(u: str, size: int) -> str:
+    """The upstream URL for `u` at `size` px (JPEG, never WebP); ValueError for a host we don't proxy."""
     if not COVER_HOSTS.match(u):
         raise ValueError("cover host not allowed")
-    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = re.sub(r"=w\d+-h\d+.*$", f"=w{size}-h{size}-l90-rj", u)
     u = u.replace("/vi_webp/", "/vi/").replace(".webp", ".jpg")
     if re.match(r"^https://i\d?\.ytimg\.com/vi/[^/?#]+/[^/?#.]+$", u):
         u += ".jpg"  # feed thumbnails sometimes come as ".../hq720" with no extension; YouTube 404s those
-    with _covers_lock:
-        hit = _covers.get(u)
-        if hit:
-            _covers.move_to_end(u)
-    if hit:
-        data, ctype = hit
-    else:
-        r = _fetch_cover(u)
-        ctype = r.headers.get("content-type", "").split(";")[0]
-        if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
-            r.close()
-            return ok({"error": f"cover unavailable ({r.status_code} {ctype})"}, 502)
-        data = b""
-        for chunk in r.iter_content(64 * 1024):
-            data += chunk
-            if len(data) > COVER_MAX_BYTES:
-                r.close()
-                return ok({"error": "cover too large"}, 502)
+    return u
+
+
+def _cover(u: str) -> tuple[bytes, str, str] | str:
+    """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
+    per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
+    the upstream has no usable image."""
+    hit = None
+    wait_ev = None
+    owner = False
+    while True:
         with _covers_lock:
-            _covers[u] = (data, ctype)
-            while len(_covers) > 400:
+            hit = _covers.get(u)
+            if hit:
+                _covers.move_to_end(u)
+                break
+            wait_ev = _covers_inflight.get(u)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _covers_inflight[u] = wait_ev
+                owner = True
+                break
+        wait_ev.wait(timeout=16)
+        wait_ev = None
+    if hit:
+        return hit
+    try:
+        disk_hit = _cover_disk_read(u)
+        if disk_hit:
+            data, ctype, etag = disk_hit
+        else:
+            r = _fetch_cover(u)
+            try:
+                ctype = r.headers.get("content-type", "").split(";")[0]
+                if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
+                    return f"cover unavailable ({r.status_code} {ctype})"
+                buf = bytearray()
+                for chunk in r.iter_content(64 * 1024):
+                    buf.extend(chunk)
+                    if len(buf) > COVER_MAX_BYTES:
+                        return "cover too large"
+                data = bytes(buf)
+            finally:
+                r.close()
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+            _cover_disk_write(u, data)
+        with _covers_lock:
+            _covers[u] = (data, ctype, etag)
+            while len(_covers) > COVERS_KEPT:
                 _covers.popitem(last=False)
-    return Response(data, media_type=ctype, headers={"Cache-Control": "private, max-age=86400"})
+        return data, ctype, etag
+    finally:
+        if owner:
+            with _covers_lock:
+                ev = _covers_inflight.pop(u, None)
+            if ev:
+                ev.set()
+
+
+def r_cover(request):
+    """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
+    got = _cover(_cover_url(request.query_params.get("u", ""), size))
+    if isinstance(got, str):
+        return ok({"error": got}, 502)
+    data, ctype, etag = got
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type=ctype, headers=headers)
+
+
+def warm_covers(feed: dict, size: int = CARD_PX) -> int:
+    """Fetch a feed's card covers into the cache before a browser asks. A browser opens at most 6 connections to
+    the server, and a first Discover asks for ~70 covers; while those are fetched upstream the song you tap waits
+    behind them (measured 2026-12-08, fresh server: first sound 2.7-3.9 s, 0.87 s with covers blocked).
+    Returns how many were fetched now."""
+    urls = []
+    for s in feed.get("shelves") or []:
+        for t in s.get("items") or []:
+            c = t.get("cover")
+            if c and COVER_HOSTS.match(c):
+                u = _cover_url(c, size)
+                with _covers_lock:
+                    failed = _cover_failed.get(u)
+                    if u in _covers or u in _warming or (failed and time.monotonic() - failed < COVER_RETRY):
+                        continue  # cached, being fetched, or failed lately (asked again after COVER_RETRY)
+                    _warming.add(u)
+                urls.append(u)
+
+    def one(u):
+        try:
+            ok_ = not isinstance(_cover(u), str)
+        except requests.RequestException:
+            ok_ = False
+        try:
+            with _covers_lock:
+                if ok_:
+                    _cover_failed.pop(u, None)
+                else:
+                    _cover_failed[u] = time.monotonic()
+                    if len(_cover_failed) > 2000:  # bounded: forget the oldest half
+                        for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
+                            _cover_failed.pop(k, None)
+            return ok_
+        finally:
+            with _covers_lock:
+                _warming.discard(u)
+    if not urls:
+        return 0
+    with ThreadPoolExecutor(4, thread_name_prefix="tapedeck-covers") as pool:
+        return sum(pool.map(one, urls))
+
+
+def _warm_later(feed: dict) -> None:
+    threading.Thread(target=lambda: _quiet(lambda: warm_covers(feed)), name="tapedeck-covers", daemon=True).start()
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -455,6 +1022,8 @@ def _blocked(request, exc):
 
 
 def _internal(request, exc):
+    if _is_ytdlp_error(exc):
+        return _upstream(request, exc)
     logger.exception("internal error", exc_info=exc)
     return JSONResponse({"error": "internal error"}, 500)
 
@@ -469,8 +1038,12 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
+        service.resume_imports()  # a library import the last run left half done carries on
+        for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
+            left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
-            threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
+            threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         async with mcp_app.router.lifespan_context(mcp_app):
             yield
@@ -479,9 +1052,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     routes = [
         Route("/api/health", r_health, methods=get),
         Route("/api/login", r_login, methods=["POST"]),
+        Route("/api/setup", r_setup_needed, methods=get),
+        Route("/api/setup", r_setup, methods=["POST"]),
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
+        Route("/api/listeners", r_listeners, methods=get),
+        Route("/api/remote", r_remote, methods=get),
         Route("/api/search", r_search, methods=get),
         Route("/api/album/{id}", r_album, methods=get),
         Route("/api/lyrics/{id}", r_lyrics, methods=get),
@@ -499,6 +1076,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
         Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
         Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/my/import", r_my_import, methods=["GET", "POST"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/taste/suggest", r_taste_suggest, methods=get),
         Route("/api/taste/seed", r_taste_seed, methods=["POST"]),
@@ -519,14 +1097,14 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/cover", r_cover, methods=get),
         *mcp_app.routes,
     ]
-    import yt_dlp
-    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={
+    app = Starlette(routes=routes, lifespan=lifespan,
+                    middleware=[Middleware(_YtDlpErrorMiddleware)],
+                    exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
-        requests.RequestException: _upstream, yt_dlp.utils.DownloadError: _upstream,
-        yt_dlp.utils.ExtractorError: _upstream})
-    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
-    return Auth(app, toks)
+        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        requests.RequestException: _upstream})
+    app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
+    return Auth(_SelectiveGZip(app), toks)
 
 
 def _quiet(fn):
@@ -539,5 +1117,6 @@ def _quiet(fn):
 def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     import uvicorn
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
+    announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning")

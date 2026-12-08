@@ -14,21 +14,30 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="preload" as="font" type="font/woff2" href="Geist-Regular.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="Geist-SemiBold.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2" crossorigin>
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
 </head>
 <body>
   <div id="login" class="login" hidden>
     <form id="login-form" class="login-card">
       <h1><i class="ph ph-vinyl-record"></i> tapedeck</h1>
-      <p class="p-sub">Sign in to your music server.</p>
+      <p id="login-sub" class="p-sub">Sign in to your music server.</p>
       <label for="username">Username</label>
       <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="password">Password</label>
       <input id="password" type="password" autocomplete="current-password" required>
-      <p class="hint">Forgot it? On the server<span class="p-run">, run</span>: <code>tapedeck account password owner</code></p>
+      <label for="password2" class="setup-only" hidden>Password again</label>
+      <input id="password2" class="setup-only" type="password" autocomplete="new-password" hidden>
+      <label for="setup-code" class="setup-only" hidden>Setup code</label>
+      <input id="setup-code" class="setup-only" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" hidden>
+      <p id="login-hint" class="hint">Forgot it? On the server<span class="p-run">, run</span>: <code>tapedeck account password owner</code></p>
+      <p id="setup-hint" class="hint" hidden>First run: choose the username and password you will sign in with. You become the owner of this server. Find the code in the Tapedeck log, or in Homeio under the app's logs.</p>
       <p id="login-error" class="error" hidden></p>
-      <button type="submit" class="btn primary">Sign in</button>
+      <button id="login-btn" type="submit" class="btn primary">Sign in</button>
     </form>
   </div>
 
@@ -133,9 +142,8 @@
     <ol id="queue-list" class="queue-list"></ol>
   </aside>
   <div id="menu" class="menu" hidden></div>
-  <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i>Can't reach your tapedeck server<span>Retrying…</span></div>
+  <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i><b id="offline-msg">Can't reach your tapedeck server</b><span>Retrying…</span></div>
   <div id="toast" class="toast" hidden></div>
   <audio id="audio" preload="auto"></audio>
-  <script src="app.js"></script>
 </body>
 </html>

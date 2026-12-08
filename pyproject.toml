@@ -1,6 +1,6 @@
 [project]
 name = "tapedeck"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-hosted music backend: search YouTube Music and Spotify, stream, download into Navidrome. No Google or Spotify account. Web UI, HTTP API and MCP server."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -38,9 +38,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/codeclawd/tapedeck"
-Documentation = "https://github.com/codeclawd/tapedeck/blob/main/docs/api.md"
-Issues = "https://github.com/codeclawd/tapedeck/issues"
+Homepage = "https://github.com/toolcallsdev/tapedeck"
+Documentation = "https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md"
+Issues = "https://github.com/toolcallsdev/tapedeck/issues"
 
 [project.scripts]
 tapedeck = "tapedeck.cli:main"

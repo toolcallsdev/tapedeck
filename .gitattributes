@@ -1,0 +1,3 @@
+# Scripts run in Git Bash on the Windows CI runner: a CRLF checkout breaks bash and the pins read from build-dmg.sh.
+*.sh text eol=lf
+player/packaging/*.txt text eol=lf

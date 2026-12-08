@@ -5,6 +5,7 @@
 mod detail;
 mod discover;
 mod history;
+mod import;
 mod library;
 mod login;
 mod narrow;
@@ -14,6 +15,7 @@ mod palette;
 mod activity;
 mod parts;
 mod profile;
+mod playlists;
 mod queue;
 mod search;
 mod settings;
@@ -126,6 +128,7 @@ impl App {
             Route::Search => self.search_view(),
             Route::Album(_) => self.album_view(),
             Route::Playlist(_) => self.playlist_view(),
+            Route::MyPlaylist(_) => self.my_playlist_view(),
             Route::Artist(_) => self.artist_view(),
             Route::Library => self.library_view(),
             Route::Likes => self.likes_view(),
@@ -134,6 +137,7 @@ impl App {
             Route::Privacy => self.privacy_view(),
             Route::System => self.system_view(),
             Route::Profile => self.profile_view(),
+            Route::Import => self.import_view(),
             Route::Login | Route::NowPlaying => Space::new().into(),
         };
         // Offline: the banner under the top bar, and the last page dimmed to 40% and inert.
@@ -301,7 +305,11 @@ impl App {
         let up = column![head, column(rows)]
             .padding(Padding { top: th::S14, right: th::S12, bottom: 0.0, left: th::S12 })
             .height(Length::Fill);
-        container(column![top, container(up).clip(true).height(Length::Fill)])
+        let mut col = column![top, container(up).clip(true).height(Length::Fill)];
+        if let Some(lists) = self.column_playlists() {
+            col = col.push(lists);
+        }
+        container(col)
             .width(th::COLUMN_W)
             .height(Length::Fill)
             .into()

@@ -1,9 +1,11 @@
-//! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
+//! First run ("Use this Mac" / "Use this computer" or "Connect to a server"), local server start-up and upgrade, and the
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
+use crate::anywhere::{self as aw, Fix, Line, Outcome, Snapshot, Step as AwStep};
+use crate::awake;
 use crate::local::{self, LocalError, Mode, Paths, PortState, Progress, Unpack};
 use crate::menu;
-use iced::widget::{button, column, container, image, row, stack, text, text_input};
+use iced::widget::{Space, button, column, container, image, row, stack, text, text_input, toggler};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +15,15 @@ use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
 
 const TITLE: &str = "Welcome to Tapedeck";
+/// Written once the owner has a username and password; the warm fast path needs it, so quitting on
+/// "Create your account" asks again on the next launch.
+pub(crate) const ACCOUNT_OK: &str = "account-ok";
+
+fn mark_account_ok(p: &local::Paths) {
+    let _ = std::fs::create_dir_all(&p.support);
+    let _ = std::fs::write(p.support.join(ACCOUNT_OK), b"");
+}
+const CONTINUE: &str = "Continue";
 const CHANGE_FOLDER: &str = "Change Folder…";
 const STEP_UNPACK: &str = "Unpacking Tapedeck…";
 const STEP_CHECK: &str = "Checking Tapedeck…";
@@ -22,12 +33,20 @@ const USING_FOLDER: &str = "Using your music folder:";
 const OFFLINE: &str = "You're offline. Tapedeck needs the internet to search and play. It will reconnect by itself.";
 const PORT_BUSY: &str = "Other apps are using every port Tapedeck can use (4540 to 4560), so it can't start its server. Quit one of them, then click Try Again.";
 const STOPPED: &str = "Tapedeck's server stopped and didn't restart.";
-const SWITCHED_OFF: &str = "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.";
+const SWITCHED_OFF: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.",
+    local::Os::Windows => "Tapedeck's background server is turned off in Task Scheduler. Open Task Scheduler, enable the task \"Tapedeck Server\", then click Try Again.",
+    local::Os::Linux => "Tapedeck's background server is masked in systemd. Run `systemctl --user unmask tapedeck-server`, then click Try Again.",
+};
 const UPGRADE_FAILED: &str =
     "The update couldn't start Tapedeck's server. Tapedeck is still running the previous version.";
 const PROTECTED: &str =
     "Tapedeck can't save music there while it runs in the background. Pick a folder in Music or your home folder.";
-const LOG_LINE: &str = "Log: ~/Library/Logs/Tapedeck/server.log";
+const LOG_LINE: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Log: ~/Library/Logs/Tapedeck/server.log",
+    local::Os::Windows => "Log: %LOCALAPPDATA%\\Tapedeck\\Logs\\server.log",
+    local::Os::Linux => "Log: ~/.local/state/tapedeck-app/server.log",
+};
 const TRY_AGAIN: &str = "Try Again";
 const RESTART_SERVER: &str = "Restart Server";
 const SHOW_LOG: &str = "Show Log";
@@ -71,6 +90,36 @@ const WELCOME_COVERS: [&[u8]; 20] = [
     include_bytes!("../assets/welcome/19.jpg"),
     include_bytes!("../assets/welcome/20.jpg"),
 ];
+const ANYWHERE_BTN: &str = "Listen Anywhere";
+const ANYWHERE: &str = "Listen anywhere";
+const ANYWHERE_WHY: &str = "Tapedeck runs on this Mac, not on our servers. That's why there are no ads and no Tapedeck account. \
+To play it on your phone away from home (at work, in the car, on cellular), your phone needs a private line to this Mac. \
+An app called Tailscale makes that line. You sign in to Tailscale, not to us.";
+const ANYWHERE_REMOTE: &str =
+    "Listen Anywhere works when Tapedeck's server runs on this Mac. This Mac uses a server on another computer, so set it up there.";
+const INTERNAL: &str = "Something went wrong while talking to Tailscale. Try again.";
+const STEP_TITLES: [&str; 4] = ["Get Tailscale on this Mac", "Sign in to Tailscale", "Turn on your secure address", "Connect your phone"];
+const INSTALL_BODY: &str = "Download Tailscale, open the file and follow its steps. This page moves on by itself once it's installed.";
+const SIGN_IN_BODY: &str = "Open Tailscale and sign in. Remember which account you use: your phone signs in with the same one.";
+const TURN_ON_BODY: &str = "Tailscale is installed but switched off.";
+const SECURE_BODY: &str = "This gives Tapedeck a private https:// address. Only devices signed in to your Tailscale can open it.";
+const HTTPS_BODY: &str = "Tailscale needs one setting on first: HTTPS certificates. Click the button, then click Enable HTTPS on the page that opens. \
+This page carries on by itself when you're done.";
+const PHONE_STEPS: [&str; 3] = [
+    "Install Tailscale on your phone (App Store or Google Play).",
+    "Sign in with the same account you used on this Mac.",
+    "Point your phone's camera at this code and open the link.",
+];
+const WAITING: &str = "Waiting for your phone…";
+const CONNECTED_TIP: &str = "Tapedeck now plays on your phone wherever you are. Tip: in Safari, tap Share › Add to Home Screen \
+so Tapedeck opens like an app.";
+const FUNNEL_TITLE: &str = "Listen without the Tailscale app";
+const FUNNEL_BODY: &str = "For a phone that can't install Tailscale. Your address opens from anywhere on the internet, \
+still behind your Tapedeck username and password. Leave it off if you don't need it.";
+const FUNNEL_FIRST: &str = "Tailscale will ask you to allow this for your account the first time.";
+const OFF_BODY: &str = "Stop sharing Tapedeck over Tailscale. Your phone then only works at home again.";
+const FUNNEL_ASK: &str = "Anyone who finds the address can see the sign-in page and try passwords. Tapedeck slows down \
+wrong guesses, but a strong password matters now. Make it public?";
 
 /// F6: the server counts as down after 3 failed polls (5 s apart) and 20 s since the first failure.
 const DOWN_POLLS: u32 = 3;
@@ -103,10 +152,11 @@ pub struct Prepared {
     upgrade_failed: bool,
 }
 
-/// `App` carries the player's own message by value, as every `.map(Msg::App)` hands it over; boxing it would
-/// change each of those call sites for no measured gain.
+// The player's messages pass through here on every tick; boxing them would allocate for each one.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
+// The player's own message is the big one; setup only passes it through, once per message, so boxing gains nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Msg {
     App(AppMsg),
     ChangeFolder,
@@ -127,9 +177,66 @@ pub enum Msg {
     DismissFault,
     DismissReady,
     Poll,
-    Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
+    /// `power`: read only when the panel is open or once a minute (`pmset` is a process launch).
+    Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String>, devices: Option<u32>, power: Option<awake::Power> },
     MenuTick,
+    /// The setup card's "Keep my music on" switch (saved on Continue).
+    KeepOnToggle(bool),
+    KeepOnContinue,
+    /// The same switch in the "Keep My Music On…" panel (saved at once).
+    SetKeepOn(bool),
+    ClosePanel,
+    OpenSettings,
+    PowerRead(awake::Power),
+    /// Windows: the main window's handle, to show the menu in it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    MenuWindow(Option<isize>),
+    /// A menu item was chosen (muda; Linux has no menu).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    MenuEvent(muda::MenuId),
+    /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
+    SleepChanged,
     Removed(Result<(), String>),
+    /// Listen anywhere: open the guide or the connection check.
+    AnywhereOpen(View),
+    AnywhereClose,
+    AnywhereTick,
+    /// A snapshot and the command generation it was taken in (older ones are dropped).
+    AnywhereGot(u64, Box<Snapshot>),
+    AnywhereFix(Fix),
+    AnywhereOpenLink,
+    AnywhereFunnel(bool),
+    AnywhereFunnelConfirm(bool),
+    AnywhereOff,
+    AnywhereDone(Outcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Guide,
+    Check,
+}
+
+/// The "Listen anywhere" overlay while it is open.
+#[derive(Default)]
+struct Anywhere {
+    view: Option<View>,
+    snap: Option<Snapshot>,
+    gathering: bool,
+    /// A Tailscale command is running; the label says which.
+    busy: Option<&'static str>,
+    /// A link Tailscale printed and is waiting on (turn on HTTPS or Funnel).
+    link: Option<String>,
+    error: Option<String>,
+    /// Asking "make it public?" before Funnel goes on.
+    ask_funnel: bool,
+    qr: Option<(String, image::Handle)>,
+    /// The last secure-address command was the public one (Funnel).
+    last_public: bool,
+    /// After the person turns on HTTPS, finish by ourselves, once per link.
+    auto_resume: bool,
+    /// Bumped when a Tailscale command finishes, so a look taken before it can't overwrite the new state.
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,6 +291,8 @@ enum Stage {
     Working(Step),
     /// The server answers and the owner has no username yet: the account form (`Setup::form`) waits.
     Account,
+    /// "Keep my music on": the why and the switch (on by default), once, before the first sign-in.
+    KeepOn(bool),
 }
 
 pub struct Setup {
@@ -211,6 +320,16 @@ pub struct Setup {
     lan: Option<String>,
     menu: Option<menu::Bar>,
     menu_tried: bool,
+    /// "Remove Tapedeck Server…" is running.
+    removing: bool,
+    /// "Restart Server" is running.
+    restarting: bool,
+    /// Windows: requests left for the window handle (the window may not exist on the first ticks), and whether the
+    /// menu is in the window.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attach_tries: u8,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attached: bool,
     /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
     intel_note: Option<&'static str>,
     /// The runtime upgrade failed (F8); shown once setup has signed in.
@@ -223,6 +342,31 @@ pub struct Setup {
     welcomed: bool,
     /// The welcome wall's bundled covers, decoded when the welcome shows.
     covers: Vec<image::Handle>,
+    /// Dev harness `TAPEDECK_ONBOARD=1|2`: the setup's onboarding screens shown for a look, with nothing behind them.
+    preview: bool,
+    /// "Keep my music on": `None` until the person answers (in setup, or the first launch after this update).
+    keep_on: Option<bool>,
+    /// Held while `awake::want(..)`; released when it turns off, and with the process on quit.
+    awake: awake::Assertion,
+    /// The last health check of this Mac's server.
+    serving: Option<bool>,
+    devices: Option<u32>,
+    power: awake::Power,
+    /// The "Keep My Music On…" panel (menu) is open.
+    panel: bool,
+    /// What the menu's status row says now (it is only set when it changes).
+    status: String,
+    /// The last attempt to hold the assertion failed (it is logged once, then retried quietly on each poll).
+    awake_failed: bool,
+    /// Polls so far; the power source is read on every 4th (about once a minute) unless the panel is open.
+    polls: u32,
+    /// Dev harness (`TAPEDECK_KEEP_ON`): treat this server (port, owner token) as this Mac's own.
+    dev_server: Option<(u16, String)>,
+    /// Dev harness (`TAPEDECK_POWER`): this power source instead of `pmset`'s.
+    fake_power: Option<awake::Power>,
+    anywhere: Anywhere,
+    /// Dev harness: the server port and token it was handed (`TAPEDECK_URL`, `TAPEDECK_TOKEN`).
+    dev_target: Option<(u16, String)>,
 }
 
 /// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
@@ -239,17 +383,33 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<O
     )
 }
 
+/// Windows: the HWND of the app's window (muda shows the menu bar in it).
+#[cfg(windows)]
+fn window_handle() -> Task<Option<isize>> {
+    use iced::window;
+    use raw_window_handle::RawWindowHandle;
+    window::latest().then(|id| match id {
+        Some(id) => window::run(id, |w| match w.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+            _ => None,
+        }),
+        None => Task::done(None),
+    })
+}
+
 fn internal() -> Fault {
     Fault::Failed("a background task stopped unexpectedly".into())
 }
 
-/// `Contents/Resources` of the running app, when it runs from a bundle.
+/// The app's resources, when it runs from a package: `Contents/Resources` of the macOS bundle, or `resources/`
+/// next to the executable in the Linux tarball and the Windows zip.
 fn bundle_resources() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let res = exe.parent()?.parent()?.join("Resources");
+    let res = if cfg!(target_os = "macos") { exe.parent()?.parent()?.join("Resources") } else { exe.parent()?.join("resources") };
     local::runtime_files(&res, std::env::consts::ARCH).is_some_and(|(_, meta)| meta.is_file()).then_some(res)
 }
 
+#[cfg(target_os = "macos")]
 fn is_local_volume(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return true };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -260,7 +420,15 @@ fn is_local_volume(dir: &Path) -> bool {
     st.f_flags & (libc::MNT_LOCAL as u32) != 0
 }
 
+/// F9: folders a background job can't use without a consent prompt it cannot show. Only macOS asks for that
+/// consent (TCC); Linux and Windows let the user's own service write anywhere the user can.
+#[cfg(not(target_os = "macos"))]
+pub fn protected(_: &Path, _: &Path) -> bool {
+    false
+}
+
 /// F9: folders a background job can't use without a consent prompt it cannot show.
+#[cfg(target_os = "macos")]
 pub fn protected(home: &Path, dir: &Path) -> bool {
     let d = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let h = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -271,15 +439,22 @@ pub fn protected(home: &Path, dir: &Path) -> bool {
         || !is_local_volume(&d)
 }
 
+/// Shows the log in Finder or Explorer (selected), or opens its folder (Linux file managers can't select a file).
 fn show_in_finder(log: &Path) {
-    let mut c = std::process::Command::new("/usr/bin/open");
-    if log.exists() {
-        c.arg("-R").arg(log);
-    } else if let Some(dir) = log.parent().filter(|d| d.exists()) {
-        c.arg(dir);
-    } else {
-        return;
-    }
+    let dir = log.parent().filter(|d| d.exists());
+    let mut c = match local::Os::CURRENT {
+        local::Os::Mac => std::process::Command::new("/usr/bin/open"),
+        local::Os::Windows => std::process::Command::new("explorer"),
+        local::Os::Linux => std::process::Command::new("xdg-open"),
+    };
+    match (local::Os::CURRENT, log.exists(), dir) {
+        (local::Os::Mac, true, _) => c.arg("-R").arg(log),
+        // explorer reads `/select,"<path>"` itself; Rust's quoting of the whole argument would make it ignore it.
+        #[cfg(windows)]
+        (local::Os::Windows, true, _) => std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/select,\"{}\"", log.display())),
+        (_, _, Some(dir)) => c.arg(dir),
+        _ => return,
+    };
     let _ = c.spawn();
 }
 
@@ -342,7 +517,7 @@ fn prepare(
     std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
-    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let installed = std::fs::read_to_string(local::runtime_dir(&p).join("RUNTIME.json")).ok();
     let Some(res) = res else {
         return if installed.is_some() {
             Ok(Prepared::default())
@@ -387,7 +562,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
         }
         match local::bootstrap(p) {
             Ok(()) => {}
-            Err(LocalError::Launchd { disabled: true, .. }) => return Err(Fault::SwitchedOff),
+            Err(LocalError::Service { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
         local::wait_healthy(local::port(p), HEALTH_BUDGET)
@@ -405,6 +580,21 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
         }
         Err(f) => Err(f),
     }
+}
+
+/// True when the local runtime needs no unpack/upgrade (dev build with no bundled runtime, or stamps match).
+fn runtime_up_to_date(p: &Paths) -> bool {
+    let installed = std::fs::read_to_string(local::runtime_dir(p).join("RUNTIME.json")).ok();
+    let Some(res) = bundle_resources() else {
+        return installed.is_some();
+    };
+    let Some((_, meta)) = local::runtime_files(&res, std::env::consts::ARCH) else {
+        return false;
+    };
+    let Ok(bundled) = std::fs::read_to_string(meta) else {
+        return false;
+    };
+    !local::needs_runtime_update(&bundled, installed.as_deref())
 }
 
 impl Setup {
@@ -438,20 +628,51 @@ impl Setup {
             lan: None,
             menu: None,
             menu_tried: false,
+            removing: false,
+            restarting: false,
+            menu_attach_tries: 20,
+            menu_attached: false,
             intel_note: None,
             upgrade_failed: false,
             username: None,
             form: AccountForm::default(),
             welcomed: false,
             covers: Vec::new(),
+            preview: false,
+            keep_on: None,
+            awake: awake::Assertion::default(),
+            serving: None,
+            devices: None,
+            power: awake::Power::default(),
+            panel: false,
+            status: String::new(),
+            polls: 0,
+            awake_failed: false,
+            dev_server: None,
+            fake_power: None,
+            anywhere: Anywhere::default(),
+            dev_target: None,
         };
         s.refresh_intel_note();
+        awake::watch_sleep();
         if dev {
-            return (s, Task::none());
+            let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let port = env("TAPEDECK_URL").and_then(|u| u.rsplit(':').next()?.trim_end_matches('/').parse().ok());
+            s.dev_target = port.zip(env("TAPEDECK_TOKEN"));
+            return (s, Task::done(Msg::MenuTick));
         }
+        // "Keep my music on" is a macOS power assertion; on Windows and Linux there is nothing to ask or hold.
+        s.keep_on = if cfg!(target_os = "macos") { awake::read_choice(&s.p.support) } else { Some(false) };
+        // A first run that quit between "Get started" and the taste step picks the onboarding up again.
+        let resume = pending_marker(&s.p).exists() && !onboarded_marker(&s.p).exists();
         let task = match mode {
+            // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle. A first
+            // run that quit before the onboarding's taste step goes the slow way, so the onboarding picks up again.
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) && s.p.support.join(ACCOUNT_OK).exists() && !resume => {
+                Task::none()
+            }
             Some(Mode::Local) => {
-                s.welcomed = pending_marker(&s.p).exists() && !onboarded_marker(&s.p).exists();
+                s.welcomed = resume;
                 s.run()
             }
             Some(Mode::Remote) => Task::none(),
@@ -471,13 +692,80 @@ impl Setup {
                 Task::none()
             }
         };
-        (s, Task::batch([task, Task::done(Msg::Poll)]))
+        (s, Task::batch([task, Task::done(Msg::MenuTick), Task::done(Msg::Poll)]))
     }
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
     fn refresh_intel_note(&mut self) {
-        let installed = std::fs::read_to_string(self.p.runtime.join("RUNTIME.json")).ok();
+        let installed = std::fs::read_to_string(local::runtime_dir(&self.p).join("RUNTIME.json")).ok();
         self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
+    }
+
+    /// Dev harness. `server`: (port, owner token) of a dev server to treat as this Mac's own, with "Keep my music
+    /// on" switched on in memory (nothing is saved). `consent`: show the setup card. `panel`: open the panel.
+    pub fn harness(&mut self, server: Option<(u16, String)>, consent: bool, panel: bool, power: Option<awake::Power>) -> Task<Msg> {
+        self.fake_power = power;
+        if let Some(p) = power {
+            self.power = p;
+        }
+        self.panel = panel;
+        if consent {
+            self.stage = Stage::KeepOn(true);
+        }
+        if server.is_some() {
+            self.dev_server = server;
+            self.keep_on = Some(true);
+            return Task::done(Msg::Poll);
+        }
+        Task::none()
+    }
+
+    /// This Mac runs the server: a local install, or the harness's dev server.
+    fn local(&self) -> bool {
+        self.mode == Some(Mode::Local) || self.dev_server.is_some()
+    }
+
+    /// Hold or release the power assertion to match the setting and the server, then update the menu's status row.
+    fn sync_awake(&mut self) {
+        let want = awake::want(self.keep_on, self.local(), self.serving == Some(true));
+        let held = self.awake.set(want);
+        if held != want && !self.awake_failed {
+            eprintln!("keep awake: couldn't hold the power assertion; this Mac may sleep");
+        }
+        self.awake_failed = held != want; // logged once per failure, not on every poll
+        self.refresh_status();
+    }
+
+    /// The menu's status row, set only when its text changes (no timer: polls, toggles and sleep notices call this).
+    fn refresh_status(&mut self) {
+        let line = menu::status_line(self.status());
+        if line != self.status
+            && let Some(bar) = &self.menu
+        {
+            bar.set_status(&line);
+            self.status = line;
+        }
+    }
+
+    fn status(&self) -> menu::Status {
+        menu::Status {
+            // Before a mode is chosen (first-run setup), this Mac is about to be the server, not "your other server".
+            local: self.mode != Some(Mode::Remote),
+            serving: self.serving,
+            awake: self.awake.held(),
+            sleeping: awake::going_to_sleep(),
+            devices: self.devices,
+        }
+    }
+
+    fn set_keep_on(&mut self, on: bool) {
+        self.keep_on = Some(on);
+        if !self.dev
+            && let Err(e) = awake::save_choice(&self.p.support, on)
+        {
+            eprintln!("keep awake: couldn't save the choice: {e}");
+        }
+        self.sync_awake();
     }
 
     /// A background unpack of the bundled runtime, when the bundle's differs from the installed one.
@@ -509,9 +797,14 @@ impl Setup {
         }
     }
 
-    /// Signs in, then shows the F8 notice if the runtime upgrade failed. A run that began on the welcome screen goes
-    /// on to the onboarding's taste step, once per Mac.
+    /// Asks "Keep my music on" once (first setup, or the first launch after this update), then signs in and shows
+    /// the F8 notice if the runtime upgrade failed. A run that began on the welcome screen goes on to the
+    /// onboarding's taste step, once per Mac.
     fn finish(&mut self, app: &mut App) -> Task<Msg> {
+        if self.keep_on.is_none() {
+            self.stage = Stage::KeepOn(true);
+            return Task::none();
+        }
         let t = self.sign_in(app);
         if self.upgrade_failed {
             self.fault = Some(Fault::UpgradeFailed);
@@ -549,12 +842,13 @@ impl Setup {
     /// The window shows an onboarding screen of the setup's own (the welcome, or the account step of a first run):
     /// the desktop gives it the onboarding's 980 x 660 window with the titlebar hidden.
     pub fn covers_window(&self) -> bool {
-        self.welcomed && matches!(self.stage, Stage::Choose(_) | Stage::Working(_) | Stage::Account)
+        self.welcomed && matches!(self.stage, Stage::Choose(_) | Stage::Working(_) | Stage::Account | Stage::KeepOn(_))
     }
 
     /// Dev harness (`TAPEDECK_ONBOARD=1|2`): show the welcome or the account step without touching anything.
     pub fn preview(&mut self, step: OnboardStep, username: Option<String>) {
         self.welcomed = true;
+        self.preview = true;
         match step {
             OnboardStep::Welcome => {
                 self.covers = welcome_covers();
@@ -591,7 +885,7 @@ impl Setup {
 
     pub fn update(&mut self, m: Msg, app: &mut App) -> Task<Msg> {
         // Dev harness previews only move between the screens; nothing is written, started or created.
-        if self.dev && !matches!(m, Msg::App(_) | Msg::AccountField(..) | Msg::MenuTick) {
+        if self.preview && !matches!(m, Msg::App(_) | Msg::AccountField(..) | Msg::MenuTick) {
             if matches!(m, Msg::Continue) && matches!(self.stage, Stage::Choose(_)) {
                 self.stage = Stage::Working(Step::Starting);
             }
@@ -683,6 +977,7 @@ impl Setup {
                 self.upgrade_failed = prep.upgrade_failed;
                 if prep.reused {
                     // F4: a hand-made server set up from the command line; its owner manages logins there.
+                    mark_account_ok(&self.p);
                     return self.finish(app);
                 }
                 let p = self.p.clone();
@@ -690,6 +985,7 @@ impl Setup {
                     .map(|r| Msg::LoginChecked(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::LoginChecked(Ok(Some(user))) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 self.finish(app)
             }
@@ -745,6 +1041,7 @@ impl Setup {
                     .map(|r| Msg::AccountSaved(r.unwrap_or_else(|| Err("Tapedeck couldn't save the account".into()))))
             }
             Msg::AccountSaved(Ok(user)) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 // An install from before accounts gets the ready card (phone address and login) and the tour too.
                 self.first_run = true;
@@ -756,18 +1053,22 @@ impl Setup {
                 Task::none()
             }
             Msg::TryAgain => self.run(),
+            // One restart at a time, and none while the server is being removed.
+            Msg::RestartServer if self.restarting || self.removing => Task::none(),
             Msg::RestartServer => {
+                self.restarting = true;
                 let p = self.p.clone();
                 blocking(move || {
                     let r = if local::is_loaded() { local::restart() } else { local::bootstrap(&p) };
                     r.map_err(|e| match e {
-                        LocalError::Launchd { disabled: true, .. } => Fault::SwitchedOff,
+                        LocalError::Service { disabled: true, .. } => Fault::SwitchedOff,
                         e => Fault::Failed(e.to_string()),
                     })
                 })
                 .map(|r| Msg::Restarted(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::Restarted(Ok(())) => {
+                self.restarting = false;
                 // A setup that stopped on F6 continues once the server answers again.
                 if matches!(self.stage, Stage::Working(_)) {
                     return self.run();
@@ -775,6 +1076,7 @@ impl Setup {
                 Task::none()
             }
             Msg::Restarted(Err(f)) => {
+                self.restarting = false;
                 self.fault = Some(f);
                 Task::none()
             }
@@ -796,25 +1098,55 @@ impl Setup {
                 app.update(AppMsg::TourStart).map(Msg::App)
             }
             Msg::Poll => {
-                if self.polling || self.dev {
+                if self.polling || (self.dev && self.dev_server.is_none()) {
                     return Task::none();
                 }
                 self.polling = true;
-                let watch = matches!(self.stage, Stage::Off) && self.mode == Some(Mode::Local);
-                let port = local::port(&self.p);
+                let watch = matches!(self.stage, Stage::Off) && self.local();
+                let (port, dev_token) = match &self.dev_server {
+                    Some((port, token)) => (*port, Some(token.clone())),
+                    None => (local::port(&self.p), None),
+                };
+                let env = self.p.env.clone();
+                let dev = self.dev_server.is_some();
+                let read_power = cfg!(target_os = "macos") && (self.panel || self.polls.is_multiple_of(4)); // polls are 15 s apart: about once a minute
+                self.polls = self.polls.wrapping_add(1);
                 blocking(move || {
                     let healthy = watch.then(|| local::healthy(port));
-                    let disabled = healthy == Some(false) && local::is_disabled();
-                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port) }
+                    let disabled = !dev && healthy == Some(false) && local::is_disabled();
+                    let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
+                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t));
+                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
-                .map(|m| m.unwrap_or(Msg::Polled { healthy: None, online: true, disabled: false, lan: None }))
+                .map(|m| {
+                    m.unwrap_or(Msg::Polled {
+                        healthy: None,
+                        online: true,
+                        disabled: false,
+                        lan: None,
+                        devices: None,
+                        power: None,
+                    })
+                })
             }
-            Msg::Polled { healthy, online, disabled, lan } => {
+            Msg::Polled { healthy, online, disabled, lan, devices, power } => {
                 self.polling = false;
                 self.offline = !online;
                 // The onboarding's phone step and its QR code use the same address.
                 app.set_lan_address(if self.mode == Some(Mode::Local) { lan.clone() } else { None });
                 self.lan = lan;
+                if let Some(p) = self.fake_power.or(power) {
+                    self.power = p;
+                }
+                if healthy.is_some() {
+                    self.serving = healthy;
+                    self.devices = devices;
+                }
+                // Another computer serves, or setup is (re)starting the server: nothing to keep awake for yet.
+                if !self.local() || !matches!(self.stage, Stage::Off) {
+                    self.serving = None;
+                }
+                self.sync_awake();
                 if let Some(bar) = &self.menu {
                     bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                 }
@@ -845,9 +1177,76 @@ impl Setup {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
                 }
+                self.refresh_status();
+                // Windows: no window yet on the first ticks; ask again until it attaches (about 5 s).
+                #[cfg(windows)]
+                if self.menu.is_some() && !self.menu_attached && self.menu_attach_tries > 0 {
+                    self.menu_attach_tries -= 1;
+                    let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
+                    let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
+                    return Task::batch(tasks.into_iter().chain([window_handle().map(Msg::MenuWindow)]));
+                }
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
+            }
+            Msg::KeepOnToggle(on) => {
+                if let Stage::KeepOn(v) = &mut self.stage {
+                    *v = on;
+                }
+                Task::none()
+            }
+            Msg::KeepOnContinue => {
+                let Stage::KeepOn(on) = self.stage else { return Task::none() };
+                self.set_keep_on(on);
+                if self.dev {
+                    self.stage = Stage::Off;
+                    return Task::none();
+                }
+                self.finish(app)
+            }
+            Msg::SetKeepOn(on) => {
+                self.set_keep_on(on);
+                Task::none()
+            }
+            Msg::PowerRead(p) => {
+                self.power = p;
+                Task::none()
+            }
+            Msg::ClosePanel => {
+                self.panel = false;
+                Task::none()
+            }
+            Msg::OpenSettings => {
+                awake::open_settings();
+                Task::none()
+            }
+            Msg::SleepChanged => {
+                self.refresh_status();
+                Task::none()
+            }
+            Msg::MenuWindow(_hwnd) => {
+                #[cfg(windows)]
+                match (&self.menu, _hwnd, self.menu_attached) {
+                    (Some(bar), Some(h), false) => {
+                        bar.attach(h);
+                        self.menu_attached = true;
+                    }
+                    // No window yet: ask again shortly (MenuTick is sent once, at start).
+                    (Some(_), None, false) if self.menu_attach_tries > 0 => {
+                        return blocking(|| std::thread::sleep(Duration::from_millis(250))).map(|_| Msg::MenuTick);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            Msg::MenuEvent(id) => {
+                if let Some(a) = self.menu.as_ref().and_then(|bar| bar.match_id(&id)) {
+                    self.menu_action(a)
+                } else {
+                    Task::none()
+                }
             }
             Msg::Removed(Ok(())) => {
                 menu::info(menu::REMOVED);
@@ -855,24 +1254,206 @@ impl Setup {
                 iced::exit()
             }
             Msg::Removed(Err(e)) => {
+                self.removing = false;
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
+            Msg::AnywhereOpen(v) => {
+                self.anywhere.view = Some(v);
+                self.anywhere.error = None;
+                self.anywhere.ask_funnel = false;
+                // The ready card stays: the overlay draws over it, and dismissing it later still starts the tour.
+                self.gather()
+            }
+            Msg::AnywhereClose => {
+                self.anywhere.view = None;
+                Task::none()
+            }
+            Msg::AnywhereTick => self.gather(),
+            Msg::AnywhereGot(generation, snap) => {
+                self.anywhere.gathering = false;
+                if generation != self.anywhere.generation {
+                    return self.gather(); // taken before the last command finished
+                }
+                if let Some(url) = snap.url.clone().filter(|u| self.anywhere.qr.as_ref().is_none_or(|(q, _)| q != u)) {
+                    self.anywhere.qr = aw::qr_rgba(&url, 8).map(|(side, px)| (url, image::Handle::from_rgba(side, side, px)));
+                }
+                // HTTPS just came on in Tailscale's settings: finish turning on the address by itself.
+                let resume = self.anywhere.view.is_some()
+                    && self.anywhere.auto_resume
+                    && snap.ts.https
+                    && snap.served().is_none()
+                    && self.anywhere.busy.is_none();
+                // Funnel now allowed: the link is done; the switch works on the next click.
+                if self.anywhere.last_public && snap.ts.funnel_ok {
+                    self.anywhere.link = None;
+                }
+                self.anywhere.snap = Some(*snap);
+                if resume {
+                    self.anywhere.auto_resume = false;
+                    self.anywhere.link = None;
+                    return self.serve(false);
+                }
+                Task::none()
+            }
+            // One Tailscale command at a time: a second click while one runs does nothing.
+            Msg::AnywhereFix(_) | Msg::AnywhereOff | Msg::AnywhereFunnel(_) | Msg::AnywhereFunnelConfirm(true)
+                if self.anywhere.busy.is_some() =>
+            {
+                Task::none()
+            }
+            Msg::AnywhereFix(fix) => match fix {
+                Fix::Download => {
+                    aw::open(aw::MAC_DOWNLOAD);
+                    Task::none()
+                }
+                Fix::OpenApp => {
+                    aw::open_app();
+                    Task::none()
+                }
+                Fix::TurnOn => self.tailscale("Turning on Tailscale…", aw::turn_on),
+                // Re-running keeps the address as public or private as it was.
+                Fix::Serve => {
+                    let public = self.anywhere.snap.as_ref().and_then(Snapshot::served).is_some_and(|s| s.funnel);
+                    self.serve(public)
+                }
+                Fix::KeepAwake => {
+                    let port = self.target().0;
+                    self.anywhere.busy = Some("Keeping your Mac awake…");
+                    // Only for Tapedeck's own server: the pid must be the one answering its health check.
+                    blocking(move || match local::listener_pid(port).filter(|_| local::healthy(port)) {
+                        Some(pid) if aw::keep_awake(pid) => Outcome::Done,
+                        _ => Outcome::Failed("Tapedeck couldn't keep this Mac awake. Open System Settings › Energy and turn on \"Prevent automatic sleeping\".".into()),
+                    })
+                    .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+                }
+                Fix::ShowCode => {
+                    self.anywhere.view = Some(View::Guide);
+                    Task::none()
+                }
+            },
+            Msg::AnywhereOpenLink => {
+                aw::open(self.anywhere.link.as_deref().unwrap_or(aw::ADMIN_DNS));
+                Task::none()
+            }
+            Msg::AnywhereFunnel(on) => {
+                if on {
+                    self.anywhere.ask_funnel = true;
+                    Task::none()
+                } else {
+                    self.serve(false)
+                }
+            }
+            Msg::AnywhereFunnelConfirm(yes) => {
+                self.anywhere.ask_funnel = false;
+                if yes { self.serve(true) } else { Task::none() }
+            }
+            Msg::AnywhereOff => {
+                let (Some(cli), Some(served)) = (aw::cli(), self.anywhere.snap.as_ref().and_then(Snapshot::served)) else {
+                    return Task::none();
+                };
+                self.anywhere.busy = Some("Turning off your secure address…");
+                blocking(move || aw::serve_off(&cli, served.port))
+                    .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+            }
+            Msg::AnywhereDone(o) => {
+                self.anywhere.busy = None;
+                self.anywhere.generation += 1;
+                match o {
+                    Outcome::Done => {
+                        self.anywhere.link = None;
+                        self.anywhere.error = None;
+                    }
+                    Outcome::Link(url) => {
+                        // Resume by ourselves only for a fresh HTTPS link, never in a loop.
+                        self.anywhere.auto_resume = !self.anywhere.last_public && self.anywhere.link.as_deref() != Some(&url);
+                        self.anywhere.link = Some(url);
+                    }
+                    Outcome::Failed(e) => self.anywhere.error = Some(if e.is_empty() { INTERNAL.into() } else { e }),
+                }
+                self.gather()
+            }
         }
+    }
+
+    /// The local server's port and the owner token for `/api/remote` (the harness's own when it runs).
+    fn target(&self) -> (u16, Option<String>, bool) {
+        match &self.dev_target {
+            Some((port, token)) => (*port, Some(token.clone()), true),
+            None => {
+                let token = std::fs::read_to_string(&self.p.env).ok().as_deref().and_then(local::owner_token);
+                (local::port(&self.p), token, false)
+            }
+        }
+    }
+
+    fn gather(&mut self) -> Task<Msg> {
+        if self.anywhere.gathering || self.anywhere.view.is_none() {
+            return Task::none();
+        }
+        self.anywhere.gathering = true;
+        let (port, token, trusted) = self.target();
+        let generation = self.anywhere.generation;
+        blocking(move || aw::gather(aw::cli().as_ref(), port, token.as_deref(), trusted))
+            .map(move |s| Msg::AnywhereGot(generation, Box::new(s.unwrap_or_default())))
+    }
+
+    fn tailscale(&mut self, label: &'static str, f: fn(&aw::Cli) -> Outcome) -> Task<Msg> {
+        let Some(cli) = aw::cli() else { return Task::none() };
+        self.anywhere.busy = Some(label);
+        self.anywhere.error = None;
+        blocking(move || f(&cli)).map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
+    }
+
+    /// Turn on the secure address (tailnet only), or with `public` make it reachable from the internet (Funnel).
+    fn serve(&mut self, public: bool) -> Task<Msg> {
+        let Some(cli) = aw::cli() else { return Task::none() };
+        let local = self.target().0;
+        self.anywhere.last_public = public;
+        self.anywhere.busy = Some(if public { "Making it public…" } else { "Turning on your secure address…" });
+        self.anywhere.error = None;
+        // The port is picked inside, from a fresh look, never from a snapshot seconds old.
+        blocking(move || aw::secure(&cli, local, public))
+            .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
     }
 
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
+            // Not over first-run setup or an error screen: it would open hidden and pop up later.
+            menu::Action::Anywhere if (local || self.dev) && matches!(self.stage, Stage::Off) && self.fault.is_none() => {
+                Task::done(Msg::AnywhereOpen(View::Guide))
+            }
+            menu::Action::Anywhere if local || self.dev => Task::none(),
+            menu::Action::Anywhere => {
+                menu::info(ANYWHERE_REMOTE);
+                Task::none()
+            }
             menu::Action::IntelNote => {
                 menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
                 Task::none()
             }
+            menu::Action::Power if local || self.dev_server.is_some() => {
+                // During setup the window shows setup screens, so the menu item does nothing until setup is done.
+                // Otherwise open the panel and read the power source now.
+                self.panel = matches!(self.stage, Stage::Off);
+                if self.panel && self.fake_power.is_none() {
+                    return blocking(awake::power).map(|p| Msg::PowerRead(p.unwrap_or_default()));
+                }
+                Task::none()
+            }
+            menu::Action::Power => {
+                menu::info(menu::POWER_REMOTE);
+                Task::none()
+            }
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
+            // One removal at a time: a second click while the first runs does nothing.
+            menu::Action::Remove if local && self.removing => Task::none(),
             menu::Action::Remove if local => match menu::confirm_remove() {
                 None => Task::none(),
                 Some(delete_data) => {
+                    self.removing = true;
                     let p = self.p.clone();
                     blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
                         .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
@@ -891,12 +1472,69 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let menu = iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick);
-        if self.dev {
-            return menu;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let menu = Subscription::batch([Subscription::run(menu_events), Subscription::run(sleep_events)]);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let menu = Subscription::run(sleep_events);
+        let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
+        let mut subs = vec![menu];
+        if !self.dev || self.dev_server.is_some() {
+            subs.push(iced::time::every(Duration::from_secs(poll_secs)).map(|_| Msg::Poll));
         }
-        Subscription::batch([menu, iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll)])
+        // The guide moves on by itself (Tailscale installed, signed in, a phone connected): look every 3 s.
+        if self.anywhere.view.is_some() {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Msg::AnywhereTick));
+        }
+        Subscription::batch(subs)
     }
+}
+
+/// Event-driven menu listener (macOS menu bar, Windows window menu): blocks off the UI thread so idle CPU is 0 Hz.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(8, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(8);
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while let Ok(ev) = muda::MenuEvent::receiver().recv() {
+                if let Err(e) = tx.try_send(ev.id)
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while let Some(id) = rx.next().await {
+            if out.send(Msg::MenuEvent(id)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Sleep and wake notices from `awake::watch_sleep`, forwarded the same way (a blocking thread, no timer).
+fn sleep_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(4);
+        let notices = awake::sleep_notices();
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while notices.recv().is_ok() {
+                if let Err(e) = tx.try_send(())
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while rx.next().await.is_some() {
+            if out.send(Msg::SleepChanged).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------- views
@@ -1159,7 +1797,7 @@ impl Setup {
         let body = row![
             ico(th::icon::CHECK_CIRCLE, 20.0, th::ACCENT),
             column![t(READY, th::TITLE, th::TEXT), lan].spacing(th::S4).width(Length::Fill),
-            pill("Got it", false, Msg::DismissReady),
+            column![pill(ANYWHERE_BTN, true, Msg::AnywhereOpen(View::Guide)), pill("Got it", false, Msg::DismissReady)].spacing(th::S8),
         ]
         .spacing(th::S12)
         .align_y(iced::Center);
@@ -1172,8 +1810,296 @@ impl Setup {
     }
 }
 
+fn keep_on_switch<'a>(on: bool, msg: fn(bool) -> Msg) -> El<'a> {
+    let switch = toggler(on).on_toggle(msg).size(22.0).style(|_, status| {
+        let on = matches!(status, toggler::Status::Active { is_toggled: true } | toggler::Status::Hovered { is_toggled: true });
+        toggler::Style {
+            background: Background::Color(if on { th::ACCENT } else { th::FILL_3 }),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(if on { th::INVERSE } else { th::TEXT }),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: None,
+            border_radius: None,
+            padding_ratio: 0.1,
+        }
+    });
+    let label = column![t(awake::KEEP_ON, th::TITLE, th::TEXT), t(awake::KEEP_ON_SUB, th::SECONDARY, th::TEXT_2)].spacing(th::S4);
+    container(row![label.width(Length::Fill), switch].spacing(th::S16).align_y(iced::Center))
+        .padding(th::S16)
+        .width(Length::Fill)
+        .style(|_| container::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE_2, th::R_BOX), ..Default::default() })
+        .into()
+}
+
+fn step_icon(k: awake::StepKind) -> char {
+    match k {
+        awake::StepKind::KeepOpen => th::icon::VINYL,
+        awake::StepKind::Lid | awake::StepKind::PlugIn => th::icon::WARNING,
+        awake::StepKind::Setting => th::icon::SHIELD_CHECK,
+        awake::StepKind::Wake => th::icon::RADIO,
+    }
+}
+
+impl Setup {
+    fn keep_on_view(&self, on: bool) -> El<'_> {
+        let body = column![
+            row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12),
+            t(awake::WHY, th::BODY, th::TEXT_2),
+            keep_on_switch(on, Msg::KeepOnToggle),
+            t("You can change this any time: Tapedeck menu › Keep My Music On…", th::SECONDARY_SM, th::TEXT_3),
+            container(pill(CONTINUE, true, Msg::KeepOnContinue)).align_right(Length::Fill),
+        ]
+        .spacing(th::S16);
+        card(body, 520.0)
+    }
+
+    /// "Keep My Music On…": the switch, the why, and what else this Mac needs.
+    fn panel_view(&self) -> El<'_> {
+        let close = button(ico(th::icon::CLOSE, 18.0, th::TEXT_2))
+            .padding(6)
+            .style(|_, status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed).then_some(Background::Color(th::FILL_2)),
+                border: th::radius(th::R_PILL),
+                ..Default::default()
+            })
+            .on_press(Msg::ClosePanel);
+        let head = row![t(awake::KEEP_ON, th::PAGE_TITLE, th::TEXT).width(Length::Fill), close].align_y(iced::Center);
+        let steps = awake::steps(self.power).into_iter().map(|s| -> El<'_> {
+            row![
+                ico(step_icon(s.kind), 16.0, th::ACCENT),
+                column![t(s.title, th::LABEL, th::TEXT), t(s.body, th::SECONDARY, th::TEXT_2)].spacing(th::S2).width(Length::Fill),
+            ]
+            .spacing(th::S12)
+            .into()
+        });
+        let kind = if self.power.laptop { "On this MacBook" } else { "On this Mac" };
+        let body = column![
+            head,
+            t(awake::WHY, th::BODY, th::TEXT_2),
+            keep_on_switch(self.keep_on == Some(true), Msg::SetKeepOn),
+            t(kind, th::TITLE, th::TEXT),
+            column(steps).spacing(th::S12),
+            pill(awake::settings_button(self.power), false, Msg::OpenSettings),
+        ]
+        .spacing(th::S16);
+        // Solid, unlike `card`: the panel sits over the player's covers, not over the setup backdrop.
+        container(body)
+            .padding(26)
+            .width(560.0)
+            .style(|_| container::Style {
+                background: Some(th::SOLID.into()),
+                border: th::border(th::LINE, th::R_PANEL),
+                ..Default::default()
+            })
+            .into()
+    }
+}
+
+impl Setup {
+    fn anywhere_view(&self, v: View) -> El<'_> {
+        let a = &self.anywhere;
+        let tab = |label: &'static str, this: View| -> El<'_> {
+            let on = this == v;
+            button(t(label, th::BUTTON, if on { th::TEXT } else { th::TEXT_2 }))
+                .padding([6.0, 14.0])
+                .style(move |_, _| button::Style {
+                    background: on.then_some(Background::Color(th::FILL_3)),
+                    border: th::radius(th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Msg::AnywhereOpen(this))
+                .into()
+        };
+        let head = row![
+            ico(th::icon::LINK, 24.0, th::ACCENT),
+            t(ANYWHERE, th::PAGE_TITLE, th::TEXT).width(Length::Fill),
+            tab("Set up", View::Guide),
+            tab("Check", View::Check),
+            pill("Done", false, Msg::AnywhereClose),
+        ]
+        .spacing(th::S12)
+        .align_y(iced::Center);
+        let mut body = column![head].spacing(th::S20);
+        let Some(snap) = &a.snap else {
+            return card(body.push(t("Looking for Tailscale…", th::BODY, th::TEXT_2)), 640.0);
+        };
+        body = match v {
+            View::Guide => body.push(t(ANYWHERE_WHY, th::BODY, th::TEXT_2)).push(self.guide(snap)),
+            View::Check => body.push(self.check_view(snap)),
+        };
+        if let Some(b) = a.busy {
+            body = body.push(row![ico(th::icon::REFRESH, 16.0, th::ACCENT), t(b, th::BODY, th::TEXT)].spacing(th::S8));
+        }
+        if let Some(e) = &a.error {
+            body = body.push(row![ico(th::icon::WARNING, 16.0, th::WARN), t(e.as_str(), th::BODY_SM, th::TEXT).width(Length::Fill)].spacing(th::S8));
+        }
+        card(body, 640.0)
+    }
+
+    fn guide<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let step = aw::step(snap);
+        let at = match step {
+            AwStep::Install => 0,
+            AwStep::SignIn | AwStep::TurnOn => 1,
+            AwStep::Secure => 2,
+            AwStep::Phone | AwStep::Connected => 3,
+        };
+        let done_all = step == AwStep::Connected;
+        let lines = STEP_TITLES.iter().enumerate().map(|(i, title)| -> El<'a> {
+            let (glyph, color, ink) = if i < at || done_all {
+                (th::icon::CHECK_CIRCLE, th::ACCENT, th::TEXT_2)
+            } else if i == at {
+                (th::icon::CARET_RIGHT, th::ACCENT, th::TEXT)
+            } else {
+                (th::icon::NOTE, th::TEXT_3, th::TEXT_3)
+            };
+            row![ico(glyph, 16.0, color), t(format!("{}. {title}", i + 1), th::TITLE, ink)].spacing(th::S12).into()
+        });
+        let busy = self.anywhere.busy.is_some();
+        let act = |label: &'a str, m: Msg| if busy { pill(label, true, Msg::AnywhereTick) } else { pill(label, true, m) };
+        let now: El<'a> = match step {
+            AwStep::Install => column![t(INSTALL_BODY, th::BODY, th::TEXT), act("Download Tailscale", Msg::AnywhereFix(Fix::Download))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::SignIn => column![t(SIGN_IN_BODY, th::BODY, th::TEXT), act("Open Tailscale", Msg::AnywhereFix(Fix::OpenApp))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::TurnOn => column![t(TURN_ON_BODY, th::BODY, th::TEXT), act("Turn On Tailscale", Msg::AnywhereFix(Fix::TurnOn))]
+                .spacing(th::S12)
+                .into(),
+            AwStep::Secure if self.anywhere.link.is_some() => column![
+                t(HTTPS_BODY, th::BODY, th::TEXT),
+                row![pill("Open Tailscale Settings", true, Msg::AnywhereOpenLink), pill("Try Again", false, Msg::AnywhereFix(Fix::Serve))]
+                    .spacing(th::S8)
+            ]
+            .spacing(th::S12)
+            .into(),
+            AwStep::Secure => column![t(SECURE_BODY, th::BODY, th::TEXT), act("Turn On", Msg::AnywhereFix(Fix::Serve))].spacing(th::S12).into(),
+            AwStep::Phone => self.phone_view(snap),
+            AwStep::Connected => {
+                let device = snap.visit.as_ref().map_or("phone", |v| v.device.as_str());
+                let device = if device == "computer" { "device" } else { device };
+                column![
+                    row![ico(th::icon::SPARKLE, 28.0, th::ACCENT), t(format!("Your {device} is connected!"), th::PAGE_TITLE, th::TEXT)]
+                        .spacing(th::S12)
+                        .align_y(iced::Center),
+                    t(CONNECTED_TIP, th::BODY, th::TEXT_2),
+                    row![pill("Done", true, Msg::AnywhereClose), pill("Check Connection", false, Msg::AnywhereOpen(View::Check))].spacing(th::S8),
+                ]
+                .spacing(th::S12)
+                .into()
+            }
+        };
+        let panel = container(now).padding(th::S16).width(Length::Fill).style(|_| container::Style {
+            background: Some(th::FILL_1.into()),
+            border: th::border(th::LINE_2, th::R_BOX),
+            ..Default::default()
+        });
+        column![column(lines).spacing(th::S8), panel].spacing(th::S16).into()
+    }
+
+    fn phone_view<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let code: El<'a> = match &self.anywhere.qr {
+            Some((_, h)) => container(image(h.clone()).width(208).height(208)).padding(6).style(|_| container::Style {
+                background: Some(Color::WHITE.into()),
+                border: th::radius(th::R_BOX),
+                ..Default::default()
+            })
+            .into(),
+            None => Space::new().width(220).height(220).into(),
+        };
+        let steps = PHONE_STEPS.iter().enumerate().map(|(i, s)| -> El<'a> {
+            row![t(format!("{}", i + 1), th::TITLE, th::ACCENT).width(14), t(*s, th::BODY, th::TEXT).width(Length::Fill)].spacing(th::S8).into()
+        });
+        let url = snap.url.as_deref().unwrap_or("");
+        let side = column![t("On your phone:", th::TITLE, th::TEXT)]
+            .extend(steps)
+            .push(t(url, th::SECONDARY, th::ACCENT).font(th::MONO))
+            .push(row![ico(th::icon::REFRESH, 14.0, th::TEXT_3), t(WAITING, th::SECONDARY, th::TEXT_3)].spacing(th::S8))
+            .push(snap.visit_error.map(|code| {
+                t(format!("Tapedeck can't tell when your phone connects (its server answered {code}). Restart the server from the Tapedeck menu."), th::SECONDARY, th::WARN)
+            }))
+            .push((!snap.ts.phones.is_empty()).then(|| {
+                t(format!("{} is on Tailscale. Now scan the code.", snap.ts.phones.join(", ")), th::SECONDARY, th::TEXT_2)
+            }))
+            .spacing(th::S8)
+            .width(Length::Fill);
+        row![code, side].spacing(th::S20).align_y(iced::Center).into()
+    }
+
+    fn check_view<'a>(&'a self, snap: &'a Snapshot) -> El<'a> {
+        let busy = self.anywhere.busy.is_some();
+        let lines = aw::check(snap).into_iter().map(|l| -> El<'a> {
+            let (glyph, color, msg, fix) = match l {
+                Line::Good(m) => (th::icon::CHECK_CIRCLE, th::ACCENT, m, None),
+                Line::Bad(m, f) => (th::icon::WARNING, th::WARN, m, Some(f)),
+            };
+            let label = |f: &Fix| match f {
+                Fix::Download => "Get Tailscale",
+                Fix::OpenApp => "Open Tailscale",
+                Fix::TurnOn => "Turn On",
+                Fix::Serve => "Turn On",
+                Fix::KeepAwake => "Keep Awake",
+                Fix::ShowCode => "Show Code",
+            };
+            row![ico(glyph, 18.0, color), t(msg, th::BODY, th::TEXT).width(Length::Fill)]
+                .push(fix.filter(|_| !busy).map(|f| pill(label(&f), false, Msg::AnywhereFix(f))))
+                .spacing(th::S12)
+                .align_y(iced::Center)
+                .into()
+        });
+        let mut col = column(lines).spacing(th::S14);
+        if let Some(served) = snap.served() {
+            let state = if served.funnel { "On" } else { "Off" };
+            let toggle = pill(state, served.funnel, Msg::AnywhereFunnel(!served.funnel));
+            let mut adv = column![
+                row![t(FUNNEL_TITLE, th::TITLE, th::TEXT).width(Length::Fill), toggle].align_y(iced::Center),
+                t(FUNNEL_BODY, th::SECONDARY, th::TEXT_2)
+            ]
+            .spacing(th::S6);
+            if self.anywhere.ask_funnel {
+                adv = adv.push(
+                    container(
+                        column![
+                            row![ico(th::icon::WARNING, 16.0, th::WARN), t(FUNNEL_ASK, th::BODY_SM, th::TEXT).width(Length::Fill)].spacing(th::S8),
+                            row![pill("Make It Public", true, Msg::AnywhereFunnelConfirm(true)), pill("Cancel", false, Msg::AnywhereFunnelConfirm(false))]
+                                .spacing(th::S8)
+                        ]
+                        .spacing(th::S12),
+                    )
+                    .padding(th::S12)
+                    .style(|_| container::Style {
+                        background: Some(th::FILL_1.into()),
+                        border: th::border(th::fade(th::WARN, 0.5), th::R_BOX),
+                        ..Default::default()
+                    }),
+                );
+            }
+            if !snap.ts.funnel_ok && !served.funnel {
+                adv = adv.push(t(FUNNEL_FIRST, th::SECONDARY_SM, th::TEXT_3));
+            }
+            if self.anywhere.link.is_some() {
+                adv = adv.push(pill("Open Tailscale Settings", false, Msg::AnywhereOpenLink));
+            }
+            adv = adv.push(
+                row![t(OFF_BODY, th::SECONDARY, th::TEXT_2).width(Length::Fill), pill("Turn Off", false, Msg::AnywhereOff)]
+                    .spacing(th::S12)
+                    .align_y(iced::Center),
+            );
+            col = col.push(container(Space::new().height(1)).width(Length::Fill).style(|_| container::Style {
+                background: Some(th::LINE.into()),
+                ..Default::default()
+            }));
+            col = col.push(t("Advanced", th::SECONDARY_SM, th::TEXT_3)).push(adv);
+        }
+        col.into()
+    }
+}
+
 /// The whole window: the setup screens while setup runs, otherwise the player with any overlay on top.
-pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
     let screen: Option<El<'a>> = match &s.stage {
         Stage::Off => None,
         Stage::Choose(c) => Some(s.welcome_view(c)),
@@ -1181,13 +2107,30 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
         Stage::Working(_) if s.welcomed => Some(s.account_view()),
         Stage::Working(step) => Some(backdrop(s.working_view(*step))),
         Stage::Account => Some(s.account_view()),
+        Stage::KeepOn(on) => Some(backdrop(s.keep_on_view(*on))),
     };
     let mut layers = match screen {
         Some(sc) => stack![sc.map(wrap)],
         None => {
-            let mut l = stack![player];
+            let mut l = stack![player()];
             if let Some(f) = &s.fault {
                 let scrim = container(card(fault_body(f, false), 520.0))
+                    .center(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
+                l = l.push(El::from(scrim).map(wrap));
+            } else if s.panel {
+                let scrim = container(s.panel_view())
+                    .center(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
+                l = l.push(El::from(scrim).map(wrap));
+            } else if let Some(v) = s.anywhere.view {
+                        // Over the live player, so the card is solid (PANEL is see-through and covers on a plain backdrop only).
+                let solid = container(s.anywhere_view(v)).style(|_| container::Style {
+                    background: Some(th::SOLID.into()),
+                    border: th::border(th::LINE_2, th::R_PANEL),
+                    ..Default::default()
+                });
+                let scrim = container(solid)
                     .center(Length::Fill)
                     .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
                 l = l.push(El::from(scrim).map(wrap));
@@ -1207,6 +2150,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn protected_folders_are_refused() {
         let home = Path::new("/Users/jane");
@@ -1228,7 +2172,9 @@ mod tests {
     }
 
     /// A temporary home, and a `Contents/Resources` holding a tiny runtime for this CPU whose `bin/python3`
-    /// passes the import check. Nothing here touches launchd or the real home.
+    /// passes the import check. Nothing here touches launchd or the real home. Unix only: the fake python is a
+    /// shell script.
+    #[cfg(unix)]
     fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
@@ -1242,7 +2188,8 @@ mod tests {
         let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
         std::fs::write(src.join("RUNTIME.json"), json).unwrap();
         let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
-        let ok = std::process::Command::new("/usr/bin/tar").arg("-cJf").arg(&archive).arg("-C").arg(&src).arg(".").status();
+        let flags = if local::Os::CURRENT == local::Os::Mac { "-cJf" } else { "-czf" };
+        let ok = std::process::Command::new("tar").arg(flags).arg(&archive).arg("-C").arg(&src).arg(".").status();
         assert!(ok.unwrap().success());
         std::fs::write(meta, json).unwrap();
         (home, res)
@@ -1250,6 +2197,7 @@ mod tests {
 
     /// The tester's "slow to load": the runtime used to unpack only after Continue. It now unpacks while the
     /// first screen shows, and nothing is switched or started until the person continues.
+    #[cfg(unix)]
     #[test]
     fn first_run_unpacks_while_the_choose_screen_shows() {
         let (home, res) = fake_bundle("boot");
@@ -1261,9 +2209,10 @@ mod tests {
         assert!(staged.dir.join("bin/python3").is_file() && staged.dir.join("RUNTIME.json").is_file());
         let p = local::paths(&home);
         assert_eq!(local::current_build(&p), None, "nothing is switched before Continue");
-        assert!(!p.plist.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
+        assert!(!p.service.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_unpack_without_a_first_run_screen() {
         let (home, res) = fake_bundle("no-boot");
@@ -1279,6 +2228,7 @@ mod tests {
     }
 
     /// A person who quit on the first screen gets the finished unpack back instead of a second tar.
+    #[cfg(unix)]
     #[test]
     fn a_finished_unpack_is_reused_and_can_be_discarded() {
         let (home, res) = fake_bundle("reuse");
@@ -1312,6 +2262,12 @@ mod tests {
         s.stage = Stage::Working(Step::SigningIn);
         let mut app = test_app();
         let _ = s.update(Msg::LoginChecked(Ok(Some("rowan".into()))), &mut app);
+        // On a Mac, "Keep my music on" is asked once before the first sign-in, in the onboarding's window too.
+        if matches!(s.stage, Stage::KeepOn(_)) {
+            assert!(s.covers_window());
+            let _ = s.update(Msg::KeepOnToggle(false), &mut app); // "off" holds no power assertion in a test
+            let _ = s.update(Msg::KeepOnContinue, &mut app);
+        }
         assert_eq!(app.onboarding_step(), Some(OnboardStep::Taste));
         assert!(onboarded_marker(&p).exists() && tour_marker(&p).exists());
         assert!(!s.ready, "no ready card: the onboarding covers it");
@@ -1356,4 +2312,23 @@ mod tests {
         assert!(!s.form.queued && s.form.saving, "sent once the server answered");
     }
 
+    /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish
+    /// with the one checked folder, and no half-written folder is left.
+    #[cfg(unix)]
+    #[test]
+    fn two_unpacks_of_the_same_build_both_finish() {
+        // The overlap is a few milliseconds wide, so the race runs 20 times, each in a fresh home.
+        for i in 0..20 {
+            let (home, res) = fake_bundle(&format!("twin-{i}"));
+            let p = local::paths(&home);
+            let a = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
+            let b = Unpack::start(res, p.clone(), std::env::consts::ARCH);
+            let (a, b) = (a.wait().unwrap(), b.wait().unwrap());
+            assert_eq!(a, b);
+            assert!(a.dir.join("bin/python3").is_file() && a.dir.join("RUNTIME.json").is_file());
+            let root = a.dir.parent().unwrap();
+            let partials: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains(".partial")).collect();
+            assert!(partials.is_empty(), "run {i} left behind: {partials:?}");
+        }
+    }
 }

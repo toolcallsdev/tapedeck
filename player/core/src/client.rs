@@ -17,9 +17,12 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
-    /// A 400 with the server's own words (`{"error": "…"}`), for requests whose message the person reads.
+    /// A 400 with the server's own words (`{"error": ...}`), e.g. a link it can't read.
     #[error("{0}")]
-    Refused(String),
+    Rejected(String),
+    /// A refusal the server explained (`{"error": "..."}`), shown to the person as it is.
+    #[error("{1}")]
+    Said(u16, String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -35,6 +38,25 @@ pub fn permission_body(p: Permission, on: bool) -> serde_json::Value {
     serde_json::Value::Object(m)
 }
 
+/// What a 400 said: the body's `error` text, or the status when there is none.
+pub fn rejected(body: Option<&serde_json::Value>) -> Error {
+    let msg = body.and_then(|v| v["error"].as_str()).filter(|s| !s.is_empty()).unwrap_or("server said 400");
+    Error::Rejected(msg.to_owned())
+}
+
+/// `POST /api/playlists/{pid}/items` body: the song, at the end of the list.
+pub fn playlist_item_body(track: &Track) -> serde_json::Value {
+    json!({ "track": track, "slot": PLAYLIST_END })
+}
+
+/// A slot past any real one: the server sorts by slot, so the song lands last.
+pub const PLAYLIST_END: f64 = 1e9;
+
+/// Longest a playlist read may take (the app polls these every 1.5 s while an import runs).
+/// Tests use a short one so the hung-server test runs fast.
+pub const POLL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
+
 /// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
 #[derive(Clone)]
 pub struct Client {
@@ -49,7 +71,13 @@ impl Client {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        Ok(Self { http: reqwest::Client::new(), base, token })
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            // A feed rebuild or a stream check paces YouTube Music calls and can pass 20 s; 120 s still ends a hung request.
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self { http, base, token })
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -117,6 +145,10 @@ impl Client {
         match resp.status().as_u16() {
             // The server answered; a body that doesn't parse is not "unreachable".
             200..=299 => resp.json().await.map_err(|e| Error::Decode(e.without_url().to_string())),
+            400 => {
+                let body: Option<serde_json::Value> = resp.json().await.ok();
+                Err(rejected(body.as_ref()))
+            }
             401 => Err(Error::Unauthorized),
             404 => Err(Error::NotFound),
             s => Err(Error::Status(s)),
@@ -332,22 +364,125 @@ impl Client {
         self.send_json(reqwest::Method::PUT, "api/profile", json!({ "display_name": name })).await
     }
 
-    /// Import a YouTube Music, Spotify or Apple Music playlist link. A link the server can't read comes back as
-    /// `Error::Refused` with its message ("Paste a YouTube Music, Spotify or Apple Music playlist link").
+    // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
+
+    pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
+        self.get_polled("api/my/playlists").await
+    }
+
+    pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
+        self.get_polled(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A read the app repeats while an import runs: it ends after [`POLL_TIMEOUT`] so a hung request
+    /// can't hold the next poll back (it comes back as `Network`, like no answer at all).
+    async fn get_polled<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let mut req = self.http.get(self.url(path, &[]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(POLL_TIMEOUT);
+        Self::decode(req.send().await?).await
+    }
+
+    pub async fn create_playlist(&self, name: &str) -> Result<NewPlaylist, Error> {
+        self.send_json(reqwest::Method::POST, "api/my/playlists", json!({ "name": name })).await
+    }
+
+    pub async fn rename_playlist(&self, id: &str, name: &str) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::PUT, &format!("api/my/playlists/{id}"), json!({ "name": name })).await
+    }
+
+    pub async fn delete_playlist(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link it can't read is `Rejected`.
     pub async fn import_playlist(&self, link: &str) -> Result<ImportStarted, Error> {
-        let mut req = self.http.post(self.url("api/my/playlists/import", &[])).json(&json!({ "link": link }));
+        self.send_json(reqwest::Method::POST, "api/my/playlists/import", json!({ "link": link })).await
+    }
+
+    /// Append a song to the end of playlist `pid`.
+    pub async fn add_to_playlist(&self, pid: &str, track: &Track) -> Result<NewItem, Error> {
+        self.send_json(reqwest::Method::POST, &format!("api/playlists/{pid}/items"), playlist_item_body(track)).await
+    }
+
+    pub async fn remove_from_playlist(&self, pid: &str, item: i64) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/playlists/{pid}/items/{item}")).await
+    }
+
+    /// The latest library import (`None` before the first one).
+    pub async fn library_import(&self) -> Result<Option<ImportJob>, Error> {
+        self.get("api/my/import", &[]).await
+    }
+
+    /// Start a library import from an account export: the zip as it is, or files picked out of a folder.
+    pub async fn import_library(&self, upload: crate::export::Upload) -> Result<ImportJob, Error> {
+        // A stalled upload (the Mac slept, Wi-Fi went) must end, or the one-upload-at-a-time rule blocks every later
+        // import: allow two minutes plus a slow 256 KB/s for the size.
+        let size = match &upload {
+            crate::export::Upload::Zip { size, .. } => *size,
+            crate::export::Upload::Files { files, zips, .. } => {
+                files.iter().map(|(_, t)| t.len() as u64).sum::<u64>() + zips.iter().map(|(_, z)| z.len() as u64 * 4 / 3).sum::<u64>()
+            }
+        };
+        let req = self.http.post(self.url("api/my/import", &[])).timeout(upload_timeout(size));
+        let mut req = match upload {
+            crate::export::Upload::Zip { path, size } => {
+                let file = tokio::fs::File::open(&path).await.map_err(|e| Error::Said(0, format!("Tapedeck can't read that zip: {e}")))?;
+                req.header(reqwest::header::CONTENT_TYPE, "application/zip")
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(reqwest::Body::from(file))
+            }
+            crate::export::Upload::Files { files, zips, .. } => {
+                let map: serde_json::Map<String, serde_json::Value> =
+                    files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+                let zips: serde_json::Map<String, serde_json::Value> =
+                    zips.into_iter().map(|(k, v)| (k, serde_json::Value::String(crate::export::base64(&v)))).collect();
+                req.json(&json!({ "files": map, "zips": zips }))
+            }
+        };
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await?;
-        if resp.status().as_u16() == 400 {
-            let v: serde_json::Value = resp.json().await.unwrap_or_default();
-            return Err(Error::Refused(v["error"].as_str().unwrap_or("That link can't be imported").to_owned()));
+        let code = resp.status().as_u16();
+        if (400..500).contains(&code) && code != 401 && code != 404 {
+            let said = resp.json::<serde_json::Value>().await.ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+            return Err(said.map_or(Error::Status(code), |m| Error::Said(code, m)));
         }
         Self::decode(resp).await
     }
+}
 
-    pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
-        self.get(&format!("api/my/playlists/{id}"), &[]).await
+/// How long a library upload of `size` bytes may take before it counts as stalled.
+pub fn upload_timeout(size: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(120 + size / (256 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that takes the connection and never answers: the playlist reads give up as a network error.
+    #[test]
+    fn playlist_reads_end_when_the_server_hangs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(2).filter_map(Result::ok).collect();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(held);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("t".into())).unwrap();
+        let start = std::time::Instant::now();
+        let list = rt.block_on(c.my_playlists());
+        let one = rt.block_on(c.my_playlist("td-1"));
+        assert!(matches!(list, Err(Error::Network(_))), "{list:?}");
+        assert!(matches!(one, Err(Error::Network(_))), "{one:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        hold.join().unwrap();
     }
 }

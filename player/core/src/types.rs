@@ -229,6 +229,80 @@ pub struct SpotifyImport {
     pub tracks: Vec<Track>,
 }
 
+/// One kind of thing in a library import (songs in playlists, liked songs, artists).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ImportCount {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub matched: u64,
+    /// New to Tapedeck: not already in that playlist, liked or followed.
+    #[serde(default)]
+    pub added: u64,
+}
+
+/// `GET /api/my/import`: where a library import is, and what it missed.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ImportJob {
+    pub id: i64,
+    pub service: String,
+    /// "matching", "done" or "failed".
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub playlists: u64,
+    #[serde(default)]
+    pub songs: ImportCount,
+    #[serde(default)]
+    pub likes: ImportCount,
+    #[serde(default)]
+    pub artists: ImportCount,
+    #[serde(default)]
+    pub missed: Vec<String>,
+    #[serde(default)]
+    pub missed_count: u64,
+}
+
+impl ImportJob {
+    pub fn running(&self) -> bool {
+        self.state == "matching"
+    }
+
+    /// "Matching 412 of 2,031 songs", then the artists.
+    pub fn progress_line(&self) -> String {
+        let (done, total) = (self.songs.done + self.likes.done, self.songs.total + self.likes.total);
+        if done < total {
+            format!("Matching {} of {} songs", thousands(done), thousands(total))
+        } else {
+            format!("Finding {} of {} artists", thousands(self.artists.done), thousands(self.artists.total))
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { self.done as f32 / self.total as f32 }
+    }
+}
+
+/// 2031 → "2,031".
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct YoutubeReach {
     /// `None` until the server has checked once (it sends `null` and "not checked yet").
@@ -360,39 +434,83 @@ pub struct TasteSuggest {
     pub picked: Vec<Pick>,
 }
 
-/// `POST /api/my/playlists/import`: the playlist was read and is filling in the background.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ImportStarted {
+/// `GET /api/my/playlists` row: one of the signed-in person's own playlists.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MyPlaylistRow {
     pub id: String,
     pub name: String,
+    /// `None` (made here), "youtube", "spotify" or "apple".
     #[serde(default)]
     pub source: Option<String>,
+    /// "ready", "importing" or "failed".
+    pub state: String,
     #[serde(default)]
-    pub total: u32,
+    pub count: u32,
     #[serde(default)]
-    pub truncated: bool,
+    pub created: Option<f64>,
+    #[serde(default)]
+    pub updated: Option<f64>,
 }
 
-/// `GET /api/my/playlists/{id}`: one of Tapedeck's own playlists. `state`: "importing", "ready" or "failed".
-#[derive(Debug, Clone, Deserialize)]
+/// One song in a playlist; `id` is what `DELETE /api/playlists/{pid}/items/{id}` takes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MyPlaylistItem {
+    pub id: i64,
+    pub slot: f64,
+    #[serde(default)]
+    pub added: Option<f64>,
+    pub track: Track,
+}
+
+/// `GET /api/my/playlists/{pid}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MyPlaylist {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub source: Option<String>,
+    /// The link it was imported from (Retry imports it again).
     #[serde(default)]
+    pub source_url: Option<String>,
     pub state: String,
-    /// Songs the import couldn't find in the catalog ("Title — Artist").
+    /// "Title — Artist" of songs the import found no YouTube Music match for.
     #[serde(default)]
     pub missed: Vec<String>,
     #[serde(default)]
-    pub items: Vec<PlaylistEntry>,
+    pub created: Option<f64>,
+    #[serde(default)]
+    pub updated: Option<f64>,
+    #[serde(default)]
+    pub items: Vec<MyPlaylistItem>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PlaylistEntry {
+/// `POST /api/my/playlists` answer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewPlaylist {
+    pub id: String,
+    pub name: String,
+}
+
+/// `POST /api/my/playlists/import` answer: the playlist exists; its songs fill in over a few seconds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ImportStarted {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub state: String,
+    /// Songs the link listed (the page shows "n of total" while matching).
+    #[serde(default)]
+    pub total: u32,
+    /// Spotify shows only the first 100 songs to apps without an account.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `POST /api/playlists/{pid}/items` answer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewItem {
     pub id: i64,
-    pub track: Track,
 }
 
 /// `GET /api/profile`.

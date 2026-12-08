@@ -1,0 +1,48 @@
+#!/bin/sh
+# A stand-in `tailscale` CLI for the Listen Anywhere screens: never touches the real Tailscale.
+#   TAPEDECK_TAILSCALE=player/desktop/dev/fake-tailscale FAKE_TS=<state> TAPEDECK_ANYWHERE=guide|check …
+# States: signedout | off | nohttps | ready | served | funnel. FAKE_TS_PORT is the Tapedeck port it serves (4540).
+# Every call is appended to $FAKE_TS_LOG when set.
+[ -n "$FAKE_TS_LOG" ] && echo "$*" >> "$FAKE_TS_LOG"
+state=${FAKE_TS:-ready}
+port=${FAKE_TS_PORT:-4540}
+host=studio-mac.tail1234.ts.net
+case "$state" in
+  signedout) backend=NeedsLogin ;;
+  off) backend=Stopped ;;
+  *) backend=Running ;;
+esac
+caps='"CapMap":{"https":null,"funnel":null}'
+[ "$state" = nohttps ] && caps='"CapMap":{}'
+case "$1 $2" in
+  "status --json")
+    cat <<EOF
+{"BackendState":"$backend","Self":{"DNSName":"$host.",$caps},
+ "Peer":{"p1":{"HostName":"janes-iphone","OS":"iOS","Online":true},"p2":{"HostName":"nas","OS":"linux","Online":true}}}
+EOF
+    ;;
+  "serve status")
+    # Like the owner's Mac: other apps already hold 443 and 8443.
+    web='"studio-mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3773"}}},"studio-mac.tail1234.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8090"}}}'
+    tcp='"443":{"HTTPS":true},"8443":{"HTTPS":true}'
+    funnel='{}'
+    case "$state" in served|funnel)
+      web="$web,\"$host:10000\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:$port\"}}}"
+      tcp="$tcp,\"10000\":{\"HTTPS\":true}" ;;
+    esac
+    [ "$state" = funnel ] && funnel="{\"$host:10000\":true}"
+    echo "{\"TCP\":{$tcp},\"Web\":{$web},\"AllowFunnel\":$funnel}"
+    ;;
+  serve\ *|funnel\ *)
+    if [ "$state" = nohttps ]; then
+      echo "Serve is not enabled on your tailnet."
+      echo "To enable, visit:"
+      echo
+      echo "         https://login.tailscale.com/f/serve?node=fake"
+      sleep 60
+    else
+      printf 'Available within your tailnet:\n\nhttps://%s:10000/\n|-- proxy http://127.0.0.1:%s\n' "$host" "$port"
+    fi
+    ;;
+esac
+exit 0

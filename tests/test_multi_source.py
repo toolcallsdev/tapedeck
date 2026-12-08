@@ -48,6 +48,7 @@ def _ytm(api):
     y.api, y.gap, y._last, y._cache = api, 0.0, 0.0, {}
     import threading
     y._lock = threading.Lock()
+    y._cache_lock = threading.Lock()
     y.song_version = lambda d: {**d, "video_id": "albumTrack1", "album": "Alb"}
     return y
 

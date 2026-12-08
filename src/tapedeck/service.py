@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 from ytmusicapi.exceptions import YTMusicError
 
-from . import config, navidrome, outside, spotify, stream
+from . import config, importer, navidrome, outside, spotify, stream
 from .genius import _song_key, build
 from .library import Log, download
 from .models import Track
@@ -465,6 +465,49 @@ def _ensure_worker() -> None:
 
 
 # ---- the facade -----------------------------------------------------------------------------
+_imports: list[tuple[str, threading.Thread]] = []  # (account, thread) of every import still running
+_imports_lock = threading.Lock()
+IMPORTS_MAX = 3  # imports running at once on this server, all accounts together; each runs 6 matching threads
+ONE_IMPORT = "A playlist is still importing. Wait for it to finish, then paste the next link."
+BUSY = "Tapedeck is importing other playlists right now. Try again in a minute."
+
+
+def _check_import_room(account: str) -> None:
+    """Raise Conflict (409) when `account` already has an import running or the server is at IMPORTS_MAX.
+    Call with `_imports_lock` held. Finished imports are dropped from the list here."""
+    _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+    if any(a == account for a, _ in _imports):
+        raise Conflict(ONE_IMPORT)
+    if len(_imports) >= IMPORTS_MAX:
+        raise Conflict(BUSY)
+
+
+def wait_imports(timeout: float = 30) -> None:
+    """Block until every playlist import started so far has finished (tests, and a clean shutdown)."""
+    with _imports_lock:
+        running = [t for _, t in _imports]
+    for t in running:
+        t.join(timeout)
+    with _imports_lock:
+        _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+
+
+def fail_interrupted_imports() -> int:
+    """At server start: an import the previous process was running will never finish. Mark it failed (the app
+    offers Retry, which imports the same link again)."""
+    s = Store()
+    try:
+        return s.fail_importing_playlists()
+    finally:
+        s.close()
+
+
+def _playlist_name(name) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("a playlist needs a name")
+    return name.strip()[:120]
+
+
 class Deck:
     def __init__(self, scope: str = "owner", ytm: YTM | None = None, account: str = OWNER):
         """scope: "owner" (a person, full access to their own data) or "agent" (filtered, permission-gated).
@@ -816,6 +859,54 @@ class Deck:
 
     def drop_playlist(self, pid: str) -> int:
         return self.store.drop_playlist(self._playlist_id(pid))
+
+    # ---- Tapedeck's own playlists (owner and people, never agents) ---------------------------
+    def my_playlists(self) -> list[dict]:
+        self._owner_only("playlists")
+        return self.store.playlists()
+
+    def create_playlist(self, name) -> dict:
+        self._owner_only("playlists")
+        name = _playlist_name(name)
+        return {"id": self.store.create_playlist(name), "name": name}
+
+    def my_playlist(self, pid: str) -> dict:
+        meta = self.store.playlist_meta(self._playlist_id(pid))
+        if not meta:
+            raise LookupError("no such playlist")
+        return {**meta, "items": self.playlist_items(pid)}
+
+    def rename_playlist(self, pid: str, name) -> bool:
+        return self.store.rename_playlist(self._playlist_id(pid), _playlist_name(name))
+
+    def delete_playlist(self, pid: str) -> bool:
+        return self.store.delete_playlist(self._playlist_id(pid))
+
+    def import_playlist(self, link) -> dict:
+        """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
+        background. The client polls `my_playlist` until `state` is "ready"."""
+        self._owner_only("playlists")
+        if not isinstance(link, str) or not link.strip():
+            raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
+        with _imports_lock:  # fail fast, before reading the link
+            _check_import_room(self.account)
+        source, name, wanted, truncated = importer.read_link(link, self.ytm)
+        if not wanted:
+            raise ValueError("That playlist has no songs Tapedeck can read")
+        name = _playlist_name(name)
+        account, ytm = self.account, self.ytm
+
+        def run():  # fill() logs a failure and marks the playlist "failed" itself
+            importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
+
+        with _imports_lock:  # check again: another import may have started while the link was read
+            _check_import_room(account)
+            pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
+            t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
+            _imports.append((account, t))
+            t.start()
+        return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
+                "truncated": truncated}
 
     def likes(self) -> list[dict]:
         self._allowed("likes", "your likes")

@@ -109,26 +109,33 @@ class Store:
                 key = _db_key(self._path)
                 if key not in _STORE_INITED:
                     self.db.executescript("""
-                        CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
-                                                           album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
-                                                           account TEXT NOT NULL DEFAULT 'owner');
-                        CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
-                        CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
-                                                            ref TEXT, label TEXT, created REAL,
-                                                            account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key));
-                        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-                        CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL);
-                        CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,
-                                                           pw TEXT NOT NULL, created REAL);
-                        CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL);
-                        CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
-                                                                   playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL,
-                                                                   track TEXT NOT NULL, added REAL);
-                        CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id);
-                        CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
+                    CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
+                                                       album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
+                                                       account TEXT NOT NULL DEFAULT 'owner');
+                    CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
+                    CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
+                                                        ref TEXT, label TEXT, created REAL,
+                                                        account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key));
+                    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,
+                                                       pw TEXT NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL);
+                    CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+                                                               playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL,
+                                                               track TEXT NOT NULL, added REAL);
+                    CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id);
+                    CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,
+                                                          source TEXT, source_url TEXT, state TEXT NOT NULL DEFAULT 'ready',
+                                                          missed TEXT, created REAL, updated REAL);
+                    CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
+                    CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
                     """)
                     self._migrate()
                     _STORE_INITED.add(_db_key(self._path))
+
+    def close(self) -> None:
+        self.db.close()
 
     def _migrate(self) -> None:
         """0.2.0 databases had no accounts: their events and rules become the owner's."""
@@ -266,6 +273,72 @@ class Store:
         cur = self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, playlist_id))
         self.db.commit()
         return cur.rowcount
+
+    # ---- Tapedeck's own playlists ------------------------------------------------------------
+    # Owner decision 2026-12-07: a pasted YouTube Music / Spotify / Apple Music link becomes a real playlist here, so it
+    # works without Navidrome. Songs live in playlist_items; "td-" ids never collide with Navidrome ids.
+    def create_playlist(self, name: str, source: str | None = None, source_url: str | None = None,
+                        state: str = "ready") -> str:
+        pid = "td-" + secrets.token_hex(6)
+        now = time.time()
+        self.db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
+                        " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, source, source_url, state, now, now))
+        self.db.commit()
+        return pid
+
+    def playlists(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT p.id, p.name, p.source, p.state, p.created, p.updated,"
+            " (SELECT COUNT(*) FROM playlist_items i WHERE i.account=p.account AND i.playlist_id=p.id) AS count"
+            " FROM playlists p WHERE p.account=? ORDER BY p.updated DESC", (self.account,))
+        return [dict(r) for r in rows]
+
+    def playlist_meta(self, pid: str) -> dict | None:
+        r = self.db.execute("SELECT id, name, source, source_url, state, missed, created, updated FROM playlists"
+                            " WHERE account=? AND id=?", (self.account, pid)).fetchone()
+        if not r:
+            return None
+        return {**dict(r), "missed": json.loads(r["missed"]) if r["missed"] else []}
+
+    def rename_playlist(self, pid: str, name: str) -> bool:
+        cur = self.db.execute("UPDATE playlists SET name=?, updated=? WHERE account=? AND id=?",
+                              (name, time.time(), self.account, pid))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def set_playlist_state(self, pid: str, state: str, missed: list[str] | None = None) -> None:
+        self.db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
+                        (state, json.dumps(missed) if missed else None, time.time(), self.account, pid))
+        self.db.commit()
+
+    def delete_playlist(self, pid: str) -> bool:
+        with self.db:  # the playlist and its songs go together, or not at all
+            cur = self.db.execute("DELETE FROM playlists WHERE account=? AND id=?", (self.account, pid))
+            if cur.rowcount:
+                self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, pid))
+        return cur.rowcount > 0
+
+    def fail_importing_playlists(self) -> int:
+        """At server start, for every account: an import left running by the previous process will never finish.
+        Mark it failed so the app shows Retry instead of a spinner forever."""
+        cur = self.db.execute("UPDATE playlists SET state='failed', updated=? WHERE state='importing'", (time.time(),))
+        self.db.commit()
+        return cur.rowcount
+
+    def add_playlist_items(self, pid: str, tracks: list[dict]) -> int:
+        """Append songs in order after the last one already there. Raises LookupError when this account has no
+        playlist `pid` (deleted while an import was still filling it)."""
+        with self.db:
+            if not self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone():
+                raise LookupError("no such playlist")
+            top =self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                                  (self.account, pid)).fetchone()[0]
+            now = time.time()
+            self.db.executemany(
+                "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added) VALUES (?,?,?,?,?,?)",
+                [(self.account, pid, top + n, t["video_id"], json.dumps(t), now) for n, t in enumerate(tracks, 1)])
+            self.db.execute("UPDATE playlists SET updated=? WHERE account=? AND id=?", (now, self.account, pid))
+        return len(tracks)
 
     # ---- listening events -------------------------------------------------------------------
     def add_event(self, track: dict, event: str, ts: float | None = None) -> None:

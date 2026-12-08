@@ -38,9 +38,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/codeclawd/tapedeck"
-Documentation = "https://github.com/codeclawd/tapedeck/blob/main/docs/api.md"
-Issues = "https://github.com/codeclawd/tapedeck/issues"
+Homepage = "https://github.com/toolcallsdev/tapedeck"
+Documentation = "https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md"
+Issues = "https://github.com/toolcallsdev/tapedeck/issues"
 
 [project.scripts]
 tapedeck = "tapedeck.cli:main"

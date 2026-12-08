@@ -31,6 +31,7 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, config, service, spotify, stream
+from .models import Unreachable
 from .service import Conflict, Deck, NotFound
 from .store import OWNER, Store
 
@@ -253,6 +254,32 @@ async def r_playlist_item(request):
     if not found:
         raise NotFound("no such playlist entry")
     return ok({"ok": True})
+
+
+async def r_my_playlists(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlists()))
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).create_playlist(data.get("name"))), 201)
+
+
+async def r_my_playlist(request):
+    pid = request.path_params["pid"]
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlist(pid)))
+    if request.method == "PUT":
+        data = await body(request)
+        found = await _thread(lambda: deck(request).rename_playlist(pid, data.get("name")))
+    else:
+        found = await _thread(lambda: deck(request).delete_playlist(pid))
+    if not found:
+        raise NotFound("no such playlist")
+    return ok({"ok": True})
+
+
+async def r_my_playlist_import(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
 
 
 def r_playlist_forget(request):
@@ -611,6 +638,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.fail_interrupted_imports()
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
@@ -638,6 +666,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/playlists/{pid}/items", r_playlist_items, methods=["GET", "POST"]),
         Route("/api/playlists/{pid}/items/{item:int}", r_playlist_item, methods=["PUT", "DELETE"]),
         Route("/api/playlists/{pid}", r_playlist_forget, methods=["DELETE"]),
+        Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
+        Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
+        Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
@@ -659,7 +690,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
                     middleware=[Middleware(_YtDlpErrorMiddleware)],
                     exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
     return Auth(_SelectiveGZip(app), toks)

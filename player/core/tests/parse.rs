@@ -109,6 +109,50 @@ fn permission_changes_send_one_key() {
 }
 
 #[test]
+fn my_playlists_parse() {
+    // Captured from a dev server on 2026-12-07: one Spotify import done, one Apple Music import still running.
+    let rows: Vec<MyPlaylistRow> = fixture("my_playlists_public.json");
+    assert_eq!(rows.iter().map(|r| (r.source.as_deref(), r.state.as_str())).collect::<Vec<_>>(), [
+        (Some("apple"), "importing"),
+        (Some("spotify"), "ready")
+    ]);
+    assert_eq!(rows[1].name, "Today\u{2019}s Top Hits");
+    let p: MyPlaylist = fixture("my_playlist_public.json");
+    assert_eq!((p.state.as_str(), p.items.len(), p.missed.len()), ("ready", 3, 0));
+    assert!(p.source_url.as_deref().is_some_and(|u| u.starts_with("https://open.spotify.com/playlist/")));
+    assert_eq!(p.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(p.items.iter().all(|i| i.track.kind == Kind::Song && i.track.video_id.is_some()));
+    // A made-here playlist has no source, and an import lists its misses.
+    let made: MyPlaylist = serde_json::from_str(
+        r#"{"id":"td-1","name":"Mine","source":null,"source_url":null,"state":"failed",
+            "missed":["Song — Artist"],"created":1.0,"updated":2.0,"items":[]}"#,
+    )
+    .unwrap();
+    assert_eq!((made.source, made.missed.as_slice()), (None, ["Song — Artist".to_owned()].as_slice()));
+}
+
+#[test]
+fn import_answer_and_rejection_parse() {
+    let s: ImportStarted = serde_json::from_str(
+        r#"{"id":"td-31baa18e9403","name":"Today’s Top Hits","source":"spotify","state":"importing","total":50,"truncated":false}"#,
+    )
+    .unwrap();
+    assert_eq!((s.total, s.truncated, s.state.as_str()), (50, false, "importing"));
+    // The live server's 400 for a link it can't read: the toast shows its words.
+    let body = serde_json::json!({ "error": "Paste a YouTube Music, Spotify or Apple Music playlist link" });
+    assert_eq!(rejected(Some(&body)).to_string(), "Paste a YouTube Music, Spotify or Apple Music playlist link");
+    assert_eq!(rejected(None).to_string(), "server said 400");
+}
+
+#[test]
+fn songs_are_added_at_the_end() {
+    let t = Track { title: "DtMF".into(), video_id: Some("TiebZllW8As".into()), ..Default::default() };
+    let body = playlist_item_body(&t);
+    assert_eq!(body["slot"], serde_json::json!(1e9));
+    assert_eq!((body["track"]["video_id"].as_str(), body["track"]["kind"].as_str()), (Some("TiebZllW8As"), Some("song")));
+}
+
+#[test]
 fn status_before_the_first_youtube_check_parses() {
     // The live server's answer to an agent token before any stream check (2026-12-03).
     let st: Status = serde_json::from_str(

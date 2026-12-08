@@ -17,6 +17,9 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
+    /// A 400 with the server's own words (`{"error": ...}`), e.g. a link it can't read.
+    #[error("{0}")]
+    Rejected(String),
     /// A refusal the server explained (`{"error": "..."}`), shown to the person as it is.
     #[error("{1}")]
     Said(u16, String),
@@ -34,6 +37,25 @@ pub fn permission_body(p: Permission, on: bool) -> serde_json::Value {
     m.insert(p.key().to_owned(), serde_json::Value::Bool(on));
     serde_json::Value::Object(m)
 }
+
+/// What a 400 said: the body's `error` text, or the status when there is none.
+pub fn rejected(body: Option<&serde_json::Value>) -> Error {
+    let msg = body.and_then(|v| v["error"].as_str()).filter(|s| !s.is_empty()).unwrap_or("server said 400");
+    Error::Rejected(msg.to_owned())
+}
+
+/// `POST /api/playlists/{pid}/items` body: the song, at the end of the list.
+pub fn playlist_item_body(track: &Track) -> serde_json::Value {
+    json!({ "track": track, "slot": PLAYLIST_END })
+}
+
+/// A slot past any real one: the server sorts by slot, so the song lands last.
+pub const PLAYLIST_END: f64 = 1e9;
+
+/// Longest a playlist read may take (the app polls these every 1.5 s while an import runs).
+/// Tests use a short one so the hung-server test runs fast.
+pub const POLL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
 
 /// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
 #[derive(Clone)]
@@ -123,6 +145,10 @@ impl Client {
         match resp.status().as_u16() {
             // The server answered; a body that doesn't parse is not "unreachable".
             200..=299 => resp.json().await.map_err(|e| Error::Decode(e.without_url().to_string())),
+            400 => {
+                let body: Option<serde_json::Value> = resp.json().await.ok();
+                Err(rejected(body.as_ref()))
+            }
             401 => Err(Error::Unauthorized),
             404 => Err(Error::NotFound),
             s => Err(Error::Status(s)),
@@ -319,6 +345,54 @@ impl Client {
         self.delete(&format!("api/private/{id}")).await
     }
 
+    // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
+
+    pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
+        self.get_polled("api/my/playlists").await
+    }
+
+    pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
+        self.get_polled(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A read the app repeats while an import runs: it ends after [`POLL_TIMEOUT`] so a hung request
+    /// can't hold the next poll back (it comes back as `Network`, like no answer at all).
+    async fn get_polled<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let mut req = self.http.get(self.url(path, &[]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(POLL_TIMEOUT);
+        Self::decode(req.send().await?).await
+    }
+
+    pub async fn create_playlist(&self, name: &str) -> Result<NewPlaylist, Error> {
+        self.send_json(reqwest::Method::POST, "api/my/playlists", json!({ "name": name })).await
+    }
+
+    pub async fn rename_playlist(&self, id: &str, name: &str) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::PUT, &format!("api/my/playlists/{id}"), json!({ "name": name })).await
+    }
+
+    pub async fn delete_playlist(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link it can't read is `Rejected`.
+    pub async fn import_playlist(&self, link: &str) -> Result<ImportStarted, Error> {
+        self.send_json(reqwest::Method::POST, "api/my/playlists/import", json!({ "link": link })).await
+    }
+
+    /// Append a song to the end of playlist `pid`.
+    pub async fn add_to_playlist(&self, pid: &str, track: &Track) -> Result<NewItem, Error> {
+        self.send_json(reqwest::Method::POST, &format!("api/playlists/{pid}/items"), playlist_item_body(track)).await
+    }
+
+    pub async fn remove_from_playlist(&self, pid: &str, item: i64) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/playlists/{pid}/items/{item}")).await
+    }
+
     /// The latest library import (`None` before the first one).
     pub async fn library_import(&self) -> Result<Option<ImportJob>, Error> {
         self.get("api/my/import", &[]).await
@@ -366,4 +440,30 @@ impl Client {
 /// How long a library upload of `size` bytes may take before it counts as stalled.
 pub fn upload_timeout(size: u64) -> std::time::Duration {
     std::time::Duration::from_secs(120 + size / (256 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that takes the connection and never answers: the playlist reads give up as a network error.
+    #[test]
+    fn playlist_reads_end_when_the_server_hangs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(2).filter_map(Result::ok).collect();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(held);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("t".into())).unwrap();
+        let start = std::time::Instant::now();
+        let list = rt.block_on(c.my_playlists());
+        let one = rt.block_on(c.my_playlist("td-1"));
+        assert!(matches!(list, Err(Error::Network(_))), "{list:?}");
+        assert!(matches!(one, Err(Error::Network(_))), "{one:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        hold.join().unwrap();
+    }
 }

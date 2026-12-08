@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
-    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, Job, Kind, Lyrics, Permission,
-    Permissions, Playlist, PrivateRule, Queue, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
+    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
+    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, Permission, Permissions, Playlist, PrivateRule, Queue, SearchAll,
+    SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
 /// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
@@ -60,6 +61,8 @@ pub enum Route {
     Album(String),
     Artist(String),
     Playlist(String),
+    /// One of Tapedeck's own playlists (`/api/my/playlists/{id}`).
+    MyPlaylist(String),
     Library,
     Likes,
     History,
@@ -104,6 +107,15 @@ pub enum Menu {
     Row(usize),
     /// A Quick picks row's "more" sheet on the narrow layout: shelf, item.
     Shelf(usize, usize),
+    /// A list row's "Add to playlist" menu: each playlist, then "New playlist".
+    AddTo(usize),
+}
+
+impl Menu {
+    /// The menu belongs to list row `i` (its "more" button stays lit).
+    pub fn on_row(self, i: usize) -> bool {
+        matches!(self, Menu::Row(j) | Menu::AddTo(j) if j == i)
+    }
 }
 
 /// What a row menu can do with its song.
@@ -119,6 +131,10 @@ pub enum RowAct {
     Undo(i64),
     /// Copy a link friends can open without Tapedeck.
     CopyLink,
+    /// Open the "Add to playlist" menu for this row.
+    AddTo,
+    /// Take this row out of the open playlist.
+    Remove,
 }
 
 /// One line of the History list: a day label, or entry `.0` of the loaded history.
@@ -309,6 +325,42 @@ pub enum Message {
     StreamChecked(Result<YoutubeReach, String>),
     /// Drop Likes rows whose fade-out has finished.
     LikesPrune,
+    // Tapedeck's own playlists
+    /// `.0` is the fetch's number (`PlSync`): an answer to an older fetch is dropped.
+    MyPlaylistsLoaded(u64, Result<Vec<MyPlaylistRow>, String>),
+    MyPlaylistLoaded(String, u64, Result<MyPlaylist, String>),
+    /// Every 1.5 s while an import runs: reload the list, and the open playlist.
+    PlaylistPoll(Instant),
+    /// Make "New playlist" (with this song in it), then open it with its name selected.
+    NewPlaylist(Option<Track>),
+    PlaylistCreated(Option<Track>, Result<NewPlaylist, String>),
+    /// Open the new playlist; `.1` is why its song could not be added.
+    OpenNewPlaylist(String, Option<String>),
+    RenameStart,
+    RenameInput(String),
+    RenameSubmit,
+    Renamed(Result<(), String>),
+    /// The first press asks, the second deletes the open playlist.
+    DeletePlaylist,
+    PlaylistDeleted(String, String, Result<(), String>),
+    /// Show or hide the songs an import could not find.
+    ToggleMissed,
+    /// Import a pasted link as a playlist; `.1` is a failed playlist the new one replaces (Retry).
+    ImportLink(String, Option<String>),
+    /// The link, the failed playlist it replaces, and the answer.
+    Imported(String, Option<String>, Result<ImportStarted, String>),
+    /// Retry's old failed playlist is gone (or not): then the list reloads.
+    OldDeleted(String, Result<(), String>),
+    /// The sidebar's "Import from a link": the command pane with the clipboard in it.
+    ImportPrompt,
+    /// Append a song to playlist `.0`.
+    AddToPlaylist(String, Track),
+    AddedToPlaylist(String, String, Result<(), String>),
+    /// Take item `.0` (`MyPlaylistItem::id`) out of the open playlist.
+    RemoveFromPlaylist(i64),
+    RemovedFromPlaylist(Result<(), String>),
+    /// Play the open playlist in a random order.
+    Shuffle,
     Ignore,
     /// Bring your library: open the file-or-folder picker (the desktop shell handles it).
     ImportChoose,
@@ -394,7 +446,109 @@ fn needs_server(m: &Message) -> bool {
             | Message::DownloadMany(..)
             | Message::Radio(_)
             | Message::SearchInput(_)
+            | Message::ImportLink(..)
+            | Message::ImportPrompt
+            | Message::NewPlaylist(_)
+            | Message::AddToPlaylist(..)
+            | Message::Shuffle
     )
+}
+
+/// One line under a playlist's hero, in order (the view draws them; the list geometry sums their heights).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Note {
+    /// "Matching songs… n of total" (`None` when this session didn't start the import).
+    Importing(usize, Option<u32>),
+    Failed,
+    Truncated,
+    /// "n songs weren't found on YouTube Music": opens to one line per song.
+    Missed(usize),
+    MissedLine(usize),
+    Empty,
+}
+
+impl Note {
+    pub fn height(self) -> f32 {
+        match self {
+            Note::MissedLine(_) => th::NOTE_LINE,
+            _ => th::NOTE_H,
+        }
+    }
+}
+
+/// What the playlist hero's label says.
+pub(crate) fn source_label(source: Option<&str>) -> &'static str {
+    match source {
+        Some("spotify") => "Imported from Spotify",
+        Some("apple") => "Imported from Apple Music",
+        Some("youtube") => "Imported from YouTube Music",
+        _ => "Playlist",
+    }
+}
+
+/// `rows` in a random order (Shuffle). xorshift from the clock: no dependency for one shuffle.
+pub(crate) fn shuffled(rows: &[Track], mut seed: u64) -> Vec<Track> {
+    let mut out = rows.to_vec();
+    seed |= 1;
+    for i in (1..out.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+    out
+}
+
+/// A name for a new playlist made from the sidebar or a row menu (the field opens with it selected).
+pub(crate) const NEW_PLAYLIST: &str = "New playlist";
+
+/// Keeps playlist fetches in order: each list or page fetch gets a number, and only the answer to the
+/// latest one counts. A fetch is in flight while its latest number has no answer yet.
+#[derive(Debug, Default)]
+pub(crate) struct PlSync {
+    /// (latest list fetch, latest answered); the same for the open playlist's page.
+    pub list: (u64, u64),
+    pub page: (u64, u64),
+    /// Changes (rename, remove, delete, add) the server has not answered yet: polls wait for them.
+    pub edits: u32,
+    /// Failed polls in a row, and the earliest time the next poll may run (back-off).
+    pub fails: u32,
+    pub wait_until: Option<Instant>,
+}
+
+impl PlSync {
+    fn start(slot: &mut (u64, u64)) -> u64 {
+        slot.0 += 1;
+        slot.0
+    }
+    fn busy(slot: (u64, u64)) -> bool {
+        slot.0 != slot.1
+    }
+    /// The answer to fetch `seq` arrived: `false` when a newer fetch was started since (drop it).
+    fn answered(slot: &mut (u64, u64), seq: u64) -> bool {
+        if seq != slot.0 {
+            return false;
+        }
+        slot.1 = seq;
+        true
+    }
+    /// Fetches in flight now describe an older state: their answers are dropped.
+    fn drop_pending(&mut self) {
+        for s in [&mut self.list, &mut self.page] {
+            s.0 += 1;
+            s.1 = s.0;
+        }
+    }
+    fn ok(&mut self) {
+        self.fails = 0;
+        self.wait_until = None;
+    }
+    /// A poll failed: wait 3 s, 6, 12 … up to 30 s before the next.
+    fn failed(&mut self, now: Instant) {
+        self.fails = self.fails.saturating_add(1);
+        let ms = (th::PLAYLIST_POLL_MS << self.fails.min(5)).min(th::PLAYLIST_POLL_MAX_MS);
+        self.wait_until = Some(now + Duration::from_millis(ms));
+    }
 }
 
 /// The command pane's own state.
@@ -410,6 +564,8 @@ pub(crate) struct Palette {
     pub spotify: Option<(String, Load<SpotifyImport>)>,
     /// A YouTube Music link or id in the field.
     pub link: Option<YtLink>,
+    /// A playlist or album link the server can import (YouTube Music, Spotify or Apple Music).
+    pub import: Option<(palette::Source, String)>,
 }
 
 /// See [`App::pane_perf`].
@@ -549,6 +705,21 @@ pub struct App {
     pub bench: Option<Bench>,
     /// Dev only: print the time from ⌘K to the pane's first frame.
     pub perf: bool,
+    /// Tapedeck's own playlists (the sidebar), the open one, and its songs as list rows.
+    pub(crate) my_playlists: Load<Vec<MyPlaylistRow>>,
+    pub(crate) my_playlist: Load<MyPlaylist>,
+    pub(crate) my_rows: Vec<Track>,
+    /// The open playlist's name field while renaming, and whether it takes focus once the page loads.
+    pub(crate) pl_edit: Option<String>,
+    pl_focus: bool,
+    /// Delete asked once; the missed-songs list is open.
+    pub(crate) pl_confirm: bool,
+    pub(crate) pl_missed: bool,
+    /// Imports this session started: total songs and Spotify's 100 cut, which only the import answer carries.
+    pub(crate) imports: HashMap<String, ImportStarted>,
+    /// Imports in flight, by link, and failed playlists a Retry is replacing, by id: repeats are ignored.
+    pub(crate) pl_busy: std::collections::HashSet<String>,
+    pub(crate) pl_sync: PlSync,
     /// Dev only (with `perf`): when the playing track was loaded, until its first sound is printed.
     first_sound: Option<Instant>,
     /// The shortcuts tip was considered this run (shown, or already shown before).
@@ -571,6 +742,9 @@ pub(crate) fn palette_input_id() -> Id {
 }
 pub(crate) fn library_filter_id() -> Id {
     Id::new("library-filter")
+}
+pub(crate) fn playlist_name_id() -> Id {
+    Id::new("playlist-name")
 }
 
 /// Library rows whose title, artists or album contain `q` (any case); all rows for an empty `q`.
@@ -675,6 +849,7 @@ impl App {
                 act: 0,
                 spotify: None,
                 link: None,
+                import: None,
             },
             account: None,
             whoami: None,
@@ -707,16 +882,129 @@ impl App {
             pane_perf: None,
             bench: None,
             perf: false,
+            my_playlists: Load::Idle,
+            my_playlist: Load::Idle,
+            my_rows: Vec::new(),
+            pl_edit: None,
+            pl_focus: false,
+            pl_confirm: false,
+            pl_missed: false,
+            imports: HashMap::new(),
+            pl_busy: Default::default(),
+            pl_sync: PlSync::default(),
             first_sound: None,
             tip_said: false,
         };
         let task = if signed_in {
-            Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status()])
+            Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status(), app.load_my_playlists()])
         } else {
             // First run: say at once whether the default address answers.
             app.update(Message::CheckHealth(0))
         };
         (app, task)
+    }
+
+    fn load_my_playlists(&mut self) -> Task<Message> {
+        if !matches!(self.my_playlists, Load::Ready(_)) {
+            self.my_playlists = Load::Loading;
+        }
+        let seq = PlSync::start(&mut self.pl_sync.list);
+        let c = self.client.clone();
+        Task::perform(async move { c.my_playlists().await.map_err(err) }, move |r| Message::MyPlaylistsLoaded(seq, r))
+    }
+
+    fn load_my_playlist(&mut self, id: String) -> Task<Message> {
+        let seq = PlSync::start(&mut self.pl_sync.page);
+        let c = self.client.clone();
+        let id2 = id.clone();
+        Task::perform(async move { c.my_playlist(&id).await.map_err(err) }, move |r| Message::MyPlaylistLoaded(id2.clone(), seq, r))
+    }
+
+    /// The server answered a playlist change (done or refused): drop fetches started before it, then
+    /// reload the list, and the playlist page if one is open (it may be another playlist by now).
+    fn resync_playlists(&mut self) -> Task<Message> {
+        self.pl_sync.drop_pending();
+        // Signed out while the change was on its way: there is nothing to reload (it would only 401).
+        if self.client.token().is_none() {
+            return Task::none();
+        }
+        let page = match &self.route {
+            Route::MyPlaylist(id) => self.load_my_playlist(id.clone()),
+            _ => Task::none(),
+        };
+        Task::batch([page, self.load_my_playlists()])
+    }
+
+    /// A playlist change is on its way to the server: answers to fetches already out are older than it.
+    fn begin_edit(&mut self) {
+        self.pl_sync.drop_pending();
+        self.pl_sync.edits += 1;
+    }
+
+    fn end_edit(&mut self) {
+        self.pl_sync.edits = self.pl_sync.edits.saturating_sub(1);
+    }
+
+    /// Agent tokens can't have playlists (the list answers 403): no Playlists section, no "Add to playlist".
+    pub(crate) fn playlists_forbidden(&self) -> bool {
+        matches!(&self.my_playlists, Load::Failed(e) if e.contains("403"))
+    }
+
+    /// A playlist fetch failed: 401 signs out, no answer goes offline (polls stop until the server is back),
+    /// anything else backs the next poll off.
+    fn playlist_fetch_failed(&mut self, e: String, set: impl FnOnce(&mut Self, String)) -> Task<Message> {
+        if !e.starts_with("network") {
+            self.pl_sync.failed(Instant::now());
+        }
+        self.failed_or_signed_out(e, set)
+    }
+
+    /// The open playlist, when the route shows one and it has loaded.
+    pub(crate) fn open_playlist(&self) -> Option<&MyPlaylist> {
+        let Route::MyPlaylist(id) = &self.route else { return None };
+        self.my_playlist.ready().filter(|p| p.id == *id)
+    }
+
+    /// An import is filling a playlist the screen shows (the open page or a sidebar row): poll.
+    pub(crate) fn playlist_import_running(&self) -> bool {
+        self.open_playlist().is_some_and(|p| p.state == "importing")
+            || self.my_playlists.ready().is_some_and(|l| l.iter().any(|r| r.state == "importing"))
+    }
+
+    /// The lines under the open playlist's hero.
+    pub(crate) fn playlist_notes(&self) -> Vec<Note> {
+        let Some(p) = self.open_playlist() else { return Vec::new() };
+        let started = self.imports.get(&p.id);
+        let mut out = Vec::new();
+        match p.state.as_str() {
+            "importing" => out.push(Note::Importing(p.items.len(), started.map(|s| s.total))),
+            "failed" => out.push(Note::Failed),
+            _ => {}
+        }
+        if started.is_some_and(|s| s.truncated) {
+            out.push(Note::Truncated);
+        }
+        if !p.missed.is_empty() {
+            out.push(Note::Missed(p.missed.len()));
+            if self.pl_missed {
+                out.extend((0..p.missed.len()).map(Note::MissedLine));
+            }
+        }
+        if p.items.is_empty() && p.state == "ready" {
+            out.push(Note::Empty);
+        }
+        out
+    }
+
+    /// Height above the open playlist's list header: the hero and its notes.
+    pub(crate) fn playlist_head_h(&self) -> f32 {
+        th::HERO_BLOCK + self.playlist_notes().iter().map(|n| n.height()).sum::<f32>()
+    }
+
+    /// Most the sidebar's Playlists section may take: half the column under the player (at least two rows).
+    pub(crate) fn column_lists_max(&self) -> f32 {
+        let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
+        (free / 2.0).max(th::SIDE_HEAD + 2.0 * th::SIDE_ROW + th::S8 + th::S12)
     }
 
     fn load_status(&self) -> Task<Message> {
@@ -1164,6 +1452,8 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
+        self.pl_focus = false;
         self.list_view.0 = 0.0;
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
@@ -1180,6 +1470,16 @@ impl App {
             Route::Playlist(id) => {
                 self.playlist = Load::Loading;
                 Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)
+            }
+            Route::MyPlaylist(id) => {
+                self.pl_edit = None;
+                self.pl_confirm = false;
+                self.pl_missed = false;
+                if self.my_playlist.ready().is_none_or(|p| p.id != id) {
+                    self.my_playlist = Load::Loading;
+                    self.my_rows.clear();
+                }
+                self.load_my_playlist(id)
             }
             Route::Library => {
                 if !matches!(self.library, Load::Ready(_)) {
@@ -1282,6 +1582,14 @@ impl App {
         let q = self.search_q.trim().to_owned();
         self.palette.sel = 0;
         self.palette.act = 0;
+        self.palette.import = palette::import_link(&q);
+        if matches!(self.palette.import, Some((palette::Source::Apple, _))) {
+            // An Apple Music link: nothing to search for; the pane offers the import.
+            self.palette.spotify = None;
+            self.palette.link = None;
+            self.search = Load::Idle;
+            return Task::none();
+        }
         if let Some(link) = palette::spotify_link(&q) {
             if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
                 self.palette.spotify = Some((link.clone(), Load::Loading));
@@ -1326,6 +1634,18 @@ impl App {
                 _ => Task::none(),
             },
             Action::Paste => Task::done(Message::PastePrompt),
+            Action::ImportPlaylist => match self.palette.import.take() {
+                Some((_, link)) => {
+                    // The link is used up: the next ⌘K opens empty instead of offering the same import.
+                    self.search_q.clear();
+                    self.search = Load::Idle;
+                    self.palette.link = None;
+                    self.palette.spotify = None;
+                    self.close_palette();
+                    self.update(Message::ImportLink(link, None))
+                }
+                None => Task::none(),
+            },
             Action::DownloadAll => {
                 let Some((link, _)) = &self.palette.spotify else { return Task::none() };
                 let label = match &self.palette.spotify {
@@ -1465,7 +1785,7 @@ impl App {
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
                 self.route = Route::Discover;
-                Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status()])
+                Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status(), self.load_my_playlists()])
             }
             Message::LoginDone(Err(e)) => {
                 self.login.3 = Some(e);
@@ -1525,6 +1845,20 @@ impl App {
                 self.covers = Covers::default();
                 self.palette.open = false;
                 self.palette.spotify = None;
+                self.palette.import = None;
+                self.my_playlists = Load::Idle;
+                self.my_playlist = Load::Idle;
+                self.my_rows.clear();
+                self.pl_edit = None;
+                self.pl_focus = false;
+                self.pl_confirm = false;
+                self.pl_missed = false;
+                self.imports.clear();
+                self.pl_busy.clear();
+                // Answers to the old account's fetches are dropped; nothing of it is in flight any more.
+                self.pl_sync.drop_pending();
+                self.pl_sync.edits = 0;
+                self.pl_sync.ok();
                 self.tint.cover = None;
                 self.set_tint((th::FALLBACK_A, th::FALLBACK_B));
                 Task::perform(async move { old.logout().await.ok() }, |_| Message::Ignore)
@@ -2261,6 +2595,8 @@ impl App {
                 self.palette.act = 0;
                 self.want_selected_cover()
             }
+            // The pane fades out for 100 ms after it closes: a click or ↵ in that time does nothing.
+            Message::PaletteAction(_) | Message::PaletteRun if !self.palette.open => Task::none(),
             Message::PaletteAction(i) => {
                 self.palette.act = i;
                 self.palette.in_actions = true;
@@ -2326,7 +2662,9 @@ impl App {
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());
-                    Task::batch([t, feed, page])
+                    // The playlists may have failed to load while the server was away (or changed meanwhile).
+                    let lists = if self.playlists_forbidden() { Task::none() } else { self.load_my_playlists() };
+                    Task::batch([t, feed, page, lists])
                 }
                 Err(_) => {
                     self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
@@ -2336,6 +2674,20 @@ impl App {
             Message::OpenMenu(m) => {
                 self.menu = m;
                 Task::none()
+            }
+            Message::RowAction(i, RowAct::AddTo) => {
+                self.menu = Some(Menu::AddTo(i));
+                Task::none()
+            }
+            // The row's index is only good now (the list the user clicked): send the item's own id.
+            Message::RowAction(i, RowAct::Remove) => {
+                match self.open_playlist().and_then(|p| p.items.get(i)).map(|it| it.id) {
+                    Some(item) => self.update(Message::RemoveFromPlaylist(item)),
+                    None => {
+                        self.menu = None;
+                        Task::none()
+                    }
+                }
             }
             Message::RowAction(i, a) => {
                 self.menu = None;
@@ -2369,8 +2721,328 @@ impl App {
                 Err(e) if e.contains("409") => self.toast("That download is still running. Undo it when it ends.".into()),
                 Err(e) => self.toast(format!("Undo failed: {e}")),
             },
+            Message::MyPlaylistsLoaded(seq, r) => {
+                if !PlSync::answered(&mut self.pl_sync.list, seq) {
+                    return Task::none();
+                }
+                match r {
+                    Ok(l) => {
+                        self.pl_sync.ok();
+                        self.my_playlists = Load::Ready(l);
+                        Task::none()
+                    }
+                    // An agent token's 403 hides the section; any other failure keeps a list already shown.
+                    Err(e) => self.playlist_fetch_failed(e, |a, e| {
+                        if e.contains("403") || !matches!(a.my_playlists, Load::Ready(_)) {
+                            a.my_playlists = Load::Failed(e);
+                        }
+                    }),
+                }
+            }
+            Message::MyPlaylistLoaded(id, seq, r) => {
+                if !PlSync::answered(&mut self.pl_sync.page, seq) || self.route != Route::MyPlaylist(id.clone()) {
+                    return Task::none();
+                }
+                match r {
+                    Ok(p) => {
+                        self.pl_sync.ok();
+                        // The sidebar row follows the page (count and state) between list reloads.
+                        if let Load::Ready(rows) = &mut self.my_playlists
+                            && let Some(row) = rows.iter_mut().find(|r| r.id == p.id)
+                        {
+                            row.count = p.items.len() as u32;
+                            row.state = p.state.clone();
+                            row.name = p.name.clone();
+                        }
+                        self.my_rows = p.items.iter().map(|i| i.track.clone()).collect();
+                        let hero = p.items.first().and_then(|i| i.track.cover.clone());
+                        let shown: Vec<Track> = self.my_rows.iter().take(40).cloned().collect();
+                        self.my_playlist = Load::Ready(p);
+                        let mut tasks = vec![self.want_cover(hero, PX_LARGE), self.want_covers(shown.iter(), PX_SMALL, true)];
+                        if std::mem::take(&mut self.pl_focus) {
+                            tasks.push(operation::focus(playlist_name_id()));
+                            tasks.push(operation::select_all(playlist_name_id()));
+                        }
+                        Task::batch(tasks)
+                    }
+                    // Deleted somewhere else: leave its page (polling stops with it).
+                    Err(e) if e == "not found" => {
+                        let toast = self.toast("That playlist no longer exists".into());
+                        let page = self.leave_playlist(&id);
+                        Task::batch([toast, page, self.load_my_playlists()])
+                    }
+                    // A failed reload keeps the page already shown.
+                    Err(e) => self.playlist_fetch_failed(e, move |a, e| {
+                        if a.my_playlist.ready().is_none_or(|p| p.id != id) {
+                            a.my_playlist = Load::Failed(e);
+                        }
+                    }),
+                }
+            }
+            Message::PlaylistPoll(now) => {
+                // Not while the server is away, a change is on its way, or after failures (back-off).
+                let s = &self.pl_sync;
+                if self.offline.is_some() || s.edits > 0 || s.wait_until.is_some_and(|t| now < t) {
+                    return Task::none();
+                }
+                // A fetch still out is not started again: polls never stack up behind a slow server.
+                let importing = self.open_playlist().filter(|p| p.state == "importing").map(|p| p.id.clone());
+                let page = match importing {
+                    Some(id) if !PlSync::busy(self.pl_sync.page) => self.load_my_playlist(id),
+                    _ => Task::none(),
+                };
+                let list = if PlSync::busy(self.pl_sync.list) { Task::none() } else { self.load_my_playlists() };
+                Task::batch([page, list])
+            }
+            Message::NewPlaylist(track) => {
+                self.menu = None;
+                let c = self.client.clone();
+                let t2 = track.clone();
+                Task::perform(async move { c.create_playlist(NEW_PLAYLIST).await.map_err(err) }, move |r| {
+                    Message::PlaylistCreated(t2.clone(), r)
+                })
+            }
+            Message::PlaylistCreated(track, r) => match r {
+                Ok(p) => match track {
+                    // The song goes in first, so the page opens with it.
+                    Some(t) => {
+                        let c = self.client.clone();
+                        let id = p.id.clone();
+                        Task::perform(async move { c.add_to_playlist(&p.id, &t).await.map(|_| ()).map_err(err) }, move |r| {
+                            Message::OpenNewPlaylist(id.clone(), r.err())
+                        })
+                    }
+                    None => self.update(Message::OpenNewPlaylist(p.id, None)),
+                },
+                Err(e) => self.toast(format!("Couldn't make a playlist: {e}")),
+            },
+            Message::OpenNewPlaylist(id, add_failed) => {
+                let t = self.go(Route::MyPlaylist(id));
+                self.pl_edit = Some(NEW_PLAYLIST.to_owned());
+                self.pl_focus = true;
+                let toast = match add_failed {
+                    Some(e) => self.toast(format!("Made the playlist, but the song wasn't added: {e}")),
+                    None => Task::none(),
+                };
+                Task::batch([t, toast, self.load_my_playlists()])
+            }
+            Message::RenameStart => {
+                let Some(name) = self.open_playlist().map(|p| p.name.clone()) else { return Task::none() };
+                self.pl_edit = Some(name);
+                self.pl_confirm = false;
+                Task::batch([operation::focus(playlist_name_id()), operation::select_all(playlist_name_id())])
+            }
+            Message::RenameInput(v) => {
+                if self.pl_edit.is_some() {
+                    self.pl_edit = Some(v);
+                }
+                Task::none()
+            }
+            Message::RenameSubmit => {
+                let Some(name) = self.pl_edit.take().map(|n| n.trim().to_owned()) else { return Task::none() };
+                let Some(p) = self.open_playlist() else { return Task::none() };
+                if name.is_empty() || name == p.name {
+                    return Task::none();
+                }
+                let id = p.id.clone();
+                if let Load::Ready(p) = &mut self.my_playlist {
+                    p.name = name.clone();
+                }
+                if let Load::Ready(rows) = &mut self.my_playlists
+                    && let Some(r) = rows.iter_mut().find(|r| r.id == id)
+                {
+                    r.name = name.clone();
+                }
+                self.begin_edit();
+                let c = self.client.clone();
+                Task::perform(async move { c.rename_playlist(&id, &name).await.map(|_| ()).map_err(err) }, Message::Renamed)
+            }
+            Message::Renamed(r) => {
+                self.end_edit();
+                let sync = self.resync_playlists();
+                match r {
+                    Ok(()) => sync,
+                    Err(e) => Task::batch([self.toast(format!("Not renamed: {e}")), sync]),
+                }
+            }
+            Message::DeletePlaylist => {
+                let Some((id, name)) = self.open_playlist().map(|p| (p.id.clone(), p.name.clone())) else { return Task::none() };
+                if !self.pl_confirm {
+                    self.pl_confirm = true;
+                    return Task::none();
+                }
+                self.pl_confirm = false;
+                self.begin_edit();
+                let c = self.client.clone();
+                let id2 = id.clone();
+                Task::perform(async move { c.delete_playlist(&id2).await.map(|_| ()).map_err(err) }, move |r| {
+                    Message::PlaylistDeleted(id.clone(), name.clone(), r)
+                })
+            }
+            Message::PlaylistDeleted(id, name, r) => {
+                self.end_edit();
+                match r {
+                    Ok(()) => {
+                        let toast = self.toast(format!("Deleted {name}"));
+                        let page = self.leave_playlist(&id);
+                        Task::batch([toast, page, self.resync_playlists()])
+                    }
+                    Err(e) => Task::batch([self.toast(format!("Not deleted: {e}")), self.resync_playlists()]),
+                }
+            }
+            Message::ToggleMissed => {
+                self.pl_missed = !self.pl_missed;
+                Task::none()
+            }
+            Message::ImportLink(link, replaces) => {
+                // One import per link, and per failed playlist being retried, until the server answers.
+                if self.pl_busy.contains(&link) || replaces.as_ref().is_some_and(|id| self.pl_busy.contains(id)) {
+                    return Task::none();
+                }
+                self.pl_busy.insert(link.clone());
+                self.pl_busy.extend(replaces.clone());
+                let c = self.client.clone();
+                let t = self.toast("Reading the link…".into());
+                let l2 = link.clone();
+                Task::batch([
+                    t,
+                    Task::perform(async move { c.import_playlist(&l2).await.map_err(err) }, move |r| {
+                        Message::Imported(link.clone(), replaces.clone(), r)
+                    }),
+                ])
+            }
+            Message::Imported(link, replaces, r) => {
+                self.pl_busy.remove(&link);
+                match r {
+                    Ok(s) => {
+                        let id = s.id.clone();
+                        let toast = self.toast(format!("Importing {}", s.name));
+                        self.imports.insert(id.clone(), s);
+                        // Retry: the new playlist takes the failed one's place (in Back / Forward too). The old
+                        // one is deleted first; the list reloads once it is gone (OldDeleted).
+                        let (old, in_place) = match replaces {
+                            Some(old) => {
+                                let gone = Route::MyPlaylist(old.clone());
+                                self.forget_route(&gone);
+                                let in_place = self.route == gone;
+                                let c = self.client.clone();
+                                let o2 = old.clone();
+                                let del = Task::perform(async move { c.delete_playlist(&o2).await.map(|_| ()).map_err(err) }, move |r| {
+                                    Message::OldDeleted(old.clone(), r)
+                                });
+                                (del, in_place)
+                            }
+                            None => (self.load_my_playlists(), false),
+                        };
+                        let page = if in_place {
+                            self.route = Route::MyPlaylist(id.clone());
+                            self.enter(self.route.clone())
+                        } else {
+                            self.go(Route::MyPlaylist(id))
+                        };
+                        Task::batch([toast, old, page])
+                    }
+                    Err(e) => {
+                        if let Some(old) = replaces {
+                            self.pl_busy.remove(&old);
+                        }
+                        self.toast(format!("Can't import that link: {e}"))
+                    }
+                }
+            }
+            Message::OldDeleted(old, r) => {
+                self.pl_busy.remove(&old);
+                let list = self.load_my_playlists();
+                match r {
+                    // Already gone is what Retry wanted.
+                    Ok(()) => list,
+                    Err(e) if e == "not found" => list,
+                    Err(e) => Task::batch([self.toast(format!("The stopped import is still in your playlists: {e}")), list]),
+                }
+            }
+            Message::ImportPrompt => Task::batch([self.open_palette(), Task::done(Message::PastePrompt)]),
+            Message::AddToPlaylist(pid, t) => {
+                self.menu = None;
+                let name = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map_or_else(|| "playlist".to_owned(), |r| r.name.clone());
+                self.begin_edit();
+                let c = self.client.clone();
+                let p2 = pid.clone();
+                Task::perform(async move { c.add_to_playlist(&p2, &t).await.map(|_| ()).map_err(err) }, move |r| {
+                    Message::AddedToPlaylist(pid.clone(), name.clone(), r)
+                })
+            }
+            Message::AddedToPlaylist(_, name, r) => {
+                self.end_edit();
+                let sync = self.resync_playlists();
+                match r {
+                    Ok(()) => Task::batch([self.toast(format!("Added to {name}")), sync]),
+                    Err(e) => Task::batch([self.toast(format!("Not added to {name}: {e}")), sync]),
+                }
+            }
+            Message::RemoveFromPlaylist(item) => {
+                self.menu = None;
+                self.hover = None;
+                let Load::Ready(p) = &mut self.my_playlist else { return Task::none() };
+                let Some(i) = p.items.iter().position(|it| it.id == item) else { return Task::none() };
+                let gone = p.items.remove(i);
+                let (pid, name) = (p.id.clone(), p.name.clone());
+                self.my_rows = p.items.iter().map(|it| it.track.clone()).collect();
+                if let Load::Ready(rows) = &mut self.my_playlists
+                    && let Some(r) = rows.iter_mut().find(|r| r.id == pid)
+                {
+                    r.count = r.count.saturating_sub(1);
+                }
+                self.begin_edit();
+                let c = self.client.clone();
+                let toast = self.toast(format!("Removed from {name}: {}", gone.track.title));
+                Task::batch([
+                    toast,
+                    Task::perform(async move { c.remove_from_playlist(&pid, gone.id).await.map(|_| ()).map_err(err) }, Message::RemovedFromPlaylist),
+                ])
+            }
+            Message::RemovedFromPlaylist(r) => {
+                self.end_edit();
+                let sync = self.resync_playlists();
+                match r {
+                    Ok(()) => sync,
+                    Err(e) => Task::batch([self.toast(format!("Not removed: {e}")), sync]),
+                }
+            }
+            Message::Shuffle => {
+                let Some(name) = self.open_playlist().map(|p| p.name.clone()) else { return Task::none() };
+                if self.my_rows.is_empty() {
+                    return Task::none();
+                }
+                let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+                let rows = shuffled(&self.my_rows, seed);
+                self.playing_from = Some(name);
+                let fx = self.queue.play_list(&rows, 0, self.position);
+                self.run(fx)
+            }
             Message::Ignore => Task::none(),
         }
+    }
+
+    /// A page that no longer exists leaves Back and Forward.
+    fn forget_route(&mut self, r: &Route) {
+        self.history.retain(|h| h != r);
+        self.forward.retain(|h| h != r);
+    }
+
+    /// The open playlist `id` was deleted: show the page before it (Discover if none).
+    fn leave_playlist(&mut self, id: &str) -> Task<Message> {
+        let gone = Route::MyPlaylist(id.to_owned());
+        self.forget_route(&gone);
+        // Only the deleted playlist's page is cleared: another playlist may be open.
+        if self.route == gone || self.my_playlist.ready().is_some_and(|p| p.id == id) {
+            self.my_playlist = Load::Idle;
+            self.my_rows.clear();
+        }
+        if self.route != gone {
+            return Task::none();
+        }
+        self.route = self.history.pop().unwrap_or(Route::Discover);
+        self.enter_cached(self.route.clone())
     }
 
     /// What a row menu does with its song.
@@ -2393,6 +3065,8 @@ impl App {
             RowAct::Hide => self.update(Message::Hide(t)),
             RowAct::Undo(job) => self.update(Message::UndoJob(job)),
             RowAct::CopyLink => self.update(Message::CopyLink(t)),
+            // Both need the row's index; `Message::RowAction` handles them.
+            RowAct::AddTo | RowAct::Remove => Task::none(),
         }
     }
 
@@ -2446,6 +3120,7 @@ impl App {
             Route::Album(_) => matches!(self.album, Load::Loading),
             Route::Artist(_) => matches!(self.artist, Load::Loading),
             Route::Playlist(_) => matches!(self.playlist, Load::Loading),
+            Route::MyPlaylist(_) => matches!(self.my_playlist, Load::Loading),
             Route::Library => matches!(self.library, Load::Loading),
             Route::Likes => matches!(self.likes, Load::Loading),
             Route::Discover => matches!(self.feed, Load::Loading),
@@ -2458,6 +3133,7 @@ impl App {
         match self.route {
             Route::Album(_) => (th::HERO_BLOCK + th::LIST_HEAD, th::ROW_ALBUM),
             Route::Playlist(_) => (th::HERO_BLOCK + th::LIST_HEAD, th::ROW),
+            Route::MyPlaylist(_) => (self.playlist_head_h() + th::LIST_HEAD, th::ROW),
             Route::Artist(_) => (th::ARTIST_HERO_BLOCK + th::SHELF_HEAD, th::ROW),
             Route::Search | Route::Library | Route::Likes => (th::LIST_HEAD, th::ROW),
             _ => (0.0, th::ROW),
@@ -2497,6 +3173,7 @@ impl App {
             Route::Album(_) => self.album.ready().map_or(&[], |a| a.tracks.as_slice()),
             Route::Artist(_) => self.artist.ready().map_or(&[], |a| a.songs.as_slice()),
             Route::Playlist(_) => self.playlist.ready().map_or(&[], |a| a.tracks.as_slice()),
+            Route::MyPlaylist(_) => &self.my_rows,
             Route::Search => self.search.ready().map_or(&[], |s| s.songs.as_slice()),
             _ => &[],
         }
@@ -2667,6 +3344,11 @@ impl App {
         if self.palette.open {
             return self.palette_key(key, m, captured);
         }
+        // Esc in the playlist name field (the field takes the key) leaves the old name.
+        if self.pl_edit.is_some() && key == K::Named(Named::Escape) {
+            self.pl_edit = None;
+            return Task::none();
+        }
         // Keys without ⌘ only act when no text field took them.
         if captured && !cmd {
             return Task::none();
@@ -2741,6 +3423,7 @@ impl App {
                 self.queue_focus = None;
                 self.history_focus = None;
                 self.history_confirm = false;
+                self.pl_confirm = false;
                 self.account = None;
                 Task::none()
             }
@@ -2866,8 +3549,12 @@ impl App {
     }
 
     fn enter_key(&mut self, cmd: bool, shift: bool) -> Task<Message> {
+        // ↵ while a playlist's name is open saves it, even when the field has lost focus.
+        if !cmd && self.pl_edit.is_some() && matches!(self.route, Route::MyPlaylist(_)) {
+            return self.update(Message::RenameSubmit);
+        }
         // ↵ on an album, playlist or artist page plays it from the top.
-        if !cmd && matches!(self.route, Route::Album(_) | Route::Playlist(_) | Route::Artist(_)) && !self.list_rows().is_empty() {
+        if !cmd && matches!(self.route, Route::Album(_) | Route::Playlist(_) | Route::MyPlaylist(_) | Route::Artist(_)) && !self.list_rows().is_empty() {
             return self.update(Message::PlayRow(0));
         }
         if self.route == Route::Queue {
@@ -2981,6 +3668,9 @@ impl App {
         }
         if self.offline.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(Message::OfflineTick));
+        }
+        if self.playlist_import_running() && self.offline.is_none() {
+            subs.push(iced::time::every(Duration::from_millis(th::PLAYLIST_POLL_MS)).map(Message::PlaylistPoll));
         }
         Subscription::batch(subs)
     }
@@ -3424,8 +4114,8 @@ mod tests {
         for (q, want) in [
             ("https://music.youtube.com/browse/MPREb_abc123", Route::Album("MPREb_abc123".into())),
             ("https://music.youtube.com/channel/UCabcdefghijklmnopqrstuv", Route::Artist("UCabcdefghijklmnopqrstuv".into())),
-            ("https://music.youtube.com/playlist?list=PLx1y2&si=q", Route::Playlist("PLx1y2".into())),
             ("MPREb_abc123", Route::Album("MPREb_abc123".into())),
+            ("PLx1y2abcdefgh", Route::Playlist("PLx1y2abcdefgh".into())),
         ] {
             let (mut app, _) = test_app();
             let _ = app.update(Message::CommandPalette(true));
@@ -3433,6 +4123,12 @@ mod tests {
             let _ = app.update(Message::PaletteRun);
             assert_eq!(app.route, want, "{q}");
         }
+        // A pasted playlist link imports on ↵; its second action still opens the YouTube Music page.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::SearchInput("https://music.youtube.com/playlist?list=PLx1y2&si=q".into()));
+        let _ = app.update(Message::PaletteAction(1));
+        assert_eq!(app.route, Route::Playlist("PLx1y2".into()));
     }
 
     #[test]
@@ -3987,6 +4683,547 @@ mod tests {
         assert_eq!(fr_columns([200.0, 430.0, 190.0], 1020.0), [295.0, 430.0, 295.0]);
         // Two wide columns: the first gets what is left.
         assert_eq!(fr_columns([200.0, 430.0, 380.0], 1020.0), [210.0, 430.0, 380.0]);
+    }
+
+    fn my_row(id: &str, name: &str, state: &str, count: u32) -> MyPlaylistRow {
+        MyPlaylistRow { id: id.into(), name: name.into(), source: Some("spotify".into()), state: state.into(), count, created: None, updated: None }
+    }
+
+    fn my_list(id: &str, state: &str, n: usize, missed: usize) -> MyPlaylist {
+        MyPlaylist {
+            id: id.into(),
+            name: "Today's Top Hits".into(),
+            source: Some("spotify".into()),
+            source_url: Some("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into()),
+            state: state.into(),
+            missed: (0..missed).map(|k| format!("Song {k} — Artist")).collect(),
+            created: None,
+            updated: None,
+            items: (0..n)
+                .map(|k| tapedeck_core::MyPlaylistItem { id: k as i64 + 1, slot: k as f64 + 1.0, added: None, track: song(&format!("p{k}"), "c") })
+                .collect(),
+        }
+    }
+
+    fn started(id: &str, total: u32, truncated: bool) -> ImportStarted {
+        ImportStarted { id: id.into(), name: "Today's Top Hits".into(), source: Some("spotify".into()), state: "importing".into(), total, truncated }
+    }
+
+    /// The link `my_list` was imported from.
+    const LINK: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
+
+    /// The answer to the latest list fetch (an older fetch's answer is dropped).
+    fn lists(app: &App, r: Result<Vec<MyPlaylistRow>, String>) -> Message {
+        Message::MyPlaylistsLoaded(app.pl_sync.list.0, r)
+    }
+
+    /// The answer to the latest page fetch, for playlist `id`.
+    fn page(app: &App, id: &str, r: Result<MyPlaylist, String>) -> Message {
+        Message::MyPlaylistLoaded(id.into(), app.pl_sync.page.0, r)
+    }
+
+    /// The open playlist's songs, by video id.
+    fn open_ids(app: &App) -> Vec<String> {
+        app.list_rows().iter().filter_map(|t| t.video_id.clone()).collect()
+    }
+
+    fn named_key(k: Named, captured: bool) -> Message {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Named(k),
+                modified_key: K::Named(k),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            },
+            captured,
+        )
+    }
+
+    #[test]
+    fn pasting_each_playlist_link_offers_import_first() {
+        for (q, second) in [
+            ("https://music.youtube.com/playlist?list=PLx1y2abcdef&si=q", Some("Open")),
+            ("https://www.youtube.com/playlist?list=PLx1y2abcdef", Some("Open")),
+            ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x", Some("Download all")),
+            ("https://open.spotify.com/album/1A2GTWGtFfWp7KSQTwWOyo", Some("Download all")),
+            ("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb", None),
+            ("https://music.apple.com/gb/album/currents/1440838039", None),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::CommandPalette(true));
+            let _ = app.update(Message::SearchInput(q.into()));
+            let items = palette::items(&app);
+            let acts = palette::actions(&app, items[0]);
+            assert_eq!(acts[0].action, Action::ImportPlaylist, "{q}");
+            assert_eq!(acts[0].label, "Import as playlist", "{q}");
+            assert_eq!(acts.get(1).map(|a| a.label), second, "{q}");
+            let _ = app.view();
+            // ↵ runs the first action: the pane closes and the import starts.
+            let _ = app.update(Message::PaletteRun);
+            assert!(!app.palette.open, "{q}");
+            assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Reading the link…"), "{q}");
+        }
+        // A Spotify song link keeps Download all only; words still search.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M".into()));
+        let items = palette::items(&app);
+        assert_eq!(palette::actions(&app, items[0]).iter().map(|a| a.label).collect::<Vec<_>>(), ["Download all"]);
+        let _ = app.update(Message::SearchInput("today".into()));
+        assert!(app.palette.import.is_none());
+    }
+
+    #[test]
+    fn an_import_opens_its_playlist_and_a_bad_link_says_why() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Imported(LINK.into(), None, Ok(started("td-1", 50, true))));
+        assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
+        assert!(matches!(app.my_playlist, Load::Loading));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 0, 0))));
+        assert_eq!(app.playlist_notes(), [Note::Importing(0, Some(50)), Note::Truncated]);
+        let _ = app.view();
+        let _ = app.update(Message::Imported(LINK.into(), None, Err("Paste a YouTube Music, Spotify or Apple Music playlist link".into())));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Can't import that link: Paste a YouTube Music, Spotify or Apple Music playlist link"));
+        assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
+    }
+
+    #[test]
+    fn an_importing_playlist_polls_until_it_is_ready() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Today's Top Hits", "importing", 0), my_row("td-2", "Mine", "ready", 4)])));
+        assert!(app.playlist_import_running(), "a sidebar row is importing");
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 10, 0))));
+        assert!(app.playlist_import_running());
+        assert_eq!(app.playlist_notes(), [Note::Importing(10, None)]);
+        assert_eq!(app.my_playlists.ready().unwrap()[0].count, 10, "the sidebar count follows the page");
+        let _ = app.view();
+        // A failed poll keeps the page.
+        let _ = app.update(page(&app, "td-1", Err("server said 502".into())));
+        assert_eq!(app.list_rows().len(), 10);
+        // Done: the page and its sidebar row say ready, so the poll stops.
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "ready", 48, 2))));
+        assert!(!app.playlist_import_running());
+        assert_eq!(app.my_playlists.ready().unwrap()[0].state, "ready");
+        assert_eq!(app.playlist_notes(), [Note::Missed(2)]);
+        let closed = app.list_geometry().0;
+        let _ = app.update(Message::ToggleMissed);
+        assert_eq!(app.playlist_notes(), [Note::Missed(2), Note::MissedLine(0), Note::MissedLine(1)]);
+        assert_eq!(app.list_geometry().0, closed + 2.0 * th::NOTE_LINE, "the list starts under the open lines");
+        let _ = app.view();
+        // An answer for a page no longer shown is dropped.
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 1, 0))));
+        assert_eq!(app.my_playlist.ready().map(|p| p.state.as_str()), Some("ready"));
+    }
+
+    #[test]
+    fn a_failed_import_retries_in_place() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
+        let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
+        assert_eq!(app.playlist_notes(), [Note::Failed]);
+        let _ = app.view();
+        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
+        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
+        // Back skips the deleted playlist.
+        let _ = app.update(Message::Back);
+        assert_eq!(app.route, Route::Library);
+    }
+
+    #[test]
+    fn rows_add_to_a_playlist_or_a_new_one() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::OpenMenu(Some(Menu::Row(1))));
+        let _ = app.view();
+        let _ = app.update(Message::RowAction(1, RowAct::AddTo));
+        assert_eq!(app.menu, Some(Menu::AddTo(1)));
+        let _ = app.view();
+        let _ = app.update(Message::AddToPlaylist("td-1".into(), song("r1", "c")));
+        assert_eq!(app.menu, None);
+        let _ = app.update(Message::AddedToPlaylist("td-1".into(), "Road trip".into(), Ok(())));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Added to Road trip"));
+        // "New playlist" makes one with the song, opens it and selects the name for typing.
+        let _ = app.update(Message::PlaylistCreated(Some(song("r1", "c")), Ok(NewPlaylist { id: "td-9".into(), name: NEW_PLAYLIST.into() })));
+        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
+        assert_eq!(app.pl_edit.as_deref(), Some(NEW_PLAYLIST));
+        assert!(app.pl_focus);
+        let _ = app.update(page(&app, "td-9", Ok(MyPlaylist { name: NEW_PLAYLIST.into(), ..my_list("td-9", "ready", 1, 0) })));
+        assert!(!app.pl_focus, "the field took focus once the page drew");
+        assert_eq!(app.pl_edit.as_deref(), Some(NEW_PLAYLIST));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn a_playlist_renames_removes_shuffles_and_deletes() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Today's Top Hits", "ready", 5)])));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "ready", 5, 0))));
+        // Rename: Esc keeps the old name; ↵ saves the new one, in the sidebar too.
+        let _ = app.update(Message::RenameStart);
+        assert_eq!(app.pl_edit.as_deref(), Some("Today's Top Hits"));
+        let esc = Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Named(Named::Escape),
+                modified_key: K::Named(Named::Escape),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            },
+            true,
+        );
+        let _ = app.update(esc);
+        assert_eq!(app.pl_edit, None);
+        let _ = app.update(Message::RenameStart);
+        let _ = app.view();
+        let _ = app.update(Message::RenameInput("  Road trip ".into()));
+        let _ = app.update(Message::RenameSubmit);
+        assert_eq!(app.open_playlist().map(|p| p.name.as_str()), Some("Road trip"));
+        assert_eq!(app.my_playlists.ready().unwrap()[0].name, "Road trip");
+        // A blank name changes nothing.
+        let _ = app.update(Message::RenameStart);
+        let _ = app.update(Message::RenameInput("   ".into()));
+        let _ = app.update(Message::RenameSubmit);
+        assert_eq!(app.open_playlist().map(|p| p.name.as_str()), Some("Road trip"));
+        // Remove from the row menu.
+        let _ = app.update(Message::RowAction(1, RowAct::Remove));
+        assert_eq!(app.list_rows().iter().filter_map(|t| t.video_id.as_deref()).collect::<Vec<_>>(), ["p0", "p2", "p3", "p4"]);
+        assert_eq!(app.my_playlists.ready().unwrap()[0].count, 4);
+        // Shuffle plays every song once.
+        let _ = app.update(Message::Shuffle);
+        let mut ids: Vec<String> = app.queue.tracks().iter().filter_map(|t| t.video_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, ["p0", "p2", "p3", "p4"]);
+        assert_eq!(app.playing_from.as_deref(), Some("Road trip"));
+        // Delete asks once, then goes; Back no longer leads to it.
+        let _ = app.update(Message::DeletePlaylist);
+        assert!(app.pl_confirm);
+        let _ = app.view();
+        let _ = app.update(Message::DeletePlaylist);
+        assert!(!app.pl_confirm);
+        let _ = app.update(Message::PlaylistDeleted("td-1".into(), "Road trip".into(), Ok(())));
+        assert_eq!(app.route, Route::Library);
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Deleted Road trip"));
+        assert!(!app.history.contains(&Route::MyPlaylist("td-1".into())) && !app.forward.contains(&Route::MyPlaylist("td-1".into())));
+    }
+
+    #[test]
+    fn the_sidebar_lists_playlists_and_hides_for_agents() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "importing", 3), my_row("td-2", "Mine", "failed", 0)])));
+        assert!(app.column_playlists().is_some());
+        let _ = app.view();
+        for size in [Size::new(1440.0, 900.0), Size::new(1280.0, 720.0)] {
+            let _ = app.update(Message::Resized(size));
+            assert!(app.column_lists_max() >= th::SIDE_HEAD + 2.0 * th::SIDE_ROW, "{size:?}");
+            let _ = app.view();
+        }
+        // Typing a playlist's name in the pane offers it.
+        let _ = app.update(Message::SearchInput("road".into()));
+        assert_eq!(palette::items(&app).first(), Some(&PItem::MyList(0)));
+        // An agent token gets 403: no section, no "Add to playlist".
+        let (mut agent, _) = test_app();
+        let _ = agent.update(lists(&agent, Err("server said 403".into())));
+        assert!(agent.column_playlists().is_none());
+        let _ = agent.view();
+    }
+
+    fn toast_is(app: &App, s: &str) -> bool {
+        app.toast.as_ref().is_some_and(|(_, t, _)| t == s)
+    }
+
+    /// Review finding 1: one ↵ on a pasted link is one import.
+    #[test]
+    fn a_pasted_link_imports_once() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::SearchInput(LINK.into()));
+        let _ = app.update(Message::PaletteRun);
+        assert!(!app.palette.open);
+        assert!(app.pl_busy.contains(LINK));
+        let seq = app.toast_seq;
+        // The pane fades out for 100 ms: ↵ again, or a click on its action, does nothing.
+        assert_eq!(app.update(Message::PaletteRun).units(), 0);
+        assert_eq!(app.update(Message::PaletteAction(0)).units(), 0);
+        assert_eq!(app.toast_seq, seq);
+        // The link is used up: the pane reopens empty.
+        assert!(app.search_q.is_empty() && app.palette.import.is_none());
+        let _ = app.update(Message::CommandPalette(true));
+        assert!(!palette::items(&app).iter().any(|i| matches!(i, PItem::SpotifyList | PItem::AppleLink | PItem::Link)));
+        let _ = app.update(Message::CommandPalette(false));
+        // The same link from anywhere else waits for the first answer.
+        assert_eq!(app.update(Message::ImportLink(LINK.into(), None)).units(), 0);
+        assert_eq!(app.toast_seq, seq);
+        let _ = app.update(Message::Imported(LINK.into(), None, Err("server said 500".into())));
+        assert!(app.pl_busy.is_empty());
+        assert!(app.update(Message::ImportLink(LINK.into(), None)).units() > 0);
+    }
+
+    /// Review findings 1 and 5: Retry is busy while it runs, and the old playlist goes before the list reloads.
+    #[test]
+    fn retry_is_busy_and_deletes_the_old_playlist_first() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
+        let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
+        let p = app.open_playlist().unwrap().clone();
+        let retry = app.retry(&p).expect("Retry is live");
+        let _ = app.update(retry);
+        assert!(app.retry(&p).is_none(), "pressed once: shown busy");
+        let _ = app.view();
+        assert_eq!(app.update(Message::ImportLink(LINK.into(), Some("td-old".into()))).units(), 0);
+        let list = app.pl_sync.list.0;
+        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
+        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
+        assert_eq!(app.pl_sync.list.0, list, "the list waits until the old playlist is deleted");
+        let _ = app.update(Message::OldDeleted("td-old".into(), Err("server said 500".into())));
+        assert!(toast_is(&app, "The stopped import is still in your playlists: server said 500"));
+        assert_eq!(app.pl_sync.list.0, list + 1);
+        assert!(app.pl_busy.is_empty());
+        // A Retry whose import is refused frees the button.
+        let _ = app.update(Message::ImportLink(LINK.into(), Some("td-x".into())));
+        let _ = app.update(Message::Imported(LINK.into(), Some("td-x".into()), Err("server said 400".into())));
+        assert!(app.pl_busy.is_empty());
+    }
+
+    fn importing_page(app: &mut App) {
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(lists(app, Ok(vec![my_row("td-1", "Today's Top Hits", "importing", 0)])));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(app, "td-1", Ok(my_list("td-1", "importing", 2, 0))));
+    }
+
+    /// Review finding 2: polls don't stack, back off after errors, and stop on 404, 401 and no answer.
+    #[test]
+    fn polling_stops_when_it_should() {
+        let (mut app, _) = test_app();
+        importing_page(&mut app);
+        let now = Instant::now();
+        assert!(app.update(Message::PlaylistPoll(now)).units() > 0);
+        assert_eq!(app.update(Message::PlaylistPoll(now)).units(), 0, "both fetches still out");
+        // Server errors keep the page and back off.
+        let _ = app.update(page(&app, "td-1", Err("server said 502".into())));
+        let _ = app.update(lists(&app, Err("server said 502".into())));
+        assert_eq!(app.list_rows().len(), 2);
+        assert_eq!(app.update(Message::PlaylistPoll(now + Duration::from_secs(1))).units(), 0);
+        assert!(app.update(Message::PlaylistPoll(now + Duration::from_secs(60))).units() > 0);
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 3, 0))));
+        assert_eq!(app.pl_sync.fails, 0);
+
+        // Deleted elsewhere: the page closes and nothing polls it.
+        let _ = app.update(page(&app, "td-1", Err("not found".into())));
+        assert_eq!(app.route, Route::Library);
+        assert!(toast_is(&app, "That playlist no longer exists"));
+        assert!(!app.history.contains(&Route::MyPlaylist("td-1".into())));
+        let _ = app.update(lists(&app, Ok(Vec::new())));
+        assert!(!app.playlist_import_running());
+
+        // No answer: offline (the poll subscription stops; a stray tick starts nothing).
+        let (mut app, _) = test_app();
+        importing_page(&mut app);
+        let _ = app.update(lists(&app, Err("network: connection refused".into())));
+        assert!(app.offline.is_some());
+        assert!(app.my_playlists.ready().is_some(), "the list shown stays");
+        assert_eq!(app.update(Message::PlaylistPoll(now + Duration::from_secs(60))).units(), 0);
+
+        // Signed out on the server: back to sign in, from the list or the page.
+        for list in [true, false] {
+            let (mut app, _) = test_app();
+            importing_page(&mut app);
+            let e = "signed out (401)".to_owned();
+            let m = if list { lists(&app, Err(e)) } else { page(&app, "td-1", Err(e)) };
+            let _ = app.update(m);
+            assert_eq!(app.route, Route::Login, "list: {list}");
+        }
+    }
+
+    /// Review finding 3: deleting playlist A keeps playlist B on screen.
+    #[test]
+    fn deleting_another_playlist_keeps_the_open_one() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-a", "A", "ready", 1), my_row("td-b", "B", "ready", 3)])));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-b".into())));
+        let _ = app.update(page(&app, "td-b", Ok(my_list("td-b", "ready", 3, 0))));
+        let _ = app.update(Message::PlaylistDeleted("td-a".into(), "A".into(), Ok(())));
+        assert_eq!(app.route, Route::MyPlaylist("td-b".into()));
+        assert_eq!(app.open_playlist().map(|p| p.id.as_str()), Some("td-b"));
+        assert_eq!(app.list_rows().len(), 3);
+    }
+
+    /// Review finding 4: answers to older fetches never undo a newer state.
+    #[test]
+    fn old_answers_never_undo_newer_state() {
+        let (mut app, _) = test_app();
+        importing_page(&mut app);
+        let _ = app.update(Message::PlaylistPoll(Instant::now()));
+        let (old_page, old_list) = (app.pl_sync.page.0, app.pl_sync.list.0);
+        // The user renames while that poll is out; ticks start nothing until the server answers.
+        let _ = app.update(Message::RenameStart);
+        let _ = app.update(Message::RenameInput("Road trip".into()));
+        let _ = app.update(Message::RenameSubmit);
+        assert_eq!(app.update(Message::PlaylistPoll(Instant::now())).units(), 0);
+        let _ = app.update(Message::MyPlaylistLoaded("td-1".into(), old_page, Ok(my_list("td-1", "importing", 2, 0))));
+        let _ = app.update(Message::MyPlaylistsLoaded(old_list, Ok(vec![my_row("td-1", "Today's Top Hits", "importing", 2)])));
+        assert_eq!(app.open_playlist().map(|p| p.name.as_str()), Some("Road trip"));
+        assert_eq!(app.my_playlists.ready().unwrap()[0].name, "Road trip");
+        // The rename lands; the reload after it says ready. An older "importing" arriving late is dropped.
+        let _ = app.update(Message::Renamed(Ok(())));
+        let newer = app.pl_sync.page.0;
+        let _ = app.update(Message::MyPlaylistLoaded("td-1".into(), newer, Ok(MyPlaylist { name: "Road trip".into(), ..my_list("td-1", "ready", 4, 0) })));
+        let _ = app.update(Message::MyPlaylistLoaded("td-1".into(), newer - 1, Ok(my_list("td-1", "importing", 2, 0))));
+        assert_eq!(app.open_playlist().map(|p| p.state.as_str()), Some("ready"));
+        // A list fetched before a delete can't bring the deleted playlist back.
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "B", "ready", 0)])));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-2".into())));
+        let _ = app.update(page(&app, "td-2", Ok(my_list("td-2", "ready", 0, 0))));
+        let _ = app.update(Message::PlaylistPoll(Instant::now()));
+        let before_delete = app.pl_sync.list.0;
+        let _ = app.update(Message::DeletePlaylist);
+        let _ = app.update(Message::DeletePlaylist);
+        let _ = app.update(Message::PlaylistDeleted("td-2".into(), "B".into(), Ok(())));
+        let _ = app.update(Message::MyPlaylistsLoaded(before_delete, Ok(vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "B", "ready", 0)])));
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
+        assert_eq!(app.my_playlists.ready().unwrap().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["td-1"]);
+    }
+
+    /// Review finding 4: Remove names the playlist item, not a position.
+    #[test]
+    fn remove_takes_out_the_song_by_its_id() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "ready", 5, 0))));
+        // Item 3 is the third song (p2).
+        let _ = app.update(Message::RemoveFromPlaylist(3));
+        assert_eq!(open_ids(&app), ["p0", "p1", "p3", "p4"]);
+        // A second remove of the same item (a double click) takes nothing else.
+        let _ = app.update(Message::RemoveFromPlaylist(3));
+        assert_eq!(open_ids(&app), ["p0", "p1", "p3", "p4"]);
+        // The row menu sends the clicked row's item.
+        let _ = app.update(Message::RowAction(2, RowAct::Remove));
+        assert_eq!(open_ids(&app), ["p0", "p1", "p4"]);
+    }
+
+    /// Review finding 5: failures are said out loud, and undoing them reloads only what's needed.
+    #[test]
+    fn playlist_failures_are_reported_and_undone() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), Some("server said 500".into())));
+        assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
+        assert!(toast_is(&app, "Made the playlist, but the song wasn't added: server said 500"));
+        // A rename or remove that fails after the user moved on: the list reloads, the page shown stays.
+        for remove in [false, true] {
+            let (mut app, _) = test_app();
+            let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Today's Top Hits", "ready", 3)])));
+            let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+            let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "ready", 3, 0))));
+            if remove {
+                let _ = app.update(Message::RemoveFromPlaylist(1));
+            } else {
+                let _ = app.update(Message::RenameStart);
+                let _ = app.update(Message::RenameInput("Road trip".into()));
+                let _ = app.update(Message::RenameSubmit);
+            }
+            let _ = app.update(Message::Go(Route::Library));
+            let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r0", "c")])));
+            let list = app.pl_sync.list.0;
+            app.list_view.0 = 120.0;
+            let r = Err("server said 500".into());
+            let _ = app.update(if remove { Message::RemovedFromPlaylist(r) } else { Message::Renamed(r) });
+            // Entering a page scrolls it to the top: the Library the user moved to is left alone.
+            assert_eq!(app.list_view.0, 120.0, "Library is not re-entered (remove: {remove})");
+            assert!(matches!(app.library, Load::Ready(_)), "Library is not reloaded (remove: {remove})");
+            assert_eq!(app.route, Route::Library);
+            assert!(app.pl_sync.list.0 > list && PlSync::busy(app.pl_sync.list), "the list reloads (remove: {remove})");
+            assert!(toast_is(&app, if remove { "Not removed: server said 500" } else { "Not renamed: server said 500" }));
+            assert_eq!(app.pl_sync.edits, 0);
+        }
+    }
+
+    /// Review finding 6: no answer at startup doesn't hide playlists; they load once the server is back.
+    #[test]
+    fn a_startup_network_failure_keeps_playlists() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Err("network: connection refused".into())));
+        assert!(app.offline.is_some());
+        assert!(!app.playlists_forbidden(), "Add to playlist stays");
+        assert!(app.column_playlists().is_some());
+        let _ = app.view();
+        let list = app.pl_sync.list.0;
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert_eq!(app.pl_sync.list.0, list + 1, "the list reloads with the server");
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
+        assert_eq!(app.my_playlists.ready().map(Vec::len), Some(1));
+    }
+
+    /// Review finding 7: the small ones.
+    #[test]
+    fn playlist_keys_and_small_fixes() {
+        let (mut app, _) = test_app();
+        // Offline: Import from a link neither opens the pane nor reads the clipboard.
+        let _ = app.update(lists(&app, Err("network: connection refused".into())));
+        assert_eq!(app.update(Message::ImportPrompt).units(), 0);
+        assert!(!app.palette.open);
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert!(app.update(Message::ImportPrompt).units() > 0);
+        let _ = app.update(Message::CommandPalette(false));
+
+        // Renaming: ↵ saves (even with the field unfocused) and doesn't play; Play hides its ↵ meanwhile.
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "ready", 3, 0))));
+        assert!(app.play_has_return());
+        let _ = app.update(Message::RenameStart);
+        assert!(!app.play_has_return());
+        let _ = app.update(Message::RenameInput("Road trip".into()));
+        let _ = app.update(named_key(Named::Enter, false));
+        assert_eq!(app.pl_edit, None);
+        assert_eq!(app.open_playlist().map(|p| p.name.as_str()), Some("Road trip"));
+        assert!(app.queue.tracks().is_empty(), "↵ saved, it didn't play");
+        // Esc takes back a Delete that asked once.
+        let _ = app.update(Message::DeletePlaylist);
+        assert!(app.pl_confirm);
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.pl_confirm);
+
+        // A new playlist's name takes focus only on its own page, and not after signing out.
+        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        assert!(app.pl_focus);
+        let _ = app.update(Message::Go(Route::Library));
+        assert!(!app.pl_focus);
+        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::SignOut);
+        assert!(!app.pl_focus);
+
+        // A pasted YouTube playlist link's row says what ↵ does.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::SearchInput("https://music.youtube.com/playlist?list=PLx1y2abcdef".into()));
+        assert_eq!(palette::link_title(&app).as_deref(), Some("Import as playlist"));
+        let _ = app.view();
+        let _ = app.update(Message::SearchInput("https://music.youtube.com/browse/MPREb_abc123".into()));
+        assert_eq!(palette::link_title(&app).as_deref(), Some("Open album"));
+    }
+
+    #[test]
+    fn shuffle_keeps_every_song() {
+        let rows: Vec<Track> = (0..20).map(|i| song(&format!("s{i}"), "c")).collect();
+        let out = shuffled(&rows, 12345);
+        assert_ne!(out, rows, "a 20-song shuffle with this seed moves something");
+        let mut a: Vec<_> = out.iter().map(|t| t.title.clone()).collect();
+        let mut b: Vec<_> = rows.iter().map(|t| t.title.clone()).collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert!(shuffled(&[], 1).is_empty());
     }
 
     #[test]

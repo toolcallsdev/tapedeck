@@ -443,3 +443,82 @@ pub struct PrivateRule {
     #[serde(default)]
     pub created: Option<serde_json::Value>,
 }
+
+/// `GET /api/my/playlists` row: one of the signed-in person's own playlists.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MyPlaylistRow {
+    pub id: String,
+    pub name: String,
+    /// `None` (made here), "youtube", "spotify" or "apple".
+    #[serde(default)]
+    pub source: Option<String>,
+    /// "ready", "importing" or "failed".
+    pub state: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub created: Option<f64>,
+    #[serde(default)]
+    pub updated: Option<f64>,
+}
+
+/// One song in a playlist; `id` is what `DELETE /api/playlists/{pid}/items/{id}` takes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MyPlaylistItem {
+    pub id: i64,
+    pub slot: f64,
+    #[serde(default)]
+    pub added: Option<f64>,
+    pub track: Track,
+}
+
+/// `GET /api/my/playlists/{pid}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MyPlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The link it was imported from (Retry imports it again).
+    #[serde(default)]
+    pub source_url: Option<String>,
+    pub state: String,
+    /// "Title — Artist" of songs the import found no YouTube Music match for.
+    #[serde(default)]
+    pub missed: Vec<String>,
+    #[serde(default)]
+    pub created: Option<f64>,
+    #[serde(default)]
+    pub updated: Option<f64>,
+    #[serde(default)]
+    pub items: Vec<MyPlaylistItem>,
+}
+
+/// `POST /api/my/playlists` answer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewPlaylist {
+    pub id: String,
+    pub name: String,
+}
+
+/// `POST /api/my/playlists/import` answer: the playlist exists; its songs fill in over a few seconds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ImportStarted {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub state: String,
+    /// Songs the link listed (the page shows "n of total" while matching).
+    #[serde(default)]
+    pub total: u32,
+    /// Spotify shows only the first 100 songs to apps without an account.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `POST /api/playlists/{pid}/items` answer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewItem {
+    pub id: i64,
+}

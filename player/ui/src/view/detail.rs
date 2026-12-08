@@ -43,10 +43,23 @@ impl App {
         buttons: Vec<El<'a>>,
         block: f32,
     ) -> El<'a> {
+        self.hero_with(art, label, w::t(title, th::HERO, th::TEXT).into(), meta, buttons, block)
+    }
+
+    /// [`App::hero`] with any title element (a playlist's name field while renaming).
+    pub(crate) fn hero_with<'a>(
+        &'a self,
+        art: El<'a>,
+        label: &'a str,
+        title: El<'a>,
+        meta: Option<String>,
+        buttons: Vec<El<'a>>,
+        block: f32,
+    ) -> El<'a> {
         let mut text = column![
             w::t(label, th::LABEL, th::TEXT_2),
             Space::new().height(th::HERO_TOP),
-            w::t(title, th::HERO, th::TEXT),
+            title,
             Space::new().height(th::HERO_TITLE_GAP),
         ]
         .width(Length::Fill);
@@ -68,7 +81,7 @@ impl App {
     }
 
     /// What a detail page shows while it loads or after it failed (`None` once it has data).
-    fn detail_state<'a, T>(&'a self, l: &'a Load<T>, retry: Message) -> Option<El<'a>> {
+    pub(crate) fn detail_state<'a, T>(&'a self, l: &'a Load<T>, retry: Message) -> Option<El<'a>> {
         match l {
             Load::Ready(_) => None,
             Load::Failed(e) => Some(self.failure(e, retry)),
@@ -83,7 +96,7 @@ impl App {
         }
     }
 
-    fn detail_page<'a>(&'a self, body: El<'a>) -> El<'a> {
+    pub(crate) fn detail_page<'a>(&'a self, body: El<'a>) -> El<'a> {
         container(body).padding(Padding { top: th::LIST_TOP, left: th::PANEL_INSET_L - th::S8, ..Padding::ZERO }).into()
     }
 

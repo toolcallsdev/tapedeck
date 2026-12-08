@@ -7,9 +7,10 @@
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
 //!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
-//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|myplaylist:<id>|login
 //!   TAPEDECK_IMPORT=<path>          on the Bring your library page, import this export zip, folder or file
 //!   TAPEDECK_PLAY=<video_id>        start playing this song first
+//!   TAPEDECK_IMPORT_LINK=<link>     import this playlist link as the pane's "Import as playlist" does (opens its page)
 //!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
 //!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
 //!   TAPEDECK_QUEUE_SHELF=<id>:<n>   once audio plays, add the first n songs of feed shelf <id> to the queue
@@ -294,6 +295,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "album" => Route::Album(arg.into()),
         "artist" => Route::Artist(arg.into()),
         "playlist" => Route::Playlist(arg.into()),
+        "myplaylist" => Route::MyPlaylist(arg.into()),
         _ => return None,
     })
 }
@@ -365,6 +367,9 @@ fn boot() -> (Desktop, Task<Msg>) {
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     }) {
         tasks.push(app.update(Message::Focus(Some((si, ii)))).map(Msg::App));
+    }
+    if let Some(link) = env("TAPEDECK_IMPORT_LINK") {
+        tasks.push(app.update(Message::ImportLink(link, None)).map(Msg::App));
     }
     if env("TAPEDECK_HIDE_COLUMN").is_some() {
         tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
@@ -800,6 +805,7 @@ mod tests {
             ("privacy", Route::Privacy),
             ("system", Route::System),
             ("album:MPREb_x", Route::Album("MPREb_x".into())),
+            ("myplaylist:td-31baa18e9403", Route::MyPlaylist("td-31baa18e9403".into())),
         ] {
             assert_eq!(route_from_env(v), Some(want), "{v}");
         }

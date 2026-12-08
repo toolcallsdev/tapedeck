@@ -103,6 +103,10 @@ pub enum PItem {
     /// The pasted Spotify list itself, and its tracks.
     SpotifyList,
     SpotifyTrack(usize),
+    /// A pasted Apple Music playlist or album link (`App::palette.import`).
+    AppleLink,
+    /// One of Tapedeck's own playlists whose name matches the query (index into `App::my_playlists`).
+    MyList(usize),
 }
 
 impl PItem {
@@ -139,6 +143,8 @@ impl PItem {
             PItem::Link => "YouTube Music",
             PItem::Import => "Import",
             PItem::SpotifyList | PItem::SpotifyTrack(_) => "Spotify",
+            PItem::AppleLink => "Apple Music",
+            PItem::MyList(_) => "Playlists",
         }
     }
 }
@@ -160,6 +166,10 @@ pub fn items(app: &App) -> Vec<PItem> {
         }
         return out;
     }
+    if matches!(app.palette.import, Some((Source::Apple, _))) {
+        out.push(PItem::AppleLink);
+        return out;
+    }
     if app.palette.link.is_some() {
         out.push(PItem::Link);
         // A full link is only that; a bare id may also be a search word, so results follow.
@@ -176,6 +186,9 @@ pub fn items(app: &App) -> Vec<PItem> {
         out.extend([Nav::Discover, Nav::Library, Nav::Likes, Nav::Queue].map(PItem::Nav));
         out.push(PItem::Import);
         return out;
+    }
+    if app.palette.filter == Filter::All {
+        out.extend(my_lists(app).into_iter().map(PItem::MyList));
     }
     if let Some(s) = app.search.ready() {
         let f = app.palette.filter;
@@ -216,6 +229,8 @@ pub enum Action {
     DownloadAll,
     /// Copy a link friends can open without Tapedeck.
     CopyLink,
+    /// Make a Tapedeck playlist from the pasted link (`App::palette.import`).
+    ImportPlaylist,
 }
 
 pub struct ActionRow {
@@ -273,16 +288,98 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         ],
         PItem::Nav(n) => vec![ActionRow { glyph: n.glyph(), label: "Open", caps: RET, action: Action::Go(n.route()) }],
         PItem::ShowAll => vec![row(icon::SEARCH, "Show all results", RET, Action::Go(Route::Search))],
-        PItem::Link => match &app.palette.link {
-            Some(YtLink::Song(_)) => vec![row(icon::PLAY, "Play", RET, Action::PlayLink)],
-            Some(l) => l.route().map(|r| vec![ActionRow { glyph: l.glyph(), label: "Open", caps: RET, action: Action::Go(r) }]).unwrap_or_default(),
+        PItem::Link => {
+            let mut v = Vec::new();
+            if app.palette.import.is_some() {
+                v.push(row(icon::PLAYLIST, IMPORT, RET, Action::ImportPlaylist));
+            }
+            let caps: &'static [Cap] = if v.is_empty() { RET } else { &[] };
+            match &app.palette.link {
+                Some(YtLink::Song(_)) => v.push(row(icon::PLAY, "Play", RET, Action::PlayLink)),
+                Some(l) => v.extend(l.route().map(|r| ActionRow { glyph: l.glyph(), label: "Open", caps, action: Action::Go(r) })),
+                None => {}
+            }
+            v
+        }
+        PItem::Import => vec![row(icon::LINK, "Paste a playlist link", &[Cap::Cmd, Cap::K("V")], Action::Paste)],
+        PItem::SpotifyList | PItem::SpotifyTrack(_) => {
+            let mut v = Vec::new();
+            if app.palette.import.is_some() {
+                v.push(row(icon::PLAYLIST, IMPORT, RET, Action::ImportPlaylist));
+            }
+            let caps: &'static [Cap] = if v.is_empty() { RET } else { &[] };
+            v.push(row(icon::DOWNLOAD, "Download all", caps, Action::DownloadAll));
+            v
+        }
+        PItem::AppleLink => vec![row(icon::PLAYLIST, IMPORT, RET, Action::ImportPlaylist)],
+        PItem::MyList(i) => match app.my_playlists.ready().and_then(|l| l.get(i)) {
+            Some(p) => vec![row(icon::PLAYLIST, "Open playlist", RET, Action::Go(Route::MyPlaylist(p.id.clone())))],
             None => Vec::new(),
         },
-        PItem::Import => vec![row(icon::SPOTIFY, "Paste a Spotify link", &[Cap::Cmd, Cap::K("V")], Action::Paste)],
-        PItem::SpotifyList | PItem::SpotifyTrack(_) => {
-            vec![row(icon::DOWNLOAD, "Download all", RET, Action::DownloadAll)]
-        }
     }
+}
+
+const IMPORT: &str = "Import as playlist";
+
+/// The YouTube Music link row's title: what ↵ does with it (import a playlist link, else open the page).
+pub fn link_title(app: &App) -> Option<String> {
+    let l = app.palette.link.as_ref()?;
+    Some(if app.palette.import.is_some() { IMPORT.to_owned() } else { format!("Open {}", l.label().to_lowercase()) })
+}
+
+/// Own playlists whose name contains the query (any case), at most three.
+pub fn my_lists(app: &App) -> Vec<usize> {
+    let q = app.search_q.trim().to_lowercase();
+    if q.is_empty() || app.palette.link.is_some() || app.palette.import.is_some() {
+        return Vec::new();
+    }
+    let Some(l) = app.my_playlists.ready() else { return Vec::new() };
+    l.iter().enumerate().filter(|(_, p)| p.name.to_lowercase().contains(&q)).map(|(i, _)| i).take(3).collect()
+}
+
+/// Where an importable link points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    YouTube,
+    Spotify,
+    Apple,
+}
+
+/// A link `POST /api/my/playlists/import` reads, as the server's `importer.classify` does: a YouTube Music or
+/// YouTube playlist (`/playlist?list=`), a Spotify playlist or album, or an Apple Music playlist or album.
+pub fn import_link(q: &str) -> Option<(Source, String)> {
+    let q = q.trim();
+    if q.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some((pre, rest)) = q.split_once("youtube.com/playlist?")
+        && pre.starts_with("https://")
+        && ["", "music.", "www.", "m."].iter().any(|h| pre == format!("https://{h}"))
+        // The id ends at `#`, `&` or `/`, as `youtube_link` reads it: `list=` or `list=#x` has none.
+        && rest.split('&').any(|p| p.strip_prefix("list=").is_some_and(|v| v.split(['?', '#', '/']).next().unwrap_or("").len() >= 2))
+    {
+        return Some((Source::YouTube, q.to_owned()));
+    }
+    let spotify = q
+        .split_once("open.spotify.com/")
+        .map(|(_, r)| r.strip_prefix("intl-").map_or(r, |r| r.split_once('/').map_or("", |(_, r)| r)))
+        .or_else(|| q.strip_prefix("spotify:"));
+    if let Some(r) = spotify {
+        let (kind, id) = r.split_once(['/', ':'])?;
+        let id = id.split(['?', '#', '/']).next().unwrap_or("");
+        let ok = matches!(kind, "playlist" | "album") && id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric());
+        return ok.then(|| (Source::Spotify, q.to_owned()));
+    }
+    let rest = q.strip_prefix("https://music.apple.com/").or_else(|| q.strip_prefix("https://embed.music.apple.com/"))?;
+    let mut seg = rest.split('/');
+    let (cc, kind, slug, id) = (seg.next()?, seg.next()?, seg.next()?, seg.next()?);
+    let id = id.split(['?', '#']).next().unwrap_or("");
+    let ok = cc.len() == 2
+        && cc.chars().all(|c| c.is_ascii_lowercase())
+        && matches!(kind, "playlist" | "album")
+        && !slug.is_empty()
+        && !id.is_empty();
+    ok.then(|| (Source::Apple, q.to_owned()))
 }
 
 /// A pasted Spotify link (`open.spotify.com/...` or `spotify:...`), trimmed.
@@ -426,6 +523,39 @@ mod tests {
         assert_eq!(youtube_link("beyonceeeee"), None);
         assert_eq!(youtube_link("https://open.spotify.com/track/1"), None);
         assert_eq!(youtube_link("https://music.youtube.com/"), None);
+    }
+
+    #[test]
+    fn importable_links_match_the_server() {
+        let src = |q: &str| import_link(q).map(|(s, _)| s);
+        assert_eq!(src("https://music.youtube.com/playlist?list=PLx1y2&si=q"), Some(Source::YouTube));
+        assert_eq!(src("https://www.youtube.com/playlist?list=PLabc"), Some(Source::YouTube));
+        assert_eq!(src("https://youtube.com/playlist?list=PLabc"), Some(Source::YouTube));
+        assert_eq!(src(" https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x "), Some(Source::Spotify));
+        assert_eq!(src("https://open.spotify.com/intl-de/album/1A2GTWGtFfWp7KSQTwWOyo"), Some(Source::Spotify));
+        assert_eq!(src("spotify:album:1A2GTWGtFfWp7KSQTwWOyo"), Some(Source::Spotify));
+        assert_eq!(src("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/gb/album/currents/1440838039?i=1"), Some(Source::Apple));
+        // Songs, other pages and words are not playlists.
+        assert_eq!(src("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"), None);
+        assert_eq!(src("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"), None);
+        assert_eq!(src("https://music.apple.com/us/artist/tame-impala/462715"), None);
+        assert_eq!(src("today's hits"), None);
+    }
+
+    #[test]
+    fn an_empty_or_fragment_list_is_not_importable() {
+        // Same reading as `youtube_link`: no list id, no import.
+        for q in [
+            "https://music.youtube.com/playlist?list=",
+            "https://music.youtube.com/playlist?list=&si=q",
+            "https://music.youtube.com/playlist?list=#PLabcdef",
+            "https://www.youtube.com/playlist?list=#",
+        ] {
+            assert_eq!(import_link(q), None, "{q}");
+            assert_eq!(youtube_link(q), None, "{q}");
+        }
+        assert_eq!(import_link("https://music.youtube.com/playlist?list=PLabc#t=1").map(|(s, _)| s), Some(Source::YouTube));
     }
 
     #[test]

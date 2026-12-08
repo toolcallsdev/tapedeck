@@ -114,6 +114,7 @@ pub const SANS: Font = Font::with_name("Geist");
 pub const SANS_MEDIUM: Font = Font { weight: Weight::Medium, ..SANS };
 pub const SANS_SEMIBOLD: Font = Font { weight: Weight::Semibold, ..SANS };
 pub const MONO: Font = Font::with_name("Geist Mono");
+pub const MONO_MEDIUM: Font = Font { weight: Weight::Medium, ..MONO };
 pub const ICONS: Font = Font::with_name("Phosphor");
 pub const ICONS_FILL: Font = Font::with_name("Phosphor-Fill");
 
@@ -183,6 +184,8 @@ pub const LYRIC_390: Type = ty(20.0, 25.0, SANS_SEMIBOLD);
 pub const NP_SUB_390: Type = ty(15.0, 21.0, SANS);
 /// Mono addresses and commands in body text (13 to 13.5 px).
 pub const MONO_BODY: Type = ty(13.0, 18.0, MONO);
+/// Small regular text: the "2 of 6" next to the onboarding dots.
+pub const CAPTION: Type = ty(12.0, 17.0, SANS);
 
 // ---------------------------------------------------------------- spacing, radii, sizes
 
@@ -575,6 +578,95 @@ pub const LYRIC_NEXT_390: Color = text_a(0.4);
 /// Capsule progress rail (`rgba(255,255,255,.14)`).
 pub const RAIL_390: Color = white(0.14);
 
+// Onboarding (mockups-2026-12-07: direction-1 two-pane for steps 2-6, direction-2 cover wall for step 1).
+/// The onboarding window, and the left pane of a two-pane step with its side padding.
+pub const ONBOARD_W: f32 = 980.0;
+pub const ONBOARD_H: f32 = 660.0;
+pub const ONBOARD_LEFT_W: f32 = 500.0;
+pub const ONBOARD_PAD_X: f32 = 56.0;
+/// Back / Skip row: its top and height.
+pub const ONBOARD_BAR_TOP: f32 = 48.0;
+pub const ONBOARD_BAR_H: f32 = 20.0;
+/// The large white Continue button (40 high, 18 side padding).
+pub const BUTTON_LG_H: f32 = 40.0;
+pub const PILL_PAD_LG: f32 = 18.0;
+/// Progress capsules: a dot, the current one's width, gaps, and the strip under Continue.
+pub const DOT: f32 = 10.0;
+pub const DOT_CURRENT_W: f32 = 28.0;
+pub const DOT_GAP: f32 = 8.0;
+pub const DOTS_PAD_Y: f32 = 20.0;
+/// Welcome (direction-2): the cover wall's tiles, gap and origin, the copy block, and the step capsule.
+pub const WALL_TILE: f32 = 150.0;
+pub const WALL_GAP: f32 = 10.0;
+pub const WALL_X: f32 = 420.0;
+pub const WALL_Y: f32 = -46.0;
+pub const WELCOME_LOGO_TOP: f32 = 64.0;
+pub const WELCOME_COPY_TOP: f32 = 176.0;
+pub const WELCOME_COPY_W: f32 = 470.0;
+pub const WELCOME_SUB_W: f32 = 340.0;
+pub const WELCOME_FACT_H: f32 = 30.0;
+pub const STEP_CAPSULE_W: f32 = 660.0;
+pub const STEP_DOT: f32 = 8.0;
+pub const STEP_DOT_CURRENT_W: f32 = 22.0;
+pub const STEP_DOT_GAP: f32 = 6.0;
+pub const STEP_BUTTON_H: f32 = 38.0;
+/// The welcome's left-to-right fade over the wall, and the fade above the capsule.
+pub const WALL_FADE: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.96), (0.58, 0.55), (1.0, 0.12)];
+pub const WALL_FADE_BOTTOM: f32 = 0.85;
+/// Account: the avatar circle (and its letter), the devices card.
+pub const AVATAR_XL: f32 = 112.0;
+pub const AVATAR_XL_T: Type = ty(48.0, 48.0, SANS_SEMIBOLD);
+pub const ACCOUNT_CARD_W: f32 = 340.0;
+/// Account: the server progress line's rail.
+pub const RAIL_THIN: f32 = 2.0;
+/// Taste: one artist tile, its photo, the rings round a picked one, the check badge, grid gaps and columns.
+pub const PICK_TILE_W: f32 = 104.0;
+pub const PICK_PHOTO: f32 = 84.0;
+pub const PICK_RING: f32 = 2.0;
+pub const PICK_HALO: f32 = 5.0;
+pub const PICK_CHECK: f32 = 22.0;
+pub const PICK_COL_GAP: f32 = 8.0;
+pub const PICK_ROW_GAP: f32 = 22.0;
+pub const PICK_COLS: usize = 4;
+pub const PICK_ROWS: usize = 3;
+/// An unpicked tile while others are picked.
+pub const PICK_DIM: f32 = 0.78;
+/// Accent at 18% (the halo round a picked artist) and 13% (accent chips).
+pub const ACCENT_HALO: Color = Color::from_rgba8(0x5F, 0xD4, 0xA8, 0.18);
+pub const ACCENT_CHIP: Color = Color::from_rgba8(0x5F, 0xD4, 0xA8, 0.13);
+/// Ring round the check badge (the right pane's colour under it).
+pub const CHECK_RING: Color = hex(0x121718);
+/// Playlists: the preview card, its cover, rows.
+pub const IMPORT_CARD_W: f32 = 400.0;
+pub const IMPORT_ROW: f32 = 46.0;
+pub const IMPORT_ROWS: usize = 6;
+/// Phone: the white QR box, the code inside it, and the numbered step boxes.
+pub const QR_BOX: f32 = 252.0;
+pub const QR_CODE: f32 = 208.0;
+pub const STEP_NUM: f32 = 24.0;
+pub const R_STEP_NUM: f32 = 7.0;
+pub const STEP_NUM_T: Type = ty(12.0, 17.0, SANS_SEMIBOLD);
+/// Done: content width, top space, cover size, tip cards.
+pub const DONE_W: f32 = 772.0;
+pub const DONE_TOP: f32 = 84.0;
+pub const DONE_COVER: f32 = 140.0;
+pub const DONE_COVERS: usize = 5;
+pub const R_TIP: f32 = 12.0;
+pub const OPEN_W: f32 = 220.0;
+/// Profile: avatar, stat number type, top artist photo, playlist cover, column gap.
+pub const AVATAR_LG: f32 = 96.0;
+pub const AVATAR_LG_T: Type = ty(40.0, 40.0, SANS_SEMIBOLD);
+/// Account button with the person's initial.
+pub const AVATAR_T: Type = ty(13.0, 13.0, SANS_SEMIBOLD);
+pub const STAT_T: Type = ty(26.0, 31.0, MONO_MEDIUM);
+pub const STAT_PAD_X: f32 = 20.0;
+pub const PROFILE_ARTIST: f32 = 88.0;
+pub const PROFILE_PLAYLIST: f32 = 117.0;
+pub const PROFILE_COL_GAP: f32 = 40.0;
+pub const PROFILE_HEAD_GAP: f32 = 22.0;
+pub const PROFILE_PLAYS_W: f32 = 60.0;
+pub const NAME_FIELD_W: f32 = 260.0;
+
 // ---------------------------------------------------------------- borders and shadows
 
 pub fn border(color: Color, radius: f32) -> Border {
@@ -709,6 +801,15 @@ pub mod icon {
     pub const SHIELD_CHECK: char = '\u{e40c}';
     pub const CLOCK_BACK: char = '\u{e1a0}';
     pub const UNDO: char = '\u{e038}';
+    pub const PROHIBIT: char = '\u{e3de}';
+    pub const HARD_DRIVES: char = '\u{e2a0}';
+    pub const LAPTOP: char = '\u{e586}';
+    pub const DEVICE_MOBILE: char = '\u{e1e0}';
+    pub const CIRCLE_NOTCH: char = '\u{eb44}';
+    pub const COPY: char = '\u{e1ca}';
+    pub const WIFI: char = '\u{e4ea}';
+    pub const YOUTUBE: char = '\u{e4fc}';
+    pub const APPLE: char = '\u{e516}';
     pub const SPEAKER_HIFI: char = '\u{ea08}';
     pub const TIMER: char = '\u{e492}';
     pub const EXPORT: char = '\u{eaf0}';
@@ -750,6 +851,9 @@ mod tests {
             ("view/search.rs", include_str!("view/search.rs")),
             ("view/settings.rs", include_str!("view/settings.rs")),
             ("view/system.rs", include_str!("view/system.rs")),
+            ("view/onboarding.rs", include_str!("view/onboarding.rs")),
+            ("view/profile.rs", include_str!("view/profile.rs")),
+            ("onboard.rs", include_str!("onboard.rs")),
             ("widgets.rs", include_str!("widgets.rs")),
         ];
         let calls = ["width(", "height(", "spacing(", "padding(", "radius(", "center(", "align_right(", "take(", "center_x(", "center_y("];

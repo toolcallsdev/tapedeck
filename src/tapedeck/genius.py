@@ -191,6 +191,45 @@ class _Used:
         return out
 
 
+def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None) -> list[dict]:
+    """Onboarding picks as seeds while your own history is thin: each picked artist's top song, from their artist
+    page (one per artist, in the order picked). A pick a privacy rule hides is never looked up."""
+    from .ytm import _track  # the artist page's song rows have the radio row shape
+    out, tries = [], 0
+    for p in picks:
+        if len(out) >= n or tries >= 2 * n:
+            break
+        aid, name = p.get("artist_id"), p.get("name") or ""
+        if not aid or norm(name) in taken:
+            continue
+        if exclude and exclude({"kind": "artist", "title": name, "artist_id": aid, "artists": [name]}):
+            continue
+        tries += 1
+        try:
+            page = ytm.artist(aid) or {}
+        except Exception:
+            logger.exception("artist page for pick %s unavailable", aid)
+            continue
+        songs = []
+        for r in (page.get("songs") or {}).get("results") or []:
+            if not r.get("videoId"):
+                continue
+            try:
+                t = _d(_track(r))
+            except Exception:
+                logger.exception("unreadable song row on artist %s; skipped", aid)
+                continue
+            if not (exclude and exclude(t)):
+                songs.append(t)
+        # Their own song, not a collaboration another artist leads: the mix is named after the seed's lead artist.
+        own = [t for t in songs if _lead(t) == norm(name)]
+        if own or songs:
+            t = (own or songs)[0]
+            if own:
+                t["artist_id"] = aid
+            out.append({"score": 1.0, "track": t})
+            taken.add(norm(name))
+    return out
 def catalog_rows(known: int) -> float:
     """Share of the public catalog rows Discover shows when `known` songs have history: all of them at 0, none
     from WARM_UP on."""
@@ -246,6 +285,16 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     played_albums = {norm(e["track"].get("album") or "") for e in scores.values()} - {""}
 
     seeds = pick_seeds(scores, rng)
+    # A new listener's onboarding picks top the seeds up until their own history gives at least half of them.
+    picked = []
+    if len(seeds) < SEEDS // 2 and hasattr(store, "picks"):
+        picked = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds), {_lead(s["track"]) for s in seeds},
+                                       exclude)
+        for e in picked:
+            for a in e["track"].get("artists") or []:
+                affinity[norm(a)] = affinity.get(norm(a), 0.0) + e["score"]
+                known_artists.add(norm(a))
+        seeds += picked
     shelves: list[dict] = []
     used = _Used(banned, known_keys)
     from .ytm import cover_url  # local import keeps genius testable with a fake ytm
@@ -394,7 +443,11 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         picks = used.take([t for t in ranked if _lead(t) in known_artists], PICKS - new_slots, per_artist=3)
         picks += used.take([t for t in ranked if _lead(t) not in known_artists], PICKS - len(picks), per_artist=1)
         picks = rank.order(picks)
-        if picks:
+        if picks and picked and len(picked) == len(seeds):  # every seed came from onboarding picks
+            names = [(e["track"].get("artists") or [""])[0] for e in picked][:2]
+            shelves.append({"id": "genius-mix", "title": "From your picks",
+                            "subtitle": f"{', '.join(names)} and artists like them", "items": picks})
+        elif picks:
             shelves.append({"id": "genius-mix", "title": "Quick picks", "subtitle": "Picked for you, right now",
                             "items": picks})
 

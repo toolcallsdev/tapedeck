@@ -56,7 +56,8 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 # Dev-harness quiet mode: run as a background accessory (same objc2 versions winit 0.30 uses).
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
+# NSView / NSWindow: the onboarding's hidden titlebar (content under the traffic lights), switched at run time.
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
 # Self-update (update.rs, macOS only): the manifest and DMG download (blocking, always on a worker thread), and its
 # checks.

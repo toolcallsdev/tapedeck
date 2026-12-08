@@ -182,13 +182,14 @@ uv run pytest
 
 ## Legal
 
-tapedeck is a personal tool for your own server. It doesn't host, share or redistribute any music. This repository contains no audio, cover art or lyrics.
+tapedeck is a personal tool for your own server. It doesn't host, share or redistribute any music. This repository contains no audio or lyrics. The only cover art in it is the small set of album covers on the Mac app's first welcome screen (see below).
 
 - **Use it only for content you have the right to access.** The terms of YouTube and Spotify apply to how you use their content, and so does the copyright law where you live. In some countries, downloading copyrighted music without permission is illegal. You alone are responsible for how you use tapedeck.
 - **No DRM.** tapedeck doesn't decrypt DRM-protected media. It never fetches audio from Spotify. It reads only Spotify's public pages, for track names. All audio comes from YouTube Music through [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - **Trademarks.** YouTube and YouTube Music are trademarks of Google LLC. Spotify is a trademark of Spotify AB. tapedeck isn't affiliated with, endorsed by or sponsored by Google, YouTube, Spotify, SoundCloud, LRCLIB or Navidrome. Their names appear only to say what tapedeck works with.
 - **No warranty.** tapedeck comes with no warranty, as sections 15 and 16 of the [license](LICENSE) say.
-- **Rights holders.** If you think something in this repository infringes your rights, open an issue.
+- **Album covers.** The Mac app's welcome screen shows 20 small album covers (`player/desktop/assets/welcome/`), because that screen appears before the server can fetch any. Each cover belongs to its artist, label or other rights holder. They appear only to show what kind of app Tapedeck is, not to sell or stand in for the albums, and tapedeck has no connection to those artists or labels.
+- **Rights holders and takedown requests.** If you think something in this repository infringes your rights, including one of those covers, [open an issue](https://github.com/toolcallsdev/tapedeck/issues) that names the file. It will be removed from the repository and from the next release.
 
 ## License
 

@@ -6,7 +6,8 @@ version.workspace = true
 
 [dependencies]
 tapedeck-core = { path = "../core" }
-iced = { version = "0.14", features = ["advanced", "image", "tokio"] }
+# qr_code: the onboarding phone step (iced's widget over the `qrcode` crate).
+iced = { version = "0.14", features = ["advanced", "image", "tokio", "qr_code"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 lru = "0.12"

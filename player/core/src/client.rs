@@ -345,6 +345,25 @@ impl Client {
         self.delete(&format!("api/private/{id}")).await
     }
 
+    /// Onboarding: artists to pick from, and the picks saved so far.
+    pub async fn taste_suggest(&self) -> Result<TasteSuggest, Error> {
+        self.get("api/taste/suggest", &[]).await
+    }
+
+    /// Onboarding: save the picked artists (replaces earlier picks); Genius seeds a new listener's feed from them.
+    pub async fn taste_seed(&self, picks: &[Pick]) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, "api/taste/seed", json!({ "artists": picks })).await
+    }
+
+    pub async fn profile(&self) -> Result<Profile, Error> {
+        self.get("api/profile", &[]).await
+    }
+
+    /// Edit profile: the display name (not the sign-in username).
+    pub async fn set_display_name(&self, name: &str) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::PUT, "api/profile", json!({ "display_name": name })).await
+    }
+
     // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
 
     pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {

@@ -10,9 +10,11 @@ mod library;
 mod login;
 mod narrow;
 mod now_playing;
+mod onboarding;
 mod palette;
 mod activity;
 mod parts;
+mod profile;
 mod playlists;
 mod queue;
 mod search;
@@ -33,9 +35,14 @@ use std::time::Instant;
 use tapedeck_core::Track;
 
 pub(crate) type El<'a> = Element<'a, Message>;
+pub(crate) use profile::name_field_id as profile_name_field;
 
 impl App {
     pub fn view(&self) -> El<'_> {
+        // The onboarding covers the whole window (it draws its own backgrounds).
+        if let Some(o) = &self.onboarding {
+            return self.onboarding_view(o);
+        }
         let (a, b) = self.tint.now(self.now.max(Instant::now()));
         let body: El<'_> = match self.route {
             Route::Login => self.login_view(),
@@ -130,6 +137,7 @@ impl App {
             Route::Activity => self.activity_view(),
             Route::Privacy => self.privacy_view(),
             Route::System => self.system_view(),
+            Route::Profile => self.profile_view(),
             Route::Import => self.import_view(),
             Route::Login | Route::NowPlaying => Space::new().into(),
         };
@@ -163,6 +171,18 @@ impl App {
             .width(Length::Fill)
             .height(th::LINE_W)
             .style(|_| container::Style { background: Some(th::LINE.into()), ..Default::default() });
+        let profile = button(
+            container(
+                row![w::ico(icon::USER_CIRCLE, th::ICON_SM, th::TEXT_2), w::t("Profile", th::BODY_SM, th::TEXT)]
+                    .spacing(th::PANE_ROW_GAP)
+                    .align_y(iced::Center),
+            )
+            .center_y(th::MENU_ROW),
+        )
+        .padding([0.0, th::ROW_PAD_X])
+        .width(Length::Fill)
+        .style(w::row_style(false, th::R_CMD_ROW))
+        .on_press(Message::Go(Route::Profile));
         let sign_out = button(
             container(
                 row![w::ico(icon::SIGN_OUT, th::ICON_SM, th::TEXT_2), w::t("Sign out", th::BODY_SM, th::TEXT)]
@@ -175,7 +195,7 @@ impl App {
         .width(Length::Fill)
         .style(w::row_style(false, th::R_CMD_ROW))
         .on_press(Message::SignOut);
-        let card = container(column![head, container(divider).padding([th::S4, 0.0]), sign_out])
+        let card = container(column![head, container(divider).padding([th::S4, 0.0]), profile, sign_out])
             .width(th::MENU_W)
             .padding(th::S6)
             .style(|_| container::Style {
@@ -452,11 +472,29 @@ impl App {
         })
         .on_press(Message::CommandPalette(true))
         };
-        let who = button(container(w::ico(icon::USER, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+        // Signed in with a username: the person's initial on an accent circle (ringed on their Profile page).
+        let letter = self.whoami.as_ref().and_then(|w| w.username.as_deref()).and_then(profile::initial);
+        let on_profile = self.route == Route::Profile;
+        let face: El<'_> = match &letter {
+            Some(l) => w::t(l.clone(), th::AVATAR_T, th::ACCENT_INK).into(),
+            None => w::ico(icon::USER, th::ICON_ACCOUNT, th::TEXT_2).into(),
+        };
+        let lettered = letter.is_some();
+        let who = button(container(face).center(th::SEARCH_H - 2.0 * th::LINE_W))
             .padding(0)
             .width(th::SEARCH_H)
             .height(th::SEARCH_H)
-            .style(|_, _| button::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE, th::R_PILL), ..Default::default() })
+            .style(move |_, _| button::Style {
+                background: Some(if lettered { th::ACCENT } else { th::FILL_1 }.into()),
+                border: if lettered && on_profile {
+                    th::border(th::FOCUS_RING, th::R_PILL)
+                } else if lettered {
+                    th::radius(th::R_PILL)
+                } else {
+                    th::border(th::LINE, th::R_PILL)
+                },
+                ..Default::default()
+            })
             .on_press(Message::AccountMenu(self.account.is_none()));
         row![
             hist,

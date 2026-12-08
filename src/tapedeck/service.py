@@ -32,6 +32,7 @@ BLOCKED_TRIGGER_EVERY = 2 * 3600
 BOT_CHECK_TRIGGER_EVERY = 15 * 60  # a bot-flagged exit refuses every song, so don't wait two hours to move
 
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
 _ytm_lock = threading.Lock()
@@ -1031,6 +1032,97 @@ class Deck:
             raise NotFound("no such history entry")
         _forget_feeds(self.account)  # rebuild from what's left
         return removed
+
+    # ---- onboarding: taste picks (owner and people, never agents) ----------------------------
+    def taste_suggest(self, n: int = 12) -> dict:
+        """Artists to pick from while onboarding: your own top artists, then the lead artists of YouTube Music's home
+        shelves, each with the portrait from their artist page. Also the picks saved so far."""
+        self._owner_only("taste picks")
+        out: list[dict] = []
+        seen: set[str] = set()
+
+        def add(name, aid, cover=None):
+            if name and aid and aid not in seen and len(out) < n:
+                seen.add(aid)
+                out.append({"title": name, "kind": "artist", "artist_id": aid, "cover": cover, "artists": []})
+
+        for a in self.store.top_artists(self.log.owned(), n):
+            add(a["name"], a["artist_id"])
+        if len(out) < n:
+            try:
+                home = self.ytm.home()
+            except Exception:
+                logger.exception("YouTube Music home shelves unavailable for taste suggestions")
+                home = []
+            for shelf in home:
+                for t in shelf.get("items") or []:
+                    t = t.to_dict() if isinstance(t, Track) else t
+                    if t.get("video_id") and t.get("artist_id"):
+                        add((t.get("artists") or [""])[0], t["artist_id"])
+        for a in out:
+            try:
+                a["cover"] = cover_url(self.ytm.artist(a["artist_id"]).get("thumbnails")) or a["cover"]
+            except Exception:
+                logger.exception("no portrait for artist %s", a["artist_id"])
+        return {"artists": out, "picked": self.store.picks()}
+
+    def taste_seed(self, artists) -> dict:
+        """Save the artists picked while onboarding; Genius seeds from them until your own history is enough."""
+        self._owner_only("taste picks")
+        if not isinstance(artists, list) or len(artists) > 50:
+            raise ValueError("artists must be a list of up to 50 {artist_id, name}")
+        clean = []
+        for a in artists:
+            if not isinstance(a, dict) or not isinstance(a.get("artist_id"), str) or not PLAYLIST_ID.fullmatch(a["artist_id"]):
+                raise ValueError("each artist needs an artist_id")
+            name = a.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("each artist needs a name")
+            cover = a.get("cover") if isinstance(a.get("cover"), str) else None
+            clean.append({"artist_id": a["artist_id"], "name": name.strip()[:120], "cover": cover})
+        n = self.store.set_picks(clean)
+        _forget_feeds(self.account)
+        return {"picked": n}
+
+    # ---- Profile page (owner and people, never agents) ---------------------------------------
+    def profile(self) -> dict:
+        """Who you are and what you've played: this week's numbers, this month's top artists and songs, your playlists
+        and what you played last."""
+        self._owner_only("your profile")
+        now = time.time()
+        s = self.store
+        username = s.login_for(self.account)
+        top = s.top_artists_since(now - 30 * 86400, 5)
+        for a in top:  # the artist's portrait instead of a song cover, when the artist page answers (cached 1 h)
+            if a.get("artist_id"):
+                try:
+                    a["cover"] = cover_url(self.ytm.artist(a["artist_id"]).get("thumbnails")) or a["cover"]
+                except Exception:
+                    logger.exception("no portrait for artist %s", a["artist_id"])
+        # The owner's library is the whole library; a person counts only the songs their own downloads saved.
+        downloads = self.log.count() if self.admin else self.log.db.execute(
+            "SELECT COUNT(*) FROM files f JOIN jobs j ON f.job=j.id WHERE j.actor=?", (self.account,)).fetchone()[0]
+        lists = s.playlists()
+        return {"account": self.account, "username": username,
+                "display_name": s.display_name() or username or self.account, "owner": self.admin,
+                "devices": s.session_count(),
+                "stats": {**s.profile_stats(now), "downloads": downloads},
+                "top_artists": top,
+                "top_songs": s.top_songs_since(now - 30 * 86400, 5),
+                "playlist_count": len(lists),
+                "playlists": [{"id": p["id"], "name": p["name"], "count": p["count"], "source": p["source"],
+                               "state": p["state"], "covers": s.playlist_covers(p["id"])} for p in lists[:PROFILE_PLAYLISTS]],
+                "recent": s.recent_songs(5)}
+
+    def set_profile(self, data) -> dict:
+        """Edit profile: the display name shown on the Profile page (not the sign-in username)."""
+        self._owner_only("your profile")
+        name = data.get("display_name") if isinstance(data, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("a display name needs at least one letter")
+        name = " ".join(name.split())[:40]
+        self.store.set_display_name(name)
+        return {"display_name": name}
 
     def autoplay(self, video_id: str, exclude=(), n: int = 10) -> list[dict]:
         """What to play after `video_id` when the queue runs out. YouTube Music's own Up Next for that song is the

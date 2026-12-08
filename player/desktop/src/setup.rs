@@ -10,6 +10,7 @@ use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tapedeck_ui::onboard::{self as ob, Step as OnboardStep};
 use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
 
@@ -22,12 +23,8 @@ fn mark_account_ok(p: &local::Paths) {
     let _ = std::fs::create_dir_all(&p.support);
     let _ = std::fs::write(p.support.join(ACCOUNT_OK), b"");
 }
-const LOCAL: &str = if cfg!(target_os = "macos") { "Use this Mac" } else { "Use this computer" };
-const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
-const CHANGE_FOLDER: &str = "Change Folder…";
-const REMOTE: &str = "Connect to a server";
-const REMOTE_SUB: &str = "Use a Tapedeck server you already run on another computer.";
 const CONTINUE: &str = "Continue";
+const CHANGE_FOLDER: &str = "Change Folder…";
 const STEP_UNPACK: &str = "Unpacking Tapedeck…";
 const STEP_CHECK: &str = "Checking Tapedeck…";
 const STEP_START: &str = "Starting the server…";
@@ -53,7 +50,6 @@ const LOG_LINE: &str = match local::Os::CURRENT {
 const TRY_AGAIN: &str = "Try Again";
 const RESTART_SERVER: &str = "Restart Server";
 const SHOW_LOG: &str = "Show Log";
-const ACCOUNT_TITLE: &str = "Create your account";
 const ACCOUNT_SUB: &str = "You'll use this username and password to sign in to Tapedeck from your phone or another computer.";
 const USERNAME: &str = "Username";
 const PASSWORD: &str = "Password";
@@ -66,6 +62,34 @@ const MISMATCH: &str = "The two passwords don't match.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
 const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
+const GETTING_READY: &str = "Getting Tapedeck ready…";
+const MUSIC_FOLDER: &str = "Music you keep goes to";
+const USE_SERVER: &str = "Use a Tapedeck server on another computer instead";
+
+/// The first-run welcome wall: real covers bundled with the app, because a new install's server only starts after
+/// "Get started" (a replay from the Profile page uses the server's covers instead).
+const WELCOME_COVERS: [&[u8]; 20] = [
+    include_bytes!("../assets/welcome/01.jpg"),
+    include_bytes!("../assets/welcome/02.jpg"),
+    include_bytes!("../assets/welcome/03.jpg"),
+    include_bytes!("../assets/welcome/04.jpg"),
+    include_bytes!("../assets/welcome/05.jpg"),
+    include_bytes!("../assets/welcome/06.jpg"),
+    include_bytes!("../assets/welcome/07.jpg"),
+    include_bytes!("../assets/welcome/08.jpg"),
+    include_bytes!("../assets/welcome/09.jpg"),
+    include_bytes!("../assets/welcome/10.jpg"),
+    include_bytes!("../assets/welcome/11.jpg"),
+    include_bytes!("../assets/welcome/12.jpg"),
+    include_bytes!("../assets/welcome/13.jpg"),
+    include_bytes!("../assets/welcome/14.jpg"),
+    include_bytes!("../assets/welcome/15.jpg"),
+    include_bytes!("../assets/welcome/16.jpg"),
+    include_bytes!("../assets/welcome/17.jpg"),
+    include_bytes!("../assets/welcome/18.jpg"),
+    include_bytes!("../assets/welcome/19.jpg"),
+    include_bytes!("../assets/welcome/20.jpg"),
+];
 const ANYWHERE_BTN: &str = "Listen Anywhere";
 const ANYWHERE: &str = "Listen anywhere";
 const ANYWHERE_WHY: &str = "Tapedeck runs on this Mac, not on our servers. That's why there are no ads and no Tapedeck account. \
@@ -135,9 +159,10 @@ pub struct Prepared {
 #[allow(clippy::large_enum_variant)]
 pub enum Msg {
     App(AppMsg),
-    ChooseLocal(bool),
     ChangeFolder,
     Continue,
+    /// The welcome's "Use a Tapedeck server on another computer instead".
+    ConnectRemote,
     Prepared(Result<Prepared, Fault>),
     Started(Result<Prepared, Fault>),
     TryAgain,
@@ -231,6 +256,8 @@ struct AccountForm {
     again: String,
     error: Option<String>,
     saving: bool,
+    /// Create Account was pressed while the server was still starting: it is sent once the server answers.
+    queued: bool,
 }
 
 impl AccountForm {
@@ -264,7 +291,8 @@ enum Stage {
     Off,
     Choose(Choice),
     Working(Step),
-    Account(AccountForm),
+    /// The server answers and the owner has no username yet: the account form (`Setup::form`) waits.
+    Account,
     /// "Keep my music on": the why and the switch (on by default), once, before the first sign-in.
     KeepOn(bool),
 }
@@ -310,6 +338,14 @@ pub struct Setup {
     upgrade_failed: bool,
     /// The owner's username, shown on the ready card next to the phone address.
     username: Option<String>,
+    /// "Create your account": filled in while the server starts (onboarding step 2) or once it answers.
+    form: AccountForm,
+    /// This run began on the welcome screen: onboarding steps 2 to 6 follow (`onboarded.v1` keeps it to once).
+    welcomed: bool,
+    /// The welcome wall's bundled covers, decoded when the welcome shows.
+    covers: Vec<image::Handle>,
+    /// Dev harness `TAPEDECK_ONBOARD=1|2`: the setup's onboarding screens shown for a look, with nothing behind them.
+    preview: bool,
     /// "Keep my music on": `None` until the person answers (in setup, or the first launch after this update).
     keep_on: Option<bool>,
     /// Held while `awake::want(..)`; released when it turns off, and with the process on quit.
@@ -426,6 +462,23 @@ fn show_in_finder(log: &Path) {
 
 fn tour_marker(p: &Paths) -> PathBuf {
     p.support.join("tour-shown")
+}
+
+/// Written when the onboarding's steps 3 to 6 open, so they show once per Mac (the Profile page replays them).
+/// Versioned: a later onboarding can show again by bumping it.
+fn onboarded_marker(p: &Paths) -> PathBuf {
+    p.support.join("onboarded.v1")
+}
+
+/// Written on "Get started" and removed when steps 3 to 6 open: a first run that quit in between (during the account
+/// step, or before the server answered) picks the onboarding up again on the next launch. An install that never
+/// started an onboarding has none, so it is never sent through one.
+fn pending_marker(p: &Paths) -> PathBuf {
+    p.support.join("onboarding.pending")
+}
+
+fn welcome_covers() -> Vec<image::Handle> {
+    WELCOME_COVERS.iter().filter_map(|b| tapedeck_ui::covers::decode(b).ok()).collect()
 }
 
 /// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade. `unpack` is the
@@ -593,6 +646,10 @@ impl Setup {
             intel_note: None,
             upgrade_failed: false,
             username: None,
+            form: AccountForm::default(),
+            welcomed: false,
+            covers: Vec::new(),
+            preview: false,
             keep_on: None,
             awake: awake::Assertion::default(),
             serving: None,
@@ -617,12 +674,18 @@ impl Setup {
         }
         // "Keep my music on" is a macOS power assertion; on Windows and Linux there is nothing to ask or hold.
         s.keep_on = if cfg!(target_os = "macos") { awake::read_choice(&s.p.support) } else { Some(false) };
+        // A first run that quit between "Get started" and the taste step picks the onboarding up again.
+        let resume = pending_marker(&s.p).exists() && !onboarded_marker(&s.p).exists();
         let task = match mode {
-            // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
-            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p, s.res.as_deref()) && s.p.support.join(ACCOUNT_OK).exists() => {
+            // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle. A first
+            // run that quit before the onboarding's taste step goes the slow way, so the onboarding picks up again.
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p, s.res.as_deref()) && s.p.support.join(ACCOUNT_OK).exists() && !resume => {
                 Task::none()
             }
-            Some(Mode::Local) => s.run(),
+            Some(Mode::Local) => {
+                s.welcomed = resume;
+                s.run()
+            }
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
             None => {
@@ -635,6 +698,8 @@ impl Setup {
                 });
                 // First run: unpack while the person reads this screen (and maybe changes the folder).
                 s.unpack = s.start_unpack();
+                s.welcomed = true;
+                s.covers = welcome_covers();
                 Task::none()
             }
         };
@@ -755,7 +820,8 @@ impl Setup {
     }
 
     /// Asks "Keep my music on" once (first setup, or the first launch after this update), then signs in and shows
-    /// the F8 notice if the runtime upgrade failed.
+    /// the F8 notice if the runtime upgrade failed. A run that began on the welcome screen goes on to the
+    /// onboarding's taste step, once per Mac.
     fn finish(&mut self, app: &mut App) -> Task<Msg> {
         if self.keep_on.is_none() {
             self.stage = Stage::KeepOn(true);
@@ -765,7 +831,61 @@ impl Setup {
         if self.upgrade_failed {
             self.fault = Some(Fault::UpgradeFailed);
         }
+        if self.welcomed && self.mode == Some(Mode::Local) && self.stage_is_off() {
+            return Task::batch([t, self.start_onboarding(app)]);
+        }
         t
+    }
+
+    fn stage_is_off(&self) -> bool {
+        matches!(self.stage, Stage::Off)
+    }
+
+    /// Steps 3 to 6 run in the player (`tapedeck_ui::onboard`). The marker is written as they open, like the tour's,
+    /// so quitting half way doesn't bring them back; the Profile page replays them. They take the place of the ready
+    /// card and the five-stop tour, which they cover (`tour-shown` is written too).
+    fn start_onboarding(&mut self, app: &mut App) -> Task<Msg> {
+        self.welcomed = false;
+        let _ = std::fs::remove_file(pending_marker(&self.p));
+        let marker = onboarded_marker(&self.p);
+        if marker.exists() {
+            return Task::none(); // this Mac was onboarded before (a reinstall): the ready card shows as it did
+        }
+        let _ = std::fs::create_dir_all(&self.p.support);
+        if std::fs::write(&marker, "").is_err() {
+            return Task::none();
+        }
+        let _ = std::fs::write(tour_marker(&self.p), "");
+        self.ready = false;
+        app.set_lan_address(self.lan.clone());
+        app.update(AppMsg::Onboard(ob::Msg::Start(OnboardStep::Taste, false))).map(Msg::App)
+    }
+
+    /// The window shows an onboarding screen of the setup's own (the welcome, or the account step of a first run):
+    /// the desktop gives it the onboarding's 980 x 660 window with the titlebar hidden.
+    pub fn covers_window(&self) -> bool {
+        self.welcomed && matches!(self.stage, Stage::Choose(_) | Stage::Working(_) | Stage::Account | Stage::KeepOn(_))
+    }
+
+    /// Dev harness (`TAPEDECK_ONBOARD=1|2`): show the welcome or the account step without touching anything.
+    pub fn preview(&mut self, step: OnboardStep, username: Option<String>) {
+        self.welcomed = true;
+        self.preview = true;
+        match step {
+            OnboardStep::Welcome => {
+                self.covers = welcome_covers();
+                self.stage = Stage::Choose(Choice {
+                    local: true,
+                    folder: self.home.join("Music/Tapedeck"),
+                    existing: None,
+                    folder_error: false,
+                });
+            }
+            _ => {
+                self.stage = Stage::Working(Step::Starting);
+                self.form.username = username.unwrap_or_default();
+            }
+        }
     }
 
     fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
@@ -786,13 +906,20 @@ impl Setup {
     }
 
     pub fn update(&mut self, m: Msg, app: &mut App) -> Task<Msg> {
+        // Dev harness previews only move between the screens; nothing is written, started or created.
+        if self.preview && !matches!(m, Msg::App(_) | Msg::AccountField(..) | Msg::MenuTick) {
+            if matches!(m, Msg::Continue) && matches!(self.stage, Stage::Choose(_)) {
+                self.stage = Stage::Working(Step::Starting);
+            }
+            return Task::none();
+        }
         match m {
             Msg::App(m) => app.update(m).map(Msg::App),
-            Msg::ChooseLocal(local) => {
+            Msg::ConnectRemote => {
                 if let Stage::Choose(c) = &mut self.stage {
-                    c.local = local;
+                    c.local = false;
                 }
-                Task::none()
+                self.update(Msg::Continue, app)
             }
             Msg::ChangeFolder => {
                 let Stage::Choose(c) = &mut self.stage else { return Task::none() };
@@ -824,6 +951,7 @@ impl Setup {
                     }
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
+                    self.welcomed = false;
                     // The runtime unpacked in the background is not needed: stop it, or Trash what it staged.
                     if let Some(u) = self.unpack.take() {
                         u.discard();
@@ -839,6 +967,10 @@ impl Setup {
                 self.library = Some(c.existing.clone().unwrap_or_else(|| c.folder.clone()));
                 self.first_run = true;
                 self.continued = Some(Instant::now());
+                if !onboarded_marker(&self.p).exists() {
+                    let _ = std::fs::create_dir_all(&self.p.support);
+                    let _ = std::fs::write(pending_marker(&self.p), "");
+                }
                 self.run()
             }
             Msg::Prepared(Err(f)) => {
@@ -875,7 +1007,11 @@ impl Setup {
                 self.finish(app)
             }
             Msg::LoginChecked(Ok(None)) => {
-                self.stage = Stage::Account(AccountForm::default());
+                self.stage = Stage::Account;
+                // Pressed while the server was starting: send it now.
+                if std::mem::take(&mut self.form.queued) {
+                    return self.update(Msg::CreateAccount, app);
+                }
                 Task::none()
             }
             Msg::LoginChecked(Err(f)) => {
@@ -884,7 +1020,8 @@ impl Setup {
                 self.finish(app)
             }
             Msg::AccountField(field, v) => {
-                if let Stage::Account(form) = &mut self.stage {
+                if matches!(self.stage, Stage::Account | Stage::Working(_)) && !self.form.saving && !self.form.queued {
+                    let form = &mut self.form;
                     match field {
                         Field::Username => form.username = v,
                         Field::Password => form.password = v,
@@ -895,7 +1032,11 @@ impl Setup {
                 Task::none()
             }
             Msg::CreateAccount => {
-                let Stage::Account(form) = &mut self.stage else { return Task::none() };
+                let ready = matches!(self.stage, Stage::Account);
+                if !(ready || matches!(self.stage, Stage::Working(_))) {
+                    return Task::none();
+                }
+                let form = &mut self.form;
                 if form.saving {
                     return Task::none();
                 }
@@ -906,8 +1047,12 @@ impl Setup {
                         return Task::none();
                     }
                 };
-                form.saving = true;
                 form.error = None;
+                if !ready {
+                    form.queued = true; // the server is still starting: sent when it answers
+                    return Task::none();
+                }
+                form.saving = true;
                 let p = self.p.clone();
                 blocking(move || local::set_owner_login(&p, &user, &pass).map(|()| user))
                     .map(|r| Msg::AccountSaved(r.unwrap_or_else(|| Err("Tapedeck couldn't save the account".into()))))
@@ -920,10 +1065,8 @@ impl Setup {
                 self.finish(app)
             }
             Msg::AccountSaved(Err(e)) => {
-                if let Stage::Account(form) = &mut self.stage {
-                    form.saving = false;
-                    form.error = Some(e);
-                }
+                self.form.saving = false;
+                self.form.error = Some(e);
                 Task::none()
             }
             Msg::TryAgain => self.run(),
@@ -1006,6 +1149,8 @@ impl Setup {
             Msg::Polled { healthy, online, disabled, lan, devices, power } => {
                 self.polling = false;
                 self.offline = !online;
+                // The onboarding's phone step and its QR code use the same address.
+                app.set_lan_address(if self.mode == Some(Mode::Local) { lan.clone() } else { None });
                 self.lan = lan;
                 if let Some(p) = self.fake_power.or(power) {
                     self.power = p;
@@ -1462,47 +1607,8 @@ fn card<'a>(body: impl Into<El<'a>>, width: f32) -> El<'a> {
         .into()
 }
 
-fn option<'a>(selected: bool, title: &'a str, sub: &'a str, extra: Option<El<'a>>, on: Msg) -> El<'a> {
-    let dot = container(if selected { container(Space::new()).width(8).height(8).style(|_| dot(th::INVERSE)) } else { container(Space::new()) })
-        .center(18)
-        .style(move |_| container::Style {
-            background: selected.then_some(Background::Color(th::ACCENT)),
-            border: th::border(if selected { th::ACCENT } else { th::LINE_2 }, 9.0),
-            ..Default::default()
-        });
-    let body = column![t(title, th::TITLE, th::TEXT), t(sub, th::SECONDARY, th::TEXT_2)].push(extra).spacing(th::S4);
-    button(row![dot, body].spacing(th::S12))
-        .padding(th::S16)
-        .width(Length::Fill)
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(match status {
-                button::Status::Hovered if !selected => th::FILL_2,
-                _ if selected => th::FILL_1,
-                _ => Color::TRANSPARENT,
-            })),
-            text_color: th::TEXT,
-            border: th::border(if selected { th::ACCENT } else { th::LINE_2 }, th::R_BOX),
-            ..Default::default()
-        })
-        .on_press(on)
-        .into()
-}
 
-fn field_style(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
-    let focused = matches!(status, text_input::Status::Focused { .. });
-    text_input::Style {
-        background: Background::Color(th::FILL_1),
-        border: th::border(if focused { th::TEXT } else { th::LINE_2 }, th::R_FIELD),
-        icon: th::TEXT_3,
-        placeholder: th::TEXT_3,
-        value: th::TEXT,
-        selection: th::SELECTION,
-    }
-}
 
-fn dot(c: Color) -> container::Style {
-    container::Style { background: Some(c.into()), border: th::radius(4.0), ..Default::default() }
-}
 
 fn backdrop<'a>(body: El<'a>) -> El<'a> {
     container(body)
@@ -1562,32 +1668,109 @@ fn fault_body<'a>(f: &'a Fault, in_setup: bool) -> El<'a> {
     c.push(row(buttons).spacing(th::S8)).into()
 }
 
+/// `~/Music/Tapedeck` for a folder in the home folder.
+fn tilde(home: &Path, dir: &Path) -> String {
+    match dir.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => dir.display().to_string(),
+    }
+}
+
 impl Setup {
-    fn choose_view<'a>(&'a self, c: &'a Choice) -> El<'a> {
+    /// Onboarding step 1 (direction 2): the cover wall, "Get started" (this Mac runs Tapedeck), and quiet choices for
+    /// the music folder and for using a server on another computer.
+    fn welcome_view<'a>(&'a self, c: &'a Choice) -> El<'a> {
         let folder: El<'a> = match &c.existing {
-            Some(lib) => t(format!("{USING_FOLDER} {}", lib.display()), th::SECONDARY_SM, th::TEXT_3).into(),
-            None => {
-                let mut col = column![t(format!("{}", c.folder.display()), th::SECONDARY_SM, th::TEXT_3).font(th::MONO)]
-                    .spacing(th::S8);
-                if c.local {
-                    col = col.push(pill(CHANGE_FOLDER, false, Msg::ChangeFolder));
-                }
-                if c.folder_error {
-                    col = col.push(t(PROTECTED, th::SECONDARY, th::DANGER));
-                }
-                col.into()
-            }
+            Some(lib) => t(format!("{USING_FOLDER} {}", tilde(&self.home, lib)), th::SECONDARY, th::TEXT_2).into(),
+            None => row![
+                t(format!("{MUSIC_FOLDER} {}", tilde(&self.home, &c.folder)), th::SECONDARY, th::TEXT_2),
+                ob::quiet(CHANGE_FOLDER, false, Msg::ChangeFolder),
+            ]
+            .spacing(th::S8)
+            .into(),
         };
-        let body = column![row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12)]
-            .push(intel_note_box(self.intel_note))
-            .push(column![
-            option(c.local, LOCAL, LOCAL_SUB, Some(folder), Msg::ChooseLocal(true)),
-            option(!c.local, REMOTE, REMOTE_SUB, None, Msg::ChooseLocal(false)),
-            container(pill(CONTINUE, true, Msg::Continue)).align_right(Length::Fill),
-        ].spacing(th::S16))
-        .push(self.fault.as_ref().map(|f| fault_body(f, false)))
-        .spacing(th::S16);
-        card(body, 520.0)
+        let mut extra = column![folder].spacing(th::S8);
+        if c.folder_error {
+            extra = extra.push(t(PROTECTED, th::SECONDARY, th::DANGER));
+        }
+        extra = extra.push(ob::quiet(USE_SERVER, false, Msg::ConnectRemote));
+        if let Some(n) = intel_note_box(self.intel_note) {
+            extra = extra.push(n);
+        }
+        if let Some(f) = &self.fault {
+            extra = extra.push(fault_body(f, false));
+        }
+        let tiles = self
+            .covers
+            .iter()
+            .map(|h| {
+                image(h.clone())
+                    .width(th::WALL_TILE)
+                    .height(th::WALL_TILE)
+                    .content_fit(iced::ContentFit::Cover)
+                    .border_radius(th::R_SHELF_COVER)
+                    .into()
+            })
+            .collect();
+        ob::welcome(tiles, Some(Msg::Continue), Some(extra.into()))
+    }
+
+    /// The server line on the account step: lane B's unpack percentage, then starting, signing in, ready.
+    fn server_line(&self) -> El<'_> {
+        let (label, stage, frac, done) = match &self.stage {
+            Stage::Working(Step::Unpacking) => match self.unpack.as_ref().map(|u| u.progress()) {
+                Some(Progress::Unpacking(pct)) => (format!("{GETTING_READY} {pct}%"), "1 of 3", 0.6 * pct as f32 / 100.0, false),
+                Some(Progress::Checking) => (GETTING_READY.to_owned(), "1 of 3", 0.65, false),
+                _ => (GETTING_READY.to_owned(), "1 of 3", 0.1, false),
+            },
+            Stage::Working(Step::Starting) => (STEP_START.to_owned(), "2 of 3", 0.8, false),
+            Stage::Working(Step::SigningIn) => (STEP_SIGN_IN.to_owned(), "3 of 3", 0.95, false),
+            _ => (READY.to_owned(), "3 of 3", 1.0, true),
+        };
+        ob::progress_line(label, stage, frac, done)
+    }
+
+    /// Onboarding step 2 (direction 1): the username and password, typed while the server starts.
+    fn account_view(&self) -> El<'_> {
+        let f = &self.form;
+        let locked = f.saving || f.queued;
+        let field = |label: &'static str, value: &str, which: Field, secure: bool| -> El<'_> {
+            let mut input = text_input("", value)
+                .padding([th::FIELD_PAD_Y, th::S12])
+                .size(th::BODY.size)
+                .secure(secure)
+                .on_submit(Msg::CreateAccount)
+                .style(ob::field_style);
+            if !locked {
+                input = input.on_input(move |s| Msg::AccountField(which, s));
+            }
+            ob::labeled(label, input)
+        };
+        let mut content = column![
+            field(USERNAME, &f.username, Field::Username, false),
+            field(PASSWORD, &f.password, Field::Password, true),
+            field(PASSWORD_AGAIN, &f.again, Field::Again, true),
+        ]
+        .spacing(th::S14);
+        if let Some(e) = &f.error {
+            content = content.push(t(e.as_str(), th::SECONDARY, th::DANGER));
+        }
+        let above = match &self.fault {
+            Some(fault) => fault_body(fault, true),
+            None => self.server_line(),
+        };
+        let label = if locked { CREATING } else { CREATE };
+        let pane = ob::Pane {
+            back: None,
+            skip: None,
+            title: ob::title(&[("Create your ", false), ("account", true)], th::PAGE_TITLE),
+            sub: ACCOUNT_SUB,
+            content: content.into(),
+            above: Some(above),
+            cta: ob::primary(label, (!locked).then_some(Msg::CreateAccount), Length::Fill, th::BUTTON_LG_H),
+            step: self.welcomed.then_some(OnboardStep::Account),
+        };
+        ob::two_pane(pane, ob::account_art(&f.username))
     }
 
     /// "Unpacking Tapedeck… 42%" while tar reads the archive, then "Checking Tapedeck…" during the import check.
@@ -1624,34 +1807,6 @@ impl Setup {
         if let Some(f) = &self.fault {
             body = body.push(fault_body(f, true));
         }
-        card(body, 520.0)
-    }
-
-    fn account_view<'a>(&'a self, f: &'a AccountForm) -> El<'a> {
-        let field = |placeholder: &'a str, value: &'a str, which: Field, secure: bool| -> El<'a> {
-            let mut input = text_input(placeholder, value)
-                .padding([th::FIELD_PAD_Y, th::S12])
-                .size(th::BODY.size)
-                .secure(secure)
-                .on_submit(Msg::CreateAccount)
-                .style(field_style);
-            if !f.saving {
-                input = input.on_input(move |s| Msg::AccountField(which, s));
-            }
-            column![t(placeholder, th::SECONDARY, th::TEXT_2), input].spacing(th::S6).into()
-        };
-        let button = if f.saving { pill(CREATING, true, Msg::CreateAccount) } else { pill(CREATE, true, Msg::CreateAccount) };
-        let body = column![
-            row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12),
-            column![t(ACCOUNT_TITLE, th::TITLE, th::TEXT), t(ACCOUNT_SUB, th::SECONDARY, th::TEXT_2)].spacing(th::S4),
-            field(USERNAME, &f.username, Field::Username, false),
-            field(PASSWORD, &f.password, Field::Password, true),
-            field(PASSWORD_AGAIN, &f.again, Field::Again, true),
-        ]
-        .push(f.error.as_deref().map(|e| t(e, th::SECONDARY, th::DANGER)))
-        .push(container(button).align_right(Length::Fill))
-        .push(self.fault.as_ref().map(|fault| fault_body(fault, true)))
-        .spacing(th::S16);
         card(body, 520.0)
     }
 
@@ -1971,9 +2126,11 @@ impl Setup {
 pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
     let screen: Option<El<'a>> = match &s.stage {
         Stage::Off => None,
-        Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
+        Stage::Choose(c) => Some(s.welcome_view(c)),
+        // A first run fills in its account while the server starts; other launches show the short working card.
+        Stage::Working(_) if s.welcomed => Some(s.account_view()),
         Stage::Working(step) => Some(backdrop(s.working_view(*step))),
-        Stage::Account(form) => Some(backdrop(s.account_view(form))),
+        Stage::Account => Some(s.account_view()),
         Stage::KeepOn(on) => Some(backdrop(s.keep_on_view(*on))),
     };
     let mut layers = match screen {
@@ -2136,6 +2293,80 @@ mod tests {
         assert!(again.dir.join("marker").exists(), "reused, not unpacked again");
         local::discard_staged(&again).unwrap();
         assert!(!again.dir.exists());
+    }
+
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    fn test_app() -> App {
+        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
+    }
+
+    /// A first run (it began on the welcome) goes from sign-in to the onboarding's taste step, and writes the
+    /// marker; the next launch of the same install shows no welcome and no onboarding.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn onboarding_opens_once_after_a_first_run_and_never_for_an_existing_install() {
+        let (home, res) = fake_bundle("onboard");
+        let p = local::paths(&home);
+        let (mut s, _) = Setup::boot_at(home.clone(), Some(res.clone()), false, false);
+        assert!(s.welcomed && s.covers_window(), "a first run opens on the welcome, in the onboarding window");
+        assert_eq!(s.covers.len(), WELCOME_COVERS.len(), "every bundled cover decodes");
+        std::fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        std::fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-0123456789\n").unwrap();
+        local::write_mode(&p, Mode::Local).unwrap();
+        s.stage = Stage::Working(Step::SigningIn);
+        let mut app = test_app();
+        let _ = s.update(Msg::LoginChecked(Ok(Some("rowan".into()))), &mut app);
+        // On a Mac, "Keep my music on" is asked once before the first sign-in, in the onboarding's window too.
+        if matches!(s.stage, Stage::KeepOn(_)) {
+            assert!(s.covers_window());
+            let _ = s.update(Msg::KeepOnToggle(false), &mut app); // "off" holds no power assertion in a test
+            let _ = s.update(Msg::KeepOnContinue, &mut app);
+        }
+        assert_eq!(app.onboarding_step(), Some(OnboardStep::Taste));
+        assert!(onboarded_marker(&p).exists() && tour_marker(&p).exists());
+        assert!(!s.ready, "no ready card: the onboarding covers it");
+        assert!(!s.covers_window(), "the setup's own screens are done; the player's onboarding has the window");
+
+        let (again, _) = Setup::boot_at(home, Some(res), false, true);
+        assert!(!again.welcomed && !again.covers_window(), "an existing install is never sent through it");
+    }
+
+    /// A first run that quit after "Get started" picks the onboarding up again; an install that never started one
+    /// (an existing user) is not sent through it.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn a_quit_first_run_resumes_and_an_existing_install_does_not_start() {
+        let (home, _) = fake_bundle("resume");
+        let p = local::paths(&home);
+        local::write_mode(&p, Mode::Local).unwrap();
+        let (existing, _) = Setup::boot_at(home.clone(), None, false, true);
+        assert!(!existing.welcomed, "an existing install");
+        std::fs::create_dir_all(&p.support).unwrap();
+        std::fs::write(pending_marker(&p), "").unwrap();
+        let (resumed, _) = Setup::boot_at(home.clone(), None, false, true);
+        assert!(resumed.welcomed, "quit between Get started and the taste step");
+        std::fs::write(onboarded_marker(&p), "").unwrap();
+        let (done, _) = Setup::boot_at(home, None, false, true);
+        assert!(!done.welcomed, "already onboarded");
+    }
+
+    /// Create Account pressed while the server still starts is kept, and sent once the server answers.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn create_account_waits_for_the_server() {
+        let (home, _) = fake_bundle("queued");
+        let (mut s, _) = Setup::boot_at(home, None, false, false);
+        let mut app = test_app();
+        s.stage = Stage::Working(Step::Starting);
+        for (f, v) in [(Field::Username, "rowan"), (Field::Password, "secret1"), (Field::Again, "secret1")] {
+            let _ = s.update(Msg::AccountField(f, v.into()), &mut app);
+        }
+        let _ = s.update(Msg::CreateAccount, &mut app);
+        assert!(s.form.queued && !s.form.saving);
+        let _ = s.update(Msg::LoginChecked(Ok(None)), &mut app);
+        assert!(matches!(s.stage, Stage::Account));
+        assert!(!s.form.queued && s.form.saving, "sent once the server answered");
     }
 
     /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish

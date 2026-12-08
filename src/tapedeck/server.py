@@ -423,6 +423,22 @@ def r_taste(request):
     return ok(deck(request).taste())
 
 
+async def r_taste_suggest(request):
+    return ok(await _thread(lambda: deck(request).taste_suggest()))
+
+
+async def r_taste_seed(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).taste_seed(data.get("artists"))))
+
+
+async def r_profile(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).profile()))
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).set_profile(data)))
+
+
 def r_history(request):
     if request.method == "DELETE":
         return ok({"removed": deck(request).clear_history()})
@@ -1071,6 +1087,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
         Route("/api/my/import", r_my_import, methods=["GET", "POST"]),
         Route("/api/taste", r_taste, methods=get),
+        Route("/api/taste/suggest", r_taste_suggest, methods=get),
+        Route("/api/taste/seed", r_taste_seed, methods=["POST"]),
+        Route("/api/profile", r_profile, methods=["GET", "PUT"]),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
         Route("/api/recap", r_recap, methods=get),

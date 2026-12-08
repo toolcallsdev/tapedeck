@@ -2,9 +2,10 @@
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
 use crate::anywhere::{self as aw, Fix, Line, Outcome, Snapshot, Step as AwStep};
+use crate::awake;
 use crate::local::{self, LocalError, Mode, Paths, PortState, Progress, Unpack};
 use crate::menu;
-use iced::widget::{Space, button, column, container, image, row, stack, text, text_input};
+use iced::widget::{Space, button, column, container, image, row, stack, text, text_input, toggler};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,6 +131,8 @@ pub struct Prepared {
 // The player's messages pass through here on every tick; boxing them would allocate for each one.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
+// The player's own message is the big one; setup only passes it through, once per message, so boxing gains nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Msg {
     App(AppMsg),
     ChooseLocal(bool),
@@ -149,14 +152,25 @@ pub enum Msg {
     DismissFault,
     DismissReady,
     Poll,
-    Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
+    /// `power`: read only when the panel is open or once a minute (`pmset` is a process launch).
+    Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String>, devices: Option<u32>, power: Option<awake::Power> },
     MenuTick,
+    /// The setup card's "Keep my music on" switch (saved on Continue).
+    KeepOnToggle(bool),
+    KeepOnContinue,
+    /// The same switch in the "Keep My Music On…" panel (saved at once).
+    SetKeepOn(bool),
+    ClosePanel,
+    OpenSettings,
+    PowerRead(awake::Power),
     /// Windows: the main window's handle, to show the menu in it.
     #[cfg_attr(not(windows), allow(dead_code))]
     MenuWindow(Option<isize>),
     /// A menu item was chosen (muda; Linux has no menu).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     MenuEvent(muda::MenuId),
+    /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
+    SleepChanged,
     Removed(Result<(), String>),
     /// Listen anywhere: open the guide or the connection check.
     AnywhereOpen(View),
@@ -249,6 +263,8 @@ enum Stage {
     Choose(Choice),
     Working(Step),
     Account(AccountForm),
+    /// "Keep my music on": the why and the switch (on by default), once, before the first sign-in.
+    KeepOn(bool),
 }
 
 pub struct Setup {
@@ -292,6 +308,26 @@ pub struct Setup {
     upgrade_failed: bool,
     /// The owner's username, shown on the ready card next to the phone address.
     username: Option<String>,
+    /// "Keep my music on": `None` until the person answers (in setup, or the first launch after this update).
+    keep_on: Option<bool>,
+    /// Held while `awake::want(..)`; released when it turns off, and with the process on quit.
+    awake: awake::Assertion,
+    /// The last health check of this Mac's server.
+    serving: Option<bool>,
+    devices: Option<u32>,
+    power: awake::Power,
+    /// The "Keep My Music On…" panel (menu) is open.
+    panel: bool,
+    /// What the menu's status row says now (it is only set when it changes).
+    status: String,
+    /// The last attempt to hold the assertion failed (it is logged once, then retried quietly on each poll).
+    awake_failed: bool,
+    /// Polls so far; the power source is read on every 4th (about once a minute) unless the panel is open.
+    polls: u32,
+    /// Dev harness (`TAPEDECK_KEEP_ON`): treat this server (port, owner token) as this Mac's own.
+    dev_server: Option<(u16, String)>,
+    /// Dev harness (`TAPEDECK_POWER`): this power source instead of `pmset`'s.
+    fake_power: Option<awake::Power>,
     anywhere: Anywhere,
     /// Dev harness: the server port and token it was handed (`TAPEDECK_URL`, `TAPEDECK_TOKEN`).
     dev_target: Option<(u16, String)>,
@@ -546,16 +582,30 @@ impl Setup {
             intel_note: None,
             upgrade_failed: false,
             username: None,
+            keep_on: None,
+            awake: awake::Assertion::default(),
+            serving: None,
+            devices: None,
+            power: awake::Power::default(),
+            panel: false,
+            status: String::new(),
+            polls: 0,
+            awake_failed: false,
+            dev_server: None,
+            fake_power: None,
             anywhere: Anywhere::default(),
             dev_target: None,
         };
         s.refresh_intel_note();
+        awake::watch_sleep();
         if dev {
             let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
             let port = env("TAPEDECK_URL").and_then(|u| u.rsplit(':').next()?.trim_end_matches('/').parse().ok());
             s.dev_target = port.zip(env("TAPEDECK_TOKEN"));
             return (s, Task::done(Msg::MenuTick));
         }
+        // "Keep my music on" is a macOS power assertion; on Windows and Linux there is nothing to ask or hold.
+        s.keep_on = if cfg!(target_os = "macos") { awake::read_choice(&s.p.support) } else { Some(false) };
         let task = match mode {
             // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
             Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) && s.p.support.join(ACCOUNT_OK).exists() => {
@@ -584,6 +634,73 @@ impl Setup {
     fn refresh_intel_note(&mut self) {
         let installed = std::fs::read_to_string(local::runtime_dir(&self.p).join("RUNTIME.json")).ok();
         self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
+    }
+
+    /// Dev harness. `server`: (port, owner token) of a dev server to treat as this Mac's own, with "Keep my music
+    /// on" switched on in memory (nothing is saved). `consent`: show the setup card. `panel`: open the panel.
+    pub fn harness(&mut self, server: Option<(u16, String)>, consent: bool, panel: bool, power: Option<awake::Power>) -> Task<Msg> {
+        self.fake_power = power;
+        if let Some(p) = power {
+            self.power = p;
+        }
+        self.panel = panel;
+        if consent {
+            self.stage = Stage::KeepOn(true);
+        }
+        if server.is_some() {
+            self.dev_server = server;
+            self.keep_on = Some(true);
+            return Task::done(Msg::Poll);
+        }
+        Task::none()
+    }
+
+    /// This Mac runs the server: a local install, or the harness's dev server.
+    fn local(&self) -> bool {
+        self.mode == Some(Mode::Local) || self.dev_server.is_some()
+    }
+
+    /// Hold or release the power assertion to match the setting and the server, then update the menu's status row.
+    fn sync_awake(&mut self) {
+        let want = awake::want(self.keep_on, self.local(), self.serving == Some(true));
+        let held = self.awake.set(want);
+        if held != want && !self.awake_failed {
+            eprintln!("keep awake: couldn't hold the power assertion; this Mac may sleep");
+        }
+        self.awake_failed = held != want; // logged once per failure, not on every poll
+        self.refresh_status();
+    }
+
+    /// The menu's status row, set only when its text changes (no timer: polls, toggles and sleep notices call this).
+    fn refresh_status(&mut self) {
+        let line = menu::status_line(self.status());
+        if line != self.status
+            && let Some(bar) = &self.menu
+        {
+            bar.set_status(&line);
+            self.status = line;
+        }
+    }
+
+    fn status(&self) -> menu::Status {
+        menu::Status {
+            // Before a mode is chosen (first-run setup), this Mac is about to be the server, not "your other server".
+            local: self.mode != Some(Mode::Remote),
+            serving: self.serving,
+            awake: self.awake.held(),
+            sleeping: awake::going_to_sleep(),
+            devices: self.devices,
+        }
+    }
+
+    fn set_keep_on(&mut self, on: bool) {
+        self.keep_on = Some(on);
+        if !self.dev
+            && let Err(e) = awake::save_choice(&self.p.support, on)
+        {
+            eprintln!("keep awake: couldn't save the choice: {e}");
+        }
+        self.sync_awake();
     }
 
     /// A background unpack of the bundled runtime, when the bundle's differs from the installed one.
@@ -615,8 +732,13 @@ impl Setup {
         }
     }
 
-    /// Signs in, then shows the F8 notice if the runtime upgrade failed.
+    /// Asks "Keep my music on" once (first setup, or the first launch after this update), then signs in and shows
+    /// the F8 notice if the runtime upgrade failed.
     fn finish(&mut self, app: &mut App) -> Task<Msg> {
+        if self.keep_on.is_none() {
+            self.stage = Stage::KeepOn(true);
+            return Task::none();
+        }
         let t = self.sign_in(app);
         if self.upgrade_failed {
             self.fault = Some(Fault::UpgradeFailed);
@@ -833,23 +955,53 @@ impl Setup {
                 app.update(AppMsg::TourStart).map(Msg::App)
             }
             Msg::Poll => {
-                if self.polling || self.dev {
+                if self.polling || (self.dev && self.dev_server.is_none()) {
                     return Task::none();
                 }
                 self.polling = true;
-                let watch = matches!(self.stage, Stage::Off) && self.mode == Some(Mode::Local);
-                let port = local::port(&self.p);
+                let watch = matches!(self.stage, Stage::Off) && self.local();
+                let (port, dev_token) = match &self.dev_server {
+                    Some((port, token)) => (*port, Some(token.clone())),
+                    None => (local::port(&self.p), None),
+                };
+                let env = self.p.env.clone();
+                let dev = self.dev_server.is_some();
+                let read_power = cfg!(target_os = "macos") && (self.panel || self.polls.is_multiple_of(4)); // polls are 15 s apart: about once a minute
+                self.polls = self.polls.wrapping_add(1);
                 blocking(move || {
                     let healthy = watch.then(|| local::healthy(port));
-                    let disabled = healthy == Some(false) && local::is_disabled();
-                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port) }
+                    let disabled = !dev && healthy == Some(false) && local::is_disabled();
+                    let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
+                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t));
+                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
-                .map(|m| m.unwrap_or(Msg::Polled { healthy: None, online: true, disabled: false, lan: None }))
+                .map(|m| {
+                    m.unwrap_or(Msg::Polled {
+                        healthy: None,
+                        online: true,
+                        disabled: false,
+                        lan: None,
+                        devices: None,
+                        power: None,
+                    })
+                })
             }
-            Msg::Polled { healthy, online, disabled, lan } => {
+            Msg::Polled { healthy, online, disabled, lan, devices, power } => {
                 self.polling = false;
                 self.offline = !online;
                 self.lan = lan;
+                if let Some(p) = self.fake_power.or(power) {
+                    self.power = p;
+                }
+                if healthy.is_some() {
+                    self.serving = healthy;
+                    self.devices = devices;
+                }
+                // Another computer serves, or setup is (re)starting the server: nothing to keep awake for yet.
+                if !self.local() || !matches!(self.stage, Stage::Off) {
+                    self.serving = None;
+                }
+                self.sync_awake();
                 if let Some(bar) = &self.menu {
                     bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                 }
@@ -880,6 +1032,7 @@ impl Setup {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
                 }
+                self.refresh_status();
                 // Windows: no window yet on the first ticks; ask again until it attaches (about 5 s).
                 #[cfg(windows)]
                 if self.menu.is_some() && !self.menu_attached && self.menu_attach_tries > 0 {
@@ -891,6 +1044,41 @@ impl Setup {
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
+            }
+            Msg::KeepOnToggle(on) => {
+                if let Stage::KeepOn(v) = &mut self.stage {
+                    *v = on;
+                }
+                Task::none()
+            }
+            Msg::KeepOnContinue => {
+                let Stage::KeepOn(on) = self.stage else { return Task::none() };
+                self.set_keep_on(on);
+                if self.dev {
+                    self.stage = Stage::Off;
+                    return Task::none();
+                }
+                self.finish(app)
+            }
+            Msg::SetKeepOn(on) => {
+                self.set_keep_on(on);
+                Task::none()
+            }
+            Msg::PowerRead(p) => {
+                self.power = p;
+                Task::none()
+            }
+            Msg::ClosePanel => {
+                self.panel = false;
+                Task::none()
+            }
+            Msg::OpenSettings => {
+                awake::open_settings();
+                Task::none()
+            }
+            Msg::SleepChanged => {
+                self.refresh_status();
+                Task::none()
             }
             Msg::MenuWindow(_hwnd) => {
                 #[cfg(windows)]
@@ -1100,6 +1288,19 @@ impl Setup {
                 menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
                 Task::none()
             }
+            menu::Action::Power if local || self.dev_server.is_some() => {
+                // During setup the window shows setup screens, so the menu item does nothing until setup is done.
+                // Otherwise open the panel and read the power source now.
+                self.panel = matches!(self.stage, Stage::Off);
+                if self.panel && self.fake_power.is_none() {
+                    return blocking(awake::power).map(|p| Msg::PowerRead(p.unwrap_or_default()));
+                }
+                Task::none()
+            }
+            menu::Action::Power => {
+                menu::info(menu::POWER_REMOTE);
+                Task::none()
+            }
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
             // One removal at a time: a second click while the first runs does nothing.
@@ -1127,12 +1328,12 @@ impl Setup {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let menu = Subscription::run(menu_events);
+        let menu = Subscription::batch([Subscription::run(menu_events), Subscription::run(sleep_events)]);
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let menu = Subscription::none();
+        let menu = Subscription::run(sleep_events);
         let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
         let mut subs = vec![menu];
-        if !self.dev {
+        if !self.dev || self.dev_server.is_some() {
             subs.push(iced::time::every(Duration::from_secs(poll_secs)).map(|_| Msg::Poll));
         }
         // The guide moves on by itself (Tailscale installed, signed in, a phone connected): look every 3 s.
@@ -1161,6 +1362,30 @@ fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
         use iced::futures::{SinkExt, StreamExt};
         while let Some(id) = rx.next().await {
             if out.send(Msg::MenuEvent(id)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Sleep and wake notices from `awake::watch_sleep`, forwarded the same way (a blocking thread, no timer).
+fn sleep_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(4);
+        let notices = awake::sleep_notices();
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while notices.recv().is_ok() {
+                if let Err(e) = tx.try_send(())
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while rx.next().await.is_some() {
+            if out.send(Msg::SleepChanged).await.is_err() {
                 break;
             }
         }
@@ -1430,6 +1655,93 @@ impl Setup {
     }
 }
 
+fn keep_on_switch<'a>(on: bool, msg: fn(bool) -> Msg) -> El<'a> {
+    let switch = toggler(on).on_toggle(msg).size(22.0).style(|_, status| {
+        let on = matches!(status, toggler::Status::Active { is_toggled: true } | toggler::Status::Hovered { is_toggled: true });
+        toggler::Style {
+            background: Background::Color(if on { th::ACCENT } else { th::FILL_3 }),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(if on { th::INVERSE } else { th::TEXT }),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: None,
+            border_radius: None,
+            padding_ratio: 0.1,
+        }
+    });
+    let label = column![t(awake::KEEP_ON, th::TITLE, th::TEXT), t(awake::KEEP_ON_SUB, th::SECONDARY, th::TEXT_2)].spacing(th::S4);
+    container(row![label.width(Length::Fill), switch].spacing(th::S16).align_y(iced::Center))
+        .padding(th::S16)
+        .width(Length::Fill)
+        .style(|_| container::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE_2, th::R_BOX), ..Default::default() })
+        .into()
+}
+
+fn step_icon(k: awake::StepKind) -> char {
+    match k {
+        awake::StepKind::KeepOpen => th::icon::VINYL,
+        awake::StepKind::Lid | awake::StepKind::PlugIn => th::icon::WARNING,
+        awake::StepKind::Setting => th::icon::SHIELD_CHECK,
+        awake::StepKind::Wake => th::icon::RADIO,
+    }
+}
+
+impl Setup {
+    fn keep_on_view(&self, on: bool) -> El<'_> {
+        let body = column![
+            row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12),
+            t(awake::WHY, th::BODY, th::TEXT_2),
+            keep_on_switch(on, Msg::KeepOnToggle),
+            t("You can change this any time: Tapedeck menu › Keep My Music On…", th::SECONDARY_SM, th::TEXT_3),
+            container(pill(CONTINUE, true, Msg::KeepOnContinue)).align_right(Length::Fill),
+        ]
+        .spacing(th::S16);
+        card(body, 520.0)
+    }
+
+    /// "Keep My Music On…": the switch, the why, and what else this Mac needs.
+    fn panel_view(&self) -> El<'_> {
+        let close = button(ico(th::icon::CLOSE, 18.0, th::TEXT_2))
+            .padding(6)
+            .style(|_, status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed).then_some(Background::Color(th::FILL_2)),
+                border: th::radius(th::R_PILL),
+                ..Default::default()
+            })
+            .on_press(Msg::ClosePanel);
+        let head = row![t(awake::KEEP_ON, th::PAGE_TITLE, th::TEXT).width(Length::Fill), close].align_y(iced::Center);
+        let steps = awake::steps(self.power).into_iter().map(|s| -> El<'_> {
+            row![
+                ico(step_icon(s.kind), 16.0, th::ACCENT),
+                column![t(s.title, th::LABEL, th::TEXT), t(s.body, th::SECONDARY, th::TEXT_2)].spacing(th::S2).width(Length::Fill),
+            ]
+            .spacing(th::S12)
+            .into()
+        });
+        let kind = if self.power.laptop { "On this MacBook" } else { "On this Mac" };
+        let body = column![
+            head,
+            t(awake::WHY, th::BODY, th::TEXT_2),
+            keep_on_switch(self.keep_on == Some(true), Msg::SetKeepOn),
+            t(kind, th::TITLE, th::TEXT),
+            column(steps).spacing(th::S12),
+            pill(awake::settings_button(self.power), false, Msg::OpenSettings),
+        ]
+        .spacing(th::S16);
+        // Solid, unlike `card`: the panel sits over the player's covers, not over the setup backdrop.
+        container(body)
+            .padding(26)
+            .width(560.0)
+            .style(|_| container::Style {
+                background: Some(th::SOLID.into()),
+                border: th::border(th::LINE, th::R_PANEL),
+                ..Default::default()
+            })
+            .into()
+    }
+}
+
 impl Setup {
     fn anywhere_view(&self, v: View) -> El<'_> {
         let a = &self.anywhere;
@@ -1638,6 +1950,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, w
         Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
         Stage::Working(step) => Some(backdrop(s.working_view(*step))),
         Stage::Account(form) => Some(backdrop(s.account_view(form))),
+        Stage::KeepOn(on) => Some(backdrop(s.keep_on_view(*on))),
     };
     let mut layers = match screen {
         Some(sc) => stack![sc.map(wrap)],
@@ -1645,6 +1958,11 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, w
             let mut l = stack![player()];
             if let Some(f) = &s.fault {
                 let scrim = container(card(fault_body(f, false), 520.0))
+                    .center(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
+                l = l.push(El::from(scrim).map(wrap));
+            } else if s.panel {
+                let scrim = container(s.panel_view())
                     .center(Length::Fill)
                     .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
                 l = l.push(El::from(scrim).map(wrap));

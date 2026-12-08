@@ -1347,7 +1347,7 @@ fn http_get(addr: SocketAddr, path: &str, token: Option<&str>) -> Option<(u16, S
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n").ok()?;
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).ok()?;
     let mut buf = Vec::new();
     s.take(1 << 20).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
@@ -1434,6 +1434,17 @@ pub fn owner_get(port: u16, path: &str, token: &str, trusted: bool) -> Option<(u
 
 pub fn healthy(port: u16) -> bool {
     is_tapedeck_health(port)
+}
+
+/// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.
+pub fn listening_devices(port: u16, token: &str) -> Option<u32> {
+    devices_at(loopback(port), token)
+}
+
+fn devices_at(addr: SocketAddr, token: &str) -> Option<u32> {
+    let (code, body) = http_get(addr, "/api/listeners", Some(token))?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200)?;
+    v["devices"].as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
 /// Poll `/api/health` until it says tapedeck, for at most `secs`. Blocking: run it off the UI thread.
@@ -1697,6 +1708,39 @@ mod tests {
         let d = std::env::temp_dir().join(format!("tapedeck-local-test-{}-{name}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// One canned HTTP answer from a throwaway listener; returns its address and the request it got.
+    fn answer_once(answer: &'static str) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // Read the whole request first: answering and closing early would reset the client's connection.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn listeners_reads_the_device_count_with_the_owner_token() {
+        let (addr, h) = answer_once("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"devices\": 2}");
+        assert_eq!(devices_at(addr, "tok-123"), Some(2));
+        let req = h.join().unwrap();
+        assert!(req.starts_with("GET /api/listeners ") && req.contains("Authorization: Bearer tok-123"), "{req}");
+        let (addr, h) = answer_once("HTTP/1.0 403 Forbidden\r\n\r\n{\"devices\": 9}");
+        assert_eq!(devices_at(addr, "agent"), None, "a refused request is no count");
+        h.join().unwrap();
     }
 
     /// A fake home with an env file; returns (home, paths, library).

@@ -572,11 +572,13 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .login-card .hint code { font: 400 12px/18px "Geist Mono", ui-monospace, monospace; color: var(--text); }
 
   /* offline banner, pinned under the status bar */
-  .p-offline { display: flex; position: fixed; z-index: 90; left: 16px; right: 16px; top: calc(var(--sat) + 6px); align-items: center; gap: 10px; height: 44px; border-radius: 12px;
-    background: linear-gradient(rgba(232,180,90,.13), rgba(232,180,90,.13)), var(--solid); color: var(--warn); padding: 0 14px; font-size: 13px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
-  body.offline .view { padding-top: calc(var(--sat) + 56px); }
+  .p-offline { display: flex; position: fixed; z-index: 90; left: 16px; right: 16px; top: calc(var(--sat) + 6px); align-items: center; gap: 10px; min-height: 44px; border-radius: 12px;
+    background: linear-gradient(rgba(232,180,90,.13), rgba(232,180,90,.13)), var(--solid); color: var(--warn); padding: 8px 14px; font-size: 13px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+  body.offline .view { padding-top: calc(var(--sat) + 68px); }  /* the banner can wrap to two lines */
   .p-offline .ph { font-size: 18px; }
   .p-offline span { margin-left: auto; color: var(--text-2); font-weight: 400; }
+  .p-offline b { font-weight: inherit; line-height: 17px; }
+  .p-offline span { flex: none; }
 
   /* toast above the mini player; the more menu as a bottom sheet */
   .toast { display: flex; align-items: center; gap: 10px; left: 16px; right: 16px; transform: none; bottom: calc(150px + max(var(--sab) - 12px, 12px)); min-height: 48px; border-radius: 14px;

@@ -564,9 +564,12 @@ impl AudioBackend for NativePlayer {
         if let Some(t) = &self.current {
             *t.seek.lock().unwrap() = Some(seconds);
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
-            // song) in the moment before the decoder gets to the seek.
-            self.shared.finished.store(false, Ordering::Relaxed);
-            self.shared.eof.store(false, Ordering::Relaxed);
+            // song) in the moment before the decoder gets to the seek. Not after a failed load, though: no
+            // decoder is left to finish it again, so playback would stick silent.
+            if self.shared.error.lock().unwrap().is_none() {
+                self.shared.finished.store(false, Ordering::Relaxed);
+                self.shared.eof.store(false, Ordering::Relaxed);
+            }
         }
     }
     fn set_volume(&mut self, volume: f32) {
@@ -648,8 +651,16 @@ mod tests {
             out_thread: None,
         };
         p.load("http://127.0.0.1:9/never");
-        p.shared.eof.store(true, Ordering::Relaxed);
+        // A song that failed to load (what the decoder's `fail` leaves): its "finished" is what moves the
+        // queue on, and no decoder is left to set it again, so a seek must not clear it. (The decoder here is
+        // still retrying the dead address for many seconds, so it doesn't touch these meanwhile.)
+        *p.shared.error.lock().unwrap() = Some("can't read the stream".into());
         p.shared.finished.store(true, Ordering::Relaxed);
+        p.seek(30.0);
+        assert!(p.is_finished(), "a seek after a failed load would leave playback stuck");
+        // A song that plays: a seek back clears it at once.
+        *p.shared.error.lock().unwrap() = None;
+        p.shared.eof.store(true, Ordering::Relaxed);
         p.seek(30.0);
         assert!(!p.is_finished());
     }

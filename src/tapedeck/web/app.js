@@ -137,7 +137,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, changing: false };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -154,6 +154,7 @@ function leaveCurrent() {
 
 // from: what the list is called ("Quick picks", an album title); the phone's Now Playing shows it.
 function playList(tracks, i = 0, from = "") {
+  P.endedAt = 0;  // someone chose this: never "the player moving on by itself" for the sleep timer
   const songs = tracks.filter((t) => t.video_id);
   if (!songs.length) return;
   const start = Math.max(0, songs.indexOf(tracks[i]));
@@ -251,12 +252,10 @@ function load(i, autoplay = true) {
   P.sentPlay = P.sentFinish = false;
   const t = current();
   audio.src = streamUrl(t.video_id);
-  P.changing = autoplay;  // this play() is the player moving on, not someone pressing Play
   if (autoplay) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
     audio.play().catch((err) => {
-      P.changing = false;
       if (err.name === "AbortError") return;  // a newer load, or the sleep timer, stopped it: not a failure
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
       else toast(plainError(err), true);
@@ -324,14 +323,18 @@ function markPlaying() {
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
 }
 
+// How long after a song ended a starting song still counts as the player moving on by itself (Autoplay's
+// picks can take a few seconds to arrive).
+const AUTO_ADVANCE_MS = 15000;
 // Lock screen, Control Center and car displays show play or pause from this, not from the <audio> element.
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
 audio.addEventListener("play", () => {
   setPlaybackState("playing");
   if (!SLEEP.at || Date.now() < SLEEP.at) return;
-  // The timer ran out while nothing was playing. The next song starting on its own: stop as the timer said.
-  // Someone pressing Play: they want music, so the timer is over, at full volume.
-  if (P.changing) sleepNow();
+  // The timer ran out while nothing was playing. The next song starting on its own after one ended (now, or
+  // when Autoplay's picks land): stop as the timer said. Anything else is someone choosing music (Play, a
+  // song, Next), so the timer is over, at full volume.
+  if (Date.now() - P.endedAt < AUTO_ADVANCE_MS) sleepNow();
   else endSleep();
 });
 audio.addEventListener("pause", () => setPlaybackState("paused"));
@@ -341,7 +344,7 @@ audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
 audio.addEventListener("loadeddata", () => { if (audio.paused) setPlayIcon(false, false); });
 audio.addEventListener("canplay", () => { if (!audio.paused) setPlayIcon(true, false); });
 audio.addEventListener("playing", () => {
-  P.changing = false;
+  P.endedAt = 0;
   setPlayIcon(true, false);
   syncPosition();
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
@@ -368,6 +371,7 @@ audio.addEventListener("timeupdate", () => {
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   if (SLEEP.endOfSong) { endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
   next();
 });
 audio.addEventListener("error", () => {
@@ -379,7 +383,7 @@ for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
-const togglePlay = () => { if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.changing = false; return audio.play(); };
+const togglePlay = () => { if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -647,7 +651,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { audio.pause(); endSleep(); }
+function sleepNow() { P.endedAt = 0; audio.pause(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -658,7 +662,12 @@ function setSleep(min) {
 function sleepTick() {
   if (!SLEEP.at) return;
   const left = SLEEP.at - Date.now();
-  if (left <= 0) return sleepNow();
+  if (left <= 0) {
+    // Noticed long after it ran out: nothing was playing then (this runs several times a second while
+    // playing). Unless a song just ended on its own, this is someone starting music: the timer is over.
+    const ranOutWhileStopped = -left > 5000 && Date.now() - P.endedAt >= AUTO_ADVANCE_MS;
+    return ranOutWhileStopped ? endSleep() : sleepNow();
+  }
   if (left < SLEEP_FADE_MS) {
     if (SLEEP.from == null) SLEEP.from = audio.volume;
     audio.volume = SLEEP.from * (left / SLEEP_FADE_MS);
@@ -1915,7 +1924,13 @@ async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
 }
 // A 1080 x 1350 picture (the size Instagram and Messages show whole): covers come through /api/cover, same origin,
 // so the canvas stays readable and can be saved.
+let recapBusy = false;  // a double click must not make two pictures (or two share sheets)
 async function recapImage(r) {
+  if (recapBusy) return;
+  recapBusy = true;
+  try { await drawRecap(r); } finally { recapBusy = false; }
+}
+async function drawRecap(r) {
   const W = 1080, H = 1350, c = h("canvas", { width: W, height: H }), g = c.getContext("2d");
   const bg = g.createLinearGradient(0, 0, W, H);
   bg.addColorStop(0, "#0b0d0f"); bg.addColorStop(1, "#173a2e");

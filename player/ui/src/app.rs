@@ -2245,10 +2245,10 @@ impl App {
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
     fn tick(&mut self) -> Task<Message> {
         self.position = self.audio.position();
-        if self.position > 0.0 {
-            if let Some(t0) = self.first_sound.take() {
-                eprintln!("perf: first sound {:.0} ms after the track was loaded", t0.elapsed().as_secs_f64() * 1e3);
-            }
+        if self.position > 0.0
+            && let Some(t0) = self.first_sound.take()
+        {
+            eprintln!("perf: first sound {:.0} ms after the track was loaded", t0.elapsed().as_secs_f64() * 1e3);
         }
         let mut fx = Vec::new();
         let mut tip = Task::none();

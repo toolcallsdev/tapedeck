@@ -133,6 +133,7 @@ def _no_real_covers(monkeypatch):
     """/api/feed warms covers in the background (server.warm_covers): never from the real network in tests."""
     from tapedeck import server
     monkeypatch.setattr(server, "_fetch_cover", lambda u: _NoCover())
+    monkeypatch.setattr(server, "_cover_failed", {})  # a failure one test's feed warmed must not leak into the next
 
 
 @pytest.fixture

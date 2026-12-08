@@ -31,9 +31,11 @@ def test_youtube_music_playlist_links_are_recognised():
     got = run(fn("ytPlaylistId") + """
     console.log(JSON.stringify([
       "https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG",
-      "  https://music.youtube.com/watch?v=abc&list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs  ",
+      "  https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs  ",
       "https://www.youtube.com/playlist?list=OLAK5uy_abc-DEF_123",
-      "https://youtu.be/abc?list=PLabc",
+      "https://youtu.be/playlist?list=PLabcdefghijkl",
+      "https://music.youtube.com/watch?v=abcdefghijk&list=RDAMVMabcdefghijk",
+      "https://www.youtube.com/playlist?list=WL",
       "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
       "https://evil.example/playlist?list=PLabc",
       "https://music.youtube.com.evil.example/playlist?list=PLabc",
@@ -43,7 +45,7 @@ def test_youtube_music_playlist_links_are_recognised():
     ].map(ytPlaylistId)));
     """)
     assert got == ["PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG", "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs",
-                   "OLAK5uy_abc-DEF_123", "PLabc", None, None, None, None, None, None]
+                   "OLAK5uy_abc-DEF_123", "PLabcdefghijkl", None, None, None, None, None, None, None, None]
 
 
 def test_search_opens_a_pasted_youtube_music_playlist():

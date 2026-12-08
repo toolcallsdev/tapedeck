@@ -4,7 +4,7 @@ import random
 
 from starlette.testclient import TestClient
 
-from tapedeck import server, service
+from tapedeck import server, service, ytm
 from tapedeck.genius import WARM_UP, build, catalog_rows
 from tapedeck.store import Store
 from tapedeck.ytm import YTM
@@ -29,7 +29,9 @@ class FakeApi:
         return self._call("explore", {
             "trending": {"playlist": "VLOLAK5uy_trend", "items": [
                 {"title": f"Hit {i}", "videoId": f"hit{i:08d}", "videoType": "MUSIC_VIDEO_TYPE_OMV",
-                 "artists": [{"name": f"Star {i}", "id": f"UCstar{i}"}], "thumbnails": THUMB} for i in range(3)]},
+                 "artists": [{"name": f"Star {i}", "id": f"UCstar{i}"}], "thumbnails": THUMB} for i in range(3)] + [
+                {"title": "A podcast", "videoId": "podcast0001", "videoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE",
+                 "artists": [{"name": "Talk", "id": "UCtalk"}], "thumbnails": THUMB}]},
             "new_releases": [{"title": "Fresh", "artists": [{"name": "Newcomer", "id": "UCnew"}],
                               "browseId": "MPREb_fresh", "thumbnails": THUMB}],
         })
@@ -61,7 +63,7 @@ def test_catalog_is_trending_new_releases_two_moods_and_charts():
     assert [s["id"] for s in shelves] == ["catalog-trending", "catalog-new", "catalog-mood-feel-good",
                                           "catalog-mood-chill", "catalog-charts"]
     trending = shelves[0]["items"]
-    assert [t.video_id for t in trending] == ["hit00000000", "hit00000001", "hit00000002"]
+    assert [t.video_id for t in trending] == ["hit00000000", "hit00000001", "hit00000002"]  # no podcast
     assert shelves[1]["items"][0].kind == "album" and shelves[1]["items"][0].album_id == "MPREb_fresh"
     assert shelves[2]["title"] == "Feel good" and len(shelves[2]["items"]) == 12  # a row, not all 20
     charts = shelves[4]["items"]
@@ -75,7 +77,10 @@ def test_catalog_keeps_what_answered_and_is_cached():
     assert next(s["id"] for s in y.catalog()) == "catalog-mood-feel-good"  # explore down: the rest still shows
     n = len(api.calls)
     y.catalog()
-    assert len(api.calls) == n + 1  # only the failed part is asked again; the others come from the cache
+    assert len(api.calls) == n  # all from the cache; the failed part waits CATALOG_RETRY before it is asked again
+    y._failed_parts["explore"] -= ytm.CATALOG_RETRY + 1
+    y.catalog()
+    assert api.calls[n:] == ["explore"]
 
 
 def test_cold_start_leads_with_the_public_catalog(tmp_path, deck_env):
@@ -141,6 +146,27 @@ def test_new_owner_feed_starts_with_trending_and_prefetches_it(deck_env, monkeyp
     assert asked[:6] == [f"trend{i:06d}" for i in range(6)]  # the songs a new listener is most likely to tap
 
 
+def test_a_cover_that_failed_is_not_fetched_again_on_every_feed(deck_env, monkeypatch):
+    fetched = []
+
+    class Gone:
+        status_code, headers = 404, {"content-type": "text/html"}
+
+        def close(self):
+            pass
+    monkeypatch.setattr(server, "_fetch_cover", lambda u: fetched.append(u) or Gone())
+    monkeypatch.setattr(server, "_covers", server.OrderedDict())
+    monkeypatch.setattr(server, "_cover_failed", {})
+    feed = {"shelves": [{"items": [{"cover": "https://lh3.googleusercontent.com/gone=w60-h60"}]}]}
+    assert server.warm_covers(feed) == 0 and len(fetched) == 1
+    server.warm_covers(feed)
+    assert len(fetched) == 1  # remembered as failed
+    for u in server._cover_failed:
+        server._cover_failed[u] -= server.COVER_RETRY + 1
+    server.warm_covers(feed)
+    assert len(fetched) == 2  # asked again after COVER_RETRY
+
+
 class _Resp:
     def __init__(self):
         self.status_code, self.headers = 200, {"content-type": "image/jpeg"}
@@ -156,15 +182,15 @@ def test_feed_covers_are_fetched_before_the_browser_asks(deck_env, monkeypatch):
     fetched = []
     monkeypatch.setattr(server, "_fetch_cover", lambda u: fetched.append(u) or _Resp())
     monkeypatch.setattr(server, "_covers", server.OrderedDict())
-    feed = {"shelves": [{"items": [{"cover": "https://lh3.googleusercontent.com/a=w60-h60"},
-                                   {"cover": "https://lh3.googleusercontent.com/a=w60-h60"},  # the same art twice
+    feed = {"shelves": [{"items": [{"cover": "https://lh3.googleusercontent.com/warmtest=w60-h60"},
+                                   {"cover": "https://lh3.googleusercontent.com/warmtest=w60-h60"},  # the same art twice
                                    {"cover": "https://evil.example/x.jpg"},  # not a host we proxy
                                    {"title": "no art"}]}]}
     assert server.warm_covers(feed) == 1
-    assert fetched == ["https://lh3.googleusercontent.com/a=w300-h300-l90-rj"]
+    assert fetched == ["https://lh3.googleusercontent.com/warmtest=w300-h300-l90-rj"]
     assert server.warm_covers(feed) == 0  # cached: nothing fetched again
     client = TestClient(server.create_app({"owner": "o" * 16, "agent": "a" * 16}, prewarm=False))
-    r = client.get("/api/cover", params={"u": "https://lh3.googleusercontent.com/a=w60-h60", "s": server.CARD_PX,
+    r = client.get("/api/cover", params={"u": "https://lh3.googleusercontent.com/warmtest=w60-h60", "s": server.CARD_PX,
                                          "t": "o" * 16})
     assert r.status_code == 200 and r.content == b"jpeg"
     assert len(fetched) == 1  # the card the web app shows came from the warmed cache

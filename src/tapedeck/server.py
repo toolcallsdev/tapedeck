@@ -49,6 +49,8 @@ COVER_MAX_BYTES = 5 * 1024 * 1024
 COVERS_KEPT = 400
 CARD_PX = 300  # the size the web app asks for on Discover cards (app.js `cover(t)` and `pArt(t, 300)`)
 _warming: set[str] = set()
+_cover_failed: dict[str, float] = {}  # upstream cover URL -> when warming it last failed
+COVER_RETRY = 3600
 _HTTP: requests.Session | None = None
 _HTTP_LOCK = threading.Lock()
 _ORIG_REQUESTS_GET = requests.get
@@ -677,16 +679,27 @@ def warm_covers(feed: dict, size: int = CARD_PX) -> int:
             if c and COVER_HOSTS.match(c):
                 u = _cover_url(c, size)
                 with _covers_lock:
-                    if u in _covers or u in _warming:
-                        continue
+                    failed = _cover_failed.get(u)
+                    if u in _covers or u in _warming or (failed and time.monotonic() - failed < COVER_RETRY):
+                        continue  # cached, being fetched, or failed lately (asked again after COVER_RETRY)
                     _warming.add(u)
                 urls.append(u)
 
     def one(u):
         try:
-            return not isinstance(_cover(u), str)
+            ok_ = not isinstance(_cover(u), str)
         except requests.RequestException:
-            return False
+            ok_ = False
+        try:
+            with _covers_lock:
+                if ok_:
+                    _cover_failed.pop(u, None)
+                else:
+                    _cover_failed[u] = time.monotonic()
+                    if len(_cover_failed) > 2000:  # bounded: forget the oldest half
+                        for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
+                            _cover_failed.pop(k, None)
+            return ok_
         finally:
             with _covers_lock:
                 _warming.discard(u)

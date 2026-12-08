@@ -88,15 +88,28 @@ function pumpCovers() {
     img.src = img.dataset.src;
   }
 }
-// Queued while near the screen; a cover scrolled past before its turn leaves the queue, so after a fast scroll the
-// ones you stopped on come first.
+// Queued once within 300 px of the page's scroll area (#view, so the margin applies); a cover scrolled past before
+// its turn leaves the queue, so after a fast scroll the ones you stopped on come first. A sideways shelf clips its
+// covers with no margin, so a cover coming into view also queues the next COVERS_AHEAD in its row.
+const COVERS_AHEAD = 4;
+function queueCover(img, ahead = false) {
+  if (img.dataset.queued || img.getAttribute("src")) return;
+  img.dataset.queued = ahead ? "ahead" : "1";
+  coverQueue.push(img);
+}
 const coverSeen = "IntersectionObserver" in window ? new IntersectionObserver((seen) => {
   for (const { target: img, isIntersecting } of seen) {
-    if (isIntersecting && !img.dataset.queued) { img.dataset.queued = "1"; coverQueue.push(img); }
-    else if (!isIntersecting && img.dataset.queued) { delete img.dataset.queued; coverQueue.splice(coverQueue.indexOf(img), 1); }
+    if (isIntersecting) {
+      queueCover(img);
+      const row = img.closest(".row, .p-shelf");
+      if (row) {
+        const waiting = [...row.querySelectorAll("img[data-src]:not([src])")];
+        waiting.slice(waiting.indexOf(img) + 1, waiting.indexOf(img) + 1 + COVERS_AHEAD).forEach((n) => queueCover(n, true));
+      }
+    } else if (img.dataset.queued === "1") { delete img.dataset.queued; coverQueue.splice(coverQueue.indexOf(img), 1); }
   }
   pumpCovers();
-}, { rootMargin: "200px" }) : null;
+}, { root: view, rootMargin: "300px 0px" }) : null;
 function coverImg(src, attrs = {}) {
   const img = h("img", { ...attrs, alt: "" });
   if (coverSeen) { img.dataset.src = src; coverSeen.observe(img); } else img.src = src;
@@ -722,8 +735,10 @@ function ytPlaylistId(q) {
   let u;
   try { u = new URL(String(q).trim()); } catch (e) { return null; }
   if (!/^https?:$/.test(u.protocol) || !/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  // A song link that also names a mix (watch?v=…&list=RD…) is a song, not a playlist; WL/LL need a signed-in account.
+  if (u.searchParams.get("v")) return null;
   const id = u.searchParams.get("list");
-  return id && /^[A-Za-z0-9_-]{2,64}$/.test(id) ? id : null;
+  return id && /^[A-Za-z0-9_-]{12,64}$/.test(id) ? id : null;
 }
 let searchState = { q: "", kind: "songs" };
 let searchAbort = null;

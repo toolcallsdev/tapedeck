@@ -19,6 +19,7 @@ mod system;
 pub(crate) mod tour;
 
 use crate::app::{App, Hover, Load, Message, Route};
+use crate::sleep::Sleep;
 use crate::coach::Side;
 use tour::Stop;
 use crate::covers::{PX_LARGE, PX_SMALL};
@@ -311,7 +312,8 @@ impl App {
         w::icon_button_sized(glyph, th::ICON_BUTTON, Some(Message::Like(t.clone())))
     }
 
-    /// Speaker button: click mutes and unmutes (⌘↑ / ⌘↓ step the volume).
+    /// Speaker button: click mutes and unmutes (⌘↑ / ⌘↓ step the volume). On the desktop the
+    /// speaker picker sits beside it.
     pub(crate) fn volume_button(&self, size: f32) -> El<'_> {
         let g = if self.volume <= 0.0 {
             icon::SPEAKER_MUTE
@@ -320,7 +322,43 @@ impl App {
         } else {
             icon::SPEAKER
         };
-        w::icon_button(g, size, th::TEXT_2, Some(Message::ToggleMute))
+        let mute = w::icon_button(g, size, th::TEXT_2, Some(Message::ToggleMute));
+        if !self.speaker_picker {
+            return mute;
+        }
+        row![self.speaker_button(size), mute].spacing(th::S2).align_y(iced::Center).into()
+    }
+
+    /// Pick the speaker (AirPlay, Bluetooth, USB, the Mac's own), and the sleep timer.
+    fn speaker_button(&self, size: f32) -> El<'_> {
+        let open = self.speakers.is_some();
+        let tint = if self.sleep.is_some() { th::ACCENT } else { th::TEXT_2 };
+        let anchor = w::icon_button(icon::SPEAKER_HIFI, size, tint, Some(Message::SpeakerMenu(!open)));
+        let menu = self.speakers.as_ref().map(|names| {
+            let picked = self.audio.output_device();
+            let mark = |on: bool| if on { icon::CHECK } else { icon::SPEAKER_HIFI };
+            let mut rows = vec![w::menu_row(mark(picked.is_none()), "This Mac's current speaker", th::TEXT, Message::PickSpeaker(None))];
+            for n in names {
+                let on = picked.as_deref() == Some(n.as_str());
+                rows.push(w::menu_row(mark(on), n.clone(), th::TEXT, Message::PickSpeaker(Some(n.clone()))));
+            }
+            if let Some(p) = picked.filter(|p| !names.contains(p)) {
+                rows.push(w::menu_row(icon::WARNING, format!("{p} (not connected)"), th::TEXT_3, Message::PickSpeaker(Some(p.clone()))));
+            }
+            rows.push(w::menu_divider());
+            let now = Instant::now();
+            if let Some(t) = self.sleep {
+                rows.push(w::menu_row(icon::TIMER, t.label(now), th::ACCENT, Message::SpeakerMenu(false)));
+                rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
+            } else {
+                for m in [15, 30, 45, 60] {
+                    rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
+                }
+                rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
+            }
+            w::menu_box(rows)
+        });
+        w::popup(anchor, menu, Message::SpeakerMenu(false)).into()
     }
 
     // ------------------------------------------------------------ top bar

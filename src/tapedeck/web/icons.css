@@ -43,3 +43,8 @@
 .ph.ph-user:before{content:"\e4c2"}
 .ph.ph-wifi-high:before{content:"\e4ea"}
 .ph.ph-link:before{content:"\e2e2"}
+.ph.ph-export:before{content:"\eaf0"}
+.ph.ph-timer:before{content:"\e492"}
+.ph.ph-copy:before{content:"\e1ca"}
+.ph.ph-calendar-blank:before{content:"\e10a"}
+.ph.ph-image:before{content:"\e2ca"}

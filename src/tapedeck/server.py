@@ -184,6 +184,15 @@ def r_history(request):
     return ok(deck(request).history(min(int(request.query_params.get("limit", 50)), 500)))
 
 
+def r_recap(request):
+    q = request.query_params
+    try:
+        tz = int(q.get("tz", 0))
+    except ValueError as e:
+        raise ValueError("tz must be minutes, like JavaScript's getTimezoneOffset()") from e
+    return ok(deck(request).recap(q.get("period", ""), tz))
+
+
 def r_history_entry(request):
     return ok({"removed": deck(request).clear_history(int(request.path_params["id"]))})
 
@@ -457,6 +466,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
+        Route("/api/recap", r_recap, methods=get),
         Route("/api/autoplay/{id}", r_autoplay, methods=get),
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),

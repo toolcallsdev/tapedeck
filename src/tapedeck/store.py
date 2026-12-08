@@ -102,6 +102,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "account" not in cols:
             self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+        if "duration" not in cols:  # song length in seconds, for the recap's minutes; older events stay NULL
+            self.db.execute("ALTER TABLE events ADD COLUMN duration REAL")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
         if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
             # one transaction: a crash midway leaves the old table intact, and a stray private_new is cleared
@@ -238,11 +240,13 @@ class Store:
             raise ValueError("event needs a video_id")
         arts = track.get("artists") or []
         artist = ", ".join(arts) if isinstance(arts, list) else str(arts)
-        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        duration = track.get("duration")
+        duration = float(duration) if isinstance(duration, (int, float)) and 0 < duration < 86400 else None
+        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
+                        " duration) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),
                          track.get("album"), track.get("album_id"), track.get("artist_id"), track.get("cover"), event,
-                         self.account))
+                         self.account, duration))
         self.db.commit()
 
     def history(self, n: int) -> list[dict]:

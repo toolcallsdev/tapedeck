@@ -38,6 +38,7 @@
       <a href="#/discover" data-nav="discover"><i class="ph ph-sparkle"></i> Discover</a>
       <a href="#/search" data-nav="search"><i class="ph ph-magnifying-glass"></i> Search</a>
       <a href="#/library" data-nav="library"><i class="ph ph-music-notes"></i> Library</a>
+      <a href="#/recap" data-nav="recap"><i class="ph ph-calendar-blank"></i> Recap</a>
       <a href="#/activity" data-nav="activity"><i class="ph ph-list-checks"></i> Activity <span id="busy" class="count" hidden></span></a>
       <a href="#/privacy" data-nav="privacy"><i class="ph ph-shield-check"></i> Privacy</a>
       <a href="#/system" data-nav="system"><i class="ph ph-gear"></i> System</a>
@@ -58,6 +59,7 @@
         <div class="seek"><span id="t-cur" class="mono">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="t-dur" class="mono">0:00</span></div>
       </div>
       <div class="vol">
+        <button id="sleep-btn" class="icon" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
         <button id="queue-btn" class="icon" title="Queue"><i class="ph ph-queue"></i></button>
         <button id="expand" class="icon" title="Full screen player"><i class="ph ph-arrows-out-simple"></i></button>
         <i class="ph ph-speaker-high"></i><input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
@@ -93,6 +95,7 @@
         <button id="fs-toggle" class="icon big" title="Play"><i class="ph ph-play"></i></button>
         <button id="fs-next" class="icon" title="Next"><i class="ph ph-skip-forward"></i></button>
         <button id="fs-queue" class="icon" title="Queue"><i class="ph ph-queue"></i></button>
+        <button id="fs-sleep" class="icon" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
       </div>
       <div class="vol fs-vol"><i class="ph ph-speaker-high"></i><input id="fs-volume" type="range" min="0" max="100" value="90" aria-label="Volume"></div>
     </div>

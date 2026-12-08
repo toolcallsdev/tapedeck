@@ -39,6 +39,33 @@ impl Track {
     pub fn artist_line(&self) -> String {
         self.artists.join(", ")
     }
+
+    /// A link friends can open without Tapedeck: a song goes through song.link (it opens in Spotify, Apple Music
+    /// or YouTube), albums, playlists and artists go to YouTube Music. Same links as the web app's Share.
+    pub fn share_link(&self) -> Option<String> {
+        const YTM: &str = "https://music.youtube.com";
+        match self.kind {
+            Kind::Song => self.video_id.as_ref().map(|v| format!("https://song.link/y/{v}")),
+            Kind::Album => self.album_id.as_ref().map(|a| format!("{YTM}/browse/{a}")),
+            Kind::Playlist => {
+                let id = self.playlist_id.as_deref()?;
+                Some(format!("{YTM}/playlist?list={}", id.strip_prefix("VL").unwrap_or(id)))
+            }
+            Kind::Artist => self.artist_id.as_ref().map(|a| format!("{YTM}/channel/{a}")),
+        }
+    }
+
+    /// "Title — Artist" and the link on the next line, for pasting into a message.
+    pub fn share_text(&self) -> Option<String> {
+        let link = self.share_link()?;
+        let by = self.artist_line();
+        let line = if by.is_empty() || matches!(self.kind, Kind::Artist | Kind::Playlist) {
+            self.title.clone()
+        } else {
+            format!("{} \u{2014} {by}", self.title)
+        };
+        Some(format!("{line}\n{link}"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

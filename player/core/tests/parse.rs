@@ -120,3 +120,16 @@ fn status_before_the_first_youtube_check_parses() {
     let y = st.youtube.unwrap();
     assert_eq!((y.youtube, y.at, y.detail.as_deref()), (None, None, Some("not checked yet")));
 }
+
+#[test]
+fn share_links_open_without_tapedeck() {
+    let t = |v: serde_json::Value| -> tapedeck_core::Track { serde_json::from_value(v).unwrap() };
+    let song = t(serde_json::json!({ "title": "Song", "artists": ["A", "B"], "video_id": "aaaaaaaaaaa" }));
+    assert_eq!(song.share_text().as_deref(), Some("Song \u{2014} A, B\nhttps://song.link/y/aaaaaaaaaaa"));
+    let album = t(serde_json::json!({ "kind": "album", "title": "Alb", "artists": ["A"], "album_id": "MPREb_x" }));
+    assert_eq!(album.share_link().as_deref(), Some("https://music.youtube.com/browse/MPREb_x"));
+    let pl = t(serde_json::json!({ "kind": "playlist", "title": "Mix", "playlist_id": "VLPLabc" }));
+    assert_eq!(pl.share_text().as_deref(), Some("Mix\nhttps://music.youtube.com/playlist?list=PLabc"));
+    let nothing = t(serde_json::json!({ "title": "Local file" }));
+    assert_eq!(nothing.share_text(), None);
+}

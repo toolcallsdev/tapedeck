@@ -20,8 +20,16 @@ muda = { version = "0.22", default-features = false }
 rfd = { version = "0.18", default-features = false }
 trash = "5"
 libc = "0.2"
+# Cover artwork for Now Playing (same features the ui crate already builds).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # Dev-harness quiet mode: run as a background accessory (same objc2 versions winit 0.30 uses).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
+# Now Playing (Control Center, media keys, AirPods): MediaPlayer.framework through the objc2 0.6 crates muda
+# already builds (no MediaPlayer binding crate: `nowplaying.rs` sends the few messages it needs itself).
+objc2-06 = { package = "objc2", version = "0.6" }
+foundation-03 = { package = "objc2-foundation", version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSDictionary", "NSData", "NSGeometry", "NSObject"] }
+appkit-03 = { package = "objc2-app-kit", version = "0.3", default-features = false, features = ["std", "NSImage"] }
+block2 = "0.6"

@@ -678,6 +678,9 @@ pub mod icon {
     pub const SHIELD_CHECK: char = '\u{e40c}';
     pub const CLOCK_BACK: char = '\u{e1a0}';
     pub const UNDO: char = '\u{e038}';
+    pub const SPEAKER_HIFI: char = '\u{ea08}';
+    pub const TIMER: char = '\u{e492}';
+    pub const EXPORT: char = '\u{eaf0}';
 }
 
 #[cfg(test)]

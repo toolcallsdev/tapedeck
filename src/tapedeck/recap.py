@@ -1,0 +1,86 @@
+"""Your month or year in Tapedeck, built from one account's own listening events.
+
+A "play" event is one listen. Minutes add the song length of every listen that reached the end (a "finish" event);
+a finished song whose length was never stored is counted in `untimed` instead of guessed.
+Kept apart from the Profile page's weekly stats (`/api/profile`, another branch) on purpose.
+"""
+import re
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+from .store import Store, artist_key
+
+PERIOD = re.compile(r"^(\d{4})(?:-(\d{2}))?$")
+TOP = 5
+
+
+def _range(period: str) -> tuple[datetime, datetime, str]:
+    m = PERIOD.match(period or "")
+    if not m:
+        raise ValueError("period must be a year (2026) or a month (2026-12)")
+    year, month = int(m.group(1)), m.group(2)
+    if not 2000 <= year <= 2100:
+        raise ValueError("period year is out of range")
+    if month is None:
+        return datetime(year, 1, 1), datetime(year + 1, 1, 1), str(year)
+    mon = int(month)
+    if not 1 <= mon <= 12:
+        raise ValueError("period month must be 01-12")
+    start = datetime(year, mon, 1)
+    end = datetime(year + (mon == 12), mon % 12 + 1, 1)
+    return start, end, f"{start:%B} {year}"
+
+
+def _ranked(c: Counter) -> list[tuple[str, int]]:
+    """Most first; ties in a stable order (by key)."""
+    return sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
+    """tz_offset_min: the listener's JS `Date.getTimezoneOffset()` (minutes behind UTC), so months follow their clock."""
+    start, end, label = _range(period)
+    shift = timedelta(minutes=tz_offset_min)
+    lo = (start.replace(tzinfo=timezone.utc) + shift).timestamp()
+    hi = (end.replace(tzinfo=timezone.utc) + shift).timestamp()
+    rows = store.db.execute(
+        "SELECT ts, video_id, title, artist, cover, event, duration FROM events"
+        " WHERE account=? AND event IN ('play','finish') AND ts>=? AND ts<? ORDER BY ts",
+        (store.account, lo, hi)).fetchall()
+    plays: Counter = Counter()
+    artists: Counter = Counter()
+    names: dict[str, str] = {}
+    days: Counter = Counter()
+    info: dict[str, dict] = {}
+    seconds, untimed = 0.0, 0
+    for r in rows:
+        vid = r["video_id"]
+        info[vid] = {"video_id": vid, "title": r["title"], "artist": r["artist"], "cover": r["cover"]}
+        if r["event"] == "finish":
+            if r["duration"]:
+                seconds += r["duration"]
+            else:
+                untimed += 1
+            continue
+        plays[vid] += 1
+        local = datetime.fromtimestamp(r["ts"], timezone.utc) - shift
+        days[local.strftime("%Y-%m-%d")] += 1
+        for name in (n.strip() for n in (r["artist"] or "").split(",")):
+            if name:
+                k = artist_key(name)
+                names.setdefault(k, name)
+                artists[k] += 1
+    busiest = max(days.items(), key=lambda kv: (kv[1], kv[0])) if days else None
+    return {
+        "period": period,
+        "label": label,
+        "plays": sum(plays.values()),
+        "songs": len(plays),
+        "artists": len(artists),
+        "minutes": round(seconds / 60),
+        "untimed": untimed,
+        "top_songs": [{**info[v], "plays": n} for v, n in _ranked(plays)[:TOP]],
+        "top_artists": [{"name": names[k], "plays": n} for k, n in _ranked(artists)[:TOP]],
+        "busiest_day": {"date": busiest[0], "plays": busiest[1]} if busiest else None,
+        "generated": time.time(),
+    }

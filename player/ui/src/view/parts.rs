@@ -251,6 +251,9 @@ impl App {
         if t.album_id.is_some() && t.kind != Kind::Album {
             rows.push(item(icon::DISC, "Go to album", RowAct::GoAlbum));
         }
+        if t.share_link().is_some() {
+            rows.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
+        }
         if t.artist_id.is_some() {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }

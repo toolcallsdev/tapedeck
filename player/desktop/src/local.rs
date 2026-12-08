@@ -841,6 +841,19 @@ impl SessionStore for DesktopStore {
             self.inner.clear();
         }
     }
+    // Device settings belong to this Mac, whichever server it uses.
+    fn volume(&self) -> Option<f32> {
+        self.inner.volume()
+    }
+    fn save_volume(&self, v: f32) {
+        self.inner.save_volume(v)
+    }
+    fn output_device(&self) -> Option<String> {
+        self.inner.output_device()
+    }
+    fn save_output_device(&self, name: Option<&str>) {
+        self.inner.save_output_device(name)
+    }
 }
 
 #[cfg(test)]
@@ -1200,6 +1213,46 @@ mod tests {
         let squatted =
             DesktopStore { inner: Box::new(Never), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| false };
         assert_eq!(squatted.load(), None);
+    }
+
+    /// The volume and the picked speaker belong to this Mac: the store in front of the Keychain must pass
+    /// them through, or the app forgets both on every launch.
+    #[test]
+    fn desktop_store_remembers_volume_and_speaker() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Mem(Mutex<(Option<f32>, Option<String>)>);
+        impl SessionStore for Mem {
+            fn load(&self) -> Option<Session> {
+                None
+            }
+            fn save(&self, _: &Session) {}
+            fn clear(&self) {}
+            fn volume(&self) -> Option<f32> {
+                self.0.lock().unwrap().0
+            }
+            fn save_volume(&self, v: f32) {
+                self.0.lock().unwrap().0 = Some(v);
+            }
+            fn output_device(&self) -> Option<String> {
+                self.0.lock().unwrap().1.clone()
+            }
+            fn save_output_device(&self, name: Option<&str>) {
+                self.0.lock().unwrap().1 = name.map(str::to_owned);
+            }
+        }
+        let s = DesktopStore {
+            inner: Box::new(Mem::default()),
+            paths: paths(&tmp("store-dev")),
+            signed_out: AtomicBool::new(false),
+            owner_ok: |_| true,
+        };
+        s.save_volume(0.3);
+        s.save_output_device(Some("AirPods"));
+        assert_eq!(s.volume(), Some(0.3));
+        assert_eq!(s.output_device().as_deref(), Some("AirPods"));
+        s.save_output_device(None);
+        assert_eq!(s.output_device(), None);
     }
 
     #[test]

@@ -76,12 +76,34 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, format!("{v}"));
         }
     }
+    fn output_device(&self) -> Option<String> {
+        let name = std::fs::read_to_string(support_file("output")?).ok()?;
+        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+    fn save_output_device(&self, name: Option<&str>) {
+        // Dev-harness runs never change the owner's saved speaker.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("output") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, name.unwrap_or(""));
+        }
+    }
 }
 
 /// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.
 fn volume_file() -> Option<std::path::PathBuf> {
+    support_file("volume")
+}
+
+/// `~/Library/Application Support/tapedeck/<name>`: small settings, one value per file
+/// (`output`: the picked speaker's name, empty for the system default).
+fn support_file(name: &str) -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"))
+    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck").join(name))
 }
 
 /// Dev only: a session from the environment that never touches the Keychain.
@@ -123,6 +145,7 @@ impl AudioBackend for NoAudio {
 
 mod local;
 mod menu;
+mod nowplaying;
 mod setup;
 
 struct Desktop {
@@ -135,6 +158,8 @@ struct Desktop {
     drag: Option<(usize, f32)>,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
+    /// Control Center / media keys / AirPods.
+    np: nowplaying::NowPlaying,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +171,10 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    /// A media key, Control Center or AirPods command.
+    Remote(nowplaying::Remote),
+    /// Cover bytes for the Now Playing artwork of this song.
+    Art(String, Option<Vec<u8>>),
 }
 
 fn after(secs: f64, m: Msg) -> Task<Msg> {
@@ -194,7 +223,9 @@ fn boot() -> (Desktop, Task<Msg>) {
         Some(token) => Box::new(EnvSession(Session { base: base.clone(), token })),
         None => Box::new(local::DesktopStore::new(Box::new(Keychain))),
     };
+    let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
+    app.speaker_picker = picker;
     let mut tasks = vec![first.map(Msg::App)];
     app.perf = env("TAPEDECK_PERF").is_some();
     let route = env("TAPEDECK_ROUTE");
@@ -281,11 +312,53 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
+    let np = nowplaying::NowPlaying::new();
+    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, np }, Task::batch(tasks))
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    let t = update_inner(d, m);
+    Task::batch([t, now_playing(d)])
+}
+
+/// Tell the system what plays now (only when something changed), and fetch the song's cover once.
+fn now_playing(d: &mut Desktop) -> Task<Msg> {
+    let app = &d.app;
+    let track = app.current_track();
+    d.np.sync(&nowplaying::Now { track, playing: app.is_playing(), position: app.position(), duration: app.duration() });
+    let Some(id) = d.np.want_art(track) else { return Task::none() };
+    let Some(url) = track.and_then(|t| t.cover.as_deref()).map(|c| app.client().cover_url(c, 600)) else { return Task::none() };
+    Task::perform(
+        async move {
+            let r = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+            r.bytes().await.ok().map(|b| b.to_vec())
+        },
+        move |bytes| Msg::Art(id.clone(), bytes),
+    )
+}
+
+fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Remote(r) => {
+            use nowplaying::Remote as R;
+            let playing = d.app.is_playing();
+            let m = match r {
+                R::Play if !playing => Message::TogglePlay,
+                R::Pause if playing => Message::TogglePlay,
+                R::Toggle => Message::TogglePlay,
+                R::Next => Message::Next,
+                R::Prev => Message::Prev,
+                R::Seek(s) => Message::Seek(s),
+                R::Play | R::Pause => return Task::none(),
+            };
+            d.app.update(m).map(Msg::App)
+        }
+        Msg::Art(id, bytes) => {
+            if let Some(b) = bytes {
+                d.np.set_art(id, b);
+            }
+            Task::none()
+        }
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         Msg::App(m) => {
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
@@ -378,7 +451,11 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    Subscription::batch([d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)])
+    Subscription::batch([
+        d.app.subscription().map(Msg::App),
+        d.setup.subscription().map(Msg::Setup),
+        nowplaying::commands().map(Msg::Remote),
+    ])
 }
 
 /// The dev harness is driving this run (captures, benches, timings), or the caller asked for quiet.

@@ -535,6 +535,16 @@ pub fn menu_row<'a>(glyph: char, label: impl text::IntoFragment<'a>, color: Colo
     .into()
 }
 
+/// A hairline between groups of menu rows.
+pub fn menu_divider<'a>() -> Element<'a, Message> {
+    container(container(iced::widget::Space::new()).width(Length::Fill).height(th::LINE_W).style(|_| container::Style {
+        background: Some(th::LINE.into()),
+        ..Default::default()
+    }))
+    .padding([th::S4, 0.0])
+    .into()
+}
+
 /// The menu surface (`solid`, `line-2` border, toast shadow), as the account menu draws it.
 pub fn menu_box<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     container(iced::widget::column(rows).width(th::MENU_W))

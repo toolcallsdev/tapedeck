@@ -3,6 +3,7 @@
 
 use crate::covers::{self, Covers, Key, PX_LARGE, PX_SHELF, PX_SMALL, PX_TINT};
 use crate::palette::{self, Action, Filter, PItem, YtLink};
+use crate::sleep::{Sleep, Step, Timer};
 use crate::theme::{self as th, motion};
 use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
@@ -31,6 +32,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// The speaker the user picked last (`None`: the system default).
+    fn output_device(&self) -> Option<String> {
+        None
+    }
+    fn save_output_device(&self, _: Option<&str>) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -104,6 +110,8 @@ pub enum RowAct {
     Hide,
     /// Undo the download job that wrote this library song (owner only).
     Undo(i64),
+    /// Copy a link friends can open without Tapedeck.
+    CopyLink,
 }
 
 /// One line of the History list: a day label, or entry `.0` of the loaded history.
@@ -187,6 +195,14 @@ pub enum Message {
     /// The seek rail was let go: seek to where it was dragged.
     SeekRelease,
     Volume(f32),
+    /// Open or close the speaker menu beside the volume.
+    SpeakerMenu(bool),
+    /// Play on this speaker (`None`: the system default), and remember it.
+    PickSpeaker(Option<String>),
+    /// Start a sleep timer, or turn it off.
+    SleepTimer(Option<Sleep>),
+    /// Copy the song's (album's, playlist's) link and title.
+    CopyLink(Track),
     /// Save the volume if no change came after change number `.0`.
     SaveVolume(u64),
     ToggleMute,
@@ -373,6 +389,13 @@ pub struct Bench {
 }
 
 pub struct App {
+    /// The backend can pick a speaker (the desktop app; a browser can't): show the speaker button.
+    pub speaker_picker: bool,
+    /// The speaker menu is open with these speakers.
+    pub(crate) speakers: Option<Vec<String>>,
+    /// A running sleep timer, and the share of the volume it plays at now.
+    pub(crate) sleep: Option<Timer>,
+    sleep_gain: f32,
     pub(crate) client: Client,
     store: Box<dyn SessionStore>,
     pub(crate) audio: Box<dyn AudioBackend>,
@@ -527,9 +550,16 @@ impl App {
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
         let mut audio = audio;
         audio.set_volume(volume);
+        if let Some(speaker) = store.output_device() {
+            audio.set_output_device(Some(speaker));
+        }
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let mut app = Self {
+            speaker_picker: false,
+            speakers: None,
+            sleep: None,
+            sleep_gain: 1.0,
             client,
             store,
             audio,
@@ -668,6 +698,20 @@ impl App {
 
     pub fn position(&self) -> f64 {
         self.position
+    }
+
+    /// The song playing or paused now (for the system's Now Playing).
+    pub fn current_track(&self) -> Option<&Track> {
+        self.queue.current()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.audio.is_playing()
+    }
+
+    /// The playing song's length once the audio knows it.
+    pub fn duration(&self) -> Option<f64> {
+        self.audio.duration()
     }
 
     /// The position the seek rail and time show: where it is dragged, else where audio is.
@@ -1209,6 +1253,13 @@ impl App {
                 Some(t) => self.update(Message::Like(t)),
                 None => Task::none(),
             },
+            Action::CopyLink => match track {
+                Some(t) => {
+                    self.close_palette();
+                    self.update(Message::CopyLink(t))
+                }
+                None => Task::none(),
+            },
             Action::GoAlbum => match track.and_then(|t| t.album_id) {
                 Some(id) => self.go(Route::Album(id)),
                 None => Task::none(),
@@ -1590,6 +1641,30 @@ impl App {
             Message::SeekRelease => match self.seek_drag.take() {
                 Some(s) => self.update(Message::Seek(s)),
                 None => Task::none(),
+            },
+            Message::SpeakerMenu(open) => {
+                self.speakers = open.then(|| self.audio.output_devices());
+                Task::none()
+            }
+            Message::PickSpeaker(name) => {
+                self.speakers = None;
+                self.audio.set_output_device(name.clone());
+                self.store.save_output_device(name.as_deref());
+                self.toast(match name {
+                    Some(n) => format!("Playing on {n}"),
+                    None => "Playing on the Mac's current speaker".into(),
+                })
+            }
+            Message::SleepTimer(choice) => {
+                self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
+                self.sleep_gain = 1.0;
+                self.audio.set_volume(self.volume);
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(Instant::now()));
+                self.toast(label)
+            }
+            Message::CopyLink(t) => match t.share_text() {
+                Some(text) => Task::batch([iced::clipboard::write(text), self.toast("Link copied".into())]),
+                None => self.toast("This has no link to share".into()),
             },
             Message::Volume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
@@ -2089,6 +2164,7 @@ impl App {
             },
             RowAct::Hide => self.update(Message::Hide(t)),
             RowAct::Undo(job) => self.update(Message::UndoJob(job)),
+            RowAct::CopyLink => self.update(Message::CopyLink(t)),
         }
     }
 
@@ -2224,8 +2300,29 @@ impl App {
         }
         let dur = self.duration();
         fx.extend(self.queue.on_progress(self.position, dur));
-        if self.audio.is_finished() {
+        let finished = self.audio.is_finished();
+        if finished {
             fx.extend(self.queue.on_ended());
+        }
+        // Sleep timer: "end of song" lets the next song load but not play; a timed one fades, then pauses.
+        let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
+        if let Some(timer) = self.sleep.filter(|_| !slept) {
+            match timer.step(Instant::now()) {
+                Step::Stop => slept = true,
+                Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
+                    self.sleep_gain = g;
+                    self.audio.set_volume(self.volume * g);
+                }
+                Step::Gain(_) => {}
+            }
+        }
+        if slept {
+            self.sleep = None;
+            self.sleep_gain = 1.0;
+            let t = self.run(fx);
+            self.audio.pause();
+            self.audio.set_volume(self.volume);
+            return t;
         }
         // Lyric line change starts its 180 ms highlight.
         if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
@@ -2785,6 +2882,8 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub pauses: usize,
+        pub speaker: Option<String>,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
@@ -2794,9 +2893,20 @@ mod tests {
             self.0.borrow_mut().loads += 1;
         }
         fn play(&mut self) {}
-        fn pause(&mut self) {}
+        fn pause(&mut self) {
+            self.0.borrow_mut().pauses += 1;
+        }
         fn seek(&mut self, s: f64) {
             self.0.borrow_mut().seeks.push(s);
+        }
+        fn output_devices(&self) -> Vec<String> {
+            vec!["MacBook Pro Speakers".into(), "Kitchen (AirPlay)".into()]
+        }
+        fn output_device(&self) -> Option<String> {
+            self.0.borrow().speaker.clone()
+        }
+        fn set_output_device(&mut self, name: Option<String>) {
+            self.0.borrow_mut().speaker = name;
         }
         fn set_volume(&mut self, v: f32) {
             self.0.borrow_mut().volumes.push(v);
@@ -2822,6 +2932,7 @@ mod tests {
     struct Store {
         volume: Option<f32>,
         saved: Rc<RefCell<Vec<f32>>>,
+        speaker: Rc<RefCell<Option<String>>>,
     }
 
     impl SessionStore for Store {
@@ -2836,6 +2947,12 @@ mod tests {
         }
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
+        }
+        fn output_device(&self) -> Option<String> {
+            self.speaker.borrow().clone()
+        }
+        fn save_output_device(&self, name: Option<&str>) {
+            *self.speaker.borrow_mut() = name.map(str::to_owned);
         }
     }
 
@@ -2866,6 +2983,59 @@ mod tests {
             },
             false,
         )
+    }
+
+    #[test]
+    fn picked_speaker_is_used_and_remembered() {
+        let store = Store::default();
+        let saved = store.speaker.clone();
+        *saved.borrow_mut() = Some("Kitchen (AirPlay)".into());
+        let (mut app, calls) = test_app_with(store);
+        // The saved speaker is asked for at start.
+        assert_eq!(calls.borrow().speaker.as_deref(), Some("Kitchen (AirPlay)"));
+        let _ = app.update(Message::SpeakerMenu(true));
+        assert_eq!(app.speakers.as_ref().map(Vec::len), Some(2));
+        let _ = app.update(Message::PickSpeaker(None));
+        assert!(app.speakers.is_none(), "picking closes the menu");
+        assert_eq!(calls.borrow().speaker, None);
+        assert_eq!(*saved.borrow(), None);
+        let _ = app.update(Message::PickSpeaker(Some("MacBook Pro Speakers".into())));
+        assert_eq!(saved.borrow().as_deref(), Some("MacBook Pro Speakers"));
+    }
+
+    #[test]
+    fn sleep_timer_fades_then_pauses_and_puts_the_volume_back() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::Volume(0.8));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some());
+        // Five seconds left: half the volume.
+        app.sleep = Some(Timer::At(Instant::now() + Duration::from_secs(5)));
+        let _ = app.update(Message::Tick(Instant::now()));
+        let v = *calls.borrow().volumes.last().unwrap();
+        assert!((v - 0.4).abs() < 0.03, "{v}");
+        assert_eq!(calls.borrow().pauses, 0);
+        // Time is up.
+        app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().pauses, 1);
+        assert_eq!(*calls.borrow().volumes.last().unwrap(), 0.8);
+        assert!(app.sleep.is_none());
+        // Turned off before it ran out: nothing pauses, the volume is as set.
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(30))));
+        let _ = app.update(Message::SleepTimer(None));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    #[test]
+    fn copy_link_needs_a_link() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::CopyLink(song("v1", "c")));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Link copied"));
+        let _ = app.update(Message::CopyLink(Track { title: "x".into(), ..Default::default() }));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "This has no link to share"));
     }
 
     #[test]

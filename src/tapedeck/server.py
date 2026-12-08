@@ -5,6 +5,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 (agents). /mcp always runs in agent scope, whichever token is used. Media players can't set headers, so
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -31,9 +33,9 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, config, service, spotify, stream
+from . import __version__, config, exports, service, spotify, stream
 from .models import Unreachable
-from .service import Conflict, Deck, NotFound
+from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
 
 logger = logging.getLogger("tapedeck")
@@ -281,6 +283,66 @@ async def r_my_playlist(request):
 async def r_my_playlist_import(request):
     data = await body(request)
     return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+
+
+IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
+IMPORT_FILES_MAX = 200 * 1024 ** 2
+
+
+def _json_export(raw: bytes) -> "exports.Export":
+    """The JSON a browser or the Mac app sends for an unpacked folder, as an Export. Runs on a worker thread."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise ValueError("body must be JSON") from e
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    files, binary, zips = data.get("files") or {}, data.get("raw") or {}, data.get("zips") or {}
+    for what, m in (("files", files), ("raw", binary), ("zips", zips)):
+        if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
+            raise BadRequest(f'{what} must be {{"path": "{"text" if what == "files" else "base64"}"}}')
+    try:
+        decoded = {k: base64.b64decode(v, validate=True) for k, v in binary.items()}
+        raw_zips = {k: base64.b64decode(v, validate=True) for k, v in zips.items()}
+    except ValueError as e:
+        raise ValueError("raw and zips must be base64") from e
+    return exports.Export.from_files({**{k: v.encode() for k, v in files.items()}, **decoded}, raw_zips)
+
+
+async def r_my_import(request):
+    """GET: the latest library import and its progress. POST: start one, from the export zip as the raw body
+    (Content-Type application/zip), or from JSON picked out of a folder: {"files": {"path/in/export": "text"},
+    "raw": {path: base64} for files whose bytes matter (a UTF-16 text export), "zips": {path: base64}}."""
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).library_import()))
+    d = deck(request)
+    d._owner_only("library imports")  # before reading a large body
+    d.check_import_free()
+    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if ctype == "application/json":
+        raw = bytearray()
+        async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
+            raw += chunk
+            if len(raw) > IMPORT_FILES_MAX:
+                raise ValueError("Those files are too large to be a music library")
+        # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with the import.
+        return ok(await _thread(lambda: d.import_library(_json_export(bytes(raw)))), 201)
+    tmp = config.data_dir() / "import-upload"
+    tmp.mkdir(parents=True, exist_ok=True)
+    path = tmp / f"{secrets.token_hex(8)}.zip"
+    try:
+        size = 0
+        with path.open("wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > IMPORT_MAX:
+                    raise ValueError("That file is larger than 4 GB. In Google Takeout, leave out videos.")
+                f.write(chunk)
+        if not size:
+            raise ValueError("Choose the zip file your music service sent you")
+        return ok(await _thread(lambda: d.import_library(exports.Export.from_path(path))), 201)
+    finally:
+        path.unlink(missing_ok=True)  # everything needed is in the database once the import has started
 
 
 def r_playlist_forget(request):
@@ -685,7 +747,10 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
-        service.fail_interrupted_imports()
+        service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
+        service.resume_imports()  # a library import the last run left half done carries on
+        for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
+            left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
@@ -718,6 +783,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
         Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
         Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/my/import", r_my_import, methods=["GET", "POST"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),

@@ -31,6 +31,7 @@ CHURN_DECAY = 0.7            # score kept per earlier impression you didn't act 
 LISTEN_AGAIN_AFTER = 3 * 86400
 OUTSIDE_SEEDS = 3            # seeds whose Spotify/SoundCloud recommendations also vote
 OUTSIDE_NEW_PER_SEED = 6     # songs only another service suggested, matched to YouTube Music, per seed and service
+FOLLOW_AFFINITY = 0.5        # an artist you followed elsewhere, as if you had played them a little
 OUTSIDE_BUDGET = 20.0        # seconds a feed build may spend on other services; later seeds go YouTube-only
 logger = logging.getLogger("tapedeck")
 
@@ -225,6 +226,13 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     for e in scores.values():
         for a in e["track"].get("artists") or []:
             affinity[norm(a)] = affinity.get(norm(a), 0.0) + e["score"]
+    # Artists you followed on another service (a library import): they count as yours, and fill artist-mix slots
+    # your plays leave empty, so someone who has only followed artists still gets mixes on day one.
+    followed = [a for a in (store.followed_artists() if hasattr(store, "followed_artists") else [])
+                if a.get("artist_id") and not (exclude and exclude(
+                    {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}))]
+    for a in followed:
+        affinity[norm(a["name"])] = affinity.get(norm(a["name"]), 0.0) + FOLLOW_AFFINITY
     known_artists = set(affinity) | set(hist["artists"])
     played_albums = {norm(e["track"].get("album") or "") for e in scores.values()} - {""}
 
@@ -233,7 +241,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     used = _Used(banned, known_keys)
     from .ytm import cover_url  # local import keeps genius testable with a fake ytm
 
-    if seeds:
+    if seeds or followed:
         pool = _Pool()
         radios: list[tuple[dict, list[dict]]] = []
 
@@ -296,6 +304,11 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             if aid and aid not in seen_ids:
                 seen_ids.add(aid)
                 top_artists.append(s)
+        spare = [a for a in followed if a["artist_id"] not in seen_ids]
+        for a in rng.sample(spare, min(len(spare), max(0, ARTIST_MIXES - len(top_artists)))):
+            seen_ids.add(a["artist_id"])
+            top_artists.append({"followed": True, "score": 0.0, "track": {
+                "kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}})
         pages: dict[str, dict] = {}
 
         def page(aid: str) -> dict:
@@ -318,7 +331,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 except Exception:
                     logger.exception("artist mix for %s unavailable", aid)
             pool.add(f"artist:{aid}", tracks, 0.8)
-            if outside_artist:  # Spotify's artist radio for the same artist joins the mix
+            if outside_artist and not s.get("followed"):  # Spotify's artist radio for the same artist joins the mix
                 have = {t.get("video_id") for t in tracks}
                 for t in vote_outside(s["track"], f"artist:{aid}", 0.8, ask=outside_artist):
                     if t.get("video_id") not in have:
@@ -479,7 +492,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                                        "cover": cover_url(r.get("thumbnails")), "artists": []} for r in related]})
 
     orbit = set(known_artists)
-    if seeds:
+    if seeds or followed:
         orbit |= {_lead(e["track"]) for e in pool.c.values()}
 
     # personal_home(): the home page of the owner's own anonymous visitor, which YouTube Music tunes from the plays
@@ -517,4 +530,4 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 subtitle = "From YouTube Music, no account"
             shelves.append({"id": f"ytm-{i}", "title": title, "subtitle": subtitle, "items": items})
 
-    return {"generated": time.time(), "cold_start": not seeds, "shelves": shelves}
+    return {"generated": time.time(), "cold_start": not (seeds or followed), "shelves": shelves}

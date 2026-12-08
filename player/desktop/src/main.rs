@@ -7,7 +7,8 @@
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
 //!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
-//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_IMPORT=<path>          on the Bring your library page, import this export zip, folder or file
 //!   TAPEDECK_PLAY=<video_id>        start playing this song first
 //!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
 //!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
@@ -171,6 +172,8 @@ struct Desktop {
     queue_shelf: Option<(String, usize)>,
     seek: Option<f64>,
     drag: Option<(usize, f32)>,
+    /// The Bring your library Open panel is up.
+    picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
     /// `TAPEDECK_PERF`: still waiting for the first frame.
@@ -187,6 +190,8 @@ enum Msg {
     Captured(window::Screenshot),
     StartBench,
     FirstFrame,
+    /// The Bring your library picker closed: the chosen export, or nothing.
+    Picked(Option<std::path::PathBuf>),
 }
 
 /// When `main` started, for the first-frame timing.
@@ -217,6 +222,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "activity" => Route::Activity,
         "privacy" => Route::Privacy,
         "system" => Route::System,
+        "import" => Route::Import,
         "queue" => Route::Queue,
         "now" => Route::NowPlaying,
         "login" => Route::Login,
@@ -298,6 +304,9 @@ fn boot() -> (Desktop, Task<Msg>) {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
         tasks.push(after(secs, Msg::StartBench));
     }
+    if let Some(p) = env("TAPEDECK_IMPORT") {
+        tasks.push(app.update(Message::ImportPath(p.into())).map(Msg::App));
+    }
     if let Some(id) = env("TAPEDECK_PLAY") {
         let c = app.client().clone();
         tasks.push(Task::perform(async move { c.track(&id).await.ok() }, |t| match t {
@@ -326,12 +335,34 @@ fn boot() -> (Desktop, Task<Msg>) {
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
     let awaiting_first_frame = app.perf;
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame }, Task::batch(tasks))
+    (
+        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, awaiting_first_frame },
+        Task::batch(tasks),
+    )
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
+        // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
+        // while it is open does nothing.
+        Msg::App(Message::ImportChoose) => {
+            if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
+        }
+        Msg::Picked(p) => {
+            d.picking = false;
+            match p {
+                Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
+                None => Task::none(),
+            }
+        }
+        Msg::App(Message::OpenLink(url)) => {
+            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+                eprintln!("couldn't open {url}: {e}");
+            }
+            Task::none()
+        }
         Msg::App(m) => {
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
@@ -388,6 +419,26 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
             iced::exit()
         }
     }
+}
+
+/// True when the Open panel may open now (none is up); marks it up.
+fn begin_pick(picking: &mut bool) -> bool {
+    !std::mem::replace(picking, true)
+}
+
+/// The picker behind "Choose file or folder…": a zip, a Library.xml, or an unpacked export folder.
+async fn choose_export() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let downloads = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir());
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose your music export");
+    if let Some(d) = &downloads {
+        dialog = dialog.set_directory(d);
+    }
+    #[cfg(target_os = "macos")]
+    let picked = dialog.pick_file_or_folder().await;
+    #[cfg(not(target_os = "macos"))]
+    let picked = dialog.pick_file().await;
+    picked.map(|h| h.path().to_path_buf())
 }
 
 /// Save the capture at 1x (the design size) and, on a Retina screen, the full 2x too.
@@ -569,6 +620,15 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_click_while_the_open_panel_is_up_does_nothing() {
+        let mut picking = false;
+        assert!(begin_pick(&mut picking), "the first click opens the panel");
+        assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
+        picking = false; // the panel closed (Msg::Picked)
+        assert!(begin_pick(&mut picking));
+    }
 
     #[test]
     fn harness_routes_cover_every_page() {

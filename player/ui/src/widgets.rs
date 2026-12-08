@@ -812,7 +812,7 @@ mod tests {
         assert!(text_width(&shown, th::BODY_SM) <= label_w + 0.5);
         assert_eq!(fit::<P>("Road trip", th::BODY_SM, label_w), "Road trip");
         // `menu_row` draws its label with that one-line text, not wrapping `t(…)`.
-        let src = include_str!("widgets.rs");
+        let src = include_str!("widgets.rs").replace("\r\n", "\n"); // Windows checks out CRLF
         let body = &src[src.find("pub fn menu_row").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(body.contains("one(label, th::BODY_SM, color)") && !body.contains("t(label"), "{body}");

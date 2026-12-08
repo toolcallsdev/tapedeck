@@ -723,7 +723,7 @@ def test_the_youtube_music_cache_survives_many_threads_past_its_size_limit():
     def work(n):
         try:
             for i in range(40):
-                y._cached(("k", n, i), 60, lambda: i)
+                y._cached(("k", n, i), 60, lambda i=i: i)
         except RuntimeError as e:
             errors.append(e)
     threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]

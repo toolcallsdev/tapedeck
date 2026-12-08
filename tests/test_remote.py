@@ -167,3 +167,16 @@ def test_ipv6_clients_share_their_64_for_the_login_limit(make):
     # A new address in the same /64 is still limited; another /64 is not.
     assert proxy.post("/api/login", json=bad, headers=ts("2001:db8:1:2::ffff")).status_code == 429
     assert proxy.post("/api/login", json=bad, headers=ts("2001:db8:1:3::1")).status_code == 401
+
+
+def test_made_up_usernames_cannot_push_a_real_one_out_of_the_limit(make, monkeypatch):
+    from tapedeck.store import Store
+    Store().set_login("owner", "boss", "secret123")
+    monkeypatch.setattr(server, "LOGIN_TABLE_MAX", 5)
+    for i in range(server.ACCOUNT_MAX_FAILS):
+        make(f"192.168.2.{i}").post("/api/login", json={"username": "boss", "password": "wrong"})
+    for i in range(30):  # a flood of names that don't exist, each from its own address
+        make(f"192.168.3.{i}").post("/api/login", json={"username": f"junk{i}", "password": "x"})
+    assert set(server._account_fails) == {"boss"}
+    r = make("192.168.4.1").post("/api/login", json={"username": "boss", "password": "secret123"})
+    assert r.status_code == 429, "the real username is still limited"

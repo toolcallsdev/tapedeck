@@ -179,3 +179,12 @@ def _forget_feeds():
         service._spare_timers.clear()
         service._spares.clear()
         service._spare_again.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_login_limits():
+    """The sign-in limits live in module-level tables; a test's wrong passwords must not carry into the next."""
+    from tapedeck import server
+    server._login_fails.clear()
+    server._account_fails.clear()
+    yield

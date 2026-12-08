@@ -537,26 +537,28 @@ async def r_login(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
-    account = username.strip().lower()[:64]
+    store = Store()
+    # Only real usernames are counted: made-up ones have nothing to protect, and can't fill the table and push a real
+    # one's count out. The reply and the scrypt cost are the same either way, so this tells a guesser nothing.
+    account = username.strip().lower() if store.has_username(username) else None
     with _login_lock:
         now = time.time()
         fails = _recent_fails(ip, now)
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        tries = _recent(_account_fails, account, now, ACCOUNT_WINDOW)
+        tries = _recent(_account_fails, account, now, ACCOUNT_WINDOW) if account else []
         if len(tries) >= ACCOUNT_MAX_FAILS:
             return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
         slot = now
         fails.append(slot)
         tries.append(slot)
-    store = Store()
     name = await run_in_threadpool(store.check_login, username, password)  # scrypt: off the event loop
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
     with _login_lock:
         for table, key in ((_login_fails, ip), (_account_fails, account)):
             with contextlib.suppress(ValueError):
-                table.get(key, []).remove(slot)
+                table.get(key, []).remove(slot)  # account None: .get gives [] and nothing is removed
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 

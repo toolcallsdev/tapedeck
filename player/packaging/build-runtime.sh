@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Builds the server runtime the Linux and Windows apps carry: resources/runtime-x86_64.tar.gz + runtime-x86_64.json.
 #   build-runtime.sh linux     (on Linux x86_64)
-#   build-runtime.sh windows   (on Windows x86_64, in Git Bash)
+#   build-runtime.sh wheels    (on Linux x86_64: only the two pure-Python wheels; prints their folder last)
+#   TAPEDECK_WHEELS=<that folder> build-runtime.sh windows   (on Windows x86_64, in Git Bash)
+# Windows installs the wheels built on Linux: built on Windows the ytmusicapi wheel differs from the one pinned by
+# YTM_WHL_SHA256, so it could not be checked.
 # The same runtime as build-dmg.sh's: python-build-standalone, tapedeck and ytmusicapi from sha256-checked GitHub
 # archives, every dependency installed with --require-hashes. The pins (Python, TD_REV, YTM_*) are read from
 # build-dmg.sh, so the three platforms never drift apart. Writes only under $ROOT; prints the resources folder last.
 set -euo pipefail
-OS="${1:?usage: build-runtime.sh linux|windows}"
+OS="${1:?usage: build-runtime.sh linux|windows|wheels}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 PKG="$REPO/player/packaging"
 ROOT="${TAPEDECK_BUILD_ROOT:-$REPO/player/target/runtime-build}"
@@ -19,11 +22,11 @@ for v in PY_TAG PY_VER YTM_REV YTM_VER YTM_TGZ_SHA256 YTM_WHL_SHA256 TD_REV TD_T
 done
 # sha256 of each python-build-standalone archive, from the release's SHA256SUMS (tag $PY_TAG, Python $PY_VER).
 case "$OS" in
-  linux)   TRIPLE=x86_64-unknown-linux-gnu; PY_SHA256=6b9a3ca15bd1a14613d89ad374d7bd2e020e7a5ac7df2ad0159fd10d8605a182
+  linux|wheels) TRIPLE=x86_64-unknown-linux-gnu; PY_SHA256=6b9a3ca15bd1a14613d89ad374d7bd2e020e7a5ac7df2ad0159fd10d8605a182
            PYREL=bin/python3; DENO=bin/deno ;;
   windows) TRIPLE=x86_64-pc-windows-msvc;   PY_SHA256=cf57a88854708ab4db73fbc025cad94bc690edf199302e64c6dcad5723417382
            PYREL=python.exe;  DENO=Scripts/deno.exe ;;
-  *) echo "usage: build-runtime.sh linux|windows" >&2; exit 2 ;;
+  *) echo "usage: build-runtime.sh linux|windows|wheels" >&2; exit 2 ;;
 esac
 [ "$PY_TAG/$PY_VER" = 20261201/3.13.18 ] || { echo "build-dmg.sh moved to Python $PY_VER+$PY_TAG: update PY_SHA256 here" >&2; exit 2; }
 sha_ok() { echo "$1  $2" | sha256sum -c -; }
@@ -57,39 +60,25 @@ LOCK_YTDLP="$(sed -n 's/^yt-dlp==\([^ ]*\).*/\1/p' "$OUT/requirements.txt")"
 PIN_YTDLP="$(sed -n 's/^yt-dlp==\([^ ]*\).*/\1/p' "$PKG/runtime-extras.txt")"
 [ -n "$LOCK_YTDLP" ] && [ "$LOCK_YTDLP" = "$PIN_YTDLP" ] || { echo "yt-dlp $LOCK_YTDLP in uv.lock, $PIN_YTDLP in runtime-extras.txt" >&2; exit 1; }
 
-YTM_TGZ="ytmusicapi-$YTM_REV.tar.gz"
-get "$ROOT/dl/$YTM_TGZ" "https://github.com/sigma67/ytmusicapi/archive/$YTM_REV.tar.gz"
-sha_ok "$YTM_TGZ_SHA256" "$ROOT/dl/$YTM_TGZ"
-tar -xzf "$ROOT/dl/$YTM_TGZ" -C "$OUT/src"
-(cd "$PKG" && SOURCE_DATE_EPOCH=1764720000 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_YTMUSICAPI="$YTM_VER" \
-  uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$OUT/src/ytmusicapi-$YTM_REV")
-YTM_WHL="$OUT/wheels/ytmusicapi-$YTM_VER-py3-none-any.whl"
-# sha256 of the RECORD inside the wheel whose whole-file hash is YTM_WHL_SHA256 (built on Linux, 2026-12-08).
-YTM_RECORD_SHA256=91e989d095313adb3032c69ee3af98cca0e622ea42f4badeaa449307019ff2ca
+YTM_WHL_NAME="ytmusicapi-$YTM_VER-py3-none-any.whl"
 if [ "$OS" = windows ]; then
-  # Windows stores other file-mode bits in the zip, so the wheel file differs while its contents do not. RECORD
-  # holds the sha256 of every file: the pinned RECORD, plus every file present and matching it, is the same wheel.
-  "$PY" -I - "$YTM_WHL" "$YTM_RECORD_SHA256" <<'PYEOF'
-import base64, csv, hashlib, io, sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-rec_name = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
-rec = z.read(rec_name)
-assert hashlib.sha256(rec).hexdigest() == sys.argv[2], "the wheel's RECORD differs from the pinned one"
-listed = {r[0]: r[1] for r in csv.reader(io.StringIO(rec.decode())) if r and r[0] != rec_name}
-assert set(z.namelist()) == set(listed) | {rec_name}, "the wheel holds files RECORD does not list"
-for name, h in listed.items():
-    algo, digest = h.split("=", 1)
-    got = base64.urlsafe_b64encode(hashlib.sha256(z.read(name)).digest()).rstrip(b"=").decode()
-    assert algo == "sha256" and got == digest, f"{name} differs from RECORD"
-print("ytmusicapi wheel: every file matches the pinned RECORD")
-PYEOF
+  [ -d "${TAPEDECK_WHEELS:-}" ] || { echo "windows: set TAPEDECK_WHEELS to the folder 'build-runtime.sh wheels' printed" >&2; exit 2; }
+  cp "$TAPEDECK_WHEELS/$YTM_WHL_NAME" "$TAPEDECK_WHEELS"/tapedeck-*-py3-none-any.whl "$OUT/wheels/"
 else
-  sha_ok "$YTM_WHL_SHA256" "$YTM_WHL"
+  YTM_TGZ="ytmusicapi-$YTM_REV.tar.gz"
+  get "$ROOT/dl/$YTM_TGZ" "https://github.com/sigma67/ytmusicapi/archive/$YTM_REV.tar.gz"
+  sha_ok "$YTM_TGZ_SHA256" "$ROOT/dl/$YTM_TGZ"
+  tar -xzf "$ROOT/dl/$YTM_TGZ" -C "$OUT/src"
+  (cd "$PKG" && SOURCE_DATE_EPOCH=1764720000 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_YTMUSICAPI="$YTM_VER" \
+    uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$OUT/src/ytmusicapi-$YTM_REV")
+  (cd "$PKG" && uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$SRC")
 fi
+YTM_WHL="$OUT/wheels/$YTM_WHL_NAME"
+sha_ok "$YTM_WHL_SHA256" "$YTM_WHL"
+TD_WHL="$(ls "$OUT/wheels"/tapedeck-*-py3-none-any.whl)"
+if [ "$OS" = wheels ]; then echo "$OUT/wheels"; exit 0; fi
 uri() { "$PY" -I -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$1"; }
 printf 'ytmusicapi @ %s --hash=sha256:%s\n' "$(uri "$YTM_WHL")" "$YTM_WHL_SHA256" > "$OUT/local-wheels.txt"
-(cd "$PKG" && uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$SRC")
-TD_WHL="$(ls "$OUT/wheels"/tapedeck-*-py3-none-any.whl)"
 printf 'tapedeck @ %s --hash=sha256:%s\n' "$(uri "$TD_WHL")" "$(sha256sum "$TD_WHL" | cut -d' ' -f1)" >> "$OUT/local-wheels.txt"
 
 uv pip install --python "$PY" --python-platform "$TRIPLE" --break-system-packages --require-hashes \

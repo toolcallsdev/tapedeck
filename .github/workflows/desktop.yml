@@ -16,7 +16,25 @@ env:
   RUST_TOOLCHAIN: "1.97.1"
 
 jobs:
+  # The two pure-Python wheels (tapedeck, ytmusicapi), built once on Linux: there the ytmusicapi wheel matches
+  # YTM_WHL_SHA256 byte for byte; built on Windows it does not. The Windows runtime installs these.
+  wheels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build and check the wheels
+        id: w
+        run: echo "dir=$(player/packaging/build-runtime.sh wheels | tail -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wheels
+          path: ${{ steps.w.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 3
+
   player:
+    needs: wheels
     strategy:
       fail-fast: false
       matrix:
@@ -56,10 +74,17 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         if: matrix.target != 'mac'
 
+      - uses: actions/download-artifact@v8.0.2
+        if: matrix.target == 'windows'
+        with:
+          name: wheels
+          path: player/target/wheels
+
       - name: Server runtime
         if: matrix.target != 'mac'
         id: runtime
         run: |
+          if [ "${{ matrix.target }}" = windows ]; then export TAPEDECK_WHEELS="$PWD/player/target/wheels"; fi
           res="$(player/packaging/build-runtime.sh ${{ matrix.target }} | tail -1)"
           # Git Bash paths (/d/a/...) mean nothing to the Rust test; D:/a/... works for both.
           if [ "${{ matrix.target }}" = windows ]; then res="$(cygpath -m "$res")"; fi

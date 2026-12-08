@@ -109,8 +109,10 @@ run_app() {
     TAPEDECK_UPDATE_URL="http://127.0.0.1:$PORT/$c/latest.json" TAPEDECK_UPDATE_APP="$W/installed-$c/Tapedeck.app" \
     TAPEDECK_E2E_MARK="$W/launched-$c.txt" "$@" "$BIN" > "$log" 2>&1 &
   local pid=$!
-  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-  if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fail "$c: the app did not quit within 60 s (log: $log)"; fi
+  # 300 s: macOS holds a freshly built binary in dyld while it scans it on first launch (seen: over 90 s on a
+  # loaded machine); later runs start at once.
+  for _ in $(seq 1 3000); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fail "$c: the app did not quit within 300 s (log: $log)"; fi
   wait "$pid" || true
   grep '^update:' "$log" | sed "s/^/  [$c] /" || true
 }
@@ -129,7 +131,8 @@ echo "== good: a signed update installs and relaunches"
 fake_app "$W/installed-good" 0.0.1 1
 run_app good TAPEDECK_UPDATE_AUTO=1
 APP="$W/installed-good/Tapedeck.app"
-for _ in $(seq 1 100); do [ -s "$W/launched-good.txt" ] && break; sleep 0.1; done
+# Up to 300 s: the swapped-in executable is new to macOS, which holds its first launch while it checks it.
+for _ in $(seq 1 3000); do [ -s "$W/launched-good.txt" ] && break; sleep 0.1; done
 [ "$(info "$APP" CFBundleShortVersionString) $(info "$APP" CFBundleVersion)" = "0.0.2 2" ] || fail "good: the app was not replaced"
 [ "$(info "$APP.previous" CFBundleShortVersionString)" = 0.0.1 ] || fail "good: the old app was not kept as .previous"
 codesign --verify --deep --strict "$APP" || fail "good: the installed app's signature is broken"

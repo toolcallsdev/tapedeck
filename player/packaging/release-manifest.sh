@@ -40,7 +40,10 @@ inside() { /usr/bin/plutil -extract "$1" raw -o - "$PLIST"; }
 [ "$(inside CFBundleShortVersionString) $(inside CFBundleVersion)" = "$VERSION $BUILD" ] \
   || die "the app in $NAME is $(inside CFBundleShortVersionString) ($(inside CFBundleVersion)), but the name says $VERSION ($BUILD)"
 codesign --verify --deep --strict "$MNT/Tapedeck.app" || die "the app in $NAME fails codesign --verify"
-hdiutil detach -quiet "$MNT"
+# A volume just opened can be briefly busy (exit 16): retry, then force.
+detached=0
+for _ in 1 2 3 4 5; do hdiutil detach -quiet "$MNT" 2>/dev/null && { detached=1; break; }; sleep 1; done
+[ "$detached" = 1 ] || hdiutil detach -force "$MNT" || die "can't close $MNT (hdiutil detach)"
 rmdir "$MNT"
 trap - EXIT
 

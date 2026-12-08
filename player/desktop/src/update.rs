@@ -901,7 +901,9 @@ impl Updater {
                 ..Default::default()
             }
         });
-        Some(container(card).center_x(Length::Fill).padding(Padding { top: th::TOP_BAR + th::S8, ..Padding::ZERO }).into())
+        // Bottom centre, above the player capsule (where setup's "ready" card sits), so it never covers the page's
+        // own top banners (offline, server unreachable).
+        Some(container(card).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: 96.0, ..Padding::ZERO }).into())
     }
 }
 

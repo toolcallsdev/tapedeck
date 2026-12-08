@@ -134,6 +134,8 @@ struct Desktop {
     queue_shelf: Option<(String, usize)>,
     seek: Option<f64>,
     drag: Option<(usize, f32)>,
+    /// The Bring your library Open panel is up.
+    picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
 }
@@ -147,6 +149,8 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    /// The Bring your library picker closed: the chosen export, or nothing.
+    Picked(Option<std::path::PathBuf>),
 }
 
 fn after(secs: f64, m: Msg) -> Task<Msg> {
@@ -286,17 +290,25 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
+    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front }, Task::batch(tasks))
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
-        Msg::App(Message::ImportChoose) => match choose_export() {
-            Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
-            None => Task::none(),
-        },
+        // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
+        // while it is open does nothing.
+        Msg::App(Message::ImportChoose) => {
+            if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
+        }
+        Msg::Picked(p) => {
+            d.picking = false;
+            match p {
+                Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
+                None => Task::none(),
+            }
+        }
         Msg::App(Message::OpenLink(url)) => {
             if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
                 eprintln!("couldn't open {url}: {e}");
@@ -353,18 +365,24 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     }
 }
 
+/// True when the Open panel may open now (none is up); marks it up.
+fn begin_pick(picking: &mut bool) -> bool {
+    !std::mem::replace(picking, true)
+}
+
 /// The picker behind "Choose file or folder…": a zip, a Library.xml, or an unpacked export folder.
-fn choose_export() -> Option<std::path::PathBuf> {
+async fn choose_export() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let downloads = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir());
-    let mut dialog = rfd::FileDialog::new().set_title("Choose your music export");
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose your music export");
     if let Some(d) = &downloads {
         dialog = dialog.set_directory(d);
     }
     #[cfg(target_os = "macos")]
-    return dialog.pick_file_or_folder();
+    let picked = dialog.pick_file_or_folder().await;
     #[cfg(not(target_os = "macos"))]
-    return dialog.pick_file();
+    let picked = dialog.pick_file().await;
+    picked.map(|h| h.path().to_path_buf())
 }
 
 /// Save the capture at 1x (the design size) and, on a Retina screen, the full 2x too.
@@ -537,6 +555,15 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_click_while_the_open_panel_is_up_does_nothing() {
+        let mut picking = false;
+        assert!(begin_pick(&mut picking), "the first click opens the panel");
+        assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
+        picking = false; // the panel closed (Msg::Picked)
+        assert!(begin_pick(&mut picking));
+    }
 
     #[test]
     fn harness_routes_cover_every_page() {

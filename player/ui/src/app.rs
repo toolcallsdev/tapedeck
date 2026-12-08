@@ -294,8 +294,12 @@ pub enum Message {
     FileDropped(std::path::PathBuf),
     /// The drop has settled: send everything dropped together as one import.
     DropsSettled,
-    ImportSent(Result<Box<ImportJob>, String>),
-    ImportLoaded(Result<Option<Box<ImportJob>>, String>),
+    /// An upload's answer, tagged with the session it was sent in (an answer after a sign-out is dropped), and the
+    /// files it left out.
+    /// An error is `(from the server, text)`: only the server's answers can mean "signed out".
+    ImportSent(u64, Result<(Box<ImportJob>, Vec<String>), (bool, String)>),
+    /// Progress, tagged with the session it was asked in (an answer after a sign-out is dropped).
+    ImportLoaded(u64, Result<Option<Box<ImportJob>>, String>),
     ImportPoll(Instant),
     /// Open a web page in the browser (the desktop shell handles it).
     OpenLink(&'static str),
@@ -440,6 +444,10 @@ pub struct App {
     /// Files dropped in one go, gathered until the drop settles; and a progress request in flight.
     import_drops: Vec<std::path::PathBuf>,
     import_polling: bool,
+    /// Files the last upload left out (too large, unreadable, not part of an export), shown under the drop zone.
+    pub(crate) import_skipped: Vec<String>,
+    /// Bumped at every sign-out: an upload answer from before it is dropped.
+    import_session: u64,
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
@@ -592,6 +600,8 @@ impl App {
             import_note: None,
             import_drops: Vec::new(),
             import_polling: false,
+            import_skipped: Vec::new(),
+            import_session: 0,
             checking: false,
             lyrics: None,
             lyric_line: (None, now),
@@ -663,7 +673,10 @@ impl App {
     fn load_import(&mut self) -> Task<Message> {
         self.import_polling = true;
         let c = self.client.clone();
-        Task::perform(async move { c.library_import().await.map(|j| j.map(Box::new)).map_err(err) }, Message::ImportLoaded)
+        let session = self.import_session;
+        Task::perform(async move { c.library_import().await.map(|j| j.map(Box::new)).map_err(err) }, move |r| {
+            Message::ImportLoaded(session, r)
+        })
     }
 
     /// An import is matching on the server: the Import page polls it.
@@ -672,23 +685,42 @@ impl App {
     }
 
     /// Read a chosen export off the main thread (a zip can be hundreds of MB), then send it.
+    /// An upload is being read or sent right now.
+    pub(crate) fn import_sending(&self) -> bool {
+        matches!(self.import_note, Some((false, _)))
+    }
+
     fn send_export(&mut self, paths: Vec<std::path::PathBuf>) -> Task<Message> {
+        if self.route == Route::Login || self.client.token().is_none() || paths.is_empty() {
+            return Task::none(); // signed out (perhaps while a drop settled): nothing to send it to
+        }
+        if self.import_sending() {
+            return Task::none(); // one upload at a time: the first one's answer decides
+        }
         if self.import_running() {
             self.import_note = Some((true, "An import is already running. Wait for it to finish.".to_owned()));
             return Task::none();
         }
         self.import_note = Some((false, "Reading your export…".to_owned()));
-        let c = self.client.clone();
+        self.import_skipped.clear();
+        let (c, session) = (self.client.clone(), self.import_session);
         Task::perform(
             async move {
                 let (tx, rx) = iced::futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
                     let _ = tx.send(tapedeck_core::export::read_many(&paths));
                 });
-                let upload = rx.await.map_err(|_| "Tapedeck stopped reading that file.".to_owned())??;
-                c.import_library(upload).await.map(Box::new).map_err(err)
+                let upload = rx
+                    .await
+                    .map_err(|_| (false, "Tapedeck stopped reading that file.".to_owned()))?
+                    .map_err(|e| (false, e))?;
+                let skipped = match &upload {
+                    tapedeck_core::export::Upload::Files { skipped, .. } => skipped.clone(),
+                    tapedeck_core::export::Upload::Zip { .. } => Vec::new(),
+                };
+                c.import_library(upload).await.map(|j| (Box::new(j), skipped)).map_err(|e| (true, err(e)))
             },
-            Message::ImportSent,
+            move |r| Message::ImportSent(session, r),
         )
     }
 
@@ -1360,6 +1392,12 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 self.account = None;
+                self.import_session += 1;
+                self.import = Load::Idle;
+                self.import_note = None;
+                self.import_skipped.clear();
+                self.import_drops.clear();
+                self.import_polling = false; // its answer will be dropped, so nothing else would clear this
                 let old = self.client.clone();
                 let base = self.login.0.clone();
                 self.store.clear();
@@ -1765,6 +1803,10 @@ impl App {
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
             Message::ImportPath(p) => self.send_export(vec![p]),
+            // A drop on the sign-in screen, or while an upload is on its way, is not an import.
+            Message::FileDropped(_) if self.route == Route::Login || self.client.token().is_none() || self.import_sending() => {
+                Task::none()
+            }
             Message::FileDropped(p) => {
                 // Several files dropped together arrive one message each: gather them, then send one import.
                 self.import_drops.push(p);
@@ -1779,18 +1821,22 @@ impl App {
                 let go = if self.route == Route::Import { Task::none() } else { self.go(Route::Import) };
                 Task::batch([go, self.send_export(paths)])
             }
-            Message::ImportSent(r) => match r {
-                Ok(job) => {
+            Message::ImportSent(session, _) if session != self.import_session => Task::none(), // signed out since
+            Message::ImportSent(_, r) => match r {
+                Ok((job, skipped)) => {
                     self.import_note = None;
+                    self.import_skipped = skipped;
                     self.import = Load::Ready(Some(*job));
                     Task::none()
                 }
-                Err(e) => {
-                    self.import_note = Some((true, e));
+                Err((true, e)) => self.failed_or_signed_out(e, |a, e| a.import_note = Some((true, e))),
+                Err((false, e)) => {
+                    self.import_note = Some((true, e)); // a local file problem: its name may contain anything
                     Task::none()
                 }
             },
-            Message::ImportLoaded(r) => {
+            Message::ImportLoaded(session, _) if session != self.import_session => Task::none(), // signed out since
+            Message::ImportLoaded(_, r) => {
                 self.import_polling = false;
                 match r {
                     Ok(j) => self.import = Load::Ready(j.map(|b| *b)),
@@ -3620,7 +3666,63 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Import));
         assert!(app.import_polling);
-        let _ = app.update(Message::ImportLoaded(Ok(None)));
+        let _ = app.update(Message::ImportLoaded(0, Ok(None)));
         assert!(!app.import_polling);
+    }
+
+    fn job() -> Box<ImportJob> {
+        Box::new(ImportJob {
+            id: 1,
+            service: "spotify".into(),
+            state: "matching".into(),
+            error: None,
+            total: 1,
+            done: 0,
+            playlists: 1,
+            songs: Default::default(),
+            likes: Default::default(),
+            artists: Default::default(),
+            missed: vec![],
+            missed_count: 0,
+        })
+    }
+
+    #[test]
+    fn a_drop_on_the_sign_in_screen_is_not_an_import() {
+        let (mut app, _) = test_app();
+        app.route = Route::Login;
+        let _ = app.update(Message::FileDropped("/x/export.zip".into()));
+        assert!(app.import_drops.is_empty());
+        assert_eq!(app.route, Route::Login);
+    }
+
+    #[test]
+    fn a_second_upload_waits_for_the_first() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::ImportPath("/x/a.zip".into()));
+        assert!(app.import_sending());
+        app.import_skipped = vec!["kept".into()];
+        let _ = app.update(Message::ImportPath("/x/b.zip".into()));
+        assert_eq!(app.import_skipped, vec!["kept".to_owned()], "the second upload never started");
+        let _ = app.update(Message::FileDropped("/x/c.zip".into()));
+        assert!(app.import_drops.is_empty(), "a drop while one is on its way is ignored");
+    }
+
+    #[test]
+    fn upload_answers_sign_out_on_401_drop_after_sign_out_and_carry_the_skipped_list() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec!["cat.jpg (not part of a music export)".into()]))));
+        assert_eq!(app.import_skipped, vec!["cat.jpg (not part of a music export)".to_owned()]);
+        assert!(app.import_running());
+        let _ = app.update(Message::ImportSent(0, Err((false, "No library file Tapedeck could read: Playlist401.json (too large).".into()))));
+        assert_ne!(app.route, Route::Login, "a file name with 401 in it is not a sign-out");
+        let _ = app.update(Message::ImportSent(0, Err((true, "signed out (401)".into()))));
+        assert_eq!(app.route, Route::Login, "a 401 while sending signs out");
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec![]))));
+        assert!(matches!(app.import, Load::Idle), "an answer from before the sign-out is dropped");
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
+        assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
+        assert!(!app.import_polling, "and polling can start again after signing back in");
     }
 }

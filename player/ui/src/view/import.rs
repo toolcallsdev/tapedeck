@@ -115,13 +115,16 @@ impl App {
     }
 
     fn import_drop(&self) -> El<'_> {
-        let busy = self.import_running() || matches!(&self.import_note, Some((false, _)));
+        let busy = self.import_running() || self.import_sending();
         let note: El<'_> = match &self.import_note {
             Some((true, e)) => row![w::ico(icon::WARNING, th::ICON_SM, th::DANGER), w::t(e.as_str(), th::BODY_SM, th::DANGER)]
                 .spacing(th::S8)
                 .align_y(iced::Center)
                 .into(),
             Some((false, n)) => line(n.as_str()),
+            None if !self.import_skipped.is_empty() => {
+                w::t(format!("Left out: {}", self.import_skipped.join(", ")), th::SECONDARY, th::TEXT_3).align_x(iced::Center).into()
+            }
             None => Space::new().into(),
         };
         let body = column![

@@ -2255,6 +2255,7 @@ mod tests {
         assert!(!again.dir.exists());
     }
 
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     fn test_app() -> App {
         let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
@@ -2262,6 +2263,7 @@ mod tests {
 
     /// A first run (it began on the welcome) goes from sign-in to the onboarding's taste step, and writes the
     /// marker; the next launch of the same install shows no welcome and no onboarding.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     #[test]
     fn onboarding_opens_once_after_a_first_run_and_never_for_an_existing_install() {
         let (home, res) = fake_bundle("onboard");
@@ -2292,6 +2294,7 @@ mod tests {
 
     /// A first run that quit after "Get started" picks the onboarding up again; an install that never started one
     /// (an existing user) is not sent through it.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     #[test]
     fn a_quit_first_run_resumes_and_an_existing_install_does_not_start() {
         let (home, _) = fake_bundle("resume");

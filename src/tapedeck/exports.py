@@ -7,14 +7,18 @@ everything else in the export (play history, account details, videos) is never o
 Where each format comes from is recorded in `.planning/2026-12-08-bulk-import.md`.
 """
 import csv
+import functools
 import io
 import json
 import plistlib
 import re
+import tempfile
 import zipfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Self
 from xml.parsers.expat import ExpatError
 
 from .models import Track
@@ -23,6 +27,8 @@ MAX_FILE = 100 * 1024 * 1024    # one file inside an export; a library file is t
 MAX_TOTAL = 512 * 1024 * 1024   # everything read from one export, so a zip bomb can't fill memory
 MAX_ENTRIES = 200_000           # files listed across the export and the zips inside it
 MAX_DEPTH = 2                   # zips inside zips: Apple's export goes outer → Apple_Media_Services → Tracks.json.zip
+MAX_NESTED = 20                 # zips inside zips opened per export (Apple's: 2, or a few "Part N of M")
+NESTED_MAX = 2 * 1024 ** 3      # one zip inside a zip, copied out once to a temporary file
 READ_SUFFIXES = (".json", ".csv", ".xml", ".txt")
 
 
@@ -44,9 +50,19 @@ class Library:
 class Export:
     """The readable files of one export, by path inside it ("/"-separated)."""
 
-    def __init__(self, files: dict[str, Callable[[], bytes]]):
+    def __init__(self, files: dict[str, Callable[[], bytes]], stack: ExitStack | None = None):
         self.files = files
         self.total = 0
+        self._stack = stack or ExitStack()  # the zips and temporary files the readers above keep open
+
+    def close(self) -> None:
+        self._stack.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     @classmethod
     def from_files(cls, files: dict[str, bytes]) -> "Export":
@@ -55,19 +71,20 @@ class Export:
     @classmethod
     def from_path(cls, path: Path) -> "Export":
         path = Path(path)
+        walk = _Walk()
         if path.is_dir():
             out = {}
             for f in sorted(path.rglob("*")):
                 rel = f.relative_to(path).as_posix()
                 if f.is_file() and f.suffix.lower() == ".zip":
-                    out.update(_zip_files(zipfile.ZipFile(f), rel + "/", 0))
+                    out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(f)), rel + "/", 0, walk))
                 elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
                     out[rel] = (lambda f=f: _read_capped(f.open("rb")))
                 if len(out) > MAX_ENTRIES:
                     raise ValueError("That folder has too many files to be a music export")
-            return cls(out)
+            return cls(out, walk.stack)
         if zipfile.is_zipfile(path):
-            return cls(_zip_files(zipfile.ZipFile(path), "", 0))
+            return cls(_zip_files(walk.stack.enter_context(zipfile.ZipFile(path)), "", 0, walk), walk.stack)
         if path.suffix.lower() in READ_SUFFIXES:  # a single Library.xml or playlist file
             return cls({path.name: lambda: _read_capped(path.open("rb"))})
         raise ValueError("Choose the zip file or folder your music service sent you")
@@ -118,26 +135,54 @@ def _read_capped(f) -> bytes:
     return data
 
 
-def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, seen: list[int] | None = None) -> dict[str, Callable[[], bytes]]:
-    seen = seen if seen is not None else [0]
+class _Walk:
+    """One export's walk through its zips: what it keeps open, and the counts the limits apply to."""
+
+    def __init__(self):
+        self.stack = ExitStack()
+        # memory up to 32 MB, then disk; every one is entered on `stack`, which closes it
+        self.temp = functools.partial(tempfile.SpooledTemporaryFile, max_size=32 * 1024 * 1024)
+        self.entries = 0
+        self.nested = 0
+
+    def spool(self, z: zipfile.ZipFile, info: zipfile.ZipInfo):
+        """Copy a zip inside a zip out once (memory up to 32 MB, then a temporary file), so reading its files
+        doesn't decompress the outer entry again on every seek. Stops at NESTED_MAX whatever the entry claims."""
+        f = self.stack.enter_context(self.temp())
+        copied = 0
+        with z.open(info) as src:
+            while chunk := src.read(1024 * 1024):
+                copied += len(chunk)
+                if copied > NESTED_MAX:
+                    raise ValueError("A zip inside that export is too large")
+                f.write(chunk)
+        f.seek(0)
+        return f
+
+
+def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict[str, Callable[[], bytes]]:
     out: dict[str, Callable[[], bytes]] = {}
     for info in z.infolist():
-        seen[0] += 1
-        if seen[0] > MAX_ENTRIES:
+        walk.entries += 1
+        if walk.entries > MAX_ENTRIES:
             raise ValueError("That zip has too many files to be a music export")
         if info.is_dir():
             continue
         name = _clean(prefix + info.filename)
         low = name.lower()
         if low.endswith(".zip"):  # Apple's export is a zip of zips
-            if depth >= MAX_DEPTH:
+            if depth >= MAX_DEPTH or info.file_size > NESTED_MAX:
                 continue
+            walk.nested += 1
+            if walk.nested > MAX_NESTED:
+                raise ValueError("That zip has too many zips inside it to be a music export")
             try:
-                out.update(_zip_files(zipfile.ZipFile(z.open(info)), name + "/", depth + 1, seen))
+                inner = walk.stack.enter_context(zipfile.ZipFile(walk.spool(z, info)))
             except zipfile.BadZipFile:
                 continue
+            out.update(_zip_files(inner, name + "/", depth + 1, walk))
         elif low.endswith(READ_SUFFIXES) and not PurePosixPath(name).name.startswith("._"):
-            out[name] = (lambda info=info: _read_capped(z.open(info)))
+            out[name] = (lambda info=info, z=z: _read_capped(z.open(info)))
     return out
 
 

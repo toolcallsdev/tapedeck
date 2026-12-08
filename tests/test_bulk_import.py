@@ -314,3 +314,19 @@ def test_a_json_upload_is_capped_by_what_arrives_not_by_content_length(client, m
         yield b'"}}'
     r = client.post("/api/my/import", content=chunks(), headers={**H, "Content-Type": "application/json"})
     assert r.status_code == 400 and "too large" in r.json()["error"]
+
+
+def test_only_a_few_zips_inside_a_zip_are_opened(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    monkeypatch.setattr(exports, "MAX_NESTED", 3)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i in range(5):
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as zi:
+                zi.writestr("x.json", b"{}")
+            z.writestr(f"part{i}.zip", inner.getvalue())
+    (tmp_path / "many.zip").write_bytes(buf.getvalue())
+    with pytest.raises(ValueError, match="too many zips"):
+        exports.Export.from_path(tmp_path / "many.zip")

@@ -926,7 +926,8 @@ class Deck:
         self._owner_only("library imports")
         if self.store.importing():
             raise Conflict("An import is already running. Wait for it to finish, then try again.")
-        lib = exports.read(export)
+        with export:  # every file is read here; the zips and temporary files close after
+            lib = exports.read(export)
         playlists = [(p.key, _playlist_name(p.name), [t.to_dict() for t in p.songs]) for p in lib.playlists if p.songs]
         likes = [t.to_dict() for t in lib.likes]
         if not (playlists or likes or lib.artists):

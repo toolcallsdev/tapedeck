@@ -1002,6 +1002,10 @@ impl App {
                 }
                 Effect::Pause => self.audio.pause(),
                 Effect::Stop => {
+                    // Nothing left to play: a sleep timer would otherwise fire on whatever plays next.
+                    self.sleep = None;
+                    self.sleep_gain = 1.0;
+                    self.audio.set_volume(self.volume);
                     self.audio.pause();
                     self.position = 0.0;
                     tasks.push(self.retint());
@@ -1626,6 +1630,7 @@ impl App {
             Message::Prev => match self.queue.prev(self.position) {
                 Some(fx) => self.run(fx),
                 None => {
+                    self.held_at_end = false;
                     self.audio.seek(0.0);
                     Task::none()
                 }
@@ -1645,6 +1650,8 @@ impl App {
                 Task::none()
             }
             Message::Seek(s) => {
+                // Held at the end by the sleep timer, then moved back into the song: Play resumes there.
+                self.held_at_end = false;
                 self.audio.seek(s);
                 self.position = s;
                 self.seek_drag = None;
@@ -3078,16 +3085,32 @@ mod tests {
         assert!(calls.borrow().paused);
         assert!(app.sleep.is_none());
         // Autoplay's answer (to the prefetch made when the song started) lands while asleep: it must only
-        // queue its songs, not start one. Any generation: the current one is among these.
-        for g in 0..4 {
-            let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song(&format!("auto{g}"), "c")])));
-        }
+        // queue its songs, not start one.
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
         assert_eq!(calls.borrow().loads, loads, "a song started while asleep");
         assert!(calls.borrow().paused);
         // Play goes on to the next song.
         calls.borrow_mut().finished = false;
         let _ = app.update(Message::TogglePlay);
         assert_eq!(calls.borrow().loads, loads + 1);
+        assert!(!calls.borrow().paused);
+    }
+
+    /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
+    #[test]
+    fn seeking_back_after_a_sleep_hold_resumes_the_song() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        calls.borrow_mut().finished = true;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(calls.borrow().paused);
+        let _ = app.update(Message::Seek(30.0));
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(calls.borrow().loads, loads, "skipped to the next song");
         assert!(!calls.borrow().paused);
     }
 

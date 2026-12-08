@@ -245,6 +245,9 @@ fn switch_to(
         shared.eof.store(false, Ordering::Relaxed);
         shared.finished.store(false, Ordering::Relaxed);
         shared.out_rate.store(rate, Ordering::Relaxed);
+        // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
+        // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
+        cons.lock().unwrap().clear();
         request_flush(shared, pos);
         shared.rate_changed.store(true, Ordering::Release);
     }
@@ -560,6 +563,10 @@ impl AudioBackend for NativePlayer {
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
             *t.seek.lock().unwrap() = Some(seconds);
+            // Not at the end any more from now on: the app must not see "finished" (and move to the next
+            // song) in the moment before the decoder gets to the seek.
+            self.shared.finished.store(false, Ordering::Relaxed);
+            self.shared.eof.store(false, Ordering::Relaxed);
         }
     }
     fn set_volume(&mut self, volume: f32) {
@@ -626,6 +633,25 @@ mod tests {
         p.shared.played.store(44_100 * 90, Ordering::Relaxed);
         p.load("http://127.0.0.1:9/never");
         assert_eq!(p.position(), 0.0);
+    }
+
+    /// At the end of a song the app checks "finished" 20 times a second; a seek back must clear it at once,
+    /// or the app moves on to the next song before the decoder gets to the seek.
+    #[test]
+    fn a_seek_is_not_finished_any_more() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        p.load("http://127.0.0.1:9/never");
+        p.shared.eof.store(true, Ordering::Relaxed);
+        p.shared.finished.store(true, Ordering::Relaxed);
+        p.seek(30.0);
+        assert!(!p.is_finished());
     }
 
     #[test]

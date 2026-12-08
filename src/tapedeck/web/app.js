@@ -208,8 +208,9 @@ function load(i, autoplay = true) {
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
     audio.play().catch((err) => {
       P.changing = false;
+      if (err.name === "AbortError") return;  // a newer load, or the sleep timer, stopped it: not a failure
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
-      else if (err.name !== "AbortError") toast(plainError(err), true);  // AbortError: a newer load replaced this one
+      else toast(plainError(err), true);
     });
   } else setPlayIcon(false);
   renderNow();

@@ -105,6 +105,17 @@ def test_catalog_rows_give_way_as_plays_add_up(tmp_path, deck_env):
     assert not [x for x in feed["shelves"] if x["id"].startswith("catalog-")]
 
 
+def test_early_skips_do_not_push_the_catalog_away(tmp_path, deck_env):
+    s = Store(tmp_path / "g.db")
+    for i in range(WARM_UP + 3):  # a new listener skipping through Trending
+        s.add_event({"video_id": f"skip{i:07d}", "title": f"Skipped {i}", "artists": ["Someone"]}, "skip")
+    feed = build(s, deck_env, set(), random.Random(1), catalog=deck_env.catalog)
+    public = [x for x in feed["shelves"] if x["id"].startswith("catalog-")]
+    assert feed["cold_start"] is True
+    assert [x["id"] for x in public] == ["catalog-trending", "catalog-new", "catalog-mood-chill"]
+    assert public[0]["subtitle"] == "Popular on YouTube Music right now"
+
+
 def test_no_catalog_rows_keeps_the_full_youtube_music_home(tmp_path, deck_env, monkeypatch):
     rows = [{"title": f"Row {i}", "items": [deck_env._t(f"home{i:07d}", f"Home {i}", "Someone")]} for i in range(6)]
     monkeypatch.setattr(deck_env, "home", lambda limit=6: rows)

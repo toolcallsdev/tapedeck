@@ -491,7 +491,9 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
     # The public catalog fills Discover for a new listener, then gives way: with n of WARM_UP songs played, it keeps
     # (WARM_UP - n) / WARM_UP of its rows, after your own shelves.
-    show = catalog_rows(len(scores))
+    # Only songs that count for you (the ones pick_seeds can use): skips and a like taken back don't make you known.
+    liked = sum(1 for e in scores.values() if e["score"] > 0 and e["track"].get("title"))
+    show = catalog_rows(liked)
     public_rows = 0
     if catalog and show:
         try:
@@ -509,7 +511,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     used.mark(t)
                     items.append(t)
             if items:
-                sub = ("Popular on YouTube Music right now" if not scores
+                sub = ("Popular on YouTube Music right now" if not liked
                        else "From YouTube Music while Genius learns what you like")
                 shelves.append({"id": c["id"], "title": c["title"], "subtitle": sub, "items": items[:SHELF_SIZE]})
                 public_rows += 1

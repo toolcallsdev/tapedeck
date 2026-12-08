@@ -327,7 +327,13 @@ for (const id of ["#volume", "#fs-volume"]) $(id).addEventListener("input", (e) 
 audio.addEventListener("volumechange", () => { for (const id of ["#volume", "#fs-volume"]) $(id).value = Math.round(audio.volume * 100); });
 // The last volume you set on this device; the first time, half (as the Mac app does), never full blast.
 const VOLUME_KEY = "tapedeck.volume";
-audio.volume = (() => { try { const v = parseFloat(localStorage.getItem(VOLUME_KEY)); return v >= 0 && v <= 1 ? v : 0.5; } catch (e) { return 0.5; } })();
+// Sliders are set here too: a saved 100% equals the element's own default, so no volumechange would fire to move them.
+function initVolume(saved, el, sliders) {
+  const v = parseFloat(saved);
+  el.volume = v >= 0 && v <= 1 ? v : 0.5;
+  for (const s of sliders) s.value = Math.round(el.volume * 100);
+}
+initVolume((() => { try { return localStorage.getItem(VOLUME_KEY); } catch (e) { return null; } })(), audio, [$("#volume"), $("#fs-volume")]);
 audio.addEventListener("volumechange", () => { try { localStorage.setItem(VOLUME_KEY, String(audio.volume)); } catch (e) { /* private mode */ } });
 $("#np-like").addEventListener("click", () => toggleLike(current()));
 $("#fs-like").addEventListener("click", () => toggleLike(current()));
@@ -356,8 +362,18 @@ if ("mediaSession" in navigator) {
 document.addEventListener("keydown", (e) => {
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") { e.preventDefault(); $("#toggle").click(); }
-  else if (e.key === "/") { e.preventDefault(); location.hash = "#/search"; }
+  else if (e.key === "/" && slashToSearch()) e.preventDefault();
 });
+// "/" opens Search with its field focused; already on Search (no hashchange to re-render), it only focuses the field.
+// Signed out there is no Search to open.
+function slashToSearch() {
+  if (!TOKEN) return false;
+  if (location.hash.startsWith("#/search")) {
+    const field = PHONE() ? $("#p-q") : view.querySelector('input[type="search"]');
+    if (field) field.focus();
+  } else location.hash = "#/search";
+  return true;
+}
 // The keyboard shortcuts, said once: on the first song this browser plays (not on a phone, which has no keys).
 const TIPS_KEY = "tapedeck.shortcuts-shown";
 audio.addEventListener("playing", () => {
@@ -609,9 +625,17 @@ async function vDiscover(refresh = false) {
 }
 
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
+// A YouTube Music (or YouTube) playlist link, "…?list=<id>": the playlist id, else null.
+function ytPlaylistId(q) {
+  let u;
+  try { u = new URL(String(q).trim()); } catch (e) { return null; }
+  if (!/^https?:$/.test(u.protocol) || !/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  const id = u.searchParams.get("list");
+  return id && /^[A-Za-z0-9_-]{2,64}$/.test(id) ? id : null;
+}
 let searchState = { q: "", kind: "songs" };
 function vSearch() {
-  const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
+  const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify or YouTube Music link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
   const tabs = h("div", { class: "tabs" }, ["songs", "albums", "artists"].map((k) =>
     h("button", { class: searchState.kind === k ? "on" : "", onclick: () => { searchState.kind = k; run(); } }, k[0].toUpperCase() + k.slice(1))));
   const results = h("div", {});
@@ -621,7 +645,9 @@ function vSearch() {
   async function run() {
     tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.textContent.toLowerCase() === searchState.kind));
     const q = searchState.q;
-    if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a public Spotify playlist, album or track link.")); return; }
+    if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a YouTube Music playlist link or a public Spotify playlist, album or track link.")); return; }
+    const list = ytPlaylistId(q);
+    if (list) { searchState.q = ""; location.hash = `#/playlist/${list}`; return; }  // cleared: Back returns to Search, not here again
     results.replaceChildren(h("p", { class: "muted", text: "Searching…" }));
     try {
       if (SPOTIFY.test(q)) {
@@ -1197,7 +1223,7 @@ function recentSearches() {
 }
 const saveRecent = (list) => localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8)));
 function rememberSearch(q) {
-  if (SPOTIFY.test(q)) return;  // a pasted link is an import, not a search to repeat
+  if (SPOTIFY.test(q) || ytPlaylistId(q)) return;  // a pasted link is an import, not a search to repeat
   saveRecent([q, ...recentSearches().filter((x) => x.toLowerCase() !== q.toLowerCase())]);
 }
 function pSearchFor(q) {
@@ -1245,6 +1271,8 @@ function pResultRow(t) {
 }
 async function pResults(live) {
   const q = PS.q, box = h("div", { class: "p-rows" }, pSkeleton());
+  const list = ytPlaylistId(q);
+  if (list) { PS.q = ""; location.hash = `#/playlist/${list}`; return; }
   if (SPOTIFY.test(q)) {
     view.replaceChildren(box);
     try {
@@ -1268,7 +1296,7 @@ async function pResults(live) {
       const { songs = [], albums = [], artists = [] } = res || {};
       items = [artists[0], albums[0], ...songs.slice(0, 5), albums[1], artists[1], ...songs.slice(5), ...albums.slice(2), ...artists.slice(2)].filter(Boolean);
     }
-    box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify link.")]));
+    box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify or YouTube Music link.")]));
     markPlaying();
   } catch (err) { if (live()) box.replaceChildren(pFailed("Search failed", err, pSearch)); }
 }

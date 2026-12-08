@@ -34,7 +34,9 @@
 //!   TAPEDECK_TAILSCALE=<path|none>  the tailscale CLI to use (a stand-in script), or none for "not installed"
 //!                                   (`player/desktop/dev/fake-tailscale` with FAKE_TS=<state> stands in for it)
 //!   TAPEDECK_ANYWHERE_REACHABLE=1   treat the secure address as answering (the stand-in's address can't)
-//!   TAPEDECK_SIZE=<w>x<h>          window size (default 1440x900)
+//!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
+//!   TAPEDECK_SPEAKER=<name>@<secs>  pick this speaker after <secs> (`-` for the system default); never saved
+//!   TAPEDECK_SPEAKER_MENU=1         open the speaker menu (beside the volume) once the app is up
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
 //!   TAPEDECK_KEEP_ON=1              with TAPEDECK_TOKEN: treat the server at TAPEDECK_URL (a localhost port) as this Mac's
 //!                                   own, with "Keep my music on" switched on in memory: polls it, holds the power
@@ -43,7 +45,7 @@
 //!   TAPEDECK_PANEL=power            open the "Keep My Music On…" panel
 //!   TAPEDECK_POWER=desktop|laptop|battery   use this power source instead of `pmset -g ps` (the panel's steps)
 //!
-//! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
+//! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
@@ -96,6 +98,22 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, format!("{v}"));
         }
     }
+    fn output_device(&self) -> Option<String> {
+        let name = std::fs::read_to_string(support_file("output")?).ok()?;
+        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+    fn save_output_device(&self, name: Option<&str>) {
+        // Dev-harness runs never change the owner's saved speaker.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("output") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, name.unwrap_or(""));
+        }
+    }
     fn shortcuts_shown(&self) -> bool {
         shortcuts_file().is_some_and(|f| f.exists())
     }
@@ -120,11 +138,17 @@ fn shortcuts_file() -> Option<std::path::PathBuf> {
 /// The last volume, one number: `~/Library/Application Support/tapedeck/volume` on macOS, `volume` in the app's
 /// support folder elsewhere (`local::paths`).
 fn volume_file() -> Option<std::path::PathBuf> {
+    support_file("volume")
+}
+
+/// A small setting, one value per file: `~/Library/Application Support/tapedeck/<name>` on a Mac, the app's
+/// support folder elsewhere (`output`: the picked speaker's name, empty for the system default).
+fn support_file(name: &str) -> Option<std::path::PathBuf> {
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME")?;
-        return Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"));
+        return Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck").join(name));
     }
-    Some(local::paths(&local::home()).support.join("volume"))
+    Some(local::paths(&local::home()).support.join(name))
 }
 
 /// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
@@ -195,6 +219,7 @@ mod anywhere;
 mod awake;
 mod local;
 mod menu;
+mod nowplaying;
 mod setup;
 
 struct Desktop {
@@ -209,10 +234,14 @@ struct Desktop {
     picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
+    /// Control Center / media keys / AirPods.
+    np: nowplaying::NowPlaying,
     /// `TAPEDECK_PERF`: still waiting for the first frame.
     awaiting_first_frame: bool,
 }
 
+// The player's messages pass through here on every tick; boxing them would allocate for each one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Msg {
     App(Message),
@@ -222,6 +251,10 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    /// A media key, Control Center or AirPods command.
+    Remote(nowplaying::Remote),
+    /// Cover bytes for the Now Playing artwork of this song.
+    Art(String, Option<Vec<u8>>),
     FirstFrame,
     /// The Bring your library picker closed: the chosen export, or nothing.
     Picked(Option<std::path::PathBuf>),
@@ -292,7 +325,9 @@ fn boot() -> (Desktop, Task<Msg>) {
         Some(token) => Box::new(EnvSession(Session { base: base.clone(), token })),
         None => Box::new(local::DesktopStore::new(Box::new(Keychain))),
     };
+    let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
+    app.speaker_picker = picker;
     let mut tasks = vec![first.map(Msg::App)];
     app.perf = env("TAPEDECK_PERF").is_some();
     let route = env("TAPEDECK_ROUTE");
@@ -351,6 +386,15 @@ fn boot() -> (Desktop, Task<Msg>) {
     for secs in env("TAPEDECK_NEXT_AT").iter().flat_map(|v| v.split(',')).filter_map(|v| v.trim().parse::<f64>().ok()) {
         tasks.push(after(secs, Msg::App(Message::Next)));
     }
+    if let Some((name, secs)) = env("TAPEDECK_SPEAKER").and_then(|v| {
+        let (n, s) = v.rsplit_once('@')?;
+        Some(((n != "-").then(|| n.to_owned()), s.parse::<f64>().ok()?))
+    }) {
+        tasks.push(after(secs, Msg::App(Message::PickSpeaker(name))));
+    }
+    if env("TAPEDECK_SPEAKER_MENU").is_some() {
+        tasks.push(after(1.0, Msg::App(Message::SpeakerMenu(true))));
+    }
     if env("TAPEDECK_SCROLL_BENCH").is_some() {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
         tasks.push(after(secs, Msg::StartBench));
@@ -405,15 +449,63 @@ fn boot() -> (Desktop, Task<Msg>) {
             _ => {}
         }
     }
+    let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     (
-        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, awaiting_first_frame },
+        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, np, awaiting_first_frame },
         Task::batch(tasks),
     )
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    let t = update_inner(d, m);
+    Task::batch([t, now_playing(d)])
+}
+
+/// One HTTP client for cover art (one TLS setup, a time limit so a stuck fetch can't pile up).
+fn art_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default())
+}
+
+/// Tell the system what plays now (only when something changed), and fetch the song's cover once.
+fn now_playing(d: &mut Desktop) -> Task<Msg> {
+    let app = &d.app;
+    let track = app.current_track();
+    d.np.sync(&nowplaying::Now { track, playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() });
+    let Some(id) = d.np.want_art(track) else { return Task::none() };
+    let Some(url) = track.and_then(|t| t.cover.as_deref()).map(|c| app.client().cover_url(c, 600)) else { return Task::none() };
+    Task::perform(
+        async move {
+            let r = art_client().get(url).send().await.ok()?.error_for_status().ok()?;
+            r.bytes().await.ok().map(|b| b.to_vec())
+        },
+        move |bytes| Msg::Art(id.clone(), bytes),
+    )
+}
+
+fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Remote(r) => {
+            use nowplaying::Remote as R;
+            let playing = d.app.audio_playing();
+            let m = match r {
+                R::Play if !playing => Message::TogglePlay,
+                R::Pause if playing => Message::TogglePlay,
+                R::Toggle => Message::TogglePlay,
+                R::Next => Message::Next,
+                R::Prev => Message::Prev,
+                R::Seek(s) => Message::Seek(s),
+                R::Play | R::Pause => return Task::none(),
+            };
+            d.app.update(m).map(Msg::App)
+        }
+        Msg::Art(id, bytes) => {
+            if let Some(b) = bytes {
+                d.np.set_art(id, &b);
+            }
+            Task::none()
+        }
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
@@ -553,7 +645,11 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    let mut subs = vec![d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)];
+    let mut subs = vec![
+        d.app.subscription().map(Msg::App),
+        d.setup.subscription().map(Msg::Setup),
+        nowplaying::commands().map(Msg::Remote),
+    ];
     if d.awaiting_first_frame {
         subs.push(window::frames().map(|_| Msg::FirstFrame));
     }
@@ -566,7 +662,7 @@ fn quiet_mode() -> bool {
 }
 
 fn quiet_from(env: impl Fn(&str) -> Option<String>) -> bool {
-    ["TAPEDECK_SHOT", "TAPEDECK_SCROLL_BENCH", "TAPEDECK_PERF", "TAPEDECK_PANE_AFTER", "TAPEDECK_QUIET"]
+    ["TAPEDECK_SHOT", "TAPEDECK_SCROLL_BENCH", "TAPEDECK_PERF", "TAPEDECK_PANE_AFTER", "TAPEDECK_QUIET", "TAPEDECK_SPEAKER", "TAPEDECK_SPEAKER_MENU"]
         .iter()
         .any(|k| env(k).is_some_and(|v| !v.is_empty() && v != "0"))
 }
@@ -730,6 +826,9 @@ mod tests {
         let only = |key: &'static str, val: &'static str| move |k: &str| (k == key).then(|| val.to_owned());
         assert!(quiet_from(only("TAPEDECK_SHOT", "/x.png")));
         assert!(quiet_from(only("TAPEDECK_QUIET", "1")));
+        // Speaker harness runs pick speakers; they must never become the saved one.
+        assert!(quiet_from(only("TAPEDECK_SPEAKER", "AirPods@3")));
+        assert!(quiet_from(only("TAPEDECK_SPEAKER_MENU", "1")));
         assert!(!quiet_from(only("TAPEDECK_QUIET", "0")));
         assert!(!quiet_from(|_: &str| None));
     }

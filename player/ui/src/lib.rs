@@ -6,6 +6,7 @@ pub mod app;
 mod coach;
 pub mod covers;
 mod palette;
+pub mod sleep;
 pub mod theme;
 mod tint;
 mod view;

@@ -1017,6 +1017,12 @@ class Deck:
         self._owner_only("listening history")
         return self.store.history(clamp(n, 1, 500, 50))
 
+    def recap(self, period: str, tz_offset_min: int = 0) -> dict:
+        """This account's month or year in Tapedeck (see recap.py). Plays are private listening: owner scope only."""
+        self._owner_only("your recap")
+        from . import recap
+        return recap.build(self.store, period, clamp(tz_offset_min, -900, 900, 0))
+
     def clear_history(self, entry_id: int | None = None) -> int:
         """Delete one history entry, or all listening history (likes stay). Genius forgets those plays too."""
         self._owner_only("listening history")

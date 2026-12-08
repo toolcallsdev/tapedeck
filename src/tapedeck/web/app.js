@@ -191,7 +191,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -208,6 +208,7 @@ function leaveCurrent() {
 
 // from: what the list is called ("Quick picks", an album title); the phone's Now Playing shows it.
 function playList(tracks, i = 0, from = "") {
+  P.endedAt = 0;  // someone chose this: never "the player moving on by itself" for the sleep timer
   const songs = tracks.filter((t) => t.video_id);
   if (!songs.length) return;
   const start = Math.max(0, songs.indexOf(tracks[i]));
@@ -312,8 +313,9 @@ function load(i, autoplay = true) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
     audio.play().catch((err) => {
+      if (err.name === "AbortError") return;  // a newer load, or the sleep timer, stopped it: not a failure
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
-      else if (err.name !== "AbortError") toast(plainError(err), true);  // AbortError: a newer load replaced this one
+      else toast(plainError(err), true);
     });
   } else setPlayIcon(false);
   renderNow();
@@ -348,10 +350,12 @@ function renderNow() {
   }
   document.title = t ? `${t.title} · tapedeck` : "tapedeck";
   if ("mediaSession" in navigator) {
+    // Several sizes: car displays, watches and the lock screen each pick the one that fits.
     navigator.mediaSession.metadata = t ? new MediaMetadata({
       title: t.title, artist: artistsOf(t), album: t.album || "",
-      artwork: t.cover ? [{ src: cover(t, 512), sizes: "512x512", type: "image/jpeg" }] : [],
+      artwork: t.cover ? [96, 192, 256, 512].map((s) => ({ src: cover(t, s), sizes: `${s}x${s}`, type: "image/jpeg" })) : [],
     }) : null;
+    if (!t) navigator.mediaSession.playbackState = "none";
   }
   markPlaying();
   renderQueue();
@@ -376,12 +380,28 @@ function markPlaying() {
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
 }
 
+// How long after a song ended a starting song still counts as the player moving on by itself (Autoplay's
+// picks can take a few seconds to arrive).
+const AUTO_ADVANCE_MS = 15000;
+// Lock screen, Control Center and car displays show play or pause from this, not from the <audio> element.
+function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
+audio.addEventListener("play", () => {
+  setPlaybackState("playing");
+  if (!SLEEP.at || Date.now() < SLEEP.at) return;
+  // The timer ran out while nothing was playing. The next song starting on its own after one ended (now, or
+  // when Autoplay's picks land): stop as the timer said. Anything else is someone choosing music (Play, a
+  // song, Next), so the timer is over, at full volume.
+  if (Date.now() - P.endedAt < AUTO_ADVANCE_MS) sleepNow();
+  else endSleep();
+});
+audio.addEventListener("pause", () => setPlaybackState("paused"));
 audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(!audio.paused, true); });
 audio.addEventListener("waiting", () => { if (current()) setPlayIcon(!audio.paused, true); });  // still playing: Pause stays
 audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
 audio.addEventListener("loadeddata", () => { if (audio.paused) setPlayIcon(false, false); });
 audio.addEventListener("canplay", () => { if (!audio.paused) setPlayIcon(true, false); });
 audio.addEventListener("playing", () => {
+  P.endedAt = 0;
   setPlayIcon(true, false);
   syncPosition();
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
@@ -402,10 +422,13 @@ audio.addEventListener("timeupdate", () => {
     }
   }
   if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  sleepTick();
   if (isPhone) pProgress(c, d);
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (SLEEP.endOfSong) { endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
   next();
 });
 // A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).
@@ -432,7 +455,8 @@ for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("input", () => (seeking = true));
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
-const togglePlay = () => (audio.paused ? (P.i >= 0 && audio.play()) : audio.pause());
+// Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
+const togglePlay = () => { if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -451,7 +475,9 @@ function initVolume(saved, el, sliders) {
   for (const s of sliders) s.value = Math.round(el.volume * 100);
 }
 initVolume((() => { try { return localStorage.getItem(VOLUME_KEY); } catch (e) { return null; } })(), audio, [$("#volume"), $("#fs-volume")]);
-audio.addEventListener("volumechange", () => { try { localStorage.setItem(VOLUME_KEY, String(audio.volume)); } catch (e) { /* private mode */ } });
+// Not while the sleep timer fades it: closing the page mid-fade would bring the next visit back near silent.
+audio.addEventListener("volumechange", () => { if (SLEEP.from != null) return; try { localStorage.setItem(VOLUME_KEY, String(audio.volume)); } catch (e) { /* private mode */ } });
+for (const id of ["#sleep-btn", "#fs-sleep"]) $(id).addEventListener("click", (e) => { e.stopPropagation(); openSleepMenu(e.currentTarget); });
 $("#np-like").addEventListener("click", () => toggleLike(current()));
 $("#fs-like").addEventListener("click", () => toggleLike(current()));
 // iOS ignores audio.volume, so the full-screen volume slider would do nothing there. CSS hides it under html.ios.
@@ -475,6 +501,8 @@ if ("mediaSession" in navigator) {
   set("play", () => { if (audio.paused) togglePlay(); });
   set("pause", () => { if (!audio.paused) togglePlay(); });
   set("seekto", (d) => { if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
+  // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
+  set("stop", () => { audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 document.addEventListener("keydown", (e) => {
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -631,7 +659,9 @@ async function hide(rule) {
 function openMenu(anchor, t, extra = []) {
   const m = $("#menu");
   m.replaceChildren();
-  const item = (ic, label, fn) => h("button", { onclick: () => { closeMenu(); fn(); } }, icon(ic), label);
+  // stopPropagation: an item may open another menu in this one ("Sleep timer"); the document's click
+  // handler must not see this click as one outside it.
+  const item = (ic, label, fn) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), label);
   if (t.kind === "song" || t.video_id) {
     m.append(
       item("play", "Play", () => playList([t])),
@@ -639,18 +669,26 @@ function openMenu(anchor, t, extra = []) {
       item("plus", "Add to queue", () => enqueue(t)),
       item("radio", "Start radio", () => startRadio(t)),
       item("heart", t.liked ? "Remove like" : "Like", () => toggleLike(t)),
+      item("export", "Share song", () => share(t)),
       ...(t.owned ? [] : [item("download-simple", "Download", () => download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]))]),
       h("hr"),
       item("eye-slash", "Hide song from agents", () => hide({ kind: "song", key: t.video_id, label: `${t.title} by ${artistsOf(t)}` })),
     );
   }
   if (t.album_id) {
-    m.append(item("download-simple", "Download album", () => download([{ album_id: t.album_id }], t.album || t.title)),
+    m.append(item("export", "Share album", () => share({ kind: "album", album_id: t.album_id, title: t.album || t.title, artists: t.kind === "album" ? t.artists : [] })),
+      item("download-simple", "Download album", () => download([{ album_id: t.album_id }], t.album || t.title)),
       item("eye-slash", "Hide album from agents", () => hide({ kind: "album", key: t.album_id, ref: t.album || t.title, label: t.album || t.title })));
   }
   const artist = t.kind === "artist" ? t.title : (t.artists || [])[0];
   if (artist) m.append(item("eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })));
+  if (t.kind === "playlist" && t.playlist_id) m.append(item("export", "Share playlist", () => share(t)));
+  if (t === current()) m.append(h("hr"), item("timer", sleepLabel(), () => openSleepMenu(anchor)));
   if (extra.length) m.append(h("hr"), ...extra.map(([ic, label, fn]) => item(ic, label, fn)));
+  placeMenu(anchor);
+}
+function placeMenu(anchor) {
+  const m = $("#menu");
   m.hidden = false;
   if (PHONE()) { m.style.left = m.style.top = ""; return; }  // a bottom sheet on the phone (CSS places it)
   const r = anchor.getBoundingClientRect();
@@ -658,7 +696,97 @@ function openMenu(anchor, t, extra = []) {
   m.style.top = `${Math.min(r.bottom + 4, innerHeight - m.offsetHeight - 8)}px`;
 }
 function closeMenu() { $("#menu").hidden = true; }
-document.addEventListener("click", (e) => { if (!e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
+
+// ---------- sharing ----------
+// A song link goes through song.link, so a friend opens it in Spotify, Apple Music or YouTube without Tapedeck.
+// Albums, playlists and artists link to YouTube Music, which plays in any browser without an account.
+const YTM = "https://music.youtube.com";
+function shareLink(t) {
+  if (t.kind === "album") return t.album_id ? `${YTM}/browse/${t.album_id}` : "";
+  // Tapedeck's own playlists ("td-") live only on this server: no public link, so Share copies the title.
+  if (t.kind === "playlist") { const id = (t.playlist_id || "").replace(/^VL/, ""); return id && !id.startsWith("td-") ? `${YTM}/playlist?list=${id}` : ""; }
+  if (t.kind === "artist") return t.artist_id ? `${YTM}/channel/${t.artist_id}` : "";
+  return t.video_id ? `https://song.link/y/${t.video_id}` : "";
+}
+function shareText(t) {
+  const by = artistsOf(t);
+  const line = by && t.kind !== "artist" && t.kind !== "playlist" ? `${t.title} — ${by}` : t.title;
+  return [line, shareLink(t)].filter(Boolean).join("\n");
+}
+// Numbered "Title — Artist" lines, for pasting a whole album or playlist into a message.
+const songList = (title, tracks) => [title, ...tracks.map((x, k) => `${k + 1}. ${x.title}${artistsOf(x) ? ` — ${artistsOf(x)}` : ""}`)].join("\n");
+async function copyText(text, done = "Copied") {
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else {  // plain http on the home network has no clipboard API: the old select-and-copy still works
+      const ta = h("textarea", { style: "position:fixed;opacity:0;top:0;left:0", readonly: true });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (!ok) throw new Error("copy refused");
+    }
+    toast(done);
+  } catch (err) { toast(`Couldn't copy: ${err.message}`, true); }
+}
+async function share(t) {
+  const url = shareLink(t), text = shareText(t);
+  if (navigator.share && url) {
+    try { await navigator.share({ title: t.title, text: text.split("\n")[0], url }); return; }
+    catch (err) { if (err.name === "AbortError") return; }  // closed the share sheet: nothing to do
+  }
+  copyText(text, url ? "Link copied" : "Copied");
+}
+
+// ---------- sleep timer ----------
+// Stops playback after a while, or when the playing song ends. The last 10 s fade out where the browser allows it
+// (iPhone ignores audio.volume, so there it just pauses on time).
+const SLEEP = { at: 0, endOfSong: false, from: null };
+const SLEEP_FADE_MS = 10000;
+function sleepLabel() {
+  if (SLEEP.endOfSong) return "Sleep timer: end of song";
+  if (SLEEP.at) return `Sleep timer: ${Math.max(1, Math.ceil((SLEEP.at - Date.now()) / 60000))} min left`;
+  return "Sleep timer";
+}
+// The timer is over: volume back to what it was before the fade, nothing running, buttons plain.
+function endSleep() {
+  if (SLEEP.from != null) audio.volume = SLEEP.from;
+  SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
+  for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
+}
+function sleepNow() { P.endedAt = 0; audio.pause(); endSleep(); }
+function setSleep(min) {
+  endSleep();
+  SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
+  SLEEP.endOfSong = min === "end";
+  for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
+  toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);
+}
+function sleepTick() {
+  if (!SLEEP.at) return;
+  const left = SLEEP.at - Date.now();
+  if (left <= 0) {
+    // Noticed long after it ran out: nothing was playing then (this runs several times a second while
+    // playing). Unless a song just ended on its own, this is someone starting music: the timer is over.
+    const ranOutWhileStopped = -left > 5000 && Date.now() - P.endedAt >= AUTO_ADVANCE_MS;
+    return ranOutWhileStopped ? endSleep() : sleepNow();
+  }
+  if (left < SLEEP_FADE_MS) {
+    if (SLEEP.from == null) SLEEP.from = audio.volume;
+    audio.volume = SLEEP.from * (left / SLEEP_FADE_MS);
+  }
+}
+function openSleepMenu(anchor) {
+  const m = $("#menu");
+  const item = (label, min) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); setSleep(min); } }, icon("timer"), label);
+  m.replaceChildren(...[15, 30, 45, 60].map((n) => item(`${n} minutes`, n)), item("End of this song", "end"),
+    ...(SLEEP.at || SLEEP.endOfSong ? [h("hr"), item("Turn off", null)] : []));
+  placeMenu(anchor);
+}
+// A click on something that is no longer on the page (a menu item that swapped the menu for another, like
+// "Sleep timer") is not a click outside the menu.
+document.addEventListener("click", (e) => { if (e.target.isConnected && !e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
 async function startRadio(t) {
@@ -813,6 +941,8 @@ async function vDetail(kind, id) {
       tracks.length ? h("button", { class: "btn primary", onclick: () => playList(tracks) }, icon("play"), "Play") : null,
       kind === "album" ? h("button", { class: "btn", onclick: () => download([{ album_id: id }], title) }, icon("download-simple"), "Download album") : null,
       kind === "playlist" ? h("button", { class: "btn", onclick: () => download([{ playlist_id: id }], title) }, icon("download-simple"), "Download playlist") : null,
+      kind !== "artist" ? h("button", { class: "btn", onclick: () => share({ kind, title, artists: d.artists || [], album_id: id, playlist_id: id }) }, icon("export"), "Share") : null,
+      kind !== "artist" && tracks.length ? h("button", { class: "btn", onclick: () => copyText(songList(title, tracks), "Song list copied") }, icon("copy"), "Copy song list") : null,
       kind === "artist" ? h("button", { class: "btn", onclick: () => hide({ kind: "artist", key: title, ref: id, label: title }) }, icon("eye-slash"), "Hide from agents") : null);
     const sub = kind === "album" ? [ (d.artists || []).join(", "), d.year ].filter(Boolean).join(" · ") : kind === "artist" ? "Artist" : "Playlist";
     const parts = [
@@ -1875,7 +2005,7 @@ async function pDetail(kind, id) {
     if (!live()) return;
     const tracks = d.tracks || d.songs || [], title = d.title || d.name || "";
     const from = title, playAt = (k) => playList(tracks, k, from);
-    const menuItem = { kind, title, artists: d.artists || [], album_id: kind === "album" ? id : null, artist_id: kind === "artist" ? id : null, album: kind === "album" ? title : null };
+    const menuItem = { kind, title, artists: d.artists || [], album_id: kind === "album" ? id : null, artist_id: kind === "artist" ? id : null, album: kind === "album" ? title : null, playlist_id: kind === "playlist" ? id : null };
     const more = h("button", { class: "p-rb", "aria-label": `More for ${title}`, "data-menu": true, onclick: (e) => openMenu(e.currentTarget, menuItem) }, icon("dots-three"));
     const play = tracks.length ? h("button", { class: "p-btn pri", onclick: () => playAt(0) }, ficon("play"), "Play") : null;
     const nav = pNav(back, more);
@@ -1903,7 +2033,8 @@ async function pDetail(kind, id) {
       view.replaceChildren(nav,
         h("div", { class: "p-hero" }, art, h("h1", { class: "p-one", text: title }),
           kind === "album" && d.artists && d.artists.length ? h("p", {}, h("b", { text: d.artists.join(", ") })) : null, h("p", { text: meta })),
-        h("div", { class: "p-btns" }, play, dl),
+        h("div", { class: "p-btns" }, play, dl,
+          h("button", { class: "p-btn", "aria-label": `Share ${title}`, onclick: () => share({ kind, title, artists: d.artists || [], album_id: id, playlist_id: id }) }, icon("export"), "Share")),
         h("div", { class: "p-rows", style: "padding-top:12px" }, rows.length ? rows : pEmpty("music-notes", "No songs here", "")));
     }
     markPlaying();
@@ -1931,6 +2062,7 @@ async function pOpenAccount() {
     h("div", { class: "p-box" },
       goRow("list-checks", "Activity", run.length ? `${run.length} downloading now` : `${plural(done, "download")} finished, none running`, "#/activity",
         run.length && run[0].total ? h("span", { class: "p-chip", text: `${run[0].done || 0} of ${run[0].total}` }) : null),
+      goRow("calendar-blank", "Your recap", "Top songs and artists, by month or year", "#/recap"),
       goRow("shield-check", "Privacy", "What agents see and what they may do", "#/privacy"),
       goRow("gear", "System", st ? `tapedeck ${st.version}` : "Status and agent setup", "#/system",
         yt == null ? null : h("span", { class: `p-chip${yt ? "" : " bad"}`, text: yt ? "YouTube reachable" : "YouTube blocked" }))),
@@ -2158,6 +2290,95 @@ function pRoute(name, id) {
   return true;
 }
 
+// ---------- recap ----------
+// Your month or year in Tapedeck (GET /api/recap), with a picture to save or send.
+const pad2 = (n) => String(n).padStart(2, "0");
+function recapPeriods(now = new Date()) {
+  const y = now.getFullYear(), m = now.getMonth() + 1;
+  const prev = m === 1 ? `${y - 1}-12` : `${y}-${pad2(m - 1)}`;
+  return [["This month", `${y}-${pad2(m)}`], ["Last month", prev], ["This year", `${y}`], ["Last year", `${y - 1}`]];
+}
+let recapPeriod = "";
+async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
+  recapPeriod = period;
+  const show = (...kids) => view.replaceChildren(h("div", { class: "recap" }, ...kids));
+  const chips = h("div", { class: "recap-chips" }, recapPeriods().map(([label, p]) =>
+    h("button", { class: `chip${p === period ? " on" : ""}`, onclick: () => vRecap(p) }, label)));
+  show(page("Recap"), chips, ...loadingShelves());
+  try {
+    const r = await api(`/api/recap?period=${period}&tz=${new Date().getTimezoneOffset()}`);
+    if (!location.hash.startsWith("#/recap") || recapPeriod !== period) return;
+    if (!r.plays) return show(page("Recap"), chips, empty("calendar-blank", `No listening in ${r.label} yet.`));
+    const stat = (n, label) => h("div", { class: "recap-stat" }, h("b", { text: n.toLocaleString() }), h("span", { class: "muted", text: label }));
+    const tracks = r.top_songs.map((t) => ({ ...t, artists: t.artist ? t.artist.split(", ") : [] }));
+    const songRow = (t, k) => h("li", { class: "recap-row play", onclick: () => playList(tracks, k, `Recap · ${r.label}`) },
+      h("span", { class: "recap-no mono", text: k + 1 }), t.cover ? h("img", { src: cover(t, 120), alt: "" }) : h("span", { class: "recap-ph" }),
+      h("span", { class: "recap-t" }, h("b", { text: t.title || t.video_id }), h("span", { class: "muted", text: t.artist || "" })),
+      h("span", { class: "muted mono", text: plural(t.plays, "play") }));
+    const artistRow = (a, k) => h("li", { class: "recap-row artist" }, h("span", { class: "recap-no mono", text: k + 1 }),
+      h("span", { class: "recap-t" }, h("b", { text: a.name })), h("span", { class: "muted mono", text: plural(a.plays, "play") }));
+    const busy = r.busiest_day ? new Date(`${r.busiest_day.date}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) : "";
+    show(
+      page("Recap", h("button", { class: "btn", onclick: () => recapImage(r) }, icon("image"), "Save image")),
+      chips,
+      h("h2", { class: "recap-title", text: `Your ${r.label} in Tapedeck` }),
+      h("div", { class: "recap-stats" }, stat(r.minutes, r.untimed ? `minutes (+${plural(r.untimed, "song")} of unknown length)` : "minutes"),
+        stat(r.plays, "plays"), stat(r.songs, "songs"), stat(r.artists, "artists")),
+      h("div", { class: "recap-cols" },
+        h("section", {}, h("h3", { text: "Top songs" }), h("ol", { class: "recap-list" }, tracks.map(songRow))),
+        h("section", {}, h("h3", { text: "Top artists" }), h("ol", { class: "recap-list" }, r.top_artists.map(artistRow)),
+          busy ? h("p", { class: "muted recap-busy", text: `Busiest day: ${busy}, ${plural(r.busiest_day.plays, "play")}.` }) : null)));
+  } catch (err) { show(page("Recap"), chips, failed(err, () => vRecap(period))); }
+}
+// A 1080 x 1350 picture (the size Instagram and Messages show whole): covers come through /api/cover, same origin,
+// so the canvas stays readable and can be saved.
+let recapBusy = false;  // a double click must not make two pictures (or two share sheets)
+async function recapImage(r) {
+  if (recapBusy) return;
+  recapBusy = true;
+  try { await drawRecap(r); } finally { recapBusy = false; }
+}
+async function drawRecap(r) {
+  const W = 1080, H = 1350, c = h("canvas", { width: W, height: H }), g = c.getContext("2d");
+  const bg = g.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, "#0b0d0f"); bg.addColorStop(1, "#173a2e");
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  const font = (px, w = 600) => `${w} ${px}px system-ui, -apple-system, sans-serif`;
+  const fit = (text, max) => { let t = text || ""; while (t && g.measureText(t).width > max) t = t.slice(0, -2); return t === (text || "") ? t : `${t}…`; };
+  g.fillStyle = "#5fd4a8"; g.font = font(34); g.fillText("tapedeck", 80, 110);
+  g.fillStyle = "#e6e8eb"; g.font = font(64, 700); g.fillText(fit(`Your ${r.label}`, W - 160), 80, 200);
+  const stats = [[r.minutes, "minutes"], [r.plays, "plays"], [r.artists, "artists"]];
+  stats.forEach(([n, label], k) => {
+    const x = 80 + k * 320;
+    g.fillStyle = "#e6e8eb"; g.font = font(72, 700); g.fillText(n.toLocaleString(), x, 330);
+    g.fillStyle = "#9aa3ad"; g.font = font(30, 500); g.fillText(label, x, 375);
+  });
+  g.fillStyle = "#9aa3ad"; g.font = font(30, 600); g.fillText("TOP SONGS", 80, 470);
+  const load = (src) => new Promise((ok) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => ok(null); im.src = src; });
+  const arts = await Promise.all(r.top_songs.map((t) => (t.cover ? load(cover(t, 240)) : null)));
+  r.top_songs.forEach((t, k) => {
+    const y = 510 + k * 128;
+    if (arts[k]) g.drawImage(arts[k], 80, y, 104, 104); else { g.fillStyle = "#22262b"; g.fillRect(80, y, 104, 104); }
+    g.fillStyle = "#e6e8eb"; g.font = font(40, 650); g.fillText(fit(`${k + 1}. ${t.title || ""}`, W - 320), 214, y + 46);
+    g.fillStyle = "#9aa3ad"; g.font = font(30, 500); g.fillText(fit(t.artist || "", W - 320), 214, y + 90);
+  });
+  if (r.top_artists.length) {
+    g.fillStyle = "#9aa3ad"; g.font = font(30, 600); g.fillText("TOP ARTIST", 80, H - 120);
+    g.fillStyle = "#e6e8eb"; g.font = font(48, 700); g.fillText(fit(r.top_artists[0].name, W - 160), 80, H - 64);
+  }
+  const blob = await new Promise((ok) => c.toBlob(ok, "image/png"));
+  if (!blob) return toast("Couldn't make the picture", true);
+  const name = `tapedeck-recap-${r.period}.png`, file = new File([blob], name, { type: "image/png" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: `My ${r.label} in Tapedeck` }); return; }
+    catch (err) { if (err.name === "AbortError") return; }
+  }
+  const a = h("a", { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  toast("Picture saved");
+}
+
 // ---------- router ----------
 function route() {
   fresh();  // every page change makes earlier in-flight views stale, desktop pages included
@@ -2168,7 +2389,7 @@ function route() {
   clearTimeout(importTimer);
   if (PHONE() && pRoute(name, id)) return;
   ({
-    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, import: vImport, anywhere: vAnywhere,
+    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, recap: () => vRecap(), import: vImport, anywhere: vAnywhere,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id),
   }[name] || vDiscover)();
 }

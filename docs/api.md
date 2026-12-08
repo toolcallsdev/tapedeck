@@ -64,6 +64,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/history?limit=` | your own events, newest first: `[{id, ts, video_id, title, artist, album, cover, event}]` (person tokens only) |
 | DELETE | `/api/history` | clear your listening history (plays, finishes, skips). Likes and dislikes stay. Genius rebuilds from what's left. → `{removed}` |
 | DELETE | `/api/history/{id}` | remove one history entry → `{removed: 1}` or 404 |
+| GET | `/api/recap?period=2026-12&tz=` | your month (`YYYY-MM`) or year (`YYYY`) in Tapedeck: `{label, plays, songs, artists, minutes, untimed, top_songs: [{video_id, title, artist, cover, plays}], top_artists: [{name, plays}], busiest_day}`. `tz` is JavaScript's `getTimezoneOffset()`. Minutes add the length of songs played to the end; `untimed` counts finished songs whose length isn't known. Owner scope only (agents get 403) |
 | GET | `/api/autoplay/{video_id}?exclude=id,id&limit=10` | what to play after this song when the queue ends: YouTube Music's Up Next re-ranked by your taste, with recent plays, skips, dislikes and `exclude` (your queue) removed, max 2 per artist, about 1 in 4 from a favourite's radio. Top 2 are prefetched. |
 | POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike"}`. |
 | POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |

@@ -15,4 +15,14 @@ pub trait AudioBackend {
     fn is_finished(&self) -> bool;
     /// Last load or decode error, if any.
     fn error(&self) -> Option<String>;
+    /// Speakers this backend can play on, by name (empty when it can't choose, like the browser).
+    fn output_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The speaker picked, or `None` to follow the system default.
+    fn output_device(&self) -> Option<String> {
+        None
+    }
+    /// Play on this speaker from now on (`None`: follow the system default, also when it changes).
+    fn set_output_device(&mut self, _name: Option<String>) {}
 }

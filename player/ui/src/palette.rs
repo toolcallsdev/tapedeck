@@ -227,6 +227,8 @@ pub enum Action {
     Go(Route),
     Paste,
     DownloadAll,
+    /// Copy a link friends can open without Tapedeck.
+    CopyLink,
     /// Make a Tapedeck playlist from the pasted link (`App::palette.import`).
     ImportPlaylist,
 }
@@ -261,6 +263,7 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         if t.is_some_and(|t| t.artist_id.is_some()) {
             v.push(row(icon::USER, "Go to artist", &[Cap::Shift, Cap::Cmd, Cap::K("G")], Action::GoArtist));
         }
+        v.push(row(icon::EXPORT, "Copy link", &[], Action::CopyLink));
         v.push(row(icon::EYE_SLASH, "Hide from agents", &[Cap::Shift, Cap::Cmd, Cap::K("P")], Action::Hide));
         v
     };
@@ -271,6 +274,7 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
             let mut v = vec![
                 row(icon::DISC, "Open album", RET, Action::Open),
                 row(icon::DOWNLOAD, "Download to library", &[Cap::Cmd, Cap::K("D")], Action::Download),
+                row(icon::EXPORT, "Copy link", &[], Action::CopyLink),
             ];
             if t.is_some_and(|t| t.artist_id.is_some()) {
                 v.push(row(icon::USER, "Go to artist", &[Cap::Shift, Cap::Cmd, Cap::K("G")], Action::GoArtist));

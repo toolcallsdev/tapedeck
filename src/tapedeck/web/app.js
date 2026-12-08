@@ -704,7 +704,8 @@ async function vLibrary() {
   try {
     const rows = await api("/api/library?limit=500");
     const tracks = rows.map((r) => ({ ...r, owned: true, duration: null }));
-    view.replaceChildren(page("Library", h("span", { class: "muted", text: `${rows.length} downloaded by tapedeck` })),
+    view.replaceChildren(page("Library", h("span", { class: "muted", text: `${rows.length} downloaded by tapedeck` }),
+      h("a", { class: "btn", href: "#/import" }, icon("arrow-circle-down"), "Bring your library")),
       rows.length ? trackTable(tracks) : empty("music-notes", "Nothing downloaded yet. Use the download button on any song, album or Spotify link."));
     markPlaying();
   } catch (err) { view.replaceChildren(page("Library"), failed(err, vLibrary)); }
@@ -808,11 +809,202 @@ async function vSystem() {
     } }, icon("arrow-clockwise"), "Check YouTube");
     view.replaceChildren(page("System", check, h("button", { class: "btn", onclick: signOut }, "Sign out")),
       h("div", { class: "panel" }, h("h2", { text: "Status" }), h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono", text: v ?? "" })]))),
+      h("div", { class: "panel" }, h("h2", {}, icon("arrow-circle-down"), " Bring your library"),
+        h("p", { text: "Move your playlists, liked songs and followed artists from Spotify, Apple Music or YouTube Music." }),
+        h("a", { class: "btn", href: "#/import" }, "Bring your library")),
       h("div", { class: "panel" }, h("h2", {}, icon("robot"), " Connect an agent"),
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Print the token on the server with the command below; never give an agent the owner token." }),
         h("pre", { class: "mono", text: `tapedeck token --show agent\n\nclaude mcp add --transport http tapedeck ${mcp} \\\n  --header "Authorization: Bearer <agent token>"` })));
   } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
 }
+
+// ---------- Bring your library: a Spotify, Apple Music or YouTube Music account export ----------
+const IMPORT_GUIDE = [
+  { name: "Spotify", ic: "spotify-logo", link: "https://www.spotify.com/account/privacy/", linkText: "Spotify privacy settings",
+    steps: ["Open your Spotify privacy settings and sign in.", "Under Download your data, tick Account data and ask for it.",
+      "Spotify emails you a link. It can take up to 5 days.", "Download the zip and drop it here."] },
+  { name: "Apple Music", ic: "music-notes", link: "https://privacy.apple.com/", linkText: "Apple Data and Privacy",
+    steps: ["Fastest, on a Mac: open Music, choose File > Library > Export Library, and drop the Library.xml file here.",
+      "Or: on Apple Data and Privacy, ask for a copy of your data and pick Apple Media Services information.",
+      "Apple emails you when it is ready. It can take up to 7 days.", "Download the zip and drop it here."] },
+  { name: "YouTube Music", ic: "music-notes", link: "https://takeout.google.com/", linkText: "Google Takeout",
+    steps: ["Open Google Takeout. Click Deselect all, then tick YouTube and YouTube Music.",
+      "Under All YouTube data included, keep music library, playlists and subscriptions. Untick videos to keep the file small.",
+      "Google emails you a link. It can take hours or days.", "Download the zip and drop it here."] },
+];
+// Files a browser picks out of an unpacked export folder: the library files, never play history or videos.
+const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activity|container activity|comments|live chats)/i;
+const IMPORT_FILE_MAX = 50 * 1024 * 1024, IMPORT_SEND_MAX = 140 * 1024 * 1024, IMPORT_FILES_MAX = 20000;
+const IMPORT_ZIP_MAX = 4 * 1024 ** 3;  // the server's limit for one zip
+let importSending = false;  // one upload at a time, across visits to the page
+// The skip words are matched inside the export only: the chosen folder's own name ("my comments export") hides nothing.
+const insidePath = (f) => (f.webkitRelativePath && f.webkitRelativePath.includes("/") ? f.webkitRelativePath.split("/").slice(1).join("/") : f.name);
+const libraryLike = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && !IMPORT_SKIP.test(insidePath(f));
+const wantedFile = (f) => libraryLike(f) && f.size <= IMPORT_FILE_MAX;
+const base64 = async (f) => {  // bytes that must arrive exactly: zips inside an export, UTF-16 text exports
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+const n = (x) => Number(x || 0).toLocaleString();
+
+// What a folder upload sends, decided from names and sizes only, before any file is read.
+function planExport(files) {
+  if (files.length > IMPORT_FILES_MAX) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
+  const picked = files.filter(wantedFile);
+  const skipped = files.filter((f) => libraryLike(f) && f.size > IMPORT_FILE_MAX).map((f) => f.webkitRelativePath || f.name);
+  if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
+  const size = picked.reduce((a, f) => a + f.size, 0);
+  if (size > IMPORT_SEND_MAX) throw new Error("Those files are too large to be a music library. Choose the zip your music service sent you instead.");
+  return { picked, skipped };
+}
+
+async function sendExport(files) {
+  let res, skipped = [];
+  if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
+    if (files[0].size > IMPORT_ZIP_MAX) throw new Error("That file is larger than 4 GB. In Google Takeout, untick videos and export again.");
+    res = await fetch("/api/my/import", { method: "POST", body: files[0], headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/zip" } });
+  } else {
+    const plan = planExport(files);
+    skipped = plan.skipped;
+    const out = {}, raw = {}, zips = {};
+    for (const f of plan.picked) {
+      const path = f.webkitRelativePath || f.name;
+      if (/\.zip$/i.test(f.name)) zips[path] = await base64(f);
+      else if (/\.txt$/i.test(f.name)) raw[path] = await base64(f);  // the Music app writes these in UTF-16
+      else out[path] = await f.text();
+    }
+    res = await fetch("/api/my/import", { method: "POST", body: JSON.stringify({ files: out, raw, zips }), headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" } });
+  }
+  if (res.status === 401) { signOut(); throw new Error("Signed out"); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return { job: data, skipped };
+}
+
+// Every file in a dropped folder (drag and drop gives entries, not files).
+async function droppedFiles(dt) {
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (!entries.some((e) => e.isDirectory)) return [...dt.files];
+  const out = [];
+  async function walk(entry, path, depth = 0) {
+    if (out.length > IMPORT_FILES_MAX || depth > 12) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
+    if (entry.isFile) {
+      const f = await new Promise((ok, bad) => entry.file(ok, bad));
+      Object.defineProperty(f, "webkitRelativePath", { value: path + f.name });
+      out.push(f);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((ok, bad) => reader.readEntries(ok, bad));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e, `${path}${entry.name}/`, depth + 1);
+      }
+    }
+  }
+  for (const e of entries) await walk(e, "");
+  return out;
+}
+
+function importProgress(job) {
+  const songs = job.songs.total + job.likes.total, doneSongs = job.songs.done + job.likes.done;
+  const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
+  if (job.state === "matching") {
+    const what = doneSongs < songs ? `Matching ${n(doneSongs)} of ${n(songs)} songs` : `Finding ${n(job.artists.done)} of ${n(job.artists.total)} artists`;
+    return h("div", { class: "imp-run", role: "status" }, h("b", { text: what }),
+      h("div", { class: "imp-bar" }, h("span", { style: `width:${pct}%` })),
+      h("p", { class: "muted", text: "This runs on the server. You can close this page; it keeps going, even after a restart." }));
+  }
+  const failed = job.state === "failed";
+  const lines = [
+    job.playlists ? `${n(job.playlists)} playlist${job.playlists === 1 ? "" : "s"}, ${n(job.songs.matched)} of ${n(job.songs.total)} songs found` : null,
+    job.likes.total ? `${n(job.likes.matched)} of ${n(job.likes.total)} liked songs found, ${n(job.likes.added)} new likes` : null,
+    job.artists.total ? `${n(job.artists.matched)} of ${n(job.artists.total)} artists found. They shape your Discover feed.` : null,
+  ].filter(Boolean);
+  const missed = job.missed || [];
+  return h("div", { class: "imp-sum", role: "status" },
+    h("b", {}, icon(failed ? "warning" : "check-circle"), failed ? ` Stopped. ${job.error || ""}` : " Done."),
+    h("ul", {}, lines.map((l) => h("li", { text: l }))),
+    job.missed_count ? h("details", {}, h("summary", { text: `${n(job.missed_count)} not found on YouTube Music` }),
+      h("ul", { class: "imp-miss" }, missed.map((m) => h("li", { text: m }))),
+      job.missed_count > missed.length ? h("p", { class: "muted", text: `and ${n(job.missed_count - missed.length)} more` }) : null) : null,
+    h("p", { class: "muted", text: "Importing the same export again adds only what is new." }));
+}
+
+let importTimer = null;
+async function importView(phone = false) {
+  clearTimeout(importTimer);
+  const live = fresh();
+  const status = h("div", { class: "imp-status" });
+  const note = h("p", { class: "muted imp-note", hidden: true });  // what an upload left out; progress polls don't touch it
+  const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,.txt,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
+  const dirIn = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: () => go([...dirIn.files]) });
+  const drop = h("div", { class: "imp-drop", tabindex: "0" }, icon("arrow-circle-down"),
+    h("b", { text: phone ? "Choose your export" : "Drop the zip or folder here" }),
+    h("p", { class: "muted", text: "Tapedeck reads only your playlists, liked songs and followed artists." }),
+    h("div", { class: "imp-btns" },
+      h("button", { class: phone ? "p-btn pri" : "btn primary", type: "button", onclick: () => zipIn.click() }, icon("plus"), "Choose file"),
+      phone ? null : h("button", { class: "btn", type: "button", onclick: () => dirIn.click() }, icon("plus"), "Choose folder")),
+    zipIn, dirIn);
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    drop.classList.remove("over");
+    if (importSending) return;
+    try { go(await droppedFiles(e.dataTransfer)); }
+    catch (err) { status.replaceChildren(h("p", { class: "error", text: err.message })); }
+  });
+  function busy(on) {
+    importSending = on;
+    drop.classList.toggle("busy", on);
+    drop.querySelectorAll("button").forEach((b) => { b.disabled = on; });
+  }
+  async function go(files) {
+    if (!files.length || importSending) return;
+    busy(true);
+    note.hidden = true;
+    status.replaceChildren(h("p", { class: "muted", text: "Reading your export…" }));
+    // Left the page and came back while uploading: that visit is a new page, so redraw it once this one lands.
+    const redraw = () => { if (!live() && location.hash.startsWith("#/import")) importView(phone); };
+    try {
+      const { job, skipped } = await sendExport(files);
+      busy(false);
+      redraw();
+      show(job);
+      if (skipped.length && here()) { note.textContent = `Skipped as too large: ${skipped.join(", ")}`; note.hidden = false; }
+    } catch (err) {
+      busy(false);
+      redraw();
+      if (here()) status.replaceChildren(h("p", { class: "error", text: err.message }));
+    }
+    zipIn.value = ""; dirIn.value = "";
+  }
+  const here = () => live() && location.hash.startsWith("#/import");
+  function show(job) {
+    if (!here() || (importSending && !(job && job.state === "matching"))) return;  // keep "still uploading" up
+    drop.hidden = job && job.state === "matching";
+    status.replaceChildren(job ? importProgress(job) : "");
+    if (job && job.state === "matching") importTimer = setTimeout(poll, 1500);
+  }
+  async function poll() { try { show(await api("/api/my/import")); } catch { if (here() && TOKEN) importTimer = setTimeout(poll, 5000); } }
+  const guide = h("div", { class: "imp-guide" }, IMPORT_GUIDE.map((g) => h("section", { class: phone ? "p-box pad" : "panel" },
+    h(phone ? "h4" : "h2", {}, icon(g.ic), ` ${g.name}`),
+    h("ol", {}, g.steps.map((t) => h("li", { text: t }))),
+    h("a", { href: g.link, target: "_blank", rel: "noopener", class: "imp-link" }, g.linkText, " ", icon("link")))));
+  if (importSending) {  // came back while an upload from an earlier visit is still on its way
+    drop.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    status.replaceChildren(h("p", { class: "muted", text: "Your export is still uploading. This page updates when it lands." }));
+  }
+  const intro = h("p", { class: "imp-intro", text: "Leaving Spotify, Apple Music or YouTube Music? Ask the service for a copy of your data, then drop it here. Your playlists, liked songs and followed artists come over in one go." });
+  const top = phone ? [pNav("#/library"), pTitle("Bring your library")] : [page("Bring your library")];
+  view.replaceChildren(...top, h("div", { class: phone ? "imp phone" : "imp" }, intro, drop, status, note, guide));
+  if (phone) view.classList.add("p-pg");
+  try { show(await api("/api/my/import")); } catch { /* no import yet, or offline: the page still works */ }
+}
+const vImport = () => importView(false);
+const pImport = () => importView(true);
 
 // ---------- phone layout (below 760 px) ----------
 // The desktop views above stay as they are. On a phone, route() hands each page to a p* view, and the dock
@@ -1391,7 +1583,8 @@ async function pLibrary() {
     li("heart", "Liked songs", "#/library/likes", count(likes)),
     li("clock-counter-clockwise", "History", "#/library/history"),
     li("microphone-stage", "Artists", "#/library/artists", count(taste)),
-    pActivityRow(Array.isArray(jobs) ? jobs : []))];
+    pActivityRow(Array.isArray(jobs) ? jobs : []),
+    li("arrow-circle-down", "Bring your library", "#/import"))];
   if (Array.isArray(lib) && lib.length) {
     const tracks = lib.slice(0, 2).map((r) => ({ ...r, kind: "song", owned: true }));
     parts.push(pSec("Recently downloaded"), h("div", { class: "p-grid" }, tracks.map((t) => pCard(t, tracks, "Downloaded"))));
@@ -1691,6 +1884,8 @@ async function pSystem() {
         kv("YouTube audio", yt.youtube == null ? "not checked yet" : h("span", { class: `p-chip${yt.youtube ? "" : " bad"}`, title: yt.detail || "", text: yt.youtube ? "Reachable" : "Blocked" })),
         kv("Downloads", st.downloads), kv("Queue", st.queue), kv("Navidrome rescans", st.navidrome ? "on" : "off"),
         kv("Feed age", st.feed_age == null ? "not built yet" : `${Math.round(st.feed_age / 60)} min`)),
+      h("a", { class: "p-box pad imp-row", href: "#/import" }, h("h4", {}, icon("arrow-circle-down"), "Bring your library"),
+        h("p", { text: "Move your playlists, liked songs and artists from Spotify, Apple Music or YouTube Music." })),
       h("div", { class: "p-box pad" }, h("h4", {}, icon("robot"), "Connect an agent"),
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Never give an agent the owner token." }),
         h("pre", { class: "p-pre", text: cmd }),
@@ -1725,7 +1920,7 @@ window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);
 
 // Phone router: returns false for a page that still uses the desktop view.
-const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
+const LIBRARY_TAB = ["library", "activity", "privacy", "system", "import"];
 function pRoute(name, id) {
   const tab = LIBRARY_TAB.includes(name) ? "library" : "discover";
   document.querySelectorAll("[data-tab]").forEach((a) => {
@@ -1743,7 +1938,7 @@ function pRoute(name, id) {
     discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); },
     library: () => (sub[id] || pLibrary)(),
     album: () => pDetail("album", id), artist: () => pDetail("artist", id), playlist: () => pDetail("playlist", id),
-    activity: pActivity, privacy: pPrivacy, system: pSystem,
+    activity: pActivity, privacy: pPrivacy, system: pSystem, import: pImport,
   };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;
@@ -1758,9 +1953,10 @@ function route() {
   const [, name = "discover", id] = location.hash.split("/");
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
   view.scrollTop = 0;
+  clearTimeout(importTimer);
   if (PHONE() && pRoute(name, id)) return;
   ({
-    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem,
+    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, import: vImport,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id),
   }[name] || vDiscover)();
 }

@@ -20,6 +20,7 @@ EVENTS = ("play", "finish", "skip", "like", "unlike", "dislike")
 WEIGHT = {"play": 0.3, "finish": 1.0, "skip": -1.0}
 HALF_LIFE_DAYS = 14.0
 RULE_KINDS = ("song", "artist", "album")
+FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
@@ -51,6 +52,22 @@ _STORE_LOCK = threading.Lock()
 
 def artist_key(name: str | None) -> str:
     return key(name)
+
+
+class ImportRunning(Exception):
+    """This account already has an import matching."""
+
+
+def _label(want: dict, state: str = "miss") -> str:
+    """How a missed song or artist is listed: "Title — Artist", or the artist's name. One YouTube Music kept failing
+    on says so: importing again retries it."""
+    if "name" in want:
+        label = want["name"]
+    else:
+        arts = ", ".join(want.get("artists") or [])
+        title = want.get("title") or want.get("video_id") or "?"
+        label = f"{title} — {arts}" if arts else title
+    return f"{label} (not checked: YouTube Music kept failing; import again to retry)" if state == "unchecked" else label
 
 
 OWNER = "owner"
@@ -130,6 +147,15 @@ class Store:
                                                           missed TEXT, created REAL, updated REAL);
                     CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
                     CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
+                    CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+                                                        service TEXT NOT NULL, state TEXT NOT NULL, error TEXT,
+                                                        created REAL, updated REAL);
+                    CREATE TABLE IF NOT EXISTS import_items (import_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+                                                             what TEXT NOT NULL, target TEXT, want TEXT NOT NULL,
+                                                             state TEXT NOT NULL DEFAULT 'pending', added INTEGER,
+                                                             PRIMARY KEY (import_id, seq));
+                    CREATE TABLE IF NOT EXISTS followed (account TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,
+                                                         artist_id TEXT, source TEXT, added REAL, PRIMARY KEY (account, key));
                     """)
                     self._migrate()
                     _STORE_INITED.add(_db_key(self._path))
@@ -142,6 +168,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "account" not in cols:
             self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+        if "imported" not in cols:  # a like brought over from another service: taste, but not listening history
+            self.db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
         if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
             # one transaction: a crash midway leaves the old table intact, and a stray private_new is cleared
@@ -320,8 +348,12 @@ class Store:
 
     def fail_importing_playlists(self) -> int:
         """At server start, for every account: an import left running by the previous process will never finish.
-        Mark it failed so the app shows Retry instead of a spinner forever."""
-        cur = self.db.execute("UPDATE playlists SET state='failed', updated=? WHERE state='importing'", (time.time(),))
+        Mark it failed so the app shows Retry instead of a spinner forever. A library import is the exception: its work
+        list is stored and resume_imports() carries on with it, so its playlists stay "importing"."""
+        cur = self.db.execute(
+            "UPDATE playlists SET state='failed', updated=? WHERE state='importing' AND id NOT IN (SELECT i.target"
+            " FROM import_items i JOIN imports m ON m.id=i.import_id WHERE m.state='matching' AND i.what='song')",
+            (time.time(),))
         self.db.commit()
         return cur.rowcount
 
@@ -339,6 +371,157 @@ class Store:
                 [(self.account, pid, top + n, t["video_id"], json.dumps(t), now) for n, t in enumerate(tracks, 1)])
             self.db.execute("UPDATE playlists SET updated=? WHERE account=? AND id=?", (now, self.account, pid))
         return len(tracks)
+
+    # ---- bringing a whole library over from another service (exports.py, bulk.py) -------------
+    # One import is a list of songs, likes and artists to match, kept here so a server restart resumes where it
+    # stopped. Each matched song is written in the same transaction that marks it done, so nothing lands twice.
+    def start_import(self, service: str, playlists: list[tuple[str, str, list[dict]]], likes: list[dict],
+                     artists: list[dict]) -> int:
+        """playlists: (source key, name, songs). A playlist imported before from the same service and key is reused,
+        so importing the same export again only adds what is new."""
+        now = time.time()
+        if self.db.in_transaction:
+            self.db.commit()
+        self.db.execute("BEGIN IMMEDIATE")  # the running-import check and the insert can't interleave with another
+        with self.db:
+            if self.db.execute("SELECT 1 FROM imports WHERE account=? AND state='matching'", (self.account,)).fetchone():
+                raise ImportRunning("An import is already running. Wait for it to finish, then try again.")
+            cur = self.db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
+                                  (self.account, service, "matching", now, now))
+            iid = cur.lastrowid
+            # Only the latest import's work list is kept (its summary is what the page shows); older finished ones
+            # go, so importing again and again doesn't grow the database without end.
+            self.db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=? AND"
+                            " id<? AND state!='matching')", (self.account, iid))
+            rows, seq = [], 0
+            for key_, name, songs in playlists:
+                url = f"export:{service}:{key_}"
+                found = self.db.execute("SELECT id FROM playlists WHERE account=? AND source_url=?",
+                                        (self.account, url)).fetchone()
+                if found:
+                    pid = found[0]
+                    self.db.execute("UPDATE playlists SET state='importing', updated=? WHERE id=?", (now, pid))
+                else:
+                    pid = "td-" + secrets.token_hex(6)
+                    self.db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
+                                    " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, service, url, "importing", now, now))
+                for t in songs:
+                    seq += 1
+                    rows.append((iid, seq, "song", pid, json.dumps(t)))
+            for what, items in (("like", likes), ("artist", artists)):
+                for t in items:
+                    seq += 1
+                    rows.append((iid, seq, what, None, json.dumps(t)))
+            self.db.executemany("INSERT INTO import_items (import_id, seq, what, target, want) VALUES (?,?,?,?,?)", rows)
+        return iid
+
+    def importing(self) -> int | None:
+        row = self.db.execute("SELECT id FROM imports WHERE account=? AND state='matching' ORDER BY id DESC LIMIT 1",
+                              (self.account,)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def unfinished_imports(path: Path | None = None) -> list[tuple[int, str]]:
+        """(import id, account) of every import a stopped server left half done."""
+        db = connect(path)
+        try:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='imports'").fetchone():
+                return []
+            return [(r[0], r[1]) for r in db.execute("SELECT id, account FROM imports WHERE state='matching' ORDER BY id")]
+        finally:
+            db.close()
+
+    def pending_items(self, iid: int, n: int) -> list[dict]:
+        rows = self.db.execute("SELECT seq, what, target, want FROM import_items WHERE import_id=? AND state='pending'"
+                               " ORDER BY seq LIMIT ?", (iid, n))
+        return [{"seq": r["seq"], "what": r["what"], "target": r["target"], "want": json.loads(r["want"])} for r in rows]
+
+    def settle_items(self, iid: int, done: list[tuple[dict, dict | None]]) -> None:
+        """Write each matched item where it belongs and mark it settled, all in one transaction. Nothing is added
+        twice: a song already in that playlist, a song you already have an opinion on, an artist already followed."""
+        now = time.time()
+        with self.db:
+            for item, hit in done:
+                added = 0
+                if hit and item["what"] == "song":
+                    pid = item["target"]
+                    # a playlist deleted while its import runs gets no more songs (they'd be rows nothing shows)
+                    if self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
+                            and not self.db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
+                                                    " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
+                        top = self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
+                                              " playlist_id=?", (self.account, pid)).fetchone()[0]
+                        self.db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
+                                        " VALUES (?,?,?,?,?,?)",
+                                        (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
+                        added = 1
+                elif hit and item["what"] == "like":
+                    if not self.db.execute("SELECT 1 FROM events WHERE account=? AND video_id=? AND event IN"
+                                           " ('like','unlike','dislike')", (self.account, hit["video_id"])).fetchone():
+                        arts = hit.get("artists") or []
+                        self.db.execute(
+                            "INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event,"
+                            " account, imported) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
+                            (now, hit["video_id"], hit.get("title"), ", ".join(arts), hit.get("album"), hit.get("album_id"),
+                             hit.get("artist_id"), hit.get("cover"), "like", self.account))
+                        added = 1
+                elif hit and item["what"] == "artist":
+                    cur = self.db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
+                                          " VALUES (?,?,?,?,?,?)", (self.account, artist_key(hit["name"]), hit["name"],
+                                                                    hit.get("artist_id"), "import", now))
+                    added = cur.rowcount
+                state = "hit" if hit else "unchecked" if item.get("unchecked") else "miss"
+                self.db.execute("UPDATE import_items SET state=?, added=? WHERE import_id=? AND seq=?",
+                                (state, added, iid, item["seq"]))
+            self.db.execute("UPDATE imports SET updated=? WHERE id=?", (now, iid))
+
+    def finish_import(self, iid: int, state: str = "done", error: str | None = None) -> None:
+        """Close the import and its playlists: each lists the songs it couldn't match."""
+        now = time.time()
+        with self.db:
+            for (pid,) in self.db.execute("SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'",
+                                          (iid,)).fetchall():
+                missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+                    "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
+                    " ORDER BY seq", (iid, pid))]
+                unsettled = self.db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
+                                            " state='pending'", (iid, pid)).fetchone()
+                self.db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
+                                ("failed" if unsettled else "ready", json.dumps(missed) if missed else None, now,
+                                 self.account, pid))
+            self.db.execute("UPDATE imports SET state=?, error=?, updated=? WHERE id=?", (state, error, now, iid))
+
+    def import_summary(self, iid: int | None = None, misses: int = 2000) -> dict | None:
+        """The latest import (or this one): where it is, counts per kind, and the songs and artists it missed."""
+        q = "SELECT * FROM imports WHERE account=?" + (" AND id=?" if iid else "") + " ORDER BY id DESC LIMIT 1"
+        row = self.db.execute(q, (self.account, iid) if iid else (self.account,)).fetchone()
+        if not row:
+            return None
+        counts = {w: {"total": 0, "done": 0, "matched": 0, "added": 0} for w in ("song", "like", "artist")}
+        for r in self.db.execute("SELECT what, state, COUNT(*) AS n, SUM(added) AS a FROM import_items WHERE import_id=?"
+                                 " GROUP BY what, state", (row["id"],)):
+            c = counts[r["what"]]
+            c["total"] += r["n"]
+            if r["state"] != "pending":
+                c["done"] += r["n"]
+            if r["state"] == "hit":
+                c["matched"] += r["n"]
+                c["added"] += r["a"] or 0
+        missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT want, state FROM import_items WHERE import_id=? AND state IN ('miss','unchecked') ORDER BY seq LIMIT ?",
+            (row["id"], misses))]
+        playlists = self.db.execute("SELECT COUNT(DISTINCT target) FROM import_items WHERE import_id=? AND what='song'",
+                                    (row["id"],)).fetchone()[0]
+        total = sum(c["total"] for c in counts.values())
+        done = sum(c["done"] for c in counts.values())
+        return {"id": row["id"], "service": row["service"], "state": row["state"], "error": row["error"],
+                "created": row["created"], "updated": row["updated"], "total": total, "done": done,
+                "playlists": playlists, "songs": counts["song"], "likes": counts["like"], "artists": counts["artist"],
+                "missed": missed, "missed_count": sum(c["done"] - c["matched"] for c in counts.values())}
+
+    def followed_artists(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT name, artist_id FROM followed WHERE account=? ORDER BY added, name",
+                                                 (self.account,))]
 
     # ---- listening events -------------------------------------------------------------------
     def add_event(self, track: dict, event: str, ts: float | None = None) -> None:
@@ -358,7 +541,7 @@ class Store:
     def history(self, n: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
-            " WHERE account=? ORDER BY ts DESC LIMIT ?", (self.account, n))]
+            " WHERE account=? AND NOT imported ORDER BY ts DESC LIMIT ?", (self.account, n))]
 
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 
@@ -477,6 +660,13 @@ class Store:
                 a["score"] += e["score"]
                 if name == (e["track"].get("artists") or [None])[0]:
                     a["artist_id"] = a["artist_id"] or e["track"].get("artist_id")
+        for a in self.followed_artists():  # artists you followed elsewhere count a little, like one liked song
+            if exclude and exclude({"kind": "artist", "title": a["name"], "artists": [a["name"]],
+                                    "artist_id": a["artist_id"]}):
+                continue
+            t = totals.setdefault(artist_key(a["name"]), {"name": a["name"], "artist_id": None, "score": 0.0})
+            t["score"] += FOLLOW_SCORE
+            t["artist_id"] = t["artist_id"] or a["artist_id"]
         return sorted(totals.values(), key=lambda a: -a["score"])[:n]
 
     # ---- agent permissions -------------------------------------------------------------------

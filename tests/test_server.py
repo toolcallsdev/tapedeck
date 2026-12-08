@@ -95,27 +95,94 @@ def test_mcp_lists_tools_and_runs_them_in_agent_scope(client, tmp_path):
 
 
 # ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------
+# Setup also needs the one-time code the server prints in its log at start, so a stranger who reaches a fresh install
+# (through a reverse proxy every visitor looks local) can't claim it.
+def _open_setup(monkeypatch) -> str:
+    from tapedeck.server import setup_code
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    return setup_code()
+
+
+def _claim(client, code, username="me", password="secret123"):
+    return client.post("/api/setup", json={"username": username, "password": password, "code": code})
+
+
 def test_setup_is_closed_unless_the_server_was_started_with_it(client, monkeypatch):
+    from tapedeck.server import setup_code
     monkeypatch.delenv("TAPEDECK_SETUP", raising=False)
+    assert setup_code() is None
     assert client.get("/api/setup").json() == {"needed": False}
-    r = client.post("/api/setup", json={"username": "me", "password": "secret123"})
-    assert r.status_code == 409
+    assert _claim(client, "ANY-CODE").status_code == 409
     assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 401
 
 
-def test_setup_creates_the_owner_login_once(client, monkeypatch):
-    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+def test_setup_needs_the_code_from_the_log(client, monkeypatch):
+    code = _open_setup(monkeypatch)
     assert client.get("/api/setup").json() == {"needed": True}
-    assert client.post("/api/setup", json={"username": "me", "password": "short"}).status_code == 400
-    r = client.post("/api/setup", json={"username": "Me", "password": "secret123"})
+    assert client.post("/api/setup", json={"username": "me", "password": "secret123"}).status_code == 403  # no code
+    assert _claim(client, "AAAA-BBBB-CCCC").status_code == 403  # wrong code
+    assert _claim(client, 12345).status_code == 403  # not even a string
+    assert client.get("/api/setup").json() == {"needed": True}  # nothing was created
+    assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 401
+    assert _claim(client, code, password="short").status_code == 400
+    # typed with spaces and in lower case still works
+    r = _claim(client, " " + code.lower().replace("-", " ") + " ", username="Me")
     assert r.status_code == 200, r.text
     who = client.get("/api/whoami", headers=h(r.json()["token"])).json()
     assert (who["scope"], who["account"], who["username"]) == ("owner", "owner", "me")
-    # from now on it is closed: nobody else can take over the owner account
+
+
+def test_the_right_code_creates_the_owner_once_and_is_then_deleted(client, monkeypatch):
+    from tapedeck import config
+    code = _open_setup(monkeypatch)
+    path = config.data_dir() / "setup-code"
+    assert path.exists() and (path.stat().st_mode & 0o777) == 0o600
+    assert _claim(client, code).status_code == 200
+    assert not path.exists()  # used once, then gone
     assert client.get("/api/setup").json() == {"needed": False}
-    assert client.post("/api/setup", json={"username": "evil", "password": "secret999"}).status_code == 409
+    assert _claim(client, code, username="evil", password="secret999").status_code == 409
     assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 200
     assert client.post("/api/login", json={"username": "evil", "password": "secret999"}).status_code == 401
+
+
+def test_the_code_survives_a_restart_and_is_printed_each_start(deck_env, monkeypatch, capsys):
+    from tapedeck.server import announce_setup_code, setup_code
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    first = announce_setup_code()
+    assert first and f"First-run setup code: {first}" in capsys.readouterr().err
+    assert announce_setup_code() == first == setup_code()  # same code until it is used
+    assert f"First-run setup code: {first}" in capsys.readouterr().err
+
+
+def test_no_code_is_made_once_the_owner_has_a_login(deck_env, monkeypatch, capsys):
+    from tapedeck import config
+    from tapedeck.server import announce_setup_code
+    from tapedeck.store import Store
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    leftover = config.data_dir() / "setup-code"
+    leftover.write_text("OLDC-ODEX-XXXX")
+    Store().set_login("owner", "boss", "secret123")
+    assert announce_setup_code() is None
+    assert not leftover.exists()  # a stale code from before is cleaned up
+    assert "setup code" not in capsys.readouterr().err
+
+
+def test_without_a_code_file_setup_creates_nothing(client, monkeypatch):
+    from tapedeck import config
+    code = _open_setup(monkeypatch)
+    (config.data_dir() / "setup-code").unlink()  # removed by hand, or the server never started
+    assert _claim(client, code).status_code == 403
+    assert _claim(client, "").status_code == 403
+    assert client.get("/api/setup").json() == {"needed": True}
+
+
+def test_an_unwritable_code_file_does_not_stop_the_server(deck_env, monkeypatch, capsys):
+    from tapedeck import config
+    from tapedeck.server import announce_setup_code
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    (config.data_dir() / "setup-code").mkdir()  # a folder in the way
+    assert announce_setup_code() is None
+    assert "could not be saved" in capsys.readouterr().err
 
 
 def test_setup_stays_closed_when_the_owner_already_has_a_login(client, monkeypatch):
@@ -123,26 +190,37 @@ def test_setup_stays_closed_when_the_owner_already_has_a_login(client, monkeypat
     Store().set_login("owner", "boss", "secret123")
     monkeypatch.setenv("TAPEDECK_SETUP", "open")
     assert client.get("/api/setup").json() == {"needed": False}
-    assert client.post("/api/setup", json={"username": "boss", "password": "other999"}).status_code == 409
+    assert _claim(client, "ANY-CODE", username="boss", password="other999").status_code == 409
     assert client.post("/api/login", json={"username": "boss", "password": "secret123"}).status_code == 200
 
 
 def test_setup_is_only_offered_on_the_home_network(deck_env, monkeypatch):
-    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    code = _open_setup(monkeypatch)
     app = lambda: create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)  # one app per client
     with TestClient(app(), client=("8.8.8.8", 50000)) as outside:
         assert outside.get("/api/setup").json() == {"needed": False}
-        assert outside.post("/api/setup", json={"username": "evil", "password": "secret999"}).status_code == 403
+        assert _claim(outside, code, username="evil").status_code == 403  # even with the right code
     with TestClient(app(), client=("100.101.102.103", 50000)) as tailnet:  # Tailscale counts as home
         assert tailnet.get("/api/setup").json() == {"needed": True}
 
 
+def test_wrong_codes_never_lock_out_the_right_one_or_sign_in(client, monkeypatch):
+    from collections import OrderedDict
+
+    from tapedeck import server
+    code = _open_setup(monkeypatch)
+    monkeypatch.setattr(server, "_login_fails", OrderedDict())
+    for _ in range(server.LOGIN_MAX_FAILS * 2):  # a stranger behind the same proxy guessing
+        assert _claim(client, "AAAA-BBBB-CCCC", username="evil").status_code == 403
+    assert not any(server._login_fails.values())  # sign-in limits untouched
+    assert _claim(client, code).status_code == 200  # the owner still gets in
+
+
 def test_setup_rejects_missing_fields_and_only_one_of_two_racing_claims_wins(client, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    monkeypatch.setenv("TAPEDECK_SETUP", "open")
-    assert client.post("/api/setup", json={"username": "me"}).status_code == 400
-    assert client.post("/api/setup", json={"username": 5, "password": "secret123"}).status_code == 400
-    claims = [{"username": f"user{i}", "password": "secret123"} for i in range(2)]
+    code = _open_setup(monkeypatch)
+    assert client.post("/api/setup", json={"username": "me", "code": code}).status_code == 400
+    assert client.post("/api/setup", json={"username": 5, "password": "secret123", "code": code}).status_code == 400
     with ThreadPoolExecutor(2) as pool:
-        codes = sorted(pool.map(lambda c: client.post("/api/setup", json=c).status_code, claims))
+        codes = sorted(pool.map(lambda i: _claim(client, code, username=f"user{i}").status_code, range(2)))
     assert codes == [200, 409]

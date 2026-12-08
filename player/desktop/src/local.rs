@@ -368,16 +368,27 @@ fn env_value<'a>(env_text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Keeps every existing line byte for byte; adds `TAPEDECK_LIBRARY` only when it is missing.
+/// Tells the server it may sit behind `tailscale serve` (Listen anywhere), so its login limit counts the phone's
+/// address from Serve's X-Forwarded-For instead of 127.0.0.1. Every server this app installs gets it, since Listen
+/// anywhere can be switched on at any time; a server without it ignores those headers (anyone local could fake them).
+pub const BEHIND_SERVE: &str = "TAPEDECK_BEHIND_TAILSCALE_SERVE";
+
+/// Keeps every existing line byte for byte; adds `TAPEDECK_LIBRARY` and `TAPEDECK_BEHIND_TAILSCALE_SERVE=1` only
+/// when they are missing (a value the owner set by hand stays).
 pub fn merge_env(existing: Option<&str>, library: &Path) -> String {
     let mut out = existing.unwrap_or("").to_owned();
-    if env_value(&out, "TAPEDECK_LIBRARY").is_some_and(|v| !v.is_empty()) {
-        return out;
+    let add = |out: &mut String, line: String| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    };
+    if !env_value(&out, "TAPEDECK_LIBRARY").is_some_and(|v| !v.is_empty()) {
+        add(&mut out, format!("TAPEDECK_LIBRARY={}\n", library.to_string_lossy()));
     }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    if env_value(&out, BEHIND_SERVE).is_none() {
+        add(&mut out, format!("{BEHIND_SERVE}=1\n"));
     }
-    out.push_str(&format!("TAPEDECK_LIBRARY={}\n", library.to_string_lossy()));
     out
 }
 
@@ -1887,19 +1898,30 @@ mod tests {
     #[test]
     fn merge_env_keeps_existing_lines_byte_for_byte() {
         let old = "# mine\nTAPEDECK_LIBRARY=/Volumes/music\nTAPEDECK_OWNER_TOKEN=abcdefghijklmnopqrstuvwx\nexport X='y'";
-        assert_eq!(merge_env(Some(old), Path::new("/Users/jane/Music/Tapedeck")), old);
+        let merged = merge_env(Some(old), Path::new("/Users/jane/Music/Tapedeck"));
+        assert_eq!(merged, format!("{old}\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"), "old lines untouched, the flag added");
+        assert_eq!(merge_env(Some(&merged), Path::new("/x")), merged, "a second run changes nothing");
         let tokens = "TAPEDECK_OWNER_TOKEN=abcdefghijklmnopqrstuvwx\nTAPEDECK_AGENT_TOKEN=zyxwvutsrqponmlkjihgfedc";
         let merged = merge_env(Some(tokens), Path::new("/Users/jane/Music/Tapedeck"));
         assert!(merged.starts_with(&format!("{tokens}\n")));
-        assert!(merged.ends_with("\nTAPEDECK_LIBRARY=/Users/jane/Music/Tapedeck\n"));
+        assert!(merged.ends_with("\nTAPEDECK_LIBRARY=/Users/jane/Music/Tapedeck\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"));
+    }
+
+    #[test]
+    fn merge_env_keeps_a_hand_set_serve_flag() {
+        let mine = "TAPEDECK_LIBRARY=/m\nTAPEDECK_BEHIND_TAILSCALE_SERVE=0\n";
+        assert_eq!(merge_env(Some(mine), Path::new("/m")), mine);
     }
 
     #[test]
     fn merge_env_adds_library_when_missing() {
-        assert_eq!(merge_env(None, Path::new("/Users/Jane Doe/Music/Tapedeck")), "TAPEDECK_LIBRARY=/Users/Jane Doe/Music/Tapedeck\n");
+        assert_eq!(
+            merge_env(None, Path::new("/Users/Jane Doe/Music/Tapedeck")),
+            "TAPEDECK_LIBRARY=/Users/Jane Doe/Music/Tapedeck\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"
+        );
         assert_eq!(
             merge_env(Some("# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\n"), Path::new("/m")),
-            "# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\nTAPEDECK_LIBRARY=/m\n"
+            "# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\nTAPEDECK_LIBRARY=/m\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"
         );
         assert_eq!(library_of(&merge_env(None, Path::new("/m/T"))), Some(PathBuf::from("/m/T")));
     }
@@ -2055,7 +2077,10 @@ mod tests {
         fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
         write_env(&p, Path::new("/Users/x/Music/Tapedeck")).unwrap();
         let text = fs::read_to_string(&p.env).unwrap();
-        assert_eq!(text, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_LIBRARY=/Users/x/Music/Tapedeck\n");
+        assert_eq!(
+            text,
+            "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_LIBRARY=/Users/x/Music/Tapedeck\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"
+        );
         assert_eq!(fs::metadata(&p.env).unwrap().permissions().mode() & 0o777, 0o600);
     }
 

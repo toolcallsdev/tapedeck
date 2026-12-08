@@ -705,12 +705,13 @@ impl App {
         self.queue.current()
     }
 
-    pub fn is_playing(&self) -> bool {
+    /// Audio is playing (not paused).
+    pub fn audio_playing(&self) -> bool {
         self.audio.is_playing()
     }
 
     /// The playing song's length once the audio knows it.
-    pub fn duration(&self) -> Option<f64> {
+    pub fn audio_duration(&self) -> Option<f64> {
         self.audio.duration()
     }
 
@@ -3105,7 +3106,7 @@ mod tests {
     #[test]
     fn saved_volume_comes_back_and_a_drag_saves_once() {
         let saved = Rc::new(RefCell::new(Vec::new()));
-        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone() });
+        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone(), ..Default::default() });
         assert_eq!(app.volume, 0.3);
         assert_eq!(calls.borrow().volumes.last(), Some(&0.3));
         let _ = app.update(Message::Volume(0.2));

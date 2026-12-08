@@ -325,7 +325,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
 fn now_playing(d: &mut Desktop) -> Task<Msg> {
     let app = &d.app;
     let track = app.current_track();
-    d.np.sync(&nowplaying::Now { track, playing: app.is_playing(), position: app.position(), duration: app.duration() });
+    d.np.sync(&nowplaying::Now { track, playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() });
     let Some(id) = d.np.want_art(track) else { return Task::none() };
     let Some(url) = track.and_then(|t| t.cover.as_deref()).map(|c| app.client().cover_url(c, 600)) else { return Task::none() };
     Task::perform(
@@ -341,7 +341,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
         Msg::Remote(r) => {
             use nowplaying::Remote as R;
-            let playing = d.app.is_playing();
+            let playing = d.app.audio_playing();
             let m = match r {
                 R::Play if !playing => Message::TogglePlay,
                 R::Pause if playing => Message::TogglePlay,

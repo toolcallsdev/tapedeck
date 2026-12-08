@@ -210,7 +210,7 @@ mod sys {
                 }
                 put(MPNowPlayingInfoPropertyElapsedPlaybackTime, any(&*NSNumber::new_f64(now.position.max(0.0))));
                 put(MPNowPlayingInfoPropertyPlaybackRate, any(&*NSNumber::new_f64(if now.playing { 1.0 } else { 0.0 })));
-                if let Some(artwork) = art.and_then(artwork) {
+                if let Some(artwork) = art.and_then(|b| artwork(b)) {
                     put(MPMediaItemPropertyArtwork, &artwork);
                 }
                 let _: () = msg_send![&info_center, setNowPlayingInfo: &*dict];

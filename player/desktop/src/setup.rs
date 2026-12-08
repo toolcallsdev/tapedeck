@@ -195,6 +195,16 @@ pub struct Setup {
     lan: Option<String>,
     menu: Option<menu::Bar>,
     menu_tried: bool,
+    /// "Remove Tapedeck Server…" is running.
+    removing: bool,
+    /// "Restart Server" is running.
+    restarting: bool,
+    /// Windows: requests left for the window handle (the window may not exist on the first ticks), and whether the
+    /// menu is in the window.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attach_tries: u8,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attached: bool,
     /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
     intel_note: Option<&'static str>,
     /// The runtime upgrade failed (F8); shown once setup has signed in.
@@ -429,6 +439,10 @@ impl Setup {
             lan: None,
             menu: None,
             menu_tried: false,
+            removing: false,
+            restarting: false,
+            menu_attach_tries: 20,
+            menu_attached: false,
             intel_note: None,
             upgrade_failed: false,
             username: None,
@@ -662,7 +676,10 @@ impl Setup {
                 Task::none()
             }
             Msg::TryAgain => self.run(),
+            // One restart at a time, and none while the server is being removed.
+            Msg::RestartServer if self.restarting || self.removing => Task::none(),
             Msg::RestartServer => {
+                self.restarting = true;
                 let p = self.p.clone();
                 blocking(move || {
                     let r = if local::is_loaded() { local::restart() } else { local::bootstrap(&p) };
@@ -674,6 +691,7 @@ impl Setup {
                 .map(|r| Msg::Restarted(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::Restarted(Ok(())) => {
+                self.restarting = false;
                 // A setup that stopped on F6 continues once the server answers again.
                 if matches!(self.stage, Stage::Working(_)) {
                     return self.run();
@@ -681,6 +699,7 @@ impl Setup {
                 Task::none()
             }
             Msg::Restarted(Err(f)) => {
+                self.restarting = false;
                 self.fault = Some(f);
                 Task::none()
             }
@@ -748,10 +767,14 @@ impl Setup {
                     if let Some(bar) = &self.menu {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
-                    #[cfg(windows)]
-                    if self.menu.is_some() {
-                        return window_handle().map(Msg::MenuWindow);
-                    }
+                }
+                // Windows: no window yet on the first ticks; ask again until it attaches (about 5 s).
+                #[cfg(windows)]
+                if self.menu.is_some() && !self.menu_attached && self.menu_attach_tries > 0 {
+                    self.menu_attach_tries -= 1;
+                    let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
+                    let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
+                    return Task::batch(tasks.into_iter().chain([window_handle().map(Msg::MenuWindow)]));
                 }
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
@@ -759,8 +782,9 @@ impl Setup {
             }
             Msg::MenuWindow(_hwnd) => {
                 #[cfg(windows)]
-                if let (Some(bar), Some(h)) = (&self.menu, _hwnd) {
+                if let (Some(bar), Some(h), false) = (&self.menu, _hwnd, self.menu_attached) {
                     bar.attach(h);
+                    self.menu_attached = true;
                 }
                 Task::none()
             }
@@ -770,6 +794,7 @@ impl Setup {
                 iced::exit()
             }
             Msg::Removed(Err(e)) => {
+                self.removing = false;
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
@@ -785,9 +810,12 @@ impl Setup {
             }
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
+            // One removal at a time: a second click while the first runs does nothing.
+            menu::Action::Remove if local && self.removing => Task::none(),
             menu::Action::Remove if local => match menu::confirm_remove() {
                 None => Task::none(),
                 Some(delete_data) => {
+                    self.removing = true;
                     let p = self.p.clone();
                     blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
                         .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
@@ -1202,4 +1230,23 @@ mod tests {
         assert!(!again.dir.exists());
     }
 
+    /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish
+    /// with the one checked folder, and no half-written folder is left.
+    #[cfg(unix)]
+    #[test]
+    fn two_unpacks_of_the_same_build_both_finish() {
+        // The overlap is a few milliseconds wide, so the race runs 20 times, each in a fresh home.
+        for i in 0..20 {
+            let (home, res) = fake_bundle(&format!("twin-{i}"));
+            let p = local::paths(&home);
+            let a = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
+            let b = Unpack::start(res, p.clone(), std::env::consts::ARCH);
+            let (a, b) = (a.wait().unwrap(), b.wait().unwrap());
+            assert_eq!(a, b);
+            assert!(a.dir.join("bin/python3").is_file() && a.dir.join("RUNTIME.json").is_file());
+            let root = a.dir.parent().unwrap();
+            let partials: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains(".partial")).collect();
+            assert!(partials.is_empty(), "run {i} left behind: {partials:?}");
+        }
+    }
 }

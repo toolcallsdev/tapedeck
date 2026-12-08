@@ -17,7 +17,9 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = { version = "0.18", default-features = false }
 trash = "5"
+
 # The runtime archive on Linux and Windows (`runtime-<arch>.tar.gz`), unpacked in-process; macOS keeps /usr/bin/tar.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 tar = "0.4"
 flate2 = "1"
 

@@ -578,6 +578,42 @@ fn python(runtime: &Path) -> Command {
     c
 }
 
+/// `Command::output` with a deadline: a hung helper (a cold PowerShell, a stuck schtasks) is killed instead of
+/// holding setup, or the app's start, forever.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn output_within(mut c: Command, limit: Duration) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let reader = std::thread::spawn(move || {
+        let mut o = Vec::new();
+        if let Some(s) = out.as_mut() {
+            let _ = s.read_to_end(&mut o);
+        }
+        o
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut e = Vec::new();
+        if let Some(s) = err.as_mut() {
+            let _ = s.read_to_end(&mut e);
+        }
+        e
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{:?} did not finish within {limit:?}", c.get_program())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output { status, stdout: reader.join().unwrap_or_default(), stderr: err_reader.join().unwrap_or_default() })
+}
+
 /// Windows: a console program started from the (windowed) app would flash a console window.
 #[cfg(windows)]
 fn no_window(c: &mut Command) {
@@ -644,6 +680,7 @@ fn progress_of(v: u32) -> Progress {
 }
 
 /// Counts the compressed bytes the decoder has read, as per mille of `total`.
+#[cfg(not(target_os = "macos"))]
 struct Counted<'a, R> {
     inner: R,
     read: u64,
@@ -651,6 +688,7 @@ struct Counted<'a, R> {
     progress: &'a AtomicU32,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -662,7 +700,7 @@ impl<R: Read> Read for Counted<'_, R> {
 
 /// Linux and Windows: the `.tar.gz` runtime unpacked in-process (Windows' tar.exe may not read every format, and
 /// this needs no outside tool). Refuses entries that would land outside `into` (`tar::Entry::unpack_in`).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(not(target_os = "macos"))]
 fn untar_gz(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
     let total = fs::metadata(archive)?.len().max(1);
     let src = Counted { inner: io::BufReader::new(fs::File::open(archive)?), read: 0, total, progress };
@@ -743,7 +781,9 @@ pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &
         progress.store(STAGED, Ordering::Relaxed);
         return Ok(staged);
     }
-    let partial = root.join(format!("{}.partial", staged.build));
+    // A folder per unpack: a Try Again (or a second copy of the app) may unpack the same build at the same time.
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let partial = root.join(format!("{}.partial-{}-{}", staged.build, std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     to_trash(&partial)?;
     fs::create_dir_all(&partial)?;
     if let Err(e) = untar(&archive, &partial, progress) {
@@ -756,13 +796,30 @@ pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &
         let _ = to_trash(&partial);
         return Err(LocalError::Io("could not remove quarantine from the runtime".into()));
     }
-    let smoke = python(&partial).args(["-I", "-c", "import tapedeck.server"]).output()?;
+    // ETXTBSY (Linux): another thread's child, forked while this unpack still had a file open for writing, can
+    // briefly hold that descriptor; the exec then fails for a moment. Retry that one error.
+    let mut tries = 0;
+    let smoke = loop {
+        match python(&partial).args(["-I", "-c", "import tapedeck.server"]).output() {
+            Err(e) if e.raw_os_error() == Some(26) && cfg!(target_os = "linux") && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => break r?,
+        }
+    };
     if !smoke.status.success() {
         let _ = to_trash(&partial);
         let err = String::from_utf8_lossy(&smoke.stderr);
         return Err(LocalError::Runtime(err.lines().last().unwrap_or("import failed").to_owned()));
     }
-    fs::rename(&partial, &staged.dir)?;
+    if let Err(e) = fs::rename(&partial, &staged.dir) {
+        // Another unpack of the same build finished first: use its checked folder.
+        let _ = to_trash(&partial);
+        if !staged.dir.is_dir() {
+            return Err(e.into());
+        }
+    }
     progress.store(STAGED, Ordering::Relaxed);
     Ok(staged)
 }
@@ -938,6 +995,10 @@ pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
 
 /// Writes the service definition for this OS and starts it (the launchd `bootstrap`).
 pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
+    // After a removal (the runtime is in the Trash) a service would only crash and restart forever.
+    if !python_exe(Os::CURRENT, &runtime_dir(p)).exists() {
+        return Err(LocalError::Runtime("Tapedeck's server isn't installed; set it up again from the first screen".into()));
+    }
     bootout_and_wait(p)?;
     for dir in [p.service.parent(), p.log.parent()].into_iter().flatten() {
         fs::create_dir_all(dir)?;
@@ -1043,11 +1104,17 @@ mod host {
     }
 
     fn systemctl(args: &[&str]) -> io::Result<std::process::Output> {
-        Command::new("systemctl").arg("--user").args(args).output()
+        Command::new("systemctl").arg("--user").args(args).output().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::new(
+                e.kind(),
+                "this Linux has no systemd (systemctl was not found), so Tapedeck can't run its server in the background",
+            ),
+            _ => e,
+        })
     }
 
     fn checked(args: &[&str]) -> Result<(), LocalError> {
-        let o = systemctl(args)?;
+        let o = systemctl(args).map_err(|e| LocalError::Service { disabled: false, msg: e.to_string() })?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, &format!("systemctl --user {}", args.join(" ")))) }
     }
 
@@ -1119,16 +1186,22 @@ mod host {
         let mut c = Command::new("schtasks");
         c.args(args);
         no_window(&mut c);
-        c.output()
+        output_within(c, Duration::from_secs(30))
     }
 
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
     /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
     fn powershell(script: &str) -> Option<String> {
+        // UTF-8 out: redirected Windows PowerShell otherwise writes the OEM code page, and a name like "José"
+        // would never match.
+        let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}");
         let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         no_window(&mut c);
-        let o = c.output().ok()?;
+        let o = output_within(c, Duration::from_secs(20)).ok()?;
+        if !o.status.success() {
+            eprintln!("powershell failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
         Some(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
@@ -1202,12 +1275,14 @@ mod host {
     /// Listeners on `port` (IPv4 and IPv6), each with its owner (`Win32_Process.GetOwner`, which answers for this
     /// user's processes without admin rights) and program. While our task runs, only its `pythonw.exe` counts as
     /// ours; otherwise (a server the owner started by hand) any of this user's processes does, as on macOS.
+    /// One PowerShell run (the task state on the first line), since this also runs when the app opens.
     pub fn listeners(port: u16) -> Vec<Listener> {
         let script = format!(
-            "Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {{ $w = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; $o = if ($w) {{ Invoke-CimMethod -InputObject $w -MethodName GetOwner }}; \"$_`t$($o.Domain)\\$($o.User)`t$($w.ExecutablePath)\" }}"
+            "$t = Get-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue; \"state`t$(if ($t) {{ [string]$t.State }})\"; Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {{ $w = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; $o = if ($w) {{ Invoke-CimMethod -InputObject $w -MethodName GetOwner }}; \"$_`t$($o.Domain)\\$($o.User)`t$($w.ExecutablePath)\" }}"
         );
         let Some(out) = powershell(&script) else { return vec![] };
-        let ours = is_loaded().then(|| runtime_dir(&paths(&home())).join("pythonw.exe"));
+        let running = out.lines().any(|l| matches!(l.trim_end_matches('\r'), "state\tRunning" | "state\tQueued"));
+        let ours = running.then(|| runtime_dir(&paths(&home())).join("pythonw.exe"));
         parse_listeners(&out, &user(), ours.as_deref())
     }
 }
@@ -1992,7 +2067,9 @@ mod tests {
         let p = paths(&home);
         let err = Unpack::start(res, p.clone(), std::env::consts::ARCH).wait().unwrap_err();
         assert!(matches!(&err, LocalError::Io(m) if m.starts_with("tar:")), "{err:?}");
-        assert!(!runtime_root(&p).join("bad-test.staged").exists() && !runtime_root(&p).join("bad-test.partial").exists());
+        assert!(!runtime_root(&p).join("bad-test.staged").exists());
+        let partials = fs::read_dir(runtime_root(&p)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".partial")).count();
+        assert_eq!(partials, 0, "the failed unpack's folder was removed");
     }
 
     /// Timing only: `TAPEDECK_PERF_RES=<folder with runtime-<arch>.tar.xz/.json> cargo test -p tapedeck-desktop
@@ -2031,6 +2108,15 @@ mod tests {
         assert_eq!(pick_lan(vec![("docker0".into(), ip(172, 17, 0, 1))], Os::Linux), None);
         let mac = vec![("bridge100".to_owned(), ip(192, 168, 2, 1)), ("en0".to_owned(), ip(10, 0, 0, 5))];
         assert_eq!(pick_lan(mac, Os::Mac), Some(ip(10, 0, 0, 5)), "macOS keeps en* first");
+    }
+
+    /// After a removal the runtime is gone: starting a service would only crash and restart forever.
+    #[test]
+    fn bootstrap_refuses_without_a_runtime() {
+        let p = paths(&tmp("no-runtime"));
+        let err = bootstrap(&p).unwrap_err();
+        assert!(matches!(&err, LocalError::Runtime(m) if m.contains("isn't installed")), "{err:?}");
+        assert!(!p.service.exists(), "no service definition was written");
     }
 
     #[test]
@@ -2127,6 +2213,7 @@ mod tests {
         assert!(unit_running("activating\n") && unit_running("active") && !unit_running("inactive") && !unit_running("failed"));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_gzip_runtime_unpacks_in_process_with_progress() {
         let d = fs::canonicalize(tmp("untar-gz")).unwrap();

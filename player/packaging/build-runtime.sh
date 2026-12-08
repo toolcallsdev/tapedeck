@@ -27,7 +27,8 @@ case "$OS" in
 esac
 [ "$PY_TAG/$PY_VER" = 20261201/3.13.18 ] || { echo "build-dmg.sh moved to Python $PY_VER+$PY_TAG: update PY_SHA256 here" >&2; exit 2; }
 sha_ok() { echo "$1  $2" | sha256sum -c -; }
-get() { [ -f "$1" ] || curl -fsSL --retry 3 -o "$1" "$2"; }
+# Downloads land under a temporary name first, so a killed download never looks finished next time.
+get() { [ -f "$1" ] || { curl -fsSL --retry 3 -o "$1.part" "$2" && mv "$1.part" "$1"; }; }
 
 BUILD_ID="${TAPEDECK_BUILD_ID:-$(date -u +%Y%m%d%H%M%S)}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/player/Cargo.toml" | head -1)"
@@ -63,7 +64,28 @@ tar -xzf "$ROOT/dl/$YTM_TGZ" -C "$OUT/src"
 (cd "$PKG" && SOURCE_DATE_EPOCH=1764720000 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_YTMUSICAPI="$YTM_VER" \
   uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$OUT/src/ytmusicapi-$YTM_REV")
 YTM_WHL="$OUT/wheels/ytmusicapi-$YTM_VER-py3-none-any.whl"
-sha_ok "$YTM_WHL_SHA256" "$YTM_WHL"
+# sha256 of the RECORD inside the wheel whose whole-file hash is YTM_WHL_SHA256 (built on Linux, 2026-12-08).
+YTM_RECORD_SHA256=91e989d095313adb3032c69ee3af98cca0e622ea42f4badeaa449307019ff2ca
+if [ "$OS" = windows ]; then
+  # Windows stores other file-mode bits in the zip, so the wheel file differs while its contents do not. RECORD
+  # holds the sha256 of every file: the pinned RECORD, plus every file present and matching it, is the same wheel.
+  "$PY" -I - "$YTM_WHL" "$YTM_RECORD_SHA256" <<'PYEOF'
+import base64, csv, hashlib, io, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+rec_name = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
+rec = z.read(rec_name)
+assert hashlib.sha256(rec).hexdigest() == sys.argv[2], "the wheel's RECORD differs from the pinned one"
+listed = {r[0]: r[1] for r in csv.reader(io.StringIO(rec.decode())) if r and r[0] != rec_name}
+assert set(z.namelist()) == set(listed) | {rec_name}, "the wheel holds files RECORD does not list"
+for name, h in listed.items():
+    algo, digest = h.split("=", 1)
+    got = base64.urlsafe_b64encode(hashlib.sha256(z.read(name)).digest()).rstrip(b"=").decode()
+    assert algo == "sha256" and got == digest, f"{name} differs from RECORD"
+print("ytmusicapi wheel: every file matches the pinned RECORD")
+PYEOF
+else
+  sha_ok "$YTM_WHL_SHA256" "$YTM_WHL"
+fi
 uri() { "$PY" -I -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$1"; }
 printf 'ytmusicapi @ %s --hash=sha256:%s\n' "$(uri "$YTM_WHL")" "$YTM_WHL_SHA256" > "$OUT/local-wheels.txt"
 (cd "$PKG" && uv build --wheel --python "$PY" --require-hashes -b build-constraints.txt --out-dir "$OUT/wheels" "$SRC")

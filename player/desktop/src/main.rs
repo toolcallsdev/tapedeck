@@ -95,20 +95,28 @@ fn volume_file() -> Option<std::path::PathBuf> {
     Some(local::paths(&local::home()).support.join("volume"))
 }
 
-/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window.
+/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
+/// service left behind without its mode file (an earlier removal that the running app undid). The result is printed,
+/// and on Windows shown in a dialog too (a release build there has no console).
 fn remove_server(delete_data: bool) -> ! {
     let p = local::paths(&local::home());
-    if local::read_mode(&p) != Some(local::Mode::Local) {
-        println!("{}", menu::NOTHING_HERE);
+    let say = |ok: bool, text: &str| {
+        if ok { println!("{text}") } else { eprintln!("{text}") }
+        if cfg!(windows) {
+            if ok { menu::info(text) } else { menu::warn(text) }
+        }
+    };
+    if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
+        say(true, menu::NOTHING_HERE);
         std::process::exit(0);
     }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
-            println!("{}", menu::REMOVED);
+            say(true, menu::REMOVED);
             std::process::exit(0)
         }
         Err(e) => {
-            eprintln!("Tapedeck couldn't remove its server: {e}");
+            say(false, &format!("Tapedeck couldn't remove its server: {e}"));
             std::process::exit(1)
         }
     }

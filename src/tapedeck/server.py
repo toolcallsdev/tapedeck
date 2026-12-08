@@ -166,6 +166,32 @@ async def r_playlist_item(request):
     return ok({"ok": True})
 
 
+async def r_my_playlists(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlists()))
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).create_playlist(data.get("name"))), 201)
+
+
+async def r_my_playlist(request):
+    pid = request.path_params["pid"]
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlist(pid)))
+    if request.method == "PUT":
+        data = await body(request)
+        found = await _thread(lambda: deck(request).rename_playlist(pid, data.get("name")))
+    else:
+        found = await _thread(lambda: deck(request).delete_playlist(pid))
+    if not found:
+        raise NotFound("no such playlist")
+    return ok({"ok": True})
+
+
+async def r_my_playlist_import(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+
+
 def r_playlist_forget(request):
     return ok({"removed": deck(request).drop_playlist(request.path_params["pid"])})
 
@@ -454,6 +480,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/playlists/{pid}/items", r_playlist_items, methods=["GET", "POST"]),
         Route("/api/playlists/{pid}/items/{item:int}", r_playlist_item, methods=["PUT", "DELETE"]),
         Route("/api/playlists/{pid}", r_playlist_forget, methods=["DELETE"]),
+        Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
+        Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
+        Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),

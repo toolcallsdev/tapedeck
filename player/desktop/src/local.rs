@@ -1,12 +1,15 @@
-//! The local server: unpack the bundled runtime outside the app, run it as a per-user launchd agent,
-//! check it, and remove it again. Nothing durable points into the app bundle (it can be translocated).
+//! The local server: unpack the bundled runtime outside the app, run it as a per-user background service
+//! (a launchd agent on macOS, a systemd user unit on Linux, a Scheduled Task at logon on Windows), check it, and
+//! remove it again. Nothing durable points into the app bundle (it can be translocated or, as an AppImage, unmounted).
 //!
-//! Files (the server's own defaults, so a later CLI install shares them):
-//!   ~/Library/Application Support/Tapedeck/{mode.json, runtime/<build>-<arch>/, runtime/current -> <build>-<arch>}
-//!   ~/Library/LaunchAgents/com.tapedeck.app.server.plist
-//!   ~/Library/Logs/Tapedeck/server.log
-//!   ~/.config/tapedeck/env (0600), ~/.local/share/tapedeck (or TAPEDECK_DATA)
-use std::ffi::CString;
+//! Files (env and data are the server's own defaults, so a later CLI install shares them):
+//!   macOS:   ~/Library/Application Support/Tapedeck/{mode.json, runtime/<build>-<arch>/, runtime/current -> …}
+//!            ~/Library/LaunchAgents/com.tapedeck.app.server.plist, ~/Library/Logs/Tapedeck/server.log
+//!   Linux:   ~/.local/share/tapedeck-app/{…same…}, ~/.config/systemd/user/tapedeck-server.service,
+//!            ~/.local/state/tapedeck-app/server.log
+//!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current.txt names the build…, server-task.xml},
+//!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
+//!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,14 @@ use std::{fmt, fs};
 use tapedeck_ui::{Session, SessionStore};
 
 pub const LABEL: &str = "com.tapedeck.app.server";
+/// "Macs" in the missing-runtime error on macOS, "computers" elsewhere.
+const COMPUTERS: &str = if cfg!(target_os = "macos") { "Macs" } else { "computers" };
+/// The systemd user unit on Linux.
+pub const UNIT: &str = "tapedeck-server.service";
+/// The Scheduled Task on Windows (in the root folder: a non-admin user may not be able to make a task folder).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TASK: &str = "Tapedeck Server";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BUNDLE_ID: &str = "com.tapedeck.player";
 /// The port setup tries first. When another program holds it (Tailscale `serve` on the same port, for example),
 /// setup takes the next free port up to `LAST_PORT` and saves it in Application Support, so the agent, the app and
@@ -46,8 +57,9 @@ pub enum LocalError {
     /// The unpacked runtime failed its import check; nothing was switched.
     Runtime(String),
     Tokens(String),
-    /// `launchctl` refused; `disabled` is true when the user switched the item off in Login Items.
-    Launchd { disabled: bool, msg: String },
+    /// The service manager (launchctl, systemctl, schtasks) refused; `disabled` is true when the user switched the
+    /// item off (Login Items on macOS, a masked unit on Linux, a disabled task on Windows).
+    Service { disabled: bool, msg: String },
     NotHealthy,
     /// `TAPEDECK_DATA` is, or holds, the home folder or the music library, so it is not moved to the Trash.
     UnsafeData(String),
@@ -59,7 +71,7 @@ impl fmt::Display for LocalError {
             LocalError::Io(m) => write!(f, "file error: {m}"),
             LocalError::Runtime(m) => write!(f, "runtime check failed: {m}"),
             LocalError::Tokens(m) => write!(f, "token setup failed: {m}"),
-            LocalError::Launchd { msg, .. } => write!(f, "launchctl: {msg}"),
+            LocalError::Service { msg, .. } => write!(f, "{}: {msg}", Os::CURRENT.service_tool()),
             LocalError::NotHealthy => write!(f, "the server did not answer"),
             LocalError::UnsafeData(d) => {
                 write!(f, "its data folder {d} is or holds your home folder or music folder, so nothing was removed")
@@ -74,29 +86,80 @@ impl From<io::Error> for LocalError {
     }
 }
 
+/// The three desktop systems. The layouts and service files of all three are plain functions of `Os`, so every
+/// platform's tests run everywhere; only the calls into the system are compiled per platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // each build constructs only its own variant outside tests
+pub enum Os {
+    Mac,
+    Linux,
+    Windows,
+}
+
+impl Os {
+    #[cfg(target_os = "macos")]
+    pub const CURRENT: Os = Os::Mac;
+    #[cfg(target_os = "windows")]
+    pub const CURRENT: Os = Os::Windows;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub const CURRENT: Os = Os::Linux;
+
+    fn service_tool(self) -> &'static str {
+        match self {
+            Os::Mac => "launchctl",
+            Os::Linux => "systemctl",
+            Os::Windows => "schtasks",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub support: PathBuf,
-    /// `…/runtime/current`
+    /// `…/runtime/current` (a symlink on macOS and Linux). On Windows use `runtime_dir`, which reads
+    /// `runtime/current.txt`.
     pub runtime: PathBuf,
-    pub plist: PathBuf,
+    /// The service definition: the launchd plist, the systemd unit, or the Scheduled Task XML.
+    pub service: PathBuf,
     pub log: PathBuf,
     pub env: PathBuf,
     /// The server's data folder (`~/.local/share/tapedeck` unless the env file sets `TAPEDECK_DATA`).
     pub data: PathBuf,
 }
 
+/// The home folder: `HOME`, or `USERPROFILE` on Windows (Python's `Path.home()` reads the same one there).
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn paths(home: &Path) -> Paths {
-    let support = home.join("Library/Application Support/Tapedeck");
+    paths_for(Os::CURRENT, home)
+}
+
+pub fn paths_for(os: Os, home: &Path) -> Paths {
+    let (support, service, log) = match os {
+        Os::Mac => (
+            home.join("Library/Application Support/Tapedeck"),
+            home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
+            home.join("Library/Logs/Tapedeck/server.log"),
+        ),
+        // Not ~/.local/share/Tapedeck: Linux paths are case-sensitive, and the server's data is ~/.local/share/tapedeck.
+        Os::Linux => (
+            home.join(".local/share/tapedeck-app"),
+            home.join(".config/systemd/user").join(UNIT),
+            home.join(".local/state/tapedeck-app/server.log"),
+        ),
+        Os::Windows => {
+            let support = home.join("AppData").join("Local").join("Tapedeck");
+            (support.clone(), support.join("server-task.xml"), support.join("Logs").join("server.log"))
+        }
+    };
     Paths {
-        runtime: support.join("runtime/current"),
+        runtime: support.join("runtime").join("current"),
         support,
-        plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
-        log: home.join("Library/Logs/Tapedeck/server.log"),
+        service,
+        log,
         env: home.join(".config/tapedeck/env"),
         data: home.join(".local/share/tapedeck"),
     }
@@ -152,12 +215,14 @@ pub fn write_mode(p: &Paths, m: Mode) -> io::Result<()> {
     fs::write(mode_file(p), format!("{{\"mode\":\"{s}\"}}\n"))
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// The launchd agent. Binds 0.0.0.0 so phones on the same Wi-Fi can reach it (owner decision 2026-12-03);
 /// every /api path except health and login, and /mcp, still needs a token.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn agent_plist(p: &Paths) -> String {
     let rt = xml_escape(&p.runtime.to_string_lossy());
     let support = xml_escape(&p.support.to_string_lossy());
@@ -194,6 +259,102 @@ pub fn agent_plist(p: &Paths) -> String {
     )
 }
 
+/// One value inside a double-quoted systemd argument: `\` and `"` escaped, `%` (specifiers) and `$` (variables)
+/// doubled.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn sd_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$")
+}
+
+/// The systemd user unit (Linux): the same server, address and restart policy as the launchd agent.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub fn unit_file(p: &Paths) -> String {
+    let rt = p.runtime.to_string_lossy();
+    let port = port(p);
+    let python = sd_quoted(&format!("{rt}/bin/python3"));
+    let path = sd_quoted(&format!("PATH={rt}/bin:/usr/local/bin:/usr/bin:/bin"));
+    let cert = sd_quoted(&format!("SSL_CERT_FILE={rt}/lib/python3.13/site-packages/certifi/cacert.pem"));
+    // WorkingDirectory and append: take the rest of the line as the path; only specifiers need escaping there.
+    let support = p.support.to_string_lossy().replace('%', "%%");
+    let log = p.log.to_string_lossy().replace('%', "%%");
+    format!(
+        "[Unit]
+Description=Tapedeck server
+After=network-online.target
+
+[Service]
+ExecStart=\"{python}\" -I -c \"from tapedeck.cli import main; main(['serve', '--host', '0.0.0.0', '--port', '{port}'])\"
+Environment=\"{path}\" \"{cert}\"
+WorkingDirectory={support}
+Restart=always
+RestartSec=10
+StandardOutput=append:{log}
+StandardError=append:{log}
+
+[Install]
+WantedBy=default.target
+"
+    )
+}
+
+/// The Python the Windows task runs: no console window (`pythonw.exe` has no stdout), so it sends its own output to
+/// the log, and sets what the launchd plist sets in `EnvironmentVariables` (certifi's bundle, deno on PATH).
+#[cfg_attr(not(windows), allow(dead_code))]
+const TASK_CODE: &str = "import os, sys; sys.stdout = sys.stderr = open(sys.argv[1], 'a', buffering=1, encoding='utf-8'); p = sys.prefix; os.environ['SSL_CERT_FILE'] = os.path.join(p, 'Lib', 'site-packages', 'certifi', 'cacert.pem'); os.environ['PATH'] = os.pathsep.join([os.path.join(p, 'Scripts'), p, os.environ.get('PATH', '')]); from tapedeck.cli import main; main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])";
+
+/// The Scheduled Task (Windows) for `user` (`DOMAIN\name`): starts at this user's logon with the user's own rights
+/// (no admin), restarts every minute after a failure, never times out. `runtime` is the resolved runtime folder
+/// (`runtime_dir`), since Windows has no `current` symlink. Written to disk as UTF-16 (`write_task_xml`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn task_xml(p: &Paths, runtime: &Path, user: &str) -> String {
+    let pythonw = xml_escape(&runtime.join("pythonw.exe").to_string_lossy());
+    let args = xml_escape(&format!("-I -c \"{TASK_CODE}\" \"{}\" {}", p.log.to_string_lossy(), port(p)));
+    let dir = xml_escape(&p.support.to_string_lossy());
+    let user = xml_escape(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Tapedeck's music server. Remove it from Tapedeck's menu.</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{pythonw}</Command><Arguments>{args}</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// UTF-16LE with a byte-order mark: the encoding the XML declares, which `schtasks /XML` expects.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn utf16_with_bom(s: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
 fn env_value<'a>(env_text: &'a str, key: &str) -> Option<&'a str> {
     env_text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
         let (k, v) = l.split_once('=')?;
@@ -218,15 +379,21 @@ pub fn library_of(env_text: &str) -> Option<PathBuf> {
     env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// The runtime archive and its runtime.json in `Contents/Resources` for a CPU (`std::env::consts::ARCH`).
-/// The universal app carries one runtime per CPU; build-dmg.sh names them `runtime-arm64.*` and `runtime-x86_64.*`.
+/// The runtime archive and its runtime.json in the app's resources for a CPU (`std::env::consts::ARCH`).
+/// The universal Mac app carries one runtime per CPU; build-dmg.sh names them `runtime-arm64.*` and
+/// `runtime-x86_64.*`. Linux and Windows carry `runtime-x86_64.tar.gz` (build-runtime.sh), unpacked in-process.
 pub fn runtime_files(resources: &Path, arch: &str) -> Option<(PathBuf, PathBuf)> {
-    let name = match arch {
-        "aarch64" => "arm64",
-        "x86_64" => "x86_64",
+    runtime_files_for(Os::CURRENT, resources, arch)
+}
+
+pub fn runtime_files_for(os: Os, resources: &Path, arch: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = match (os, arch) {
+        (Os::Mac, "aarch64") => "arm64",
+        (_, "x86_64") => "x86_64",
         _ => return None,
     };
-    Some((resources.join(format!("runtime-{name}.tar.xz")), resources.join(format!("runtime-{name}.json"))))
+    let ext = if os == Os::Mac { "tar.xz" } else { "tar.gz" };
+    Some((resources.join(format!("runtime-{name}.{ext}")), resources.join(format!("runtime-{name}.json"))))
 }
 
 /// `<build>-<arch>`: the installed runtime's folder name and the stamp `needs_runtime_update` compares, so a Mac that
@@ -242,8 +409,12 @@ pub fn runtime_stamp(runtime_json: &str) -> Option<String> {
 pub const INTEL_NOTE: &str = "Intel Mac note: newer versions of a security library that Tapedeck uses (cryptography) no longer support Intel Macs, so this copy uses version 48.0.1. That version has known security advisories. Your music and server stay on your own network, but on an Apple Silicon Mac Tapedeck uses the current version.";
 
 /// `installed`: the unpacked runtime's RUNTIME.json; `cpu`: `std::env::consts::ARCH`. Either one being x86_64 shows
-/// the note, so a runtime/CPU mismatch cannot hide it.
+/// the note, so a runtime/CPU mismatch cannot hide it. Never on Linux or Windows: their runtime uses the locked
+/// cryptography.
 pub fn intel_note(installed: Option<&str>, cpu: &str) -> Option<&'static str> {
+    if Os::CURRENT != Os::Mac {
+        return None;
+    }
     let runtime_arch = installed
         .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
         .and_then(|v| v["arch"].as_str().map(str::to_owned));
@@ -262,20 +433,31 @@ pub fn owner_token(env_text: &str) -> Option<String> {
     env_value(env_text, "TAPEDECK_OWNER_TOKEN").filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
-/// Write the env file (0600, folder 0700) after merging in the library folder.
+/// Write the env file (0600, folder 0700 on unix; on Windows it inherits the user profile's private ACL) after
+/// merging in the library folder.
 pub fn write_env(p: &Paths, library: &Path) -> Result<(), LocalError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let existing = fs::read_to_string(&p.env).ok();
     let text = merge_env(existing.as_deref(), library);
     if let Some(dir) = p.env.parent() {
         fs::create_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
     }
     if existing.as_deref() != Some(text.as_str()) {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p.env)?;
-        f.write_all(text.as_bytes())?;
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&p.env)?.write_all(text.as_bytes())?;
     }
-    fs::set_permissions(&p.env, fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p.env, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
@@ -283,23 +465,53 @@ fn runtime_root(p: &Paths) -> PathBuf {
     p.support.join("runtime")
 }
 
+/// Windows names the current build in this file: a symlink there needs admin rights or Developer Mode.
+fn current_file(p: &Paths) -> PathBuf {
+    runtime_root(p).join("current.txt")
+}
+
 /// The build folder `runtime/current` points at.
 pub fn current_build(p: &Paths) -> Option<String> {
+    if Os::CURRENT == Os::Windows {
+        let name = fs::read_to_string(current_file(p)).ok()?.trim().to_owned();
+        // Only a plain folder name inside runtime/ counts.
+        return (!name.is_empty() && !name.contains(['/', '\\']) && name != "..").then_some(name);
+    }
     fs::read_link(&p.runtime).ok()?.file_name()?.to_str().map(str::to_owned)
+}
+
+/// The runtime folder in use: `runtime/current` (a symlink) on macOS and Linux, the build `current.txt` names on
+/// Windows (`runtime/current`, which never exists there, before the first install).
+pub fn runtime_dir(p: &Paths) -> PathBuf {
+    match Os::CURRENT {
+        Os::Windows => current_build(p).map_or_else(|| p.runtime.clone(), |b| runtime_root(p).join(b)),
+        _ => p.runtime.clone(),
+    }
 }
 
 /// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link.
 pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
-    let next = runtime_root(p).join("current.next");
+    let name = if Os::CURRENT == Os::Windows { "current.txt.next" } else { "current.next" };
+    let next = runtime_root(p).join(name);
     if fs::symlink_metadata(&next).is_ok() {
-        fs::remove_file(&next)?; // our own temporary link, never user data
+        fs::remove_file(&next)?; // our own temporary link or file, never user data
     }
-    std::os::unix::fs::symlink(build, &next)?;
-    fs::rename(&next, &p.runtime)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(build, &next)?;
+        fs::rename(&next, &p.runtime)?;
+    }
+    #[cfg(windows)]
+    {
+        fs::write(&next, format!("{build}\n"))?;
+        fs::rename(&next, current_file(p))?; // replaces the old file (MoveFileEx with REPLACE_EXISTING)
+    }
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn strip_quarantine(path: &Path) {
+    use std::ffi::CString;
     // `/usr/bin/tar` copies the archive's quarantine onto every file and the target folder (U0, 2026-12-03).
     if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
         // SAFETY: both arguments are valid NUL-terminated strings for the call's duration.
@@ -315,7 +527,18 @@ fn strip_quarantine(path: &Path) {
     }
 }
 
+/// Only macOS marks downloaded files with a quarantine attribute.
+#[cfg(not(target_os = "macos"))]
+fn strip_quarantine(_: &Path) {}
+
+#[cfg(not(target_os = "macos"))]
+fn has_quarantine(_: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
 fn has_quarantine(path: &Path) -> bool {
+    use std::ffi::CString;
     let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
     // SAFETY: a null buffer with size 0 only asks for the attribute's length.
     let n = unsafe {
@@ -332,13 +555,33 @@ fn quarantined_anywhere(path: &Path) -> bool {
         && fs::read_dir(path).is_ok_and(|rd| rd.flatten().any(|e| quarantined_anywhere(&e.path())))
 }
 
+/// The runtime's Python: `bin/python3` (python-build-standalone on unix) or `python.exe` at the top on Windows.
+pub fn python_exe(os: Os, runtime: &Path) -> PathBuf {
+    match os {
+        Os::Windows => runtime.join("python.exe"),
+        _ => runtime.join("bin/python3"),
+    }
+}
+
 fn python(runtime: &Path) -> Command {
-    let mut c = Command::new(runtime.join("bin/python3"));
+    let mut c = Command::new(python_exe(Os::CURRENT, runtime));
     for v in AGENT_VARS {
         c.env_remove(v);
     }
+    no_window(&mut c);
     c
 }
+
+/// Windows: a console program started from the (windowed) app would flash a console window.
+#[cfg(windows)]
+fn no_window(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    c.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn no_window(_: &mut Command) {}
 
 fn to_trash(path: &Path) -> Result<(), LocalError> {
     if fs::symlink_metadata(path).is_err() {
@@ -351,9 +594,13 @@ fn to_trash(path: &Path) -> Result<(), LocalError> {
         if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
         return Ok(());
     }
-    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    #[allow(unused_mut)]
     let mut ctx = trash::TrashContext::default();
-    ctx.set_delete_method(DeleteMethod::NsFileManager);
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
     ctx.delete(path).map_err(|e| LocalError::Io(format!("{}: {e}", path.display())))
 }
 
@@ -390,8 +637,49 @@ fn progress_of(v: u32) -> Progress {
     }
 }
 
+/// Counts the compressed bytes the decoder has read, as per mille of `total`.
+struct Counted<'a, R> {
+    inner: R,
+    read: u64,
+    total: u64,
+    progress: &'a AtomicU32,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        self.progress.store((self.read * 1000 / self.total) as u32, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Linux and Windows: the `.tar.gz` runtime unpacked in-process (Windows' tar.exe may not read every format, and
+/// this needs no outside tool). Refuses entries that would land outside `into` (`tar::Entry::unpack_in`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn untar_gz(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
+    let total = fs::metadata(archive)?.len().max(1);
+    let src = Counted { inner: io::BufReader::new(fs::File::open(archive)?), read: 0, total, progress };
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(src));
+    ar.set_preserve_permissions(true);
+    let bad = |e: io::Error| LocalError::Io(format!("tar: {e}"));
+    for entry in ar.entries().map_err(bad)? {
+        let mut entry = entry.map_err(bad)?;
+        if !entry.unpack_in(into).map_err(bad)? {
+            return Err(LocalError::Io(format!("tar: {} is outside the archive folder", entry.path().map_err(bad)?.display())));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn untar(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
+    untar_gz(archive, into, progress)
+}
+
 /// `tar -xJf -` with the archive fed over a pipe, so `progress` can count what tar has read. (Reading from a pipe
 /// also keeps tar from copying the archive's quarantine onto every file.)
+#[cfg(target_os = "macos")]
 fn untar(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
     use std::process::Stdio;
     let total = fs::metadata(archive)?.len().max(1);
@@ -439,7 +727,7 @@ fn untar(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalE
 /// from an earlier run (it only gets that name after its check) is used as it is.
 pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &AtomicU32) -> Result<Staged, LocalError> {
     let (archive, meta) = runtime_files(bundle_resources, arch)
-        .ok_or_else(|| LocalError::Io(format!("this copy of Tapedeck has no server for {arch} Macs")))?;
+        .ok_or_else(|| LocalError::Io(format!("this copy of Tapedeck has no server for {arch} {}", COMPUTERS)))?;
     let meta = fs::read_to_string(meta)?;
     let build = runtime_stamp(&meta).ok_or_else(|| LocalError::Runtime("runtime json has no build or arch".into()))?;
     let root = runtime_root(p);
@@ -482,7 +770,7 @@ pub fn discard_staged(s: &Staged) -> Result<(), LocalError> {
 pub fn runtime_needed(bundle_resources: &Path, p: &Paths, arch: &str) -> bool {
     let Some((_, meta)) = runtime_files(bundle_resources, arch) else { return false };
     let Ok(bundled) = fs::read_to_string(meta) else { return false };
-    needs_runtime_update(&bundled, fs::read_to_string(p.runtime.join("RUNTIME.json")).ok().as_deref())
+    needs_runtime_update(&bundled, fs::read_to_string(runtime_dir(p).join("RUNTIME.json")).ok().as_deref())
 }
 
 /// `stage_runtime` on its own thread: started when the app opens, waited for once the person clicks Continue.
@@ -546,7 +834,7 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
     point_current(p, &build)?;
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let keep = name == "current" || name == build || Some(&name) == previous.as_ref();
+        let keep = name == "current" || name == "current.txt" || name == build || Some(&name) == previous.as_ref();
         if !keep {
             to_trash(&e.path())?;
         }
@@ -556,7 +844,7 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
 
 /// Runs `tapedeck token --init` with the runtime: adds missing tokens to the env file, never prints them.
 pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
-    let out = python(&p.runtime)
+    let out = python(&runtime_dir(p))
         .args(["-I", "-c", "from tapedeck.cli import main; main(['token','--init'])"])
         .output()?;
     if !out.status.success() {
@@ -574,7 +862,7 @@ const STORE_PRELUDE: &str = "import sys\nfrom pathlib import Path\nfrom tapedeck
 
 /// Python for the two login helpers: the launchd server reads only the env file, so these must too.
 fn store_python(p: &Paths) -> Command {
-    let mut c = python(&p.runtime);
+    let mut c = python(&runtime_dir(p));
     c.env_remove("TAPEDECK_DATA").env_remove("TAPEDECK_LIBRARY");
     c
 }
@@ -624,75 +912,334 @@ pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), 
     Err(msg)
 }
 
-fn uid() -> u32 {
-    // SAFETY: getuid has no preconditions.
-    unsafe { libc::getuid() }
-}
-
-fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("/bin/launchctl").args(args).output()
-}
-
-fn service() -> String {
-    format!("gui/{}/{LABEL}", uid())
-}
-
-pub fn is_loaded() -> bool {
-    launchctl(&["print", &service()]).is_ok_and(|o| o.status.success())
-}
-
-/// True when the user switched the background item off in System Settings → General → Login Items.
-pub fn is_disabled() -> bool {
-    let Ok(o) = launchctl(&["print-disabled", &format!("gui/{}", uid())]) else { return false };
-    String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .any(|l| l.contains(&format!("\"{LABEL}\"")) && (l.contains("disabled") || l.contains("true")) && !l.contains("enabled"))
-}
-
-pub fn bootout_and_wait(_p: &Paths) -> Result<(), LocalError> {
+/// Stop and wait: shared by every host, so `activate_runtime` never replaces files a running server uses.
+pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
     if !is_loaded() {
         return Ok(());
     }
-    let _ = launchctl(&["bootout", &service()]);
-    // `bootout` returns before the job is gone; bootstrapping too early fails with exit 5.
+    host::stop(p);
+    // launchd's `bootout` returns before the job is gone (bootstrapping too early fails with exit 5); systemd and
+    // Task Scheduler can take a moment to end the process too.
     let start = Instant::now();
     while is_loaded() {
         if start.elapsed() > Duration::from_secs(30) {
-            return Err(LocalError::Launchd { disabled: false, msg: "the old server did not stop within 30 s".into() });
+            return Err(LocalError::Service { disabled: false, msg: "the old server did not stop within 30 s".into() });
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
 }
 
+/// Writes the service definition for this OS and starts it (the launchd `bootstrap`).
 pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
-    use std::os::unix::fs::PermissionsExt;
     bootout_and_wait(p)?;
-    if let Some(dir) = p.plist.parent() {
+    for dir in [p.service.parent(), p.log.parent()].into_iter().flatten() {
         fs::create_dir_all(dir)?;
     }
-    if let Some(dir) = p.log.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(&p.plist, agent_plist(p))?;
-    fs::set_permissions(&p.plist, fs::Permissions::from_mode(0o644))?;
-    let o = launchctl(&["bootstrap", &format!("gui/{}", uid()), &p.plist.to_string_lossy()])?;
-    if o.status.success() {
-        return Ok(());
-    }
-    Err(LocalError::Launchd {
-        disabled: is_disabled(),
-        msg: format!("bootstrap exit {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()),
-    })
+    host::install(p)
 }
 
-pub fn restart() -> Result<(), LocalError> {
-    let o = launchctl(&["kickstart", "-k", &service()])?;
-    if o.status.success() {
-        Ok(())
-    } else {
-        Err(LocalError::Launchd { disabled: is_disabled(), msg: String::from_utf8_lossy(&o.stderr).trim().to_owned() })
+pub use host::{is_disabled, is_loaded, restart};
+
+/// Turns the service off for good and removes its definition (uninstall).
+fn remove_service(p: &Paths) -> Result<(), LocalError> {
+    bootout_and_wait(p)?;
+    host::unregister(p)?;
+    to_trash(&p.service)
+}
+
+fn service_error(o: &std::process::Output, what: &str) -> LocalError {
+    LocalError::Service {
+        disabled: is_disabled(),
+        msg: format!("{what} exit {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()),
     }
+}
+
+#[cfg(target_os = "macos")]
+mod host {
+    use super::*;
+
+    pub fn uid() -> u32 {
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() }
+    }
+
+    fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
+        Command::new("/bin/launchctl").args(args).output()
+    }
+
+    fn service() -> String {
+        format!("gui/{}/{LABEL}", uid())
+    }
+
+    pub fn is_loaded() -> bool {
+        launchctl(&["print", &service()]).is_ok_and(|o| o.status.success())
+    }
+
+    /// True when the user switched the background item off in System Settings → General → Login Items.
+    pub fn is_disabled() -> bool {
+        let Ok(o) = launchctl(&["print-disabled", &format!("gui/{}", uid())]) else { return false };
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.contains(&format!("\"{LABEL}\"")) && (l.contains("disabled") || l.contains("true")) && !l.contains("enabled"))
+    }
+
+    pub fn stop(_: &Paths) {
+        let _ = launchctl(&["bootout", &service()]);
+    }
+
+    pub fn install(p: &Paths) -> Result<(), LocalError> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&p.service, agent_plist(p))?;
+        fs::set_permissions(&p.service, fs::Permissions::from_mode(0o644))?;
+        let o = launchctl(&["bootstrap", &format!("gui/{}", uid()), &p.service.to_string_lossy()])?;
+        if o.status.success() { Ok(()) } else { Err(service_error(&o, "bootstrap")) }
+    }
+
+    /// `bootout` (in `remove_service`) already unloaded the agent; its plist goes to the Trash after this.
+    pub fn unregister(_: &Paths) -> Result<(), LocalError> {
+        Ok(())
+    }
+
+    pub fn restart() -> Result<(), LocalError> {
+        let o = launchctl(&["kickstart", "-k", &service()])?;
+        if o.status.success() {
+            Ok(())
+        } else {
+            Err(LocalError::Service { disabled: is_disabled(), msg: String::from_utf8_lossy(&o.stderr).trim().to_owned() })
+        }
+    }
+
+    /// The PID of our launchd job while it runs.
+    pub fn job_pid() -> Option<i32> {
+        let o = launchctl(&["print", &service()]).ok().filter(|o| o.status.success())?;
+        parse_job_pid(&String::from_utf8_lossy(&o.stdout))
+    }
+
+    /// Who listens on `port`. Run as a normal user, `lsof` only sees this user's processes, so a listener owned by
+    /// another account shows up as nothing at all. (libc has `proc_pidfdinfo` but no `socket_fdinfo` to read it with.)
+    pub fn listeners(port: u16) -> Vec<Listener> {
+        Command::new("/usr/sbin/lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpu"])
+            .output()
+            .map(|o| parse_lsof(&String::from_utf8_lossy(&o.stdout), uid()))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod host {
+    use super::*;
+
+    pub fn uid() -> u32 {
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() }
+    }
+
+    fn systemctl(args: &[&str]) -> io::Result<std::process::Output> {
+        Command::new("systemctl").arg("--user").args(args).output()
+    }
+
+    fn checked(args: &[&str]) -> Result<(), LocalError> {
+        let o = systemctl(args)?;
+        if o.status.success() { Ok(()) } else { Err(service_error(&o, &format!("systemctl --user {}", args.join(" ")))) }
+    }
+
+    /// Running, starting, or waiting to restart after a crash (launchd's "loaded").
+    pub fn is_loaded() -> bool {
+        systemctl(&["is-active", UNIT]).is_ok_and(|o| unit_running(&String::from_utf8_lossy(&o.stdout)))
+    }
+
+    /// A masked unit can't start: the user (or an admin) switched it off.
+    pub fn is_disabled() -> bool {
+        systemctl(&["is-enabled", UNIT]).is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("masked"))
+    }
+
+    pub fn stop(_: &Paths) {
+        let _ = systemctl(&["stop", UNIT]);
+    }
+
+    /// Writes the unit, then enables it (starts at every login) and starts it now.
+    pub fn install(p: &Paths) -> Result<(), LocalError> {
+        fs::write(&p.service, unit_file(p))?;
+        checked(&["daemon-reload"])?;
+        checked(&["enable", UNIT])?;
+        checked(&["restart", UNIT])
+    }
+
+    pub fn unregister(_: &Paths) -> Result<(), LocalError> {
+        let _ = systemctl(&["disable", UNIT]);
+        Ok(())
+    }
+
+    pub fn restart() -> Result<(), LocalError> {
+        checked(&["restart", UNIT])
+    }
+
+    pub fn job_pid() -> Option<i32> {
+        let o = systemctl(&["show", "-p", "MainPID", "--value", UNIT]).ok()?;
+        String::from_utf8_lossy(&o.stdout).trim().parse().ok().filter(|&p: &i32| p > 0)
+    }
+
+    /// Listening sockets on `port` from /proc/net/tcp and tcp6 (each line names the socket's owner uid), and the
+    /// PID that holds each one, found through this user's /proc/<pid>/fd links (another user's are unreadable,
+    /// and their uid already fails the check).
+    pub fn listeners(port: u16) -> Vec<Listener> {
+        let me = uid();
+        let mut found = Vec::new();
+        for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(t) = fs::read_to_string(f) {
+                found.extend(parse_proc_net_tcp(&t, port));
+            }
+        }
+        found.into_iter().map(|(uid, inode)| Listener { pid: socket_pid(inode).unwrap_or(0), mine: uid == me }).collect()
+    }
+
+    fn socket_pid(inode: u64) -> Option<i32> {
+        let want = format!("socket:[{inode}]");
+        fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let fds = fs::read_dir(e.path().join("fd")).ok()?;
+            fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == want.as_str())).then_some(pid)
+        })
+    }
+}
+
+#[cfg(windows)]
+mod host {
+    use super::*;
+
+    fn schtasks(args: &[&str]) -> io::Result<std::process::Output> {
+        let mut c = Command::new("schtasks");
+        c.args(args);
+        no_window(&mut c);
+        c.output()
+    }
+
+    fn status() -> Option<String> {
+        let o = schtasks(&["/Query", "/TN", TASK, "/FO", "CSV", "/NH"]).ok().filter(|o| o.status.success())?;
+        task_status(&String::from_utf8_lossy(&o.stdout))
+    }
+
+    /// `DOMAIN\name`: the account the task runs as and the one `tasklist` reports for this user's processes.
+    pub fn user() -> String {
+        let name = std::env::var("USERNAME").unwrap_or_default();
+        match std::env::var("USERDOMAIN") {
+            Ok(d) if !d.is_empty() => format!("{d}\\{name}"),
+            _ => name,
+        }
+    }
+
+    pub fn is_loaded() -> bool {
+        status().is_some_and(|s| s == "Running")
+    }
+
+    /// Disabled in Task Scheduler.
+    pub fn is_disabled() -> bool {
+        status().is_some_and(|s| s == "Disabled")
+    }
+
+    pub fn stop(_: &Paths) {
+        let _ = schtasks(&["/End", "/TN", TASK]);
+    }
+
+    /// Writes the task (re-made at every start, so it names the runtime build `current.txt` names now), then
+    /// starts it.
+    pub fn install(p: &Paths) -> Result<(), LocalError> {
+        fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user())))?;
+        let file = p.service.to_string_lossy().into_owned();
+        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
+        if !o.status.success() {
+            return Err(service_error(&o, "schtasks /Create"));
+        }
+        restart()
+    }
+
+    pub fn unregister(_: &Paths) -> Result<(), LocalError> {
+        let o = schtasks(&["/Delete", "/TN", TASK, "/F"])?;
+        if o.status.success() || status().is_none() { Ok(()) } else { Err(service_error(&o, "schtasks /Delete")) }
+    }
+
+    pub fn restart() -> Result<(), LocalError> {
+        let _ = schtasks(&["/End", "/TN", TASK]);
+        let o = schtasks(&["/Run", "/TN", TASK])?;
+        if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
+    }
+
+    /// Task Scheduler names no PID; the listener check uses the process owner only.
+    pub fn job_pid() -> Option<i32> {
+        None
+    }
+
+    /// Listeners on `port` from `netstat -ano`, each with its owner from `tasklist /V` (which shows "N/A" for
+    /// another user's process when not run as admin).
+    pub fn listeners(port: u16) -> Vec<Listener> {
+        let Ok(o) = Command::new("netstat").args(["-ano", "-p", "TCP"]).output() else { return vec![] };
+        let me = user().to_lowercase();
+        parse_netstat(&String::from_utf8_lossy(&o.stdout), port)
+            .into_iter()
+            .map(|pid| {
+                let owner = Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/V", "/FO", "CSV", "/NH"])
+                    .output()
+                    .ok()
+                    .and_then(|o| tasklist_user(&String::from_utf8_lossy(&o.stdout)));
+                Listener { pid, mine: owner.is_some_and(|u| u.to_lowercase() == me) }
+            })
+            .collect()
+    }
+}
+
+/// `is-active` output that counts as loaded.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn unit_running(is_active: &str) -> bool {
+    matches!(is_active.trim(), "active" | "activating" | "reloading" | "deactivating")
+}
+
+/// (uid, inode) of each socket listening on `port` (state 0A) in /proc/net/tcp or tcp6.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn parse_proc_net_tcp(table: &str, port: u16) -> Vec<(u32, u64)> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let local_port = u16::from_str_radix(f.get(1)?.rsplit_once(':')?.1, 16).ok()?;
+            (local_port == port && *f.get(3)? == "0A").then(|| Some((f.get(7)?.parse().ok()?, f.get(9)?.parse().ok()?)))?
+        })
+        .collect()
+}
+
+/// PIDs listening on `port` in `netstat -ano -p TCP` output.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_netstat(out: &str, port: u16) -> Vec<i32> {
+    let mut pids: Vec<i32> = out
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (proto, local, state, pid) = (f.first()?, f.get(1)?, f.get(3)?, f.get(4)?);
+            let p: u16 = local.rsplit_once(':')?.1.parse().ok()?;
+            (proto.eq_ignore_ascii_case("TCP") && p == port && *state == "LISTENING").then(|| pid.parse().ok())?
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The "User Name" column (7th) of `tasklist /V /FO CSV /NH`; `None` for "N/A" or no match.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tasklist_user(out: &str) -> Option<String> {
+    let line = out.lines().find(|l| l.starts_with('"'))?;
+    let fields: Vec<&str> = line.trim().trim_matches('"').split("\",\"").collect();
+    fields.get(6).filter(|u| !u.is_empty() && **u != "N/A").map(|u| (*u).to_owned())
+}
+
+/// The Status column of `schtasks /Query /FO CSV /NH`: "Ready", "Running", "Disabled", …
+#[cfg_attr(not(windows), allow(dead_code))]
+fn task_status(out: &str) -> Option<String> {
+    let line = out.lines().find(|l| l.starts_with('"'))?;
+    line.trim().trim_matches('"').split("\",\"").nth(2).map(str::to_owned)
 }
 
 /// One small HTTP/1.0 request over loopback. `None` when nothing answers.
@@ -721,57 +1268,45 @@ fn is_tapedeck_health(port: u16) -> bool {
     })
 }
 
-/// A process listening on a TCP port, as `lsof -F pu` reports it.
+/// A process listening on a TCP port. `mine`: it runs as this user (uid on unix, the account on Windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Listener {
     pub pid: i32,
-    pub uid: u32,
+    pub mine: bool,
 }
 
-fn parse_lsof(out: &str) -> Vec<Listener> {
+/// `lsof -F pu` output; `me` is this user's uid.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_lsof(out: &str, me: u32) -> Vec<Listener> {
     let mut found = Vec::new();
     let mut pid = None;
     for l in out.lines() {
         if let Some(p) = l.strip_prefix('p') {
             pid = p.parse().ok();
         } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid)
-            && let Ok(uid) = u.parse()
+            && let Ok(uid) = u.parse::<u32>()
         {
-            found.push(Listener { pid, uid });
+            found.push(Listener { pid, mine: uid == me });
         }
     }
     found
 }
 
-/// Who listens on `port`. Run as a normal user, `lsof` only sees this user's processes, so a listener owned by
-/// another account shows up as nothing at all. (libc has `proc_pidfdinfo` but no `socket_fdinfo` to read it with.)
-fn listeners(port: u16) -> Vec<Listener> {
-    Command::new("/usr/sbin/lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpu"])
-        .output()
-        .map(|o| parse_lsof(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
-}
-
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_job_pid(print: &str) -> Option<i32> {
     print.lines().find_map(|l| l.trim().strip_prefix("pid = ")?.trim().parse().ok())
 }
 
-/// The PID of our launchd job while it runs.
-fn job_pid() -> Option<i32> {
-    let o = launchctl(&["print", &service()]).ok().filter(|o| o.status.success())?;
-    parse_job_pid(&String::from_utf8_lossy(&o.stdout))
+/// The owner token may only go to a listener this user runs, and to our service's process when the service
+/// manager names one (launchd, systemd). Nothing found (nothing listening, or another account's process) is a no.
+pub fn listener_is_ours(found: &[Listener], job: Option<i32>) -> bool {
+    !found.is_empty() && found.iter().all(|l| l.mine && job.is_none_or(|j| l.pid == j))
 }
 
-/// The owner token may only go to a listener this user runs, and to our launchd job when that job runs.
-/// Nothing found (nothing listening, or another account's process) is a no.
-pub fn listener_is_ours(found: &[Listener], me: u32, job: Option<i32>) -> bool {
-    !found.is_empty() && found.iter().all(|l| l.uid == me && job.is_none_or(|j| l.pid == j))
-}
-
-/// Checked before anything sends the owner token to `port`. Blocking (runs `lsof` and `launchctl`).
+/// Checked before anything sends the owner token to `port`. Blocking (runs lsof/launchctl, reads /proc and runs
+/// systemctl, or runs netstat/tasklist).
 pub fn token_target_ok(port: u16) -> bool {
-    listener_is_ours(&listeners(port), uid(), job_pid())
+    listener_is_ours(&host::listeners(port), host::job_pid())
 }
 
 /// True when the server on `port` accepts this token (`/api/whoami` → 200). The token is sent only when the
@@ -818,8 +1353,7 @@ pub fn port_state(port: u16) -> PortState {
 /// and the server's data folder. The music folder is never touched.
 pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
     let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
-    bootout_and_wait(p)?;
-    to_trash(&p.plist)?;
+    remove_service(p)?;
     to_trash(&p.support)?;
     if let Some(logs) = p.log.parent() {
         to_trash(logs)?;
@@ -863,9 +1397,15 @@ fn expand_user(v: &str, home: &Path) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+fn user_home(_: &str) -> Option<PathBuf> {
+    None // Python's expanduser on Windows treats `~name` as a sibling of this home; too rare to follow here.
+}
+
+#[cfg(unix)]
 fn user_home(name: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let c = CString::new(name).ok()?;
+    let c = std::ffi::CString::new(name).ok()?;
     let mut buf = vec![0 as libc::c_char; 4096];
     // SAFETY: getpwnam_r writes only into `pw` and `buf` (both outlive the call); `out` is null or points at `pw`.
     unsafe {
@@ -907,11 +1447,25 @@ pub fn online() -> bool {
     addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
 }
 
+#[cfg(unix)]
 fn is_private(ip: Ipv4Addr) -> bool {
     ip.is_private()
 }
 
-/// This Mac's Wi-Fi/Ethernet IPv4 address, read from the interfaces at runtime (private ranges first).
+/// Windows has no getifaddrs: the address a UDP socket would send from toward a private address. `connect` on
+/// UDP only picks a route; nothing is sent.
+#[cfg(windows)]
+pub fn lan_ip() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 168, 255, 255), 9)).or_else(|_| s.connect((Ipv4Addr::new(10, 255, 255, 255), 9))).ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() => Some(ip),
+        _ => None,
+    }
+}
+
+/// This computer's Wi-Fi/Ethernet IPv4 address, read from the interfaces at runtime (private ranges first).
+#[cfg(unix)]
 pub fn lan_ip() -> Option<Ipv4Addr> {
     let mut found: Vec<(String, Ipv4Addr)> = Vec::new();
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -1015,6 +1569,7 @@ mod tests {
     }
 
     /// Runs the real server code from the repo's `.venv` (skipped where there is none) against a fake home.
+    #[cfg(unix)]
     #[test]
     fn owner_login_is_set_with_the_servers_rules() {
         let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv");
@@ -1077,6 +1632,7 @@ mod tests {
     }
 
     /// Symlinks are resolved before the compare: a link to the home folder is the home folder.
+    #[cfg(unix)]
     #[test]
     fn data_to_trash_refuses_a_symlink_to_home() {
         let (home, p, _) = data_home("data-link-home");
@@ -1103,6 +1659,8 @@ mod tests {
         }
     }
 
+    /// `~root` is /var/root on macOS.
+    #[cfg(target_os = "macos")]
     #[test]
     fn data_to_trash_expands_tilde_like_python() {
         let (home, p, library) = data_home("data-ok");
@@ -1121,7 +1679,7 @@ mod tests {
     #[test]
     fn plist_runs_from_application_support_on_all_interfaces() {
         let home = Path::new("/Users/jane");
-        let x = agent_plist(&paths(home));
+        let x = agent_plist(&paths_for(Os::Mac, home));
         assert!(x.contains("<key>Label</key><string>com.tapedeck.app.server</string>"));
         assert!(x.contains("<key>AssociatedBundleIdentifiers</key><string>com.tapedeck.player</string>"));
         assert!(x.contains(r#""--host", "0.0.0.0", "--port", "4540""#));
@@ -1137,7 +1695,7 @@ mod tests {
     #[test]
     fn plist_escapes_home_path() {
         let home = Path::new("/Users/a&b<c");
-        let x = agent_plist(&paths(home));
+        let x = agent_plist(&paths_for(Os::Mac, home));
         assert!(x.contains("/Users/a&amp;b&lt;c/Library/Application Support/Tapedeck/runtime/current/bin/python3"));
         assert!(!x.contains("a&b<c"));
     }
@@ -1185,6 +1743,7 @@ mod tests {
         assert_eq!(runtime_stamp(x86).as_deref(), Some("u1-x86_64"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn intel_note_follows_the_installed_runtime() {
         let arm = r#"{"version":"0.1.0","build":"u1","arch":"arm64"}"#;
@@ -1201,9 +1760,16 @@ mod tests {
     #[test]
     fn runtime_archive_follows_the_cpu() {
         let r = Path::new("/Applications/Tapedeck.app/Contents/Resources");
-        assert_eq!(runtime_files(r, "aarch64"), Some((r.join("runtime-arm64.tar.xz"), r.join("runtime-arm64.json"))));
-        assert_eq!(runtime_files(r, "x86_64"), Some((r.join("runtime-x86_64.tar.xz"), r.join("runtime-x86_64.json"))));
-        assert_eq!(runtime_files(r, "powerpc"), None);
+        let mac = |a| runtime_files_for(Os::Mac, r, a);
+        assert_eq!(mac("aarch64"), Some((r.join("runtime-arm64.tar.xz"), r.join("runtime-arm64.json"))));
+        assert_eq!(mac("x86_64"), Some((r.join("runtime-x86_64.tar.xz"), r.join("runtime-x86_64.json"))));
+        assert_eq!(mac("powerpc"), None);
+        let r = Path::new("/opt/tapedeck/resources");
+        for os in [Os::Linux, Os::Windows] {
+            let gz = Some((r.join("runtime-x86_64.tar.gz"), r.join("runtime-x86_64.json")));
+            assert_eq!(runtime_files_for(os, r, "x86_64"), gz, "{os:?}");
+            assert_eq!(runtime_files_for(os, r, "aarch64"), None, "no ARM runtime is built for {os:?}");
+        }
     }
 
     #[test]
@@ -1287,6 +1853,7 @@ mod tests {
         assert_eq!(read_mode(&p), Some(Mode::Local));
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_env_is_private_and_keeps_tokens() {
         use std::os::unix::fs::PermissionsExt;
@@ -1310,6 +1877,7 @@ mod tests {
         assert_eq!(current_build(&p).as_deref(), Some("b2"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn quarantine_is_stripped_from_the_whole_tree() {
         let d = tmp("xattr");
@@ -1354,20 +1922,20 @@ mod tests {
 
     #[test]
     fn listener_must_be_this_user_and_our_job() {
-        let me = 501;
-        assert!(listener_is_ours(&[Listener { pid: 40, uid: me }], me, None));
-        assert!(listener_is_ours(&[Listener { pid: 40, uid: me }], me, Some(40)));
-        assert!(!listener_is_ours(&[Listener { pid: 40, uid: 502 }], me, None));
-        assert!(!listener_is_ours(&[Listener { pid: 40, uid: me }, Listener { pid: 41, uid: 0 }], me, None));
-        assert!(!listener_is_ours(&[Listener { pid: 40, uid: me }], me, Some(39)));
-        assert!(!listener_is_ours(&[], me, None));
+        let mine = |pid| Listener { pid, mine: true };
+        assert!(listener_is_ours(&[mine(40)], None));
+        assert!(listener_is_ours(&[mine(40)], Some(40)));
+        assert!(!listener_is_ours(&[Listener { pid: 40, mine: false }], None));
+        assert!(!listener_is_ours(&[mine(40), Listener { pid: 41, mine: false }], None));
+        assert!(!listener_is_ours(&[mine(40)], Some(39)));
+        assert!(!listener_is_ours(&[], None));
     }
 
     #[test]
     fn lsof_and_launchctl_output_parse() {
         let out = "p575\nu501\nf15\nf16\np579\nu0\nf12\n";
-        assert_eq!(parse_lsof(out), vec![Listener { pid: 575, uid: 501 }, Listener { pid: 579, uid: 0 }]);
-        assert_eq!(parse_lsof(""), vec![]);
+        assert_eq!(parse_lsof(out, 501), vec![Listener { pid: 575, mine: true }, Listener { pid: 579, mine: false }]);
+        assert_eq!(parse_lsof("", 501), vec![]);
         let print = "gui/501/com.tapedeck.app.server = {\n\tactive count = 1\n\tstate = running\n\tpid = 851\n}\n";
         assert_eq!(parse_job_pid(print), Some(851));
         assert_eq!(parse_job_pid("gui/501/x = {\n\tstate = not running\n}\n"), None);
@@ -1375,12 +1943,11 @@ mod tests {
 
     #[test]
     fn token_is_not_sent_to_another_users_listener() {
-        let me = 501;
         let (port, seen) = serve("{}");
-        let other_user = |_: u16| listener_is_ours(&[Listener { pid: 77, uid: me + 1 }], me, None);
+        let other_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: false }], None);
         assert!(!token_works_if(port, "owner-token-secret", other_user));
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
-        let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, uid: me }], me, None);
+        let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: true }], None);
         assert!(token_works_if(port, "owner-token-secret", same_user));
         assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
     }
@@ -1437,5 +2004,152 @@ mod tests {
         if let Some(ip) = lan_ip() {
             assert!(!ip.is_loopback() && !ip.is_unspecified());
         }
+    }
+
+    #[test]
+    fn paths_follow_the_os() {
+        let h = Path::new("/home/jane");
+        let l = paths_for(Os::Linux, h);
+        assert_eq!(l.support, h.join(".local/share/tapedeck-app"));
+        assert_eq!(l.runtime, h.join(".local/share/tapedeck-app/runtime/current"));
+        assert_eq!(l.service, h.join(".config/systemd/user/tapedeck-server.service"));
+        assert_eq!(l.log, h.join(".local/state/tapedeck-app/server.log"));
+        let w = paths_for(Os::Windows, Path::new("/Users/jane"));
+        let local = Path::new("/Users/jane/AppData/Local/Tapedeck");
+        assert_eq!((w.support.as_path(), w.service.clone()), (local, local.join("server-task.xml")));
+        assert_eq!(w.log, local.join("Logs").join("server.log"));
+        let m = paths_for(Os::Mac, Path::new("/Users/jane"));
+        assert_eq!(m.service, Path::new("/Users/jane/Library/LaunchAgents/com.tapedeck.app.server.plist"));
+        assert_eq!(m.support, Path::new("/Users/jane/Library/Application Support/Tapedeck"));
+        for p in [&l, &w, &m] {
+            // The server's own defaults, so a CLI install shares the env file and data.
+            assert!(p.env.ends_with(".config/tapedeck/env") && p.data.ends_with(".local/share/tapedeck"));
+            assert!(!p.data.starts_with(&p.support) && !p.support.starts_with(&p.data), "data and support never nest");
+        }
+        assert_eq!(paths(h).support, paths_for(Os::CURRENT, h).support);
+    }
+
+    #[test]
+    fn unit_file_runs_the_runtime_on_all_interfaces() {
+        let p = paths_for(Os::Linux, Path::new("/home/jane"));
+        let u = unit_file(&p);
+        assert!(u.contains("ExecStart=\"/home/jane/.local/share/tapedeck-app/runtime/current/bin/python3\" -I -c"));
+        assert!(u.contains("'serve', '--host', '0.0.0.0', '--port', '4540'"));
+        assert!(u.contains("SSL_CERT_FILE=/home/jane/.local/share/tapedeck-app/runtime/current/lib/python3.13/site-packages/certifi/cacert.pem"));
+        assert!(u.contains("Restart=always") && u.contains("WantedBy=default.target"));
+        assert!(u.contains("StandardOutput=append:/home/jane/.local/state/tapedeck-app/server.log"));
+        assert!(u.contains("WorkingDirectory=/home/jane/.local/share/tapedeck-app\n"));
+        save_port(&paths_for(Os::Linux, &tmp("unit-port")), DEFAULT_PORT + 2).unwrap();
+        assert!(unit_file(&paths_for(Os::Linux, &tmp("unit-port"))).contains(&format!("'--port', '{}'", DEFAULT_PORT + 2)));
+    }
+
+    #[test]
+    fn unit_file_escapes_specifiers_quotes_and_dollars() {
+        let u = unit_file(&paths_for(Os::Linux, Path::new("/home/a%b$c\"d")));
+        assert!(u.contains("ExecStart=\"/home/a%%b$$c\\\"d/.local/share/tapedeck-app/runtime/current/bin/python3\""), "{u}");
+        assert!(u.contains("WorkingDirectory=/home/a%%b$c\"d/.local/share/tapedeck-app\n"), "{u}");
+        assert!(!u.contains("a%b"));
+    }
+
+    #[test]
+    fn task_xml_runs_pythonw_at_this_users_logon_without_admin() {
+        let p = paths_for(Os::Windows, Path::new("C:/Users/jane"));
+        let rt = Path::new("C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64");
+        let x = task_xml(&p, rt, "PC\\jane");
+        assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+        assert!(x.contains("<LogonTrigger><Enabled>true</Enabled><UserId>PC\\jane</UserId></LogonTrigger>"));
+        assert!(x.contains("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(x.contains("<Command>C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64/pythonw.exe</Command>"));
+        assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && x.contains("<RestartOnFailure>"));
+        assert!(x.contains("server.log&quot; 4540</Arguments>"), "{x}");
+        assert!(x.contains("main([&apos;serve&apos;") || x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
+        assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
+        let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");
+        assert!(odd.contains("<UserId>PC\\a&amp;b</UserId>") && !odd.contains("a&b"));
+        let bytes = utf16_with_bom("<a/>");
+        assert_eq!(bytes, vec![0xFF, 0xFE, b'<', 0, b'a', 0, b'/', 0, b'>', 0]);
+    }
+
+    #[test]
+    fn service_manager_output_parses() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:11BC 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 52311 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:11BC 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 52399 1\n   2: 00000000:11BD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 52400 1\n";
+        assert_eq!(parse_proc_net_tcp(tcp, 4540), vec![(1000, 52311)], "only LISTEN (0A) on 4540 (0x11BC)");
+        assert_eq!(parse_proc_net_tcp(tcp, 4541), vec![(1001, 52400)]);
+        assert_eq!(parse_proc_net_tcp("header only\n", 4540), vec![]);
+        let ns = "\nActive Connections\n\n  Proto  Local Address          Foreign Address        State           PID\n  TCP    0.0.0.0:4540           0.0.0.0:0              LISTENING       812\n  TCP    127.0.0.1:4540         127.0.0.1:50000        ESTABLISHED     812\n  TCP    [::]:4540              [::]:0                 LISTENING       812\n  TCP    0.0.0.0:45400          0.0.0.0:0              LISTENING       99\n";
+        assert_eq!(parse_netstat(ns, 4540), vec![812]);
+        assert_eq!(parse_netstat(ns, 4541), Vec::<i32>::new());
+        let tl = "\"pythonw.exe\",\"812\",\"Console\",\"1\",\"48,120 K\",\"Running\",\"PC\\jane\",\"0:00:03\",\"N/A\"\n";
+        assert_eq!(tasklist_user(tl).as_deref(), Some("PC\\jane"));
+        assert_eq!(tasklist_user(&tl.replace("PC\\jane", "N/A")), None);
+        assert_eq!(tasklist_user("INFO: No tasks are running which match the specified criteria.\n"), None);
+        assert_eq!(task_status("\"\\Tapedeck Server\",\"N/A\",\"Running\"\n").as_deref(), Some("Running"));
+        assert_eq!(task_status("\"\\Tapedeck Server\",\"12/9/2026 8:00:00 AM\",\"Disabled\"\n").as_deref(), Some("Disabled"));
+        assert!(unit_running("activating\n") && unit_running("active") && !unit_running("inactive") && !unit_running("failed"));
+    }
+
+    #[test]
+    fn a_gzip_runtime_unpacks_in_process_with_progress() {
+        let d = fs::canonicalize(tmp("untar-gz")).unwrap();
+        let archive = d.join("rt.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(fs::File::create(&archive).unwrap(), flate2::Compression::fast());
+            let mut b = tar::Builder::new(gz);
+            let body = vec![b'x'; 200_000];
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            b.append_data(&mut h, "bin/python3", body.as_slice()).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let into = d.join("out");
+        fs::create_dir_all(&into).unwrap();
+        let progress = AtomicU32::new(0);
+        untar_gz(&archive, &into, &progress).unwrap();
+        assert_eq!(fs::read(into.join("bin/python3")).unwrap().len(), 200_000);
+        assert_eq!(progress.load(Ordering::Relaxed), 1000, "every compressed byte was counted");
+        fs::write(d.join("bad.tar.gz"), vec![7u8; 1000]).unwrap();
+        let err = untar_gz(&d.join("bad.tar.gz"), &into, &AtomicU32::new(0)).unwrap_err();
+        assert!(matches!(&err, LocalError::Io(m) if m.starts_with("tar:")), "{err:?}");
+    }
+
+    /// CI only, on a throwaway machine: installs the real runtime from `TAPEDECK_SERVICE_TEST_RES` (build-runtime.sh's
+    /// resources folder) as this user's service under the real home, the way setup does, then checks it answers,
+    /// that the owner token may go to it, that it restarts, and that it stops and unregisters. `cargo test -p
+    /// tapedeck-desktop real_service_round_trip -- --ignored --nocapture` with `CI=true`.
+    #[test]
+    #[ignore]
+    fn real_service_round_trip() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this installs a service for the real user: CI only");
+        let p = paths(&home());
+        assert!(read_mode(&p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
+        let port = DEFAULT_PORT + 7;
+        save_port(&p, port).unwrap();
+        write_env(&p, &home().join("Music/Tapedeck")).unwrap();
+        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0)).unwrap();
+        activate_runtime(&p, &staged).unwrap();
+        assert!(runtime_dir(&p).join("RUNTIME.json").is_file(), "current points at the new build");
+        init_tokens(&p).unwrap();
+        let t0 = Instant::now();
+        bootstrap(&p).unwrap();
+        wait_healthy(port, 120).unwrap_or_else(|e| panic!("{e}; log:\n{}", fs::read_to_string(&p.log).unwrap_or_default()));
+        eprintln!("service answered {:.1} s after bootstrap", t0.elapsed().as_secs_f32());
+        assert!(is_loaded() && !is_disabled());
+        let token = owner_token(&fs::read_to_string(&p.env).unwrap()).unwrap();
+        assert!(token_target_ok(port), "the listener is this user's service process");
+        assert!(token_works(port, &token));
+        restart().unwrap();
+        wait_healthy(port, 120).unwrap();
+        // uninstall() without the Trash (tests never use the real Trash): stop and unregister the service.
+        bootout_and_wait(&p).unwrap();
+        host::unregister(&p).unwrap();
+        assert!(!is_loaded());
+        let gone = Instant::now();
+        while healthy(port) && gone.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(!healthy(port), "the server stopped with its service");
     }
 }

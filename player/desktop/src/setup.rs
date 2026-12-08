@@ -1,4 +1,4 @@
-//! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
+//! First run ("Use this Mac" / "Use this computer" or "Connect to a server"), local server start-up and upgrade, and the
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
 use crate::local::{self, LocalError, Mode, Paths, PortState, Progress, Unpack};
@@ -12,7 +12,7 @@ use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
 
 const TITLE: &str = "Welcome to Tapedeck";
-const LOCAL: &str = "Use this Mac";
+const LOCAL: &str = if cfg!(target_os = "macos") { "Use this Mac" } else { "Use this computer" };
 const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
 const CHANGE_FOLDER: &str = "Change Folder…";
 const REMOTE: &str = "Connect to a server";
@@ -26,12 +26,20 @@ const USING_FOLDER: &str = "Using your music folder:";
 const OFFLINE: &str = "You're offline. Tapedeck needs the internet to search and play. It will reconnect by itself.";
 const PORT_BUSY: &str = "Other apps are using every port Tapedeck can use (4540 to 4560), so it can't start its server. Quit one of them, then click Try Again.";
 const STOPPED: &str = "Tapedeck's server stopped and didn't restart.";
-const SWITCHED_OFF: &str = "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.";
+const SWITCHED_OFF: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.",
+    local::Os::Windows => "Tapedeck's background server is turned off in Task Scheduler. Open Task Scheduler, enable the task \"Tapedeck Server\", then click Try Again.",
+    local::Os::Linux => "Tapedeck's background server is masked in systemd. Run `systemctl --user unmask tapedeck-server`, then click Try Again.",
+};
 const UPGRADE_FAILED: &str =
     "The update couldn't start Tapedeck's server. Tapedeck is still running the previous version.";
 const PROTECTED: &str =
     "Tapedeck can't save music there while it runs in the background. Pick a folder in Music or your home folder.";
-const LOG_LINE: &str = "Log: ~/Library/Logs/Tapedeck/server.log";
+const LOG_LINE: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Log: ~/Library/Logs/Tapedeck/server.log",
+    local::Os::Windows => "Log: %LOCALAPPDATA%\\Tapedeck\\Logs\\server.log",
+    local::Os::Linux => "Log: ~/.local/state/tapedeck-app/server.log",
+};
 const TRY_AGAIN: &str = "Try Again";
 const RESTART_SERVER: &str = "Restart Server";
 const SHOW_LOG: &str = "Show Log";
@@ -105,6 +113,9 @@ pub enum Msg {
     Poll,
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
+    /// Windows: the main window's handle, to show the menu in it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    MenuWindow(Option<isize>),
     Removed(Result<(), String>),
 }
 
@@ -206,17 +217,32 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<O
     )
 }
 
+/// Windows: the HWND of the app's window (muda shows the menu bar in it).
+#[cfg(windows)]
+fn window_handle() -> Task<Option<isize>> {
+    use iced::window;
+    use raw_window_handle::RawWindowHandle;
+    window::latest().and_then(|id| {
+        window::run(id, |w| match w.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+            _ => None,
+        })
+    })
+}
+
 fn internal() -> Fault {
     Fault::Failed("a background task stopped unexpectedly".into())
 }
 
-/// `Contents/Resources` of the running app, when it runs from a bundle.
+/// The app's resources, when it runs from a package: `Contents/Resources` of the macOS bundle, or `resources/`
+/// next to the executable in the Linux tarball and the Windows zip.
 fn bundle_resources() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let res = exe.parent()?.parent()?.join("Resources");
+    let res = if cfg!(target_os = "macos") { exe.parent()?.parent()?.join("Resources") } else { exe.parent()?.join("resources") };
     local::runtime_files(&res, std::env::consts::ARCH).is_some_and(|(_, meta)| meta.is_file()).then_some(res)
 }
 
+#[cfg(target_os = "macos")]
 fn is_local_volume(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return true };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -227,7 +253,15 @@ fn is_local_volume(dir: &Path) -> bool {
     st.f_flags & (libc::MNT_LOCAL as u32) != 0
 }
 
+/// F9: folders a background job can't use without a consent prompt it cannot show. Only macOS asks for that
+/// consent (TCC); Linux and Windows let the user's own service write anywhere the user can.
+#[cfg(not(target_os = "macos"))]
+pub fn protected(_: &Path, _: &Path) -> bool {
+    false
+}
+
 /// F9: folders a background job can't use without a consent prompt it cannot show.
+#[cfg(target_os = "macos")]
 pub fn protected(home: &Path, dir: &Path) -> bool {
     let d = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let h = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -238,15 +272,20 @@ pub fn protected(home: &Path, dir: &Path) -> bool {
         || !is_local_volume(&d)
 }
 
+/// Shows the log in Finder or Explorer (selected), or opens its folder (Linux file managers can't select a file).
 fn show_in_finder(log: &Path) {
-    let mut c = std::process::Command::new("/usr/bin/open");
-    if log.exists() {
-        c.arg("-R").arg(log);
-    } else if let Some(dir) = log.parent().filter(|d| d.exists()) {
-        c.arg(dir);
-    } else {
-        return;
-    }
+    let dir = log.parent().filter(|d| d.exists());
+    let mut c = match local::Os::CURRENT {
+        local::Os::Mac => std::process::Command::new("/usr/bin/open"),
+        local::Os::Windows => std::process::Command::new("explorer"),
+        local::Os::Linux => std::process::Command::new("xdg-open"),
+    };
+    match (local::Os::CURRENT, log.exists(), dir) {
+        (local::Os::Mac, true, _) => c.arg("-R").arg(log),
+        (local::Os::Windows, true, _) => c.arg(format!("/select,{}", log.display())),
+        (_, _, Some(dir)) => c.arg(dir),
+        _ => return,
+    };
     let _ = c.spawn();
 }
 
@@ -292,7 +331,7 @@ fn prepare(
     std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
-    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let installed = std::fs::read_to_string(local::runtime_dir(&p).join("RUNTIME.json")).ok();
     let Some(res) = res else {
         return if installed.is_some() {
             Ok(Prepared::default())
@@ -337,7 +376,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
         }
         match local::bootstrap(p) {
             Ok(()) => {}
-            Err(LocalError::Launchd { disabled: true, .. }) => return Err(Fault::SwitchedOff),
+            Err(LocalError::Service { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
         local::wait_healthy(local::port(p), HEALTH_BUDGET)
@@ -418,7 +457,7 @@ impl Setup {
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
     fn refresh_intel_note(&mut self) {
-        let installed = std::fs::read_to_string(self.p.runtime.join("RUNTIME.json")).ok();
+        let installed = std::fs::read_to_string(local::runtime_dir(&self.p).join("RUNTIME.json")).ok();
         self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
     }
 
@@ -626,7 +665,7 @@ impl Setup {
                 blocking(move || {
                     let r = if local::is_loaded() { local::restart() } else { local::bootstrap(&p) };
                     r.map_err(|e| match e {
-                        LocalError::Launchd { disabled: true, .. } => Fault::SwitchedOff,
+                        LocalError::Service { disabled: true, .. } => Fault::SwitchedOff,
                         e => Fault::Failed(e.to_string()),
                     })
                 })
@@ -707,10 +746,21 @@ impl Setup {
                     if let Some(bar) = &self.menu {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
+                    #[cfg(windows)]
+                    if self.menu.is_some() {
+                        return window_handle().map(Msg::MenuWindow);
+                    }
                 }
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
+            }
+            Msg::MenuWindow(_hwnd) => {
+                #[cfg(windows)]
+                if let (Some(bar), Some(h)) = (&self.menu, _hwnd) {
+                    bar.attach(h);
+                }
+                Task::none()
             }
             Msg::Removed(Ok(())) => {
                 menu::info(menu::REMOVED);
@@ -1058,6 +1108,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn protected_folders_are_refused() {
         let home = Path::new("/Users/jane");
@@ -1079,7 +1130,9 @@ mod tests {
     }
 
     /// A temporary home, and a `Contents/Resources` holding a tiny runtime for this CPU whose `bin/python3`
-    /// passes the import check. Nothing here touches launchd or the real home.
+    /// passes the import check. Nothing here touches launchd or the real home. Unix only: the fake python is a
+    /// shell script.
+    #[cfg(unix)]
     fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
@@ -1093,7 +1146,8 @@ mod tests {
         let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
         std::fs::write(src.join("RUNTIME.json"), json).unwrap();
         let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
-        let ok = std::process::Command::new("/usr/bin/tar").arg("-cJf").arg(&archive).arg("-C").arg(&src).arg(".").status();
+        let flags = if local::Os::CURRENT == local::Os::Mac { "-cJf" } else { "-czf" };
+        let ok = std::process::Command::new("tar").arg(flags).arg(&archive).arg("-C").arg(&src).arg(".").status();
         assert!(ok.unwrap().success());
         std::fs::write(meta, json).unwrap();
         (home, res)
@@ -1101,6 +1155,7 @@ mod tests {
 
     /// The tester's "slow to load": the runtime used to unpack only after Continue. It now unpacks while the
     /// first screen shows, and nothing is switched or started until the person continues.
+    #[cfg(unix)]
     #[test]
     fn first_run_unpacks_while_the_choose_screen_shows() {
         let (home, res) = fake_bundle("boot");
@@ -1112,9 +1167,10 @@ mod tests {
         assert!(staged.dir.join("bin/python3").is_file() && staged.dir.join("RUNTIME.json").is_file());
         let p = local::paths(&home);
         assert_eq!(local::current_build(&p), None, "nothing is switched before Continue");
-        assert!(!p.plist.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
+        assert!(!p.service.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_unpack_without_a_first_run_screen() {
         let (home, res) = fake_bundle("no-boot");
@@ -1130,6 +1186,7 @@ mod tests {
     }
 
     /// A person who quit on the first screen gets the finished unpack back instead of a second tar.
+    #[cfg(unix)]
     #[test]
     fn a_finished_unpack_is_reused_and_can_be_discarded() {
         let (home, res) = fake_bundle("reuse");

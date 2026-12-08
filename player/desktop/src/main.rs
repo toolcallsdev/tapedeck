@@ -1,4 +1,8 @@
-//! tapedeck desktop player: the shared UI with native audio and the session in the Keychain.
+//! tapedeck desktop player: the shared UI with native audio and the session in the system's credential store
+//! (Keychain, Windows Credential Manager, the Secret Service on Linux).
+//!
+//! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
+//! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
 //!
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
@@ -31,13 +35,15 @@
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
 //! below other windows; if anything activated it anyway, focus goes back to the app that had it.
+// Windows release builds are a windowed app: no console window opens next to the player.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use iced::{Element, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::AudioBackend;
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
-/// Server address + token as one Keychain item (service "tapedeck", account "session").
+/// Server address + token as one credential-store item (service "tapedeck", account "session").
 struct Keychain;
 
 impl Keychain {
@@ -79,10 +85,33 @@ impl SessionStore for Keychain {
     }
 }
 
-/// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.
+/// The last volume, one number: `~/Library/Application Support/tapedeck/volume` on macOS, `volume` in the app's
+/// support folder elsewhere (`local::paths`).
 fn volume_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"))
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")?;
+        return Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"));
+    }
+    Some(local::paths(&local::home()).support.join("volume"))
+}
+
+/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window.
+fn remove_server(delete_data: bool) -> ! {
+    let p = local::paths(&local::home());
+    if local::read_mode(&p) != Some(local::Mode::Local) {
+        println!("{}", menu::NOTHING_HERE);
+        std::process::exit(0);
+    }
+    match local::uninstall(&p, delete_data) {
+        Ok(()) => {
+            println!("{}", menu::REMOVED);
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("Tapedeck couldn't remove its server: {e}");
+            std::process::exit(1)
+        }
+    }
 }
 
 /// Dev only: a session from the environment that never touches the Keychain.
@@ -505,6 +534,10 @@ mod quiet {
 
 fn main() -> iced::Result {
     let _ = STARTED.set(std::time::Instant::now());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--remove-server") {
+        remove_server(args.iter().any(|a| a == "--delete-data"));
+    }
     let quiet = quiet_mode();
     if quiet {
         quiet::rerun_in_bundle();

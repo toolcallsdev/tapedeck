@@ -10,9 +10,11 @@ pub const REMOVED: &str = "Tapedeck's server is removed. To finish, drag Tapedec
 pub const NOTHING_HERE: &str = "Nothing to remove: this Mac connects to another server.";
 const PHONES: &str = "Phones on this Wi-Fi:";
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
+pub const UPDATES_ITEM: &str = "Check for Updates…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    CheckUpdates,
     ShowLog,
     Restart,
     Remove,
@@ -22,6 +24,7 @@ pub enum Action {
 /// Keeps the menu alive; dropping it would remove the items.
 pub struct Bar {
     _menu: Menu,
+    updates: MenuItem,
     log: MenuItem,
     restart: MenuItem,
     remove: MenuItem,
@@ -42,6 +45,7 @@ impl Bar {
                 ..Default::default()
             }),
         );
+        let updates = MenuItem::new(UPDATES_ITEM, true, None);
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
         let log = MenuItem::new("Show Server Log", true, None);
         let restart = MenuItem::new("Restart Server", true, None);
@@ -51,6 +55,7 @@ impl Bar {
             true,
             &[
                 &about,
+                &updates,
                 &PredefinedMenuItem::separator(),
                 &lan,
                 &log,
@@ -70,18 +75,20 @@ impl Bar {
         let menu = Menu::new();
         let intel = intel.then(|| MenuItem::new(INTEL_ITEM, true, None));
         if let Some(item) = &intel {
-            app.insert(item, 2).map_err(|e| eprintln!("menu: {e}")).ok()?;
+            app.insert(item, 3).map_err(|e| eprintln!("menu: {e}")).ok()?;
         }
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, log, restart, remove, lan, intel })
+        Some(Self { _menu: menu, updates, log, restart, remove, lan, intel })
     }
 
     /// Menu clicks since the last call.
     pub fn poll(&self) -> Vec<Action> {
         let mut out = Vec::new();
         while let Ok(e) = MenuEvent::receiver().try_recv() {
-            if e.id == *self.log.id() {
+            if e.id == *self.updates.id() {
+                out.push(Action::CheckUpdates);
+            } else if e.id == *self.log.id() {
                 out.push(Action::ShowLog);
             } else if e.id == *self.restart.id() {
                 out.push(Action::Restart);

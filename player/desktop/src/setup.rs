@@ -106,6 +106,8 @@ pub enum Msg {
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
     Removed(Result<(), String>),
+    /// "Check for Updates…" was clicked; `main.rs` hands it to the updater.
+    CheckUpdates,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,7 +195,7 @@ pub struct Setup {
 }
 
 /// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
-fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
+pub(crate) fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
     Task::perform(
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -721,12 +723,19 @@ impl Setup {
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
+            Msg::CheckUpdates => Task::none(),
         }
+    }
+
+    /// A setup screen covers the window (first run, unpacking, account).
+    pub fn busy(&self) -> bool {
+        !matches!(self.stage, Stage::Off)
     }
 
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
+            menu::Action::CheckUpdates => Task::done(Msg::CheckUpdates),
             menu::Action::IntelNote => {
                 menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
                 Task::none()
@@ -1081,6 +1090,11 @@ mod tests {
     /// A temporary home, and a `Contents/Resources` holding a tiny runtime for this CPU whose `bin/python3`
     /// passes the import check. Nothing here touches launchd or the real home.
     fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
+        fake_bundle_build(name, "t1")
+    }
+
+    /// `fake_bundle` whose runtime has build `build`.
+    fn fake_bundle_build(name: &str, build: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
         let (home, res, src) = (base.join("home"), base.join("Resources"), base.join("runtime"));
@@ -1090,7 +1104,8 @@ mod tests {
         let py = src.join("bin/python3");
         std::fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
+        let json = format!(r#"{{"version":"0.1.0","build":"{build}","arch":"test"}}"#);
+        let json = json.as_str();
         std::fs::write(src.join("RUNTIME.json"), json).unwrap();
         let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
         let ok = std::process::Command::new("/usr/bin/tar").arg("-cJf").arg(&archive).arg("-C").arg(&src).arg(".").status();
@@ -1127,6 +1142,24 @@ mod tests {
         assert!(s.unpack.is_none(), "remote mode");
         let (s, _) = Setup::boot_at(home, None, false, false);
         assert!(s.unpack.is_none(), "no bundle (cargo run)");
+    }
+
+    /// After a self-update the relaunched app reads the runtime from its own (new) bundle: a new build unpacks on
+    /// launch, the same build doesn't. Only `boot_at` runs; its tasks (launchd, the server) are never driven.
+    #[test]
+    fn an_updated_app_unpacks_its_new_runtime_on_launch() {
+        let (home, old_res) = fake_bundle_build("update-old", "t1");
+        let p = local::paths(&home);
+        // The runtime the old app installed (written by hand: activate_runtime would talk to launchd).
+        std::fs::create_dir_all(&p.runtime).unwrap();
+        std::fs::copy(local::runtime_files(&old_res, std::env::consts::ARCH).unwrap().1, p.runtime.join("RUNTIME.json")).unwrap();
+        local::write_mode(&p, Mode::Local).unwrap();
+        let (s, _) = Setup::boot_at(home.clone(), Some(old_res), false, true);
+        assert!(s.unpack.is_none(), "same build: nothing to unpack");
+        let (_, new_res) = fake_bundle_build("update-new", "t2");
+        let (s, _) = Setup::boot_at(home, Some(new_res), false, true);
+        let staged = s.unpack.expect("the new bundle's runtime unpacks on the first launch after the update").wait().unwrap();
+        assert!(staged.build.starts_with("t2-"), "{}", staged.build);
     }
 
     /// A person who quit on the first screen gets the finished unpack back instead of a second tar.

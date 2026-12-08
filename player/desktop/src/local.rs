@@ -299,7 +299,7 @@ pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
     Ok(())
 }
 
-fn strip_quarantine(path: &Path) {
+pub fn strip_quarantine(path: &Path) {
     // `/usr/bin/tar` copies the archive's quarantine onto every file and the target folder (U0, 2026-12-03).
     if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
         // SAFETY: both arguments are valid NUL-terminated strings for the call's duration.
@@ -340,7 +340,7 @@ fn python(runtime: &Path) -> Command {
     c
 }
 
-fn to_trash(path: &Path) -> Result<(), LocalError> {
+pub fn to_trash(path: &Path) -> Result<(), LocalError> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }

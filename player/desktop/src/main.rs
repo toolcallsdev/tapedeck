@@ -25,6 +25,9 @@
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
 //!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
+//!   TAPEDECK_UPDATE_URL=<url>       read the update manifest here (allows http, checks on every launch)
+//!   TAPEDECK_UPDATE_APP=<path.app>  update this bundle instead of the running one (update.rs)
+//!   TAPEDECK_UPDATE_AUTO=1          press Install as soon as an update shows, quit after the outcome
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -125,10 +128,12 @@ impl AudioBackend for NoAudio {
 mod local;
 mod menu;
 mod setup;
+mod update;
 
 struct Desktop {
     app: App,
     setup: setup::Setup,
+    updater: update::Updater,
     shot: Option<String>,
     play_shelf: Option<(String, usize)>,
     queue_shelf: Option<(String, usize)>,
@@ -146,6 +151,7 @@ enum Msg {
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
+    Update(update::Msg),
     Capture,
     Captured(window::Screenshot),
     StartBench,
@@ -288,13 +294,20 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
+    let (updater, update_task) = update::Updater::boot(quiet_mode());
+    tasks.push(update_task.map(Msg::Update));
     let awaiting_first_frame = app.perf;
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame }, Task::batch(tasks))
+    (
+        Desktop { app, setup, updater, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame },
+        Task::batch(tasks),
+    )
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::Update(m) => d.updater.update(m).map(Msg::Update),
         Msg::App(m) => {
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
@@ -390,11 +403,19 @@ fn window_size() -> (f32, f32) {
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
-    setup::frame(&d.setup, d.app.view().map(Msg::App), Msg::Setup)
+    let frame = setup::frame(&d.setup, d.app.view().map(Msg::App), Msg::Setup);
+    match d.updater.view().filter(|_| !d.setup.busy()) {
+        Some(banner) => iced::widget::stack![frame, banner.map(Msg::Update)].into(),
+        None => frame,
+    }
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    let mut subs = vec![d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)];
+    let mut subs = vec![
+        d.app.subscription().map(Msg::App),
+        d.setup.subscription().map(Msg::Setup),
+        d.updater.subscription().map(Msg::Update),
+    ];
     if d.awaiting_first_frame {
         subs.push(window::frames().map(|_| Msg::FirstFrame));
     }

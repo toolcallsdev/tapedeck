@@ -17,6 +17,9 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
+    /// A refusal the server explained (`{"error": "..."}`), shown to the person as it is.
+    #[error("{1}")]
+    Said(u16, String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -46,7 +49,13 @@ impl Client {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        Ok(Self { http: reqwest::Client::new(), base, token })
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            // A feed rebuild or a stream check paces YouTube Music calls and can pass 20 s; 120 s still ends a hung request.
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self { http, base, token })
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -309,4 +318,52 @@ impl Client {
     pub async fn remove_private_rule(&self, id: i64) -> Result<serde_json::Value, Error> {
         self.delete(&format!("api/private/{id}")).await
     }
+
+    /// The latest library import (`None` before the first one).
+    pub async fn library_import(&self) -> Result<Option<ImportJob>, Error> {
+        self.get("api/my/import", &[]).await
+    }
+
+    /// Start a library import from an account export: the zip as it is, or files picked out of a folder.
+    pub async fn import_library(&self, upload: crate::export::Upload) -> Result<ImportJob, Error> {
+        // A stalled upload (the Mac slept, Wi-Fi went) must end, or the one-upload-at-a-time rule blocks every later
+        // import: allow two minutes plus a slow 256 KB/s for the size.
+        let size = match &upload {
+            crate::export::Upload::Zip { size, .. } => *size,
+            crate::export::Upload::Files { files, zips, .. } => {
+                files.iter().map(|(_, t)| t.len() as u64).sum::<u64>() + zips.iter().map(|(_, z)| z.len() as u64 * 4 / 3).sum::<u64>()
+            }
+        };
+        let req = self.http.post(self.url("api/my/import", &[])).timeout(upload_timeout(size));
+        let mut req = match upload {
+            crate::export::Upload::Zip { path, size } => {
+                let file = tokio::fs::File::open(&path).await.map_err(|e| Error::Said(0, format!("Tapedeck can't read that zip: {e}")))?;
+                req.header(reqwest::header::CONTENT_TYPE, "application/zip")
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(reqwest::Body::from(file))
+            }
+            crate::export::Upload::Files { files, zips, .. } => {
+                let map: serde_json::Map<String, serde_json::Value> =
+                    files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+                let zips: serde_json::Map<String, serde_json::Value> =
+                    zips.into_iter().map(|(k, v)| (k, serde_json::Value::String(crate::export::base64(&v)))).collect();
+                req.json(&json!({ "files": map, "zips": zips }))
+            }
+        };
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        let code = resp.status().as_u16();
+        if (400..500).contains(&code) && code != 401 && code != 404 {
+            let said = resp.json::<serde_json::Value>().await.ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+            return Err(said.map_or(Error::Status(code), |m| Error::Said(code, m)));
+        }
+        Self::decode(resp).await
+    }
+}
+
+/// How long a library upload of `size` bytes may take before it counts as stalled.
+pub fn upload_timeout(size: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(120 + size / (256 * 1024))
 }

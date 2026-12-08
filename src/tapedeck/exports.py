@@ -14,6 +14,7 @@ import plistlib
 import re
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -84,7 +85,7 @@ class Export:
                 if walk.nested > MAX_NESTED:
                     raise ValueError("Those are too many zips to be a music export")
                 try:
-                    inner = walk.stack.enter_context(zipfile.ZipFile(io.BytesIO(b)))
+                    inner = walk.stack.enter_context(walk.open_zip(io.BytesIO(b)))
                 except zipfile.BadZipFile:
                     continue
                 out.update(_zip_files(inner, _clean(p) + "/", 1, walk))
@@ -103,14 +104,14 @@ class Export:
                 for f in sorted(path.rglob("*")):
                     rel = f.relative_to(path).as_posix()
                     if f.is_file() and f.suffix.lower() == ".zip":
-                        out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(f)), rel + "/", 0, walk))
+                        out.update(_zip_files(walk.stack.enter_context(walk.open_zip(f)), rel + "/", 0, walk))
                     elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
                         out[rel] = (lambda f=f: f.open("rb"))
                     if len(out) > MAX_ENTRIES:
                         raise ValueError("That folder has too many files to be a music export")
                 return cls(out, walk.stack)
             if zipfile.is_zipfile(path):
-                return cls(_zip_files(walk.stack.enter_context(zipfile.ZipFile(path)), "", 0, walk), walk.stack)
+                return cls(_zip_files(walk.stack.enter_context(walk.open_zip(path)), "", 0, walk), walk.stack)
         except BaseException:
             walk.stack.close()
             raise
@@ -134,7 +135,7 @@ class Export:
     def head_text(self, name: str, n: int = HEAD) -> str:
         """The head as text, cut back to its last whole line (any line ending: \n, \r\n or \r), lines joined by \n."""
         raw = self.head(name, n)
-        lines = _decode(raw).splitlines()
+        lines = _lines(_decode(raw)).split("\n")
         return "\n".join(lines if len(raw) < n else lines[:-1])
 
     def read(self, name: str) -> bytes:
@@ -146,7 +147,7 @@ class Export:
 
     def text(self, name: str) -> str:
         """The whole file as text, line endings made \n (a text export may use \r alone)."""
-        return "\n".join(_decode(self.read(name)).splitlines())
+        return _lines(_decode(self.read(name)))
 
     def json(self, name: str):
         try:
@@ -162,6 +163,22 @@ class Export:
         want = {b.casefold() for b in basenames}
         return sorted(n for n in self.files
                       if PurePosixPath(n).name.casefold() in want and under.casefold() in n.casefold())
+
+
+def _declared_entries(f) -> int:
+    """The entry count a zip's end record declares (zip64 included), using the reader ZipFile itself uses. 0 when
+    there is no end record: ZipFile then refuses the file as BadZipFile."""
+    try:
+        end = zipfile._EndRecData(f)
+    except OSError:
+        return 0
+    return int(end[zipfile._ECD_ENTRIES_TOTAL]) if end else 0
+
+
+def _lines(text: str) -> str:
+    """\r\n and \r made \n. Not str.splitlines: that also splits at U+2028, U+2029 and U+0085, which a song or
+    playlist name may contain and which JSON allows unescaped."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _decode(raw: bytes) -> str:
@@ -196,6 +213,20 @@ class _Walk:
         self.nested = 0
         self.spooled = 0
 
+    def open_zip(self, src) -> zipfile.ZipFile:
+        """Open a zip after checking how many entries its end record declares: ZipFile reads the whole central
+        directory into memory at once (about 440 bytes an entry), so a zip of a million empty entries is refused
+        here, before that read, instead of after."""
+        if isinstance(src, (str, Path)):
+            with open(src, "rb") as f:
+                declared = _declared_entries(f)
+        else:
+            declared = _declared_entries(src)
+            src.seek(0)
+        if self.entries + declared > MAX_ENTRIES:
+            raise ValueError("That zip has too many files to be a music export")
+        return zipfile.ZipFile(src)
+
     def spool(self, z: zipfile.ZipFile, info: zipfile.ZipInfo):
         """Copy a zip inside a zip out once (memory up to 32 MB, then a temporary file), so reading its files
         doesn't decompress the outer entry again on every seek. Stops once this export's copies pass NESTED_MAX,
@@ -228,7 +259,7 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
             if walk.nested > MAX_NESTED:
                 raise ValueError("That zip has too many zips inside it to be a music export")
             try:
-                inner = walk.stack.enter_context(zipfile.ZipFile(walk.spool(z, info)))
+                inner = walk.stack.enter_context(walk.open_zip(walk.spool(z, info)))
             except zipfile.BadZipFile:
                 continue
             out.update(_zip_files(inner, name + "/", depth + 1, walk))
@@ -243,7 +274,10 @@ def read(export: Export) -> Library:
     for detect in (_spotify, _apple_privacy, _apple_xml, _takeout):
         try:
             lib = detect(export)
-        except (zipfile.BadZipFile, csv.Error, UnicodeError, EOFError) as e:  # a damaged or odd file: say so, no 500
+        # A damaged or odd file says so, no 500: a cut-off download (zlib.error), an encrypted entry (RuntimeError),
+        # a compression Python can't read (NotImplementedError).
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, csv.Error, UnicodeError, EOFError, zlib.error,
+                NotImplementedError, RuntimeError) as e:
             raise ValueError(f"Part of that export is damaged or unreadable ({type(e).__name__}). "
                              "Download it again and retry.") from e
         if lib is not None:

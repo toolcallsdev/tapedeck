@@ -646,10 +646,13 @@ def test_one_song_stuck_on_an_outage_does_not_slow_the_rest(ytm, monkeypatch):
     songs = [{"title": "Unlucky", "artists": ["X"]}] + [{"title": f"Song {i}", "artists": ["Y"]} for i in range(59)]
     iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
     waits = []
-    bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append)
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
     job = store.import_summary(iid)
-    assert (job["songs"]["matched"], job["missed"]) == (59, []), "the stuck song is never a miss"
-    assert len(waits) <= 3 and max(waits) <= 60, f"batches that made progress didn't pause: {waits}"
+    assert job["songs"]["matched"] == 59
+    assert job["missed"] == ["Unlucky — X (not checked: YouTube Music kept failing; import again to retry)"], \
+        "set aside for a retry, not called missing, and the import still finishes"
+    assert store.xmatch_get(service.match_key({"title": "Unlucky", "artists": ["X"]})) == (False, None), "never cached"
+    assert len(waits) <= 3 and max(waits, default=0) <= 60, f"batches that made progress didn't pause: {waits}"
 
 
 def test_one_odd_row_or_an_id_like_header_does_not_hide_a_takeout_file():
@@ -740,3 +743,50 @@ def test_a_restart_fails_link_imports_but_leaves_resumable_library_imports_impor
     lib_pid = s.pending_items(iid, 1)[0]["target"]
     assert s.fail_importing_playlists() == 1
     assert (s.playlist_meta(link)["state"], s.playlist_meta(lib_pid)["state"]) == ("failed", "importing")
+
+
+# ---- pre-merge review -------------------------------------------------------------------------------------------
+def test_imported_likes_are_taste_not_listening_history(deck_env, tmp_path):
+    s = Store(tmp_path / "t.db")
+    s.add_event({"video_id": "playedsong1", "title": "Played"}, "play")
+    iid = s.start_import("spotify", [], [{"title": f"L{i}", "artists": ["X"]} for i in range(5)], [])
+    s.settle_items(iid, [(it, {"video_id": f"liked{n:06d}", "title": f"L{n}"}) for n, it in enumerate(s.pending_items(iid, 5))])
+    assert [h["event"] for h in s.history(100)] == ["play"], "History shows what you played"
+    assert len(s.liked()) == 5, "the likes still count"
+
+
+def test_a_zip_declaring_too_many_entries_is_refused_before_its_directory_is_read(tmp_path, monkeypatch):
+    import zipfile
+    monkeypatch.setattr(exports, "MAX_ENTRIES", 50)
+    with zipfile.ZipFile(tmp_path / "many.zip", "w") as z:
+        for i in range(60):
+            z.writestr(f"e{i}", b"")
+    real = zipfile.ZipFile.__init__
+    opened = []
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", lambda self, *a, **k: opened.append(1) or real(self, *a, **k))
+    with pytest.raises(ValueError, match="too many files"):
+        exports.Export.from_path(tmp_path / "many.zip")
+    assert opened == [], "refused from the end record, before ZipFile read the central directory"
+
+
+@pytest.mark.parametrize("bad", ["cut", "method"])
+def test_a_damaged_or_unreadable_zip_entry_is_a_400_message(client, tmp_path, bad):
+    import zipfile
+    with zipfile.ZipFile(tmp_path / "x.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Spotify Account Data/YourLibrary.json", b'{"tracks": []}' + b" " * 5000)
+    raw = bytearray((tmp_path / "x.zip").read_bytes())
+    if bad == "cut":  # a download cut off mid-entry: the deflate stream is garbage
+        i = raw.index(b"YourLibrary.json") + len(b"YourLibrary.json")
+        raw[i + 5:i + 25] = b"\xff" * 20
+    else:  # a compression method Python can't read (93 = zstd in newer zips)
+        raw[8:10] = (93).to_bytes(2, "little")
+        c = raw.index(b"PK\x01\x02")
+        raw[c + 10:c + 12] = (93).to_bytes(2, "little")
+    r = client.post("/api/my/import", content=bytes(raw), headers=ZIP)
+    assert r.status_code == 400, r.text
+
+
+def test_line_separator_characters_in_names_dont_break_json():
+    data = '{"playlists": [{"name": "Road Trip", "items": [{"track": {"trackName": "A B", "artistName": "C\u0085D"}}]}]}'
+    lib = exports.read(exports.Export.from_files({"Spotify Account Data/Playlist1.json": data.encode()}))
+    assert [(p.name, [t.title for t in p.songs]) for p in lib.playlists] == [("Road Trip", ["A B"])]

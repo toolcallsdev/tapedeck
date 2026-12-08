@@ -71,3 +71,12 @@ def test_the_skipped_note_lives_outside_the_progress_area():
     view = src[src.index("async function importView"):src.index("const vImport")]
     assert "status, note, guide" in view, "progress polls replace `status`; the note must not be inside it"
     assert "let importSending" in src[:src.index("async function importView")], "one upload at a time across visits"
+
+
+def test_the_chosen_folders_own_name_hides_nothing():
+    got = _run("""
+      const files = [file("my comments export/Spotify Account Data/Playlist1.json", new TextEncoder().encode("{}")),
+                     file("my comments export/Spotify Account Data/comments.json", new TextEncoder().encode("{}"))];
+      return Object.keys((await sendExport(files), sent[0] ? JSON.parse(sent[0].body).files : {}));
+    """)
+    assert got["out"] == ["my comments export/Spotify Account Data/Playlist1.json"], got

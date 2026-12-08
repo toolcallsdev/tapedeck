@@ -21,6 +21,7 @@ WORKERS = 6         # lookups in flight; the shared YTM client still paces every
 BACKOFF = (15, 30, 60, 120, 300)
 GIVE_UP_AFTER = 20  # batches in a row that settle nothing (about 1.5 hours of pauses) before the import fails
 ITEM_TRIES = 5      # a song whose lookup keeps breaking (not an outage) is settled as a miss after this many tries
+OUTAGE_TRIES = 10   # a song stuck on outage errors while other lookups work is set aside "unchecked" after this many
 
 
 class NotThere(Exception):
@@ -137,7 +138,8 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                     break
                 results = list(ex.map(resolve, items))
                 broken = [item for item, (kind, _, _) in zip(items, results, strict=True) if kind == "broken"]
-                for item in broken:  # marked before this batch's answers count, which may be the proof
+                outage = [item for item, (kind, _, _) in zip(items, results, strict=True) if kind == "outage"]
+                for item in broken + outage:  # marked before this batch's answers count, which may be the proof
                     since.setdefault(item["seq"], fresh_ok)
                 fresh_ok += sum(1 for kind, _, fresh in results if kind == "ok" and fresh)
                 settled = [(item, hit) for item, (kind, hit, _) in zip(items, results, strict=True) if kind == "ok"]
@@ -148,6 +150,15 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                     tries[item["seq"]] = tries.get(item["seq"], 0) + 1
                     if tries[item["seq"]] >= ITEM_TRIES:
                         settled.append((item, None))
+                # Outage errors on one song while YouTube Music answers others (one video that always gives a 5xx):
+                # after OUTAGE_TRIES it is set aside as "unchecked", never a miss and never cached, so importing
+                # again retries it, and one song can't keep the whole import waiting or fail it.
+                stuck = [item for item in outage if fresh_ok > since[item["seq"]]]
+                for item in stuck:
+                    tries[item["seq"]] = tries.get(item["seq"], 0) + 1
+                    if tries[item["seq"]] >= OUTAGE_TRIES:
+                        settled.append(({**item, "unchecked": True}, None))
+                stubborn += stuck
                 if settled:
                     store.settle_items(iid, settled)
                 failed = sum(1 for kind, _, _ in results if kind != "ok") - len(stubborn)

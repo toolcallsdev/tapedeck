@@ -58,13 +58,16 @@ class ImportRunning(Exception):
     """This account already has an import matching."""
 
 
-def _label(want: dict) -> str:
-    """How a missed song or artist is listed: "Title — Artist", or the artist's name."""
+def _label(want: dict, state: str = "miss") -> str:
+    """How a missed song or artist is listed: "Title — Artist", or the artist's name. One YouTube Music kept failing
+    on says so: importing again retries it."""
     if "name" in want:
-        return want["name"]
-    arts = ", ".join(want.get("artists") or [])
-    title = want.get("title") or want.get("video_id") or "?"
-    return f"{title} — {arts}" if arts else title
+        label = want["name"]
+    else:
+        arts = ", ".join(want.get("artists") or [])
+        title = want.get("title") or want.get("video_id") or "?"
+        label = f"{title} — {arts}" if arts else title
+    return f"{label} (not checked: YouTube Music kept failing; import again to retry)" if state == "unchecked" else label
 
 
 OWNER = "owner"
@@ -165,6 +168,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "account" not in cols:
             self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+        if "imported" not in cols:  # a like brought over from another service: taste, but not listening history
+            self.db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
         if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
             # one transaction: a crash midway leaves the old table intact, and a stray private_new is cleared
@@ -456,7 +461,7 @@ class Store:
                         arts = hit.get("artists") or []
                         self.db.execute(
                             "INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event,"
-                            " account) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            " account, imported) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
                             (now, hit["video_id"], hit.get("title"), ", ".join(arts), hit.get("album"), hit.get("album_id"),
                              hit.get("artist_id"), hit.get("cover"), "like", self.account))
                         added = 1
@@ -465,8 +470,9 @@ class Store:
                                           " VALUES (?,?,?,?,?,?)", (self.account, artist_key(hit["name"]), hit["name"],
                                                                     hit.get("artist_id"), "import", now))
                     added = cur.rowcount
+                state = "hit" if hit else "unchecked" if item.get("unchecked") else "miss"
                 self.db.execute("UPDATE import_items SET state=?, added=? WHERE import_id=? AND seq=?",
-                                ("hit" if hit else "miss", added, iid, item["seq"]))
+                                (state, added, iid, item["seq"]))
             self.db.execute("UPDATE imports SET updated=? WHERE id=?", (now, iid))
 
     def finish_import(self, iid: int, state: str = "done", error: str | None = None) -> None:
@@ -475,8 +481,9 @@ class Store:
         with self.db:
             for (pid,) in self.db.execute("SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'",
                                           (iid,)).fetchall():
-                missed = [_label(json.loads(r[0])) for r in self.db.execute(
-                    "SELECT want FROM import_items WHERE import_id=? AND target=? AND state='miss' ORDER BY seq", (iid, pid))]
+                missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+                    "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
+                    " ORDER BY seq", (iid, pid))]
                 unsettled = self.db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                             " state='pending'", (iid, pid)).fetchone()
                 self.db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
@@ -500,8 +507,9 @@ class Store:
             if r["state"] == "hit":
                 c["matched"] += r["n"]
                 c["added"] += r["a"] or 0
-        missed = [_label(json.loads(r[0])) for r in self.db.execute(
-            "SELECT want FROM import_items WHERE import_id=? AND state='miss' ORDER BY seq LIMIT ?", (row["id"], misses))]
+        missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT want, state FROM import_items WHERE import_id=? AND state IN ('miss','unchecked') ORDER BY seq LIMIT ?",
+            (row["id"], misses))]
         playlists = self.db.execute("SELECT COUNT(DISTINCT target) FROM import_items WHERE import_id=? AND what='song'",
                                     (row["id"],)).fetchone()[0]
         total = sum(c["total"] for c in counts.values())
@@ -533,7 +541,7 @@ class Store:
     def history(self, n: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
-            " WHERE account=? ORDER BY ts DESC LIMIT ?", (self.account, n))]
+            " WHERE account=? AND NOT imported ORDER BY ts DESC LIMIT ?", (self.account, n))]
 
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 

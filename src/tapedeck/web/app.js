@@ -837,7 +837,9 @@ const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activ
 const IMPORT_FILE_MAX = 50 * 1024 * 1024, IMPORT_SEND_MAX = 140 * 1024 * 1024, IMPORT_FILES_MAX = 20000;
 const IMPORT_ZIP_MAX = 4 * 1024 ** 3;  // the server's limit for one zip
 let importSending = false;  // one upload at a time, across visits to the page
-const libraryLike = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
+// The skip words are matched inside the export only: the chosen folder's own name ("my comments export") hides nothing.
+const insidePath = (f) => (f.webkitRelativePath && f.webkitRelativePath.includes("/") ? f.webkitRelativePath.split("/").slice(1).join("/") : f.name);
+const libraryLike = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && !IMPORT_SKIP.test(insidePath(f));
 const wantedFile = (f) => libraryLike(f) && f.size <= IMPORT_FILE_MAX;
 const base64 = async (f) => {  // bytes that must arrive exactly: zips inside an export, UTF-16 text exports
   const bytes = new Uint8Array(await f.arrayBuffer());
@@ -964,13 +966,17 @@ async function importView(phone = false) {
     busy(true);
     note.hidden = true;
     status.replaceChildren(h("p", { class: "muted", text: "Reading your export…" }));
+    // Left the page and came back while uploading: that visit is a new page, so redraw it once this one lands.
+    const redraw = () => { if (!live() && location.hash.startsWith("#/import")) importView(phone); };
     try {
       const { job, skipped } = await sendExport(files);
       busy(false);
+      redraw();
       show(job);
       if (skipped.length && here()) { note.textContent = `Skipped as too large: ${skipped.join(", ")}`; note.hidden = false; }
     } catch (err) {
       busy(false);
+      redraw();
       if (here()) status.replaceChildren(h("p", { class: "error", text: err.message }));
     }
     zipIn.value = ""; dirIn.value = "";

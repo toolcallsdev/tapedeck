@@ -119,7 +119,7 @@ docker run -d --name tapedeck -p 4540:4540 \
   ghcr.io/toolcallsdev/tapedeck:0.2.0
 ```
 
-The image runs as uid 1000, so `/path/to/your/music` must be writable by that user. On first start it makes its own random owner and agent tokens in `/data`. Open `http://<your-server>:4540`: the first visit asks you to create the owner login. Only a browser on the same home network or tailnet is offered this, and only until a login exists. Open it right after starting the container, and before you put it behind a reverse proxy, because a proxy makes every visitor look local. Print the agent token with `docker exec tapedeck tapedeck token --show agent`.
+The image runs as uid 1000, so `/path/to/your/music` must be writable by that user. On first start it makes its own random owner and agent tokens in `/data`. Open `http://<your-server>:4540`: the first visit asks you to create the owner login. It also asks for a one-time setup code, which the container prints in its log (`docker logs tapedeck` shows `First-run setup code: XXXX-XXXX-XXXX`). Only a browser on the same home network or tailnet is offered this, the code works once, and setup closes as soon as a login exists. Print the agent token with `docker exec tapedeck tapedeck token --show agent`.
 
 ## Connect an AI agent (MCP)
 

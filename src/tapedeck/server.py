@@ -7,6 +7,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import contextlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -294,8 +295,18 @@ async def r_login(request):
 
 
 # First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
-# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, and only until the owner has a login.
+# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, only until the owner has a
+# login, and only to a browser on the home network or tailnet, so a port opened to the internet can't be claimed.
 _setup_lock = threading.Lock()
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT range); not "private" to Python
+
+
+def _from_home_network(request: Request) -> bool:
+    try:
+        ip = ipaddress.ip_address(request.client.host if request.client else "")
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
 
 
 def _setup_needed(store: Store) -> bool:
@@ -303,7 +314,7 @@ def _setup_needed(store: Store) -> bool:
 
 
 def r_setup_needed(request):
-    return ok({"needed": _setup_needed(Store())})
+    return ok({"needed": _from_home_network(request) and _setup_needed(Store())})
 
 
 async def r_setup(request):
@@ -312,6 +323,8 @@ async def r_setup(request):
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
         return JSONResponse({"error": "username and password are required"}, 400)
+    if not _from_home_network(request):
+        return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
 
     def claim():
         store = Store()
@@ -323,7 +336,7 @@ async def r_setup(request):
 
     token = await run_in_threadpool(claim)  # scrypt: off the event loop
     if not token:
-        return JSONResponse({"error": "this server already has an owner login; sign in instead"}, 409)
+        return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
     return ok({"token": token, "account": OWNER, "username": username.strip().lower()})
 
 

@@ -4848,6 +4848,7 @@ dependencies = [
 name = "tapedeck-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "flate2",
  "iced",
  "image",
@@ -4855,8 +4856,10 @@ dependencies = [
  "libc",
  "minisign-verify",
  "muda",
+ "objc2 0.6.5",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
+ "objc2-foundation 0.3.2",
  "qrcode",
  "raw-window-handle",
  "reqwest",

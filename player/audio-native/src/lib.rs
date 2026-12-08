@@ -1,8 +1,9 @@
 //! Desktop audio: HTTP stream → symphonia (AAC in MP4) → ring buffer → cpal.
 //!
 //! Smoothness rules this file keeps:
-//! - One output stream for the whole session. Tracks change by swapping what
-//!   feeds the ring buffer, never by reopening the device.
+//! - One output stream at a time. Tracks change by swapping what feeds the ring
+//!   buffer, never by reopening the device; only a speaker change (picked, or the
+//!   system default moving while "System default" is picked) reopens it.
 //! - The audio callback never locks, allocates or waits. It only pops samples.
 //! - Every gain change (pause, play, volume, seek, track change) is a short
 //!   ramp, so nothing clicks.
@@ -47,9 +48,15 @@ fn store_f64(a: &AtomicU64, v: f64) {
     a.store(v.to_bits(), Ordering::Relaxed)
 }
 
+/// How often the output thread looks for a new system default speaker or a lost device.
+const DEVICE_CHECK: Duration = Duration::from_millis(700);
+
 /// State shared between the UI thread, the decoder thread and the audio callback.
 struct Shared {
-    out_rate: u32,
+    /// The open speaker's sample rate; changes only when the speaker does.
+    out_rate: AtomicU32,
+    /// The speaker's rate changed: the decoder re-seeks to where it is, with a new resampler.
+    rate_changed: AtomicBool,
     playing: AtomicBool,
     volume: AtomicU32,
     /// Decoder asks the callback to drop everything buffered (seek / new track).
@@ -67,7 +74,8 @@ struct Shared {
 impl Shared {
     fn new(out_rate: u32) -> Self {
         Self {
-            out_rate,
+            out_rate: AtomicU32::new(out_rate),
+            rate_changed: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             volume: f32_atomic(1.0),
             flush: AtomicBool::new(false),
@@ -81,7 +89,7 @@ impl Shared {
     }
 
     fn position(&self) -> f64 {
-        load_f64(&self.base) + self.played.load(Ordering::Relaxed) as f64 / self.out_rate as f64
+        load_f64(&self.base) + self.played.load(Ordering::Relaxed) as f64 / self.out_rate.load(Ordering::Relaxed) as f64
     }
 }
 
@@ -91,57 +99,186 @@ struct TrackHandle {
     source: Arc<source::Shared>,
 }
 
+/// Which speaker the output thread should use, and what it uses now.
+struct Speakers {
+    /// Picked by name; `None` follows the system default.
+    want: Mutex<Option<String>>,
+    /// The device the stream is open on.
+    open: Mutex<Option<String>>,
+    /// Reopen now (a pick, or the device reported an error).
+    reopen: AtomicBool,
+}
+
 pub struct NativePlayer {
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
     current: Option<TrackHandle>,
+    speakers: Arc<Speakers>,
+    /// The output thread, woken at once when the pick changes.
+    out_thread: Option<std::thread::Thread>,
+}
+
+/// The device to play on: the picked one while it is connected, else the system default.
+fn pick_device(want: Option<&str>, available: &[String], default: Option<&str>) -> Option<String> {
+    want.filter(|w| available.iter().any(|a| a == w)).or(default).map(str::to_owned)
+}
+
+fn device_names(host: &cpal::Host) -> Vec<String> {
+    host.output_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
 }
 
 impl NativePlayer {
     pub fn new() -> Result<Self, String> {
         let rb = HeapRb::<f32>::new(RING_SAMPLES);
         let (producer, consumer) = rb.split();
+        let consumer = Arc::new(Mutex::new(consumer));
+        let speakers = Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) });
         let (tx, rx) = std::sync::mpsc::channel();
+        let sp = speakers.clone();
         // cpal::Stream is !Send on macOS, so it lives on its own thread for the whole session.
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("tapedeck-audio-out".into())
-            .spawn(move || match open_output(consumer) {
-                Ok((stream, shared)) => {
-                    let _ = tx.send(Ok(shared));
-                    let _keep = stream;
-                    loop {
-                        std::thread::park();
+            .spawn(move || {
+                let host = cpal::default_host();
+                let Some(device) = host.default_output_device() else {
+                    let _ = tx.send(Err("no audio output device".to_owned()));
+                    return;
+                };
+                let shared = match output_config(&device) {
+                    Ok(c) => Arc::new(Shared::new(c.sample_rate().0)),
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
                     }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
+                };
+                let first = open_stream(&device, consumer.clone(), shared.clone(), sp.clone())
+                    .and_then(|(st, _)| st.play().map_err(|e| e.to_string()).map(|_| st));
+                let mut stream = match first {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                *sp.open.lock().unwrap() = device.name().ok();
+                let _ = tx.send(Ok(shared.clone()));
+                loop {
+                    std::thread::park_timeout(DEVICE_CHECK);
+                    let wants_list = sp.want.lock().unwrap().is_some();
+                    let available = if wants_list { device_names(&host) } else { Vec::new() };
+                    let default = host.default_output_device().and_then(|d| d.name().ok());
+                    speaker_check(
+                        &sp,
+                        &available,
+                        default.as_deref(),
+                        &mut stream,
+                        |target| host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target))),
+                        |device| switch_to(&device, &consumer, &shared, &sp),
+                    );
                 }
             })
             .map_err(|e| e.to_string())?;
         let shared = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { shared, producer: Arc::new(Mutex::new(producer)), current: None })
+        Ok(Self { shared, producer: Arc::new(Mutex::new(producer)), current: None, speakers, out_thread: Some(handle.thread().clone()) })
     }
 
     pub fn output_rate(&self) -> u32 {
-        self.shared.out_rate
+        self.shared.out_rate.load(Ordering::Relaxed)
     }
 }
 
-fn open_output(mut cons: HeapCons<f32>) -> Result<(cpal::Stream, Arc<Shared>), String> {
-    let host = cpal::default_host();
-    let device = host.default_output_device().ok_or("no audio output device")?;
-    // YouTube AAC is 44.1 kHz; opening the device at that rate means no resampling at all.
-    let config = device
+/// One look at the speakers: reopen on the picked one (or the system default) when the pick changed, the
+/// default moved, or the device reported an error. The reopen request stays set until a stream really opens,
+/// so a device that is gone for a while is reopened when it comes back. Returns true when it switched.
+fn speaker_check<D, S>(
+    sp: &Speakers,
+    available: &[String],
+    default: Option<&str>,
+    stream: &mut Option<S>,
+    find: impl FnOnce(&str) -> Option<D>,
+    open: impl FnOnce(D) -> Result<S, String>,
+) -> bool {
+    let want = sp.want.lock().unwrap().clone();
+    let forced = sp.reopen.load(Ordering::Relaxed);
+    let Some(target) = pick_device(want.as_deref(), available, default) else { return false };
+    if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
+        return false;
+    }
+    let Some(device) = find(&target) else { return false };
+    // Close the old stream first: its callback holds the ring's reader.
+    drop(stream.take());
+    match open(device) {
+        Ok(st) => {
+            *stream = Some(st);
+            *sp.open.lock().unwrap() = Some(target);
+            sp.reopen.store(false, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            // Try again on the next check (by then the system default may have moved). Say so once per
+            // device, not every 0.7 s while it stays unavailable.
+            if sp.open.lock().unwrap().is_some() {
+                eprintln!("can't open the speaker {target}: {e}");
+            }
+            *sp.open.lock().unwrap() = None;
+            sp.reopen.store(true, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Open `device` and start it. When its rate differs, the old-rate audio is dropped before the new stream
+/// plays a sample, and the decoder starts again from where the music is, resampled for the new rate.
+fn switch_to(
+    device: &cpal::Device,
+    cons: &Arc<Mutex<HeapCons<f32>>>,
+    shared: &Arc<Shared>,
+    sp: &Arc<Speakers>,
+) -> Result<cpal::Stream, String> {
+    // Where the music is, counted at the old rate (the new one would misread the frames played).
+    let pos = shared.position();
+    let before = shared.out_rate.load(Ordering::Relaxed);
+    let (stream, rate) = open_stream(device, cons.clone(), shared.clone(), sp.clone())?;
+    if rate != before {
+        // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
+        // over yet, and the re-seek decodes the ending again.
+        shared.eof.store(false, Ordering::Relaxed);
+        shared.finished.store(false, Ordering::Relaxed);
+        shared.out_rate.store(rate, Ordering::Relaxed);
+        // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
+        // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
+        cons.lock().unwrap().clear();
+        request_flush(shared, pos);
+        shared.rate_changed.store(true, Ordering::Release);
+    }
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// The format to open a speaker with. YouTube AAC is 44.1 kHz; opening the device at that rate means no
+/// resampling at all.
+fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    device
         .supported_output_configs()
         .map_err(|e| e.to_string())?
         .filter(|c| c.channels() as usize == CHANNELS && c.sample_format() == cpal::SampleFormat::F32)
         .find(|c| (c.min_sample_rate().0..=c.max_sample_rate().0).contains(&44_100))
         .map(|c| c.with_sample_rate(cpal::SampleRate(44_100)))
         .or_else(|| device.default_output_config().ok())
-        .ok_or("no usable output format")?;
-    let out_rate = config.sample_rate().0;
+        .ok_or_else(|| "no usable output format".to_owned())
+}
+
+/// Build a stream on `device` that pulls from the ring, not started yet. Returns it with the device's rate;
+/// `shared.out_rate` is the caller's to change, and only once this worked.
+fn open_stream(
+    device: &cpal::Device,
+    cons: Arc<Mutex<HeapCons<f32>>>,
+    shared: Arc<Shared>,
+    speakers: Arc<Speakers>,
+) -> Result<(cpal::Stream, u32), String> {
+    let config = output_config(device)?;
     let out_channels = config.channels() as usize;
-    let shared = Arc::new(Shared::new(out_rate));
+    let rate = config.sample_rate().0;
     let s = shared.clone();
     let mut gain = 0.0f32;
     let step = 1.0 / RAMP_FRAMES;
@@ -150,6 +287,11 @@ fn open_output(mut cons: HeapCons<f32>) -> Result<(cpal::Stream, Arc<Shared>), S
         .build_output_stream(
             &config.config(),
             move |out: &mut [f32], _| {
+                // Only a speaker change holds this lock, and it closes this stream first: never waits.
+                let Ok(mut cons) = cons.try_lock() else {
+                    out.fill(0.0);
+                    return;
+                };
                 if s.flush.load(Ordering::Acquire) {
                     cons.clear();
                     s.played.store(0, Ordering::Relaxed);
@@ -178,12 +320,15 @@ fn open_output(mut cons: HeapCons<f32>) -> Result<(cpal::Stream, Arc<Shared>), S
                     s.finished.store(true, Ordering::Relaxed);
                 }
             },
-            |e| eprintln!("audio output error: {e}"),
+            // Unplugged or gone: the output thread reopens on the system default at its next check.
+            move |e| {
+                eprintln!("audio output error: {e}");
+                speakers.reopen.store(true, Ordering::Relaxed);
+            },
             None,
         )
         .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, shared))
+    Ok((stream, rate))
 }
 
 /// Ask the callback to drop buffered audio and restart the position at `base`. Returns at once.
@@ -254,7 +399,7 @@ fn decode_track(
         Ok(d) => d,
         Err(e) => return fail(format!("can't decode: {e}")),
     };
-    let ratio = in_rate as f64 / shared.out_rate as f64;
+    let mut ratio = in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64;
     let mut resampler = Linear::new(ratio);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
@@ -263,6 +408,16 @@ fn decode_track(
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
+        }
+        // A new speaker with another sample rate: what is buffered was made for the old one. Start again from
+        // where the music is, resampled for the new speaker.
+        if shared.rate_changed.swap(false, Ordering::AcqRel) {
+            ratio = in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64;
+            resampler = Linear::new(ratio);
+            let mut pending = seek.lock().unwrap();
+            if pending.is_none() {
+                *pending = Some(shared.position());
+            }
         }
         if let Some(to) = seek.lock().unwrap().take() {
             let to = to.max(0.0);
@@ -288,7 +443,10 @@ fn decode_track(
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 shared.eof.store(true, Ordering::Relaxed);
                 // Stay alive so a seek after the end still works.
-                while !cancel.load(Ordering::Relaxed) && seek.lock().unwrap().is_none() {
+                while !cancel.load(Ordering::Relaxed)
+                    && seek.lock().unwrap().is_none()
+                    && !shared.rate_changed.load(Ordering::Acquire)
+                {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 continue;
@@ -325,7 +483,8 @@ fn decode_track(
         };
         let mut off = 0;
         while off < samples.len() {
-            if cancel.load(Ordering::Relaxed) || seek.lock().unwrap().is_some() {
+            // A seek or a new speaker rate: the rest of this packet is not wanted any more.
+            if cancel.load(Ordering::Relaxed) || seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) {
                 break;
             }
             let pushed = producer.lock().unwrap().push_slice(&samples[off..]);
@@ -404,6 +563,13 @@ impl AudioBackend for NativePlayer {
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
             *t.seek.lock().unwrap() = Some(seconds);
+            // Not at the end any more from now on: the app must not see "finished" (and move to the next
+            // song) in the moment before the decoder gets to the seek. Not after a failed load, though: no
+            // decoder is left to finish it again, so playback would stick silent.
+            if self.shared.error.lock().unwrap().is_none() {
+                self.shared.finished.store(false, Ordering::Relaxed);
+                self.shared.eof.store(false, Ordering::Relaxed);
+            }
         }
     }
     fn set_volume(&mut self, volume: f32) {
@@ -425,6 +591,19 @@ impl AudioBackend for NativePlayer {
     fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
     }
+    fn output_devices(&self) -> Vec<String> {
+        device_names(&cpal::default_host())
+    }
+    fn output_device(&self) -> Option<String> {
+        self.speakers.want.lock().unwrap().clone()
+    }
+    fn set_output_device(&mut self, name: Option<String>) {
+        *self.speakers.want.lock().unwrap() = name;
+        self.speakers.reopen.store(true, Ordering::Relaxed);
+        if let Some(t) = &self.out_thread {
+            t.unpark();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -437,7 +616,13 @@ mod tests {
         // No output stream here, so nothing ever acknowledges a flush. The UI thread calls
         // `load` on every track change; it must not wait for the audio callback.
         let (producer, _consumer) = HeapRb::<f32>::new(64).split();
-        let mut p = NativePlayer { shared: Arc::new(Shared::new(44_100)), producer: Arc::new(Mutex::new(producer)), current: None };
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
         for _ in 0..3 {
             let t = Instant::now();
             p.load("http://127.0.0.1:9/never");
@@ -451,6 +636,96 @@ mod tests {
         p.shared.played.store(44_100 * 90, Ordering::Relaxed);
         p.load("http://127.0.0.1:9/never");
         assert_eq!(p.position(), 0.0);
+    }
+
+    /// At the end of a song the app checks "finished" 20 times a second; a seek back must clear it at once,
+    /// or the app moves on to the next song before the decoder gets to the seek.
+    #[test]
+    fn a_seek_is_not_finished_any_more() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        p.load("http://127.0.0.1:9/never");
+        // A song that failed to load (what the decoder's `fail` leaves): its "finished" is what moves the
+        // queue on, and no decoder is left to set it again, so a seek must not clear it. (The decoder here is
+        // still retrying the dead address for many seconds, so it doesn't touch these meanwhile.)
+        *p.shared.error.lock().unwrap() = Some("can't read the stream".into());
+        p.shared.finished.store(true, Ordering::Relaxed);
+        p.seek(30.0);
+        assert!(p.is_finished(), "a seek after a failed load would leave playback stuck");
+        // A song that plays: a seek back clears it at once.
+        *p.shared.error.lock().unwrap() = None;
+        p.shared.eof.store(true, Ordering::Relaxed);
+        p.seek(30.0);
+        assert!(!p.is_finished());
+    }
+
+    #[test]
+    fn picked_speaker_while_connected_else_the_system_default() {
+        let have = vec!["MacBook Pro Speakers".to_owned(), "AirPods".to_owned()];
+        let default = Some("MacBook Pro Speakers");
+        assert_eq!(pick_device(Some("AirPods"), &have, default).as_deref(), Some("AirPods"));
+        assert_eq!(pick_device(None, &have, default).as_deref(), Some("MacBook Pro Speakers"));
+        // The AirPods went back in their case: play on the default, keep the pick for when they return.
+        assert_eq!(pick_device(Some("AirPods"), &have[..1], default).as_deref(), Some("MacBook Pro Speakers"));
+        assert_eq!(pick_device(None, &[], None), None);
+    }
+
+    /// A USB DAC is unplugged on a Mac with no other output: its error asks for a reopen, but there is
+    /// nothing to open. The request must survive until the DAC comes back, and then reopen on it.
+    #[test]
+    fn a_lost_speaker_is_reopened_when_it_comes_back() {
+        let sp = Speakers { want: Mutex::new(Some("DAC".into())), open: Mutex::new(Some("DAC".into())), reopen: AtomicBool::new(true) };
+        let mut stream = Some("dead stream");
+        let mut opened = 0;
+        // Gone, and no system default either.
+        assert!(!speaker_check(&sp, &[], None, &mut stream, |_| Some(()), |_| unreachable!()));
+        // Listed for a moment but not openable yet.
+        let have = vec!["DAC".to_owned()];
+        assert!(!speaker_check(&sp, &have, None, &mut stream, |_| None::<()>, |_| unreachable!()));
+        assert!(sp.reopen.load(Ordering::Relaxed), "the reopen request was dropped");
+        // Back.
+        assert!(speaker_check(&sp, &have, None, &mut stream, |_| Some(()), |_| {
+            opened += 1;
+            Ok("new stream")
+        }));
+        assert_eq!((stream, opened), (Some("new stream"), 1));
+        assert!(!sp.reopen.load(Ordering::Relaxed));
+        // Nothing changed since: no reopen.
+        assert!(!speaker_check(&sp, &have, None, &mut stream, |_| Some(()), |_| unreachable!()));
+    }
+
+    #[test]
+    fn a_failed_open_keeps_asking() {
+        let sp = Speakers { want: Mutex::new(None), open: Mutex::new(Some("Speakers".into())), reopen: AtomicBool::new(true) };
+        let mut stream = Some(1);
+        assert!(!speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Err::<i32, _>("busy".into())));
+        assert_eq!(stream, None);
+        assert!(sp.reopen.load(Ordering::Relaxed));
+        assert!(speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Ok(2)));
+        assert_eq!(stream, Some(2));
+    }
+
+    #[test]
+    fn picking_a_speaker_asks_the_output_thread_to_reopen() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        p.set_output_device(Some("AirPods".into()));
+        assert_eq!(p.output_device().as_deref(), Some("AirPods"));
+        assert!(p.speakers.reopen.load(Ordering::Relaxed));
+        p.set_output_device(None);
+        assert_eq!(p.output_device(), None);
     }
 
     #[test]

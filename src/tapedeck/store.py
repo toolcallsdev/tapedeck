@@ -168,6 +168,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "account" not in cols:
             self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+        if "duration" not in cols:  # song length in seconds, for the recap's minutes; older events stay NULL
+            self.db.execute("ALTER TABLE events ADD COLUMN duration REAL")
         if "imported" not in cols:  # a like brought over from another service: taste, but not listening history
             self.db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
@@ -535,11 +537,14 @@ class Store:
             raise ValueError("event needs a video_id")
         arts = track.get("artists") or []
         artist = ", ".join(arts) if isinstance(arts, list) else str(arts)
-        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        duration = track.get("duration")
+        ok = isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration < 86400
+        duration = float(duration) if ok else None  # a JSON true is not a length
+        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
+                        " duration) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),
                          track.get("album"), track.get("album_id"), track.get("artist_id"), track.get("cover"), event,
-                         self.account))
+                         self.account, duration))
         self.db.commit()
 
     def history(self, n: int) -> list[dict]:

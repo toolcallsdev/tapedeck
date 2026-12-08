@@ -407,9 +407,17 @@ pub fn install_runtime(bundle_resources: &Path, p: &Paths, arch: &str) -> Result
 
 /// Runs `tapedeck token --init` with the runtime: adds missing tokens to the env file, never prints them.
 /// Skips spawning Python when the env file already has an owner token.
+/// Both tokens set, at least 16 characters, and different: what `tapedeck serve` needs to start.
+fn tokens_complete(env_text: &str) -> bool {
+    match (owner_token(env_text), env_value(env_text, "TAPEDECK_AGENT_TOKEN")) {
+        (Some(o), Some(a)) => o.len() >= 16 && a.len() >= 16 && o != a,
+        _ => false,
+    }
+}
+
 pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
     if let Ok(text) = fs::read_to_string(&p.env)
-        && owner_token(&text).is_some()
+        && tokens_complete(&text)
     {
         return Ok(());
     }
@@ -1054,6 +1062,15 @@ mod tests {
         assert_eq!(intel_note(Some(arm), "aarch64"), None);
         assert_eq!(intel_note(None, "aarch64"), None);
         assert!(INTEL_NOTE.contains("48.0.1") && INTEL_NOTE.contains("known security advisories"));
+    }
+
+    #[test]
+    fn warm_start_needs_both_tokens_valid() {
+        let both = "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=agent-token-12345678\n";
+        assert!(tokens_complete(both));
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n"), "no agent token: run token --init");
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=short\n"));
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=same-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=same-token-abcdefgh\n"));
     }
 
     #[test]

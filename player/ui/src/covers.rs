@@ -200,7 +200,9 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    // Only an image that decodes is kept: a captive portal's HTML page must not become the cover forever.
     if let Some(p) = cache_path
+        && decode_rgba(&bytes).is_ok()
         && let Some(dir) = p.parent()
         && std::fs::create_dir_all(dir).is_ok()
     {

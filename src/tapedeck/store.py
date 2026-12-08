@@ -86,15 +86,13 @@ def verify_password(password: str, stored: str) -> bool:
     return secrets.compare_digest(dk.hex(), want)
 
 
-_DUMMY_HASH_VAL: str | None = None
+# A fixed, valid scrypt hash (of "timing-equaliser", same parameters as hash_password): unknown usernames cost one
+# scrypt like real ones from the very first login, and importing tapedeck.store costs nothing.
+_DUMMY_HASH = "scrypt$16384$8$1$d9afe4476f40da1898328ce397f5b768$fe22d1f54e16a0ce21ea67a24df0189f8ac68ae0ced8ea1a2a42c080921b1877"
 
 
 def _dummy_hash() -> str:
-    """Lazy-computed so importing tapedeck.store doesn't pay 16 MiB scrypt at startup."""
-    global _DUMMY_HASH_VAL
-    if _DUMMY_HASH_VAL is None:
-        _DUMMY_HASH_VAL = hash_password("timing-equaliser")
-    return _DUMMY_HASH_VAL
+    return _DUMMY_HASH
 
 
 class Store:

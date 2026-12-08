@@ -2630,9 +2630,16 @@ impl App {
             _ => None,
         });
         let mut subs = vec![keys];
-        // Poll audio only while actively playing (10 Hz on Now Playing for synced lyrics, 4 Hz elsewhere).
-        if self.queue.current().is_some() && self.audio.is_playing() {
-            let ms = if self.route == Route::NowPlaying { 100 } else { 250 };
+        // Poll audio while a song is queued: 10 Hz on Now Playing (synced lyrics), 4 Hz elsewhere, 1 Hz while
+        // paused so a load error, a missing audio device or a seek while paused still shows.
+        if self.queue.current().is_some() {
+            let ms = if !self.audio.is_playing() {
+                1000
+            } else if self.route == Route::NowPlaying {
+                100
+            } else {
+                250
+            };
             subs.push(iced::time::every(Duration::from_millis(ms)).map(Message::Tick));
         }
         if self.animating() {

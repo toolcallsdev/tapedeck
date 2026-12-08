@@ -43,20 +43,26 @@ async function api(path, opts = {}) {
   return data;
 }
 const SWR = new Map();
+// Cached answers belong to the session that fetched them: a feed fetched by one person and landing after they signed
+// out (or a feed left from before) must never show to the next person on this browser.
+const who = () => { let h = 0; for (const c of TOKEN) h = (h * 31 + c.charCodeAt(0)) | 0; return String(h); };
 function swrRead(key, persist = false) {
-  if (SWR.has(key)) return SWR.get(key);
+  if (SWR.has(key)) { const e = SWR.get(key); return e && e.who === who() ? e.val : null; }
   if (persist) {
     try {
       const raw = localStorage.getItem(`tapedeck.swr.${key}`);
-      if (raw) { const val = JSON.parse(raw); SWR.set(key, val); return val; }
+      if (raw) {
+        const e = JSON.parse(raw);  // { who, val }; an untagged entry from an older version never matches
+        if (e && e.who === who()) { SWR.set(key, e); return e.val; }
+      }
     } catch { /* ignore */ }
   }
   return null;
 }
 function swrWrite(key, val, persist = false) {
-  SWR.set(key, val);
+  SWR.set(key, { who: who(), val });
   if (persist) {
-    try { localStorage.setItem(`tapedeck.swr.${key}`, JSON.stringify(val)); } catch { /* quota */ }
+    try { localStorage.setItem(`tapedeck.swr.${key}`, JSON.stringify({ who: who(), val })); } catch { /* quota */ }
   }
 }
 const cover = (t, s = 300) => (t && t.cover ? `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}` : "");
@@ -85,6 +91,7 @@ function signOut() {
   localStorage.removeItem("tapedeck.token");
   localStorage.removeItem("tapedeck.swr.feed");
   SWR.clear();
+  if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   $("#app").hidden = true;
   $("#login").hidden = false;
@@ -293,8 +300,10 @@ function markPlaying() {
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
 }
 
-audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(false, true); });
-audio.addEventListener("waiting", () => { if (current()) setPlayIcon(false, true); });
+audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(!audio.paused, true); });
+audio.addEventListener("waiting", () => { if (current()) setPlayIcon(!audio.paused, true); });  // still playing: Pause stays
+audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
+audio.addEventListener("loadeddata", () => { if (audio.paused) setPlayIcon(false, false); });
 audio.addEventListener("canplay", () => { if (!audio.paused) setPlayIcon(true, false); });
 audio.addEventListener("playing", () => {
   setPlayIcon(true, false);
@@ -598,8 +607,9 @@ async function vDiscover(refresh = false) {
   if (cached) draw(cached);
   else view.replaceChildren(page("Discover", btn), ...loadingShelves());
   try {
+    const asked = TOKEN;
     const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
-    swrWrite("feed", feed, true);
+    if (TOKEN === asked) swrWrite("feed", feed, true);  // not after a sign-out or a new sign-in
     if (live()) draw(feed);
   } catch (err) { if (live() && !cached) view.replaceChildren(page("Discover", btn), failed(err, () => vDiscover(true))); }
 }
@@ -795,6 +805,7 @@ phoneQuery.addEventListener("change", () => {
   document.body.classList.toggle("phone", PHONE());
   closeMenu();
   renderNow();  // the side that was hidden skipped its updates while the other one showed
+  audio.dispatchEvent(new Event("timeupdate"));  // times and seek too, even while paused
   if (PHONE()) pNow();
   if (!$("#app").hidden) route();
 });
@@ -875,8 +886,9 @@ async function pDiscover(refresh = false) {
   if (cached) draw(cached);
   else view.replaceChildren(head, pSkeleton());
   try {
+    const asked = TOKEN;
     const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
-    swrWrite("feed", feed, true);
+    if (TOKEN === asked) swrWrite("feed", feed, true);  // not after a sign-out or a new sign-in
     if (live()) draw(feed);
   } catch (err) { if (live() && !cached) view.replaceChildren(head, pFailed("Could not load Discover", err, () => pDiscover(true))); }
 }
@@ -978,7 +990,7 @@ function pOpenNow() {
   if (P.i < 0 || !pnp.hidden) return;
   closeMenu();
   const t = current();
-  if (t && t.cover) $("#pnp-cover").src = cover(t, 700);
+  if (t && t.cover) $("#pnp-cover").src = cover(t, 700); else $("#pnp-cover").removeAttribute("src");
   $("#app").inert = true;
   slideUp(pnp);
   pProgress(audio.currentTime || 0, audio.duration || 0);
@@ -998,7 +1010,7 @@ function pOpenSheet(tab) {
   if (P.i < 0) return;
   if (tab === "lyrics" && LY.data === false) tab = "queue";
   const t = current();
-  if (t && t.cover) $("#ps-cover").src = cover(t, 120);
+  if (t && t.cover) $("#ps-cover").src = cover(t, 120); else $("#ps-cover").removeAttribute("src");
   pTab = tab;
   if (psheet.hidden) slideUp(psheet);
   pProgress(audio.currentTime || 0, audio.duration || 0);

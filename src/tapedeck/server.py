@@ -7,8 +7,8 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import contextlib
 import hashlib
-import http.cookiejar
 import hmac
+import http.cookiejar
 import json
 import logging
 import os
@@ -473,7 +473,29 @@ def _cover_disk_write(u: str, data: bytes) -> None:
         tmp.write_bytes(data)
         tmp.replace(p)
     except OSError:
-        pass
+        return
+    global _cover_disk_writes
+    _cover_disk_writes += 1
+    if _cover_disk_writes % 50 == 0:
+        _cover_disk_prune(p.parent)
+
+
+COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
+_cover_disk_writes = 0
+
+
+def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
+    """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
+    try:
+        files = sorted((f for f in d.iterdir() if f.is_file()), key=lambda f: f.stat().st_mtime)
+    except OSError:
+        return 0
+    gone = 0
+    for f in files[: max(0, len(files) - keep)]:
+        with contextlib.suppress(OSError):
+            f.unlink()
+            gone += 1
+    return gone
 
 
 def r_cover(request):

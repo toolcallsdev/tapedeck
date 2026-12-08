@@ -11,6 +11,14 @@ use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
 
 const TITLE: &str = "Welcome to Tapedeck";
+/// Written once the owner has a username and password; the warm fast path needs it, so quitting on
+/// "Create your account" asks again on the next launch.
+pub(crate) const ACCOUNT_OK: &str = "account-ok";
+
+fn mark_account_ok(p: &local::Paths) {
+    let _ = std::fs::create_dir_all(&p.support);
+    let _ = std::fs::write(p.support.join(ACCOUNT_OK), b"");
+}
 const LOCAL: &str = "Use this Mac";
 const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
 const CHANGE_FOLDER: &str = "Change Folder…";
@@ -384,7 +392,9 @@ impl Setup {
         }
         let task = match mode {
             // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
-            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) => Task::none(),
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) && s.p.support.join(ACCOUNT_OK).exists() => {
+                Task::none()
+            }
             Some(Mode::Local) => s.run(),
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
@@ -507,6 +517,7 @@ impl Setup {
                 self.upgrade_failed = prep.upgrade_failed;
                 if prep.reused {
                     // F4: a hand-made server set up from the command line; its owner manages logins there.
+                    mark_account_ok(&self.p);
                     return self.finish(app);
                 }
                 let p = self.p.clone();
@@ -514,6 +525,7 @@ impl Setup {
                     .map(|r| Msg::LoginChecked(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::LoginChecked(Ok(Some(user))) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 self.finish(app)
             }
@@ -556,6 +568,7 @@ impl Setup {
                     .map(|r| Msg::AccountSaved(r.unwrap_or_else(|| Err("Tapedeck couldn't save the account".into()))))
             }
             Msg::AccountSaved(Ok(user)) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 // An install from before accounts gets the ready card (phone address and login) and the tour too.
                 self.first_run = true;
@@ -725,7 +738,9 @@ fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
         std::thread::spawn(move || {
             let mut tx = tx;
             while let Ok(ev) = muda::MenuEvent::receiver().recv() {
-                if tx.try_send(ev.id).is_err() {
+                if let Err(e) = tx.try_send(ev.id)
+                    && e.is_disconnected()
+                {
                     break;
                 }
             }

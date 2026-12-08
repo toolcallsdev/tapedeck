@@ -1,6 +1,8 @@
-// TapeDeck Service Worker: Stale-While-Revalidate for the app shell, bounded Cache-First for covers.
-const SHELL_CACHE = "tapedeck-shell-v1";
-const COVER_CACHE = "tapedeck-covers-v1";
+// TapeDeck Service Worker: network-first app shell (cache when offline or slow), bounded cache-first covers.
+// v2: v1 served a stale shell after updates and kept covers under URLs that held the session token.
+const SHELL_CACHE = "tapedeck-shell-v2";
+const COVER_CACHE = "tapedeck-covers-v2";
+const SHELL_WAIT_MS = 2500;
 const COVER_MAX = 150;
 const SHELL_ASSETS = [
   "/",
@@ -50,13 +52,17 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/api/stream/") || url.pathname.startsWith("/mcp")) return;
 
   if (url.pathname === "/api/cover") {
+    // Cached under the URL without the session token: no token at rest in Cache Storage, and a new sign-in still hits.
+    const keyUrl = new URL(url);
+    keyUrl.searchParams.delete("t");
+    const key = keyUrl.toString();
     event.respondWith(
       caches.open(COVER_CACHE).then(async (cache) => {
-        const hit = await cache.match(req);
+        const hit = await cache.match(key);
         if (hit) return hit;
         const resp = await fetch(req);
         if (resp.ok) {
-          cache.put(req, resp.clone()).then(() => trimCoverCache(cache)).catch(() => {});
+          event.waitUntil(cache.put(key, resp.clone()).then(() => trimCoverCache(cache)).catch(() => {}));
         }
         return resp;
       })
@@ -66,15 +72,21 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith("/api/")) return;
 
-  // App shell: Stale-While-Revalidate for instant cold/warm PWA launch.
-  event.respondWith(
-    caches.open(SHELL_CACHE).then(async (cache) => {
-      const hit = await cache.match(req);
-      const net = fetch(req).then((resp) => {
-        if (resp.ok) cache.put(req, resp.clone()).catch(() => {});
-        return resp;
-      }).catch(() => hit);
-      return hit || net;
-    })
-  );
+  // App shell: the network first, so an update reaches everyone at once and index.html never pairs with an old
+  // app.js. If the server is slow (bad Wi-Fi) or unreachable, the cached copy answers after SHELL_WAIT_MS.
+  let saved = Promise.resolve();
+  const net = fetch(req).then((resp) => {
+    if (resp.ok) saved = caches.open(SHELL_CACHE).then((c) => c.put(req, resp.clone())).catch(() => {});
+    return resp;
+  });
+  event.waitUntil(net.then(() => saved, () => {}));
+  event.respondWith((async () => {
+    const slow = new Promise((resolve) => setTimeout(resolve, SHELL_WAIT_MS, null));
+    try {
+      const first = await Promise.race([net, slow]);
+      if (first) return first;
+    } catch { /* offline: use the cache */ }
+    const hit = await caches.match(req, { cacheName: SHELL_CACHE });
+    return hit || net;
+  })());
 });

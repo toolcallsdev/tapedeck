@@ -28,3 +28,19 @@ def test_app_js_and_css_revalidate_so_an_update_reaches_everyone(deck_env):
             r = c.get(path)
             assert r.status_code == 200
             assert r.headers["cache-control"] == "no-cache", path
+
+
+def test_cover_disk_cache_keeps_only_the_newest(tmp_path):
+    import os
+    for i in range(10):
+        f = tmp_path / f"c{i}"
+        f.write_bytes(b"x")
+        os.utime(f, (1000 + i, 1000 + i))
+    assert server._cover_disk_prune(tmp_path, keep=4) == 6
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["c6", "c7", "c8", "c9"]
+
+
+def test_the_fixed_decoy_hash_is_a_real_hash_that_matches_nothing_else():
+    from tapedeck import store
+    assert store.verify_password("timing-equaliser", store._dummy_hash())
+    assert not store.verify_password("anything-else", store._dummy_hash())

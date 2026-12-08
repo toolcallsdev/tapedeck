@@ -44,6 +44,9 @@
 //!   TAPEDECK_SETUP=keep-on          show setup's "Keep my music on" card
 //!   TAPEDECK_PANEL=power            open the "Keep My Music On…" panel
 //!   TAPEDECK_POWER=desktop|laptop|battery   use this power source instead of `pmset -g ps` (the panel's steps)
+//!   TAPEDECK_UPDATE_URL=<url>       macOS: read the update manifest here (allows loopback, checks on every launch)
+//!   TAPEDECK_UPDATE_APP=<path.app>  macOS: update this bundle instead of the running one (update.rs)
+//!   TAPEDECK_UPDATE_AUTO=1          macOS: press Install as soon as an update shows, quit after the outcome
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -221,10 +224,18 @@ mod local;
 mod menu;
 mod nowplaying;
 mod setup;
+/// The self-updater replaces a Mac app bundle (hdiutil, codesign, renamex_np); elsewhere it is a stand-in that
+/// never checks or shows anything.
+#[cfg(target_os = "macos")]
+mod update;
+#[cfg(not(target_os = "macos"))]
+#[path = "update_off.rs"]
+mod update;
 
 struct Desktop {
     app: App,
     setup: setup::Setup,
+    updater: update::Updater,
     shot: Option<String>,
     play_shelf: Option<(String, usize)>,
     queue_shelf: Option<(String, usize)>,
@@ -248,6 +259,7 @@ enum Msg {
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
+    Update(update::Msg),
     Capture,
     Captured(window::Screenshot),
     StartBench,
@@ -449,10 +461,12 @@ fn boot() -> (Desktop, Task<Msg>) {
             _ => {}
         }
     }
+    let (updater, update_task) = update::Updater::boot(quiet_mode());
+    tasks.push(update_task.map(Msg::Update));
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     (
-        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, np, awaiting_first_frame },
+        Desktop { app, setup, updater, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, np, awaiting_first_frame },
         Task::batch(tasks),
     )
 }
@@ -486,6 +500,7 @@ fn now_playing(d: &mut Desktop) -> Task<Msg> {
 
 fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
         Msg::Remote(r) => {
             use nowplaying::Remote as R;
             let playing = d.app.audio_playing();
@@ -507,6 +522,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::Update(m) => d.updater.update(m).map(Msg::Update),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
@@ -641,13 +657,18 @@ fn window_size() -> (f32, f32) {
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
-    setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup)
+    let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
+    match d.updater.view().filter(|_| !d.setup.busy()) {
+        Some(banner) => iced::widget::stack![frame, banner.map(Msg::Update)].into(),
+        None => frame,
+    }
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
     let mut subs = vec![
         d.app.subscription().map(Msg::App),
         d.setup.subscription().map(Msg::Setup),
+        d.updater.subscription().map(Msg::Update),
         nowplaying::commands().map(Msg::Remote),
     ];
     if d.awaiting_first_frame {

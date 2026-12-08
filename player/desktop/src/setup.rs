@@ -172,6 +172,8 @@ pub enum Msg {
     /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
     SleepChanged,
     Removed(Result<(), String>),
+    /// "Check for Updates…" was clicked; `main.rs` hands it to the updater.
+    CheckUpdates,
     /// Listen anywhere: open the guide or the connection check.
     AnywhereOpen(View),
     AnywhereClose,
@@ -334,7 +336,7 @@ pub struct Setup {
 }
 
 /// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
-fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
+pub(crate) fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
     Task::perform(
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -537,12 +539,14 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
 }
 
 /// True when the local runtime needs no unpack/upgrade (dev build with no bundled runtime, or stamps match).
-fn runtime_up_to_date(p: &Paths) -> bool {
+/// `res`: the running bundle's `Contents/Resources` (`bundle_resources`). After a self-update it is the new app's,
+/// so a new runtime build fails this check and setup unpacks it.
+fn runtime_up_to_date(p: &Paths, res: Option<&Path>) -> bool {
     let installed = std::fs::read_to_string(local::runtime_dir(p).join("RUNTIME.json")).ok();
-    let Some(res) = bundle_resources() else {
+    let Some(res) = res else {
         return installed.is_some();
     };
-    let Some((_, meta)) = local::runtime_files(&res, std::env::consts::ARCH) else {
+    let Some((_, meta)) = local::runtime_files(res, std::env::consts::ARCH) else {
         return false;
     };
     let Ok(bundled) = std::fs::read_to_string(meta) else {
@@ -615,7 +619,7 @@ impl Setup {
         s.keep_on = if cfg!(target_os = "macos") { awake::read_choice(&s.p.support) } else { Some(false) };
         let task = match mode {
             // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
-            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) && s.p.support.join(ACCOUNT_OK).exists() => {
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p, s.res.as_deref()) && s.p.support.join(ACCOUNT_OK).exists() => {
                 Task::none()
             }
             Some(Mode::Local) => s.run(),
@@ -1126,6 +1130,7 @@ impl Setup {
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
+            Msg::CheckUpdates => Task::none(),
             Msg::AnywhereOpen(v) => {
                 self.anywhere.view = Some(v);
                 self.anywhere.error = None;
@@ -1285,9 +1290,15 @@ impl Setup {
             .map(|o| Msg::AnywhereDone(o.unwrap_or(Outcome::Failed(INTERNAL.into()))))
     }
 
+    /// A setup screen covers the window (first run, unpacking, account).
+    pub fn busy(&self) -> bool {
+        !matches!(self.stage, Stage::Off)
+    }
+
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
+            menu::Action::CheckUpdates => Task::done(Msg::CheckUpdates),
             // Not over first-run setup or an error screen: it would open hidden and pop up later.
             menu::Action::Anywhere if (local || self.dev) && matches!(self.stage, Stage::Off) && self.fault.is_none() => {
                 Task::done(Msg::AnywhereOpen(View::Guide))
@@ -2032,6 +2043,12 @@ mod tests {
     /// shell script.
     #[cfg(unix)]
     fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
+        fake_bundle_build(name, "t1")
+    }
+
+    /// `fake_bundle` whose runtime has build `build`.
+    #[cfg(unix)]
+    fn fake_bundle_build(name: &str, build: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
         let (home, res, src) = (base.join("home"), base.join("Resources"), base.join("runtime"));
@@ -2041,7 +2058,8 @@ mod tests {
         let py = src.join("bin/python3");
         std::fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
+        let json = format!(r#"{{"version":"0.1.0","build":"{build}","arch":"test"}}"#);
+        let json = json.as_str();
         std::fs::write(src.join("RUNTIME.json"), json).unwrap();
         let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
         let flags = if local::Os::CURRENT == local::Os::Mac { "-cJf" } else { "-czf" };
@@ -2081,6 +2099,28 @@ mod tests {
         assert!(s.unpack.is_none(), "remote mode");
         let (s, _) = Setup::boot_at(home, None, false, false);
         assert!(s.unpack.is_none(), "no bundle (cargo run)");
+    }
+
+    /// After a self-update the relaunched app reads the runtime from its own (new) bundle: a new build unpacks on
+    /// launch, the same build doesn't. Only `boot_at` runs; its tasks (the service, the server) are never driven.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_updated_app_unpacks_its_new_runtime_on_launch() {
+        let (home, old_res) = fake_bundle_build("update-old", "t1");
+        let p = local::paths(&home);
+        // The runtime the old app installed (written by hand: activate_runtime would talk to launchd).
+        std::fs::create_dir_all(local::runtime_dir(&p)).unwrap();
+        let meta = local::runtime_files(&old_res, std::env::consts::ARCH).unwrap().1;
+        std::fs::copy(meta, local::runtime_dir(&p).join("RUNTIME.json")).unwrap();
+        local::write_mode(&p, Mode::Local).unwrap();
+        // A warm launch: signed in, account set up. The fast path skips setup only while the runtime matches.
+        std::fs::write(p.support.join(ACCOUNT_OK), "").unwrap();
+        let (s, _) = Setup::boot_at(home.clone(), Some(old_res), false, true);
+        assert!(s.unpack.is_none() && matches!(s.stage, Stage::Off), "same build: the warm fast path, nothing to unpack");
+        let (_, new_res) = fake_bundle_build("update-new", "t2");
+        let (s, _) = Setup::boot_at(home, Some(new_res), false, true);
+        let staged = s.unpack.expect("the new bundle's runtime unpacks on the first launch after the update").wait().unwrap();
+        assert!(staged.build.starts_with("t2-"), "{}", staged.build);
     }
 
     /// A person who quit on the first screen gets the finished unpack back instead of a second tar.

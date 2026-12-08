@@ -530,7 +530,7 @@ pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
 }
 
 #[cfg(target_os = "macos")]
-fn strip_quarantine(path: &Path) {
+pub fn strip_quarantine(path: &Path) {
     use std::ffi::CString;
     // `/usr/bin/tar` copies the archive's quarantine onto every file and the target folder (U0, 2026-12-03).
     if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
@@ -549,7 +549,7 @@ fn strip_quarantine(path: &Path) {
 
 /// Only macOS marks downloaded files with a quarantine attribute.
 #[cfg(not(target_os = "macos"))]
-fn strip_quarantine(_: &Path) {}
+pub fn strip_quarantine(_: &Path) {}
 
 #[cfg(not(target_os = "macos"))]
 fn has_quarantine(_: &Path) -> bool {
@@ -638,7 +638,7 @@ fn no_window(c: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
 
-fn to_trash(path: &Path) -> Result<(), LocalError> {
+pub fn to_trash(path: &Path) -> Result<(), LocalError> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }

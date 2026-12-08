@@ -28,6 +28,9 @@ pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
 pub const POWER_ITEM: &str = "Keep My Music On…";
+/// macOS only: the self-updater (update.rs) replaces a Mac app bundle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const UPDATES_ITEM: &str = "Check for Updates…";
 pub const POWER_REMOTE: &str = "Your music plays from your other computer, so this Mac can sleep. Keep that computer awake instead.";
 
 /// What the server is doing, as the menu's first row says it.
@@ -73,6 +76,7 @@ pub fn status_line(s: Status) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub enum Action {
+    CheckUpdates,
     Anywhere,
     ShowLog,
     Restart,
@@ -94,6 +98,8 @@ pub struct Bar {
     anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
+    /// "Check for Updates…": macOS only.
+    updates: Option<MenuItem>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -110,6 +116,7 @@ impl Bar {
                 ..Default::default()
             }),
         );
+        let updates = MenuItem::new(UPDATES_ITEM, true, None);
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
         let status = MenuItem::new("Starting the server…", false, None);
         let power = MenuItem::new(POWER_ITEM, true, None);
@@ -122,6 +129,7 @@ impl Bar {
             true,
             &[
                 &about,
+                &updates,
                 &PredefinedMenuItem::separator(),
                 &status,
                 &lan,
@@ -144,11 +152,12 @@ impl Bar {
         let menu = Menu::new();
         let intel = intel.then(|| MenuItem::new(INTEL_ITEM, true, None));
         if let Some(item) = &intel {
-            app.insert(item, 2).map_err(|e| eprintln!("menu: {e}")).ok()?;
+            // After About, Check for Updates… and the separator.
+            app.insert(item, 3).map_err(|e| eprintln!("menu: {e}")).ok()?;
         }
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel })
+        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel, updates: Some(updates) })
     }
 
     /// Windows: one "Tapedeck" menu in the window's menu bar with the server items and About. (Hide, Show All and
@@ -181,7 +190,7 @@ impl Bar {
         // "Keep my music on" holds a macOS power assertion: its status row and item are macOS-only too.
         let status = MenuItem::new("", false, None);
         let power = MenuItem::new(POWER_ITEM, false, None);
-        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None })
+        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None, updates: None })
     }
 
     /// Windows: show the menu in the window `hwnd` (from `iced::window::run`). Call on the window's thread.
@@ -209,7 +218,9 @@ impl Bar {
     }
 
     pub fn match_id(&self, id: &muda::MenuId) -> Option<Action> {
-        if *id == *self.anywhere.id() {
+        if self.updates.as_ref().is_some_and(|u| *id == *u.id()) {
+            Some(Action::CheckUpdates)
+        } else if *id == *self.anywhere.id() {
             Some(Action::Anywhere)
         } else if *id == *self.log.id() {
             Some(Action::ShowLog)

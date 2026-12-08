@@ -11,6 +11,14 @@
 #   rustup target add x86_64-apple-darwin
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# Self-update (desktop/src/update.rs, RELEASING.md): the app compiles in tapedeck-update.pub. With the placeholder
+# key the app can never update itself, and TAPEDECK_TEST_UPDATE_PUBKEY would compile in update-e2e.sh's test key.
+[ -z "${TAPEDECK_TEST_UPDATE_PUBKEY:-}" ] || { echo "unset TAPEDECK_TEST_UPDATE_PUBKEY: it is for update-e2e.sh only" >&2; exit 2; }
+if grep -q PLACEHOLDER "$REPO/player/packaging/tapedeck-update.pub" && [ "${TAPEDECK_ALLOW_NO_UPDATE_KEY:-}" != 1 ]; then
+  echo "player/packaging/tapedeck-update.pub is the placeholder: do the one-time key setup in RELEASING.md," >&2
+  echo "or set TAPEDECK_ALLOW_NO_UPDATE_KEY=1 to build an app that can't update itself" >&2
+  exit 2
+fi
 # Build root: everything the build downloads or writes lives here (default: under the git-ignored player/target).
 ROOT="${TAPEDECK_BUILD_ROOT:-$REPO/player/target/dmg-build}"
 ARCHES="arm64 x86_64"

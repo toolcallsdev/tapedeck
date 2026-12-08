@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 from ytmusicapi.exceptions import YTMusicError
 
-from . import config, importer, navidrome, outside, spotify, stream
+from . import bulk, config, exports, importer, navidrome, outside, spotify, stream
 from .genius import _song_key, build
 from .library import Log, download
 from .models import Track
@@ -166,18 +166,24 @@ SOURCE_WEIGHT = outside.SOURCE_WEIGHT
 AGREE_BONUS = 0.5  # per extra service that nominated the same song
 
 
-def resolve_outside(ytm, store, t: dict) -> dict | None:
-    """A Spotify/SoundCloud song -> its YouTube Music audio track (search is songs-only, so never a video).
-    Answers, misses included, are kept for a week: each song costs at most two searches a week."""
+def match_cached(ytm, store, t: dict) -> dict | None:
+    """A Spotify/SoundCloud/Apple song -> its YouTube Music audio track (search is songs-only, so never a video).
+    Answers, misses included, are kept for a week: each song costs at most two searches a week. A failed lookup
+    raises and is not cached."""
     k = f"spotify:{t['spotify_id']}" if t.get("spotify_id") else f"song:{_song_key(t)}"
-    try:
-        known, hit = store.xmatch_get(k)
-        if known:
-            return hit
-        found = ytm.match(Track.from_dict(t))
-        hit = found.to_dict() if found else None
-        store.xmatch_put(k, hit)
+    known, hit = store.xmatch_get(k)
+    if known:
         return hit
+    found = ytm.match(Track.from_dict(t))
+    hit = found.to_dict() if found else None
+    store.xmatch_put(k, hit)
+    return hit
+
+
+def resolve_outside(ytm, store, t: dict) -> dict | None:
+    """match_cached, but a failure is logged and reads as no match."""
+    try:
+        return match_cached(ytm, store, t)
     except Exception:  # not cached: a network blip or a locked database shouldn't break autoplay or the feed
         logger.exception("couldn't look up %r on YouTube Music", t.get("title"))
         return None
@@ -476,6 +482,40 @@ def wait_imports(timeout: float = 30) -> None:
         _imports.clear()
     for t in running:
         t.join(timeout)
+
+
+def _forget_feeds(account: str) -> None:
+    """Drop this account's built feeds (and the agent feed, for the owner) so the next one starts from scratch."""
+    keys = ("owner", "agent") if account == OWNER else (f"owner:{account}",)
+    for cache_key in keys:
+        with _spares_guard:
+            _spare_gen[cache_key] = _spare_gen.get(cache_key, 0) + 1
+            _spares.pop(cache_key, None)
+        _feeds.pop(cache_key, None)
+
+
+def _start_bulk(iid: int, account: str, ytm: YTM | None = None) -> None:
+    """Match import `iid` on a background thread (registered so tests and shutdown can wait for it)."""
+    def run():
+        bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached)
+        _forget_feeds(account)  # imported likes and artists show in the next feed
+
+    t = threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
+    with _imports_lock:
+        _imports.append(t)
+    t.start()
+
+
+def resume_imports() -> int:
+    """At start: carry on with every library import a stopped server left half done."""
+    try:
+        todo = Store.unfinished_imports()
+    except Exception:
+        logger.exception("couldn't look for unfinished imports")
+        return 0
+    for iid, account in todo:
+        _start_bulk(iid, account)
+    return len(todo)
 
 
 def _playlist_name(name) -> str:
@@ -880,6 +920,25 @@ class Deck:
         return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
                 "truncated": truncated}
 
+    def import_library(self, export: "exports.Export") -> dict:
+        """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
+        work list, and match it in the background. The client polls `library_import` for progress."""
+        self._owner_only("library imports")
+        if self.store.importing():
+            raise Conflict("An import is already running. Wait for it to finish, then try again.")
+        lib = exports.read(export)
+        playlists = [(p.key, _playlist_name(p.name), [t.to_dict() for t in p.songs]) for p in lib.playlists if p.songs]
+        likes = [t.to_dict() for t in lib.likes]
+        if not (playlists or likes or lib.artists):
+            raise ValueError("That export has no playlists, liked songs or artists Tapedeck can read")
+        iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
+        _start_bulk(iid, self.account, self.ytm)
+        return self.store.import_summary(iid)
+
+    def library_import(self) -> dict | None:
+        self._owner_only("library imports")
+        return self.store.import_summary()
+
     def likes(self) -> list[dict]:
         self._allowed("likes", "your likes")
         scores = self.store.track_scores()
@@ -908,12 +967,7 @@ class Deck:
         removed = self.store.delete_history(entry_id)
         if entry_id is not None and not removed:
             raise NotFound("no such history entry")
-        for cache_key in (self.key, "agent" if self.admin else None):  # rebuild from what's left
-            if cache_key:
-                with _spares_guard:
-                    _spare_gen[cache_key] = _spare_gen.get(cache_key, 0) + 1
-                    _spares.pop(cache_key, None)
-                _feeds.pop(cache_key, None)
+        _forget_feeds(self.account)  # rebuild from what's left
         return removed
 
     def autoplay(self, video_id: str, exclude=(), n: int = 10) -> list[dict]:

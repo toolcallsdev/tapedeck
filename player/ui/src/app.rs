@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
-    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, Job, Kind, Lyrics, Permission,
+    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, Job, Kind, Lyrics, Permission,
     Permissions, Playlist, PrivateRule, Queue, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
@@ -55,6 +55,8 @@ pub enum Route {
     Activity,
     Privacy,
     System,
+    /// "Bring your library": import an account export from Spotify, Apple Music or YouTube Music.
+    Import,
     Queue,
     NowPlaying,
 }
@@ -284,6 +286,17 @@ pub enum Message {
     /// Drop Likes rows whose fade-out has finished.
     LikesPrune,
     Ignore,
+    /// Bring your library: open the file-or-folder picker (the desktop shell handles it).
+    ImportChoose,
+    /// A chosen or dropped export to read and send.
+    ImportPath(std::path::PathBuf),
+    /// A file dropped on the window.
+    FileDropped(std::path::PathBuf),
+    ImportSent(Result<ImportJob, String>),
+    ImportLoaded(Result<Option<ImportJob>, String>),
+    ImportPoll(Instant),
+    /// Open a web page in the browser (the desktop shell handles it).
+    OpenLink(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -418,6 +431,10 @@ pub struct App {
     pub(crate) rules: Load<Vec<PrivateRule>>,
     /// Server status (`/api/status`): System, and the YouTube banner on Discover.
     pub(crate) status: Load<Status>,
+    /// Bring your library: the latest import (`None` before the first), and a line while a file is read and sent
+    /// or why it failed (`true` = an error).
+    pub(crate) import: Load<Option<ImportJob>>,
+    pub(crate) import_note: Option<(bool, String)>,
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
@@ -566,6 +583,8 @@ impl App {
             permissions: Load::Idle,
             rules: Load::Idle,
             status: Load::Idle,
+            import: Load::Idle,
+            import_note: None,
             checking: false,
             lyrics: None,
             lyric_line: (None, now),
@@ -632,6 +651,37 @@ impl App {
     pub(crate) fn youtube_blocked(&self) -> Option<String> {
         let y = self.status.ready()?.youtube.as_ref()?;
         (y.youtube == Some(false)).then(|| y.detail.clone().unwrap_or_default())
+    }
+
+    fn load_import(&self) -> Task<Message> {
+        let c = self.client.clone();
+        Task::perform(async move { c.library_import().await.map_err(err) }, Message::ImportLoaded)
+    }
+
+    /// An import is matching on the server: the Import page polls it.
+    pub(crate) fn import_running(&self) -> bool {
+        self.import.ready().and_then(|j| j.as_ref()).is_some_and(ImportJob::running)
+    }
+
+    /// Read a chosen export off the main thread (a zip can be hundreds of MB), then send it.
+    fn send_export(&mut self, path: std::path::PathBuf) -> Task<Message> {
+        if self.import_running() {
+            self.import_note = Some((true, "An import is already running. Wait for it to finish.".to_owned()));
+            return Task::none();
+        }
+        self.import_note = Some((false, "Reading your export…".to_owned()));
+        let c = self.client.clone();
+        Task::perform(
+            async move {
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(tapedeck_core::export::read(&path));
+                });
+                let upload = rx.await.map_err(|_| "Tapedeck stopped reading that file.".to_owned())??;
+                c.import_library(upload).await.map_err(err)
+            },
+            Message::ImportSent,
+        )
     }
 
     fn load_jobs(&self) -> Task<Message> {
@@ -1043,6 +1093,12 @@ impl App {
                     self.jobs = Load::Loading;
                 }
                 self.load_jobs()
+            }
+            Route::Import => {
+                if !matches!(self.import, Load::Ready(_)) {
+                    self.import = Load::Loading;
+                }
+                self.load_import()
             }
             Route::History => {
                 self.history_focus = None;
@@ -1696,6 +1752,34 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(e) => Task::batch([self.toast(format!("Rule not removed: {e}")), self.enter(Route::Privacy)]),
             },
+            Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
+            Message::ImportPath(p) => self.send_export(p),
+            Message::FileDropped(p) => {
+                // A drop anywhere is meant as an import: show the page and start.
+                let go = if self.route == Route::Import { Task::none() } else { self.go(Route::Import) };
+                Task::batch([go, self.send_export(p)])
+            }
+            Message::ImportSent(r) => match r {
+                Ok(job) => {
+                    self.import_note = None;
+                    self.import = Load::Ready(Some(job));
+                    Task::none()
+                }
+                Err(e) => {
+                    self.import_note = Some((true, e));
+                    Task::none()
+                }
+            },
+            Message::ImportLoaded(r) => {
+                match r {
+                    Ok(j) => self.import = Load::Ready(j),
+                    // A failed poll keeps what is on screen; the next tick tries again.
+                    Err(_) if matches!(self.import, Load::Ready(_)) => {}
+                    Err(e) => return self.failed_or_signed_out(e, |a, e| a.import = Load::Failed(e)),
+                }
+                Task::none()
+            }
+            Message::ImportPoll(_) => self.load_import(),
             Message::StatusLoaded(r) => match r {
                 Ok(s) => {
                     self.status = Load::Ready(s);
@@ -2613,9 +2697,13 @@ impl App {
             // A drag on the Queue page ends wherever the button comes up.
             Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
             Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
+            Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
             _ => None,
         });
         let mut subs = vec![keys];
+        if self.route == Route::Import && self.import_running() {
+            subs.push(iced::time::every(Duration::from_millis(th::IMPORT_POLL_MS)).map(Message::ImportPoll));
+        }
         // Poll audio 20x a second while something is queued; nothing ticks when idle.
         if self.queue.current().is_some() {
             subs.push(iced::time::every(Duration::from_millis(50)).map(Message::Tick));

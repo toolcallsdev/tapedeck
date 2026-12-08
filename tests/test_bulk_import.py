@@ -1,0 +1,271 @@
+"""Bringing a whole library over: Spotify, Apple Music and Google Takeout account exports."""
+import random
+import threading
+
+import pytest
+import requests
+from export_fixtures import (
+    apple_zip,
+    library_xml,
+    spotify_files,
+    spotify_zip,
+    takeout_files,
+    takeout_zip,
+)
+from starlette.testclient import TestClient
+
+from tapedeck import bulk, exports, genius, service
+from tapedeck.models import Track
+from tapedeck.server import create_app
+from tapedeck.store import Store
+
+OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
+H = {"Authorization": f"Bearer {OWNER}"}
+ZIP = {**H, "Content-Type": "application/zip"}
+
+
+def _vid(title: str) -> str:
+    return (title.replace(" ", "").lower() + "xxxxxxxxxxx")[:11]
+
+
+class CatalogYTM:
+    """YouTube Music for these tests: every song matches except "Nowhere Song"; one channel is an artist."""
+
+    def __init__(self):
+        self.fail = 0  # this many lookups raise a network error first
+
+    def _maybe_fail(self):
+        if self.fail:
+            self.fail -= 1
+            raise requests.ConnectionError("offline")
+
+    def match(self, want: Track):
+        self._maybe_fail()
+        if want.title == "Nowhere Song":
+            return None
+        return Track(title=want.title, artists=want.artists, album=want.album, video_id=_vid(want.title),
+                     artist_id="UC" + _vid(want.artist))
+
+    def song(self, video_id):
+        self._maybe_fail()
+        if video_id == "ccccccccccc":
+            raise LookupError("YouTube Music has no track with id ccccccccccc (KeyError)")
+        return Track(title=f"Song {video_id[:3]}", artists=["Someone"], video_id=video_id)
+
+    def artist(self, channel_id):
+        self._maybe_fail()
+        if channel_id == "UCartist00000000000000001":
+            return {"name": "The Artist", "radioId": "RDEMx", "songs": {"results": []}}
+        raise KeyError("header")  # what ytmusicapi does on a channel that isn't an artist
+
+    def search_artists(self, name, limit=10):
+        self._maybe_fail()
+        return [Track(title=name, kind="artist", artist_id="UCsearch" + _vid(name))]
+
+
+# ---- reading the files -----------------------------------------------------------------------------------------------
+def test_spotify_zip_gives_playlists_likes_and_artists(tmp_path):
+    (tmp_path / "my_spotify_data.zip").write_bytes(spotify_zip())
+    lib = exports.read(exports.Export.from_path(tmp_path / "my_spotify_data.zip"))
+    assert lib.service == "spotify"
+    assert [(p.name, [t.title for t in p.songs]) for p in lib.playlists] == [
+        ("Road Trip", ["Panama", "Nowhere Song"]), ("Focus", ["Get Lucky"])], "episodes and local files are skipped"
+    assert lib.playlists[0].songs[0].spotify_id == "0abcdefghijklmnopqrstu"
+    assert [(t.title, t.artists) for t in lib.likes] == [("Get Lucky", ["Daft Punk"]), ("Jump", ["Van Halen"])]
+    assert lib.artists == [{"name": "Fleetwood Mac"}]
+
+
+def test_spotify_folder_and_browser_files_read_the_same(tmp_path):
+    for name, data in spotify_files().items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(data)
+    from_dir = exports.read(exports.Export.from_path(tmp_path))
+    from_files = exports.read(exports.Export.from_files(spotify_files()))
+    assert [p.name for p in from_dir.playlists] == [p.name for p in from_files.playlists] == ["Road Trip", "Focus"]
+
+
+def test_apple_privacy_export_zip_of_zips(tmp_path):
+    (tmp_path / "apple.zip").write_bytes(apple_zip())
+    lib = exports.read(exports.Export.from_path(tmp_path / "apple.zip"))
+    assert lib.service == "apple"
+    assert [(p.name, [t.title for t in p.songs]) for p in lib.playlists] == [("Gym", ["Panama", "Dreams"])], \
+        "folders are skipped, and a song outside the library has no name to match"
+    assert [t.title for t in lib.likes] == ["Panama", "Dreams"], "Favorite Status, then Favorites.csv; dislikes skipped"
+    assert lib.artists == [{"name": "Daft Punk"}]
+
+
+def test_music_app_library_xml(tmp_path):
+    (tmp_path / "Library.xml").write_bytes(library_xml())
+    lib = exports.read(exports.Export.from_path(tmp_path / "Library.xml"))
+    assert lib.service == "apple"
+    assert [(p.key, p.name, [t.title for t in p.songs]) for p in lib.playlists] == [
+        ("ABC123", "Evening", ["Dreams", "Panama"])], "Library, Music and smart playlists are the app's own"
+    assert [t.title for t in lib.likes] == ["Panama"]
+
+
+def test_music_app_text_playlist_in_utf16():
+    text = "Name\tArtist\tComposer\tAlbum\nPanama\tVan Halen\t\t1984\nROSÉ Song\tROSÉ\t\tR\n"
+    lib = exports.read(exports.Export.from_files({"Road trip.txt": b"\xff\xfe" + text.encode("utf-16-le")}))
+    assert [(p.name, [(t.title, t.artists, t.album) for t in p.songs]) for p in lib.playlists] == [
+        ("Road trip", [("Panama", ["Van Halen"], "1984"), ("ROSÉ Song", ["ROSÉ"], "R")])]
+
+
+def test_takeout_new_and_old_playlists_library_and_subscriptions(tmp_path):
+    (tmp_path / "takeout.zip").write_bytes(takeout_zip())
+    lib = exports.read(exports.Export.from_path(tmp_path / "takeout.zip"))
+    assert lib.service == "youtube"
+    got = {p.name: [(t.video_id, t.title) for t in p.songs] for p in lib.playlists}
+    assert got == {"Gym": [("aaaaaaaaaaa", "Takeout Song"), ("-bbbbbbbbbb", "")], "Old mix": [("ccccccccccc", "")]}, \
+        "titles come from the library file where it has them; Watch later is skipped; ids are trimmed"
+    assert [(t.title, t.artists) for t in lib.likes] == [("Takeout Song", ["Singer", "Guest"])]
+    assert lib.artists == [{"name": "The Artist", "artist_id": "UCartist00000000000000001"},
+                           {"name": "A Vlogger", "artist_id": "UCvlogger0000000000000001"}]
+
+
+def test_anything_else_says_what_to_choose(tmp_path):
+    with pytest.raises(ValueError, match="Spotify, Apple Music or YouTube Music"):
+        exports.read(exports.Export.from_files({"notes.txt": b"hello"}))
+    (tmp_path / "cat.jpg").write_bytes(b"x")
+    with pytest.raises(ValueError, match="zip file or folder"):
+        exports.Export.from_path(tmp_path / "cat.jpg")
+
+
+# ---- importing over HTTP -----------------------------------------------------------------------------------------
+@pytest.fixture
+def ytm(deck_env, monkeypatch):
+    fake = CatalogYTM()
+    monkeypatch.setattr(service, "_ytm", fake)
+    return fake
+
+
+@pytest.fixture
+def client(ytm):
+    with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)) as c:
+        yield c
+
+
+def _import(client, data: bytes):
+    r = client.post("/api/my/import", content=data, headers=ZIP)
+    assert r.status_code == 201, r.text
+    service.wait_imports()
+    return client.get("/api/my/import", headers=H).json()
+
+
+def test_spotify_export_end_to_end(client):
+    job = _import(client, spotify_zip())
+    assert job["state"] == "done"
+    assert (job["playlists"], job["songs"]["matched"], job["songs"]["total"]) == (2, 2, 3)
+    assert (job["likes"]["added"], job["artists"]["added"]) == (2, 1)
+    assert job["missed"] == ["Nowhere Song — Nobody Band"]
+    lists = {p["name"]: p for p in client.get("/api/my/playlists", headers=H).json()}
+    assert (lists["Road Trip"]["count"], lists["Focus"]["count"], lists["Road Trip"]["state"]) == (1, 1, "ready")
+    road = client.get(f"/api/my/playlists/{lists['Road Trip']['id']}", headers=H).json()
+    assert road["missed"] == ["Nowhere Song — Nobody Band"]
+    assert {t["title"] for t in client.get("/api/likes", headers=H).json()} == {"Get Lucky", "Jump"}
+    assert "Fleetwood Mac" in [a["name"] for a in client.get("/api/taste", headers=H).json()]
+
+
+def test_importing_the_same_export_again_adds_nothing(client):
+    _import(client, spotify_zip())
+    before = client.get("/api/my/playlists", headers=H).json()
+    again = _import(client, spotify_zip())
+    assert again["state"] == "done"
+    assert (again["songs"]["added"], again["likes"]["added"], again["artists"]["added"]) == (0, 0, 0)
+    after = client.get("/api/my/playlists", headers=H).json()
+    assert sorted((p["id"], p["count"]) for p in after) == sorted((p["id"], p["count"]) for p in before)
+    assert len(client.get("/api/likes", headers=H).json()) == 2
+
+
+def test_folder_files_as_json_and_takeout_lookups(client):
+    files = {k: v.decode() for k, v in takeout_files().items()}
+    r = client.post("/api/my/import", json={"files": files}, headers=H)
+    assert r.status_code == 201, r.text
+    service.wait_imports()
+    job = client.get("/api/my/import", headers=H).json()
+    assert job["service"] == "youtube" and job["state"] == "done"
+    assert job["songs"] == {"total": 3, "done": 3, "matched": 2, "added": 2}, "a deleted video is a miss"
+    assert job["artists"]["matched"] == 1, "a channel that isn't an artist is a miss, not an artist"
+    assert sorted(job["missed"]) == ["A Vlogger", "ccccccccccc"]
+    gym = next(p for p in client.get("/api/my/playlists", headers=H).json() if p["name"] == "Gym")
+    items = client.get(f"/api/my/playlists/{gym['id']}", headers=H).json()["items"]
+    assert [i["track"]["video_id"] for i in items] == ["aaaaaaaaaaa", "-bbbbbbbbbb"]
+    assert items[1]["track"]["title"] == "Song -bb", "a bare video id gets its title from YouTube Music"
+
+
+def test_one_import_at_a_time_and_agents_cannot_import(client):
+    Store(account="owner").start_import("spotify", [], [{"title": "x", "artists": ["y"]}], [])
+    assert client.post("/api/my/import", content=spotify_zip(), headers=ZIP).status_code == 409
+    ha = {"Authorization": f"Bearer {AGENT}"}
+    assert client.get("/api/my/import", headers=ha).status_code == 403
+    assert client.post("/api/my/import", content=spotify_zip(),
+                       headers={**ha, "Content-Type": "application/zip"}).status_code == 403
+
+
+def test_a_file_that_is_not_an_export_fails_with_nothing_saved(client):
+    assert client.post("/api/my/import", content=b"not a zip", headers=ZIP).status_code == 400
+    assert client.get("/api/my/import", headers=H).json() is None
+    assert not list((service.config.data_dir() / "import-upload").glob("*")), "the upload is removed"
+
+
+# ---- surviving a restart and a network outage --------------------------------------------------------------------
+def _start(store: Store, files: dict[str, bytes]) -> int:
+    lib = exports.read(exports.Export.from_files(files))
+    return store.start_import(lib.service, [(p.key, p.name, [t.to_dict() for t in p.songs]) for p in lib.playlists],
+                              [t.to_dict() for t in lib.likes], lib.artists)
+
+
+def test_a_stopped_import_resumes_where_it_stopped(ytm):
+    store = Store(account="owner")
+    iid = _start(store, spotify_files())
+    stop = threading.Event()
+
+    def match_then_stop(y, s, t):
+        stop.set()  # the server goes down during the first batch
+        return service.match_cached(y, s, t)
+
+    bulk.BATCH, batch = 2, bulk.BATCH
+    try:
+        assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), match_then_stop, stop=stop) == "matching"
+    finally:
+        bulk.BATCH = batch
+    half = store.import_summary(iid)
+    assert half["state"] == "matching" and 0 < half["done"] < half["total"]
+    assert service.resume_imports() == 1, "the next start finds the half-done import"
+    service.wait_imports()
+    job = store.import_summary(iid)
+    assert job["state"] == "done" and job["done"] == job["total"]
+    road = next(p for p in store.playlists() if p["name"] == "Road Trip")
+    assert road["count"] == 1, "nothing written twice"
+
+
+def test_a_network_error_retries_instead_of_counting_a_miss(ytm):
+    ytm.fail = 3
+    store = Store(account="owner")
+    iid = store.start_import("spotify", [("k", "Mix", [{"title": "Panama", "artists": ["Van Halen"]}])], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
+    job = store.import_summary(iid)
+    assert (job["songs"]["matched"], job["missed"], len(waits)) == (1, [], 3)
+
+
+def test_an_outage_that_never_ends_fails_the_import_with_a_way_out(ytm, monkeypatch):
+    ytm.fail = 10 ** 6
+    monkeypatch.setattr(bulk, "GIVE_UP_AFTER", 3)
+    store = Store(account="owner")
+    iid = store.start_import("spotify", [("k", "Mix", [{"title": "Panama", "artists": ["Van Halen"]}])], [], [])
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached,
+                    sleep=lambda s: None) == "failed"
+    job = store.import_summary(iid)
+    assert job["state"] == "failed" and "Import again" in job["error"]
+    assert store.playlists()[0]["state"] == "failed"
+
+
+# ---- followed artists shape the feed -----------------------------------------------------------------------------
+def test_followed_artists_give_mixes_with_no_listening(deck_env, tmp_path):
+    s = Store(tmp_path / "t.db")
+    iid = s.start_import("spotify", [], [], [{"name": "Fleetwood Mac"}])
+    s.settle_items(iid, [(s.pending_items(iid, 1)[0], {"name": "Fleetwood Mac", "artist_id": "UCfleetwood00000000000001"})])
+    feed = genius.build(s, deck_env, set(), rng=random.Random(1))
+    assert not feed["cold_start"]
+    assert [sh["title"] for sh in feed["shelves"] if sh["id"].startswith("mix-")] == ["Fleetwood Mac Mix"]
+    assert s.top_artists()[0]["name"] == "Fleetwood Mac"

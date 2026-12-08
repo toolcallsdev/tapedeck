@@ -17,6 +17,9 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
+    /// A refusal the server explained (`{"error": "..."}`), shown to the person as it is.
+    #[error("{1}")]
+    Said(u16, String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -308,5 +311,33 @@ impl Client {
 
     pub async fn remove_private_rule(&self, id: i64) -> Result<serde_json::Value, Error> {
         self.delete(&format!("api/private/{id}")).await
+    }
+
+    /// The latest library import (`None` before the first one).
+    pub async fn library_import(&self) -> Result<Option<ImportJob>, Error> {
+        self.get("api/my/import", &[]).await
+    }
+
+    /// Start a library import from an account export: the zip as it is, or files picked out of a folder.
+    pub async fn import_library(&self, upload: crate::export::Upload) -> Result<ImportJob, Error> {
+        let req = self.http.post(self.url("api/my/import", &[]));
+        let mut req = match upload {
+            crate::export::Upload::Zip(bytes) => req.header(reqwest::header::CONTENT_TYPE, "application/zip").body(bytes),
+            crate::export::Upload::Files(files) => {
+                let map: serde_json::Map<String, serde_json::Value> =
+                    files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+                req.json(&json!({ "files": map }))
+            }
+        };
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        let code = resp.status().as_u16();
+        if (400..500).contains(&code) && code != 401 && code != 404 {
+            let said = resp.json::<serde_json::Value>().await.ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+            return Err(said.map_or(Error::Status(code), |m| Error::Said(code, m)));
+        }
+        Self::decode(resp).await
     }
 }

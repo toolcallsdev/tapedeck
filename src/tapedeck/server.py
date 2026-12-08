@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -25,7 +26,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, config, service, spotify, stream
+from . import __version__, config, exports, service, spotify, stream
 from .service import Conflict, Deck, NotFound
 from .store import OWNER, Store
 
@@ -190,6 +191,45 @@ async def r_my_playlist(request):
 async def r_my_playlist_import(request):
     data = await body(request)
     return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+
+
+IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
+IMPORT_FILES_MAX = 200 * 1024 ** 2
+
+
+async def r_my_import(request):
+    """GET: the latest library import and its progress. POST: start one, from the export zip as the raw body
+    (Content-Type application/zip), or from JSON {"files": {"path/in/export": "text"}} picked out of a folder."""
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).library_import()))
+    d = deck(request)
+    d._owner_only("library imports")  # before reading a large body
+    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if ctype == "application/json":
+        if int(request.headers.get("content-length") or 0) > IMPORT_FILES_MAX:
+            raise ValueError("Those files are too large to be a music library")
+        data = await body(request)
+        files = data.get("files")
+        if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+            raise ValueError('files must be {"path": "text"}')
+        export = exports.Export.from_files({k: v.encode() for k, v in files.items()})
+        return ok(await _thread(lambda: d.import_library(export)), 201)
+    tmp = config.data_dir() / "import-upload"
+    tmp.mkdir(parents=True, exist_ok=True)
+    path = tmp / f"{secrets.token_hex(8)}.zip"
+    try:
+        size = 0
+        with path.open("wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > IMPORT_MAX:
+                    raise ValueError("That file is larger than 4 GB. In Google Takeout, leave out videos.")
+                f.write(chunk)
+        if not size:
+            raise ValueError("Choose the zip file your music service sent you")
+        return ok(await _thread(lambda: d.import_library(exports.Export.from_path(path))), 201)
+    finally:
+        path.unlink(missing_ok=True)  # everything needed is in the database once the import has started
 
 
 def r_playlist_forget(request):
@@ -453,6 +493,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.resume_imports()  # a library import the last run left half done carries on
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
@@ -483,6 +524,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
         Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
         Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/my/import", r_my_import, methods=["GET", "POST"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),

@@ -101,3 +101,13 @@ def test_login_limit_keys_on_the_forwarded_client_behind_the_proxy(make):
     for _ in range(server.LOGIN_MAX_FAILS):
         lan.post("/api/login", json=bad, headers={"X-Forwarded-For": "1.2.3.4"})
     assert lan.post("/api/login", json=bad, headers={"X-Forwarded-For": "5.6.7.8"}).status_code == 429
+
+
+def test_funnel_visitors_cannot_claim_first_run_setup(make, monkeypatch):
+    """Funnel delivers internet visitors from 127.0.0.1; they must not count as the home network."""
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    proxy = make("127.0.0.1")
+    funnel = {"Tailscale-Funnel-Request": "?1"}
+    assert proxy.get("/api/setup", headers=funnel).json() == {"needed": False}
+    assert proxy.post("/api/setup", json={"username": "me", "password": "secret123"}, headers=funnel).status_code == 403
+    assert proxy.get("/api/setup").json() == {"needed": True}, "the Mac itself still can"

@@ -263,7 +263,13 @@ pub fn agent_plist(p: &Paths) -> String {
 /// doubled.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn sd_quoted(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$")
+    sd_env_quoted(s).replace('$', "$$")
+}
+
+/// The same for `Environment=`, where `$` has no special meaning (systemd.exec) and must stay single.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn sd_env_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")
 }
 
 /// The systemd user unit (Linux): the same server, address and restart policy as the launchd agent.
@@ -272,8 +278,8 @@ pub fn unit_file(p: &Paths) -> String {
     let rt = p.runtime.to_string_lossy();
     let port = port(p);
     let python = sd_quoted(&format!("{rt}/bin/python3"));
-    let path = sd_quoted(&format!("PATH={rt}/bin:/usr/local/bin:/usr/bin:/bin"));
-    let cert = sd_quoted(&format!("SSL_CERT_FILE={rt}/lib/python3.13/site-packages/certifi/cacert.pem"));
+    let path = sd_env_quoted(&format!("PATH={rt}/bin:/usr/local/bin:/usr/bin:/bin"));
+    let cert = sd_env_quoted(&format!("SSL_CERT_FILE={rt}/lib/python3.13/site-packages/certifi/cacert.pem"));
     // WorkingDirectory and append: take the rest of the line as the path; only specifiers need escaping there.
     let support = p.support.to_string_lossy().replace('%', "%%");
     let log = p.log.to_string_lossy().replace('%', "%%");
@@ -1116,12 +1122,25 @@ mod host {
         c.output()
     }
 
-    fn status() -> Option<String> {
-        let o = schtasks(&["/Query", "/TN", TASK, "/FO", "CSV", "/NH"]).ok().filter(|o| o.status.success())?;
-        task_status(&String::from_utf8_lossy(&o.stdout))
+    /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
+    /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
+    fn powershell(script: &str) -> Option<String> {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        no_window(&mut c);
+        let o = c.output().ok()?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
-    /// `DOMAIN\name`: the account the task runs as and the one `tasklist` reports for this user's processes.
+    /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered.
+    fn state() -> Option<String> {
+        let out = powershell(&format!(
+            "$t = Get-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue; if ($t) {{ [string]$t.State }}"
+        ))?;
+        Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+
+    /// `DOMAIN\name`: the account the task runs as.
     pub fn user() -> String {
         let name = std::env::var("USERNAME").unwrap_or_default();
         match std::env::var("USERDOMAIN") {
@@ -1131,12 +1150,12 @@ mod host {
     }
 
     pub fn is_loaded() -> bool {
-        status().is_some_and(|s| s == "Running")
+        matches!(state().as_deref(), Some("Running" | "Queued"))
     }
 
     /// Disabled in Task Scheduler.
     pub fn is_disabled() -> bool {
-        status().is_some_and(|s| s == "Disabled")
+        state().as_deref() == Some("Disabled")
     }
 
     pub fn stop(_: &Paths) {
@@ -1144,8 +1163,12 @@ mod host {
     }
 
     /// Writes the task (re-made at every start, so it names the runtime build `current.txt` names now), then
-    /// starts it.
+    /// starts it. A task the user disabled stays disabled: setup shows the "switched off" screen instead, as
+    /// launchd refuses a job switched off in Login Items.
     pub fn install(p: &Paths) -> Result<(), LocalError> {
+        if is_disabled() {
+            return Err(LocalError::Service { disabled: true, msg: format!("the task \"{TASK}\" is disabled") });
+        }
         fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user())))?;
         let file = p.service.to_string_lossy().into_owned();
         let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
@@ -1157,37 +1180,54 @@ mod host {
 
     pub fn unregister(_: &Paths) -> Result<(), LocalError> {
         let o = schtasks(&["/Delete", "/TN", TASK, "/F"])?;
-        if o.status.success() || status().is_none() { Ok(()) } else { Err(service_error(&o, "schtasks /Delete")) }
+        if o.status.success() || state().is_none() { Ok(()) } else { Err(service_error(&o, "schtasks /Delete")) }
     }
 
+    /// `/End` returns before the process has gone; a new instance started at once could find the port still held.
     pub fn restart() -> Result<(), LocalError> {
         let _ = schtasks(&["/End", "/TN", TASK]);
+        let start = Instant::now();
+        while is_loaded() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         let o = schtasks(&["/Run", "/TN", TASK])?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
     }
 
-    /// Task Scheduler names no PID; the listener check uses the process owner only.
+    /// Task Scheduler names no PID; `listeners` checks the program instead.
     pub fn job_pid() -> Option<i32> {
         None
     }
 
-    /// Listeners on `port` from `netstat -ano`, each with its owner from `tasklist /V` (which shows "N/A" for
-    /// another user's process when not run as admin).
+    /// Listeners on `port` (IPv4 and IPv6), each with its owner (`Win32_Process.GetOwner`, which answers for this
+    /// user's processes without admin rights) and program. While our task runs, only its `pythonw.exe` counts as
+    /// ours; otherwise (a server the owner started by hand) any of this user's processes does, as on macOS.
     pub fn listeners(port: u16) -> Vec<Listener> {
-        let Ok(o) = Command::new("netstat").args(["-ano", "-p", "TCP"]).output() else { return vec![] };
-        let me = user().to_lowercase();
-        parse_netstat(&String::from_utf8_lossy(&o.stdout), port)
-            .into_iter()
-            .map(|pid| {
-                let owner = Command::new("tasklist")
-                    .args(["/FI", &format!("PID eq {pid}"), "/V", "/FO", "CSV", "/NH"])
-                    .output()
-                    .ok()
-                    .and_then(|o| tasklist_user(&String::from_utf8_lossy(&o.stdout)));
-                Listener { pid, mine: owner.is_some_and(|u| u.to_lowercase() == me) }
-            })
-            .collect()
+        let script = format!(
+            "Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {{ $w = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; $o = if ($w) {{ Invoke-CimMethod -InputObject $w -MethodName GetOwner }}; \"$_`t$($o.Domain)\\$($o.User)`t$($w.ExecutablePath)\" }}"
+        );
+        let Some(out) = powershell(&script) else { return vec![] };
+        let ours = is_loaded().then(|| runtime_dir(&paths(&home())).join("pythonw.exe"));
+        parse_listeners(&out, &user(), ours.as_deref())
     }
+}
+
+/// Lines of `pid<TAB>DOMAIN\user<TAB>program` from the Windows listener script. `mine` needs this user and, when
+/// `program` is given (our task runs), that exact program (compared without case, as Windows paths are).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_listeners(out: &str, me: &str, program: Option<&Path>) -> Vec<Listener> {
+    out.lines()
+        .filter_map(|l| {
+            let mut f = l.trim_end_matches('\r').splitn(3, '\t');
+            let pid: i32 = f.next()?.trim().parse().ok()?;
+            let owner = f.next().unwrap_or("").trim();
+            let exe = f.next().unwrap_or("").trim();
+            let same = |a: &str, b: &str| a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"));
+            let user_ok = !owner.is_empty() && owner != "\\" && same(owner, me);
+            let program_ok = program.is_none_or(|p| same(exe, &p.to_string_lossy()));
+            Some(Listener { pid, mine: user_ok && program_ok })
+        })
+        .collect()
 }
 
 /// `is-active` output that counts as loaded.
@@ -1208,38 +1248,6 @@ fn parse_proc_net_tcp(table: &str, port: u16) -> Vec<(u32, u64)> {
             (local_port == port && *f.get(3)? == "0A").then(|| Some((f.get(7)?.parse().ok()?, f.get(9)?.parse().ok()?)))?
         })
         .collect()
-}
-
-/// PIDs listening on `port` in `netstat -ano -p TCP` output.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_netstat(out: &str, port: u16) -> Vec<i32> {
-    let mut pids: Vec<i32> = out
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let (proto, local, state, pid) = (f.first()?, f.get(1)?, f.get(3)?, f.get(4)?);
-            let p: u16 = local.rsplit_once(':')?.1.parse().ok()?;
-            (proto.eq_ignore_ascii_case("TCP") && p == port && *state == "LISTENING").then(|| pid.parse().ok())?
-        })
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-/// The "User Name" column (7th) of `tasklist /V /FO CSV /NH`; `None` for "N/A" or no match.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn tasklist_user(out: &str) -> Option<String> {
-    let line = out.lines().find(|l| l.starts_with('"'))?;
-    let fields: Vec<&str> = line.trim().trim_matches('"').split("\",\"").collect();
-    fields.get(6).filter(|u| !u.is_empty() && **u != "N/A").map(|u| (*u).to_owned())
-}
-
-/// The Status column of `schtasks /Query /FO CSV /NH`: "Ready", "Running", "Disabled", …
-#[cfg_attr(not(windows), allow(dead_code))]
-fn task_status(out: &str) -> Option<String> {
-    let line = out.lines().find(|l| l.starts_with('"'))?;
-    line.trim().trim_matches('"').split("\",\"").nth(2).map(str::to_owned)
 }
 
 /// One small HTTP/1.0 request over loopback. `None` when nothing answers.
@@ -1447,11 +1455,6 @@ pub fn online() -> bool {
     addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
 }
 
-#[cfg(unix)]
-fn is_private(ip: Ipv4Addr) -> bool {
-    ip.is_private()
-}
-
 /// Windows has no getifaddrs: the address a UDP socket would send from toward a private address. `connect` on
 /// UDP only picks a route; nothing is sent.
 #[cfg(windows)]
@@ -1490,7 +1493,20 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
         }
         libc::freeifaddrs(ifap);
     }
-    found.sort_by_key(|(name, ip)| (!name.starts_with("en"), !is_private(*ip), name.clone()));
+    pick_lan(found, Os::CURRENT)
+}
+
+/// The phone address among (interface, address) pairs. macOS: `en*` first, then private ranges (as before).
+/// Linux also prefers Wi-Fi (`wl*`) and `eth*`, and skips container and VM bridges (`docker0`, `br-…`, `virbr0`,
+/// `veth…`), which phones cannot reach.
+#[cfg_attr(windows, allow(dead_code))]
+fn pick_lan(mut found: Vec<(String, Ipv4Addr)>, os: Os) -> Option<Ipv4Addr> {
+    if os == Os::Linux {
+        let virtual_if = |n: &str| ["docker", "br-", "virbr", "veth", "lxc", "cni", "flannel", "podman", "tailscale"].iter().any(|p| n.starts_with(p));
+        found.retain(|(n, _)| !virtual_if(n));
+    }
+    let physical = |n: &str| n.starts_with("en") || (os == Os::Linux && (n.starts_with("wl") || n.starts_with("eth")));
+    found.sort_by_key(|(name, ip)| (!physical(name), !ip.is_private(), name.clone()));
     found.first().map(|(_, ip)| *ip)
 }
 
@@ -1676,6 +1692,8 @@ mod tests {
         }
     }
 
+    /// Unix only: on Windows `Path::join` writes `\`, so these unix path strings would not appear.
+    #[cfg(unix)]
     #[test]
     fn plist_runs_from_application_support_on_all_interfaces() {
         let home = Path::new("/Users/jane");
@@ -1692,6 +1710,8 @@ mod tests {
         }
     }
 
+    /// Unix only: on Windows `Path::join` writes `\`, so these unix path strings would not appear.
+    #[cfg(unix)]
     #[test]
     fn plist_escapes_home_path() {
         let home = Path::new("/Users/a&b<c");
@@ -2000,6 +2020,20 @@ mod tests {
     }
 
     #[test]
+    fn phone_address_skips_container_bridges_on_linux() {
+        let ip = |a, b, c, d| Ipv4Addr::new(a, b, c, d);
+        let ifs = vec![
+            ("docker0".to_owned(), ip(172, 17, 0, 1)),
+            ("virbr0".to_owned(), ip(192, 168, 122, 1)),
+            ("wlp3s0".to_owned(), ip(192, 168, 1, 40)),
+        ];
+        assert_eq!(pick_lan(ifs.clone(), Os::Linux), Some(ip(192, 168, 1, 40)));
+        assert_eq!(pick_lan(vec![("docker0".into(), ip(172, 17, 0, 1))], Os::Linux), None);
+        let mac = vec![("bridge100".to_owned(), ip(192, 168, 2, 1)), ("en0".to_owned(), ip(10, 0, 0, 5))];
+        assert_eq!(pick_lan(mac, Os::Mac), Some(ip(10, 0, 0, 5)), "macOS keeps en* first");
+    }
+
+    #[test]
     fn lan_ip_is_not_loopback() {
         if let Some(ip) = lan_ip() {
             assert!(!ip.is_loopback() && !ip.is_unspecified());
@@ -2029,6 +2063,8 @@ mod tests {
         assert_eq!(paths(h).support, paths_for(Os::CURRENT, h).support);
     }
 
+    /// Unix only: on Windows `Path::join` writes `\`, so these unix path strings would not appear.
+    #[cfg(unix)]
     #[test]
     fn unit_file_runs_the_runtime_on_all_interfaces() {
         let p = paths_for(Os::Linux, Path::new("/home/jane"));
@@ -2043,11 +2079,14 @@ mod tests {
         assert!(unit_file(&paths_for(Os::Linux, &tmp("unit-port"))).contains(&format!("'--port', '{}'", DEFAULT_PORT + 2)));
     }
 
+    /// Unix only: on Windows `Path::join` writes `\`, so these unix path strings would not appear.
+    #[cfg(unix)]
     #[test]
     fn unit_file_escapes_specifiers_quotes_and_dollars() {
         let u = unit_file(&paths_for(Os::Linux, Path::new("/home/a%b$c\"d")));
         assert!(u.contains("ExecStart=\"/home/a%%b$$c\\\"d/.local/share/tapedeck-app/runtime/current/bin/python3\""), "{u}");
         assert!(u.contains("WorkingDirectory=/home/a%%b$c\"d/.local/share/tapedeck-app\n"), "{u}");
+        assert!(u.contains("Environment=\"PATH=/home/a%%b$c\\\"d/.local/share/tapedeck-app/runtime/current/bin:"), "$ stays single in Environment=: {u}");
         assert!(!u.contains("a%b"));
     }
 
@@ -2059,10 +2098,10 @@ mod tests {
         assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
         assert!(x.contains("<LogonTrigger><Enabled>true</Enabled><UserId>PC\\jane</UserId></LogonTrigger>"));
         assert!(x.contains("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"));
-        assert!(x.contains("<Command>C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64/pythonw.exe</Command>"));
+        assert!(x.contains(&format!("<Command>{}</Command>", rt.join("pythonw.exe").display())));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && x.contains("<RestartOnFailure>"));
         assert!(x.contains("server.log&quot; 4540</Arguments>"), "{x}");
-        assert!(x.contains("main([&apos;serve&apos;") || x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
+        assert!(x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
         assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
         let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");
         assert!(odd.contains("<UserId>PC\\a&amp;b</UserId>") && !odd.contains("a&b"));
@@ -2076,15 +2115,15 @@ mod tests {
         assert_eq!(parse_proc_net_tcp(tcp, 4540), vec![(1000, 52311)], "only LISTEN (0A) on 4540 (0x11BC)");
         assert_eq!(parse_proc_net_tcp(tcp, 4541), vec![(1001, 52400)]);
         assert_eq!(parse_proc_net_tcp("header only\n", 4540), vec![]);
-        let ns = "\nActive Connections\n\n  Proto  Local Address          Foreign Address        State           PID\n  TCP    0.0.0.0:4540           0.0.0.0:0              LISTENING       812\n  TCP    127.0.0.1:4540         127.0.0.1:50000        ESTABLISHED     812\n  TCP    [::]:4540              [::]:0                 LISTENING       812\n  TCP    0.0.0.0:45400          0.0.0.0:0              LISTENING       99\n";
-        assert_eq!(parse_netstat(ns, 4540), vec![812]);
-        assert_eq!(parse_netstat(ns, 4541), Vec::<i32>::new());
-        let tl = "\"pythonw.exe\",\"812\",\"Console\",\"1\",\"48,120 K\",\"Running\",\"PC\\jane\",\"0:00:03\",\"N/A\"\n";
-        assert_eq!(tasklist_user(tl).as_deref(), Some("PC\\jane"));
-        assert_eq!(tasklist_user(&tl.replace("PC\\jane", "N/A")), None);
-        assert_eq!(tasklist_user("INFO: No tasks are running which match the specified criteria.\n"), None);
-        assert_eq!(task_status("\"\\Tapedeck Server\",\"N/A\",\"Running\"\n").as_deref(), Some("Running"));
-        assert_eq!(task_status("\"\\Tapedeck Server\",\"12/9/2026 8:00:00 AM\",\"Disabled\"\n").as_deref(), Some("Disabled"));
+        let ps = "812\tPC\\jane\tC:\\Users\\jane\\AppData\\Local\\Tapedeck\\runtime\\b1-x86_64\\pythonw.exe\r\n90\tPC\\bob\tC:\\x\\evil.exe\r\n91\t\\\t\r\n";
+        let ours = Path::new("C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64/pythonw.exe");
+        let found = parse_listeners(ps, "pc\\JANE", Some(ours));
+        let mine = |pid| found.iter().find(|l| l.pid == pid).map(|l| l.mine);
+        assert_eq!((mine(812), mine(90), mine(91)), (Some(true), Some(false), Some(false)), "another user or no owner is not ours");
+        let other_program = parse_listeners("77\tPC\\jane\tC:\\Python313\\python.exe\n", "PC\\jane", Some(ours));
+        assert_eq!(other_program, vec![Listener { pid: 77, mine: false }], "while our task runs, only its pythonw counts");
+        let by_hand = parse_listeners("77\tPC\\jane\tC:\\Python313\\python.exe\n", "PC\\jane", None);
+        assert_eq!(by_hand, vec![Listener { pid: 77, mine: true }], "no task: this user's own server counts (F4)");
         assert!(unit_running("activating\n") && unit_running("active") && !unit_running("inactive") && !unit_running("failed"));
     }
 

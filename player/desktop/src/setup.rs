@@ -282,7 +282,9 @@ fn show_in_finder(log: &Path) {
     };
     match (local::Os::CURRENT, log.exists(), dir) {
         (local::Os::Mac, true, _) => c.arg("-R").arg(log),
-        (local::Os::Windows, true, _) => c.arg(format!("/select,{}", log.display())),
+        // explorer reads `/select,"<path>"` itself; Rust's quoting of the whole argument would make it ignore it.
+        #[cfg(windows)]
+        (local::Os::Windows, true, _) => std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/select,\"{}\"", log.display())),
         (_, _, Some(dir)) => c.arg(dir),
         _ => return,
     };

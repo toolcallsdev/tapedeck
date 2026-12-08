@@ -502,6 +502,7 @@ def _start_bulk(iid: int, account: str, ytm: YTM | None = None) -> None:
 
     t = threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
     with _imports_lock:
+        _imports[:] = [x for x in _imports if x.is_alive()]  # a long-running server keeps only live workers
         _imports.append(t)
     t.start()
 
@@ -929,8 +930,8 @@ class Deck:
     def import_library(self, export: "exports.Export") -> dict:
         """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
         work list, and match it in the background. The client polls `library_import` for progress."""
-        self.check_import_free()
-        with export:  # every file is read here; the zips and temporary files close after
+        with export:  # every file is read here; the zips and temporary files close after, refused or not
+            self.check_import_free()
             lib = exports.read(export)
         playlists = [(p.key, _playlist_name(p.name), [t.to_dict() for t in p.songs]) for p in lib.playlists if p.songs]
         likes = [t.to_dict() for t in lib.likes]

@@ -120,8 +120,8 @@ def takeout_files() -> dict[str, bytes]:
             b"Video ID,Song Title,Album Title,Artist Name 1,Artist Name 2\n"
             b"aaaaaaaaaaa,Takeout Song,Some Album,Singer,Guest\n",
         base + "subscriptions/subscriptions.csv":
-            b"Channel Id,Channel Url,Channel Title\nUCartist00000000000000001,http://www.youtube.com/channel/"
-            b"UCartist00000000000000001,The Artist\nUCvlogger0000000000000001,http://x,A Vlogger\n",
+            b"Channel Id,Channel Url,Channel Title\nUCartist0000000000000001,http://www.youtube.com/channel/"
+            b"UCartist0000000000000001,The Artist\nUCvlogger000000000000001,http://x,A Vlogger\n",
         base + "history/watch-history.json": b"[]",
     }
 

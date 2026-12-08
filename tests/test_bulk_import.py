@@ -54,7 +54,7 @@ class CatalogYTM:
 
     def artist(self, channel_id):
         self._maybe_fail()
-        if channel_id == "UCartist00000000000000001":
+        if channel_id == "UCartist0000000000000001":
             return {"name": "The Artist", "radioId": "RDEMx", "songs": {"results": []}}
         raise KeyError("header")  # what ytmusicapi does on a channel that isn't an artist
 
@@ -118,8 +118,8 @@ def test_takeout_new_and_old_playlists_library_and_subscriptions(tmp_path):
     assert got == {"Gym": [("aaaaaaaaaaa", "Takeout Song"), ("-bbbbbbbbbb", "")], "Old mix": [("ccccccccccc", "")]}, \
         "titles come from the library file where it has them; Watch later is skipped; ids are trimmed"
     assert [(t.title, t.artists) for t in lib.likes] == [("Takeout Song", ["Singer", "Guest"])]
-    assert lib.artists == [{"name": "The Artist", "artist_id": "UCartist00000000000000001"},
-                           {"name": "A Vlogger", "artist_id": "UCvlogger0000000000000001"}]
+    assert lib.artists == [{"name": "The Artist", "artist_id": "UCartist0000000000000001"},
+                           {"name": "A Vlogger", "artist_id": "UCvlogger000000000000001"}]
 
 
 def test_anything_else_says_what_to_choose(tmp_path):
@@ -464,8 +464,119 @@ def test_an_html_error_page_is_an_outage_and_nothing_is_cached(ytm, monkeypatch)
 def test_a_missing_video_or_channel_is_a_miss_but_never_cached(ytm):
     store = Store(account="owner")
     iid = store.start_import("youtube", [("k", "Mix", [{"title": "", "video_id": "ccccccccccc"}])], [],
-                             [{"name": "A Vlogger", "artist_id": "UCvlogger0000000000000001"}])
+                             [{"name": "A Vlogger", "artist_id": "UCvlogger000000000000001"}])
     assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
     assert sorted(store.import_summary(iid)["missed"]) == ["A Vlogger", "ccccccccccc"]
     assert store.xmatch_get("vid:ccccccccccc") == (False, None), "the next import asks again"
-    assert store.xmatch_get("channel:UCvlogger0000000000000001") == (False, None)
+    assert store.xmatch_get("channel:UCvlogger000000000000001") == (False, None)
+
+
+def _zip_bytes(files: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for k, v in files.items():
+            z.writestr(k, v)
+    return buf.getvalue()
+
+
+def test_a_json_upload_is_decoded_off_the_event_loop(client, monkeypatch):
+    import asyncio
+    seen = []
+    real = exports.Export.from_files
+
+    def spy(*a, **k):
+        try:
+            asyncio.get_running_loop()
+            seen.append("event loop")
+        except RuntimeError:
+            seen.append("worker thread")
+        return real(*a, **k)
+    monkeypatch.setattr(exports.Export, "from_files", spy)
+    files = {k: v.decode() for k, v in spotify_files().items()}
+    assert client.post("/api/my/import", json={"files": files}, headers=H).status_code == 201
+    service.wait_imports()
+    assert seen == ["worker thread"]
+
+
+def test_top_level_files_and_zips_count_against_the_limits_and_nothing_stays_open(monkeypatch):
+    monkeypatch.setattr(exports, "MAX_NESTED", 2)
+    walks = []
+    real = exports._Walk
+
+    def track():
+        w = real()
+        walks.append(w)
+        return w
+    monkeypatch.setattr(exports, "_Walk", track)
+    zips = {f"z{i}.zip": _zip_bytes({"a.json": b"{}"}) for i in range(3)}
+    with pytest.raises(ValueError, match="too many zips"):
+        exports.Export.from_files({}, zips)
+    assert walks and not walks[-1].stack._exit_callbacks, "the zips opened before the refusal are closed"
+    monkeypatch.setattr(exports, "MAX_FILE", 10)
+    with pytest.raises(ValueError, match="too large"):
+        exports.Export.from_files({"YourLibrary.json": b"x" * 11})
+
+
+def test_a_utf16_text_playlist_travels_as_raw_bytes(client):
+    import base64
+    text = "Name\tArtist\tAlbum\nPanama\tVan Halen\t1984\n"
+    raw = base64.b64encode(b"\xff\xfe" + text.encode("utf-16-le")).decode()
+    r = client.post("/api/my/import", json={"raw": {"Road trip.txt": raw}}, headers=H)
+    assert r.status_code == 201, r.text
+    service.wait_imports()
+    job = client.get("/api/my/import", headers=H).json()
+    assert (job["service"], job["playlists"], job["songs"]["matched"]) == ("apple", 1, 1)
+
+
+def test_unrelated_big_files_are_skipped_not_fatal(tmp_path, monkeypatch):
+    monkeypatch.setattr(exports, "MAX_FILE", 4000)
+    files = dict(takeout_files())
+    files["Takeout/YouTube and YouTube Music/comments/comments.csv"] = b"Comment ID,Text\n" + b"c" * 30 + b",x\n" * 2000
+    files["Takeout/Other/notes.xml"] = b"<?xml version='1.0'?><notes>" + b"n" * 9000 + b"</notes>"
+    files["Takeout/Other/readme.txt"] = b"hello\n" * 2000
+    (tmp_path / "t.zip").write_bytes(_zip_bytes(files))
+    lib = exports.read(exports.Export.from_path(tmp_path / "t.zip"))
+    assert lib.service == "youtube" and [p.name for p in lib.playlists] == ["Gym", "Old mix"]
+
+
+def test_a_takeout_in_another_language_is_recognised_by_its_rows():
+    base = "Takeout/YouTube et YouTube Music/"
+    files = {
+        base + "playlists/Sport-vidéos.csv": "ID de la vidéo,Horodatage de création\naaaaaaaaaaa,2024-04-24T09:05:28+00:00\n"
+                                             "bbbbbbbbbbb,2024-04-24T09:06:28+00:00\n".encode(),
+        base + "musique (bibliothèque et importations)/titres de la bibliothèque musicale.csv":
+            "ID de la vidéo,Titre du titre,Titre de l'album,Nom de l'artiste 1\n"
+            "aaaaaaaaaaa,Chanson,Album,Chanteuse\n".encode(),
+        base + "abonnements/abonnements.csv":
+            "ID de la chaîne,URL de la chaîne,Titre de la chaîne\nUCartist0000000000000001,http://x,L'Artiste\n".encode(),
+    }
+    lib = exports.read(exports.Export.from_files(files))
+    assert lib.service == "youtube"
+    assert [(p.name, [t.video_id for t in p.songs]) for p in lib.playlists] == [("Sport-vidéos", ["aaaaaaaaaaa", "bbbbbbbbbbb"])]
+    assert [(t.title, t.artists, t.album) for t in lib.likes] == [("Chanson", ["Chanteuse"], "Album")]
+    assert lib.artists == [{"name": "L'Artiste", "artist_id": "UCartist0000000000000001"}]
+
+
+def test_video_ids_are_ascii_and_odd_values_are_coerced():
+    files = {"Takeout/x/playlists/Mix-videos.csv": "Video ID,Playlist Video Creation Timestamp\n"
+                                                   "ééééééééééé,2024\naaaaaaaaaaa,2024\n".encode(),
+             "Spotify Account Data/Playlist1.json": b'{"playlists": [{"name": 7, "items": [{"track": '
+                                                    b'{"trackName": 1999, "artistName": ["Prince"], "albumName": null}}]}]}'}
+    assert [t.video_id for t in exports.read(exports.Export.from_files({k: v for k, v in files.items() if "Takeout" in k}))
+            .playlists[0].songs] == ["aaaaaaaaaaa"]
+    sp = exports.read(exports.Export.from_files({k: v for k, v in files.items() if "Spotify" in k}))
+    assert [(p.name, [(t.title, t.artists) for t in p.songs]) for p in sp.playlists] == [("7", [("1999", ["Prince"])])]
+
+
+def test_finished_import_workers_are_let_go(ytm):
+    done = threading.Thread(target=lambda: None)
+    done.start()
+    done.join()
+    service._imports.append(done)
+    store = Store(account="owner")
+    iid = store.start_import("spotify", [], [{"title": "Panama", "artists": ["Van Halen"]}], [])
+    service._start_bulk(iid, "owner", ytm)
+    assert done not in service._imports
+    service.wait_imports()

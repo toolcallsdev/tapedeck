@@ -4,7 +4,7 @@ An export arrives as the zip the service sends (zips inside it are opened too), 
 the few files a browser picked out of that folder. Only the library files described above each reader are read;
 everything else in the export (play history, account details, videos) is never opened.
 
-Where each format comes from is recorded in `.planning/2026-12-08-bulk-import.md`.
+Where each format comes from: `docs/import-formats.md`.
 """
 import csv
 import functools
@@ -18,7 +18,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Self
+from typing import BinaryIO, Self
 from xml.parsers.expat import ExpatError
 
 from .models import Track
@@ -30,6 +30,8 @@ MAX_DEPTH = 2                   # zips inside zips: Apple's export goes outer �
 MAX_NESTED = 20                 # zips inside zips opened per export (Apple's: 2, or a few "Part N of M")
 NESTED_MAX = 2 * 1024 ** 3      # every zip inside a zip of one export together, copied out once to temporary files
 READ_SUFFIXES = (".json", ".csv", ".xml", ".txt")
+HEAD = 64 * 1024                # what a reader looks at to decide whether a file is one of the library files
+Opener = Callable[[], BinaryIO]
 
 
 @dataclass
@@ -48,12 +50,13 @@ class Library:
 
 
 class Export:
-    """The readable files of one export, by path inside it ("/"-separated)."""
+    """The readable files of one export, by path inside it ("/"-separated). A file is opened only when a reader asks
+    for it: first its head, to see whether it is a library file at all, then (if it is) the whole file."""
 
-    def __init__(self, files: dict[str, Callable[[], bytes]], stack: ExitStack | None = None):
+    def __init__(self, files: dict[str, Opener], stack: ExitStack | None = None):
         self.files = files
         self.total = 0
-        self._stack = stack or ExitStack()  # the zips and temporary files the readers above keep open
+        self._stack = stack or ExitStack()  # the zips and temporary files the openers keep open
 
     def close(self) -> None:
         self._stack.close()
@@ -67,51 +70,76 @@ class Export:
     @classmethod
     def from_files(cls, files: dict[str, bytes], zips: dict[str, bytes] | None = None) -> "Export":
         """Files picked out of an unpacked export folder; `zips` are zips inside it (Apple's Tracks.json.zip)."""
-        out = {_clean(p): (lambda b=b: b) for p, b in files.items() if _clean(p)}
+        if len(files) + len(zips or {}) > MAX_ENTRIES:
+            raise ValueError("Those are too many files to be a music export")
+        if any(len(b) > MAX_FILE for b in files.values()):
+            raise ValueError("A file in that export is too large to be a music library")
         walk = _Walk()
-        for p, b in (zips or {}).items():
-            try:
-                out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(io.BytesIO(b))), _clean(p) + "/", 1, walk))
-            except zipfile.BadZipFile:
-                continue
+        try:
+            out: dict[str, Opener] = {_clean(p): (lambda b=b: io.BytesIO(b)) for p, b in files.items() if _clean(p)}
+            for p, b in (zips or {}).items():
+                walk.nested += 1
+                if walk.nested > MAX_NESTED:
+                    raise ValueError("Those are too many zips to be a music export")
+                try:
+                    inner = walk.stack.enter_context(zipfile.ZipFile(io.BytesIO(b)))
+                except zipfile.BadZipFile:
+                    continue
+                out.update(_zip_files(inner, _clean(p) + "/", 1, walk))
+        except BaseException:
+            walk.stack.close()  # nothing returned, so nothing else would close what was opened
+            raise
         return cls(out, walk.stack)
 
     @classmethod
     def from_path(cls, path: Path) -> "Export":
         path = Path(path)
         walk = _Walk()
-        if path.is_dir():
-            out = {}
-            for f in sorted(path.rglob("*")):
-                rel = f.relative_to(path).as_posix()
-                if f.is_file() and f.suffix.lower() == ".zip":
-                    out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(f)), rel + "/", 0, walk))
-                elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
-                    out[rel] = (lambda f=f: _read_capped(f.open("rb")))
-                if len(out) > MAX_ENTRIES:
-                    raise ValueError("That folder has too many files to be a music export")
-            return cls(out, walk.stack)
-        if zipfile.is_zipfile(path):
-            return cls(_zip_files(walk.stack.enter_context(zipfile.ZipFile(path)), "", 0, walk), walk.stack)
+        try:
+            if path.is_dir():
+                out: dict[str, Opener] = {}
+                for f in sorted(path.rglob("*")):
+                    rel = f.relative_to(path).as_posix()
+                    if f.is_file() and f.suffix.lower() == ".zip":
+                        out.update(_zip_files(walk.stack.enter_context(zipfile.ZipFile(f)), rel + "/", 0, walk))
+                    elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
+                        out[rel] = (lambda f=f: f.open("rb"))
+                    if len(out) > MAX_ENTRIES:
+                        raise ValueError("That folder has too many files to be a music export")
+                return cls(out, walk.stack)
+            if zipfile.is_zipfile(path):
+                return cls(_zip_files(walk.stack.enter_context(zipfile.ZipFile(path)), "", 0, walk), walk.stack)
+        except BaseException:
+            walk.stack.close()
+            raise
+        walk.stack.close()
         if path.suffix.lower() in READ_SUFFIXES:  # a single Library.xml or playlist file
-            return cls({path.name: lambda: _read_capped(path.open("rb"))})
+            return cls({path.name: lambda: path.open("rb")})
         raise ValueError("Choose the zip file or folder your music service sent you")
 
     def names(self) -> list[str]:
         return list(self.files)
 
+    def head(self, name: str, n: int = HEAD) -> bytes:
+        """The first `n` bytes, to tell a library file from anything else without reading all of it."""
+        with self.files[name]() as f:
+            return f.read(n)
+
+    def head_text(self, name: str, n: int = HEAD) -> str:
+        """The head as text, cut back to its last whole line."""
+        raw = self.head(name, n)
+        text = _decode(raw)
+        return text if len(raw) < n else text[:max(text.rfind("\n"), 0)]
+
     def read(self, name: str) -> bytes:
-        data = self.files[name]()
+        data = _read_capped(self.files[name]())
         self.total += len(data)
         if self.total > MAX_TOTAL:
             raise ValueError("That export is too large to be a music library")
         return data
 
     def text(self, name: str) -> str:
-        raw = self.read(name)
-        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-            return raw.decode("utf-16")
-        return raw.decode("utf-8-sig", errors="replace")
+        return _decode(self.read(name))
 
     def json(self, name: str):
         try:
@@ -127,6 +155,13 @@ class Export:
         want = {b.casefold() for b in basenames}
         return sorted(n for n in self.files
                       if PurePosixPath(n).name.casefold() in want and under.casefold() in n.casefold())
+
+
+def _decode(raw: bytes) -> str:
+    """UTF-16 when it starts with a byte-order mark (the Music app's text export), else UTF-8."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw[:len(raw) - len(raw) % 2].decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _clean(p: str) -> str:
@@ -191,7 +226,7 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
                 continue
             out.update(_zip_files(inner, name + "/", depth + 1, walk))
         elif low.endswith(READ_SUFFIXES) and not PurePosixPath(name).name.startswith("._"):
-            out[name] = (lambda info=info, z=z: _read_capped(z.open(info)))
+            out[name] = (lambda info=info, z=z: z.open(info))
     return out
 
 
@@ -210,11 +245,10 @@ def read(export: Export) -> Library:
 
 
 def _track(title, artist, album=None, **extra) -> Track | None:
-    title = (title or "").strip()
-    artist = (artist or "").strip()
+    title, artist, album = _str(title), _str(artist), _str(album)
     if not title:
         return None
-    return Track(title=title, artists=[artist] if artist else [], album=(album or "").strip() or None, **extra)
+    return Track(title=title, artists=[artist] if artist else [], album=album or None, **extra)
 
 
 def _dedupe(tracks: list[Track]) -> list[Track]:
@@ -333,17 +367,31 @@ def _apple_privacy(export: Export) -> Library | None:
 # Library.xml is a property list: Tracks {id: {Track ID, Name, Artist, Album, Loved}}, Playlists [{Name, Playlist
 # Persistent ID, Playlist Items [{Track ID}]}], where Master, Distinguished Kind, Smart Info and Folder mark lists
 # the app made itself. A text export is tab-separated with a header row (Name, Artist, Album, ...).
+_TXT_NAME = {"name", "nom", "titre", "nombre", "título", "titel", "nome", "titolo"}
+_TXT_ARTIST = {"artist", "artiste", "artista", "künstler", "interprète", "interprete"}
+
+
+def _txt_columns(header: str) -> tuple[int, int, int | None] | None:
+    """(name, artist, album) column numbers of a Music text export's header row, or None if it isn't one."""
+    head = [c.strip().casefold() for c in header.split("\t")]
+    ni = next((i for i, c in enumerate(head) if c in _TXT_NAME), None)
+    ai = next((i for i, c in enumerate(head) if c in _TXT_ARTIST), None)
+    if ni is None or ai is None:
+        return None
+    return ni, ai, next((i for i, c in enumerate(head) if c in ("album", "álbum")), None)
+
+
 def _apple_xml(export: Export) -> Library | None:
     lib = Library("apple")
     found = False
     for name in export.names():
         low = name.lower()
         if low.endswith(".xml"):
-            raw = export.read(name)
-            if b"<plist" not in raw[:2000]:
+            head = export.head(name, 4096)  # a Music library says so at the top; anything else is never read
+            if b"<plist" not in head or b"Major Version" not in head:
                 continue
             try:
-                data = plistlib.loads(raw)
+                data = plistlib.loads(export.read(name))
             except (plistlib.InvalidFileException, ValueError, ExpatError):
                 continue  # an XML file that isn't a Music library
             if not isinstance(data, dict) or not isinstance(data.get("Tracks"), dict):
@@ -353,7 +401,7 @@ def _apple_xml(export: Export) -> Library | None:
             for tid, t in data["Tracks"].items():
                 if not isinstance(t, dict) or t.get("Podcast") or t.get("Movie") or t.get("TV Show"):
                     continue
-                tr = _track(t.get("Name"), t.get("Artist") or t.get("Album Artist"), _str(t.get("Album")))
+                tr = _track(t.get("Name"), t.get("Artist") or t.get("Album Artist"), t.get("Album"))
                 if tr:
                     by_id[str(t.get("Track ID", tid))] = tr
                     if t.get("Loved") or t.get("Favorited"):
@@ -367,13 +415,14 @@ def _apple_xml(export: Export) -> Library | None:
                 title = _str(p.get("Name")) or "Apple Music playlist"
                 lib.playlists.append(Playlist(str(p.get("Playlist Persistent ID") or title), title, songs))
         elif low.endswith(".txt"):
+            if _txt_columns(export.head_text(name, 4096).split("\n", 1)[0].rstrip("\r")) is None:
+                continue  # not a Music playlist export: never read in full
             rows = list(csv.reader(io.StringIO(export.text(name)), delimiter="\t"))
-            head = [c.strip().casefold() for c in rows[0]] if rows else []
-            if "name" not in head or "artist" not in head:
+            cols = _txt_columns("\t".join(rows[0])) if rows else None
+            if cols is None:
                 continue
             found = True
-            ni, ai = head.index("name"), head.index("artist")
-            li = head.index("album") if "album" in head else None
+            ni, ai, li = cols
             songs = [tr for r in rows[1:] if len(r) > max(ni, ai)
                      and (tr := _track(r[ni], r[ai], r[li] if li is not None and len(r) > li else None))]
             title = PurePosixPath(name).stem
@@ -382,12 +431,15 @@ def _apple_xml(export: Export) -> Library | None:
 
 
 # ---- YouTube Music: Google Takeout, "YouTube and YouTube Music" ------------------------------------------------
-# Folder and file names follow the account's language, so files are recognised by their header row:
-#   playlists/<title>-videos.csv: "Video ID,Playlist Video Creation Timestamp" (older exports: a playlist block,
-#     a blank line, then "Video Id,..."). Video ids only, no titles.
+# Takeout translates folder names, file names and header rows into the account's language, so each CSV is recognised
+# by the shape of its rows, from its first 64 KB, before it is read in full:
+#   playlists/<title>-videos.csv: a header ("Video ID,Playlist Video Creation Timestamp"), then one 11-character video
+#     id per row and a time (older exports: a playlist block and a blank line first). Video ids only, no titles.
 #   music (library and uploads)/music library songs.csv: Video ID, Song Title, Album Title, Artist Name 1, ...
-#   subscriptions/subscriptions.csv: Channel Id, Channel Url, Channel Title.
-_VIDEO_ID = re.compile(r"^[\w-]{11}$")
+#     (four or more columns, a video id first).
+#   subscriptions/subscriptions.csv: Channel Id, Channel Url, Channel Title (a UC... channel id first).
+_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 _SKIP_LISTS = {"watch later"}
 _LIKED_LISTS = {"liked music"}
 
@@ -397,6 +449,22 @@ def _playlist_title(path: str) -> str:
     return re.sub(r"(?i)[-_ ]+videos?$", "", stem).strip() or stem
 
 
+def _takeout_kind(rows: list[list[str]]) -> tuple[str, int] | None:
+    """("subs" | "library" | "playlist", the header row's index) from a CSV's first rows, or None."""
+    for i, r in enumerate(rows[:12]):
+        nxt = [x for x in rows[i + 1:i + 4] if x and any(c.strip() for c in x)]
+        if not r or not nxt:
+            continue
+        if all(len(x) >= 3 and _CHANNEL_ID.match(x[0].strip()) for x in nxt):
+            return "subs", i
+        if not _VIDEO_ID.match(r[0].strip()) and all(_VIDEO_ID.match(x[0].strip()) for x in nxt):
+            if all(len(x) >= 4 and x[1].strip() for x in nxt):
+                return "library", i
+            if all(len(x) <= 3 for x in nxt):
+                return "playlist", i
+    return None
+
+
 def _takeout(export: Export) -> Library | None:
     library: dict[str, Track] = {}
     lists: list[tuple[str, list[str]]] = []
@@ -404,31 +472,29 @@ def _takeout(export: Export) -> Library | None:
     for name in export.names():
         if not name.lower().endswith(".csv"):
             continue
-        rows = list(csv.reader(io.StringIO(export.text(name))))
-        if not rows:
-            continue
-        head = [c.strip().casefold() for c in rows[0]]
-        if head[:1] == ["channel id"] or (PurePosixPath(name).name.lower() == "subscriptions.csv" and len(head) >= 3):
+        kind = _takeout_kind(list(csv.reader(io.StringIO(export.head_text(name)))))
+        if kind is None:
+            continue  # not a library file (comments, the list of playlists, ...): never read in full
+        what, at = kind
+        rows = list(csv.reader(io.StringIO(export.text(name))))[at:]
+        if what == "subs":
             for r in rows[1:]:
-                if len(r) >= 3 and r[0].strip().startswith("UC") and r[2].strip():
+                if len(r) >= 3 and _CHANNEL_ID.match(r[0].strip()) and r[2].strip():
                     artists.append({"name": r[2].strip(), "artist_id": r[0].strip()})
-            continue
-        if "video id" in head and "song title" in head:
-            vi, ti = head.index("video id"), head.index("song title")
-            al = head.index("album title") if "album title" in head else None
-            arts = [i for i, c in enumerate(head) if c.startswith("artist name")]
+        elif what == "library":
+            head = [c.strip().casefold() for c in rows[0]]
+            # English headers name the columns; other languages keep Takeout's order: id, title, album, artists
+            ti = head.index("song title") if "song title" in head else 1
+            al = head.index("album title") if "album title" in head else 2
+            arts = [i for i, c in enumerate(head) if c.startswith("artist name")] or list(range(3, len(head) or 4))
             for r in rows[1:]:
-                vid = r[vi].strip() if len(r) > vi else ""
+                vid = r[0].strip() if r else ""
                 if _VIDEO_ID.match(vid) and len(r) > ti and r[ti].strip():
                     library[vid] = Track(title=r[ti].strip(), video_id=vid,
                                          artists=[r[i].strip() for i in arts if len(r) > i and r[i].strip()],
-                                         album=(r[al].strip() or None) if al is not None and len(r) > al else None)
-            continue
-        start = next((i for i, r in enumerate(rows[:12]) if r and r[0].strip().casefold() == "video id"), None)
-        if start is None:
-            continue  # playlists.csv (the list of playlists) or a file that isn't a playlist
-        ids = [r[0].strip() for r in rows[start + 1:] if r and _VIDEO_ID.match(r[0].strip())]
-        lists.append((name, ids))
+                                         album=(r[al].strip() or None) if len(r) > al else None)
+        else:
+            lists.append((name, [r[0].strip() for r in rows[1:] if r and _VIDEO_ID.match(r[0].strip())]))
     if not (library or lists or artists):
         return None
     lib = Library("youtube")
@@ -447,7 +513,10 @@ def _takeout(export: Export) -> Library | None:
 
 
 def _str(v) -> str:
-    return "" if v is None else str(v).strip()
+    """Text from a JSON value that should be text: numbers become text, a list of names becomes "a, b"."""
+    if isinstance(v, list):
+        return ", ".join(x for x in (_str(i) for i in v) if x)
+    return "" if v is None or isinstance(v, dict) else str(v).strip()
 
 
 def _list(data) -> list[dict]:

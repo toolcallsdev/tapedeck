@@ -28,7 +28,7 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, config, exports, service, spotify, stream
-from .service import Conflict, Deck, NotFound
+from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
 
 logger = logging.getLogger("tapedeck")
@@ -198,9 +198,30 @@ IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes
 IMPORT_FILES_MAX = 200 * 1024 ** 2
 
 
+def _json_export(raw: bytes) -> "exports.Export":
+    """The JSON a browser or the Mac app sends for an unpacked folder, as an Export. Runs on a worker thread."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise ValueError("body must be JSON") from e
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    files, binary, zips = data.get("files") or {}, data.get("raw") or {}, data.get("zips") or {}
+    for what, m in (("files", files), ("raw", binary), ("zips", zips)):
+        if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
+            raise BadRequest(f'{what} must be {{"path": "{"text" if what == "files" else "base64"}"}}')
+    try:
+        decoded = {k: base64.b64decode(v, validate=True) for k, v in binary.items()}
+        raw_zips = {k: base64.b64decode(v, validate=True) for k, v in zips.items()}
+    except ValueError as e:
+        raise ValueError("raw and zips must be base64") from e
+    return exports.Export.from_files({**{k: v.encode() for k, v in files.items()}, **decoded}, raw_zips)
+
+
 async def r_my_import(request):
     """GET: the latest library import and its progress. POST: start one, from the export zip as the raw body
-    (Content-Type application/zip), or from JSON {"files": {"path/in/export": "text"}} picked out of a folder."""
+    (Content-Type application/zip), or from JSON picked out of a folder: {"files": {"path/in/export": "text"},
+    "raw": {path: base64} for files whose bytes matter (a UTF-16 text export), "zips": {path: base64}}."""
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).library_import()))
     d = deck(request)
@@ -213,23 +234,8 @@ async def r_my_import(request):
             raw += chunk
             if len(raw) > IMPORT_FILES_MAX:
                 raise ValueError("Those files are too large to be a music library")
-        try:
-            data = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise ValueError("body must be JSON") from e
-        if not isinstance(data, dict):
-            raise ValueError("body must be a JSON object")
-        files, zips = data.get("files"), data.get("zips") or {}
-        if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
-            raise ValueError('files must be {"path": "text"}')
-        if not isinstance(zips, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in zips.items()):
-            raise ValueError('zips must be {"path": "base64"}')
-        try:
-            raw_zips = {k: base64.b64decode(v, validate=True) for k, v in zips.items()}
-        except ValueError as e:
-            raise ValueError("zips must be base64") from e
-        export = exports.Export.from_files({k: v.encode() for k, v in files.items()}, raw_zips)
-        return ok(await _thread(lambda: d.import_library(export)), 201)
+        # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with the import.
+        return ok(await _thread(lambda: d.import_library(_json_export(bytes(raw)))), 201)
     tmp = config.data_dir() / "import-upload"
     tmp.mkdir(parents=True, exist_ok=True)
     path = tmp / f"{secrets.token_hex(8)}.zip"

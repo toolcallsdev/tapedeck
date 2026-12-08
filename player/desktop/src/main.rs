@@ -309,7 +309,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         tasks.push(after(secs, Msg::StartBench));
     }
     if let Some(p) = env("TAPEDECK_IMPORT") {
-        tasks.push(app.update(Message::ImportPath(p.into())).map(Msg::App));
+        tasks.push(app.update(Message::ImportPath(p.into())).map(app_msg));
     }
     if let Some(id) = env("TAPEDECK_PLAY") {
         let c = app.client().clone();
@@ -395,17 +395,18 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
-        Msg::App(Message::ImportChoose) => {
+        Msg::App(m) if matches!(*m, Message::ImportChoose) => {
             if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
         }
         Msg::Picked(p) => {
             d.picking = false;
             match p {
-                Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
+                Some(p) => d.app.update(Message::ImportPath(p)).map(app_msg),
                 None => Task::none(),
             }
         }
-        Msg::App(Message::OpenLink(url)) => {
+        Msg::App(m) if matches!(*m, Message::OpenLink(_)) => {
+            let Message::OpenLink(url) = *m else { return Task::none() };
             if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
                 eprintln!("couldn't open {url}: {e}");
             }

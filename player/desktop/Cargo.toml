@@ -9,6 +9,8 @@ name = "tapedeck-player"
 path = "src/main.rs"
 
 [dependencies]
+# Listen anywhere: the phone address as a QR code (no image/svg renderers; the app draws the modules).
+qrcode = { version = "0.14", default-features = false }
 tapedeck-core = { path = "../core" }
 tapedeck-ui = { path = "../ui" }
 tapedeck-audio-native = { path = "../audio-native" }

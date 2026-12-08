@@ -24,12 +24,14 @@ pub const NOTHING_HERE: &str = if cfg!(target_os = "macos") {
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const PHONES: &str = "Phones on this Wi-Fi:";
+pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub enum Action {
+    Anywhere,
     ShowLog,
     Restart,
     Remove,
@@ -44,6 +46,7 @@ pub struct Bar {
     restart: MenuItem,
     remove: MenuItem,
     lan: MenuItem,
+    anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
 }
@@ -63,6 +66,7 @@ impl Bar {
             }),
         );
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
+        let anywhere = MenuItem::new(ANYWHERE_ITEM, true, None);
         let log = MenuItem::new("Show Server Log", true, None);
         let restart = MenuItem::new("Restart Server", true, None);
         let remove = MenuItem::new(REMOVE_ITEM, true, None);
@@ -73,6 +77,7 @@ impl Bar {
                 &about,
                 &PredefinedMenuItem::separator(),
                 &lan,
+                &anywhere,
                 &log,
                 &restart,
                 &PredefinedMenuItem::separator(),
@@ -94,7 +99,7 @@ impl Bar {
         }
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, log, restart, remove, lan, intel })
+        Some(Self { _menu: menu, log, restart, remove, lan, anywhere, intel })
     }
 
     /// Windows: one "Tapedeck" menu in the window's menu bar with the server items and About. (Hide, Show All and
@@ -122,7 +127,9 @@ impl Bar {
         .ok()?;
         let menu = Menu::new();
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
-        Some(Self { _menu: menu, log, restart, remove, lan, intel: None })
+        // Listen Anywhere sets up Tailscale on macOS only: the item exists but is not in the Windows menu.
+        let anywhere = MenuItem::new(ANYWHERE_ITEM, false, None);
+        Some(Self { _menu: menu, log, restart, remove, lan, anywhere, intel: None })
     }
 
     /// Windows: show the menu in the window `hwnd` (from `iced::window::run`). Call on the window's thread.
@@ -146,7 +153,9 @@ impl Bar {
     }
 
     pub fn match_id(&self, id: &muda::MenuId) -> Option<Action> {
-        if *id == *self.log.id() {
+        if *id == *self.anywhere.id() {
+            Some(Action::Anywhere)
+        } else if *id == *self.log.id() {
             Some(Action::ShowLog)
         } else if *id == *self.restart.id() {
             Some(Action::Restart)

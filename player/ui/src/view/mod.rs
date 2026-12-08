@@ -235,9 +235,9 @@ impl App {
         };
         let cover = w::shadowed(cover, th::R_PANEL, th::SHADOW_COVER);
 
-        let (title, sub) = match cur {
-            Some(t) => (t.title.clone(), sub_line(t)),
-            None => ("Nothing playing".to_owned(), "Pick a song in Discover or press ⌘K".to_owned()),
+        let (title, sub): (String, El<'_>) = match cur {
+            Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true)),
+            None => ("Nothing playing".to_owned(), w::one("Pick a song in Discover or press ⌘K", th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => self.heart_button(t, th::ICON),
@@ -247,7 +247,7 @@ impl App {
             column![
                 w::one(title, th::COLUMN_TITLE, th::fade(th::TEXT, fade)),
                 Space::new().height(th::LINE_GAP),
-                w::one(sub, th::BODY, th::fade(th::TEXT_2, fade)),
+                sub,
             ]
             .width(Length::Fill),
             heart,
@@ -533,7 +533,10 @@ impl App {
         };
         let info = column![
             w::one(cur.map_or("Nothing playing", |t| t.title.as_str()), th::TITLE, th::fade(th::TEXT, fade)),
-            w::one(cur.map(|t| t.artist_line()).unwrap_or_default(), th::SECONDARY, th::fade(th::TEXT_2, fade)),
+            match cur {
+                Some(t) => self.sub_links(t, th::SECONDARY, fade, false),
+                None => Space::new().height(th::SECONDARY.line).into(),
+            },
         ]
         .width(th::CAPSULE_INFO_W);
         let transport = row![
@@ -629,11 +632,42 @@ impl App {
     }
 }
 
-/// `artists · album` (album left out when unknown).
-pub(crate) fn sub_line(t: &Track) -> String {
-    match &t.album {
-        Some(a) if !a.is_empty() => format!("{} · {a}", t.artist_line()),
-        _ => t.artist_line(),
+/// The line under the playing song's title, `artists · album` (album left out when unknown), in parts,
+/// each with the page a click on it opens (`None`: the id is unknown, plain text).
+pub(crate) fn sub_parts(t: &Track) -> Vec<(String, Option<Route>)> {
+    let mut parts = vec![(t.artist_line(), t.artist_id.clone().map(Route::Artist))];
+    if let Some(a) = t.album.as_ref().filter(|a| !a.is_empty()) {
+        parts.push((a.clone(), t.album_id.clone().map(Route::Album)));
+    }
+    parts
+}
+
+impl App {
+    /// The `sub_parts` line where the artists open the artist page and the album the album page (`album`
+    /// false: artists only); a part brightens to the title colour under the pointer. Parts without an id
+    /// stay plain text.
+    pub(crate) fn sub_links(&self, t: &Track, ty: th::Type, fade: f32, album: bool) -> El<'_> {
+        // Each part takes the width it needs out of what is left, so a long line still ends in "…".
+        let mut r = row![].align_y(iced::Center);
+        for (k, (label, route)) in sub_parts(t).into_iter().take(if album { 2 } else { 1 }).enumerate() {
+            if k > 0 {
+                r = r.push(w::t(" · ", ty, th::fade(th::TEXT_2, fade)));
+            }
+            let part: El<'_> = match route {
+                Some(route) => {
+                    let h = Hover::Sub(k);
+                    let color = if self.hover == Some(h) { th::TEXT } else { th::TEXT_2 };
+                    let b = button(w::one(label, ty, th::fade(color, fade)).shrink())
+                        .padding(0)
+                        .style(|_, _| button::Style::default())
+                        .on_press(Message::Go(route));
+                    mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+                }
+                None => w::one(label, ty, th::fade(th::TEXT_2, fade)).shrink().into(),
+            };
+            r = r.push(part);
+        }
+        r.into()
     }
 }
 
@@ -658,5 +692,42 @@ pub(crate) fn bare_field(_: &iced::Theme, _: text_input::Status) -> text_input::
         placeholder: th::TEXT_3,
         value: th::TEXT,
         selection: th::SELECTION,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(artist_id: Option<&str>, album: Option<&str>, album_id: Option<&str>) -> Track {
+        Track {
+            title: "Sail".into(),
+            artists: vec!["Don Toliver".into()],
+            album: album.map(Into::into),
+            artist_id: artist_id.map(Into::into),
+            album_id: album_id.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// "Don Toliver · NITROUS" under the title: the artist opens the artist page, the album the album page.
+    #[test]
+    fn sub_line_parts_open_artist_and_album() {
+        let t = track(Some("UC1"), Some("NITROUS"), Some("MPRE1"));
+        assert_eq!(
+            sub_parts(&t),
+            vec![
+                ("Don Toliver".to_owned(), Some(Route::Artist("UC1".into()))),
+                ("NITROUS".to_owned(), Some(Route::Album("MPRE1".into()))),
+            ]
+        );
+        // A missing id leaves that part as plain text.
+        let t = track(None, Some("NITROUS"), None);
+        assert_eq!(sub_parts(&t), vec![("Don Toliver".to_owned(), None), ("NITROUS".to_owned(), None)]);
+        let t = track(Some("UC1"), Some("NITROUS"), None);
+        assert_eq!(sub_parts(&t)[1], ("NITROUS".to_owned(), None));
+        // No album: only the artist part.
+        let t = track(Some("UC1"), None, Some("MPRE1"));
+        assert_eq!(sub_parts(&t), vec![("Don Toliver".to_owned(), Some(Route::Artist("UC1".into())))]);
     }
 }

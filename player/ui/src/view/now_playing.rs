@@ -1,7 +1,7 @@
 //! Full-screen player (`now-playing.png`, ⇧⌘F or the lyrics button): cover block
 //! on the left, eight synced lyric lines on the right, on the tint gradient.
 
-use super::{El, sub_line};
+use super::El;
 use crate::app::{App, Load, Message, NpTab, Route};
 use crate::covers::{PX_LARGE, PX_SMALL};
 use crate::theme::{self as th, icon, motion};
@@ -74,9 +74,9 @@ impl App {
             Some(t) => self.cover_faded(t, PX_LARGE, th::COVER_FULL, th::R_FULL_COVER, fade),
             None => w::cover(None, th::COVER_FULL, th::R_FULL_COVER, 1.0),
         };
-        let (title, sub) = match cur {
-            Some(t) => (t.title.clone(), sub_line(t)),
-            None => ("Nothing playing".to_owned(), String::new()),
+        let (title, sub): (String, El<'_>) = match cur {
+            Some(t) => (t.title.clone(), self.sub_links(t, th::FULL_SUB, fade, true)),
+            None => ("Nothing playing".to_owned(), Space::new().height(th::FULL_SUB.line).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => self.heart_button(t, th::ICON),
@@ -90,7 +90,7 @@ impl App {
                 column![
                     w::one(title, th::FULL_TITLE, th::fade(th::TEXT, fade)),
                     Space::new().height(th::LINE_GAP),
-                    w::one(sub, th::FULL_SUB, th::fade(th::TEXT_2, fade)),
+                    sub,
                 ]
                 .width(Length::Fill),
                 heart,

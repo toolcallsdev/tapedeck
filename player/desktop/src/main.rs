@@ -1,9 +1,14 @@
-//! tapedeck desktop player: the shared UI with native audio and the session in the Keychain.
+//! tapedeck desktop player: the shared UI with native audio and the session in the system's credential store
+//! (Keychain, Windows Credential Manager, the Secret Service on Linux).
+//!
+//! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
+//! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
 //!
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
 //!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
-//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_IMPORT=<path>          on the Bring your library page, import this export zip, folder or file
 //!   TAPEDECK_PLAY=<video_id>        start playing this song first
 //!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
 //!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
@@ -18,11 +23,17 @@
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
 //!   TAPEDECK_TOUR=<n>               show the first-run tour at stop n (1-5)
 //!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
-//!   TAPEDECK_PERF=1                 print the time from opening the command pane to its first presented frame, by stage,
-//!                                   and how long each track change holds the UI thread
+//!   TAPEDECK_PERF=1                 print the time from process start to the first frame, the time from opening the
+//!                                   command pane to its first presented frame, by stage, and how long each track
+//!                                   change holds the UI thread
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
-//!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
+//!   TAPEDECK_ANYWHERE=guide|check[:serve|:funnel]  open Listen Anywhere on the guide or the connection check,
+//!                                   then press Turn On (serve) or the public switch (funnel)
+//!   TAPEDECK_TAILSCALE=<path|none>  the tailscale CLI to use (a stand-in script), or none for "not installed"
+//!                                   (`player/desktop/dev/fake-tailscale` with FAKE_TS=<state> stands in for it)
+//!   TAPEDECK_ANYWHERE_REACHABLE=1   treat the secure address as answering (the stand-in's address can't)
+//!   TAPEDECK_SIZE=<w>x<h>          window size (default 1440x900)
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
 //!   TAPEDECK_KEEP_ON=1              with TAPEDECK_TOKEN: treat the server at TAPEDECK_URL (a localhost port) as this Mac's
 //!                                   own, with "Keep my music on" switched on in memory: polls it, holds the power
@@ -36,13 +47,15 @@
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
 //! below other windows; if anything activated it anyway, focus goes back to the app that had it.
+// Windows release builds are a windowed app: no console window opens next to the player.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use iced::{Element, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::AudioBackend;
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
-/// Server address + token as one Keychain item (service "tapedeck", account "session").
+/// Server address + token as one credential-store item (service "tapedeck", account "session").
 struct Keychain;
 
 impl Keychain {
@@ -82,12 +95,62 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, format!("{v}"));
         }
     }
+    fn shortcuts_shown(&self) -> bool {
+        shortcuts_file().is_some_and(|f| f.exists())
+    }
+    fn save_shortcuts_shown(&self) {
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = shortcuts_file() {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, "1");
+        }
+    }
 }
 
-/// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.
+/// `~/Library/Application Support/tapedeck/shortcuts-shown`: there once the keyboard tip was shown.
+fn shortcuts_file() -> Option<std::path::PathBuf> {
+    volume_file().map(|f| f.with_file_name("shortcuts-shown"))
+}
+
+/// The last volume, one number: `~/Library/Application Support/tapedeck/volume` on macOS, `volume` in the app's
+/// support folder elsewhere (`local::paths`).
 fn volume_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"))
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")?;
+        return Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"));
+    }
+    Some(local::paths(&local::home()).support.join("volume"))
+}
+
+/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
+/// service left behind without its mode file (an earlier removal that the running app undid). The result is printed,
+/// and on Windows shown in a dialog too (a release build there has no console).
+fn remove_server(delete_data: bool) -> ! {
+    let p = local::paths(&local::home());
+    let say = |ok: bool, text: &str| {
+        if ok { println!("{text}") } else { eprintln!("{text}") }
+        if cfg!(windows) {
+            if ok { menu::info(text) } else { menu::warn(text) }
+        }
+    };
+    if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
+        say(true, menu::NOTHING_HERE);
+        std::process::exit(0);
+    }
+    match local::uninstall(&p, delete_data) {
+        Ok(()) => {
+            say(true, menu::REMOVED);
+            std::process::exit(0)
+        }
+        Err(e) => {
+            say(false, &format!("Tapedeck couldn't remove its server: {e}"));
+            std::process::exit(1)
+        }
+    }
 }
 
 /// Dev only: a session from the environment that never touches the Keychain.
@@ -127,6 +190,7 @@ impl AudioBackend for NoAudio {
     }
 }
 
+mod anywhere;
 mod awake;
 mod local;
 mod menu;
@@ -140,8 +204,12 @@ struct Desktop {
     queue_shelf: Option<(String, usize)>,
     seek: Option<f64>,
     drag: Option<(usize, f32)>,
+    /// The Bring your library Open panel is up.
+    picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
+    /// `TAPEDECK_PERF`: still waiting for the first frame.
+    awaiting_first_frame: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +221,13 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    FirstFrame,
+    /// The Bring your library picker closed: the chosen export, or nothing.
+    Picked(Option<std::path::PathBuf>),
 }
+
+/// When `main` started, for the first-frame timing.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn after(secs: f64, m: Msg) -> Task<Msg> {
     Task::perform(
@@ -180,6 +254,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "activity" => Route::Activity,
         "privacy" => Route::Privacy,
         "system" => Route::System,
+        "import" => Route::Import,
         "queue" => Route::Queue,
         "now" => Route::NowPlaying,
         "login" => Route::Login,
@@ -275,6 +350,9 @@ fn boot() -> (Desktop, Task<Msg>) {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
         tasks.push(after(secs, Msg::StartBench));
     }
+    if let Some(p) = env("TAPEDECK_IMPORT") {
+        tasks.push(app.update(Message::ImportPath(p.into())).map(Msg::App));
+    }
     if let Some(id) = env("TAPEDECK_PLAY") {
         let c = app.client().clone();
         tasks.push(Task::perform(async move { c.track(&id).await.ok() }, |t| match t {
@@ -307,12 +385,50 @@ fn boot() -> (Desktop, Task<Msg>) {
     let consent = env("TAPEDECK_SETUP").as_deref() == Some("keep-on");
     let panel = env("TAPEDECK_PANEL").as_deref() == Some("power");
     tasks.push(setup.harness(dev_server, consent, panel, power).map(Msg::Setup));
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
+    if let Some(v) = env("TAPEDECK_ANYWHERE") {
+        let (screen, press) = v.split_once(':').map_or((v.as_str(), ""), |(a, b)| (a, b));
+        let mut open = |view| tasks.push(Task::done(Msg::Setup(setup::Msg::AnywhereOpen(view))));
+        match screen {
+            "guide" => open(setup::View::Guide),
+            "check" => open(setup::View::Check),
+            _ => {}
+        }
+        // Press a button once the first look at Tailscale is in (`guide:serve`, `check:funnel`).
+        match press {
+            "serve" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFix(anywhere::Fix::Serve)))),
+            "funnel" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFunnel(true)))),
+            _ => {}
+        }
+    }
+    let awaiting_first_frame = app.perf;
+    (
+        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, awaiting_first_frame },
+        Task::batch(tasks),
+    )
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
+        // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
+        // while it is open does nothing.
+        Msg::App(Message::ImportChoose) => {
+            if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
+        }
+        Msg::Picked(p) => {
+            d.picking = false;
+            match p {
+                Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
+                None => Task::none(),
+            }
+        }
+        Msg::App(Message::OpenLink(url)) => {
+            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+                eprintln!("couldn't open {url}: {e}");
+            }
+            Task::none()
+        }
         Msg::App(m) => {
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
@@ -353,6 +469,14 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
             d.app.bench = Some(Bench { start: None, frames: Vec::with_capacity(2000), secs: 5.0, px_per_s: 1400.0, done: false });
             Task::none()
         }
+        Msg::FirstFrame => {
+            if std::mem::take(&mut d.awaiting_first_frame)
+                && let Some(t0) = STARTED.get()
+            {
+                eprintln!("perf: first frame {:.0} ms after start", t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Task::none()
+        }
         Msg::Capture => window::latest().and_then(window::screenshot).map(Msg::Captured),
         Msg::Captured(s) => {
             if let Some(path) = &d.shot {
@@ -361,6 +485,26 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
             iced::exit()
         }
     }
+}
+
+/// True when the Open panel may open now (none is up); marks it up.
+fn begin_pick(picking: &mut bool) -> bool {
+    !std::mem::replace(picking, true)
+}
+
+/// The picker behind "Choose file or folder…": a zip, a Library.xml, or an unpacked export folder.
+async fn choose_export() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let downloads = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir());
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose your music export");
+    if let Some(d) = &downloads {
+        dialog = dialog.set_directory(d);
+    }
+    #[cfg(target_os = "macos")]
+    let picked = dialog.pick_file_or_folder().await;
+    #[cfg(not(target_os = "macos"))]
+    let picked = dialog.pick_file().await;
+    picked.map(|h| h.path().to_path_buf())
 }
 
 /// Save the capture at 1x (the design size) and, on a Retina screen, the full 2x too.
@@ -404,7 +548,11 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    Subscription::batch([d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)])
+    let mut subs = vec![d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)];
+    if d.awaiting_first_frame {
+        subs.push(window::frames().map(|_| Msg::FirstFrame));
+    }
+    Subscription::batch(subs)
 }
 
 /// The dev harness is driving this run (captures, benches, timings), or the caller asked for quiet.
@@ -510,6 +658,11 @@ mod quiet {
 }
 
 fn main() -> iced::Result {
+    let _ = STARTED.set(std::time::Instant::now());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--remove-server") {
+        remove_server(args.iter().any(|a| a == "--delete-data"));
+    }
     let quiet = quiet_mode();
     if quiet {
         quiet::rerun_in_bundle();
@@ -533,6 +686,15 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_click_while_the_open_panel_is_up_does_nothing() {
+        let mut picking = false;
+        assert!(begin_pick(&mut picking), "the first click opens the panel");
+        assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
+        picking = false; // the panel closed (Msg::Picked)
+        assert!(begin_pick(&mut picking));
+    }
 
     #[test]
     fn harness_routes_cover_every_page() {

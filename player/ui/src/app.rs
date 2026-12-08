@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
-    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, Job, Kind, Lyrics, Permission,
+    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, Job, Kind, Lyrics, Permission,
     Permissions, Playlist, PrivateRule, Queue, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
@@ -31,6 +31,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// Whether the keyboard shortcuts tip was shown already (it is shown once, ever).
+    fn shortcuts_shown(&self) -> bool {
+        false
+    }
+    fn save_shortcuts_shown(&self) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -55,6 +60,8 @@ pub enum Route {
     Activity,
     Privacy,
     System,
+    /// "Bring your library": import an account export from Spotify, Apple Music or YouTube Music.
+    Import,
     Queue,
     NowPlaying,
 }
@@ -173,6 +180,8 @@ pub enum Message {
     PlayRow(usize),
     /// Play item `.1` of feed shelf `.0` and queue the rest of the shelf.
     PlayShelf(usize, usize),
+    /// An empty page's button: play the first Discover shelf with a few songs in it.
+    PlayMix,
     Enqueue(Track, bool),
     QueueJump(usize),
     QueueMove(usize, usize),
@@ -285,6 +294,23 @@ pub enum Message {
     /// Drop Likes rows whose fade-out has finished.
     LikesPrune,
     Ignore,
+    /// Bring your library: open the file-or-folder picker (the desktop shell handles it).
+    ImportChoose,
+    /// A chosen or dropped export to read and send.
+    ImportPath(std::path::PathBuf),
+    /// A file dropped on the window (one message per file).
+    FileDropped(std::path::PathBuf),
+    /// The drop has settled: send everything dropped together as one import.
+    DropsSettled,
+    /// An upload's answer, tagged with the session it was sent in (an answer after a sign-out is dropped), and the
+    /// files it left out.
+    /// An error is `(from the server, text)`: only the server's answers can mean "signed out".
+    ImportSent(u64, Result<(Box<ImportJob>, Vec<String>), (bool, String)>),
+    /// Progress, tagged with the session it was asked in (an answer after a sign-out is dropped).
+    ImportLoaded(u64, Result<Option<Box<ImportJob>>, String>),
+    ImportPoll(Instant),
+    /// Open a web page in the browser (the desktop shell handles it).
+    OpenLink(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,6 +343,18 @@ pub(crate) struct Offline {
     pub checking: bool,
 }
 
+/// The shelf "Play a mix" plays: the first with at least three songs, and the index of its first song.
+pub(crate) fn mix_shelf(feed: &Feed) -> Option<(usize, usize)> {
+    feed.shelves.iter().enumerate().find_map(|(si, s)| {
+        let songs = s.items.iter().filter(|t| t.kind == Kind::Song && t.video_id.is_some()).count();
+        let first = s.items.iter().position(|t| t.kind == Kind::Song && t.video_id.is_some())?;
+        (songs >= 3).then_some((si, first))
+    })
+}
+
+/// Said once, on the first song the app plays.
+pub(crate) const SHORTCUTS_TIP: &str = "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.";
+
 /// What a failed song's row and toast say, from the audio error.
 pub(crate) fn play_error(e: &str) -> &'static str {
     if e.contains("502") || e.contains("403") || e.contains("refused") {
@@ -334,6 +372,7 @@ fn needs_server(m: &Message) -> bool {
             | Message::PlayNextAll(_)
             | Message::PlayRow(_)
             | Message::PlayShelf(..)
+            | Message::PlayMix
             | Message::PlayHistory(_)
             | Message::Download(..)
             | Message::DownloadMany(..)
@@ -419,6 +458,17 @@ pub struct App {
     pub(crate) rules: Load<Vec<PrivateRule>>,
     /// Server status (`/api/status`): System, and the YouTube banner on Discover.
     pub(crate) status: Load<Status>,
+    /// Bring your library: the latest import (`None` before the first), and a line while a file is read and sent
+    /// or why it failed (`true` = an error).
+    pub(crate) import: Load<Option<ImportJob>>,
+    pub(crate) import_note: Option<(bool, String)>,
+    /// Files dropped in one go, gathered until the drop settles; and a progress request in flight.
+    import_drops: Vec<std::path::PathBuf>,
+    import_polling: bool,
+    /// Files the last upload left out (too large, unreadable, not part of an export), shown under the drop zone.
+    pub(crate) import_skipped: Vec<String>,
+    /// Bumped at every sign-out: an upload answer from before it is dropped.
+    import_session: u64,
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
@@ -474,6 +524,10 @@ pub struct App {
     pub bench: Option<Bench>,
     /// Dev only: print the time from ⌘K to the pane's first frame.
     pub perf: bool,
+    /// Dev only (with `perf`): when the playing track was loaded, until its first sound is printed.
+    first_sound: Option<Instant>,
+    /// The shortcuts tip was considered this run (shown, or already shown before).
+    tip_said: bool,
 }
 
 /// What a background task failed with, as one line for the UI.
@@ -567,6 +621,12 @@ impl App {
             permissions: Load::Idle,
             rules: Load::Idle,
             status: Load::Idle,
+            import: Load::Idle,
+            import_note: None,
+            import_drops: Vec::new(),
+            import_polling: false,
+            import_skipped: Vec::new(),
+            import_session: 0,
             checking: false,
             lyrics: None,
             lyric_line: (None, now),
@@ -614,6 +674,8 @@ impl App {
             pane_perf: None,
             bench: None,
             perf: false,
+            first_sound: None,
+            tip_said: false,
         };
         let task = if signed_in {
             Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status()])
@@ -633,6 +695,60 @@ impl App {
     pub(crate) fn youtube_blocked(&self) -> Option<String> {
         let y = self.status.ready()?.youtube.as_ref()?;
         (y.youtube == Some(false)).then(|| y.detail.clone().unwrap_or_default())
+    }
+
+    fn load_import(&mut self) -> Task<Message> {
+        self.import_polling = true;
+        let c = self.client.clone();
+        let session = self.import_session;
+        Task::perform(async move { c.library_import().await.map(|j| j.map(Box::new)).map_err(err) }, move |r| {
+            Message::ImportLoaded(session, r)
+        })
+    }
+
+    /// An import is matching on the server: the Import page polls it.
+    pub(crate) fn import_running(&self) -> bool {
+        self.import.ready().and_then(|j| j.as_ref()).is_some_and(ImportJob::running)
+    }
+
+    /// Read a chosen export off the main thread (a zip can be hundreds of MB), then send it.
+    /// An upload is being read or sent right now.
+    pub(crate) fn import_sending(&self) -> bool {
+        matches!(self.import_note, Some((false, _)))
+    }
+
+    fn send_export(&mut self, paths: Vec<std::path::PathBuf>) -> Task<Message> {
+        if self.route == Route::Login || self.client.token().is_none() || paths.is_empty() {
+            return Task::none(); // signed out (perhaps while a drop settled): nothing to send it to
+        }
+        if self.import_sending() {
+            return Task::none(); // one upload at a time: the first one's answer decides
+        }
+        if self.import_running() {
+            self.import_note = Some((true, "An import is already running. Wait for it to finish.".to_owned()));
+            return Task::none();
+        }
+        self.import_note = Some((false, "Reading your export…".to_owned()));
+        self.import_skipped.clear();
+        let (c, session) = (self.client.clone(), self.import_session);
+        Task::perform(
+            async move {
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(tapedeck_core::export::read_many(&paths));
+                });
+                let upload = rx
+                    .await
+                    .map_err(|_| (false, "Tapedeck stopped reading that file.".to_owned()))?
+                    .map_err(|e| (false, e))?;
+                let skipped = match &upload {
+                    tapedeck_core::export::Upload::Files { skipped, .. } => skipped.clone(),
+                    tapedeck_core::export::Upload::Zip { .. } => Vec::new(),
+                };
+                c.import_library(upload).await.map(|j| (Box::new(j), skipped)).map_err(|e| (true, err(e)))
+            },
+            move |r| Message::ImportSent(session, r),
+        )
     }
 
     fn load_jobs(&self) -> Task<Message> {
@@ -934,6 +1050,7 @@ impl App {
                         tasks.push(self.load_lyrics());
                     }
                     if self.perf {
+                        self.first_sound = Some(t0);
                         eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
                     }
                 }
@@ -1052,6 +1169,15 @@ impl App {
                     self.jobs = Load::Loading;
                 }
                 self.load_jobs()
+            }
+            Route::Import => {
+                if matches!(self.import_note, Some((true, _))) {
+                    self.import_note = None; // an old error doesn't greet you on the way back
+                }
+                if !matches!(self.import, Load::Ready(_)) {
+                    self.import = Load::Loading;
+                }
+                self.load_import()
             }
             Route::History => {
                 self.history_focus = None;
@@ -1288,6 +1414,12 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 self.account = None;
+                self.import_session += 1;
+                self.import = Load::Idle;
+                self.import_note = None;
+                self.import_skipped.clear();
+                self.import_drops.clear();
+                self.import_polling = false; // its answer will be dropped, so nothing else would clear this
                 let old = self.client.clone();
                 let base = self.login.0.clone();
                 self.store.clear();
@@ -1532,6 +1664,10 @@ impl App {
                 let fx = self.queue.play_list(&rows, i, self.position);
                 self.run(fx)
             }
+            Message::PlayMix => match self.feed.ready().and_then(mix_shelf) {
+                Some((si, ii)) => self.update(Message::PlayShelf(si, ii)),
+                None => self.go(Route::Discover),
+            },
             Message::PlayShelf(si, ii) => {
                 let Some(s) = self.feed.ready().and_then(|f| f.shelves.get(si)) else { return Task::none() };
                 let Some(t) = s.items.get(ii).cloned() else { return Task::none() };
@@ -1710,6 +1846,56 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(e) => Task::batch([self.toast(format!("Rule not removed: {e}")), self.enter(Route::Privacy)]),
             },
+            Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
+            Message::ImportPath(p) => self.send_export(vec![p]),
+            // A drop on the sign-in screen, or while an upload is on its way, is not an import.
+            Message::FileDropped(_) if self.route == Route::Login || self.client.token().is_none() || self.import_sending() => {
+                Task::none()
+            }
+            Message::FileDropped(p) => {
+                // Several files dropped together arrive one message each: gather them, then send one import.
+                self.import_drops.push(p);
+                if self.import_drops.len() > 1 {
+                    return Task::none();
+                }
+                Task::perform(sleep(Duration::from_millis(250)), |_| Message::DropsSettled)
+            }
+            Message::DropsSettled => {
+                // A drop anywhere is meant as an import: show the page and start.
+                let paths = std::mem::take(&mut self.import_drops);
+                let go = if self.route == Route::Import { Task::none() } else { self.go(Route::Import) };
+                Task::batch([go, self.send_export(paths)])
+            }
+            Message::ImportSent(session, _) if session != self.import_session => Task::none(), // signed out since
+            Message::ImportSent(_, r) => match r {
+                Ok((job, skipped)) => {
+                    self.import_note = None;
+                    self.import_skipped = skipped;
+                    self.import = Load::Ready(Some(*job));
+                    Task::none()
+                }
+                Err((true, e)) => self.failed_or_signed_out(e, |a, e| a.import_note = Some((true, e))),
+                Err((false, e)) => {
+                    self.import_note = Some((true, e)); // a local file problem: its name may contain anything
+                    Task::none()
+                }
+            },
+            Message::ImportLoaded(session, _) if session != self.import_session => Task::none(), // signed out since
+            Message::ImportLoaded(_, r) => {
+                self.import_polling = false;
+                match r {
+                    Ok(j) => self.import = Load::Ready(j.map(|b| *b)),
+                    // A failed poll keeps what is on screen and the next tick tries again; signed out still signs out.
+                    Err(e) if matches!(self.import, Load::Ready(_)) => {
+                        let keep = self.import.clone();
+                        return self.failed_or_signed_out(e, move |a, _| a.import = keep);
+                    }
+                    Err(e) => return self.failed_or_signed_out(e, |a, e| a.import = Load::Failed(e)),
+                }
+                Task::none()
+            }
+            Message::ImportPoll(_) if self.import_polling => Task::none(), // the last answer hasn't come back yet
+            Message::ImportPoll(_) => self.load_import(),
             Message::StatusLoaded(r) => match r {
                 Ok(s) => {
                     self.status = Load::Ready(s);
@@ -2228,10 +2414,21 @@ impl App {
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
     fn tick(&mut self) -> Task<Message> {
         self.position = self.audio.position();
+        if self.position > 0.0
+            && let Some(t0) = self.first_sound.take()
+        {
+            eprintln!("perf: first sound {:.0} ms after the track was loaded", t0.elapsed().as_secs_f64() * 1e3);
+        }
         let mut fx = Vec::new();
+        let mut tip = Task::none();
         if !self.reported_playing && self.audio.is_playing() && self.position > 0.0 {
             self.reported_playing = true;
             fx.extend(self.queue.on_playing());
+            if !self.tip_said && !self.store.shortcuts_shown() {
+                self.store.save_shortcuts_shown();
+                tip = self.toast(SHORTCUTS_TIP.to_owned());
+            }
+            self.tip_said = true; // once per run even where nothing is saved (dev runs)
             if let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) {
                 self.row_errors.remove(&v);
             }
@@ -2260,10 +2457,10 @@ impl App {
                 None => format!("Can't play: {e}"),
             };
             if self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg) {
-                return Task::batch([self.run(fx), self.error_toast(msg, Message::RetryPlay)]);
+                return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
-        self.run(fx)
+        Task::batch([self.run(fx), tip])
     }
 
     /// One display frame while something animates (or the scroll benchmark runs).
@@ -2627,9 +2824,13 @@ impl App {
             // A drag on the Queue page ends wherever the button comes up.
             Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
             Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
+            Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
             _ => None,
         });
         let mut subs = vec![keys];
+        if self.route == Route::Import && self.import_running() {
+            subs.push(iced::time::every(Duration::from_millis(th::IMPORT_POLL_MS)).map(Message::ImportPoll));
+        }
         // Poll audio while a song is queued: 10 Hz on Now Playing (synced lyrics), 4 Hz elsewhere, 1 Hz while
         // paused so a load error, a missing audio device or a seek while paused still shows.
         if self.queue.current().is_some() {
@@ -2807,6 +3008,8 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        /// What `position()` answers: above 0 once "audio" is sounding.
+        pub pos: f64,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
@@ -2824,7 +3027,7 @@ mod tests {
             self.0.borrow_mut().volumes.push(v);
         }
         fn position(&self) -> f64 {
-            0.0
+            self.0.borrow().pos
         }
         fn duration(&self) -> Option<f64> {
             Some(200.0)
@@ -2844,6 +3047,7 @@ mod tests {
     struct Store {
         volume: Option<f32>,
         saved: Rc<RefCell<Vec<f32>>>,
+        tip_shown: Rc<RefCell<bool>>,
     }
 
     impl SessionStore for Store {
@@ -2859,6 +3063,12 @@ mod tests {
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
         }
+        fn shortcuts_shown(&self) -> bool {
+            *self.tip_shown.borrow()
+        }
+        fn save_shortcuts_shown(&self) {
+            *self.tip_shown.borrow_mut() = true;
+        }
     }
 
     fn test_app() -> (App, Rc<RefCell<Calls>>) {
@@ -2866,6 +3076,15 @@ mod tests {
     }
 
     fn test_app_with(store: Store) -> (App, Rc<RefCell<Calls>>) {
+        // The app's own fonts, as the desktop app loads them at start: without them text is measured in whatever
+        // the system falls back to, which is wider on Windows and turns the 1440 search field compact.
+        static FONTS: std::sync::Once = std::sync::Once::new();
+        FONTS.call_once(|| {
+            let mut fs = iced::advanced::graphics::text::font_system().write().unwrap_or_else(|e| e.into_inner());
+            for f in th::FONTS {
+                fs.load_font(std::borrow::Cow::Borrowed(f));
+            }
+        });
         let calls = Rc::new(RefCell::new(Calls::default()));
         let (app, _) = App::new("http://127.0.0.1:9", Box::new(store), Box::new(FakeAudio(calls.clone())));
         (app, calls)
@@ -2957,7 +3176,7 @@ mod tests {
     #[test]
     fn saved_volume_comes_back_and_a_drag_saves_once() {
         let saved = Rc::new(RefCell::new(Vec::new()));
-        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone() });
+        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone(), ..Default::default() });
         assert_eq!(app.volume, 0.3);
         assert_eq!(calls.borrow().volumes.last(), Some(&0.3));
         let _ = app.update(Message::Volume(0.2));
@@ -3506,5 +3725,135 @@ mod tests {
         // Header-to-header pitch measured in design/final/discover.png: 223 px after quick picks, 277 after a cover shelf.
         assert_eq!(shelf_height("genius-mix") + th::SECTION_GAP, 223.0);
         assert!((shelf_height("moment") + th::SECTION_GAP - 277.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn play_a_mix_plays_the_first_shelf_with_songs() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayMix);
+        assert_eq!(app.route, Route::Discover, "no feed yet: the button goes to Discover");
+        let mut f = feed();
+        let lists = tapedeck_core::Shelf {
+            id: "catalog-mood-chill".into(),
+            title: "Chill".into(),
+            subtitle: None,
+            items: vec![Track { title: "A list".into(), kind: Kind::Playlist, playlist_id: Some("RDx".into()), ..Default::default() }],
+        };
+        f.shelves.insert(0, lists);
+        assert_eq!(mix_shelf(&f), Some((1, 0)), "a shelf of playlists is not a mix");
+        app.feed = Load::Ready(f);
+        let _ = app.update(Message::PlayMix);
+        assert_eq!(calls.borrow().loads, 1);
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.clone()).as_deref(), Some("genius-mix0"));
+        assert_eq!(app.playing_from.as_deref(), Some("Quick picks"));
+    }
+
+    #[test]
+    fn the_shortcuts_tip_shows_on_the_first_sound_and_never_again() {
+        let store = Store::default();
+        let shown = store.tip_shown.clone();
+        let (mut app, calls) = test_app_with(store);
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.is_none(), "not before the song sounds");
+        calls.borrow_mut().pos = 0.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == SHORTCUTS_TIP));
+        assert!(*shown.borrow());
+        let _ = app.update(Message::ToastClose);
+        calls.borrow_mut().pos = 0.0;
+        let _ = app.update(Message::Next);
+        calls.borrow_mut().pos = 0.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast.is_none(), "said once only");
+    }
+
+    #[test]
+    fn the_first_launch_has_autoplay_on_and_half_volume() {
+        let (app, calls) = test_app();
+        assert!(app.queue.autoplay());
+        assert_eq!(app.volume, DEFAULT_VOLUME);
+        assert_eq!(calls.borrow().volumes.first(), Some(&0.5));
+    }
+
+    #[test]
+    fn files_dropped_together_are_one_import_and_old_errors_clear() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FileDropped("/x/Playlist1.json".into()));
+        let _ = app.update(Message::FileDropped("/x/YourLibrary.json".into()));
+        assert_eq!(app.import_drops.len(), 2, "both files wait for the drop to settle");
+        let _ = app.update(Message::DropsSettled);
+        assert!(app.import_drops.is_empty());
+        assert_eq!(app.route, Route::Import);
+        assert_eq!(app.import_note, Some((false, "Reading your export…".to_owned())), "one import started");
+        app.import_note = Some((true, "That zip is larger than 1 GB.".to_owned()));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::Import));
+        assert_eq!(app.import_note, None);
+    }
+
+    #[test]
+    fn a_progress_poll_waits_for_the_last_answer() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        assert!(app.import_polling);
+        let _ = app.update(Message::ImportLoaded(0, Ok(None)));
+        assert!(!app.import_polling);
+    }
+
+    fn job() -> Box<ImportJob> {
+        Box::new(ImportJob {
+            id: 1,
+            service: "spotify".into(),
+            state: "matching".into(),
+            error: None,
+            total: 1,
+            done: 0,
+            playlists: 1,
+            songs: Default::default(),
+            likes: Default::default(),
+            artists: Default::default(),
+            missed: vec![],
+            missed_count: 0,
+        })
+    }
+
+    #[test]
+    fn a_drop_on_the_sign_in_screen_is_not_an_import() {
+        let (mut app, _) = test_app();
+        app.route = Route::Login;
+        let _ = app.update(Message::FileDropped("/x/export.zip".into()));
+        assert!(app.import_drops.is_empty());
+        assert_eq!(app.route, Route::Login);
+    }
+
+    #[test]
+    fn a_second_upload_waits_for_the_first() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::ImportPath("/x/a.zip".into()));
+        assert!(app.import_sending());
+        app.import_skipped = vec!["kept".into()];
+        let _ = app.update(Message::ImportPath("/x/b.zip".into()));
+        assert_eq!(app.import_skipped, vec!["kept".to_owned()], "the second upload never started");
+        let _ = app.update(Message::FileDropped("/x/c.zip".into()));
+        assert!(app.import_drops.is_empty(), "a drop while one is on its way is ignored");
+    }
+
+    #[test]
+    fn upload_answers_sign_out_on_401_drop_after_sign_out_and_carry_the_skipped_list() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec!["cat.jpg (not part of a music export)".into()]))));
+        assert_eq!(app.import_skipped, vec!["cat.jpg (not part of a music export)".to_owned()]);
+        assert!(app.import_running());
+        let _ = app.update(Message::ImportSent(0, Err((false, "No library file Tapedeck could read: Playlist401.json (too large).".into()))));
+        assert_ne!(app.route, Route::Login, "a file name with 401 in it is not a sign-out");
+        let _ = app.update(Message::ImportSent(0, Err((true, "signed out (401)".into()))));
+        assert_eq!(app.route, Route::Login, "a 401 while sending signs out");
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec![]))));
+        assert!(matches!(app.import, Load::Idle), "an answer from before the sign-out is dropped");
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
+        assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
+        assert!(!app.import_polling, "and polling can start again after signing back in");
     }
 }

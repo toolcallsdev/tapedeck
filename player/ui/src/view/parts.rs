@@ -401,6 +401,11 @@ impl App {
     }
 }
 
+/// An empty page's "Play a mix" button.
+pub(crate) fn mix_button<'a>() -> El<'a> {
+    w::pill(Some(icon::PLAY), "Play a mix", &[], Pill::Primary, false, Some(Message::PlayMix))
+}
+
 /// `.empty`: icon, title, one sentence, and an optional button, centred.
 pub(crate) fn empty<'a>(glyph: char, title: impl IntoFragment<'a>, line: impl IntoFragment<'a>, action: Option<El<'a>>) -> El<'a> {
     let mut c = column![

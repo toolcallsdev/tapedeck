@@ -247,7 +247,7 @@ class Sources:
         for name, job in jobs.items():
             try:
                 out[name] = [t.to_dict() for t in job.result(timeout=max(0.1, deadline - time.monotonic()))]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - one service failing (any error) must not cost the others' answers
                 complete = False
                 job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
                 logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__, e)

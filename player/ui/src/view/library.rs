@@ -4,7 +4,7 @@
 
 use super::El;
 use super::detail::songs_and_time;
-use super::parts::{Act, Cols, Mark, empty, list_header, page, page_head};
+use super::parts::{Act, Cols, Mark, empty, list_header, mix_button, page, page_head};
 use crate::app::{App, Load, Message, library_filter_id};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap, Pill};
@@ -82,7 +82,7 @@ impl App {
         let head = page_head("Likes", songs_and_time(rows), tools.into());
         let now = self.now;
         let body = match &self.likes {
-            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", "Press ⌘L while a song plays.", None),
+            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", "Press ⌘L while a song plays.", Some(mix_button())),
             Load::Ready(_) => self.vlist(list_header(LIKES_COLS, None), th::LIST_HEAD, rows.len(), th::ROW, |i| {
                 let t = &rows[i];
                 // An unliked row fades out over 120 ms before it leaves.

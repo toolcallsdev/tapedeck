@@ -25,3 +25,7 @@ class Track:
     @classmethod
     def from_dict(cls, d: dict) -> "Track":
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+class Unreachable(Exception):
+    """A music service we read from (Spotify, Apple Music) did not answer. The server answers 502 with the message."""

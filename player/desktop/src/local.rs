@@ -906,7 +906,21 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
 }
 
 /// Runs `tapedeck token --init` with the runtime: adds missing tokens to the env file, never prints them.
+/// Skips spawning Python when the env file already has an owner token.
+/// Both tokens set, at least 16 characters, and different: what `tapedeck serve` needs to start.
+fn tokens_complete(env_text: &str) -> bool {
+    match (owner_token(env_text), env_value(env_text, "TAPEDECK_AGENT_TOKEN")) {
+        (Some(o), Some(a)) => o.len() >= 16 && a.len() >= 16 && o != a,
+        _ => false,
+    }
+}
+
 pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
+    if let Ok(text) = fs::read_to_string(&p.env)
+        && tokens_complete(&text)
+    {
+        return Ok(());
+    }
     let out = python(&runtime_dir(p))
         .args(["-I", "-c", "from tapedeck.cli import main; main(['token','--init'])"])
         .output()?;
@@ -1409,6 +1423,7 @@ pub fn healthy(port: u16) -> bool {
 /// Poll `/api/health` until it says tapedeck, for at most `secs`. Blocking: run it off the UI thread.
 pub fn wait_healthy(port: u16, secs: u64) -> Result<(), LocalError> {
     let start = Instant::now();
+    let mut step_ms = 25u64;
     loop {
         if is_tapedeck_health(port) {
             return Ok(());
@@ -1416,8 +1431,8 @@ pub fn wait_healthy(port: u16, secs: u64) -> Result<(), LocalError> {
         if start.elapsed() >= Duration::from_secs(secs) {
             return Err(LocalError::NotHealthy);
         }
-        // A cold server answers ~1.5 s after launch; a 500 ms poll added up to half a second to setup.
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(step_ms));
+        step_ms = (step_ms * 2).min(250);
     }
 }
 
@@ -1850,6 +1865,15 @@ mod tests {
         assert_eq!(intel_note(Some(arm), "aarch64"), None);
         assert_eq!(intel_note(None, "aarch64"), None);
         assert!(INTEL_NOTE.contains("48.0.1") && INTEL_NOTE.contains("known security advisories"));
+    }
+
+    #[test]
+    fn warm_start_needs_both_tokens_valid() {
+        let both = "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=agent-token-12345678\n";
+        assert!(tokens_complete(both));
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n"), "no agent token: run token --init");
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=short\n"));
+        assert!(!tokens_complete("TAPEDECK_OWNER_TOKEN=same-token-abcdefgh\nTAPEDECK_AGENT_TOKEN=same-token-abcdefgh\n"));
     }
 
     #[test]

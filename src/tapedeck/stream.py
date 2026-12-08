@@ -7,7 +7,6 @@ import threading
 import time
 
 import requests
-import yt_dlp
 
 from . import config
 from .library import FORMAT
@@ -111,6 +110,7 @@ def resolve(video_id: str) -> str:
         raise
     except (requests.RequestException, ValueError, KeyError, TypeError):
         logger.info("fast resolve of %s failed; using yt-dlp", video_id, exc_info=True)
+    import yt_dlp
     try:
         with yt_dlp.YoutubeDL(config.ytdl_opts(format=FORMAT)) as y:
             return y.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)["url"]

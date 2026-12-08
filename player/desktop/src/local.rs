@@ -594,7 +594,6 @@ fn python(runtime: &Path) -> Command {
 
 /// `Command::output` with a deadline: a hung helper (a cold PowerShell, a stuck schtasks) is killed instead of
 /// holding setup, or the app's start, forever.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn output_within(mut c: Command, limit: Duration) -> io::Result<std::process::Output> {
     use std::process::Stdio;
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -836,8 +835,16 @@ fn untar_with(mut cmd: Command, archive: &Path, progress: &AtomicU32, cancel: &A
 /// `.staged` folder without it is never used.
 const CHECKED: &str = ".checked";
 
+/// The import check normally takes about a second; a cold first-run scan can take far longer, but not this long.
+const SMOKE_LIMIT: Duration = Duration::from_secs(120);
+
 fn checked(dir: &Path) -> bool {
     dir.join(CHECKED).is_file()
+}
+
+/// How long ago the folder's check passed (the `CHECKED` file's modified time).
+fn checked_age(dir: &Path) -> Option<Duration> {
+    fs::metadata(dir.join(CHECKED)).ok()?.modified().ok()?.elapsed().ok()
 }
 
 /// True for `<build>.partial` (an older app's name) and for `<build>.partial-<pid>-<n>` whose process has ended
@@ -881,15 +888,20 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// Before an unpack: moves leftover partial folders of ended processes, other builds' staged runtimes, and this
-/// build's staged folder when it lacks `CHECKED` to the Trash. Never `current`, an installed build or a partial
-/// folder another running unpack is writing.
+/// A checked runtime of another build is kept this long: a second copy of the app (another version) may be about to
+/// install it.
+const OTHER_STAGED_KEEP: Duration = Duration::from_secs(24 * 3600);
+
+/// Before an unpack: moves leftover partial folders of ended processes, unchecked staged folders, and other builds'
+/// checked staged runtimes older than `OTHER_STAGED_KEEP` to the Trash. Never `current`, an installed build or a
+/// partial folder another running unpack is writing.
 fn sweep_stale(root: &Path, build: &str) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let stale = match name.strip_suffix(".staged") {
-            Some(b) => b != build || !checked(&e.path()),
+            Some(_) if !checked(&e.path()) => true,
+            Some(b) => b != build && checked_age(&e.path()).is_some_and(|age| age > OTHER_STAGED_KEEP),
             None => stale_partial(&name),
         };
         if stale {
@@ -931,10 +943,19 @@ pub fn stage_runtime(
         return Err(e);
     }
     if let Err(e) = fs::rename(&partial, &staged.dir) {
-        // Another unpack of the same build finished first: use its checked folder.
-        let _ = to_trash(&partial);
-        if !checked(&staged.dir) {
-            return Err(e.into());
+        if checked(&staged.dir) {
+            // Another unpack of the same build finished first: use its checked folder.
+            let _ = to_trash(&partial);
+        } else {
+            // An unchecked leftover the sweep couldn't move (a file held open on Windows): try once more.
+            let retried = to_trash(&staged.dir).is_ok() && fs::rename(&partial, &staged.dir).is_ok();
+            if !retried {
+                let _ = to_trash(&partial);
+                return Err(LocalError::Io(format!(
+                    "could not replace {} ({e}); move it to the Trash and try again",
+                    staged.dir.display()
+                )));
+            }
         }
     }
     progress.store(STAGED, Ordering::Relaxed);
@@ -956,10 +977,17 @@ fn fill_partial(archive: &Path, partial: &Path, progress: &AtomicU32, cancel: &A
     // briefly hold that descriptor; the exec then fails for a moment. Retry that one error.
     let mut tries = 0;
     let smoke = loop {
-        match python(partial).args(["-I", "-c", "import tapedeck.server"]).output() {
+        let mut check = python(partial);
+        check.args(["-I", "-c", "import tapedeck.server"]);
+        // A deadline, so a Python that hangs (a stalled first-run scan, a broken runtime) fails the check instead of
+        // leaving setup on "Checking" forever.
+        match output_within(check, SMOKE_LIMIT) {
             Err(e) if e.raw_os_error() == Some(26) && cfg!(target_os = "linux") && tries < 20 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err(LocalError::Runtime(format!("the server's Python check did not finish within {SMOKE_LIMIT:?}")))
             }
             // A runtime that cannot even start Python failed its check too, so F8 keeps the previous one.
             Err(e) => return Err(LocalError::Runtime(format!("could not start the server's Python: {e}"))),
@@ -2641,13 +2669,19 @@ mod tests {
         let root = runtime_root(&p);
         let live = format!("t1-test.partial-{}-999999", std::process::id());
         let dead = format!("t1-test.partial-{}-0", i32::MAX);
-        for d in ["b0-test", "t1-test.partial", "old-test.staged", &live, &dead] {
+        for d in ["b0-test", "t1-test.partial", "old-test.staged", "new-test.staged", "raw-test.staged", &live, &dead] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        fs::write(root.join("old-test.staged").join(CHECKED), "").unwrap();
+        // Another build's checked runtime: kept while fresh (a second copy of the app may install it), swept once old.
+        fs::write(root.join("new-test.staged").join(CHECKED), "").unwrap();
+        let old = fs::File::create(root.join("old-test.staged").join(CHECKED)).unwrap();
+        old.set_modified(std::time::SystemTime::now() - OTHER_STAGED_KEEP - Duration::from_secs(60)).unwrap();
         std::os::unix::fs::symlink("b0-test", root.join("current")).unwrap();
         stage(&res, &p, false).unwrap();
-        assert_eq!(entries(&root), vec!["b0-test".to_owned(), "current".into(), live, "t1-test.staged".into()]);
+        assert_eq!(
+            entries(&root),
+            vec!["b0-test".to_owned(), "current".into(), "new-test.staged".into(), live, "t1-test.staged".into()]
+        );
     }
 
     /// Review finding 5: a runtime whose Python can't start fails its check (so F8 can keep the old one), and its

@@ -87,10 +87,19 @@ m["size"] = len(data)
 json.dump(m, open(manifest, "w"), indent=2)
 ' "$WWW/tampered/Tapedeck-0.0.2-2.dmg" "$WWW/tampered/latest.json"
 
+# The Keychain route in release-manifest.sh hands minisign its key through a pipe (<(...)); prove minisign reads one.
+minisign -S -s <(cat "$KEYS/test.key") -x "$W/pipe.minisig" -m "$W/dist/Tapedeck-0.0.2-2.dmg" >/dev/null
+minisign -V -q -p "$KEYS/test.pub" -x "$W/pipe.minisig" -m "$W/dist/Tapedeck-0.0.2-2.dmg" || fail "minisign can't sign with a key from a pipe"
+echo "  ok: minisign signs with a secret key read from a pipe"
+
+# This run's own server: a token file proves an old server from an earlier run isn't the one answering.
+TOKEN="run-$$-$RANDOM"
+echo "$TOKEN" > "$WWW/token"
 /usr/bin/python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$WWW" > "$W/http.log" 2>&1 &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null || true' EXIT
-for _ in $(seq 1 50); do curl -sf "http://127.0.0.1:$PORT/good/latest.json" >/dev/null && break; sleep 0.1; done
+trap 'kill $SERVER 2>/dev/null || true; chmod 755 "$W/installed-readonly" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do [ "$(curl -sf "http://127.0.0.1:$PORT/token")" = "$TOKEN" ] && break; sleep 0.1; done
+kill -0 "$SERVER" 2>/dev/null && [ "$(curl -sf "http://127.0.0.1:$PORT/token")" = "$TOKEN" ] || fail "the test server didn't start on port $PORT"
 
 # run_app <case> [extra env...]: the app against www/<case>/latest.json with installed-<case>/Tapedeck.app (0.0.1).
 run_app() {
@@ -111,6 +120,9 @@ check_unchanged() {
   [ "$(info "$app" CFBundleShortVersionString) $(info "$app" CFBundleVersion)" = "0.0.1 1" ] || fail "$1: the installed app changed"
   [ ! -e "$app.new" ] && [ ! -e "$app.previous" ] || fail "$1: .new or .previous left behind"
   [ ! -s "$W/launched-$1.txt" ] || fail "$1: an app was launched"
+  local leftovers
+  leftovers="$(find "$W/home-$1/Library/Caches/Tapedeck/updates" -name '*.dmg' -o -name '*.part' -o -name 'mount-*' 2>/dev/null || true)"
+  [ -z "$leftovers" ] || fail "$1: left in the cache: $leftovers"
 }
 
 echo "== good: a signed update installs and relaunches"
@@ -122,7 +134,12 @@ for _ in $(seq 1 100); do [ -s "$W/launched-good.txt" ] && break; sleep 0.1; don
 [ "$(info "$APP.previous" CFBundleShortVersionString)" = 0.0.1 ] || fail "good: the old app was not kept as .previous"
 codesign --verify --deep --strict "$APP" || fail "good: the installed app's signature is broken"
 grep -q "Tapedeck 0.0.2 (2) launched" "$W/launched-good.txt" || fail "good: the new app did not launch"
-echo "  PASS: $APP is 0.0.2 (2), Tapedeck.app.previous is 0.0.1, and the new app launched"
+[ ! -e "$APP.new" ] || fail "good: Tapedeck.app.new left behind"
+CACHE="$W/home-good/Library/Caches/Tapedeck/updates"
+leftovers="$(find "$CACHE" -name '*.dmg' -o -name '*.part' -o -name 'mount-*' 2>/dev/null || true)"
+[ -z "$leftovers" ] || fail "good: left in the cache: $leftovers"
+! hdiutil info | grep -qF "$W" || fail "good: a disk image under $W is still attached"
+echo "  PASS: $APP is 0.0.2 (2), Tapedeck.app.previous is 0.0.1, the new app launched, no download, copy or mount left"
 
 echo "== tampered: a DMG changed after signing is refused"
 fake_app "$W/installed-tampered" 0.0.1 1

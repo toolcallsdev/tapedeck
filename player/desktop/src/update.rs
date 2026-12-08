@@ -336,18 +336,51 @@ fn download(m: &Manifest, dir: &Path, job: &Job, test: bool) -> Result<PathBuf, 
     Ok(dest)
 }
 
+/// How long one hdiutil, ditto or codesign may take before the install gives up (a 160 MB app copies in seconds).
+const TOOL_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Runs a tool with no input and a deadline; `Err` names the step and the tool's last error line.
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{what}: {e}"))?;
-    if out.status.success() {
+    run_within(cmd, what, TOOL_DEADLINE)
+}
+
+fn run_within(cmd: &mut Command, what: &str, deadline: Duration) -> Result<(), String> {
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: {e}"))?;
+    // stderr is read on its own thread so a chatty tool can't fill the pipe and stall.
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.take(64 * 1024).read_to_string(&mut s);
+        }
+        s
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{what}: no answer after {} s", deadline.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => break Err(format!("{what}: {e}")),
+        }
+    };
+    let err = reader.join().unwrap_or_default();
+    if status?.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
     Err(format!("{what}: {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim()))
 }
 
 /// The renames of the swap, so tests can make one fail.
 pub trait Ops {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Swap two paths in one step (`renamex_np` with `RENAME_SWAP`); on error nothing has moved.
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()>;
 }
 
 pub struct RealOps;
@@ -356,12 +389,43 @@ impl Ops for RealOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)
     }
+
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).map_err(io::Error::other);
+        let (a, b) = (c(a)?, c(b)?);
+        // SAFETY: two valid NUL-terminated paths that outlive the call.
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
-/// `target` → `.previous`, then `new` → `target`. If the second rename fails, `.previous` goes back to `target`.
+/// `renamex_np(RENAME_SWAP)` errors that mean "this volume can't", not "this failed" (renamex_np(2)).
+fn exchange_unsupported(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL))
+}
+
+/// Puts `new` at `target` and keeps the old app as `.previous`. First choice: one atomic exchange of `new` and
+/// `target` (APFS and HFS+), so a crash or quit at any moment leaves a runnable `Tapedeck.app`; the old app, now at
+/// `.new`, is then renamed to `.previous` (if that fails, the cleanup after the next launch trashes `.new`).
+/// Volumes without exchange: `target` → `.previous`, then `new` → `target`, and `.previous` goes back if the second
+/// rename fails.
 pub fn swap(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
     let prev = sibling(target, ".previous");
     local::to_trash(&prev).map_err(|e| format!("can't clear an old {}: {e}", prev.display()))?;
+    match ops.exchange(new, target) {
+        Ok(()) => {
+            if let Err(e) = ops.rename(new, &prev) {
+                eprintln!("update: the old app stays at {} until the next launch ({e})", new.display());
+            }
+            return Ok(());
+        }
+        // Only a volume that can't exchange takes the two-rename path (it has a moment with no Tapedeck.app).
+        Err(e) if exchange_unsupported(&e) => {}
+        Err(e) => return Err(format!("can't put the new app in place ({e})")),
+    }
     ops.rename(target, &prev).map_err(|e| format!("can't move the current app aside ({e})"))?;
     if let Err(e) = ops.rename(new, target) {
         return Err(match ops.rename(&prev, target) {
@@ -401,7 +465,9 @@ pub fn install_from_volume(volume: &Path, target: &Path, m: &Manifest, ops: &dyn
         })
         .and_then(|()| swap(target, &new, ops));
     if r.is_err() {
-        let _ = local::to_trash(&new);
+        // Our own copy (the swap never moved the old app here when it fails): deleted, not trashed, so a full
+        // disk doesn't fill the Trash with partial apps.
+        let _ = fs::remove_dir_all(&new);
     }
     r
 }
@@ -437,27 +503,29 @@ pub fn install(m: &Manifest, target: &Path, cache: &Path, key: &PublicKey, test:
     }
     job.phase.store(INSTALLING, Ordering::Relaxed);
     let mount = cache.join(format!("mount-{}", std::process::id()));
-    attach(&dmg, &mount)?;
-    let r = install_from_volume(&mount, target, m, &RealOps);
-    detach(&mount);
+    let r = attach(&dmg, &mount).and_then(|()| {
+        let r = install_from_volume(&mount, target, m, &RealOps);
+        detach(&mount);
+        r
+    });
+    // The DMG is not needed again, whatever happened (a failed attach leaves only an empty folder).
+    let _ = fs::remove_dir(&mount);
+    let _ = fs::remove_file(&dmg);
     r
 }
 
 /// After this process exits, start `app`: with `open` normally, or its executable directly (test copies, so
 /// LaunchServices never registers them).
 pub fn relaunch_after_exit(app: &Path, direct: bool) -> io::Result<()> {
-    let launch = if direct {
-        let exe = plist_value(&app.join("Contents/Info.plist"), "CFBundleExecutable").unwrap_or_else(|| "tapedeck-player".into());
-        format!("exec \"$2/Contents/MacOS/{}\"", exe.replace('"', ""))
-    } else {
-        "exec /usr/bin/open \"$2\"".to_owned()
-    };
+    let exe = plist_value(&app.join("Contents/Info.plist"), "CFBundleExecutable").unwrap_or_else(|| "tapedeck-player".into());
+    let launch = if direct { "exec \"$2/Contents/MacOS/$3\"" } else { "exec /usr/bin/open \"$2\"" };
     Command::new("/bin/sh")
         .arg("-c")
         .arg(format!("while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; {launch}"))
         .arg("sh")
         .arg(std::process::id().to_string())
         .arg(app)
+        .arg(exe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -465,17 +533,27 @@ pub fn relaunch_after_exit(app: &Path, direct: bool) -> io::Result<()> {
         .map(|_| ())
 }
 
-/// Run once the new app has been up a while: the kept old app goes to the Trash, and the downloads go.
-pub fn cleanup_after_launch(app: &Path, cache: &Path) {
+/// Run once the new app has been up a while: the kept old app goes to the Trash, and downloads and disk-image
+/// mounts left by earlier runs go. Only files from before `launched` are touched, and never this process's own
+/// mount, so an install started meanwhile keeps its download.
+pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
     for leftover in [sibling(app, ".previous"), sibling(app, ".new")] {
         if let Err(e) = local::to_trash(&leftover) {
             eprintln!("update: couldn't move {} to the Trash: {e}", leftover.display());
         }
     }
+    let own_mount = format!("mount-{}", std::process::id());
     for e in fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < launched);
+        if !old || name == own_mount {
+            continue;
+        }
         if name.ends_with(".dmg") || name.ends_with(".dmg.part") {
             let _ = fs::remove_file(e.path());
+        } else if name.starts_with("mount-") {
+            // An install that was quit or crashed while the disk image was attached.
+            detach(&e.path());
         }
     }
 }
@@ -513,7 +591,11 @@ pub enum Msg {
     /// Repaint the download progress.
     Progress,
     Installed(Result<(), String>),
+    /// Try the failed install again with the same release.
+    Retry,
     Cleanup,
+    /// Boot: the bundle this copy would replace, read off the UI thread.
+    Found(Option<Installed>),
 }
 
 #[derive(Debug, Clone)]
@@ -524,7 +606,8 @@ enum Banner {
     /// Newer, but this copy can't replace itself: the reason, and the page to get it from.
     Elsewhere(Manifest, String),
     Working(Manifest),
-    Failed(String),
+    /// The whole sentence to show, and the release to try again with (none when retrying can't help).
+    Failed(String, Option<Manifest>),
 }
 
 pub struct Updater {
@@ -533,11 +616,26 @@ pub struct Updater {
     test_manifest: bool,
     test_app: bool,
     auto: bool,
+    /// The dev harness is driving this run: no daily check.
+    quiet: bool,
     cache: PathBuf,
+    /// Filled by `Msg::Found` shortly after launch.
     current: Option<Installed>,
     checking: bool,
+    /// "Check for Updates…" was clicked while an automatic check was under way: its answer gets a dialog.
+    manual_pending: bool,
+    launched: SystemTime,
     banner: Banner,
     job: Arc<Job>,
+}
+
+/// The banner sentence for a failed install. Only a failed restore can leave the app missing.
+fn failure_text(e: &str) -> String {
+    if e.contains("restore the current one") {
+        format!("The update didn't install: {e}. Download Tapedeck again from the release page.")
+    } else {
+        format!("The update didn't install: {e}. Tapedeck is unchanged.")
+    }
 }
 
 impl Updater {
@@ -548,29 +646,21 @@ impl Updater {
         let test_app = env("TAPEDECK_UPDATE_APP").map(PathBuf::from);
         let u = Updater {
             test_manifest: url_override.is_some(),
-            url: url_override.clone().unwrap_or_else(|| MANIFEST_URL.into()),
+            url: url_override.unwrap_or_else(|| MANIFEST_URL.into()),
             test_app: test_app.is_some(),
             auto: env("TAPEDECK_UPDATE_AUTO").is_some_and(|v| v != "0"),
+            quiet,
             cache: cache_dir(),
-            current: installed(test_app),
+            current: None,
             checking: false,
+            manual_pending: false,
+            launched: SystemTime::now(),
             banner: Banner::None,
             job: Arc::default(),
         };
-        let mut tasks = vec![];
-        if u.current.is_some() {
-            tasks.push(delay(10.0, Msg::Cleanup));
-        }
-        // A bundled app checks once a day; a dev or harness run only when pointed at a test manifest.
-        let launch_check = match (&url_override, quiet, &u.current) {
-            (Some(_), _, _) => true,
-            (None, false, Some(_)) => due(last_check(&u.cache), SystemTime::now()),
-            _ => false,
-        };
-        if launch_check {
-            tasks.push(Task::done(Msg::Check { manual: false }));
-        }
-        (u, Task::batch(tasks))
+        // Three plutil runs: kept off the UI thread so they never delay the first frame.
+        let find = crate::setup::blocking(move || installed(test_app)).map(|c| Msg::Found(c.flatten()));
+        (u, find)
     }
 
     fn version_line(&self) -> String {
@@ -582,14 +672,34 @@ impl Updater {
 
     pub fn update(&mut self, m: Msg) -> Task<Msg> {
         match m {
+            Msg::Found(current) => {
+                self.current = current;
+                let mut tasks = vec![];
+                if self.current.is_some() {
+                    tasks.push(delay(10.0, Msg::Cleanup));
+                }
+                // A bundled app checks once a day; a dev or harness run only when pointed at a test manifest.
+                let daily = !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now());
+                if self.test_manifest || daily {
+                    tasks.push(self.update(Msg::Check { manual: false }));
+                }
+                Task::batch(tasks)
+            }
             Msg::Tick => {
-                if self.current.is_some() && due(last_check(&self.cache), SystemTime::now()) {
+                if !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now()) {
                     return self.update(Msg::Check { manual: false });
                 }
                 Task::none()
             }
             Msg::Check { manual } => {
-                if self.checking || matches!(self.banner, Banner::Working(_)) {
+                if matches!(self.banner, Banner::Working(_)) {
+                    if manual {
+                        menu::info("Tapedeck is installing an update right now.");
+                    }
+                    return Task::none();
+                }
+                if self.checking {
+                    self.manual_pending |= manual;
                     return Task::none();
                 }
                 self.checking = true;
@@ -601,7 +711,15 @@ impl Updater {
             }
             Msg::Checked { manual, result } => {
                 self.checking = false;
-                save_last_check(&self.cache);
+                let manual = manual || std::mem::take(&mut self.manual_pending);
+                // Only an answer counts as today's check: offline at launch, the hourly tick tries again.
+                if result.is_ok() {
+                    save_last_check(&self.cache);
+                }
+                // A check that was under way when Install was pressed: the install's banner stays.
+                if matches!(self.banner, Banner::Working(_)) {
+                    return Task::none();
+                }
                 let m = match result {
                     Ok(m) => m,
                     Err(e) => {
@@ -649,18 +767,36 @@ impl Updater {
                     .map(|r| Msg::Installed(r.unwrap_or_else(|| Err("the install stopped unexpectedly".into()))))
             }
             Msg::Installed(Ok(())) => {
-                let Some(target) = self.current.as_ref().map(|c| c.path.clone()) else { return Task::none() };
-                eprintln!("update: installed; relaunching {}", target.display());
-                if let Err(e) = relaunch_after_exit(&target, self.test_app) {
-                    self.banner = Banner::Failed(format!("The update is installed, but Tapedeck couldn't reopen ({e}). Open it again yourself."));
-                    return Task::none();
+                let reopen = self.current.as_ref().map(|c| c.path.clone()).ok_or_else(|| "no app path".to_owned());
+                match reopen.and_then(|t| relaunch_after_exit(&t, self.test_app).map(|()| t).map_err(|e| e.to_string())) {
+                    Ok(target) => {
+                        eprintln!("update: installed; relaunching {}", target.display());
+                        iced::exit()
+                    }
+                    Err(e) => {
+                        self.banner = Banner::Failed(
+                            format!("The update is installed, but Tapedeck couldn't reopen itself ({e}). Quit and open Tapedeck again."),
+                            None,
+                        );
+                        self.auto_exit()
+                    }
                 }
-                iced::exit()
             }
             Msg::Installed(Err(e)) => {
                 eprintln!("update: install failed: {e}");
-                self.banner = Banner::Failed(e);
+                let retry = match &self.banner {
+                    Banner::Working(m) => Some(m.clone()),
+                    _ => None,
+                };
+                self.banner = Banner::Failed(failure_text(&e), retry);
                 self.auto_exit()
+            }
+            Msg::Retry => {
+                if let Banner::Failed(_, Some(m)) = &self.banner {
+                    self.banner = Banner::Ready(m.clone());
+                    return self.update(Msg::Install);
+                }
+                Task::none()
             }
             Msg::Later => {
                 self.banner = Banner::None;
@@ -680,8 +816,8 @@ impl Updater {
                 if let Some(c) = &self.current
                     && !matches!(self.banner, Banner::Working(_))
                 {
-                    let (app, cache) = (c.path.clone(), self.cache.clone());
-                    return crate::setup::blocking(move || cleanup_after_launch(&app, &cache)).map(|_| Msg::Progress);
+                    let (app, cache, launched) = (c.path.clone(), self.cache.clone(), self.launched);
+                    return crate::setup::blocking(move || cleanup_after_launch(&app, &cache, launched)).map(|_| Msg::Progress);
                 }
                 Task::none()
             }
@@ -745,12 +881,14 @@ impl Updater {
                 vec![pill(LATER, false, Msg::Later), pill(GET_IT, true, Msg::OpenPage)],
             ),
             Banner::Working(m) => (th::icon::REFRESH, th::ACCENT, self.working_line(m), vec![]),
-            Banner::Failed(e) => (
-                th::icon::WARNING,
-                th::WARN,
-                format!("The update didn't install: {e}. Tapedeck is unchanged."),
-                vec![pill(GET_IT, false, Msg::OpenPage), pill("OK", true, Msg::Later)],
-            ),
+            Banner::Failed(text, retry) => {
+                let mut b = vec![pill(GET_IT, false, Msg::OpenPage)];
+                if retry.is_some() {
+                    b.push(pill("Try Again", false, Msg::Retry));
+                }
+                b.push(pill("OK", true, Msg::Later));
+                (th::icon::WARNING, th::WARN, text.clone(), b)
+            }
         };
         let body = row![ico(glyph, 18.0, color), t(line, th::BODY_SM, th::TEXT).width(Length::Fill), row(buttons).spacing(th::S8)]
             .spacing(th::S12)
@@ -1048,7 +1186,7 @@ mod tests {
         assert_eq!(version_of(&target), "0.2.0 20261207000000");
         assert_eq!(version_of(&sibling(&target, ".previous")), "0.1.0 20261205120000");
         assert!(!sibling(&target, ".new").exists());
-        cleanup_after_launch(&target, &target.with_file_name("no-cache"));
+        cleanup_after_launch(&target, &target.with_file_name("no-cache"), SystemTime::now());
         assert!(!sibling(&target, ".previous").exists(), "the old app goes once the new one has launched");
         assert_eq!(version_of(&target), "0.2.0 20261207000000");
     }
@@ -1084,31 +1222,204 @@ mod tests {
         assert_untouched(&target);
     }
 
-    /// Fails the n-th rename (1-based) and counts calls.
-    struct FailOn(usize, Cell<usize>);
+    /// The real operations, except that the calls numbered in `fail` (1-based, exchanges and renames together)
+    /// fail without doing anything, with ENOTSUP (what a volume without exchange answers). Counts calls.
+    struct FailOn(&'static [usize], Cell<usize>);
 
-    impl Ops for FailOn {
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+    impl FailOn {
+        fn next(&self) -> io::Result<()> {
             self.1.set(self.1.get() + 1);
-            if self.1.get() == self.0 {
-                return Err(io::Error::other("injected"));
-            }
-            fs::rename(from, to)
+            if self.0.contains(&self.1.get()) { Err(io::Error::from_raw_os_error(libc::ENOTSUP)) } else { Ok(()) }
         }
     }
 
+    /// The exchange fails for a reason other than "unsupported" (a permission error); renames are counted.
+    struct ExchangeDenied(Cell<usize>);
+
+    impl Ops for ExchangeDenied {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            RealOps.rename(from, to)
+        }
+        fn exchange(&self, _: &Path, _: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+    }
+
+    /// Only "this volume can't exchange" takes the two-rename path, which has a moment with no Tapedeck.app.
+    #[test]
+    fn a_refused_exchange_does_not_fall_back_to_two_renames() {
+        let (target, vol) = installed_and_volume("swap-eperm", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
+        let ops = ExchangeDenied(Cell::new(0));
+        let e = install_from_volume(&vol, &target, &fixture_manifest(), &ops).unwrap_err();
+        assert!(e.contains("can't put the new app in place"), "{e}");
+        assert_eq!(ops.0.get(), 0, "no renames");
+        assert_untouched(&target);
+    }
+
+    impl Ops for FailOn {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.next()?;
+            RealOps.rename(from, to)
+        }
+        fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+            self.next()?;
+            RealOps.exchange(a, b)
+        }
+    }
+
+    /// The temp folder's volume (APFS) supports the one-step exchange the real install uses.
+    #[test]
+    fn the_swap_is_one_atomic_exchange_on_apfs() {
+        let (target, vol) = installed_and_volume("swap-exchange", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
+        let ops = FailOn(&[], Cell::new(0));
+        install_from_volume(&vol, &target, &fixture_manifest(), &ops).unwrap();
+        assert_eq!(ops.1.get(), 2, "exchange, then the old app to .previous");
+        assert_eq!(version_of(&target), "0.2.0 20261207000000");
+        assert_eq!(version_of(&sibling(&target, ".previous")), "0.1.0 20261205120000");
+    }
+
+    /// A quit or crash right after the exchange: Tapedeck.app is the new version and runs; the old one waits at
+    /// `.new` and the cleanup after the next launch removes it.
+    #[test]
+    fn stopping_after_the_exchange_leaves_a_runnable_app() {
+        let (target, vol) = installed_and_volume("swap-stop", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
+        install_from_volume(&vol, &target, &fixture_manifest(), &FailOn(&[2], Cell::new(0))).unwrap();
+        assert_eq!(version_of(&target), "0.2.0 20261207000000");
+        assert_eq!(version_of(&sibling(&target, ".new")), "0.1.0 20261205120000");
+        cleanup_after_launch(&target, &target.with_file_name("no-cache"), SystemTime::now());
+        assert!(!sibling(&target, ".new").exists() && !sibling(&target, ".previous").exists());
+        assert_eq!(version_of(&target), "0.2.0 20261207000000");
+    }
+
+    /// Volumes without the exchange use two renames; a failed second rename puts the current app back.
     #[test]
     fn a_failed_swap_puts_the_current_app_back() {
         let (target, vol) = installed_and_volume("swap-rollback", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
-        let ops = FailOn(2, Cell::new(0));
+        let ops = FailOn(&[1, 3], Cell::new(0));
         let e = install_from_volume(&vol, &target, &fixture_manifest(), &ops).unwrap_err();
         assert!(e.contains("can't put the new app in place"), "{e}");
-        assert_eq!(ops.1.get(), 3, "aside, (fail), back");
+        assert_eq!(ops.1.get(), 4, "exchange (unsupported), aside, (fail), back");
         assert_untouched(&target);
         // The first rename failing touches nothing either.
-        let ops = FailOn(1, Cell::new(0));
+        let ops = FailOn(&[1, 2], Cell::new(0));
         assert!(install_from_volume(&vol, &target, &fixture_manifest(), &ops).unwrap_err().contains("move the current app aside"));
         assert_untouched(&target);
+        // And with both renames working, the fallback installs.
+        install_from_volume(&vol, &target, &fixture_manifest(), &FailOn(&[1], Cell::new(0))).unwrap();
+        assert_eq!(version_of(&target), "0.2.0 20261207000000");
+        assert_eq!(version_of(&sibling(&target, ".previous")), "0.1.0 20261205120000");
+    }
+
+    /// An updater whose installed app is a path that doesn't exist (so nothing can be installed or relaunched).
+    fn updater(name: &str, banner: Banner) -> Updater {
+        Updater {
+            url: "http://127.0.0.1:9/latest.json".into(),
+            test_manifest: true,
+            test_app: true,
+            auto: false,
+            quiet: true,
+            cache: tmp(&format!("updater-{name}")),
+            current: Some(Installed { path: "/nonexistent/Tapedeck.app".into(), version: "0.1.0".into(), build: "1".into() }),
+            checking: false,
+            manual_pending: false,
+            launched: SystemTime::now(),
+            banner,
+            job: Arc::default(),
+        }
+    }
+
+    /// Install pressed twice, Check pressed during a check or an install: the second press does nothing.
+    #[test]
+    fn repeated_presses_while_busy_do_nothing() {
+        let mut u = updater("repeat-install", Banner::Working(fixture_manifest()));
+        let job = Arc::clone(&u.job);
+        let _ = u.update(Msg::Install);
+        assert!(matches!(u.banner, Banner::Working(_)) && Arc::ptr_eq(&job, &u.job), "no second install");
+        let _ = u.update(Msg::Check { manual: false });
+        assert!(!u.checking, "no check during an install");
+        let _ = u.update(Msg::Retry);
+        assert!(matches!(u.banner, Banner::Working(_)), "Try Again only acts on a failed install");
+        let mut u = updater("repeat-check", Banner::None);
+        let _ = u.update(Msg::Check { manual: false });
+        assert!(u.checking && !u.manual_pending);
+        let _ = u.update(Msg::Check { manual: true });
+        assert!(u.checking && u.manual_pending, "the menu click joins the running check and still gets its answer");
+    }
+
+    /// A check that answers after Install was pressed must not bring back the Install button.
+    #[test]
+    fn a_late_check_answer_keeps_the_install_banner() {
+        let mut u = updater("late", Banner::Working(fixture_manifest()));
+        u.checking = true;
+        let _ = u.update(Msg::Checked { manual: false, result: Ok(fixture_manifest()) });
+        assert!(matches!(u.banner, Banner::Working(_)));
+        assert!(!u.checking);
+        // Without an install under way, the same answer shows the update (this copy can't install: no app).
+        let mut u = updater("late-none", Banner::None);
+        let _ = u.update(Msg::Checked { manual: false, result: Ok(fixture_manifest()) });
+        assert!(matches!(u.banner, Banner::Elsewhere(..)));
+        assert!(last_check(&u.cache).is_some(), "an answer counts as today's check");
+    }
+
+    /// A launch check that fails stays quiet, starts nothing, and doesn't count: the hourly tick tries again.
+    #[test]
+    fn a_failed_check_is_quiet_and_retried_by_the_hourly_tick() {
+        let mut u = updater("check-fail", Banner::None);
+        let _ = u.update(Msg::Checked { manual: false, result: Err("the update server answered 503".into()) });
+        assert!(matches!(u.banner, Banner::None) && !u.checking);
+        assert!(last_check(&u.cache).is_none());
+        assert!(due(last_check(&u.cache), SystemTime::now()));
+    }
+
+    /// A failed install says so in one sentence, keeps the release for Try Again, and a failed restore doesn't
+    /// claim the app is unchanged.
+    #[test]
+    fn a_failed_install_offers_try_again() {
+        let mut u = updater("install-fail", Banner::Working(fixture_manifest()));
+        let _ = u.update(Msg::Installed(Err("the download stopped (timed out)".into())));
+        let Banner::Failed(text, Some(m)) = &u.banner else { panic!("{:?}", u.banner) };
+        assert_eq!(text, "The update didn't install: the download stopped (timed out). Tapedeck is unchanged.");
+        assert_eq!(m, &fixture_manifest());
+        // Try Again goes back through Install; this copy has no app to replace, so it ends on the release page.
+        let _ = u.update(Msg::Retry);
+        assert!(matches!(u.banner, Banner::Elsewhere(..)), "{:?}", u.banner);
+        let t = failure_text("can't put the new app in place (x) or restore the current one (y); it is at /A.previous");
+        assert!(!t.contains("unchanged") && t.contains("release page"), "{t}");
+        // An install that worked but can't reopen the app says that, not "didn't install".
+        let mut u = updater("reopen-fail", Banner::Working(fixture_manifest()));
+        u.current = None;
+        let _ = u.update(Msg::Installed(Ok(())));
+        let Banner::Failed(text, None) = &u.banner else { panic!("{:?}", u.banner) };
+        assert!(text.starts_with("The update is installed"), "{text}");
+    }
+
+    /// The cleanup removes what earlier runs left, never a download this run started.
+    #[test]
+    fn cleanup_keeps_this_runs_download() {
+        let d = tmp("cleanup");
+        let (app, cache) = (d.join("Tapedeck.app"), d.join("cache"));
+        fs::create_dir_all(&cache).unwrap();
+        let old = write(&cache, "Tapedeck-0.1.9-1.dmg", b"old");
+        let launched = SystemTime::now() + Duration::from_secs(1);
+        std::thread::sleep(Duration::from_millis(1100));
+        let fresh = write(&cache, "Tapedeck-0.2.0-2.dmg.part", b"new");
+        cleanup_after_launch(&app, &cache, launched);
+        assert!(!old.exists(), "an earlier run's download goes");
+        assert!(fresh.exists(), "this run's download stays");
+    }
+
+    /// A tool that never answers is stopped; the install reports it instead of hanging.
+    #[test]
+    fn a_hung_tool_is_stopped() {
+        let t = std::time::Instant::now();
+        let e = run_within(Command::new("/bin/sleep").arg("30"), "opening the disk image", Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("no answer"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let e = run_within(Command::new("/bin/sh").args(["-c", "echo first >&2; echo 'last line' >&2; exit 3"]), "x", TOOL_DEADLINE)
+            .unwrap_err();
+        assert_eq!(e, "x: last line");
+        run_within(&mut Command::new("/usr/bin/true"), "x", TOOL_DEADLINE).unwrap();
     }
 
     #[test]

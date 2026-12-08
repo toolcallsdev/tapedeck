@@ -25,6 +25,24 @@ NAME="$(basename "$DMG")"
 VERSION="${BASH_REMATCH[1]}"
 BUILD="${BASH_REMATCH[3]}"
 command -v minisign >/dev/null || die "minisign is not installed (brew install minisign)"
+SIZE="$(stat -f %z "$DMG")"
+[ "$SIZE" -le 1073741824 ] || die "$NAME is $SIZE bytes; the app refuses updates over 1 GiB (MAX_DMG in update.rs)"
+
+# The app installs only a Tapedeck.app whose Info.plist matches the signed version and build exactly: check it here,
+# before anything is signed, so a mislabelled DMG never reaches anyone.
+MNT="$(mktemp -d "${TMPDIR:-/tmp}/tapedeck-release.XXXXXX")"
+trap 'hdiutil detach "$MNT" >/dev/null 2>&1 || true; rmdir "$MNT" 2>/dev/null || true' EXIT
+hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG" || die "can't open $NAME"
+PLIST="$MNT/Tapedeck.app/Contents/Info.plist"
+[ -f "$PLIST" ] || die "$NAME has no Tapedeck.app at its top level"
+inside() { /usr/bin/plutil -extract "$1" raw -o - "$PLIST"; }
+[ "$(inside CFBundleIdentifier)" = com.tapedeck.player ] || die "the app in $NAME is $(inside CFBundleIdentifier), not com.tapedeck.player"
+[ "$(inside CFBundleShortVersionString) $(inside CFBundleVersion)" = "$VERSION $BUILD" ] \
+  || die "the app in $NAME is $(inside CFBundleShortVersionString) ($(inside CFBundleVersion)), but the name says $VERSION ($BUILD)"
+codesign --verify --deep --strict "$MNT/Tapedeck.app" || die "the app in $NAME fails codesign --verify"
+hdiutil detach -quiet "$MNT"
+rmdir "$MNT"
+trap - EXIT
 
 PUB="${TAPEDECK_UPDATE_PUBKEY:-$HERE/tapedeck-update.pub}"
 grep -q PLACEHOLDER "$PUB" && die "$PUB is still the placeholder: do the one-time key setup in RELEASING.md first"
@@ -50,7 +68,6 @@ sign -t "tapedeck $VERSION $BUILD" -x "$SIG" -m "$DMG"
 minisign -V -q -P "$PUBKEY" -x "$SIG" -m "$DMG" || die "the signature does not verify with $PUB: wrong secret key?"
 
 SHA256="$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
-SIZE="$(stat -f %z "$DMG")"
 URL="${TAPEDECK_RELEASE_URL:-https://github.com/toolcallsdev/tapedeck/releases/download/v$VERSION/$NAME}"
 NOTES="${TAPEDECK_NOTES_URL:-https://github.com/toolcallsdev/tapedeck/releases/tag/v$VERSION}"
 OUT="$(dirname "$DMG")/latest.json"

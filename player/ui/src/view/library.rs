@@ -40,7 +40,11 @@ impl App {
         .width(th::FILTER_W)
         .style(|_| container::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE, th::R_PILL), ..Default::default() });
         let rows = &self.library_shown;
-        let tools = row![field, w::pill(Some(icon::PLAY), "Play all", &[], Pill::Secondary, true, (!rows.is_empty()).then_some(Message::PlayRow(0)))]
+        let tools = row![
+            field,
+            w::pill(Some(icon::PLAY), "Play all", &[], Pill::Secondary, true, (!rows.is_empty()).then_some(Message::PlayRow(0))),
+            w::pill(Some(icon::DOWNLOAD), "Bring your library", &[], Pill::Ghost, true, Some(Message::Go(crate::app::Route::Import))),
+        ]
             .spacing(th::S8)
             .align_y(iced::Center);
         let head = page_head("Library", "Downloaded to Navidrome, newest first", tools.into());

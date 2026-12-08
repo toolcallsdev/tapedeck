@@ -206,7 +206,7 @@ def client_ip(request: Request) -> str:
     # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
     via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
     fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
-    behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE") == "1"
+    behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE", "").strip().lower() in ("1", "true", "yes")
     if not (behind_serve and peer in LOOPBACK and via_tailscale and fwd):
         return peer
     # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.

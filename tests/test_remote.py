@@ -194,3 +194,20 @@ def test_a_made_up_username_is_limited_the_same_way(make):
         r = make("192.168.6.1").post("/api/login", json={"username": name, "password": "x"})
         replies[name] = (r.status_code, r.json())
     assert replies["boss"] == replies["nobody-here"] and replies["boss"][0] == 429
+
+
+def test_funnel_visitors_are_counted_by_their_own_address(make):
+    proxy = make("127.0.0.1")
+    funnel = lambda addr: {"X-Forwarded-For": addr, "Tailscale-Funnel-Request": "?1"}
+    bad = {"username": "nobody", "password": "wrong"}
+    proxy.post("/api/login", json=bad, headers=funnel("203.0.113.9"))
+    assert "203.0.113.9" in server._login_fails and "127.0.0.1" not in server._login_fails
+
+
+def test_a_correct_login_gives_back_its_slot_in_both_limits(make, monkeypatch):
+    from tapedeck.store import Store
+    Store().set_login("owner", "boss", "secret123")
+    monkeypatch.setenv("TAPEDECK_BEHIND_TAILSCALE_SERVE", "yes")  # any plain "on" value works
+    c = make("192.168.7.1")
+    assert c.post("/api/login", json={"username": "boss", "password": "secret123"}).status_code == 200
+    assert server._login_fails.get("192.168.7.1") == [] and server._account_fails.get("boss") == []

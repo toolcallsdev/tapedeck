@@ -14,8 +14,12 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="preload" as="font" type="font/woff2" href="Geist-Regular.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="Geist-SemiBold.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2" crossorigin>
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
 </head>
 <body>
   <div id="login" class="login" hidden>
@@ -139,6 +143,5 @@
   <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i>Can't reach your tapedeck server<span>Retrying…</span></div>
   <div id="toast" class="toast" hidden></div>
   <audio id="audio" preload="auto"></audio>
-  <script src="app.js"></script>
 </body>
 </html>

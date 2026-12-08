@@ -601,3 +601,54 @@ def test_a_playlist_deleted_during_its_import_gets_no_more_songs(deck_env, tmp_p
     assert s.delete_playlist(first["target"])
     s.settle_items(iid, [(second, {"video_id": "bbbbbbbbbbb", "title": "b"})])
     assert s.db.execute("SELECT COUNT(*) FROM playlist_items").fetchone()[0] == 0, "no orphan rows"
+
+
+# ---- pre-push review: a systematic break blames no song; one bad song doesn't slow everything -------------------
+def test_when_every_lookup_breaks_no_song_becomes_a_miss(ytm, monkeypatch):
+    def match(want):
+        raise KeyError("contents")  # ytmusicapi can't parse anything YouTube sends
+    monkeypatch.setattr(ytm, "match", match)
+    monkeypatch.setattr(bulk, "GIVE_UP_AFTER", 3)
+    store = Store(account="owner")
+    iid = store.start_import("spotify", [("k", "Mix", [{"title": f"S{i}", "artists": ["X"]} for i in range(30)])], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "failed"
+    job = store.import_summary(iid)
+    assert (job["missed_count"], job["done"]) == (0, 0), "nothing blamed on the songs"
+    assert "couldn't read" in job["error"] and waits
+
+
+def test_cached_answers_are_no_proof_that_lookups_work(ytm, monkeypatch):
+    """A re-import: half the songs answer from the match cache while every real lookup breaks. The breaking half
+    must not be settled as misses."""
+    def match(want):
+        raise KeyError("contents")
+    monkeypatch.setattr(ytm, "match", match)
+    monkeypatch.setattr(bulk, "GIVE_UP_AFTER", 3)
+    store = Store(account="owner")
+    songs = [{"title": f"S{i}", "artists": ["X"]} for i in range(12)]
+    for t in songs[:6]:
+        store.xmatch_put(service.match_key(t), {"video_id": f"cached{t['title']:0>5}"[:11], "title": t["title"]})
+    iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+    bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None,
+             cached=lambda st, t: st.xmatch_get(service.match_key(t))[0])
+    assert store.import_summary(iid)["missed_count"] == 0
+
+
+def test_one_song_stuck_on_an_outage_does_not_slow_the_rest(ytm, monkeypatch):
+    real = ytm.match
+
+    def match(want):
+        if want.title == "Unlucky":
+            raise requests.ConnectionError("this one host is down")
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
+    monkeypatch.setattr(bulk, "GIVE_UP_AFTER", 3)
+    store = Store(account="owner")
+    songs = [{"title": "Unlucky", "artists": ["X"]}] + [{"title": f"Song {i}", "artists": ["Y"]} for i in range(59)]
+    iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+    waits = []
+    bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append)
+    job = store.import_summary(iid)
+    assert (job["songs"]["matched"], job["missed"]) == (59, []), "the stuck song is never a miss"
+    assert len(waits) <= 3 and max(waits) <= 60, f"batches that made progress didn't pause: {waits}"

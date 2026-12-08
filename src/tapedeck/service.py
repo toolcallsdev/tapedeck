@@ -166,11 +166,16 @@ SOURCE_WEIGHT = outside.SOURCE_WEIGHT
 AGREE_BONUS = 0.5  # per extra service that nominated the same song
 
 
+def match_key(t: dict) -> str:
+    """The match cache's key for a song from another service."""
+    return f"spotify:{t['spotify_id']}" if t.get("spotify_id") else f"song:{_song_key(t)}"
+
+
 def match_cached(ytm, store, t: dict) -> dict | None:
     """A Spotify/SoundCloud/Apple song -> its YouTube Music audio track (search is songs-only, so never a video).
     Answers, misses included, are kept for a week: each song costs at most two searches a week. A failed lookup
     raises and is not cached."""
-    k = f"spotify:{t['spotify_id']}" if t.get("spotify_id") else f"song:{_song_key(t)}"
+    k = match_key(t)
     known, hit = store.xmatch_get(k)
     if known:
         return hit
@@ -497,7 +502,8 @@ def _forget_feeds(account: str) -> None:
 def _start_bulk(iid: int, account: str, ytm: YTM | None = None) -> None:
     """Match import `iid` on a background thread (registered so tests and shutdown can wait for it)."""
     def run():
-        bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached)
+        bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached,
+                 cached=lambda store, t: store.xmatch_get(match_key(t))[0])
         _forget_feeds(account)  # imported likes and artists show in the next feed
 
     t = threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)

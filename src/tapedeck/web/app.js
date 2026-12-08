@@ -4,6 +4,8 @@
 const $ = (sel) => document.querySelector(sel);
 const view = $("#view");
 let TOKEN = localStorage.getItem("tapedeck.token") || "";
+// "mac" when the server runs on a Mac (from /api/health): if it stops answering, that Mac is most likely asleep.
+let HOST = localStorage.getItem("tapedeck.host") || "";
 
 // ---------- tiny DOM helper ----------
 function h(tag, attrs = {}, ...kids) {
@@ -63,6 +65,7 @@ function signOut() {
   if (PHONE()) pCloseAll();
   localStorage.removeItem("tapedeck.token");
   TOKEN = "";
+  P.resumeAt = null;  // nothing of this session's playback comes back after sign-out
   $("#app").hidden = true;
   $("#login").hidden = false;
 }
@@ -272,9 +275,25 @@ audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   next();
 });
-audio.addEventListener("error", () => {
-  if (current()) toast(`Stream failed for ${current().title}. The server couldn't fetch it from YouTube.`, true);
-});
+// A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).
+// Ask the server first; when it doesn't answer, show the banner and pick the song up where it stopped once it does.
+async function streamTrouble(isError) {
+  const t = current();
+  if (!t) return;
+  const at = audio.currentTime || 0;
+  const up = await reachable();
+  // Another song started, or the person signed out, while we asked: this answer is about the old state.
+  if (current() !== t || !TOKEN) return;
+  if (up) {
+    if (isError) toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    return;
+  }
+  // Keep the first stop of this song (a later "stalled" reports a later time); a different song replaces it.
+  if (!P.resumeAt || P.resumeAt.vid !== t.video_id) P.resumeAt = { vid: t.video_id, at };
+  setOffline(true);
+}
+audio.addEventListener("error", () => streamTrouble(true));
+audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
 let seeking = false;
 for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("input", () => (seeking = true));
@@ -775,8 +794,14 @@ function pEmpty(ic, title, msg, ...extra) {
 // Browser errors carry engine wording ("Failed to fetch", "The request is not allowed by the user agent…"); say what to do instead.
 function plainError(err) {
   if (err && err.name === "NotAllowedError") return "Tap play to start";
-  if (err instanceof TypeError) return "Can't reach your tapedeck server";
+  if (err instanceof TypeError) return unreachableText(HOST, navigator.onLine);
   return err ? err.message : "";
+}
+// What to say when the server doesn't answer. Tapedeck plays from the owner's own computer, so when that is a Mac and
+// this phone is online, the Mac has almost always gone to sleep. Anything else keeps the plain wording.
+function unreachableText(host, online) {
+  if (host === "mac" && online !== false) return "Your Mac is asleep or off. Music will come back when it wakes.";
+  return "Can't reach your tapedeck server";
 }
 function pFailed(title, err, retry) {
   return h("div", { class: "p-mt err" }, icon("warning"), h("b", { text: title }), h("p", { text: plainError(err) }),
@@ -1580,19 +1605,50 @@ async function pSystem() {
 let healthTimer = null;
 function setOffline(off) {
   const banner = $("#offline");
+  if (off) $("#offline-msg").textContent = unreachableText(HOST, navigator.onLine);
+  // Retry while the banner shows on a phone, or while a stopped song waits (the banner may already be up).
+  if (off && !healthTimer && (PHONE() || P.resumeAt)) healthTimer = setInterval(checkHealth, 5000);
+  if (!off) { clearInterval(healthTimer); healthTimer = null; }
   if (banner.hidden === !off) return;
   banner.hidden = !off;
   document.body.classList.toggle("offline", off);  // phone CSS moves the page below the banner
-  clearInterval(healthTimer);
-  if (off && PHONE()) healthTimer = setInterval(checkHealth, 5000);
 }
-async function checkHealth() {
+// /api/health within 4 s; a sleeping Mac never answers, so a plain fetch could hang for a minute.
+async function health() {
   try {
-    const r = await fetch("/api/health", { cache: "no-store" });
-    if (!r.ok) return;
-    setOffline(false);
-    if (!$("#app").hidden && view.querySelector(".p-mt.err")) route();
-  } catch { /* still unreachable */ }
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined;  // iOS before 16 has no timeout()
+    const r = await fetch("/api/health", { cache: "no-store", signal });
+    if (r.status >= 500) return null;  // a proxy in front (Tailscale serve) answers 502/504 when the server is gone
+    const d = await r.json().catch(() => null);
+    if (d && d.name === "tapedeck") {
+      HOST = d.host || "";
+      localStorage.setItem("tapedeck.host", HOST);
+    }
+    return d || {};  // any other answer: something is there, so it isn't asleep
+  } catch { return null; }
+}
+// One health request at a time: "stalled" can fire again and again, and without timeout() a request can hang.
+let healthInFlight = null;
+const reachable = async () => {
+  healthInFlight = healthInFlight || health().finally(() => { healthInFlight = null; });
+  return (await healthInFlight) !== null;
+};
+async function checkHealth() {
+  if (!(await reachable())) return;  // still unreachable
+  setOffline(false);
+  const r = P.resumeAt;
+  P.resumeAt = null;
+  const t = current();
+  // The song that stopped when the server went away carries on from there, unless the person paused it meanwhile
+  // (paused with no error) or signed out.
+  const stopped = audio.error || !audio.paused;
+  if (r && t && t.video_id === r.vid && TOKEN && stopped) {
+    audio.src = streamUrl(t.video_id);
+    // Seek only if this song is still the one loading (a skip or a new failure may replace it first).
+    audio.addEventListener("loadedmetadata", () => { if (current() === t) audio.currentTime = r.at; }, { once: true });
+    audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); });
+  }
+  if (!$("#app").hidden && view.querySelector(".p-mt.err")) route();
 }
 window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);
@@ -1639,6 +1695,7 @@ function route() {
 window.addEventListener("hashchange", route);
 
 function start() {
+  health();  // learns whether the server is a Mac, for the banner above
   $("#login").hidden = true;
   $("#app").hidden = false;
   route();

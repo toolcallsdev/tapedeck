@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import os
+import platform
 import re
 import threading
 import time
@@ -196,6 +197,7 @@ def r_autoplay(request):
 
 async def r_event(request):
     data = await body(request)
+    _note(request)
     await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
     return ok({"ok": True})
 
@@ -301,12 +303,45 @@ def r_logout(request):
 
 
 def r_health(request):
-    return ok({"ok": True, "name": "tapedeck", "version": __version__})
+    out = {"ok": True, "name": "tapedeck", "version": __version__}
+    if platform.system() == "Darwin":  # the phone app then says "Your Mac is asleep or off" when it can't reach us
+        out["host"] = "mac"
+    return ok(out)
+
+
+# Devices listening: client address -> last time it fetched audio or reported a play. The Mac app shows the count
+# ("Serving music · 2 devices listening"). Loopback is the Mac itself, not another device.
+LISTEN_WINDOW = 600.0
+_listening: dict[str, float] = {}
+_listening_lock = threading.Lock()
+
+
+def note_listener(host: str, now: float) -> None:
+    if not host or host in ("127.0.0.1", "::1", "localhost"):
+        return
+    with _listening_lock:
+        _listening[host] = now
+        for k in [k for k, t in _listening.items() if now - t > LISTEN_WINDOW]:
+            del _listening[k]
+
+
+def _note(request) -> None:
+    note_listener(request.client.host if request.client else "", time.time())
+
+
+def r_listeners(request):
+    if request.state.scope != "owner" or request.state.account != OWNER:
+        raise PermissionError("only the owner can see who is listening")
+    now = time.time()
+    with _listening_lock:
+        n = sum(1 for t in _listening.values() if now - t <= LISTEN_WINDOW)
+    return ok({"devices": n})
 
 
 # ---- media proxies ---------------------------------------------------------------------------
 def r_stream(request):
     vid = request.path_params["id"]
+    _note(request)
     kind, src = deck(request).stream_source(vid)
     if kind == "file":
         r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
@@ -440,6 +475,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
+        Route("/api/listeners", r_listeners, methods=get),
         Route("/api/search", r_search, methods=get),
         Route("/api/album/{id}", r_album, methods=get),
         Route("/api/lyrics/{id}", r_lyrics, methods=get),

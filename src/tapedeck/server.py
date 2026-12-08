@@ -625,15 +625,9 @@ async def r_setup(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     if not _from_home_network(request):
         return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
+    # No lockout on wrong codes: behind a proxy every visitor shares one address, so a limit would let a stranger lock
+    # the owner out. The code has ~60 random bits and a wrong one costs no scrypt, so guessing it online is hopeless.
     given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
-    # Wrong codes share the sign-in limit, and a slot is taken BEFORE checking, so parallel guesses can't slip past.
-    ip = client_ip(request)
-    with _login_lock:
-        fails = _recent_fails(ip, time.time())
-        if len(fails) >= LOGIN_MAX_FAILS:
-            return JSONResponse({"error": "too many wrong setup codes; try again in a few minutes"}, 429)
-        slot = time.time()
-        fails.append(slot)
 
     def claim():
         store = Store()
@@ -650,13 +644,7 @@ async def r_setup(request):
             _code_path().unlink(missing_ok=True)  # one use only
         return store.new_session(OWNER)
 
-    result = None
-    try:
-        result = await run_in_threadpool(claim)  # scrypt: off the event loop
-    finally:
-        if result != "bad code":  # only a wrong code counts against the address (a short password doesn't)
-            with _login_lock, contextlib.suppress(ValueError):
-                _login_fails.get(ip, []).remove(slot)
+    result = await run_in_threadpool(claim)  # scrypt: off the event loop
     if result == "closed":
         return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
     if result == "bad code":

@@ -186,14 +186,16 @@ def test_setup_is_only_offered_on_the_home_network(deck_env, monkeypatch):
         assert tailnet.get("/api/setup").json() == {"needed": True}
 
 
-def test_wrong_codes_are_rate_limited(client, monkeypatch):
+def test_wrong_codes_never_lock_out_the_right_one_or_sign_in(client, monkeypatch):
+    from collections import OrderedDict
+
     from tapedeck import server
     code = _open_setup(monkeypatch)
-    from collections import OrderedDict
     monkeypatch.setattr(server, "_login_fails", OrderedDict())
-    for _ in range(server.LOGIN_MAX_FAILS):
-        assert _claim(client, "AAAA-BBBB-CCCC").status_code == 403
-    assert _claim(client, code).status_code == 429  # guessing stops; the right code waits out the window too
+    for _ in range(server.LOGIN_MAX_FAILS * 2):  # a stranger behind the same proxy guessing
+        assert _claim(client, "AAAA-BBBB-CCCC", username="evil").status_code == 403
+    assert not any(server._login_fails.values())  # sign-in limits untouched
+    assert _claim(client, code).status_code == 200  # the owner still gets in
 
 
 def test_setup_rejects_missing_fields_and_only_one_of_two_racing_claims_wins(client, monkeypatch):

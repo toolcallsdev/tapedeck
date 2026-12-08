@@ -450,6 +450,7 @@ function openFs() {
   if (t && t.cover) $("#fs-art").src = cover(t, 800);
   fsReturn = document.activeElement;
   fs.hidden = false;
+  audio.dispatchEvent(new Event("timeupdate"));  // fill times and seek now: hidden, it skipped every update
   $("#app").inert = true;  // keep focus and clicks inside the player until it closes
   $("#fs-close").focus();
 }
@@ -486,7 +487,7 @@ async function download(items, label) {
   try {
     const job = await api("/api/downloads", { method: "POST", body: { items, label } });
     toast(`Queued download #${job.id}: ${job.label}`);
-    pollBusy();
+    pollBusy(true);  // a new job always refreshes the badge, whatever the 15 s throttle says
   } catch (err) { toast(err.message, true); }
 }
 async function hide(rule) {
@@ -793,6 +794,7 @@ document.body.classList.toggle("phone", PHONE());
 phoneQuery.addEventListener("change", () => {
   document.body.classList.toggle("phone", PHONE());
   closeMenu();
+  renderNow();  // the side that was hidden skipped its updates while the other one showed
   if (PHONE()) pNow();
   if (!$("#app").hidden) route();
 });

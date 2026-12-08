@@ -47,16 +47,6 @@ def _db_key(path: Path) -> tuple[Path, int, int]:
 
 _STORE_INITED: set[tuple[Path, int, int]] = set()
 _STORE_LOCK = threading.Lock()
-_TOKEN_CACHE: dict[tuple[Path, int, int, str], str] = {}
-_TOKEN_LOCK = threading.Lock()
-_TOKEN_CACHE_MAX = 512
-
-
-def _invalidate_token_cache(path: Path) -> None:
-    resolved = path.resolve()
-    with _TOKEN_LOCK:
-        for k in [k for k in _TOKEN_CACHE if k[0] == resolved]:
-            _TOKEN_CACHE.pop(k, None)
 
 
 def artist_key(name: str | None) -> str:
@@ -184,22 +174,14 @@ class Store:
         """A person's legacy account token, or a sign-in session (any account, the owner included)."""
         if not token:
             return None
+        # No cache: `tapedeck account remove/password` changes logins from another process, and the indexed lookup
+        # costs ~26 us (a cache saved ~5 us, measured 2026-12-08).
         h = _hash(token)
-        ck = (*_db_key(self._path), h)
-        with _TOKEN_LOCK:
-            hit = _TOKEN_CACHE.get(ck)
-        if hit is not None:
-            return hit
         row = self.db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone()
         name = row[0] if row else None
         if not name:
             row = self.db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
             name = row[0] if row else None
-        if name:
-            with _TOKEN_LOCK:
-                if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
-                    _TOKEN_CACHE.clear()
-                _TOKEN_CACHE[ck] = name
         return name
 
     def accounts(self) -> list[dict]:
@@ -212,7 +194,6 @@ class Store:
         self.db.execute("DELETE FROM logins WHERE account=?", (name,))
         self.db.execute("DELETE FROM sessions WHERE account=?", (name,))
         self.db.commit()
-        _invalidate_token_cache(self._path)
         return cur.rowcount > 0
 
     # ---- username + password sign-in (like Sonarr/Radarr) -----------------------------------
@@ -233,7 +214,6 @@ class Store:
             self.db.execute("DELETE FROM logins WHERE account=?", (account,))
             self.db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, account, hash_password(password), time.time()))
             self.db.execute("DELETE FROM sessions WHERE account=?", (account,))
-        _invalidate_token_cache(self._path)
 
     def login_for(self, account: str) -> str | None:
         row = self.db.execute("SELECT username FROM logins WHERE account=?", (account,)).fetchone()
@@ -255,7 +235,6 @@ class Store:
     def end_session(self, token: str) -> bool:
         cur = self.db.execute("DELETE FROM sessions WHERE token_sha256=?", (_hash(token),))
         self.db.commit()
-        _invalidate_token_cache(self._path)
         return cur.rowcount > 0
 
     # ---- streamed songs inside Navidrome playlists -------------------------------------------

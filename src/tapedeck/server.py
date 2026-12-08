@@ -7,6 +7,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import contextlib
 import hashlib
+import http.cookiejar
 import hmac
 import json
 import logging
@@ -67,11 +68,18 @@ class _YtDlpErrorMiddleware:
         try:
             await self.app(scope, receive, send)
         except Exception as exc:
-            if type(exc).__name__ in ("DownloadError", "ExtractorError") and type(exc).__module__.startswith("yt_dlp"):
+            if _is_ytdlp_error(exc):
                 resp = _upstream(Request(scope, receive), exc)
                 await resp(scope, receive, send)
                 return
             raise
+
+
+def _is_ytdlp_error(exc: BaseException) -> bool:
+    """yt-dlp's DownloadError/ExtractorError or a subclass (GeoRestrictedError, UnsupportedError, ...), checked by
+    class name so yt_dlp itself is never imported just to answer an error."""
+    return any(c.__name__ in ("DownloadError", "ExtractorError") and c.__module__.startswith("yt_dlp")
+               for c in type(exc).__mro__)
 
 
 def _http_session() -> requests.Session:
@@ -80,6 +88,8 @@ def _http_session() -> requests.Session:
         with _HTTP_LOCK:
             if _HTTP is None:
                 s = requests.Session()
+                # Shared by every user and CDN: never keep or replay a cookie (tapedeck stays anonymous upstream).
+                s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
                 adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
                 s.mount("https://", adapter)
                 s.mount("http://", adapter)
@@ -99,7 +109,8 @@ class _CachedStaticFiles(StaticFiles):
             elif p in ("", ".", "index.html", "sw.js", "manifest.webmanifest") or p.endswith(".html"):
                 resp.headers["Cache-Control"] = "no-cache"
             elif p.endswith((".js", ".css")):
-                resp.headers["Cache-Control"] = "public, max-age=300"
+                # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                resp.headers["Cache-Control"] = "no-cache"
         return resp
 
 
@@ -555,7 +566,7 @@ def _blocked(request, exc):
 
 
 def _internal(request, exc):
-    if type(exc).__name__ in ("DownloadError", "ExtractorError") and type(exc).__module__.startswith("yt_dlp"):
+    if _is_ytdlp_error(exc):
         return _upstream(request, exc)
     logger.exception("internal error", exc_info=exc)
     return JSONResponse({"error": "internal error"}, 500)

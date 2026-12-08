@@ -1,0 +1,32 @@
+# Interim copy of PR #21's desktop workflow, trimmed to the macOS test job (this branch has no Linux/Windows
+# player or runtime build yet). PR #21's full version replaces this file when it lands on main.
+name: desktop
+
+on:
+  push:
+    paths: ["player/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  player:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy && rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: player
+      - name: Tests
+        working-directory: player
+        run: cargo test --workspace
+      - name: Clippy
+        working-directory: player
+        run: cargo clippy --workspace --all-targets -- -D warnings

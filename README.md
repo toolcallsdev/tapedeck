@@ -116,7 +116,7 @@ Open `http://<your-server>:4540` and sign in. The server listens on every networ
 ```sh
 docker run -d --name tapedeck -p 4540:4540 \
   -v tapedeck-data:/data -v /path/to/your/music:/music \
-  ghcr.io/toolcallsdev/tapedeck:0.2.0
+  ghcr.io/toolcallsdev/tapedeck:0.2.1
 ```
 
 The image runs as uid 1000, so `/path/to/your/music` must be writable by that user. On first start it makes its own random owner and agent tokens in `/data`. Open `http://<your-server>:4540`: the first visit asks you to create the owner login. It also asks for a one-time setup code, which the container prints in its log (`docker logs tapedeck` shows `First-run setup code: XXXX-XXXX-XXXX`). Only a browser on the same home network or tailnet is offered this, the code works once, and setup closes as soon as a login exists. Print the agent token with `docker exec tapedeck tapedeck token --show agent`.

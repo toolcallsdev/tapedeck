@@ -39,7 +39,10 @@ parsers. No real personal export was opened; fixtures are built from these docum
   hikari `takeout.rs`, Ytmusic_analitycs_V2. Ids starting with `-` carry a leading space: trim.
 - `subscriptions/subscriptions.csv`: `Channel Id,Channel Url,Channel Title`. Source: dsar-export-schemas
   `subscriptions.csv.schema.json`; Invidious `imports.cr` (reads by position, headers are translated).
-- File and folder names follow the account language, so files are recognised by header row, not name.
+- File names, folder names and header rows follow the account language, so each CSV is recognised by the shape of its
+  first rows, not its name or header: a `UC` + 22-character channel id first (subscriptions); an 11-character video
+  id first with 4 or more columns (library songs, read by Takeout's column order when the header isn't English); or
+  with 2-3 columns (a playlist). Only the first 64 KB is read to decide; anything else is never read in full.
 - Liked songs: no real source names the liked-music file. Two real parsers (hikari, marusic) treat `music library
   songs.csv` as likes; that is what this import does. A playlist file titled `Liked music` also counts as likes;
   `Watch later` is skipped.

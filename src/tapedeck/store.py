@@ -330,6 +330,10 @@ class Store:
             cur = self.db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
                                   (self.account, service, "matching", now, now))
             iid = cur.lastrowid
+            # Only the latest import's work list is kept (its summary is what the page shows); older finished ones
+            # go, so importing again and again doesn't grow the database without end.
+            self.db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=? AND"
+                            " id<? AND state!='matching')", (self.account, iid))
             rows, seq = [], 0
             for key_, name, songs in playlists:
                 url = f"export:{service}:{key_}"
@@ -382,8 +386,10 @@ class Store:
                 added = 0
                 if hit and item["what"] == "song":
                     pid = item["target"]
-                    if not self.db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND video_id=?",
-                                           (self.account, pid, hit["video_id"])).fetchone():
+                    # a playlist deleted while its import runs gets no more songs (they'd be rows nothing shows)
+                    if self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
+                            and not self.db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
+                                                    " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
                         top = self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
                                               " playlist_id=?", (self.account, pid)).fetchone()[0]
                         self.db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"

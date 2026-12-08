@@ -580,3 +580,24 @@ def test_finished_import_workers_are_let_go(ytm):
     service._start_bulk(iid, "owner", ytm)
     assert done not in service._imports
     service.wait_imports()
+
+
+# ---- self-check: unbounded growth, cancelled work ---------------------------------------------------------------
+def test_only_the_latest_import_keeps_its_work_list(deck_env, tmp_path):
+    s = Store(tmp_path / "t.db")
+    for _ in range(3):
+        iid = s.start_import("spotify", [], [{"title": "x", "artists": ["y"]}], [])
+        s.settle_items(iid, [(s.pending_items(iid, 1)[0], None)])
+        s.finish_import(iid)
+    assert s.db.execute("SELECT COUNT(DISTINCT import_id) FROM import_items").fetchone()[0] == 1
+    assert s.import_summary()["likes"]["total"] == 1, "the latest summary is intact"
+
+
+def test_a_playlist_deleted_during_its_import_gets_no_more_songs(deck_env, tmp_path):
+    s = Store(tmp_path / "t.db")
+    iid = s.start_import("spotify", [("k", "Mix", [{"title": "a", "artists": ["x"]}, {"title": "b", "artists": ["x"]}])], [], [])
+    first, second = s.pending_items(iid, 2)
+    s.settle_items(iid, [(first, {"video_id": "aaaaaaaaaaa", "title": "a"})])
+    assert s.delete_playlist(first["target"])
+    s.settle_items(iid, [(second, {"video_id": "bbbbbbbbbbb", "title": "b"})])
+    assert s.db.execute("SELECT COUNT(*) FROM playlist_items").fetchone()[0] == 0, "no orphan rows"

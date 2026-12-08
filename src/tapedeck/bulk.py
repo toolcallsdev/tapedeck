@@ -19,24 +19,47 @@ logger = logging.getLogger(__name__)
 BATCH = 12          # items matched, then written in one transaction
 WORKERS = 6         # lookups in flight; the shared YTM client still paces every request
 BACKOFF = (15, 30, 60, 120, 300)
-GIVE_UP_AFTER = 20  # batches in a row where every lookup failed (about 1.5 hours) before the import is marked failed
-ITEM_TRIES = 5      # one song that keeps failing while others match is settled as a miss after this many tries
+GIVE_UP_AFTER = 20  # batches in a row with an outage and no progress (about 1.5 hours) before the import fails
+ITEM_TRIES = 5      # a song whose lookup keeps breaking (not an outage) is settled as a miss after this many tries
+
+
+class NotThere(Exception):
+    """YouTube Music answered: this video or channel doesn't exist (any more). A miss, but not cached, so a later
+    import asks again."""
+
+
+def _transient(e: BaseException | None) -> bool:
+    """A failure that says nothing about the song: no connection, a timeout, a rate limit or server error (429, 5xx),
+    or an HTML error page where JSON was expected (ytmusicapi parses the body before it checks the status, so those
+    arrive as JSONDecodeError). ytmusicapi raises YTMusicServerError for every status from 400; 400 and 404 mean the
+    thing isn't there."""
+    import json
+
+    import requests
+    from ytmusicapi.exceptions import YTMusicServerError
+    if e is None:
+        return False
+    if isinstance(e, YTMusicServerError):
+        return not any(f"HTTP {code}" in str(e) for code in (400, 404))
+    if isinstance(e, (requests.RequestException, OSError, TimeoutError, json.JSONDecodeError)):
+        return True
+    return _transient(e.__cause__) if isinstance(e, LookupError) else False
 
 
 def _video(ytm, store, want: dict) -> dict | None:
-    """A Takeout row is only a video id: fetch its title and artist once (cached a week, misses too)."""
+    """A Takeout row is only a video id: fetch its title and artist once (cached a week)."""
     k = f"vid:{want['video_id']}"
     known, hit = store.xmatch_get(k)
     if known:
         return hit
     try:
         t = ytm.song(want["video_id"])
-    except LookupError as e:  # deleted or private video; ytm.song wraps network errors too, and those must retry
-        if e.__cause__ is not None and _network(e.__cause__):
+    except LookupError as e:  # ytm.song wraps every failure; only a real "no such video" is a miss
+        if _transient(e):
             raise
-        t = None
+        raise NotThere(want["video_id"]) from e
     hit = t.to_dict() if t and t.title else None
-    store.xmatch_put(k, hit)
+    store.xmatch_put(k, hit)  # an answer YouTube Music gave, so it can be cached
     return hit
 
 
@@ -52,10 +75,10 @@ def _artist(ytm, store, want: dict) -> dict | None:
     if cid:
         try:
             page = ytm.artist(cid) or {}
-        except Exception as e:  # ytmusicapi raises on a channel that isn't an artist; a network error must retry
-            if _network(e):
+        except Exception as e:  # ytmusicapi raises on a channel that isn't an artist, and on outages
+            if _transient(e):
                 raise
-            page = {}
+            raise NotThere(cid) from e
         if page.get("name") and (page.get("songs") or page.get("radioId")):
             hit = {"name": page["name"], "artist_id": cid}
     else:
@@ -65,16 +88,6 @@ def _artist(ytm, store, want: dict) -> dict | None:
                 break
     store.xmatch_put(k, hit)
     return hit
-
-
-def _network(e: BaseException) -> bool:
-    """A failure worth retrying: no connection, a timeout, or YouTube answering with an error (429, 5xx). ytmusicapi
-    raises YTMusicServerError for every HTTP status from 400; only 400 and 404 mean the thing isn't there."""
-    import requests
-    from ytmusicapi.exceptions import YTMusicServerError
-    if isinstance(e, YTMusicServerError):
-        return not any(f"HTTP {code}" in str(e) for code in (400, 404))
-    return isinstance(e, (requests.RequestException, OSError, TimeoutError))
 
 
 def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
@@ -87,24 +100,27 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             local.store = open_store(account)
         return local.store
 
-    def resolve(item: dict):
+    def resolve(item: dict) -> tuple[str, dict | None]:
+        """("ok", hit or None) | ("outage", None) | ("broken", None)."""
         want = item["want"]
         try:
             if item["what"] == "artist":
-                return True, _artist(ytm, thread_store(), want)
+                return "ok", _artist(ytm, thread_store(), want)
             if want.get("video_id") and not want.get("title"):
-                return True, _video(ytm, thread_store(), want)
+                return "ok", _video(ytm, thread_store(), want)
             if want.get("video_id"):  # already a YouTube Music song
-                return True, Track.from_dict(want).to_dict()
-            return True, match_song(ytm, thread_store(), want)
-        except Exception:
-            logger.warning("lookup for import %s item %s failed; will retry", iid, item["seq"], exc_info=True)
-            return False, None
+                return "ok", Track.from_dict(want).to_dict()
+            return "ok", match_song(ytm, thread_store(), want)
+        except NotThere:
+            return "ok", None
+        except Exception as e:
+            kind = "outage" if _transient(e) else "broken"
+            logger.warning("lookup for import %s item %s failed (%s); will retry", iid, item["seq"], kind, exc_info=True)
+            return kind, None
 
-    fails = 0                   # batches in a row where nothing settled: YouTube Music is down or refusing us
-    good = 0                    # batches that settled something: proof lookups work
-    tries: dict[int, int] = {}  # failed tries per item
-    first: dict[int, int] = {}  # `good` when the item first failed
+    stalled = 0                 # outage batches in a row that settled nothing
+    streak = 0                  # outage batches in a row, for the pause length
+    tries: dict[int, int] = {}  # "broken" tries per item; an outage never counts against a song
     try:
         store = open_store(account)
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix=f"bulk-{iid}") as ex:
@@ -113,26 +129,23 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                 if not items:
                     break
                 results = list(ex.map(resolve, items))
-                settled = [(item, hit) for item, (ok, hit) in zip(items, results, strict=True) if ok]
-                failed = [item for item, (ok, _) in zip(items, results, strict=True) if not ok]
-                for item in failed:
-                    first.setdefault(item["seq"], good)
-                    tries[item["seq"]] = tries.get(item["seq"], 0) + 1
-                if settled:
-                    good += 1
-                # A song that keeps failing while other lookups work is the problem itself, not the network.
-                stubborn = [i for i in failed if first[i["seq"]] < good]
-                settled += [(i, None) for i in stubborn if tries[i["seq"]] >= ITEM_TRIES]
+                settled = [(item, hit) for item, (kind, hit) in zip(items, results, strict=True) if kind == "ok"]
+                for item, (kind, _) in zip(items, results, strict=True):
+                    if kind == "broken":
+                        tries[item["seq"]] = tries.get(item["seq"], 0) + 1
+                        if tries[item["seq"]] >= ITEM_TRIES:
+                            settled.append((item, None))
                 if settled:
                     store.settle_items(iid, settled)
-                if failed and len(stubborn) < len(failed) and not any(ok for ok, _ in results):
-                    fails += 1
-                    if fails >= GIVE_UP_AFTER:
+                if any(kind == "outage" for kind, _ in results):
+                    streak += 1
+                    stalled = 0 if settled else stalled + 1
+                    if stalled >= GIVE_UP_AFTER:
                         store.finish_import(iid, "failed", "YouTube Music stopped answering. Import again to finish.")
                         return "failed"
-                    sleep(BACKOFF[min(fails - 1, len(BACKOFF) - 1)])
-                elif any(ok for ok, _ in results):
-                    fails = 0
+                    sleep(BACKOFF[min(streak - 1, len(BACKOFF) - 1)])
+                else:
+                    streak = stalled = 0
         if stop and stop.is_set():
             return "matching"  # resumes on the next start
         store.finish_import(iid)

@@ -418,3 +418,54 @@ def test_a_folder_upload_can_carry_apples_zipped_tracks_file(client):
     service.wait_imports()
     job = client.get("/api/my/import", headers=H).json()
     assert (job["service"], job["playlists"], job["songs"]["matched"], job["likes"]["matched"]) == ("apple", 1, 1, 1)
+
+
+# ---- second review (Neon): an outage never turns into a miss ------------------------------------------------------
+def test_rate_limits_beside_a_song_that_settles_never_become_misses(ytm, monkeypatch):
+    """One song settles at once (already a YouTube Music song) while the others get 429s for a while: they wait and
+    match, they are never settled as misses."""
+    from ytmusicapi.exceptions import YTMusicServerError
+    real, left = ytm.match, {"n": 30}
+
+    def match(want):
+        if left["n"]:
+            left["n"] -= 1
+            raise YTMusicServerError("Server returned HTTP 429: Too Many Requests.\n")
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
+    store = Store(account="owner")
+    songs = [{"title": "Ready", "artists": ["X"], "video_id": "readyready1"}] + \
+            [{"title": f"Song {i}", "artists": ["Y"]} for i in range(6)]
+    iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
+    job = store.import_summary(iid)
+    assert (job["songs"]["matched"], job["missed"]) == (7, [])
+    assert waits, "a rate limit always pauses"
+
+
+def test_an_html_error_page_is_an_outage_and_nothing_is_cached(ytm, monkeypatch):
+    import json as js
+    calls = {"n": 0}
+
+    def song(video_id):
+        calls["n"] += 1
+        if calls["n"] <= 2:  # ytmusicapi parses YouTube's HTML 429 page as JSON before it looks at the status
+            raise LookupError(f"YouTube Music has no track with id {video_id}") from js.JSONDecodeError("x", "<html>", 0)
+        return Track(title="Real Song", artists=["Someone"], video_id=video_id)
+    monkeypatch.setattr(ytm, "song", song)
+    store = Store(account="owner")
+    iid = store.start_import("youtube", [("k", "Mix", [{"title": "", "video_id": "realsong001"}])], [], [])
+    waits = []
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"
+    assert (store.import_summary(iid)["songs"]["matched"], len(waits)) == (1, 2)
+
+
+def test_a_missing_video_or_channel_is_a_miss_but_never_cached(ytm):
+    store = Store(account="owner")
+    iid = store.start_import("youtube", [("k", "Mix", [{"title": "", "video_id": "ccccccccccc"}])], [],
+                             [{"name": "A Vlogger", "artist_id": "UCvlogger0000000000000001"}])
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
+    assert sorted(store.import_summary(iid)["missed"]) == ["A Vlogger", "ccccccccccc"]
+    assert store.xmatch_get("vid:ccccccccccc") == (False, None), "the next import asks again"
+    assert store.xmatch_get("channel:UCvlogger0000000000000001") == (False, None)

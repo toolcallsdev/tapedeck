@@ -31,5 +31,4 @@ objc2-foundation = { version = "0.2.2", default-features = false, features = ["s
 # already builds (no MediaPlayer binding crate: `nowplaying.rs` sends the few messages it needs itself).
 objc2-06 = { package = "objc2", version = "0.6" }
 foundation-03 = { package = "objc2-foundation", version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSDictionary", "NSData", "NSGeometry", "NSObject"] }
-appkit-03 = { package = "objc2-app-kit", version = "0.3", default-features = false, features = ["std", "NSImage"] }
 block2 = "0.6"

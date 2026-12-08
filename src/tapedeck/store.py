@@ -241,7 +241,8 @@ class Store:
         arts = track.get("artists") or []
         artist = ", ".join(arts) if isinstance(arts, list) else str(arts)
         duration = track.get("duration")
-        duration = float(duration) if isinstance(duration, (int, float)) and 0 < duration < 86400 else None
+        ok = isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration < 86400
+        duration = float(duration) if ok else None  # a JSON true is not a length
         self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
                         " duration) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),

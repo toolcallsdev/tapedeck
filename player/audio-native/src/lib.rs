@@ -151,7 +151,9 @@ impl NativePlayer {
                         return;
                     }
                 };
-                let mut stream = match open_stream(&device, consumer.clone(), shared.clone(), sp.clone()) {
+                let first = open_stream(&device, consumer.clone(), shared.clone(), sp.clone())
+                    .and_then(|(st, _)| st.play().map_err(|e| e.to_string()).map(|_| st));
+                let mut stream = match first {
                     Ok(st) => Some(st),
                     Err(e) => {
                         let _ = tx.send(Err(e));
@@ -162,39 +164,17 @@ impl NativePlayer {
                 let _ = tx.send(Ok(shared.clone()));
                 loop {
                     std::thread::park_timeout(DEVICE_CHECK);
-                    let want = sp.want.lock().unwrap().clone();
-                    let available = if want.is_some() { device_names(&host) } else { Vec::new() };
+                    let wants_list = sp.want.lock().unwrap().is_some();
+                    let available = if wants_list { device_names(&host) } else { Vec::new() };
                     let default = host.default_output_device().and_then(|d| d.name().ok());
-                    let forced = sp.reopen.swap(false, Ordering::Relaxed);
-                    let Some(target) = pick_device(want.as_deref(), &available, default.as_deref()) else { continue };
-                    if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
-                        continue;
-                    }
-                    let Some(device) = host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_ref() == Some(&target)))
-                    else {
-                        continue;
-                    };
-                    // Close the old stream first: its callback holds the ring's reader.
-                    drop(stream.take());
-                    let before = shared.out_rate.load(Ordering::Relaxed);
-                    // Where the music is, counted at the old rate (the new one would misread the frames played).
-                    let pos = shared.position();
-                    match open_stream(&device, consumer.clone(), shared.clone(), sp.clone()) {
-                        Ok(st) => {
-                            stream = Some(st);
-                            *sp.open.lock().unwrap() = Some(target);
-                        }
-                        Err(e) => {
-                            // Try again on the next check (by then the system default may have moved).
-                            eprintln!("can't open the speaker {target}: {e}");
-                            *sp.open.lock().unwrap() = None;
-                            sp.reopen.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    if shared.out_rate.load(Ordering::Relaxed) != before {
-                        request_flush(&shared, pos);
-                        shared.rate_changed.store(true, Ordering::Release);
-                    }
+                    speaker_check(
+                        &sp,
+                        &available,
+                        default.as_deref(),
+                        &mut stream,
+                        |target| host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target))),
+                        |device| switch_to(&device, &consumer, &shared, &sp),
+                    );
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -205,6 +185,71 @@ impl NativePlayer {
     pub fn output_rate(&self) -> u32 {
         self.shared.out_rate.load(Ordering::Relaxed)
     }
+}
+
+/// One look at the speakers: reopen on the picked one (or the system default) when the pick changed, the
+/// default moved, or the device reported an error. The reopen request stays set until a stream really opens,
+/// so a device that is gone for a while is reopened when it comes back. Returns true when it switched.
+fn speaker_check<D, S>(
+    sp: &Speakers,
+    available: &[String],
+    default: Option<&str>,
+    stream: &mut Option<S>,
+    find: impl FnOnce(&str) -> Option<D>,
+    open: impl FnOnce(D) -> Result<S, String>,
+) -> bool {
+    let want = sp.want.lock().unwrap().clone();
+    let forced = sp.reopen.load(Ordering::Relaxed);
+    let Some(target) = pick_device(want.as_deref(), available, default) else { return false };
+    if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
+        return false;
+    }
+    let Some(device) = find(&target) else { return false };
+    // Close the old stream first: its callback holds the ring's reader.
+    drop(stream.take());
+    match open(device) {
+        Ok(st) => {
+            *stream = Some(st);
+            *sp.open.lock().unwrap() = Some(target);
+            sp.reopen.store(false, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            // Try again on the next check (by then the system default may have moved). Say so once per
+            // device, not every 0.7 s while it stays unavailable.
+            if sp.open.lock().unwrap().is_some() {
+                eprintln!("can't open the speaker {target}: {e}");
+            }
+            *sp.open.lock().unwrap() = None;
+            sp.reopen.store(true, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Open `device` and start it. When its rate differs, the old-rate audio is dropped before the new stream
+/// plays a sample, and the decoder starts again from where the music is, resampled for the new rate.
+fn switch_to(
+    device: &cpal::Device,
+    cons: &Arc<Mutex<HeapCons<f32>>>,
+    shared: &Arc<Shared>,
+    sp: &Arc<Speakers>,
+) -> Result<cpal::Stream, String> {
+    // Where the music is, counted at the old rate (the new one would misread the frames played).
+    let pos = shared.position();
+    let before = shared.out_rate.load(Ordering::Relaxed);
+    let (stream, rate) = open_stream(device, cons.clone(), shared.clone(), sp.clone())?;
+    if rate != before {
+        // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
+        // over yet, and the re-seek decodes the ending again.
+        shared.eof.store(false, Ordering::Relaxed);
+        shared.finished.store(false, Ordering::Relaxed);
+        shared.out_rate.store(rate, Ordering::Relaxed);
+        request_flush(shared, pos);
+        shared.rate_changed.store(true, Ordering::Release);
+    }
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
 }
 
 /// The format to open a speaker with. YouTube AAC is 44.1 kHz; opening the device at that rate means no
@@ -220,16 +265,17 @@ fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, S
         .ok_or_else(|| "no usable output format".to_owned())
 }
 
-/// Open `device` and start pulling from the ring. Sets `shared.out_rate` to the device's rate.
+/// Build a stream on `device` that pulls from the ring, not started yet. Returns it with the device's rate;
+/// `shared.out_rate` is the caller's to change, and only once this worked.
 fn open_stream(
     device: &cpal::Device,
     cons: Arc<Mutex<HeapCons<f32>>>,
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
-) -> Result<cpal::Stream, String> {
+) -> Result<(cpal::Stream, u32), String> {
     let config = output_config(device)?;
     let out_channels = config.channels() as usize;
-    shared.out_rate.store(config.sample_rate().0, Ordering::Relaxed);
+    let rate = config.sample_rate().0;
     let s = shared.clone();
     let mut gain = 0.0f32;
     let step = 1.0 / RAMP_FRAMES;
@@ -279,8 +325,7 @@ fn open_stream(
             None,
         )
         .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    Ok((stream, rate))
 }
 
 /// Ask the callback to drop buffered audio and restart the position at `base`. Returns at once.
@@ -395,7 +440,10 @@ fn decode_track(
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 shared.eof.store(true, Ordering::Relaxed);
                 // Stay alive so a seek after the end still works.
-                while !cancel.load(Ordering::Relaxed) && seek.lock().unwrap().is_none() {
+                while !cancel.load(Ordering::Relaxed)
+                    && seek.lock().unwrap().is_none()
+                    && !shared.rate_changed.load(Ordering::Acquire)
+                {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 continue;
@@ -432,7 +480,8 @@ fn decode_track(
         };
         let mut off = 0;
         while off < samples.len() {
-            if cancel.load(Ordering::Relaxed) || seek.lock().unwrap().is_some() {
+            // A seek or a new speaker rate: the rest of this packet is not wanted any more.
+            if cancel.load(Ordering::Relaxed) || seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) {
                 break;
             }
             let pushed = producer.lock().unwrap().push_slice(&samples[off..]);
@@ -588,6 +637,41 @@ mod tests {
         // The AirPods went back in their case: play on the default, keep the pick for when they return.
         assert_eq!(pick_device(Some("AirPods"), &have[..1], default).as_deref(), Some("MacBook Pro Speakers"));
         assert_eq!(pick_device(None, &[], None), None);
+    }
+
+    /// A USB DAC is unplugged on a Mac with no other output: its error asks for a reopen, but there is
+    /// nothing to open. The request must survive until the DAC comes back, and then reopen on it.
+    #[test]
+    fn a_lost_speaker_is_reopened_when_it_comes_back() {
+        let sp = Speakers { want: Mutex::new(Some("DAC".into())), open: Mutex::new(Some("DAC".into())), reopen: AtomicBool::new(true) };
+        let mut stream = Some("dead stream");
+        let mut opened = 0;
+        // Gone, and no system default either.
+        assert!(!speaker_check(&sp, &[], None, &mut stream, |_| Some(()), |_| unreachable!()));
+        // Listed for a moment but not openable yet.
+        let have = vec!["DAC".to_owned()];
+        assert!(!speaker_check(&sp, &have, None, &mut stream, |_| None::<()>, |_| unreachable!()));
+        assert!(sp.reopen.load(Ordering::Relaxed), "the reopen request was dropped");
+        // Back.
+        assert!(speaker_check(&sp, &have, None, &mut stream, |_| Some(()), |_| {
+            opened += 1;
+            Ok("new stream")
+        }));
+        assert_eq!((stream, opened), (Some("new stream"), 1));
+        assert!(!sp.reopen.load(Ordering::Relaxed));
+        // Nothing changed since: no reopen.
+        assert!(!speaker_check(&sp, &have, None, &mut stream, |_| Some(()), |_| unreachable!()));
+    }
+
+    #[test]
+    fn a_failed_open_keeps_asking() {
+        let sp = Speakers { want: Mutex::new(None), open: Mutex::new(Some("Speakers".into())), reopen: AtomicBool::new(true) };
+        let mut stream = Some(1);
+        assert!(!speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Err::<i32, _>("busy".into())));
+        assert_eq!(stream, None);
+        assert!(sp.reopen.load(Ordering::Relaxed));
+        assert!(speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Ok(2)));
+        assert_eq!(stream, Some(2));
     }
 
     #[test]

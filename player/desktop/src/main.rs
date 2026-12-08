@@ -27,7 +27,7 @@
 //!   TAPEDECK_SPEAKER_MENU=1         open the speaker menu (beside the volume) once the app is up
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
 //!
-//! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
+//! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
@@ -338,6 +338,12 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     Task::batch([t, now_playing(d)])
 }
 
+/// One HTTP client for cover art (one TLS setup, a time limit so a stuck fetch can't pile up).
+fn art_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default())
+}
+
 /// Tell the system what plays now (only when something changed), and fetch the song's cover once.
 fn now_playing(d: &mut Desktop) -> Task<Msg> {
     let app = &d.app;
@@ -347,7 +353,7 @@ fn now_playing(d: &mut Desktop) -> Task<Msg> {
     let Some(url) = track.and_then(|t| t.cover.as_deref()).map(|c| app.client().cover_url(c, 600)) else { return Task::none() };
     Task::perform(
         async move {
-            let r = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+            let r = art_client().get(url).send().await.ok()?.error_for_status().ok()?;
             r.bytes().await.ok().map(|b| b.to_vec())
         },
         move |bytes| Msg::Art(id.clone(), bytes),
@@ -372,7 +378,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         }
         Msg::Art(id, bytes) => {
             if let Some(b) = bytes {
-                d.np.set_art(id, b);
+                d.np.set_art(id, &b);
             }
             Task::none()
         }
@@ -482,7 +488,7 @@ fn quiet_mode() -> bool {
 }
 
 fn quiet_from(env: impl Fn(&str) -> Option<String>) -> bool {
-    ["TAPEDECK_SHOT", "TAPEDECK_SCROLL_BENCH", "TAPEDECK_PERF", "TAPEDECK_PANE_AFTER", "TAPEDECK_QUIET"]
+    ["TAPEDECK_SHOT", "TAPEDECK_SCROLL_BENCH", "TAPEDECK_PERF", "TAPEDECK_PANE_AFTER", "TAPEDECK_QUIET", "TAPEDECK_SPEAKER", "TAPEDECK_SPEAKER_MENU"]
         .iter()
         .any(|k| env(k).is_some_and(|v| !v.is_empty() && v != "0"))
 }
@@ -622,6 +628,9 @@ mod tests {
         let only = |key: &'static str, val: &'static str| move |k: &str| (k == key).then(|| val.to_owned());
         assert!(quiet_from(only("TAPEDECK_SHOT", "/x.png")));
         assert!(quiet_from(only("TAPEDECK_QUIET", "1")));
+        // Speaker harness runs pick speakers; they must never become the saved one.
+        assert!(quiet_from(only("TAPEDECK_SPEAKER", "AirPods@3")));
+        assert!(quiet_from(only("TAPEDECK_SPEAKER_MENU", "1")));
         assert!(!quiet_from(only("TAPEDECK_QUIET", "0")));
         assert!(!quiet_from(|_: &str| None));
     }

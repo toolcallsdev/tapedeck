@@ -396,6 +396,8 @@ pub struct App {
     /// A running sleep timer, and the share of the volume it plays at now.
     pub(crate) sleep: Option<Timer>,
     sleep_gain: f32,
+    /// The sleep timer stopped at the end of a song: stay there (no Autoplay, no next song) until Play.
+    held_at_end: bool,
     pub(crate) client: Client,
     store: Box<dyn SessionStore>,
     pub(crate) audio: Box<dyn AudioBackend>,
@@ -560,6 +562,7 @@ impl App {
             speakers: None,
             sleep: None,
             sleep_gain: 1.0,
+            held_at_end: false,
             client,
             store,
             audio,
@@ -959,6 +962,7 @@ impl App {
         for fx in effects {
             match fx {
                 Effect::Load { video_id, play, .. } => {
+                    self.held_at_end = false;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
                     if !play {
@@ -1349,6 +1353,11 @@ impl App {
                 let base = self.login.0.clone();
                 self.store.clear();
                 self.audio.pause();
+                self.sleep = None;
+                self.sleep_gain = 1.0;
+                self.held_at_end = false;
+                self.speakers = None;
+                self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
                 self.queue = Queue::default();
                 self.position = 0.0;
@@ -1621,6 +1630,12 @@ impl App {
                     Task::none()
                 }
             },
+            Message::TogglePlay if self.held_at_end && !self.audio.is_playing() => {
+                // Stopped by the sleep timer at the end of a song: Play goes on to the next one.
+                self.held_at_end = false;
+                let fx = self.queue.next(self.position);
+                self.run(fx)
+            }
             Message::TogglePlay => {
                 if self.audio.is_playing() {
                     self.audio.pause();
@@ -1657,6 +1672,11 @@ impl App {
                 })
             }
             Message::SleepTimer(choice) => {
+                self.speakers = None;
+                // The timer runs on the playback tick, which only runs while something is queued.
+                if choice.is_some() && self.queue.current().is_none() {
+                    return self.toast("Play something first, then set the sleep timer".into());
+                }
                 self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
@@ -2302,10 +2322,8 @@ impl App {
         let dur = self.duration();
         fx.extend(self.queue.on_progress(self.position, dur));
         let finished = self.audio.is_finished();
-        if finished {
-            fx.extend(self.queue.on_ended());
-        }
-        // Sleep timer: "end of song" lets the next song load but not play; a timed one fades, then pauses.
+        // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
+        // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
         if let Some(timer) = self.sleep.filter(|_| !slept) {
             match timer.step(Instant::now()) {
@@ -2320,10 +2338,13 @@ impl App {
         if slept {
             self.sleep = None;
             self.sleep_gain = 1.0;
-            let t = self.run(fx);
             self.audio.pause();
             self.audio.set_volume(self.volume);
-            return t;
+            self.held_at_end |= finished;
+            return self.run(fx);
+        }
+        if finished && !self.held_at_end {
+            fx.extend(self.queue.on_ended());
         }
         // Lyric line change starts its 180 ms highlight.
         if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
@@ -2491,6 +2512,10 @@ impl App {
             K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
+                Task::none()
+            }
+            K::Named(Named::Escape) if self.speakers.is_some() => {
+                self.speakers = None;
                 Task::none()
             }
             K::Named(Named::Escape) => {
@@ -2885,17 +2910,25 @@ mod tests {
         pub loads: usize,
         pub pauses: usize,
         pub speaker: Option<String>,
+        pub finished: bool,
+        pub paused: bool,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
 
     impl AudioBackend for FakeAudio {
         fn load(&mut self, _: &str) {
-            self.0.borrow_mut().loads += 1;
+            let mut c = self.0.borrow_mut();
+            c.loads += 1;
+            c.paused = false;
         }
-        fn play(&mut self) {}
+        fn play(&mut self) {
+            self.0.borrow_mut().paused = false;
+        }
         fn pause(&mut self) {
-            self.0.borrow_mut().pauses += 1;
+            let mut c = self.0.borrow_mut();
+            c.pauses += 1;
+            c.paused = true;
         }
         fn seek(&mut self, s: f64) {
             self.0.borrow_mut().seeks.push(s);
@@ -2919,10 +2952,10 @@ mod tests {
             Some(200.0)
         }
         fn is_playing(&self) -> bool {
-            true
+            !self.0.borrow().paused
         }
         fn is_finished(&self) -> bool {
-            false
+            self.0.borrow().finished
         }
         fn error(&self) -> Option<String> {
             None
@@ -3028,6 +3061,48 @@ mod tests {
         let _ = app.update(Message::SleepTimer(None));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    /// "Sleep at the end of this song" on the last song: when it ends, nothing else starts. Autoplay is not
+    /// fetched (its answer would start playing), and no next song is loaded, until Play.
+    #[test]
+    fn end_of_song_sleep_is_not_woken_by_autoplay() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        calls.borrow_mut().finished = true;
+        for _ in 0..3 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(calls.borrow().paused);
+        assert!(app.sleep.is_none());
+        // Autoplay's answer (to the prefetch made when the song started) lands while asleep: it must only
+        // queue its songs, not start one. Any generation: the current one is among these.
+        for g in 0..4 {
+            let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song(&format!("auto{g}"), "c")])));
+        }
+        assert_eq!(calls.borrow().loads, loads, "a song started while asleep");
+        assert!(calls.borrow().paused);
+        // Play goes on to the next song.
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(calls.borrow().loads, loads + 1);
+        assert!(!calls.borrow().paused);
+    }
+
+    #[test]
+    fn sleep_timer_needs_something_playing_and_closes_the_menu() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SpeakerMenu(true));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_none(), "nothing queued: the timer would never run");
+        assert!(app.speakers.is_none());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some());
+        let _ = app.update(Message::SignOut);
+        assert!(app.sleep.is_none() && app.speakers.is_none());
     }
 
     #[test]

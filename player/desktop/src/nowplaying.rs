@@ -54,8 +54,8 @@ fn needs_publish(shown: &Shown, at: Option<(Instant, f64)>, now: &Now<'_>, has_a
 pub struct NowPlaying {
     shown: Shown,
     at: Option<(Instant, f64)>,
-    /// Artwork bytes for the song with this id.
-    art: Option<(String, Vec<u8>)>,
+    /// The song whose artwork the system has (decoded once, in `sys`).
+    art: Option<String>,
     /// The song whose artwork was asked for (so it is fetched once).
     art_asked: Option<String>,
     sys: sys::System,
@@ -77,19 +77,26 @@ impl NowPlaying {
         Some(id)
     }
 
-    pub fn set_art(&mut self, id: String, bytes: Vec<u8>) {
-        self.art = Some((id, bytes));
+    /// The cover arrived: decode it once for this song (not on every pause or seek).
+    pub fn set_art(&mut self, id: String, bytes: &[u8]) {
+        // A cover that lands after the song changed is an old song's: it must not replace the current one.
+        if self.shown.id.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        if self.sys.set_art(bytes) {
+            self.art = Some(id);
+        }
     }
 
     pub fn sync(&mut self, now: &Now<'_>) {
         let id = now.track.and_then(|t| t.video_id.clone());
-        let art = self.art.as_ref().filter(|(a, _)| Some(a) == id.as_ref()).map(|(_, b)| b.as_slice());
+        let has_art = id.is_some() && self.art == id;
         let t = Instant::now();
-        if !needs_publish(&self.shown, self.at, now, art.is_some(), t) {
+        if !needs_publish(&self.shown, self.at, now, has_art, t) {
             return;
         }
-        self.sys.publish(now, art);
-        self.shown = Shown { id, playing: now.playing, duration: now.duration, has_art: art.is_some() };
+        self.sys.publish(now, has_art);
+        self.shown = Shown { id, playing: now.playing, duration: now.duration, has_art };
         self.at = now.track.map(|_| (t, now.position));
     }
 }
@@ -155,6 +162,10 @@ mod sys {
     pub struct System {
         /// The handler blocks stay alive as long as the app (the command center keeps its own copies too).
         _handlers: Vec<RcBlock<dyn Fn(NonNull<AnyObject>) -> isize>>,
+        /// The playing song's `MPMediaItemArtwork`, decoded once.
+        art: Option<Retained<AnyObject>>,
+        /// How many covers were decoded (tests check pause/seek don't decode again).
+        pub decodes: usize,
     }
 
     impl System {
@@ -183,10 +194,18 @@ mod sys {
                     }),
                 );
             }
-            Self { _handlers: handlers }
+            Self { _handlers: handlers, art: None, decodes: 0 }
         }
 
-        pub fn publish(&mut self, now: &Now<'_>, art: Option<&[u8]>) {
+        /// Decode a cover for the next publish. False if AppKit can't read it (the old one is dropped too).
+        pub fn set_art(&mut self, bytes: &[u8]) -> bool {
+            self.decodes += 1;
+            // SAFETY: Foundation/AppKit/MediaPlayer calls with objects of the documented types.
+            self.art = unsafe { artwork(bytes) };
+            self.art.is_some()
+        }
+
+        pub fn publish(&mut self, now: &Now<'_>, with_art: bool) {
             // SAFETY: documented MediaPlayer / Foundation calls with objects of the documented types.
             unsafe {
                 let info_center: Retained<AnyObject> = msg_send![class!(MPNowPlayingInfoCenter), defaultCenter];
@@ -210,8 +229,8 @@ mod sys {
                 }
                 put(MPNowPlayingInfoPropertyElapsedPlaybackTime, any(&*NSNumber::new_f64(now.position.max(0.0))));
                 put(MPNowPlayingInfoPropertyPlaybackRate, any(&*NSNumber::new_f64(if now.playing { 1.0 } else { 0.0 })));
-                if let Some(artwork) = art.and_then(|b| artwork(b)) {
-                    put(MPMediaItemPropertyArtwork, &artwork);
+                if let Some(artwork) = self.art.as_ref().filter(|_| with_art) {
+                    put(MPMediaItemPropertyArtwork, artwork);
                 }
                 let _: () = msg_send![&info_center, setNowPlayingInfo: &*dict];
                 let _: () = msg_send![&info_center, setPlaybackState: if now.playing { PLAYING } else { PAUSED }];
@@ -230,9 +249,12 @@ mod sys {
             if size.width <= 0.0 || size.height <= 0.0 {
                 return None;
             }
-            // The system asks for a size and shows what comes back; the one image scales fine.
+            // The system asks for a size and shows what comes back; the one image scales fine. It may call
+            // this on a background queue while the main thread replaces the info (and drops this block),
+            // so hand back our own +1 reference, autoreleased (Cocoa's return-value convention), never a
+            // pointer only the block keeps alive.
             let keep = image.clone();
-            let handler = RcBlock::new(move |_: NSSize| -> *mut AnyObject { Retained::as_ptr(&keep) as *mut AnyObject });
+            let handler = RcBlock::new(move |_: NSSize| -> *mut AnyObject { Retained::autorelease_return(keep.clone()) });
             let alloc: Allocated<AnyObject> = msg_send![class!(MPMediaItemArtwork), alloc];
             msg_send![alloc, initWithBoundsSize: size, requestHandler: &*handler]
         }
@@ -247,7 +269,10 @@ mod sys {
         pub fn new() -> Self {
             Self
         }
-        pub fn publish(&mut self, _: &Now<'_>, _: Option<&[u8]>) {}
+        pub fn set_art(&mut self, _: &[u8]) -> bool {
+            false
+        }
+        pub fn publish(&mut self, _: &Now<'_>, _: bool) {}
     }
     pub fn stream() -> iced::futures::stream::Empty<Remote> {
         iced::futures::stream::empty()
@@ -291,11 +316,43 @@ mod tests {
 
     #[test]
     fn artwork_is_asked_once_per_song() {
-        let mut np = NowPlaying { shown: Shown::default(), at: None, art: None, art_asked: None, sys: sys::System::new() };
+        let mut np = NowPlaying::new();
         let mut a = song("aaaaaaaaaaa");
         assert_eq!(np.want_art(Some(&a)), None, "no cover, nothing to fetch");
         a.cover = Some("https://lh3.googleusercontent.com/x".into());
         assert_eq!(np.want_art(Some(&a)).as_deref(), Some("aaaaaaaaaaa"));
         assert_eq!(np.want_art(Some(&a)), None);
+    }
+
+    /// Pause, play and seek republish the info, but the cover is decoded once per song.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cover_is_decoded_once_not_on_every_pause_or_seek() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut np = NowPlaying::new();
+        let a = song("aaaaaaaaaaa");
+        np.sync(&Now { track: Some(&a), playing: true, position: 0.0, duration: Some(200.0) });
+        np.set_art("aaaaaaaaaaa".into(), &png);
+        for (playing, position) in [(true, 1.0), (false, 1.0), (true, 1.0), (true, 90.0)] {
+            np.sync(&Now { track: Some(&a), playing, position, duration: Some(200.0) });
+            assert!(np.shown.has_art);
+        }
+        assert_eq!(np.sys.decodes, 1);
+        // Another song: no cover until its own arrives.
+        let b = song("bbbbbbbbbbb");
+        np.sync(&Now { track: Some(&b), playing: true, position: 0.0, duration: None });
+        assert!(!np.shown.has_art);
+        // The old song's cover landing late is dropped: it is not this song's.
+        np.set_art("aaaaaaaaaaa".into(), &png);
+        assert_eq!(np.sys.decodes, 1);
+        np.sync(&Now { track: Some(&b), playing: false, position: 0.0, duration: None });
+        assert!(!np.shown.has_art);
+        // Bytes AppKit can't read: no artwork.
+        np.set_art("bbbbbbbbbbb".into(), b"not an image");
+        np.sync(&Now { track: Some(&b), playing: true, position: 0.0, duration: None });
+        assert!(!np.shown.has_art);
     }
 }

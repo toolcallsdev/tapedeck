@@ -81,7 +81,9 @@ def test_bad_periods_are_refused(tmp_path, bad):
 def test_events_keep_the_song_length(tmp_path):
     s = Store(tmp_path / "t.db")
     s.add_event(A, "finish")
-    assert s.db.execute("SELECT duration FROM events").fetchone()[0] == 200
+    for bad in (True, "200", -5, 10**9, float("nan")):
+        s.add_event({**A, "duration": bad}, "finish")
+    assert [r[0] for r in s.db.execute("SELECT duration FROM events ORDER BY rowid")] == [200, None, None, None, None, None]
 
 
 @pytest.fixture

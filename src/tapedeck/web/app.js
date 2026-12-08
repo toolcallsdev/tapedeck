@@ -88,7 +88,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, changing: false };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -202,10 +202,12 @@ function load(i, autoplay = true) {
   P.sentPlay = P.sentFinish = false;
   const t = current();
   audio.src = streamUrl(t.video_id);
+  P.changing = autoplay;  // this play() is the player moving on, not someone pressing Play
   if (autoplay) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
     audio.play().catch((err) => {
+      P.changing = false;
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
       else if (err.name !== "AbortError") toast(plainError(err), true);  // AbortError: a newer load replaced this one
     });
@@ -258,11 +260,15 @@ function markPlaying() {
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
 audio.addEventListener("play", () => {
   setPlaybackState("playing");
-  // A timer that ran out while paused must not stop the music the moment it is played again.
-  if (SLEEP.at && Date.now() >= SLEEP.at) { SLEEP.at = 0; for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on"); }
+  if (!SLEEP.at || Date.now() < SLEEP.at) return;
+  // The timer ran out while nothing was playing. The next song starting on its own: stop as the timer said.
+  // Someone pressing Play: they want music, so the timer is over, at full volume.
+  if (P.changing) sleepNow();
+  else endSleep();
 });
 audio.addEventListener("pause", () => setPlaybackState("paused"));
 audio.addEventListener("playing", () => {
+  P.changing = false;
   setPlayIcon(true);
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
 });
@@ -281,7 +287,7 @@ audio.addEventListener("timeupdate", () => {
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
-  if (SLEEP.endOfSong) { SLEEP.endOfSong = false; for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on"); setPlayIcon(false); setPlaybackState("paused"); return; }
+  if (SLEEP.endOfSong) { endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   next();
 });
 audio.addEventListener("error", () => {
@@ -292,7 +298,8 @@ for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("input", () => (seeking = true));
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
-const togglePlay = () => (audio.paused ? (P.i >= 0 && audio.play()) : audio.pause());
+// Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
+const togglePlay = () => { if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.changing = false; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -461,7 +468,9 @@ async function hide(rule) {
 function openMenu(anchor, t, extra = []) {
   const m = $("#menu");
   m.replaceChildren();
-  const item = (ic, label, fn) => h("button", { onclick: () => { closeMenu(); fn(); } }, icon(ic), label);
+  // stopPropagation: an item may open another menu in this one ("Sleep timer"); the document's click
+  // handler must not see this click as one outside it.
+  const item = (ic, label, fn) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), label);
   if (t.kind === "song" || t.video_id) {
     m.append(
       item("play", "Play", () => playList([t])),
@@ -548,24 +557,24 @@ function sleepLabel() {
   if (SLEEP.at) return `Sleep timer: ${Math.max(1, Math.ceil((SLEEP.at - Date.now()) / 60000))} min left`;
   return "Sleep timer";
 }
-function setSleep(min) {
+// The timer is over: volume back to what it was before the fade, nothing running, buttons plain.
+function endSleep() {
   if (SLEEP.from != null) audio.volume = SLEEP.from;
+  SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
+  for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
+}
+function sleepNow() { audio.pause(); endSleep(); }
+function setSleep(min) {
+  endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
   SLEEP.endOfSong = min === "end";
-  SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
   toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);
 }
 function sleepTick() {
   if (!SLEEP.at) return;
   const left = SLEEP.at - Date.now();
-  if (left <= 0) {
-    audio.pause();
-    if (SLEEP.from != null) audio.volume = SLEEP.from;
-    SLEEP.at = 0; SLEEP.from = null;
-    for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
-    return;
-  }
+  if (left <= 0) return sleepNow();
   if (left < SLEEP_FADE_MS) {
     if (SLEEP.from == null) SLEEP.from = audio.volume;
     audio.volume = SLEEP.from * (left / SLEEP_FADE_MS);
@@ -573,12 +582,14 @@ function sleepTick() {
 }
 function openSleepMenu(anchor) {
   const m = $("#menu");
-  const item = (label, min) => h("button", { onclick: () => { closeMenu(); setSleep(min); } }, icon("timer"), label);
+  const item = (label, min) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); setSleep(min); } }, icon("timer"), label);
   m.replaceChildren(...[15, 30, 45, 60].map((n) => item(`${n} minutes`, n)), item("End of this song", "end"),
     ...(SLEEP.at || SLEEP.endOfSong ? [h("hr"), item("Turn off", null)] : []));
   placeMenu(anchor);
 }
-document.addEventListener("click", (e) => { if (!e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
+// A click on something that is no longer on the page (a menu item that swapped the menu for another, like
+// "Sleep timer") is not a click outside the menu.
+document.addEventListener("click", (e) => { if (e.target.isConnected && !e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
 async function startRadio(t) {

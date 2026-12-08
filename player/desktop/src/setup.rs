@@ -1,12 +1,13 @@
-//! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
+//! First run ("Use this Mac" / "Use this computer" or "Connect to a server"), local server start-up and upgrade, and the
 //! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
 //! done this sends it `Message::LoginDone` with the local owner token.
 use crate::anywhere::{self as aw, Fix, Line, Outcome, Snapshot, Step as AwStep};
-use crate::local::{self, LocalError, Mode, Paths, PortState};
+use crate::local::{self, LocalError, Mode, Paths, PortState, Progress, Unpack};
 use crate::menu;
 use iced::widget::{Space, button, column, container, image, row, stack, text, text_input};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
@@ -20,25 +21,34 @@ fn mark_account_ok(p: &local::Paths) {
     let _ = std::fs::create_dir_all(&p.support);
     let _ = std::fs::write(p.support.join(ACCOUNT_OK), b"");
 }
-const LOCAL: &str = "Use this Mac";
+const LOCAL: &str = if cfg!(target_os = "macos") { "Use this Mac" } else { "Use this computer" };
 const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
 const CHANGE_FOLDER: &str = "Change Folder…";
 const REMOTE: &str = "Connect to a server";
 const REMOTE_SUB: &str = "Use a Tapedeck server you already run on another computer.";
 const CONTINUE: &str = "Continue";
 const STEP_UNPACK: &str = "Unpacking Tapedeck…";
+const STEP_CHECK: &str = "Checking Tapedeck…";
 const STEP_START: &str = "Starting the server…";
 const STEP_SIGN_IN: &str = "Signing you in…";
 const USING_FOLDER: &str = "Using your music folder:";
 const OFFLINE: &str = "You're offline. Tapedeck needs the internet to search and play. It will reconnect by itself.";
 const PORT_BUSY: &str = "Other apps are using every port Tapedeck can use (4540 to 4560), so it can't start its server. Quit one of them, then click Try Again.";
 const STOPPED: &str = "Tapedeck's server stopped and didn't restart.";
-const SWITCHED_OFF: &str = "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.";
+const SWITCHED_OFF: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.",
+    local::Os::Windows => "Tapedeck's background server is turned off in Task Scheduler. Open Task Scheduler, enable the task \"Tapedeck Server\", then click Try Again.",
+    local::Os::Linux => "Tapedeck's background server is masked in systemd. Run `systemctl --user unmask tapedeck-server`, then click Try Again.",
+};
 const UPGRADE_FAILED: &str =
     "The update couldn't start Tapedeck's server. Tapedeck is still running the previous version.";
 const PROTECTED: &str =
     "Tapedeck can't save music there while it runs in the background. Pick a folder in Music or your home folder.";
-const LOG_LINE: &str = "Log: ~/Library/Logs/Tapedeck/server.log";
+const LOG_LINE: &str = match local::Os::CURRENT {
+    local::Os::Mac => "Log: ~/Library/Logs/Tapedeck/server.log",
+    local::Os::Windows => "Log: %LOCALAPPDATA%\\Tapedeck\\Logs\\server.log",
+    local::Os::Linux => "Log: ~/.local/state/tapedeck-app/server.log",
+};
 const TRY_AGAIN: &str = "Try Again";
 const RESTART_SERVER: &str = "Restart Server";
 const SHOW_LOG: &str = "Show Log";
@@ -141,6 +151,11 @@ pub enum Msg {
     Poll,
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
+    /// Windows: the main window's handle, to show the menu in it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    MenuWindow(Option<isize>),
+    /// A menu item was chosen (muda; Linux has no menu).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     MenuEvent(muda::MenuId),
     Removed(Result<(), String>),
     /// Listen anywhere: open the guide or the connection check.
@@ -239,6 +254,13 @@ enum Stage {
 pub struct Setup {
     p: Paths,
     home: PathBuf,
+    /// `Contents/Resources` when the app runs from a bundle (it holds the runtime archives).
+    res: Option<PathBuf>,
+    /// The runtime unpack under way: started when the first setup screen opens, so the person's reading time
+    /// covers it; handed to `prepare` on Continue.
+    unpack: Option<Arc<Unpack>>,
+    /// When the app opened, for the setup timing lines.
+    opened: Instant,
     dev: bool,
     stage: Stage,
     mode: Option<Mode>,
@@ -254,6 +276,16 @@ pub struct Setup {
     lan: Option<String>,
     menu: Option<menu::Bar>,
     menu_tried: bool,
+    /// "Remove Tapedeck Server…" is running.
+    removing: bool,
+    /// "Restart Server" is running.
+    restarting: bool,
+    /// Windows: requests left for the window handle (the window may not exist on the first ticks), and whether the
+    /// menu is in the window.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attach_tries: u8,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    menu_attached: bool,
     /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
     intel_note: Option<&'static str>,
     /// The runtime upgrade failed (F8); shown once setup has signed in.
@@ -279,17 +311,33 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<O
     )
 }
 
+/// Windows: the HWND of the app's window (muda shows the menu bar in it).
+#[cfg(windows)]
+fn window_handle() -> Task<Option<isize>> {
+    use iced::window;
+    use raw_window_handle::RawWindowHandle;
+    window::latest().then(|id| match id {
+        Some(id) => window::run(id, |w| match w.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+            _ => None,
+        }),
+        None => Task::done(None),
+    })
+}
+
 fn internal() -> Fault {
     Fault::Failed("a background task stopped unexpectedly".into())
 }
 
-/// `Contents/Resources` of the running app, when it runs from a bundle.
+/// The app's resources, when it runs from a package: `Contents/Resources` of the macOS bundle, or `resources/`
+/// next to the executable in the Linux tarball and the Windows zip.
 fn bundle_resources() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let res = exe.parent()?.parent()?.join("Resources");
+    let res = if cfg!(target_os = "macos") { exe.parent()?.parent()?.join("Resources") } else { exe.parent()?.join("resources") };
     local::runtime_files(&res, std::env::consts::ARCH).is_some_and(|(_, meta)| meta.is_file()).then_some(res)
 }
 
+#[cfg(target_os = "macos")]
 fn is_local_volume(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return true };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -300,7 +348,15 @@ fn is_local_volume(dir: &Path) -> bool {
     st.f_flags & (libc::MNT_LOCAL as u32) != 0
 }
 
+/// F9: folders a background job can't use without a consent prompt it cannot show. Only macOS asks for that
+/// consent (TCC); Linux and Windows let the user's own service write anywhere the user can.
+#[cfg(not(target_os = "macos"))]
+pub fn protected(_: &Path, _: &Path) -> bool {
+    false
+}
+
 /// F9: folders a background job can't use without a consent prompt it cannot show.
+#[cfg(target_os = "macos")]
 pub fn protected(home: &Path, dir: &Path) -> bool {
     let d = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let h = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -311,15 +367,22 @@ pub fn protected(home: &Path, dir: &Path) -> bool {
         || !is_local_volume(&d)
 }
 
+/// Shows the log in Finder or Explorer (selected), or opens its folder (Linux file managers can't select a file).
 fn show_in_finder(log: &Path) {
-    let mut c = std::process::Command::new("/usr/bin/open");
-    if log.exists() {
-        c.arg("-R").arg(log);
-    } else if let Some(dir) = log.parent().filter(|d| d.exists()) {
-        c.arg(dir);
-    } else {
-        return;
-    }
+    let dir = log.parent().filter(|d| d.exists());
+    let mut c = match local::Os::CURRENT {
+        local::Os::Mac => std::process::Command::new("/usr/bin/open"),
+        local::Os::Windows => std::process::Command::new("explorer"),
+        local::Os::Linux => std::process::Command::new("xdg-open"),
+    };
+    match (local::Os::CURRENT, log.exists(), dir) {
+        (local::Os::Mac, true, _) => c.arg("-R").arg(log),
+        // explorer reads `/select,"<path>"` itself; Rust's quoting of the whole argument would make it ignore it.
+        #[cfg(windows)]
+        (local::Os::Windows, true, _) => std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/select,\"{}\"", log.display())),
+        (_, _, Some(dir)) => c.arg(dir),
+        _ => return,
+    };
     let _ = c.spawn();
 }
 
@@ -327,8 +390,15 @@ fn tour_marker(p: &Paths) -> PathBuf {
     p.support.join("tour-shown")
 }
 
-/// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade.
-fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBuf>) -> Result<Prepared, Fault> {
+/// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade. `unpack` is the
+/// runtime unpack already under way (started when the app opened); it is waited for instead of unpacking again.
+fn prepare(
+    p: Paths,
+    home: PathBuf,
+    library: Option<PathBuf>,
+    res: Option<PathBuf>,
+    unpack: Option<Arc<Unpack>>,
+) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
     let env_text = std::fs::read_to_string(&p.env).ok();
     let lib = library
@@ -358,7 +428,7 @@ fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBu
     std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
-    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let installed = std::fs::read_to_string(local::runtime_dir(&p).join("RUNTIME.json")).ok();
     let Some(res) = res else {
         return if installed.is_some() {
             Ok(Prepared::default())
@@ -372,7 +442,11 @@ fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBu
         return Ok(Prepared::default());
     }
     let previous = local::current_build(&p).filter(|_| installed.is_some());
-    match local::install_runtime(&res, &p, std::env::consts::ARCH) {
+    let staged = match unpack {
+        Some(u) => u.wait(),
+        None => local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()),
+    };
+    match staged.and_then(|s| local::activate_runtime(&p, &s)) {
         Ok(()) => Ok(Prepared { previous, ..Default::default() }),
         Err(LocalError::Runtime(_)) if previous.is_some() => Ok(Prepared { upgrade_failed: true, ..Default::default() }),
         Err(e) => Err(fail(e)),
@@ -399,7 +473,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
         }
         match local::bootstrap(p) {
             Ok(()) => {}
-            Err(LocalError::Launchd { disabled: true, .. }) => return Err(Fault::SwitchedOff),
+            Err(LocalError::Service { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
         local::wait_healthy(local::port(p), HEALTH_BUDGET)
@@ -421,7 +495,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
 
 /// True when the local runtime needs no unpack/upgrade (dev build with no bundled runtime, or stamps match).
 fn runtime_up_to_date(p: &Paths) -> bool {
-    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let installed = std::fs::read_to_string(local::runtime_dir(p).join("RUNTIME.json")).ok();
     let Some(res) = bundle_resources() else {
         return installed.is_some();
     };
@@ -437,12 +511,19 @@ fn runtime_up_to_date(p: &Paths) -> bool {
 impl Setup {
     /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
     pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
-        let home = local::home();
+        Self::boot_at(local::home(), bundle_resources(), dev, signed_in)
+    }
+
+    /// `boot` for a given home folder and `Contents/Resources` (tests use a temporary home).
+    fn boot_at(home: PathBuf, res: Option<PathBuf>, dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
         let p = local::paths(&home);
         let mode = local::read_mode(&p);
         let mut s = Setup {
             p,
             home,
+            res,
+            unpack: None,
+            opened: Instant::now(),
             dev,
             stage: Stage::Off,
             mode,
@@ -458,6 +539,10 @@ impl Setup {
             lan: None,
             menu: None,
             menu_tried: false,
+            removing: false,
+            restarting: false,
+            menu_attach_tries: 20,
+            menu_attached: false,
             intel_note: None,
             upgrade_failed: false,
             username: None,
@@ -487,6 +572,8 @@ impl Setup {
                     existing,
                     folder_error: false,
                 });
+                // First run: unpack while the person reads this screen (and maybe changes the folder).
+                s.unpack = s.start_unpack();
                 Task::none()
             }
         };
@@ -495,15 +582,37 @@ impl Setup {
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
     fn refresh_intel_note(&mut self) {
-        let installed = std::fs::read_to_string(self.p.runtime.join("RUNTIME.json")).ok();
+        let installed = std::fs::read_to_string(local::runtime_dir(&self.p).join("RUNTIME.json")).ok();
         self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
+    }
+
+    /// A background unpack of the bundled runtime, when the bundle's differs from the installed one.
+    fn start_unpack(&self) -> Option<Arc<Unpack>> {
+        let res = self.res.as_ref()?;
+        let arch = std::env::consts::ARCH;
+        local::runtime_needed(res, &self.p, arch).then(|| Unpack::start(res.clone(), self.p.clone(), arch))
     }
 
     fn run(&mut self) -> Task<Msg> {
         self.stage = Stage::Working(Step::Unpacking);
         self.fault = None;
-        let (p, home, lib) = (self.p.clone(), self.home.clone(), self.library.clone());
-        blocking(move || prepare(p, home, lib, bundle_resources())).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+        // The unpack started at app open, or (upgrade, Try Again) a new one; kept here so the view shows its
+        // progress, and dropped when `prepare` returns.
+        if self.unpack.is_none() {
+            self.unpack = self.start_unpack();
+        }
+        let (p, home, lib, res, unpack) =
+            (self.p.clone(), self.home.clone(), self.library.clone(), self.res.clone(), self.unpack.clone());
+        blocking(move || prepare(p, home, lib, res, unpack)).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+    }
+
+    /// One setup timing line: since Continue (first run) and since the app opened.
+    fn log_step(&self, what: &str) {
+        let opened = self.opened.elapsed().as_secs_f32();
+        match self.continued {
+            Some(t0) => eprintln!("setup: {what} {:.1} s after Continue, {opened:.1} s after the app opened", t0.elapsed().as_secs_f32()),
+            None => eprintln!("setup: {what} {opened:.1} s after the app opened"),
+        }
     }
 
     /// Signs in, then shows the F8 notice if the runtime upgrade failed.
@@ -571,6 +680,14 @@ impl Setup {
                     }
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
+                    // The runtime unpacked in the background is not needed: Trash it once the unpack ends.
+                    if let Some(u) = self.unpack.take() {
+                        std::thread::spawn(move || {
+                            if let Ok(s) = u.wait() {
+                                let _ = local::discard_staged(&s);
+                            }
+                        });
+                    }
                     return app.update(AppMsg::Go(Route::Login)).map(Msg::App);
                 }
                 if c.existing.is_none() && protected(&self.home, &c.folder) {
@@ -584,16 +701,24 @@ impl Setup {
                 self.continued = Some(Instant::now());
                 self.run()
             }
-            Msg::Prepared(Err(f)) | Msg::Started(Err(f)) => {
+            Msg::Prepared(Err(f)) => {
+                self.unpack = None;
+                self.fault = Some(f);
+                Task::none()
+            }
+            Msg::Started(Err(f)) => {
                 self.fault = Some(f);
                 Task::none()
             }
             Msg::Prepared(Ok(prep)) => {
+                self.unpack = None;
+                self.log_step("runtime ready");
                 self.stage = Stage::Working(Step::Starting);
                 let p = self.p.clone();
                 blocking(move || start(p, prep)).map(|r| Msg::Started(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::Started(Ok(prep)) => {
+                self.log_step("server answering");
                 self.refresh_intel_note();
                 self.upgrade_failed = prep.upgrade_failed;
                 if prep.reused {
@@ -663,18 +788,22 @@ impl Setup {
                 Task::none()
             }
             Msg::TryAgain => self.run(),
+            // One restart at a time, and none while the server is being removed.
+            Msg::RestartServer if self.restarting || self.removing => Task::none(),
             Msg::RestartServer => {
+                self.restarting = true;
                 let p = self.p.clone();
                 blocking(move || {
                     let r = if local::is_loaded() { local::restart() } else { local::bootstrap(&p) };
                     r.map_err(|e| match e {
-                        LocalError::Launchd { disabled: true, .. } => Fault::SwitchedOff,
+                        LocalError::Service { disabled: true, .. } => Fault::SwitchedOff,
                         e => Fault::Failed(e.to_string()),
                     })
                 })
                 .map(|r| Msg::Restarted(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::Restarted(Ok(())) => {
+                self.restarting = false;
                 // A setup that stopped on F6 continues once the server answers again.
                 if matches!(self.stage, Stage::Working(_)) {
                     return self.run();
@@ -682,6 +811,7 @@ impl Setup {
                 Task::none()
             }
             Msg::Restarted(Err(f)) => {
+                self.restarting = false;
                 self.fault = Some(f);
                 Task::none()
             }
@@ -750,10 +880,34 @@ impl Setup {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
                 }
+                // Windows: no window yet on the first ticks; ask again until it attaches (about 5 s).
+                #[cfg(windows)]
+                if self.menu.is_some() && !self.menu_attached && self.menu_attach_tries > 0 {
+                    self.menu_attach_tries -= 1;
+                    let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
+                    let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
+                    return Task::batch(tasks.into_iter().chain([window_handle().map(Msg::MenuWindow)]));
+                }
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
             }
+            Msg::MenuWindow(_hwnd) => {
+                #[cfg(windows)]
+                match (&self.menu, _hwnd, self.menu_attached) {
+                    (Some(bar), Some(h), false) => {
+                        bar.attach(h);
+                        self.menu_attached = true;
+                    }
+                    // No window yet: ask again shortly (MenuTick is sent once, at start).
+                    (Some(_), None, false) if self.menu_attach_tries > 0 => {
+                        return blocking(|| std::thread::sleep(Duration::from_millis(250))).map(|_| Msg::MenuTick);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Msg::MenuEvent(id) => {
                 if let Some(a) = self.menu.as_ref().and_then(|bar| bar.match_id(&id)) {
                     self.menu_action(a)
@@ -767,6 +921,7 @@ impl Setup {
                 iced::exit()
             }
             Msg::Removed(Err(e)) => {
+                self.removing = false;
                 menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
                 Task::none()
             }
@@ -947,9 +1102,12 @@ impl Setup {
             }
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
+            // One removal at a time: a second click while the first runs does nothing.
+            menu::Action::Remove if local && self.removing => Task::none(),
             menu::Action::Remove if local => match menu::confirm_remove() {
                 None => Task::none(),
                 Some(delete_data) => {
+                    self.removing = true;
                     let p = self.p.clone();
                     blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
                         .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
@@ -968,7 +1126,10 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let menu = Subscription::run(menu_events);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let menu = Subscription::none();
         let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
         let mut subs = vec![menu];
         if !self.dev {
@@ -982,7 +1143,8 @@ impl Setup {
     }
 }
 
-/// Event-driven macOS menu bar listener: blocks off the UI thread so idle CPU is 0 Hz.
+/// Event-driven menu listener (macOS menu bar, Windows window menu): blocks off the UI thread so idle CPU is 0 Hz.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
     iced::stream::channel(8, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
         let (tx, mut rx) = iced::futures::channel::mpsc::channel(8);
@@ -1179,8 +1341,17 @@ impl Setup {
         card(body, 520.0)
     }
 
+    /// "Unpacking Tapedeck… 42%" while tar reads the archive, then "Checking Tapedeck…" during the import check.
+    fn unpack_label(&self) -> String {
+        match self.unpack.as_ref().map(|u| u.progress()) {
+            Some(Progress::Unpacking(pct)) => format!("{STEP_UNPACK} {pct}%"),
+            Some(Progress::Checking) => STEP_CHECK.to_owned(),
+            Some(Progress::Done) | None => STEP_UNPACK.to_owned(),
+        }
+    }
+
     fn working_view(&self, step: Step) -> El<'_> {
-        let line = |s: Step, label: &'static str| -> El<'_> {
+        let line = |s: Step, label: String| -> El<'_> {
             let order = |x: Step| x as u8;
             let (glyph, color) = if order(s) < order(step) {
                 (th::icon::CHECK_CIRCLE, th::ACCENT)
@@ -1194,7 +1365,11 @@ impl Setup {
         };
         let mut body = column![row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12)]
             .push(intel_note_box(self.intel_note))
-            .push(column![line(Step::Unpacking, STEP_UNPACK), line(Step::Starting, STEP_START), line(Step::SigningIn, STEP_SIGN_IN)]
+            .push(column![
+                line(Step::Unpacking, self.unpack_label()),
+                line(Step::Starting, STEP_START.to_owned()),
+                line(Step::SigningIn, STEP_SIGN_IN.to_owned())
+            ]
                 .spacing(th::S12))
         .spacing(th::S20);
         if let Some(f) = &self.fault {
@@ -1500,6 +1675,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, w
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn protected_folders_are_refused() {
         let home = Path::new("/Users/jane");
@@ -1520,4 +1696,94 @@ mod tests {
         assert_eq!(form(" AK ", "secret1", "secret1").check(), Ok(("ak".to_owned(), "secret1".to_owned())));
     }
 
+    /// A temporary home, and a `Contents/Resources` holding a tiny runtime for this CPU whose `bin/python3`
+    /// passes the import check. Nothing here touches launchd or the real home. Unix only: the fake python is a
+    /// shell script.
+    #[cfg(unix)]
+    fn fake_bundle(name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
+        let (home, res, src) = (base.join("home"), base.join("Resources"), base.join("runtime"));
+        for d in [&home, &res, &src.join("bin")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let py = src.join("bin/python3");
+        std::fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
+        std::fs::write(src.join("RUNTIME.json"), json).unwrap();
+        let (archive, meta) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
+        let flags = if local::Os::CURRENT == local::Os::Mac { "-cJf" } else { "-czf" };
+        let ok = std::process::Command::new("tar").arg(flags).arg(&archive).arg("-C").arg(&src).arg(".").status();
+        assert!(ok.unwrap().success());
+        std::fs::write(meta, json).unwrap();
+        (home, res)
+    }
+
+    /// The tester's "slow to load": the runtime used to unpack only after Continue. It now unpacks while the
+    /// first screen shows, and nothing is switched or started until the person continues.
+    #[cfg(unix)]
+    #[test]
+    fn first_run_unpacks_while_the_choose_screen_shows() {
+        let (home, res) = fake_bundle("boot");
+        let (s, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(matches!(s.stage, Stage::Choose(_)), "the first screen is up");
+        let u = s.unpack.clone().expect("the unpack starts when the app opens, before Continue");
+        let staged = u.wait().unwrap();
+        assert_eq!(u.progress(), Progress::Done);
+        assert!(staged.dir.join("bin/python3").is_file() && staged.dir.join("RUNTIME.json").is_file());
+        let p = local::paths(&home);
+        assert_eq!(local::current_build(&p), None, "nothing is switched before Continue");
+        assert!(!p.service.exists() && local::read_mode(&p).is_none(), "no agent and no mode before Continue");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_unpack_without_a_first_run_screen() {
+        let (home, res) = fake_bundle("no-boot");
+        for (dev, signed_in) in [(true, false), (false, true)] {
+            let (s, _) = Setup::boot_at(home.clone(), Some(res.clone()), dev, signed_in);
+            assert!(s.unpack.is_none(), "dev={dev} signed_in={signed_in}");
+        }
+        local::write_mode(&local::paths(&home), Mode::Remote).unwrap();
+        let (s, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(s.unpack.is_none(), "remote mode");
+        let (s, _) = Setup::boot_at(home, None, false, false);
+        assert!(s.unpack.is_none(), "no bundle (cargo run)");
+    }
+
+    /// A person who quit on the first screen gets the finished unpack back instead of a second tar.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_unpack_is_reused_and_can_be_discarded() {
+        let (home, res) = fake_bundle("reuse");
+        let p = local::paths(&home);
+        let first = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH).wait().unwrap();
+        std::fs::write(first.dir.join("marker"), "").unwrap();
+        let again = local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()).unwrap();
+        assert_eq!(again, first);
+        assert!(again.dir.join("marker").exists(), "reused, not unpacked again");
+        local::discard_staged(&again).unwrap();
+        assert!(!again.dir.exists());
+    }
+
+    /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish
+    /// with the one checked folder, and no half-written folder is left.
+    #[cfg(unix)]
+    #[test]
+    fn two_unpacks_of_the_same_build_both_finish() {
+        // The overlap is a few milliseconds wide, so the race runs 20 times, each in a fresh home.
+        for i in 0..20 {
+            let (home, res) = fake_bundle(&format!("twin-{i}"));
+            let p = local::paths(&home);
+            let a = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
+            let b = Unpack::start(res, p.clone(), std::env::consts::ARCH);
+            let (a, b) = (a.wait().unwrap(), b.wait().unwrap());
+            assert_eq!(a, b);
+            assert!(a.dir.join("bin/python3").is_file() && a.dir.join("RUNTIME.json").is_file());
+            let root = a.dir.parent().unwrap();
+            let partials: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains(".partial")).collect();
+            assert!(partials.is_empty(), "run {i} left behind: {partials:?}");
+        }
+    }
 }

@@ -1,4 +1,8 @@
-//! tapedeck desktop player: the shared UI with native audio and the session in the Keychain.
+//! tapedeck desktop player: the shared UI with native audio and the session in the system's credential store
+//! (Keychain, Windows Credential Manager, the Secret Service on Linux).
+//!
+//! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
+//! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
 //!
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
@@ -19,8 +23,9 @@
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
 //!   TAPEDECK_TOUR=<n>               show the first-run tour at stop n (1-5)
 //!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
-//!   TAPEDECK_PERF=1                 print the time from opening the command pane to its first presented frame, by stage,
-//!                                   and how long each track change holds the UI thread
+//!   TAPEDECK_PERF=1                 print the time from process start to the first frame, the time from opening the
+//!                                   command pane to its first presented frame, by stage, and how long each track
+//!                                   change holds the UI thread
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
 //!   TAPEDECK_ANYWHERE=guide|check[:serve|:funnel]  open Listen Anywhere on the guide or the connection check,
@@ -36,13 +41,15 @@
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
 //! below other windows; if anything activated it anyway, focus goes back to the app that had it.
+// Windows release builds are a windowed app: no console window opens next to the player.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use iced::{Element, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::AudioBackend;
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
-/// Server address + token as one Keychain item (service "tapedeck", account "session").
+/// Server address + token as one credential-store item (service "tapedeck", account "session").
 struct Keychain;
 
 impl Keychain {
@@ -103,10 +110,41 @@ fn shortcuts_file() -> Option<std::path::PathBuf> {
     volume_file().map(|f| f.with_file_name("shortcuts-shown"))
 }
 
-/// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.
+/// The last volume, one number: `~/Library/Application Support/tapedeck/volume` on macOS, `volume` in the app's
+/// support folder elsewhere (`local::paths`).
 fn volume_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"))
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")?;
+        return Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"));
+    }
+    Some(local::paths(&local::home()).support.join("volume"))
+}
+
+/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
+/// service left behind without its mode file (an earlier removal that the running app undid). The result is printed,
+/// and on Windows shown in a dialog too (a release build there has no console).
+fn remove_server(delete_data: bool) -> ! {
+    let p = local::paths(&local::home());
+    let say = |ok: bool, text: &str| {
+        if ok { println!("{text}") } else { eprintln!("{text}") }
+        if cfg!(windows) {
+            if ok { menu::info(text) } else { menu::warn(text) }
+        }
+    };
+    if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
+        say(true, menu::NOTHING_HERE);
+        std::process::exit(0);
+    }
+    match local::uninstall(&p, delete_data) {
+        Ok(()) => {
+            say(true, menu::REMOVED);
+            std::process::exit(0)
+        }
+        Err(e) => {
+            say(false, &format!("Tapedeck couldn't remove its server: {e}"));
+            std::process::exit(1)
+        }
+    }
 }
 
 /// Dev only: a session from the environment that never touches the Keychain.
@@ -163,6 +201,8 @@ struct Desktop {
     picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
+    /// `TAPEDECK_PERF`: still waiting for the first frame.
+    awaiting_first_frame: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,9 +214,13 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
+    FirstFrame,
     /// The Bring your library picker closed: the chosen export, or nothing.
     Picked(Option<std::path::PathBuf>),
 }
+
+/// When `main` started, for the first-frame timing.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn after(secs: f64, m: Msg) -> Task<Msg> {
     Task::perform(
@@ -330,7 +374,11 @@ fn boot() -> (Desktop, Task<Msg>) {
             _ => {}
         }
     }
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front }, Task::batch(tasks))
+    let awaiting_first_frame = app.perf;
+    (
+        Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, awaiting_first_frame },
+        Task::batch(tasks),
+    )
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
@@ -393,6 +441,14 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
         }
         Msg::StartBench => {
             d.app.bench = Some(Bench { start: None, frames: Vec::with_capacity(2000), secs: 5.0, px_per_s: 1400.0, done: false });
+            Task::none()
+        }
+        Msg::FirstFrame => {
+            if std::mem::take(&mut d.awaiting_first_frame)
+                && let Some(t0) = STARTED.get()
+            {
+                eprintln!("perf: first frame {:.0} ms after start", t0.elapsed().as_secs_f64() * 1e3);
+            }
             Task::none()
         }
         Msg::Capture => window::latest().and_then(window::screenshot).map(Msg::Captured),
@@ -466,7 +522,11 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
-    Subscription::batch([d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)])
+    let mut subs = vec![d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)];
+    if d.awaiting_first_frame {
+        subs.push(window::frames().map(|_| Msg::FirstFrame));
+    }
+    Subscription::batch(subs)
 }
 
 /// The dev harness is driving this run (captures, benches, timings), or the caller asked for quiet.
@@ -572,6 +632,11 @@ mod quiet {
 }
 
 fn main() -> iced::Result {
+    let _ = STARTED.set(std::time::Instant::now());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--remove-server") {
+        remove_server(args.iter().any(|a| a == "--delete-data"));
+    }
     let quiet = quiet_mode();
     if quiet {
         quiet::rerun_in_bundle();

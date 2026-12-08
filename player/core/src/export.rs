@@ -280,7 +280,8 @@ mod tests {
             std::fs::set_permissions(d.join("Playlist2.json"), std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         let Upload::Files { files, skipped, .. } = read(&d).unwrap() else { panic!() };
-        assert_eq!(files.len(), 1);
+        // Windows has no mode bits to make Playlist2.json unreadable, so it is read there.
+        assert_eq!(files.len(), if cfg!(unix) { 1 } else { 2 });
         assert!(skipped.contains(&"YourLibrary.json (too large)".to_owned()), "{skipped:?}");
         #[cfg(unix)]
         assert!(skipped.iter().any(|s| s.starts_with("Playlist2.json (can't be read")), "{skipped:?}");

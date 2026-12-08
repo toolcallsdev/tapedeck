@@ -3076,6 +3076,15 @@ mod tests {
     }
 
     fn test_app_with(store: Store) -> (App, Rc<RefCell<Calls>>) {
+        // The app's own fonts, as the desktop app loads them at start: without them text is measured in whatever
+        // the system falls back to, which is wider on Windows and turns the 1440 search field compact.
+        static FONTS: std::sync::Once = std::sync::Once::new();
+        FONTS.call_once(|| {
+            let mut fs = iced::advanced::graphics::text::font_system().write().unwrap_or_else(|e| e.into_inner());
+            for f in th::FONTS {
+                fs.load_font(std::borrow::Cow::Borrowed(f));
+            }
+        });
         let calls = Rc::new(RefCell::new(Calls::default()));
         let (app, _) = App::new("http://127.0.0.1:9", Box::new(store), Box::new(FakeAudio(calls.clone())));
         (app, calls)

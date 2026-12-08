@@ -9,13 +9,11 @@ import shlex
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from concurrent.futures import ThreadPoolExecutor
-
 import requests
-from ytmusicapi.exceptions import YTMusicError
 
 from . import config, navidrome, outside, spotify, stream
 from .genius import _song_key, build
@@ -137,7 +135,10 @@ def _report_loop():
         try:
             if not shared_visitor().report_play(vid):
                 logger.info("YouTube Music gave no play report URL for %s", vid)
-        except (requests.RequestException, YTMusicError, OSError, KeyError, ValueError, TypeError) as e:
+        except Exception as e:
+            if not (isinstance(e, (requests.RequestException, OSError, KeyError, ValueError, TypeError))
+                    or type(e).__module__.startswith("ytmusicapi")):
+                raise
             # one line, no traceback: bot checks on a VPN exit fail many reports in a row
             logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__, e)
         finally:
@@ -763,8 +764,11 @@ class Deck:
 
     def _serve(self, base: dict) -> dict:
         shelves = self.filter.feed(base["shelves"])
+        owned = self.log.owned()
+        liked = self.store.liked()
         for s in shelves:
-            s["items"] = self._catalog(s["items"])
+            items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
+            s["items"] = self.filter.catalog(items, owned, liked)
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
 
     def _library_rows(self) -> list[dict]:

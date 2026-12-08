@@ -100,6 +100,7 @@ pub enum Msg {
     Poll,
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
+    MenuEvent(muda::MenuId),
     Removed(Result<(), String>),
 }
 
@@ -334,6 +335,21 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     }
 }
 
+/// True when the local runtime needs no unpack/upgrade (dev build with no bundled runtime, or stamps match).
+fn runtime_up_to_date(p: &Paths) -> bool {
+    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let Some(res) = bundle_resources() else {
+        return installed.is_some();
+    };
+    let Some((_, meta)) = local::runtime_files(&res, std::env::consts::ARCH) else {
+        return false;
+    };
+    let Ok(bundled) = std::fs::read_to_string(meta) else {
+        return false;
+    };
+    !local::needs_runtime_update(&bundled, installed.as_deref())
+}
+
 impl Setup {
     /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
     pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
@@ -364,9 +380,11 @@ impl Setup {
         };
         s.refresh_intel_note();
         if dev {
-            return (s, Task::none());
+            return (s, Task::done(Msg::MenuTick));
         }
         let task = match mode {
+            // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) => Task::none(),
             Some(Mode::Local) => s.run(),
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
@@ -381,7 +399,7 @@ impl Setup {
                 Task::none()
             }
         };
-        (s, Task::batch([task, Task::done(Msg::Poll)]))
+        (s, Task::batch([task, Task::done(Msg::MenuTick), Task::done(Msg::Poll)]))
     }
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
@@ -642,6 +660,13 @@ impl Setup {
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
             }
+            Msg::MenuEvent(id) => {
+                if let Some(a) = self.menu.as_ref().and_then(|bar| bar.match_id(&id)) {
+                    self.menu_action(a)
+                } else {
+                    Task::none()
+                }
+            }
             Msg::Removed(Ok(())) => {
                 menu::info(menu::REMOVED);
                 let _ = app.update(AppMsg::SignOut);
@@ -684,12 +709,34 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let menu = iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick);
+        let menu = Subscription::run(menu_events);
         if self.dev {
             return menu;
         }
-        Subscription::batch([menu, iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll)])
+        let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
+        Subscription::batch([menu, iced::time::every(Duration::from_secs(poll_secs)).map(|_| Msg::Poll)])
     }
+}
+
+/// Event-driven macOS menu bar listener: blocks off the UI thread so idle CPU is 0 Hz.
+fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(8, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(8);
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while let Ok(ev) = muda::MenuEvent::receiver().recv() {
+                if tx.try_send(ev.id).is_err() {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while let Some(id) = rx.next().await {
+            if out.send(Msg::MenuEvent(id)).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------- views
@@ -943,7 +990,7 @@ impl Setup {
 }
 
 /// The whole window: the setup screens while setup runs, otherwise the player with any overlay on top.
-pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
     let screen: Option<El<'a>> = match &s.stage {
         Stage::Off => None,
         Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
@@ -953,7 +1000,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
     let mut layers = match screen {
         Some(sc) => stack![sc.map(wrap)],
         None => {
-            let mut l = stack![player];
+            let mut l = stack![player()];
             if let Some(f) = &s.fault {
                 let scrim = container(card(fault_body(f, false), 520.0))
                     .center(Length::Fill)

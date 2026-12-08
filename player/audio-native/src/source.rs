@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 struct State {
@@ -58,6 +58,20 @@ impl HttpSource {
     }
 }
 
+fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(None)
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.without_url().to_string())
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
 fn fetch(url: &str, shared: &Shared) {
     let finish = |err: Option<String>| {
         let mut s = shared.state.lock().unwrap();
@@ -65,11 +79,11 @@ fn fetch(url: &str, shared: &Shared) {
         s.error = err;
         shared.ready.notify_all();
     };
-    let client = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(Duration::from_secs(10))
-        .build();
-    let mut resp = match client.and_then(|c| c.get(url).send()) {
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => return finish(Some(e)),
+    };
+    let mut resp = match client.get(url).send() {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return finish(Some(format!("server said {}", r.status().as_u16()))),
         Err(e) => return finish(Some(e.without_url().to_string())),

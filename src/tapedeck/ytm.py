@@ -142,6 +142,8 @@ class YTM:
         self._lock = threading.Lock()
         self._last = 0.0
         self._cache: dict[tuple, tuple[float, object]] = {}
+        # The cache is shared by every thread (a library import runs 6 lookups at once); _lock only paces requests.
+        self._cache_lock = threading.Lock()
 
     def _pace(self):  # at most one request per `gap` seconds, across threads
         with self._lock:
@@ -151,15 +153,17 @@ class YTM:
             self._last = time.monotonic()
 
     def _cached(self, key: tuple, ttl: float, fn):
-        hit = self._cache.get(key)
+        with self._cache_lock:
+            hit = self._cache.get(key)
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
         self._pace()
-        val = fn()
-        self._cache[key] = (time.monotonic(), val)
-        if len(self._cache) > 500:  # crude bound; oldest first
-            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
-                self._cache.pop(k, None)
+        val = fn()  # not under the lock: lookups on other threads go on meanwhile
+        with self._cache_lock:
+            self._cache[key] = (time.monotonic(), val)
+            if len(self._cache) > 500:  # crude bound; oldest first
+                for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+                    self._cache.pop(k, None)
         return val
 
     def search(self, query: str, limit: int = 10) -> list[Track]:

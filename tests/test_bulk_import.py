@@ -687,3 +687,48 @@ def test_a_playlist_link_import_lets_finished_workers_go_too(ytm, monkeypatch):
     service.Deck("owner").import_playlist("https://music.youtube.com/playlist?list=PLgym")
     assert done not in service._imports
     service.wait_imports()
+
+
+def test_the_youtube_music_cache_survives_many_threads_past_its_size_limit():
+    """A library import runs 6 lookups at once; past 500 entries one thread trims the cache while others add to it.
+    The cache below hands over the CPU between entries while it is walked, so an unlocked write lands mid-walk."""
+    import time as _time
+
+    from tapedeck.ytm import YTM
+
+    class SlowWalk(dict):
+        def items(self):
+            for k in list(super().keys()) + [None]:
+                _time.sleep(0.0005)  # another thread runs here
+                if k is None:
+                    break
+                if len(self) != walk_len[0]:
+                    raise RuntimeError("dictionary changed size during iteration")
+                yield k, self[k]
+
+    walk_len = [0]
+
+    class Watched(SlowWalk):
+        def items(self):
+            walk_len[0] = len(self)
+            return super().items()
+
+    y = YTM.__new__(YTM)  # no network client needed: only the cache is used
+    y.gap, y._lock, y._last, y._cache = 0.0, threading.Lock(), 0.0, Watched()
+    y._cache_lock = threading.Lock()
+    for i in range(500):
+        y._cache[("old", i)] = (float(i), i)
+    errors = []
+
+    def work(n):
+        try:
+            for i in range(40):
+                y._cached(("k", n, i), 60, lambda: i)
+        except RuntimeError as e:
+            errors.append(e)
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [], errors[:1]

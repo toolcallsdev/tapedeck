@@ -20,8 +20,8 @@ import re
 import time
 
 from .match import norm
-from .outside import SOURCE_WEIGHT
 from .models import Track
+from .outside import SOURCE_WEIGHT
 
 PICKS = 25
 SHELF_SIZE = 20
@@ -39,7 +39,7 @@ logger = logging.getLogger("tapedeck")
 
 _VIDEO_WORDS = re.compile(
     r"\s*[\(\[]\s*(official[^\)\]]*|(music |lyric |lyrics |hd |4k )?video|visuali[sz]er|lyrics?|audio|"
-    r"official audio|explicit video|mv|m/v)\s*[\)\]]|\s+[-|–]\s+(official|lyrics?|visuali[sz]er)\b.*$", re.I)
+    r"official audio|explicit video|mv|m/v)\s*[\)\]]|\s+[-|–]\s+(official|lyrics?|visuali[sz]er)\b.*$", re.IGNORECASE)
 
 
 def clean_title(title: str) -> str:
@@ -372,7 +372,9 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         if lead:
             related = [r for r in (page(lead["track"]["artist_id"]).get("related") or {}).get("results") or []
                        if r.get("browseId")]
-            from .ytm import _track  # the artist page's song rows have the radio row shape
+            from .ytm import (
+                _track,  # the artist page's song rows have the radio row shape
+            )
             for r in [r for r in related if norm(r.get("title") or "") not in known_artists][:5]:
                 for x in ((page(r["browseId"]).get("songs") or {}).get("results") or [])[:3]:
                     try:

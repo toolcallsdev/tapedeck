@@ -12,6 +12,14 @@ use tapedeck_ui::theme::{self as th, Type};
 use tapedeck_ui::{App, Message as AppMsg, Route, Session};
 
 const TITLE: &str = "Welcome to Tapedeck";
+/// Written once the owner has a username and password; the warm fast path needs it, so quitting on
+/// "Create your account" asks again on the next launch.
+pub(crate) const ACCOUNT_OK: &str = "account-ok";
+
+fn mark_account_ok(p: &local::Paths) {
+    let _ = std::fs::create_dir_all(&p.support);
+    let _ = std::fs::write(p.support.join(ACCOUNT_OK), b"");
+}
 const LOCAL: &str = "Use this Mac";
 const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
 const CHANGE_FOLDER: &str = "Change Folder…";
@@ -112,6 +120,9 @@ pub enum Msg {
     ClosePanel,
     OpenSettings,
     PowerRead(awake::Power),
+    MenuEvent(muda::MenuId),
+    /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
+    SleepChanged,
     Removed(Result<(), String>),
 }
 
@@ -204,7 +215,9 @@ pub struct Setup {
     panel: bool,
     /// What the menu's status row says now (it is only set when it changes).
     status: String,
-    /// Polls so far; the power source is read on every 12th (once a minute) unless the panel is open.
+    /// The last attempt to hold the assertion failed (it is logged once, then retried quietly on each poll).
+    awake_failed: bool,
+    /// Polls so far; the power source is read on every 4th (about once a minute) unless the panel is open.
     polls: u32,
     /// Dev harness (`TAPEDECK_KEEP_ON`): treat this server (port, owner token) as this Mac's own.
     dev_server: Option<(u16, String)>,
@@ -366,6 +379,21 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     }
 }
 
+/// True when the local runtime needs no unpack/upgrade (dev build with no bundled runtime, or stamps match).
+fn runtime_up_to_date(p: &Paths) -> bool {
+    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let Some(res) = bundle_resources() else {
+        return installed.is_some();
+    };
+    let Some((_, meta)) = local::runtime_files(&res, std::env::consts::ARCH) else {
+        return false;
+    };
+    let Ok(bundled) = std::fs::read_to_string(meta) else {
+        return false;
+    };
+    !local::needs_runtime_update(&bundled, installed.as_deref())
+}
+
 impl Setup {
     /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
     pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
@@ -401,16 +429,21 @@ impl Setup {
             panel: false,
             status: String::new(),
             polls: 0,
+            awake_failed: false,
             dev_server: None,
             fake_power: None,
         };
         s.refresh_intel_note();
         awake::watch_sleep();
         if dev {
-            return (s, Task::none());
+            return (s, Task::done(Msg::MenuTick));
         }
         s.keep_on = awake::read_choice(&s.p.support);
         let task = match mode {
+            // Fast-path warm launch: local server already verified & signed in and runtime matches the bundle.
+            Some(Mode::Local) if signed_in && runtime_up_to_date(&s.p) && s.p.support.join(ACCOUNT_OK).exists() => {
+                Task::none()
+            }
             Some(Mode::Local) => s.run(),
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
@@ -425,7 +458,7 @@ impl Setup {
                 Task::none()
             }
         };
-        (s, Task::batch([task, Task::done(Msg::Poll)]))
+        (s, Task::batch([task, Task::done(Msg::MenuTick), Task::done(Msg::Poll)]))
     }
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
@@ -458,17 +491,32 @@ impl Setup {
         self.mode == Some(Mode::Local) || self.dev_server.is_some()
     }
 
-    /// Hold or release the power assertion to match the setting and the server.
+    /// Hold or release the power assertion to match the setting and the server, then update the menu's status row.
     fn sync_awake(&mut self) {
         let want = awake::want(self.keep_on, self.local(), self.serving == Some(true));
-        if self.awake.set(want) != want {
+        let held = self.awake.set(want);
+        if held != want && !self.awake_failed {
             eprintln!("keep awake: couldn't hold the power assertion; this Mac may sleep");
+        }
+        self.awake_failed = held != want; // logged once per failure, not on every poll
+        self.refresh_status();
+    }
+
+    /// The menu's status row, set only when its text changes (no timer: polls, toggles and sleep notices call this).
+    fn refresh_status(&mut self) {
+        let line = menu::status_line(self.status());
+        if line != self.status
+            && let Some(bar) = &self.menu
+        {
+            bar.set_status(&line);
+            self.status = line;
         }
     }
 
     fn status(&self) -> menu::Status {
         menu::Status {
-            local: self.local(),
+            // Before a mode is chosen (first-run setup), this Mac is about to be the server, not "your other server".
+            local: self.mode != Some(Mode::Remote),
             serving: self.serving,
             awake: self.awake.held(),
             sleeping: awake::going_to_sleep(),
@@ -590,6 +638,7 @@ impl Setup {
                 self.upgrade_failed = prep.upgrade_failed;
                 if prep.reused {
                     // F4: a hand-made server set up from the command line; its owner manages logins there.
+                    mark_account_ok(&self.p);
                     return self.finish(app);
                 }
                 let p = self.p.clone();
@@ -597,6 +646,7 @@ impl Setup {
                     .map(|r| Msg::LoginChecked(r.unwrap_or_else(|| Err(internal()))))
             }
             Msg::LoginChecked(Ok(Some(user))) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 self.finish(app)
             }
@@ -639,6 +689,7 @@ impl Setup {
                     .map(|r| Msg::AccountSaved(r.unwrap_or_else(|| Err("Tapedeck couldn't save the account".into()))))
             }
             Msg::AccountSaved(Ok(user)) => {
+                mark_account_ok(&self.p);
                 self.username = Some(user);
                 // An install from before accounts gets the ready card (phone address and login) and the tour too.
                 self.first_run = true;
@@ -703,7 +754,7 @@ impl Setup {
                 };
                 let env = self.p.env.clone();
                 let dev = self.dev_server.is_some();
-                let read_power = self.panel || self.polls.is_multiple_of(12);
+                let read_power = self.panel || self.polls.is_multiple_of(4); // polls are 15 s apart: about once a minute
                 self.polls = self.polls.wrapping_add(1);
                 blocking(move || {
                     let healthy = watch.then(|| local::healthy(port));
@@ -769,13 +820,7 @@ impl Setup {
                         bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
                     }
                 }
-                let line = menu::status_line(self.status());
-                if line != self.status
-                    && let Some(bar) = &self.menu
-                {
-                    bar.set_status(&line);
-                    self.status = line;
-                }
+                self.refresh_status();
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
@@ -811,6 +856,17 @@ impl Setup {
                 awake::open_settings();
                 Task::none()
             }
+            Msg::SleepChanged => {
+                self.refresh_status();
+                Task::none()
+            }
+            Msg::MenuEvent(id) => {
+                if let Some(a) = self.menu.as_ref().and_then(|bar| bar.match_id(&id)) {
+                    self.menu_action(a)
+                } else {
+                    Task::none()
+                }
+            }
             Msg::Removed(Ok(())) => {
                 menu::info(menu::REMOVED);
                 let _ = app.update(AppMsg::SignOut);
@@ -831,7 +887,8 @@ impl Setup {
                 Task::none()
             }
             menu::Action::Power if local || self.dev_server.is_some() => {
-                // Setup screens cover the window; the panel waits for the player. Read the power source now.
+                // During setup the window shows setup screens, so the menu item does nothing until setup is done.
+                // Otherwise open the panel and read the power source now.
                 self.panel = matches!(self.stage, Stage::Off);
                 if self.panel && self.fake_power.is_none() {
                     return blocking(awake::power).map(|p| Msg::PowerRead(p.unwrap_or_default()));
@@ -865,12 +922,60 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let menu = iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick);
-        if self.dev {
+        let menu = Subscription::batch([Subscription::run(menu_events), Subscription::run(sleep_events)]);
+        if self.dev && self.dev_server.is_none() {
             return menu;
         }
-        Subscription::batch([menu, iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll)])
+        let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
+        Subscription::batch([menu, iced::time::every(Duration::from_secs(poll_secs)).map(|_| Msg::Poll)])
     }
+}
+
+/// Event-driven macOS menu bar listener: blocks off the UI thread so idle CPU is 0 Hz.
+fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(8, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(8);
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while let Ok(ev) = muda::MenuEvent::receiver().recv() {
+                if let Err(e) = tx.try_send(ev.id)
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while let Some(id) = rx.next().await {
+            if out.send(Msg::MenuEvent(id)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Sleep and wake notices from `awake::watch_sleep`, forwarded the same way (a blocking thread, no timer).
+fn sleep_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+        let (tx, mut rx) = iced::futures::channel::mpsc::channel(4);
+        let notices = awake::sleep_notices();
+        std::thread::spawn(move || {
+            let mut tx = tx;
+            while notices.recv().is_ok() {
+                if let Err(e) = tx.try_send(())
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while rx.next().await.is_some() {
+            if out.send(Msg::SleepChanged).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------- views
@@ -1211,7 +1316,7 @@ impl Setup {
 }
 
 /// The whole window: the setup screens while setup runs, otherwise the player with any overlay on top.
-pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+pub fn frame<'a, M: 'a>(s: &'a Setup, player: impl FnOnce() -> Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
     let screen: Option<El<'a>> = match &s.stage {
         Stage::Off => None,
         Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
@@ -1222,7 +1327,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
     let mut layers = match screen {
         Some(sc) => stack![sc.map(wrap)],
         None => {
-            let mut l = stack![player];
+            let mut l = stack![player()];
             if let Some(f) = &s.fault {
                 let scrim = container(card(fault_body(f, false), 520.0))
                     .center(Length::Fill)

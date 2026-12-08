@@ -1,0 +1,10 @@
+# Allow-list: the image needs only the package, its lock file and the entrypoint.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+!deploy/docker-entrypoint.sh
+**/__pycache__
+**/*.pyc

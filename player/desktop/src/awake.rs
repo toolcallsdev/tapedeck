@@ -167,6 +167,26 @@ impl Drop for Assertion {
 }
 
 static GOING_TO_SLEEP: AtomicBool = AtomicBool::new(false);
+/// Where sleep/wake notices go (the app's subscription); the latest caller of `sleep_notices` wins.
+static NOTICES: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+
+/// A receiver that gets `()` each time `going_to_sleep()` changes.
+pub fn sleep_notices() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut g) = NOTICES.lock() {
+        *g = Some(tx);
+    }
+    rx
+}
+
+fn set_going_to_sleep(v: bool) {
+    if GOING_TO_SLEEP.swap(v, Ordering::Relaxed) != v
+        && let Ok(g) = NOTICES.lock()
+        && let Some(tx) = g.as_ref()
+    {
+        let _ = tx.send(());
+    }
+}
 
 /// True from macOS's "will sleep" notice until the Mac has woken again.
 pub fn going_to_sleep() -> bool {
@@ -183,7 +203,7 @@ pub fn watch_sleep() {
 
 #[cfg(target_os = "macos")]
 mod sys {
-    use super::GOING_TO_SLEEP;
+    use super::set_going_to_sleep;
     use std::ffi::{CString, c_char, c_void};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -263,11 +283,11 @@ mod sys {
         match message {
             CAN_SYSTEM_SLEEP => allow(),
             SYSTEM_WILL_SLEEP => {
-                GOING_TO_SLEEP.store(true, Ordering::Relaxed);
+                set_going_to_sleep(true);
                 std::thread::sleep(Duration::from_millis(300)); // lets the menu say "Paused" first
                 allow();
             }
-            SYSTEM_HAS_POWERED_ON | SYSTEM_WILL_NOT_SLEEP => GOING_TO_SLEEP.store(false, Ordering::Relaxed),
+            SYSTEM_HAS_POWERED_ON | SYSTEM_WILL_NOT_SLEEP => set_going_to_sleep(false),
             _ => {}
         }
     }
@@ -302,6 +322,17 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_notices_fire_only_when_the_state_changes() {
+        let rx = sleep_notices();
+        set_going_to_sleep(true);
+        set_going_to_sleep(true);
+        assert!(going_to_sleep());
+        set_going_to_sleep(false);
+        assert!(!going_to_sleep());
+        assert_eq!(rx.try_iter().count(), 2, "one notice per change, none for a repeat");
+    }
 
     #[test]
     fn holds_only_with_consent_a_local_server_and_one_that_answers() {

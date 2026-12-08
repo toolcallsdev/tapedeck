@@ -1,0 +1,160 @@
+"""Turn a YouTube Music, Spotify or Apple Music link into a Tapedeck playlist.
+
+YouTube Music songs go in as they are. Spotify and Apple songs are matched to YouTube Music audio tracks (the same
+one-week cache autoplay uses), several at a time, and appended in source order in small batches, so a long playlist
+fills in while the user watches instead of after a minute of nothing.
+"""
+import logging
+import re
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+from . import apple, spotify
+from .models import Track, Unreachable
+
+logger = logging.getLogger(__name__)
+
+YT_LIST = re.compile(r"https://(?:music\.|www\.|m\.)?youtube\.com/(?:playlist|watch)\?[^\s]*?\blist=([\w-]{2,64})")
+IMPORT_LIMIT = 1000  # songs per import, from any source
+YT_IMPORT_LIMIT = IMPORT_LIMIT
+BATCH = 10
+WORKERS = 6
+
+
+def classify(link: str) -> tuple[str, str] | None:
+    """("youtube", list id) | ("spotify", link) | ("apple", link) | None."""
+    link = link.strip()
+    if m := YT_LIST.search(link):
+        return "youtube", m.group(1)
+    if spotify.parse_link(link) and "spotify" in link:
+        return "spotify", link
+    if apple.parse_link(link):
+        return "apple", link
+    return None
+
+
+YT_NOT_SHARED = ("YouTube Music won't show this playlist: it's private or it doesn't exist. In YouTube Music, open "
+                 "the playlist, select the pencil (Edit), set its privacy to Public or Unlisted, select Save, and paste "
+                 "the link again.")
+YT_LIKED = ("Your Liked Music is private to your account, so a link to it can't be read. In YouTube Music, add the "
+            "songs to a playlist, set it to Public or Unlisted, and paste that playlist's link.")
+SPOTIFY_LIKED = ("Liked Songs can't be read from a link. In Spotify, select Create then Playlist, add your liked songs "
+                 "to it, and paste that playlist's link.")
+
+
+DEFAULT_NAMES = {"youtube": "YouTube Music playlist", "spotify": "Spotify playlist", "apple": "Apple Music playlist"}
+DOWN = {"spotify": spotify.DOWN, "apple": "Apple Music didn't answer. Try again in a moment."}
+
+
+def _name(raw, source: str) -> str:
+    """The source's own name, trimmed; a blank or odd one (not text) gets the service's default."""
+    return raw.strip()[:120] if isinstance(raw, str) and raw.strip() else DEFAULT_NAMES[source]
+
+
+def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
+    """(source, name, tracks, truncated). YouTube tracks are ready to play; the others still need matching.
+    At most IMPORT_LIMIT songs come back; `truncated` says the source had more."""
+    if re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?collection/tracks", link):
+        raise ValueError(SPOTIFY_LIKED)
+    kind = classify(link)
+    if not kind:
+        raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
+    source, ref = kind
+    if source == "youtube":
+        if ref == "LM":
+            raise ValueError(YT_LIKED)
+        from ytmusicapi.exceptions import (
+            YTMusicError,  # here, not at import: the server loads ytmusicapi lazily
+        )
+        try:
+            meta, tracks = ytm.playlist_tracks(ref, limit=IMPORT_LIMIT)
+        except (KeyError, IndexError, TypeError, YTMusicError) as e:
+            # ytmusicapi can't find the page's contents, or YouTube Music refused the request: it shows nothing for a
+            # private or missing list. YTMusicError covers YTMusicServerError too.
+            raise ValueError(YT_NOT_SHARED) from e
+        count = meta.get("trackCount")
+        truncated = len(tracks) > IMPORT_LIMIT or (isinstance(count, int) and count > IMPORT_LIMIT)
+        return source, _name(meta.get("title"), source), tracks[:IMPORT_LIMIT], truncated
+    try:
+        if source == "spotify":
+            name, tracks, truncated = spotify.fetch(ref)
+        else:
+            name, tracks = apple.fetch(ref)
+            truncated = False
+    except requests.RequestException as e:
+        raise Unreachable(DOWN[source]) from e
+    truncated = truncated or len(tracks) > IMPORT_LIMIT
+    return source, _name(name, source), tracks[:IMPORT_LIMIT], truncated
+
+
+def _label(t: Track) -> str:
+    return f"{t.title} — {t.artist}" if t.artist else t.title
+
+
+def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None) -> list[str]:
+    """Match `wanted` (in order) and append the hits to playlist `pid`. Returns the songs that had no match.
+    `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
+    `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
+    the import goes on. If the playlist is deleted meanwhile, the import stops."""
+    if resolve is None:
+        def resolve(y, _store, t):
+            hit = y.match(Track.from_dict(t))
+            return hit.to_dict() if hit else None
+    local = threading.local()
+    opened: list = []
+    opened_lock = threading.Lock()
+
+    def thread_store():
+        if getattr(local, "store", None) is None:
+            local.store = open_store()
+            with opened_lock:
+                opened.append(local.store)
+        return local.store
+
+    def match(t: Track) -> dict | None:
+        if t.video_id:
+            return t.to_dict()
+        try:
+            return resolve(ytm, thread_store(), t.to_dict())
+        except Exception:  # one song's failure (a network blip, a locked database) must not end the import
+            logger.exception("couldn't match %r for playlist %s", t.title, pid)
+            return None
+
+    store = None
+    missed: list[str] = []
+    try:
+        store = open_store()
+        with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="import") as ex:
+            for i in range(0, len(wanted), BATCH):
+                if not store.playlist_meta(pid):
+                    logger.info("playlist %s was deleted during its import; stopping", pid)
+                    return missed
+                chunk = wanted[i:i + BATCH]
+                hits = list(ex.map(match, chunk))
+                found = []
+                for want, hit in zip(chunk, hits, strict=True):
+                    if hit and hit.get("video_id"):
+                        found.append({**hit, "kind": "song"})
+                    else:
+                        missed.append(_label(want))
+                if found:
+                    try:
+                        store.add_playlist_items(pid, found)
+                    except LookupError:  # deleted between the check above and this insert
+                        logger.info("playlist %s was deleted during its import; stopping", pid)
+                        return missed
+        store.set_playlist_state(pid, "ready", missed)
+    except Exception:  # runs on a background thread: log it and show "failed" on the playlist instead of raising
+        logger.exception("importing into playlist %s failed", pid)
+        try:
+            (store or open_store()).set_playlist_state(pid, "failed", missed)
+        except Exception:  # the database itself is unusable; the startup sweep marks it failed on the next start
+            logger.exception("couldn't mark playlist %s failed", pid)
+    finally:
+        for s in [store, *opened]:
+            if s is not None:
+                s.close()
+    return missed

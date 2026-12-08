@@ -36,6 +36,7 @@ def test_listeners_counts_devices_that_played_in_the_last_ten_minutes(client):
     server.note_listener("192.168.1.20", now)  # the same phone twice is one device
     server.note_listener("127.0.0.1", now)  # the Mac itself is not "another device"
     server.note_listener("::1", now)
+    server.note_listener("::ffff:127.0.0.1", now)
     server.note_listener("192.168.1.30", now - server.LISTEN_WINDOW - 1)  # stopped 10+ minutes ago
     assert client.get("/api/listeners", headers=h(OWNER)).json() == {"devices": 2}
 

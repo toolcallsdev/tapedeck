@@ -130,16 +130,8 @@ impl Bar {
     pub fn poll(&self) -> Vec<Action> {
         let mut out = Vec::new();
         while let Ok(e) = MenuEvent::receiver().try_recv() {
-            if e.id == *self.log.id() {
-                out.push(Action::ShowLog);
-            } else if e.id == *self.restart.id() {
-                out.push(Action::Restart);
-            } else if e.id == *self.remove.id() {
-                out.push(Action::Remove);
-            } else if e.id == *self.power.id() {
-                out.push(Action::Power);
-            } else if self.intel.as_ref().is_some_and(|i| e.id == *i.id()) {
-                out.push(Action::IntelNote);
+            if let Some(a) = self.match_id(&e.id) {
+                out.push(a);
             }
         }
         out
@@ -147,6 +139,22 @@ impl Bar {
 
     pub fn set_status(&self, line: &str) {
         self.status.set_text(line);
+    }
+
+    pub fn match_id(&self, id: &muda::MenuId) -> Option<Action> {
+        if *id == *self.log.id() {
+            Some(Action::ShowLog)
+        } else if *id == *self.restart.id() {
+            Some(Action::Restart)
+        } else if *id == *self.remove.id() {
+            Some(Action::Remove)
+        } else if *id == *self.power.id() {
+            Some(Action::Power)
+        } else if self.intel.as_ref().is_some_and(|i| *id == *i.id()) {
+            Some(Action::IntelNote)
+        } else {
+            None
+        }
     }
 
     /// The address phones open, read at runtime (`local::lan_address`).

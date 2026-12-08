@@ -174,10 +174,10 @@ impl App {
             .align_y(iced::Center)
             .into(),
             PItem::Link => {
-                let Some(l) = &self.palette.link else { return Space::new().into() };
+                let (Some(l), Some(title)) = (&self.palette.link, palette::link_title(self)) else { return Space::new().into() };
                 row![
                     glyph_box(l.glyph()),
-                    w::one(format!("Open {}", l.label().to_lowercase()), th::TITLE, th::fade(th::TEXT, a)).shrink(),
+                    w::one(title, th::TITLE, th::fade(th::TEXT, a)).shrink(),
                     w::one(l.id(), th::NUM, c2),
                 ]
                 .spacing(th::PANE_ROW_GAP)

@@ -443,6 +443,8 @@ pub const NOTE_LINE: f32 = 20.0;
 pub const ADD_MENU_ROWS: usize = 8;
 /// How often a playlist reloads while its import runs.
 pub const PLAYLIST_POLL_MS: u64 = 1500;
+/// Longest wait between polls after failed ones (they back off 3 s, 6, 12, 24, then this).
+pub const PLAYLIST_POLL_MAX_MS: u64 = 30_000;
 
 // Icon glyph sizes (Phosphor), by role.
 /// Icon buttons (`.ib`).

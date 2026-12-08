@@ -49,6 +49,11 @@ pub fn playlist_item_body(track: &Track) -> serde_json::Value {
 /// A slot past any real one: the server sorts by slot, so the song lands last.
 pub const PLAYLIST_END: f64 = 1e9;
 
+/// Longest a playlist read may take (the app polls these every 1.5 s while an import runs).
+/// Tests use a short one so the hung-server test runs fast.
+pub const POLL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
+
 /// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
 #[derive(Clone)]
 pub struct Client {
@@ -334,11 +339,23 @@ impl Client {
     // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
 
     pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
-        self.get("api/my/playlists", &[]).await
+        self.get_polled("api/my/playlists").await
     }
 
     pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
-        self.get(&format!("api/my/playlists/{id}"), &[]).await
+        self.get_polled(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A read the app repeats while an import runs: it ends after [`POLL_TIMEOUT`] so a hung request
+    /// can't hold the next poll back (it comes back as `Network`, like no answer at all).
+    async fn get_polled<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let mut req = self.http.get(self.url(path, &[]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(POLL_TIMEOUT);
+        Self::decode(req.send().await?).await
     }
 
     pub async fn create_playlist(&self, name: &str) -> Result<NewPlaylist, Error> {
@@ -365,5 +382,31 @@ impl Client {
 
     pub async fn remove_from_playlist(&self, pid: &str, item: i64) -> Result<serde_json::Value, Error> {
         self.delete(&format!("api/playlists/{pid}/items/{item}")).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that takes the connection and never answers: the playlist reads give up as a network error.
+    #[test]
+    fn playlist_reads_end_when_the_server_hangs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(2).filter_map(Result::ok).collect();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(held);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("t".into())).unwrap();
+        let start = std::time::Instant::now();
+        let list = rt.block_on(c.my_playlists());
+        let one = rt.block_on(c.my_playlist("td-1"));
+        assert!(matches!(list, Err(Error::Network(_))), "{list:?}");
+        assert!(matches!(one, Err(Error::Network(_))), "{one:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        hold.join().unwrap();
     }
 }

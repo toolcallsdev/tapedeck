@@ -54,8 +54,9 @@ impl App {
             None => w::pill(Some(icon::PENCIL), "Rename", &[], Pill::Secondary, false, Some(Message::RenameStart)),
         };
         let delete = if self.pl_confirm { "Click again to delete" } else { "Delete" };
+        let play_caps: &[Cap] = if self.play_has_return() { &[Cap::Ret] } else { &[] };
         let buttons = vec![
-            w::pill(Some(icon::PLAY), "Play", &[Cap::Ret], Pill::Primary, false, has.then_some(Message::PlayRow(0))),
+            w::pill(Some(icon::PLAY), "Play", play_caps, Pill::Primary, false, has.then_some(Message::PlayRow(0))),
             w::pill(Some(icon::SHUFFLE), "Shuffle", &[], Pill::Secondary, false, has.then_some(Message::Shuffle)),
             rename,
             w::pill(Some(icon::TRASH), delete, &[], Pill::GhostDanger, false, Some(Message::DeletePlaylist)),
@@ -74,6 +75,20 @@ impl App {
         self.detail_page(list)
     }
 
+    /// Play shows ↵ except while the name is open: then ↵ saves it (the Save pill shows the key).
+    pub(crate) fn play_has_return(&self) -> bool {
+        self.pl_edit.is_none()
+    }
+
+    /// What a failed playlist's Retry sends: `None` while a Retry of it (or an import of its link) is in flight.
+    pub(crate) fn retry(&self, p: &tapedeck_core::MyPlaylist) -> Option<Message> {
+        let link = p.source_url.clone()?;
+        if self.pl_busy.contains(&p.id) || self.pl_busy.contains(&link) {
+            return None;
+        }
+        Some(Message::ImportLink(link, Some(p.id.clone())))
+    }
+
     /// One line under the hero, exactly `n.height()` high.
     fn note(&self, n: Note) -> El<'_> {
         let Some(p) = self.open_playlist() else { return Space::new().into() };
@@ -84,14 +99,11 @@ impl App {
             Note::Importing(k, total) => line(icon::REFRESH, th::ACCENT, matching_line(k, total)),
             Note::Failed => row![
                 line(icon::WARNING, th::DANGER, "Import stopped.".to_owned()),
-                w::pill(
-                    Some(icon::REFRESH),
-                    "Retry",
-                    &[],
-                    Pill::Secondary,
-                    true,
-                    p.source_url.clone().map(|u| Message::ImportLink(u, Some(p.id.clone()))),
-                ),
+                match self.retry(p) {
+                    Some(on) => w::pill(Some(icon::REFRESH), "Retry", &[], Pill::Secondary, true, Some(on)),
+                    // A Retry already on its way: shown busy, and a second press does nothing.
+                    None => w::pill(Some(icon::REFRESH), "Retrying\u{2026}", &[], Pill::Secondary, true, None),
+                },
             ]
             .spacing(th::S12)
             .align_y(iced::Center)
@@ -116,12 +128,13 @@ impl App {
     }
 
     /// The Playlists section of the Now Playing column: each playlist, "New playlist" and "Import from a link".
-    /// `None` for a token that can't have playlists (agents get 403).
+    /// `None` for a token that can't have playlists (agents get 403); a list that failed for another reason
+    /// shows New and Import until it reloads.
     pub(crate) fn column_playlists(&self) -> Option<El<'_>> {
-        let rows: &[tapedeck_core::MyPlaylistRow] = match &self.my_playlists {
-            crate::app::Load::Failed(_) => return None,
-            l => l.ready().map_or(&[], |v| v.as_slice()),
-        };
+        if self.playlists_forbidden() {
+            return None;
+        }
+        let rows: &[tapedeck_core::MyPlaylistRow] = self.my_playlists.ready().map_or(&[], |v| v.as_slice());
         // New and import stay on the label line, so a short window that scrolls the list still shows them.
         let small = |g: char, on: Message| w::icon_button_sized(w::ico(g, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, Some(on));
         let head = row![

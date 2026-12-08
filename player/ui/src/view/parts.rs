@@ -259,7 +259,7 @@ impl App {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
         // Playlists exist for people, not agent tokens (their list answers 403).
-        if t.kind == Kind::Song && t.video_id.is_some() && self.my_playlists.ready().is_some() {
+        if t.kind == Kind::Song && t.video_id.is_some() && !self.playlists_forbidden() {
             rows.push(item(icon::PLAYLIST, "Add to playlist", RowAct::AddTo));
         }
         if matches!(self.route, Route::MyPlaylist(_)) {

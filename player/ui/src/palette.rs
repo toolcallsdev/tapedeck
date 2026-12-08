@@ -317,6 +317,12 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
 
 const IMPORT: &str = "Import as playlist";
 
+/// The YouTube Music link row's title: what ↵ does with it (import a playlist link, else open the page).
+pub fn link_title(app: &App) -> Option<String> {
+    let l = app.palette.link.as_ref()?;
+    Some(if app.palette.import.is_some() { IMPORT.to_owned() } else { format!("Open {}", l.label().to_lowercase()) })
+}
+
 /// Own playlists whose name contains the query (any case), at most three.
 pub fn my_lists(app: &App) -> Vec<usize> {
     let q = app.search_q.trim().to_lowercase();
@@ -345,7 +351,8 @@ pub fn import_link(q: &str) -> Option<(Source, String)> {
     if let Some((pre, rest)) = q.split_once("youtube.com/playlist?")
         && pre.starts_with("https://")
         && ["", "music.", "www.", "m."].iter().any(|h| pre == format!("https://{h}"))
-        && rest.split('&').any(|p| p.strip_prefix("list=").is_some_and(|v| v.len() >= 2))
+        // The id ends at `#`, `&` or `/`, as `youtube_link` reads it: `list=` or `list=#x` has none.
+        && rest.split('&').any(|p| p.strip_prefix("list=").is_some_and(|v| v.split(['?', '#', '/']).next().unwrap_or("").len() >= 2))
     {
         return Some((Source::YouTube, q.to_owned()));
     }
@@ -530,6 +537,21 @@ mod tests {
         assert_eq!(src("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"), None);
         assert_eq!(src("https://music.apple.com/us/artist/tame-impala/462715"), None);
         assert_eq!(src("today's hits"), None);
+    }
+
+    #[test]
+    fn an_empty_or_fragment_list_is_not_importable() {
+        // Same reading as `youtube_link`: no list id, no import.
+        for q in [
+            "https://music.youtube.com/playlist?list=",
+            "https://music.youtube.com/playlist?list=&si=q",
+            "https://music.youtube.com/playlist?list=#PLabcdef",
+            "https://www.youtube.com/playlist?list=#",
+        ] {
+            assert_eq!(import_link(q), None, "{q}");
+            assert_eq!(youtube_link(q), None, "{q}");
+        }
+        assert_eq!(import_link("https://music.youtube.com/playlist?list=PLabc#t=1").map(|(s, _)| s), Some(Source::YouTube));
     }
 
     #[test]

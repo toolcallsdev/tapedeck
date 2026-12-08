@@ -735,8 +735,10 @@ const IMPORT_GUIDE = [
 ];
 // Files a browser picks out of an unpacked export folder: the library files, never play history or videos.
 const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activity|container activity|comments|live chats)/i;
-const wantedFile = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && f.size < 50 * 1024 * 1024 && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
-const base64 = async (f) => {  // a zip inside an unpacked export (Apple's Tracks.json.zip)
+const IMPORT_FILE_MAX = 50 * 1024 * 1024, IMPORT_SEND_MAX = 140 * 1024 * 1024, IMPORT_FILES_MAX = 20000;
+const libraryLike = (f) => /\.(json|csv|xml|txt|zip)$/i.test(f.name) && !IMPORT_SKIP.test(f.webkitRelativePath || f.name);
+const wantedFile = (f) => libraryLike(f) && f.size <= IMPORT_FILE_MAX;
+const base64 = async (f) => {  // bytes that must arrive exactly: zips inside an export, UTF-16 text exports
   const bytes = new Uint8Array(await f.arrayBuffer());
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -744,25 +746,37 @@ const base64 = async (f) => {  // a zip inside an unpacked export (Apple's Track
 };
 const n = (x) => Number(x || 0).toLocaleString();
 
+// What a folder upload sends, decided from names and sizes only, before any file is read.
+function planExport(files) {
+  if (files.length > IMPORT_FILES_MAX) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
+  const picked = files.filter(wantedFile);
+  const skipped = files.filter((f) => libraryLike(f) && f.size > IMPORT_FILE_MAX).map((f) => f.webkitRelativePath || f.name);
+  if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
+  const size = picked.reduce((a, f) => a + f.size, 0);
+  if (size > IMPORT_SEND_MAX) throw new Error("Those files are too large to be a music library. Choose the zip your music service sent you instead.");
+  return { picked, skipped };
+}
+
 async function sendExport(files) {
-  let res;
+  let res, skipped = [];
   if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
     res = await fetch("/api/my/import", { method: "POST", body: files[0], headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/zip" } });
   } else {
-    const picked = files.filter(wantedFile);
-    if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
-    const out = {}, zips = {};
-    for (const f of picked) {
+    const plan = planExport(files);
+    skipped = plan.skipped;
+    const out = {}, raw = {}, zips = {};
+    for (const f of plan.picked) {
       const path = f.webkitRelativePath || f.name;
       if (/\.zip$/i.test(f.name)) zips[path] = await base64(f);
+      else if (/\.txt$/i.test(f.name)) raw[path] = await base64(f);  // the Music app writes these in UTF-16
       else out[path] = await f.text();
     }
-    res = await fetch("/api/my/import", { method: "POST", body: JSON.stringify({ files: out, zips }), headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" } });
+    res = await fetch("/api/my/import", { method: "POST", body: JSON.stringify({ files: out, raw, zips }), headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" } });
   }
   if (res.status === 401) { signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  return { job: data, skipped };
 }
 
 // Every file in a dropped folder (drag and drop gives entries, not files).
@@ -770,7 +784,8 @@ async function droppedFiles(dt) {
   const entries = [...dt.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
   if (!entries.some((e) => e.isDirectory)) return [...dt.files];
   const out = [];
-  async function walk(entry, path) {
+  async function walk(entry, path, depth = 0) {
+    if (out.length > IMPORT_FILES_MAX || depth > 12) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
     if (entry.isFile) {
       const f = await new Promise((ok, bad) => entry.file(ok, bad));
       Object.defineProperty(f, "webkitRelativePath", { value: path + f.name });
@@ -780,7 +795,7 @@ async function droppedFiles(dt) {
       for (;;) {
         const batch = await new Promise((ok, bad) => reader.readEntries(ok, bad));
         if (!batch.length) break;
-        for (const e of batch) await walk(e, `${path}${entry.name}/`);
+        for (const e of batch) await walk(e, `${path}${entry.name}/`, depth + 1);
       }
     }
   }
@@ -818,7 +833,7 @@ async function importView(phone = false) {
   clearTimeout(importTimer);
   const live = fresh();
   const status = h("div", { class: "imp-status" });
-  const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
+  const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,.txt,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
   const dirIn = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: () => go([...dirIn.files]) });
   const drop = h("div", { class: "imp-drop", tabindex: "0" }, icon("arrow-circle-down"),
     h("b", { text: phone ? "Choose your export" : "Drop the zip or folder here" }),
@@ -829,12 +844,29 @@ async function importView(phone = false) {
     zipIn, dirIn);
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-  drop.addEventListener("drop", async (e) => { e.preventDefault(); drop.classList.remove("over"); go(await droppedFiles(e.dataTransfer)); });
-  async function go(files) {
-    if (!files.length) return;
-    status.replaceChildren(h("p", { class: "muted", text: "Reading your export…" }));
-    try { show(await sendExport(files)); }
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    drop.classList.remove("over");
+    if (sending) return;
+    try { go(await droppedFiles(e.dataTransfer)); }
     catch (err) { status.replaceChildren(h("p", { class: "error", text: err.message })); }
+  });
+  let sending = false;  // one upload at a time: a second drop or click waits for the first to answer
+  function busy(on) {
+    sending = on;
+    drop.classList.toggle("busy", on);
+    drop.querySelectorAll("button").forEach((b) => { b.disabled = on; });
+  }
+  async function go(files) {
+    if (!files.length || sending) return;
+    busy(true);
+    status.replaceChildren(h("p", { class: "muted", text: "Reading your export…" }));
+    try {
+      const { job, skipped } = await sendExport(files);
+      show(job);
+      if (skipped.length && here()) status.append(h("p", { class: "muted", text: `Skipped as too large: ${skipped.join(", ")}` }));
+    } catch (err) { if (here()) status.replaceChildren(h("p", { class: "error", text: err.message })); }
+    busy(false);
     zipIn.value = ""; dirIn.value = "";
   }
   const here = () => live() && location.hash.startsWith("#/import");

@@ -51,6 +51,8 @@ pub enum LocalError {
     NotHealthy,
     /// `TAPEDECK_DATA` is, or holds, the home folder or the music library, so it is not moved to the Trash.
     UnsafeData(String),
+    /// The runtime unpack was stopped (the person chose "Connect to a server", or a server was already running).
+    Cancelled,
 }
 
 impl fmt::Display for LocalError {
@@ -64,6 +66,7 @@ impl fmt::Display for LocalError {
             LocalError::UnsafeData(d) => {
                 write!(f, "its data folder {d} is or holds your home folder or music folder, so nothing was removed")
             }
+            LocalError::Cancelled => write!(f, "the server unpack was stopped"),
         }
     }
 }
@@ -390,54 +393,151 @@ fn progress_of(v: u32) -> Progress {
     }
 }
 
+/// How many of tar's last stderr lines an unpack error keeps, so the fault card's Try Again stays on screen.
+const TAR_ERR_LINES: usize = 3;
+
+/// The last `n` non-empty lines of `text`.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
 /// `tar -xJf -` with the archive fed over a pipe, so `progress` can count what tar has read. (Reading from a pipe
 /// also keeps tar from copying the archive's quarantine onto every file.)
-fn untar(archive: &Path, into: &Path, progress: &AtomicU32) -> Result<(), LocalError> {
+fn untar(archive: &Path, into: &Path, progress: &AtomicU32, cancel: &AtomicBool) -> Result<(), LocalError> {
+    let mut tar = Command::new("/usr/bin/tar");
+    tar.args(["-xJf", "-", "-C"]).arg(into);
+    untar_with(tar, archive, progress, cancel)
+}
+
+/// Feeds `archive` to `cmd`'s stdin. stderr is read on its own thread (a tar that fills the stderr pipe would
+/// otherwise stop reading its input, and both sides would wait forever), and stdin is fed on another, so this
+/// thread can kill the child as soon as `cancel` is set, even while a write is blocked.
+fn untar_with(mut cmd: Command, archive: &Path, progress: &AtomicU32, cancel: &AtomicBool) -> Result<(), LocalError> {
     use std::process::Stdio;
     let total = fs::metadata(archive)?.len().max(1);
     let mut src = fs::File::open(archive)?;
-    let mut child = Command::new("/usr/bin/tar")
-        .args(["-xJf", "-", "-C"])
-        .arg(into)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut feed_err = None;
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut buf = vec![0u8; 1 << 16];
-        let mut sent = 0u64;
-        loop {
-            let n = match src.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    feed_err = Some(e);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let (stdin, stderr) = (child.stdin.take(), child.stderr.take());
+    let (status, feed_err, err_text) = std::thread::scope(|s| {
+        let drain = s.spawn(move || {
+            let mut text = Vec::new();
+            if let Some(mut e) = stderr {
+                let _ = e.read_to_end(&mut text);
+            }
+            text
+        });
+        let feed = s.spawn(move || -> Option<io::Error> {
+            let mut stdin = stdin?;
+            let mut buf = vec![0u8; 1 << 16];
+            let mut sent = 0u64;
+            while !cancel.load(Ordering::Relaxed) {
+                let n = match src.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => return Some(e),
+                };
+                // A tar that stopped early closes the pipe; its own message says why.
+                if stdin.write_all(&buf[..n]).is_err() {
                     break;
                 }
-            };
-            // A tar that stopped early closes the pipe; its own message below says why.
-            if stdin.write_all(&buf[..n]).is_err() {
-                break;
+                sent += n as u64;
+                progress.store((sent * 1000 / total) as u32, Ordering::Relaxed);
             }
-            sent += n as u64;
-            progress.store((sent * 1000 / total) as u32, Ordering::Relaxed);
+            None
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) if cancel.load(Ordering::Relaxed) => {
+                    let _ = child.kill();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(e);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        (status, feed.join().ok().flatten(), drain.join().unwrap_or_default())
+    });
+    let status = status?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalError::Cancelled);
+    }
+    // A failed read of the archive cut tar's input short; tar's complaint about that is only a symptom.
+    if let Some(e) = feed_err {
+        return Err(LocalError::Io(format!("reading the server archive: {e}")));
+    }
+    if !status.success() {
+        let tail = last_lines(&String::from_utf8_lossy(&err_text), TAR_ERR_LINES);
+        return Err(LocalError::Io(if tail.is_empty() { format!("tar: {status}") } else { format!("tar: {tail}") }));
+    }
+    Ok(())
+}
+
+/// Written inside a staged runtime only after it unpacked, lost its quarantine and passed the import check. A
+/// `.staged` folder without it is never used.
+const CHECKED: &str = ".checked";
+static PARTIAL_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn checked(dir: &Path) -> bool {
+    dir.join(CHECKED).is_file()
+}
+
+/// True for `<build>.partial` (the name before each unpack had its own folder) and for
+/// `<build>.partial.<pid>-<n>` whose process has ended (the app quit or crashed mid-unpack).
+fn stale_partial(name: &str) -> bool {
+    if name.ends_with(".partial") {
+        return true;
+    }
+    let Some((_, tag)) = name.rsplit_once(".partial.") else { return false };
+    match tag.split_once('-').and_then(|(pid, _)| pid.parse::<i32>().ok()) {
+        Some(pid) if pid > 0 => !process_alive(pid),
+        _ => true,
+    }
+}
+
+/// This process counts as alive: its own unpacks remove their partial folders themselves.
+fn process_alive(pid: i32) -> bool {
+    if u32::try_from(pid) == Ok(std::process::id()) {
+        return true;
+    }
+    // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Before an unpack: moves leftover partial folders of ended processes, other builds' staged runtimes, and this
+/// build's staged folder when it lacks `CHECKED` to the Trash. Never `current`, an installed build or a partial
+/// folder another running unpack is writing.
+fn sweep_stale(root: &Path, build: &str) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let stale = match name.strip_suffix(".staged") {
+            Some(b) => b != build || !checked(&e.path()),
+            None => stale_partial(&name),
+        };
+        if stale {
+            let _ = to_trash(&e.path());
         }
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(LocalError::Io(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim())));
-    }
-    match feed_err {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
     }
 }
 
 /// Unpack and check the bundled runtime into `runtime/<build>.staged` without touching the running server or
-/// `current`, so it can run while the person is still on the first setup screen. A complete `.staged` folder
-/// from an earlier run (it only gets that name after its check) is used as it is.
-pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &AtomicU32) -> Result<Staged, LocalError> {
+/// `current`, so it can run while the person is still on the first setup screen. Each unpack writes its own
+/// `<build>.partial.<pid>-<n>` folder; a checked `.staged` folder (from an earlier run, or from another unpack that
+/// finished first) is used as it is. `cancel` stops the unpack and moves its partial folder to the Trash.
+pub fn stage_runtime(
+    bundle_resources: &Path,
+    p: &Paths,
+    arch: &str,
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+) -> Result<Staged, LocalError> {
     let (archive, meta) = runtime_files(bundle_resources, arch)
         .ok_or_else(|| LocalError::Io(format!("this copy of Tapedeck has no server for {arch} Macs")))?;
     let meta = fs::read_to_string(meta)?;
@@ -445,32 +545,51 @@ pub fn stage_runtime(bundle_resources: &Path, p: &Paths, arch: &str, progress: &
     let root = runtime_root(p);
     fs::create_dir_all(&root)?;
     let staged = Staged { dir: root.join(format!("{build}.staged")), build };
-    if staged.dir.is_dir() {
+    if checked(&staged.dir) {
         progress.store(STAGED, Ordering::Relaxed);
         return Ok(staged);
     }
-    let partial = root.join(format!("{}.partial", staged.build));
-    to_trash(&partial)?;
+    sweep_stale(&root, &staged.build);
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = root.join(format!("{}.partial.{}-{seq}", staged.build, std::process::id()));
     fs::create_dir_all(&partial)?;
-    if let Err(e) = untar(&archive, &partial, progress) {
+    if let Err(e) = fill_partial(&archive, &partial, progress, cancel) {
         let _ = to_trash(&partial);
         return Err(e);
     }
-    progress.store(CHECKING, Ordering::Relaxed);
-    strip_quarantine(&partial);
-    if quarantined_anywhere(&partial) {
+    if let Err(e) = fs::rename(&partial, &staged.dir) {
+        // Another unpack (Try Again, a second copy of the app) finished first: keep its folder, drop ours.
         let _ = to_trash(&partial);
+        if !checked(&staged.dir) {
+            return Err(e.into());
+        }
+    }
+    progress.store(STAGED, Ordering::Relaxed);
+    Ok(staged)
+}
+
+/// Unpack into `partial`, strip the quarantine, run the import check, then write `CHECKED`.
+fn fill_partial(archive: &Path, partial: &Path, progress: &AtomicU32, cancel: &AtomicBool) -> Result<(), LocalError> {
+    untar(archive, partial, progress, cancel)?;
+    progress.store(CHECKING, Ordering::Relaxed);
+    strip_quarantine(partial);
+    if quarantined_anywhere(partial) {
         return Err(LocalError::Io("could not remove quarantine from the runtime".into()));
     }
-    let smoke = python(&partial).args(["-I", "-c", "import tapedeck.server"]).output()?;
+    // A runtime that cannot even start Python failed its check too, so F8 keeps the previous one.
+    let smoke = python(partial)
+        .args(["-I", "-c", "import tapedeck.server"])
+        .output()
+        .map_err(|e| LocalError::Runtime(format!("could not start the server's Python: {e}")))?;
     if !smoke.status.success() {
-        let _ = to_trash(&partial);
         let err = String::from_utf8_lossy(&smoke.stderr);
         return Err(LocalError::Runtime(err.lines().last().unwrap_or("import failed").to_owned()));
     }
-    fs::rename(&partial, &staged.dir)?;
-    progress.store(STAGED, Ordering::Relaxed);
-    Ok(staged)
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalError::Cancelled);
+    }
+    fs::write(partial.join(CHECKED), "")?;
+    Ok(())
 }
 
 /// Moves a staged runtime nobody will use (the person chose "Connect to a server") to the Trash.
@@ -488,6 +607,7 @@ pub fn runtime_needed(bundle_resources: &Path, p: &Paths, arch: &str) -> bool {
 /// `stage_runtime` on its own thread: started when the app opens, waited for once the person clicks Continue.
 pub struct Unpack {
     progress: AtomicU32,
+    cancel: AtomicBool,
     result: Mutex<Option<Result<Staged, LocalError>>>,
     done: Condvar,
     pub started: Instant,
@@ -497,15 +617,21 @@ impl Unpack {
     pub fn start(bundle_resources: PathBuf, p: Paths, arch: &'static str) -> Arc<Self> {
         let u = Arc::new(Unpack {
             progress: AtomicU32::new(0),
+            cancel: AtomicBool::new(false),
             result: Mutex::new(None),
             done: Condvar::new(),
             started: Instant::now(),
         });
         let worker = Arc::clone(&u);
         std::thread::spawn(move || {
-            let r = stage_runtime(&bundle_resources, &p, arch, &worker.progress);
+            let r = stage_runtime(&bundle_resources, &p, arch, &worker.progress, &worker.cancel);
             let took = worker.started.elapsed().as_secs_f32();
-            eprintln!("setup: runtime {} in {took:.1} s", if r.is_ok() { "unpacked and checked" } else { "unpack failed" });
+            let what = match &r {
+                Ok(_) => "unpacked and checked",
+                Err(LocalError::Cancelled) => "unpack stopped",
+                Err(_) => "unpack failed",
+            };
+            eprintln!("setup: runtime {what} in {took:.1} s");
             *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             worker.done.notify_all();
         });
@@ -525,6 +651,31 @@ impl Unpack {
             }
             r = self.done.wait(r).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// True while a later `wait` can still give a usable runtime: the unpack runs, or it finished and its checked
+    /// folder is still staged. Try Again waits on such an unpack instead of starting a second one.
+    pub fn reusable(&self) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        match &*self.result.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => true,
+            Some(Ok(s)) => checked(&s.dir),
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Stops a running unpack (tar is killed, its partial folder goes to the Trash), and moves a finished one's
+    /// staged runtime to the Trash, on its own thread because an import check under way can take a few seconds.
+    pub fn discard(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
+        self.cancel.store(true, Ordering::Relaxed);
+        let u = Arc::clone(self);
+        std::thread::spawn(move || {
+            if let Ok(s) = u.wait() {
+                let _ = discard_staged(&s);
+            }
+        })
     }
 }
 
@@ -546,7 +697,8 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
     point_current(p, &build)?;
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let keep = name == "current" || name == build || Some(&name) == previous.as_ref();
+        let live_partial = name.contains(".partial.") && !stale_partial(&name);
+        let keep = name == "current" || name == build || Some(&name) == previous.as_ref() || live_partial;
         if !keep {
             to_trash(&e.path())?;
         }
@@ -1405,7 +1557,201 @@ mod tests {
         let p = paths(&home);
         let err = Unpack::start(res, p.clone(), std::env::consts::ARCH).wait().unwrap_err();
         assert!(matches!(&err, LocalError::Io(m) if m.starts_with("tar:")), "{err:?}");
-        assert!(!runtime_root(&p).join("bad-test.staged").exists() && !runtime_root(&p).join("bad-test.partial").exists());
+        assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new(), "nothing staged, no partial left");
+    }
+
+    /// Names in `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// A `Contents/Resources` under a fresh temp folder holding a runtime for this CPU (build stamp `t1-test`):
+    /// `bin/python3` passes the import check when `with_python`, and `pad` bytes of noise make tar take a while.
+    fn bundle(name: &str, with_python: bool, pad: usize) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = fs::canonicalize(tmp(name)).unwrap();
+        let (home, res, src) = (base.join("home"), base.join("Resources"), base.join("src"));
+        for d in [&home, &res, &src.join("bin")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        if with_python {
+            let py = src.join("bin/python3");
+            fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&py, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let noise: Vec<u8> = (0..pad).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }).collect();
+        fs::write(src.join("pad"), noise).unwrap();
+        let json = r#"{"version":"0.1.0","build":"t1","arch":"test"}"#;
+        fs::write(src.join("RUNTIME.json"), json).unwrap();
+        let (archive, meta) = runtime_files(&res, std::env::consts::ARCH).unwrap();
+        let ok = Command::new("/usr/bin/tar").args(["-cJf"]).arg(&archive).arg("-C").arg(&src).arg(".").status();
+        assert!(ok.unwrap().success());
+        fs::write(meta, json).unwrap();
+        (home, res)
+    }
+
+    fn stage(res: &Path, p: &Paths, cancel: bool) -> Result<Staged, LocalError> {
+        stage_runtime(res, p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(cancel))
+    }
+
+    /// Runs `f` on a thread and fails the test if it has not returned within `secs` (a hang, not a slow run).
+    fn within_secs<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(secs)).expect("still running: it hung")
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", script]);
+        c
+    }
+
+    /// Review finding 1: a tar that writes a lot to stderr before reading its input used to deadlock the feed.
+    #[test]
+    fn untar_drains_stderr_while_feeding() {
+        let d = fs::canonicalize(tmp("untar-stderr")).unwrap();
+        let archive = d.join("a");
+        fs::write(&archive, vec![1u8; 1 << 20]).unwrap();
+        let r = within_secs(20, move || {
+            let flood = sh("head -c 2000000 /dev/zero | tr '\\0' x >&2; exec cat >/dev/null");
+            untar_with(flood, &archive, &AtomicU32::new(0), &AtomicBool::new(false))
+        });
+        assert_eq!(r, Ok(()));
+    }
+
+    /// Review finding 3: cancel kills a tar even while it is not reading (the feed is blocked on a full pipe).
+    #[test]
+    fn untar_cancel_stops_a_tar_that_does_not_read() {
+        let d = fs::canonicalize(tmp("untar-cancel")).unwrap();
+        let archive = d.join("a");
+        fs::write(&archive, vec![1u8; 1 << 20]).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let r = within_secs(10, move || untar_with(sh("exec sleep 30"), &archive, &AtomicU32::new(0), &cancel));
+        assert_eq!(r, Err(LocalError::Cancelled));
+    }
+
+    /// Review finding 6: a failed read of the archive is the cause, reported ahead of tar's complaint; tar's own
+    /// message keeps only its last lines.
+    #[test]
+    fn untar_reports_a_read_error_before_tar_and_only_the_last_lines() {
+        let d = fs::canonicalize(tmp("untar-errors")).unwrap();
+        let noisy = "cat >/dev/null; i=1; while [ $i -le 40 ]; do echo \"tar line $i\" >&2; i=$((i+1)); done; exit 1";
+        // Reading a folder fails (EISDIR) after open succeeds: the archive "can't be read".
+        let err = untar_with(sh(noisy), &d, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(&err, LocalError::Io(m) if m.starts_with("reading the server archive:")), "{err:?}");
+        let archive = d.join("a");
+        fs::write(&archive, b"x").unwrap();
+        let err = untar_with(sh(noisy), &archive, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err, LocalError::Io("tar: tar line 38\ntar line 39\ntar line 40".into()));
+    }
+
+    /// Review finding 2: two unpacks at once (Try Again while the first still runs, or two copies of the app)
+    /// each write their own partial folder and end on one checked staged folder.
+    #[test]
+    fn concurrent_stages_share_one_complete_staged_folder() {
+        let (home, res) = bundle("stage-race", true, 6 << 20);
+        let p = paths(&home);
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (res, p, gate) = (res.clone(), p.clone(), Arc::clone(&gate));
+                std::thread::spawn(move || {
+                    gate.wait();
+                    stage(&res, &p, false)
+                })
+            })
+            .collect();
+        let got: Vec<_> = runs.into_iter().map(|h| h.join().unwrap()).collect();
+        let (a, b) = (got[0].clone().unwrap(), got[1].clone().unwrap());
+        assert_eq!(a, b);
+        assert!(checked(&a.dir) && a.dir.join("bin/python3").is_file() && fs::metadata(a.dir.join("pad")).unwrap().len() == 6 << 20);
+        assert_eq!(entries(&runtime_root(&p)), vec!["t1-test.staged".to_owned()], "no partial folder left");
+    }
+
+    /// Review finding 2: a `.staged` folder without the marker (half-written) is unpacked again, not trusted.
+    #[test]
+    fn a_staged_folder_without_the_marker_is_not_trusted() {
+        let (home, res) = bundle("stage-unmarked", true, 0);
+        let p = paths(&home);
+        let half = runtime_root(&p).join("t1-test.staged");
+        fs::create_dir_all(half.join("bin")).unwrap();
+        let s = stage(&res, &p, false).unwrap();
+        assert_eq!(s.dir, half);
+        assert!(checked(&s.dir) && s.dir.join("bin/python3").is_file() && s.dir.join("RUNTIME.json").is_file());
+    }
+
+    /// Review finding 3: a cancelled unpack leaves neither a partial nor a staged folder.
+    #[test]
+    fn a_cancelled_stage_leaves_no_partial() {
+        let (home, res) = bundle("stage-cancel", true, 0);
+        let p = paths(&home);
+        assert_eq!(stage(&res, &p, true), Err(LocalError::Cancelled));
+        assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
+    }
+
+    /// Review finding 3: leftovers of ended runs and other builds go; `current`, installed builds and a partial
+    /// folder another running unpack writes stay.
+    #[test]
+    fn stage_sweeps_stale_partials_and_other_builds() {
+        let (home, res) = bundle("stage-sweep", true, 0);
+        let p = paths(&home);
+        let root = runtime_root(&p);
+        let live = format!("t1-test.partial.{}-999999", std::process::id());
+        let dead = format!("t1-test.partial.{}-0", i32::MAX);
+        for d in ["b0-test", "t1-test.partial", "old-test.staged", &live, &dead] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("old-test.staged").join(CHECKED), "").unwrap();
+        std::os::unix::fs::symlink("b0-test", root.join("current")).unwrap();
+        stage(&res, &p, false).unwrap();
+        assert_eq!(entries(&root), vec!["b0-test".to_owned(), "current".into(), live, "t1-test.staged".into()]);
+    }
+
+    /// Review finding 5: a runtime whose Python can't start fails its check (so F8 can keep the old one), and its
+    /// partial folder is removed.
+    #[test]
+    fn a_missing_python_is_a_runtime_error_and_leaves_no_partial() {
+        let (home, res) = bundle("stage-no-python", false, 0);
+        let p = paths(&home);
+        let err = stage(&res, &p, false).unwrap_err();
+        assert!(matches!(&err, LocalError::Runtime(m) if m.contains("could not start")), "{err:?}");
+        assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
+    }
+
+    /// Review findings 3 and 4: "Connect to a server" and a reused CLI server discard the unpack: a running one
+    /// stops, a finished one's staged folder goes to the Trash.
+    #[test]
+    fn discard_cancels_a_running_unpack_and_trashes_a_finished_one() {
+        let (home, res) = bundle("discard", true, 6 << 20);
+        let p = paths(&home);
+        let running = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
+        running.discard().join().unwrap();
+        assert!(!running.reusable());
+        assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new(), "stopped mid-unpack: nothing left");
+
+        let finished = Unpack::start(res, p.clone(), std::env::consts::ARCH);
+        let s = finished.wait().unwrap();
+        assert!(finished.reusable() && checked(&s.dir));
+        finished.discard().join().unwrap();
+        assert!(!finished.reusable());
+        assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
     }
 
     /// Timing only: `TAPEDECK_PERF_RES=<folder with runtime-<arch>.tar.xz/.json> cargo test -p tapedeck-desktop

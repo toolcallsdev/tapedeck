@@ -280,6 +280,10 @@ fn prepare(
                 if !local::is_loaded() && token.is_some_and(|t| local::token_works(port, &t)) {
                     local::save_port(&p, port).map_err(|e| fail(e.into()))?;
                     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
+                    // Nothing of ours will run: stop the unpack instead of leaving its runtime staged.
+                    if let Some(u) = &unpack {
+                        u.discard();
+                    }
                     return Ok(Prepared { reused: true, ..Default::default() });
                 }
                 if !local::is_loaded() {
@@ -303,12 +307,15 @@ fn prepare(
     let (_, meta) = local::runtime_files(&res, std::env::consts::ARCH).ok_or_else(internal)?;
     let bundled = std::fs::read_to_string(meta).map_err(|e| fail(e.into()))?;
     if !local::needs_runtime_update(&bundled, installed.as_deref()) {
+        if let Some(u) = &unpack {
+            u.discard();
+        }
         return Ok(Prepared::default());
     }
     let previous = local::current_build(&p).filter(|_| installed.is_some());
     let staged = match unpack {
         Some(u) => u.wait(),
-        None => local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()),
+        None => local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default(), &Default::default()),
     };
     match staged.and_then(|s| local::activate_runtime(&p, &s)) {
         Ok(()) => Ok(Prepared { previous, ..Default::default() }),
@@ -432,14 +439,25 @@ impl Setup {
     fn run(&mut self) -> Task<Msg> {
         self.stage = Stage::Working(Step::Unpacking);
         self.fault = None;
-        // The unpack started at app open, or (upgrade, Try Again) a new one; kept here so the view shows its
-        // progress, and dropped when `prepare` returns.
+        // The unpack started at app open (or still running after a failed attempt), or (upgrade, Try Again after
+        // a failed unpack) a new one; kept here so the view shows its progress. `prepare_failed` keeps a reusable
+        // one for Try Again; a successful prepare drops it.
         if self.unpack.is_none() {
             self.unpack = self.start_unpack();
         }
         let (p, home, lib, res, unpack) =
             (self.p.clone(), self.home.clone(), self.library.clone(), self.res.clone(), self.unpack.clone());
         blocking(move || prepare(p, home, lib, res, unpack)).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+    }
+
+    /// A prepare step failed. An unpack that can still deliver (running, or finished and still staged) is kept, so
+    /// Try Again waits on it instead of starting a second unpack next to it; a failed one is dropped so Try Again
+    /// unpacks afresh.
+    fn prepare_failed(&mut self, f: Fault) {
+        if !self.unpack.as_ref().is_some_and(|u| u.reusable()) {
+            self.unpack = None;
+        }
+        self.fault = Some(f);
     }
 
     /// One setup timing line: since Continue (first run) and since the app opened.
@@ -516,13 +534,9 @@ impl Setup {
                     }
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
-                    // The runtime unpacked in the background is not needed: Trash it once the unpack ends.
+                    // The runtime unpacked in the background is not needed: stop it, or Trash what it staged.
                     if let Some(u) = self.unpack.take() {
-                        std::thread::spawn(move || {
-                            if let Ok(s) = u.wait() {
-                                let _ = local::discard_staged(&s);
-                            }
-                        });
+                        u.discard();
                     }
                     return app.update(AppMsg::Go(Route::Login)).map(Msg::App);
                 }
@@ -538,8 +552,7 @@ impl Setup {
                 self.run()
             }
             Msg::Prepared(Err(f)) => {
-                self.unpack = None;
-                self.fault = Some(f);
+                self.prepare_failed(f);
                 Task::none()
             }
             Msg::Started(Err(f)) => {
@@ -1136,11 +1149,36 @@ mod tests {
         let p = local::paths(&home);
         let first = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH).wait().unwrap();
         std::fs::write(first.dir.join("marker"), "").unwrap();
-        let again = local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default()).unwrap();
+        let again = local::stage_runtime(&res, &p, std::env::consts::ARCH, &Default::default(), &Default::default()).unwrap();
         assert_eq!(again, first);
         assert!(again.dir.join("marker").exists(), "reused, not unpacked again");
         local::discard_staged(&again).unwrap();
         assert!(!again.dir.exists());
+    }
+
+    /// Review finding 2: a prepare step that fails before it waits on the unpack (port busy, say) keeps the unpack,
+    /// so Try Again waits on the same one instead of starting a second tar next to it. A failed unpack is dropped,
+    /// so Try Again unpacks afresh.
+    #[test]
+    fn try_again_reuses_the_running_unpack() {
+        let (home, res) = fake_bundle("try-again");
+        let (mut s, _) = Setup::boot_at(home, Some(res), false, false);
+        let first = s.unpack.clone().expect("unpack started at boot");
+        s.prepare_failed(Fault::PortBusy);
+        assert!(s.unpack.as_ref().is_some_and(|u| Arc::ptr_eq(u, &first)), "kept after an early fault");
+        let _ = s.run();
+        assert!(s.unpack.as_ref().is_some_and(|u| Arc::ptr_eq(u, &first)), "Try Again reuses it");
+        first.wait().unwrap();
+        s.prepare_failed(Fault::PortBusy);
+        assert!(s.unpack.as_ref().is_some_and(|u| Arc::ptr_eq(u, &first)), "a finished, still staged unpack is kept");
+
+        let (home, res) = fake_bundle("try-again-broken");
+        let (archive, _) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
+        std::fs::write(archive, vec![7u8; 1000]).unwrap();
+        let (mut s, _) = Setup::boot_at(home, Some(res), false, false);
+        assert!(s.unpack.clone().unwrap().wait().is_err());
+        s.prepare_failed(Fault::Failed("tar".into()));
+        assert!(s.unpack.is_none(), "a failed unpack is not reused");
     }
 
 }

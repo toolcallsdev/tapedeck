@@ -649,6 +649,20 @@ fn token_works_if(port: u16, token: &str, owner_ok: impl Fn(u16) -> bool) -> boo
     owner_ok(port) && http_get(loopback(port), "/api/whoami", Some(token)).is_some_and(|(code, _)| code == 200)
 }
 
+/// The PID listening on `port` (this user's processes only), for the keep-awake assertion.
+pub fn listener_pid(port: u16) -> Option<i32> {
+    listeners(port).first().map(|l| l.pid)
+}
+
+/// GET `path` from the local server with the owner token. The token goes only to a listener that passes
+/// `token_target_ok`, unless `trusted` (the dev harness, which was handed its own server and token).
+pub fn owner_get(port: u16, path: &str, token: &str, trusted: bool) -> Option<(u16, String)> {
+    if !trusted && !token_target_ok(port) {
+        return None;
+    }
+    http_get(loopback(port), path, Some(token))
+}
+
 pub fn healthy(port: u16) -> bool {
     is_tapedeck_health(port)
 }

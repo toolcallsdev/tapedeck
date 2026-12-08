@@ -23,6 +23,11 @@
 //!                                   and how long each track change holds the UI thread
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
+//!   TAPEDECK_ANYWHERE=guide|check[:serve|:funnel]  open Listen Anywhere on the guide or the connection check,
+//!                                   then press Turn On (serve) or the public switch (funnel)
+//!   TAPEDECK_TAILSCALE=<path|none>  the tailscale CLI to use (a stand-in script), or none for "not installed"
+//!                                   (`player/desktop/dev/fake-tailscale` with FAKE_TS=<state> stands in for it)
+//!   TAPEDECK_ANYWHERE_REACHABLE=1   treat the secure address as answering (the stand-in's address can't)
 //!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
 //!   TAPEDECK_SPEAKER=<name>@<secs>  pick this speaker after <secs> (`-` for the system default); never saved
 //!   TAPEDECK_SPEAKER_MENU=1         open the speaker menu (beside the volume) once the app is up
@@ -146,6 +151,7 @@ impl AudioBackend for NoAudio {
     }
 }
 
+mod anywhere;
 mod local;
 mod menu;
 mod nowplaying;
@@ -167,15 +173,11 @@ struct Desktop {
     np: nowplaying::NowPlaying,
 }
 
-/// A player message as a desktop message.
-fn app_msg(m: Message) -> Msg {
-    Msg::App(Box::new(m))
-}
-
+// The player's messages pass through here on every tick; boxing them would allocate for each one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Msg {
-    /// Boxed: a player message is far bigger than the others.
-    App(Box<Message>),
+    App(Message),
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
@@ -240,24 +242,24 @@ fn boot() -> (Desktop, Task<Msg>) {
     let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
     app.speaker_picker = picker;
-    let mut tasks = vec![first.map(app_msg)];
+    let mut tasks = vec![first.map(Msg::App)];
     app.perf = env("TAPEDECK_PERF").is_some();
     let route = env("TAPEDECK_ROUTE");
     match route.as_deref().map(|r| r.split_once(':').map_or((r, ""), |(k, a)| (k, a))) {
         Some(("cmdk", q)) => {
-            tasks.push(app.update(Message::CommandPalette(true)).map(app_msg));
+            tasks.push(app.update(Message::CommandPalette(true)).map(Msg::App));
             if !q.is_empty() {
-                tasks.push(app.update(Message::SearchInput(q.to_owned())).map(app_msg));
+                tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
             }
         }
         // The Search page for a query (search-results.png).
         Some(("search", q)) if !q.is_empty() => {
-            tasks.push(app.update(Message::SearchInput(q.to_owned())).map(app_msg));
-            tasks.push(app.update(Message::Go(Route::Search)).map(app_msg));
+            tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
+            tasks.push(app.update(Message::Go(Route::Search)).map(Msg::App));
         }
         _ => {
             if let Some(r) = route.as_deref().and_then(route_from_env) {
-                tasks.push(app.update(Message::Go(r)).map(app_msg));
+                tasks.push(app.update(Message::Go(r)).map(Msg::App));
             }
         }
     }
@@ -272,50 +274,50 @@ fn boot() -> (Desktop, Task<Msg>) {
     let plays = play_shelf.is_some() || env("TAPEDECK_PLAY").is_some();
     // It may be the middle of the night: the harness never plays loud.
     if let Some(v) = env("TAPEDECK_VOLUME").and_then(|v| v.parse::<f32>().ok()).or(plays.then_some(0.1)) {
-        tasks.push(app.update(Message::Volume(v.min(0.15))).map(app_msg));
+        tasks.push(app.update(Message::Volume(v.min(0.15))).map(Msg::App));
     }
     if let Some((si, ii)) = env("TAPEDECK_FOCUS").and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     }) {
-        tasks.push(app.update(Message::Focus(Some((si, ii)))).map(app_msg));
+        tasks.push(app.update(Message::Focus(Some((si, ii)))).map(Msg::App));
     }
     if env("TAPEDECK_HIDE_COLUMN").is_some() {
-        tasks.push(app.update(Message::ToggleColumn).map(app_msg));
+        tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
     }
     if let Some(n) = env("TAPEDECK_TOUR").and_then(|s| s.parse::<usize>().ok()) {
-        tasks.push(app.update(Message::TourStart).map(app_msg));
+        tasks.push(app.update(Message::TourStart).map(Msg::App));
         for _ in 1..n {
-            tasks.push(app.update(Message::TourNext).map(app_msg));
+            tasks.push(app.update(Message::TourNext).map(Msg::App));
         }
     }
     if let Some(secs) = env("TAPEDECK_PANE_AFTER").and_then(|s| s.parse::<f64>().ok()) {
-        tasks.push(after(secs, app_msg(Message::CommandPalette(true))));
+        tasks.push(after(secs, Msg::App(Message::CommandPalette(true))));
     }
     for secs in env("TAPEDECK_NEXT_AT").iter().flat_map(|v| v.split(',')).filter_map(|v| v.trim().parse::<f64>().ok()) {
-        tasks.push(after(secs, app_msg(Message::Next)));
+        tasks.push(after(secs, Msg::App(Message::Next)));
     }
     if let Some((name, secs)) = env("TAPEDECK_SPEAKER").and_then(|v| {
         let (n, s) = v.rsplit_once('@')?;
         Some(((n != "-").then(|| n.to_owned()), s.parse::<f64>().ok()?))
     }) {
-        tasks.push(after(secs, app_msg(Message::PickSpeaker(name))));
+        tasks.push(after(secs, Msg::App(Message::PickSpeaker(name))));
     }
     if env("TAPEDECK_SPEAKER_MENU").is_some() {
-        tasks.push(after(1.0, app_msg(Message::SpeakerMenu(true))));
+        tasks.push(after(1.0, Msg::App(Message::SpeakerMenu(true))));
     }
     if env("TAPEDECK_SCROLL_BENCH").is_some() {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
         tasks.push(after(secs, Msg::StartBench));
     }
     if let Some(p) = env("TAPEDECK_IMPORT") {
-        tasks.push(app.update(Message::ImportPath(p.into())).map(app_msg));
+        tasks.push(app.update(Message::ImportPath(p.into())).map(Msg::App));
     }
     if let Some(id) = env("TAPEDECK_PLAY") {
         let c = app.client().clone();
         tasks.push(Task::perform(async move { c.track(&id).await.ok() }, |t| match t {
-            Some(t) => app_msg(Message::PlayList(vec![t], 0)),
-            None => app_msg(Message::Ignore),
+            Some(t) => Msg::App(Message::PlayList(vec![t], 0)),
+            None => Msg::App(Message::Ignore),
         }));
     }
     if quiet_mode() {
@@ -338,6 +340,21 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
+    if let Some(v) = env("TAPEDECK_ANYWHERE") {
+        let (screen, press) = v.split_once(':').map_or((v.as_str(), ""), |(a, b)| (a, b));
+        let mut open = |view| tasks.push(Task::done(Msg::Setup(setup::Msg::AnywhereOpen(view))));
+        match screen {
+            "guide" => open(setup::View::Guide),
+            "check" => open(setup::View::Check),
+            _ => {}
+        }
+        // Press a button once the first look at Tailscale is in (`guide:serve`, `check:funnel`).
+        match press {
+            "serve" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFix(anywhere::Fix::Serve)))),
+            "funnel" => tasks.push(after(1.5, Msg::Setup(setup::Msg::AnywhereFunnel(true)))),
+            _ => {}
+        }
+    }
     let np = nowplaying::NowPlaying::new();
     (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, picking: false, was_front, np }, Task::batch(tasks))
 }
@@ -383,7 +400,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 R::Seek(s) => Message::Seek(s),
                 R::Play | R::Pause => return Task::none(),
             };
-            d.app.update(m).map(app_msg)
+            d.app.update(m).map(Msg::App)
         }
         Msg::Art(id, bytes) => {
             if let Some(b) = bytes {
@@ -395,36 +412,34 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
-        Msg::App(m) if matches!(*m, Message::ImportChoose) => {
+        Msg::App(Message::ImportChoose) => {
             if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
         }
         Msg::Picked(p) => {
             d.picking = false;
             match p {
-                Some(p) => d.app.update(Message::ImportPath(p)).map(app_msg),
+                Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
                 None => Task::none(),
             }
         }
-        Msg::App(m) if matches!(*m, Message::OpenLink(_)) => {
-            let Message::OpenLink(url) = *m else { return Task::none() };
+        Msg::App(Message::OpenLink(url)) => {
             if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
                 eprintln!("couldn't open {url}: {e}");
             }
             Task::none()
         }
         Msg::App(m) => {
-            let m = *m;
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
-            let mut t = d.app.update(m).map(app_msg);
+            let mut t = d.app.update(m).map(Msg::App);
             if feed_landed && let Some((id, n)) = d.play_shelf.take() {
                 match d.app.feed().and_then(|f| f.shelves.iter().position(|s| s.id == id)) {
-                    Some(si) => t = Task::batch([t, d.app.update(Message::PlayShelf(si, n)).map(app_msg)]),
+                    Some(si) => t = Task::batch([t, d.app.update(Message::PlayShelf(si, n)).map(Msg::App)]),
                     None => eprintln!("harness: no feed shelf with id {id}"),
                 }
             }
             if ticked && d.app.position() > 0.2 && let Some(s) = d.seek.take() {
-                t = Task::batch([t, d.app.update(Message::Seek(s)).map(app_msg)]);
+                t = Task::batch([t, d.app.update(Message::Seek(s)).map(Msg::App)]);
             }
             if ticked && d.app.position() > 0.2 && d.app.feed().is_some() && let Some((id, n)) = d.queue_shelf.take() {
                 let songs: Vec<_> = d
@@ -434,7 +449,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                     .map(|s| s.items.iter().filter(|t| t.video_id.is_some()).take(n).cloned().collect())
                     .unwrap_or_default();
                 // "Play next" in reverse keeps shelf order and lands before Autoplay's picks.
-                let adds = songs.into_iter().rev().map(|s| d.app.update(Message::Enqueue(s, true)).map(app_msg));
+                let adds = songs.into_iter().rev().map(|s| d.app.update(Message::Enqueue(s, true)).map(Msg::App));
                 t = Task::batch(std::iter::once(t).chain(adds));
                 if let Some((n, dy)) = d.drag.take()
                     && let Some(cur) = d.app.current_index()
@@ -520,12 +535,12 @@ fn window_size() -> (f32, f32) {
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
-    setup::frame(&d.setup, || d.app.view().map(app_msg), Msg::Setup)
+    setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup)
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
     Subscription::batch([
-        d.app.subscription().map(app_msg),
+        d.app.subscription().map(Msg::App),
         d.setup.subscription().map(Msg::Setup),
         nowplaying::commands().map(Msg::Remote),
     ])

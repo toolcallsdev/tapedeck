@@ -22,6 +22,8 @@ trash = "5"
 libc = "0.2"
 # Cover artwork for Now Playing (same features the ui crate already builds).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Listen anywhere: the phone address as a QR code (no image/svg renderers; the app draws the modules).
+qrcode = { version = "0.14", default-features = false }
 
 # Dev-harness quiet mode: run as a background accessory (same objc2 versions winit 0.30 uses).
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -9,10 +9,12 @@ pub const DELETE_DATA: &str = "Remove Server and My Data";
 pub const REMOVED: &str = "Tapedeck's server is removed. To finish, drag Tapedeck from Applications to the Trash.";
 pub const NOTHING_HERE: &str = "Nothing to remove: this Mac connects to another server.";
 const PHONES: &str = "Phones on this Wi-Fi:";
+pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Anywhere,
     ShowLog,
     Restart,
     Remove,
@@ -26,6 +28,7 @@ pub struct Bar {
     restart: MenuItem,
     remove: MenuItem,
     lan: MenuItem,
+    anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
 }
@@ -43,6 +46,7 @@ impl Bar {
             }),
         );
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
+        let anywhere = MenuItem::new(ANYWHERE_ITEM, true, None);
         let log = MenuItem::new("Show Server Log", true, None);
         let restart = MenuItem::new("Restart Server", true, None);
         let remove = MenuItem::new(REMOVE_ITEM, true, None);
@@ -53,6 +57,7 @@ impl Bar {
                 &about,
                 &PredefinedMenuItem::separator(),
                 &lan,
+                &anywhere,
                 &log,
                 &restart,
                 &PredefinedMenuItem::separator(),
@@ -74,7 +79,7 @@ impl Bar {
         }
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, log, restart, remove, lan, intel })
+        Some(Self { _menu: menu, log, restart, remove, lan, anywhere, intel })
     }
 
     /// Menu clicks since the last call.
@@ -89,7 +94,9 @@ impl Bar {
     }
 
     pub fn match_id(&self, id: &muda::MenuId) -> Option<Action> {
-        if *id == *self.log.id() {
+        if *id == *self.anywhere.id() {
+            Some(Action::Anywhere)
+        } else if *id == *self.log.id() {
             Some(Action::ShowLog)
         } else if *id == *self.restart.id() {
             Some(Action::Restart)

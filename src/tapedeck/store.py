@@ -101,6 +101,9 @@ class Store:
         """)
         self._migrate()
 
+    def close(self) -> None:
+        self.db.close()
+
     def _migrate(self) -> None:
         """0.2.0 databases had no accounts: their events and rules become the owner's."""
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
@@ -278,10 +281,20 @@ class Store:
                 self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, pid))
         return cur.rowcount > 0
 
+    def fail_importing_playlists(self) -> int:
+        """At server start, for every account: an import left running by the previous process will never finish.
+        Mark it failed so the app shows Retry instead of a spinner forever."""
+        cur = self.db.execute("UPDATE playlists SET state='failed', updated=? WHERE state='importing'", (time.time(),))
+        self.db.commit()
+        return cur.rowcount
+
     def add_playlist_items(self, pid: str, tracks: list[dict]) -> int:
-        """Append songs in order after the last one already there."""
+        """Append songs in order after the last one already there. Raises LookupError when this account has no
+        playlist `pid` (deleted while an import was still filling it)."""
         with self.db:
-            top = self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+            if not self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone():
+                raise LookupError("no such playlist")
+            top =self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
                                   (self.account, pid)).fetchone()[0]
             now = time.time()
             self.db.executemany(

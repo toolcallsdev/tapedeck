@@ -465,17 +465,41 @@ def _ensure_worker() -> None:
 
 
 # ---- the facade -----------------------------------------------------------------------------
-_imports: list[threading.Thread] = []
+_imports: list[tuple[str, threading.Thread]] = []  # (account, thread) of every import still running
 _imports_lock = threading.Lock()
+IMPORTS_MAX = 3  # imports running at once on this server, all accounts together; each runs 6 matching threads
+ONE_IMPORT = "A playlist is still importing. Wait for it to finish, then paste the next link."
+BUSY = "Tapedeck is importing other playlists right now. Try again in a minute."
+
+
+def _check_import_room(account: str) -> None:
+    """Raise Conflict (409) when `account` already has an import running or the server is at IMPORTS_MAX.
+    Call with `_imports_lock` held. Finished imports are dropped from the list here."""
+    _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+    if any(a == account for a, _ in _imports):
+        raise Conflict(ONE_IMPORT)
+    if len(_imports) >= IMPORTS_MAX:
+        raise Conflict(BUSY)
 
 
 def wait_imports(timeout: float = 30) -> None:
     """Block until every playlist import started so far has finished (tests, and a clean shutdown)."""
     with _imports_lock:
-        running = list(_imports)
-        _imports.clear()
+        running = [t for _, t in _imports]
     for t in running:
         t.join(timeout)
+    with _imports_lock:
+        _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
+
+
+def fail_interrupted_imports() -> int:
+    """At server start: an import the previous process was running will never finish. Mark it failed (the app
+    offers Retry, which imports the same link again)."""
+    s = Store()
+    try:
+        return s.fail_importing_playlists()
+    finally:
+        s.close()
 
 
 def _playlist_name(name) -> str:
@@ -864,19 +888,23 @@ class Deck:
         self._owner_only("playlists")
         if not isinstance(link, str) or not link.strip():
             raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
+        with _imports_lock:  # fail fast, before reading the link
+            _check_import_room(self.account)
         source, name, wanted, truncated = importer.read_link(link, self.ytm)
         if not wanted:
             raise ValueError("That playlist has no songs Tapedeck can read")
-        pid = self.store.create_playlist(_playlist_name(name), source=source, source_url=link.strip(), state="importing")
+        name = _playlist_name(name)
         account, ytm = self.account, self.ytm
 
         def run():  # fill() logs a failure and marks the playlist "failed" itself
             importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
 
-        t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
-        with _imports_lock:
-            _imports.append(t)
-        t.start()
+        with _imports_lock:  # check again: another import may have started while the link was read
+            _check_import_room(account)
+            pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
+            t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
+            _imports.append((account, t))
+            t.start()
         return {"id": pid, "name": name, "source": source, "state": "importing", "total": len(wanted),
                 "truncated": truncated}
 

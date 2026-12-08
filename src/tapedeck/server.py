@@ -26,6 +26,7 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, config, service, spotify, stream
+from .models import Unreachable
 from .service import Conflict, Deck, NotFound
 from .store import OWNER, Store
 
@@ -453,6 +454,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.fail_interrupted_imports()
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: Deck("owner").feed()), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
@@ -503,7 +505,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     import yt_dlp
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream, yt_dlp.utils.DownloadError: _upstream,
         yt_dlp.utils.ExtractorError: _upstream})
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

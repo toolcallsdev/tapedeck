@@ -11,14 +11,20 @@ import requests
 from . import config
 from .models import Track
 
-LINK = re.compile(r"https://(?:embed\.)?music\.apple\.com/[a-z]{2}/(playlist|album)/[^/?#\s]+/((?:pl\.)?[\w.-]+)")
+# The name part is optional: a share link can be music.apple.com/us/playlist/pl.u-… with no name. Country codes may
+# come in upper case (US) from some share sheets.
+LINK = re.compile(r"https://(?:embed\.)?music\.apple\.com/([a-zA-Z]{2})/(playlist|album)/(?:([^/?#\s]+)/)?((?:pl\.)?[\w.-]+)")
 SERVER_DATA = re.compile(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', re.DOTALL)
 LD_JSON = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.DOTALL)
 
 
 def parse_link(text: str) -> str | None:
+    """The page to fetch for a playlist or album link, with the country code in lower case."""
     m = LINK.search(text)
-    return m.group(0) if m else None
+    if not m:
+        return None
+    cc, kind, slug, ident = m.groups()
+    return f"https://music.apple.com/{cc.lower()}/{kind}/" + (f"{slug}/" if slug else "") + ident
 
 
 def _rows(o, out: list) -> None:
@@ -53,16 +59,24 @@ def parse_page(html: str) -> tuple[str, list[Track]]:
             name = ""
     tracks = []
     for r in rows:
-        artists = [x["title"] for x in r.get("subtitleLinks") or [] if isinstance(x, dict) and x.get("title")]
-        tracks.append(Track(title=r["title"], artists=artists or [r["artistName"]], duration=round(r["duration"] / 1000)))
-    return name or "Apple Music playlist", tracks
+        if not r["title"].strip():
+            continue
+        links = r.get("subtitleLinks")
+        artists = [x["title"] for x in links if isinstance(x, dict) and isinstance(x.get("title"), str) and x["title"]] \
+            if isinstance(links, list) else []
+        if not artists and isinstance(r.get("artistName"), str) and r["artistName"].strip():
+            artists = [r["artistName"]]
+        tracks.append(Track(title=r["title"], artists=artists, duration=round(r["duration"] / 1000)))
+    if not tracks:
+        raise ValueError("Apple Music page has no songs; the playlist may be empty, private or the page format changed")
+    return name if isinstance(name, str) and name.strip() else "Apple Music playlist", tracks
 
 
 def fetch(link: str) -> tuple[str, list[Track]]:
     url = parse_link(link)
     if not url:
         raise ValueError(f"Not an Apple Music playlist or album link: {link}")
-    resp = requests.get(url, headers={"User-Agent": config.UA}, timeout=20)
+    resp = requests.get(url, headers={"User-Agent": config.UA}, proxies=config.proxies(), timeout=20)
     if resp.status_code == 404:
         raise ValueError("Apple Music won't show this playlist: it's private or it doesn't exist. On iPhone, touch and "
                          "hold the playlist and tap Share Playlist; on a Mac, select it, click More then Share then "

@@ -2312,6 +2312,7 @@ mod tests {
     }
 
     /// Create Account pressed while the server still starts is kept, and sent once the server answers.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     #[test]
     fn create_account_waits_for_the_server() {
         let (home, _) = fake_bundle("queued");

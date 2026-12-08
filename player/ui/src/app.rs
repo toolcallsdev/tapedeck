@@ -103,8 +103,9 @@ pub enum Hover {
     Column(usize),
     Queue(usize),
     Row(usize),
-    /// Part `.0` of the artist · album line under the playing song's title.
-    Sub(usize),
+    /// Part `.1` of the artist · album line under the playing song's title, on surface `.0` (the wide Now
+    /// Playing column, the phone-width player, the side column and the capsule are each their own).
+    Sub(u8, usize),
 }
 
 /// A floating menu: a list row's "more" menu.
@@ -2126,8 +2127,13 @@ impl App {
             Message::LyricsLoaded(id, r) => {
                 // An answer for a song whose lyrics are no longer shown is dropped.
                 let keep = match &self.lyrics {
-                    // A second ask that found less keeps what the first one found.
-                    Some((v, have)) if *v == id => matches!(have, Load::Ready(Some(_))) && !matches!(r, Ok(Some(_))),
+                    // An answer that found less keeps what is shown: nothing or a failure never replaces lyrics,
+                    // and untimed lyrics never replace timed ones (a late first ask can land after the retry).
+                    Some((v, have)) if *v == id => match (have, &r) {
+                        (Load::Ready(Some(h)), Ok(Some(n))) => h.synced && !n.synced,
+                        (Load::Ready(Some(_)), _) => true,
+                        _ => false,
+                    },
                     _ => return Task::none(),
                 };
                 if !keep {
@@ -4183,6 +4189,24 @@ mod tests {
     }
 
     /// Reopening Now Playing before the wait is over asks then; the wait ending later asks nothing more.
+    #[test]
+    fn untimed_answer_never_replaces_timed_lyrics() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        // The retry found timed lyrics; a late untimed answer from an earlier ask for the same song arrives after.
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false)))));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
+        // Timed lyrics still replace untimed ones.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(false)))));
+        let _ = app.update(Message::LyricsLoaded("v1".into(), Ok(Some(lyrics_of(true)))));
+        assert!(matches!(&app.lyrics, Some((_, Load::Ready(Some(l)))) if l.synced));
+    }
+
     #[test]
     fn reopening_now_playing_asks_for_failed_lyrics_once() {
         let (mut app, _) = test_app();

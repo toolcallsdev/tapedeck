@@ -255,7 +255,7 @@ impl App {
             None => w::cover(None, th::COVER_NP_390, th::R_NP_COVER_390, 1.0),
         };
         let (title, sub): (String, El<'_>) = match cur {
-            Some(t) => (t.title.clone(), self.sub_links(t, th::NP_SUB_390, fade, true)),
+            Some(t) => (t.title.clone(), self.sub_links(t, th::NP_SUB_390, fade, true, 1)),
             None => ("Nothing playing".to_owned(), Space::new().height(th::NP_SUB_390.line).into()),
         };
         let heart: El<'_> = match cur {

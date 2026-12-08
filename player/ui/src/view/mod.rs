@@ -30,6 +30,7 @@ use crate::covers::{PX_LARGE, PX_SMALL};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap, Pill};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
+use iced::widget::text::Wrapping;
 use iced::{Background, Color, Element, Length, Padding};
 use std::time::Instant;
 use tapedeck_core::Track;
@@ -236,7 +237,7 @@ impl App {
         let cover = w::shadowed(cover, th::R_PANEL, th::SHADOW_COVER);
 
         let (title, sub): (String, El<'_>) = match cur {
-            Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true)),
+            Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true, 2)),
             None => ("Nothing playing".to_owned(), w::one("Pick a song in Discover or press ⌘K", th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
@@ -534,7 +535,7 @@ impl App {
         let info = column![
             w::one(cur.map_or("Nothing playing", |t| t.title.as_str()), th::TITLE, th::fade(th::TEXT, fade)),
             match cur {
-                Some(t) => self.sub_links(t, th::SECONDARY, fade, false),
+                Some(t) => self.sub_links(t, th::SECONDARY, fade, false, 3),
                 None => Space::new().height(th::SECONDARY.line).into(),
             },
         ]
@@ -635,7 +636,9 @@ impl App {
 /// The line under the playing song's title, `artists · album` (album left out when unknown), in parts,
 /// each with the page a click on it opens (`None`: the id is unknown, plain text).
 pub(crate) fn sub_parts(t: &Track) -> Vec<(String, Option<Route>)> {
-    let mut parts = vec![(t.artist_line(), t.artist_id.clone().map(Route::Artist))];
+    // `artist_id` is the first artist's, so a line naming several artists is not a link to one of them.
+    let artist = t.artist_id.clone().filter(|_| t.artists.len() <= 1).map(Route::Artist);
+    let mut parts = vec![(t.artist_line(), artist)];
     if let Some(a) = t.album.as_ref().filter(|a| !a.is_empty()) {
         parts.push((a.clone(), t.album_id.clone().map(Route::Album)));
     }
@@ -646,16 +649,17 @@ impl App {
     /// The `sub_parts` line where the artists open the artist page and the album the album page (`album`
     /// false: artists only); a part brightens to the title colour under the pointer. Parts without an id
     /// stay plain text.
-    pub(crate) fn sub_links(&self, t: &Track, ty: th::Type, fade: f32, album: bool) -> El<'_> {
+    pub(crate) fn sub_links(&self, t: &Track, ty: th::Type, fade: f32, album: bool, surface: u8) -> El<'_> {
         // Each part takes the width it needs out of what is left, so a long line still ends in "…".
         let mut r = row![].align_y(iced::Center);
         for (k, (label, route)) in sub_parts(t).into_iter().take(if album { 2 } else { 1 }).enumerate() {
             if k > 0 {
-                r = r.push(w::t(" · ", ty, th::fade(th::TEXT_2, fade)));
+                // One line always: squeezed by a long artist, a wrapping separator grew the row glyph by glyph.
+                r = r.push(w::t(" · ", ty, th::fade(th::TEXT_2, fade)).wrapping(Wrapping::None));
             }
             let part: El<'_> = match route {
                 Some(route) => {
-                    let h = Hover::Sub(k);
+                    let h = Hover::Sub(surface, k);
                     let color = if self.hover == Some(h) { th::TEXT } else { th::TEXT_2 };
                     let b = button(w::one(label, ty, th::fade(color, fade)).shrink())
                         .padding(0)
@@ -729,5 +733,10 @@ mod tests {
         // No album: only the artist part.
         let t = track(Some("UC1"), None, Some("MPRE1"));
         assert_eq!(sub_parts(&t), vec![("Don Toliver".to_owned(), Some(Route::Artist("UC1".into())))]);
+        // Several artists share one id (the first's): the joined names are not a link to one of them.
+        let mut t = track(Some("UC1"), Some("NITROUS"), Some("MPRE1"));
+        t.artists.push("Ye".into());
+        assert_eq!(sub_parts(&t)[0], ("Don Toliver, Ye".to_owned(), None));
+        assert_eq!(sub_parts(&t)[1].1, Some(Route::Album("MPRE1".into())));
     }
 }

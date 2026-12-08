@@ -11,7 +11,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
-from ytmusicapi.exceptions import YTMusicError
 
 from . import apple, spotify
 from .models import Track, Unreachable
@@ -67,6 +66,9 @@ def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
     if source == "youtube":
         if ref == "LM":
             raise ValueError(YT_LIKED)
+        from ytmusicapi.exceptions import (
+            YTMusicError,  # here, not at import: the server loads ytmusicapi lazily
+        )
         try:
             meta, tracks = ytm.playlist_tracks(ref, limit=IMPORT_LIMIT)
         except (KeyError, IndexError, TypeError, YTMusicError) as e:

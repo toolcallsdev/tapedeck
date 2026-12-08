@@ -46,7 +46,13 @@ impl Client {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        Ok(Self { http: reqwest::Client::new(), base, token })
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            // A feed rebuild or a stream check paces YouTube Music calls and can pass 20 s; 120 s still ends a hung request.
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self { http, base, token })
     }
 
     pub fn token(&self) -> Option<&str> {

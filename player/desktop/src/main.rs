@@ -393,7 +393,7 @@ fn window_size() -> (f32, f32) {
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
-    setup::frame(&d.setup, d.app.view().map(Msg::App), Msg::Setup)
+    setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup)
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {

@@ -1,7 +1,6 @@
 """A new listener's first hour: Discover from YouTube Music's public catalog until Genius has plays, and covers
 fetched ahead so the first song isn't stuck behind them."""
 import random
-import threading
 
 from starlette.testclient import TestClient
 
@@ -52,8 +51,8 @@ class FakeApi:
 
 
 def _ytm(api):
-    y = YTM.__new__(YTM)
-    y.api, y.gap, y._lock, y._last, y._cache = api, 0.0, threading.Lock(), 0.0, {}
+    y = YTM(gap=0.0)
+    y.api = api  # the real constructor makes no network call until `api` is first used
     return y
 
 

@@ -6,7 +6,10 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
 import contextlib
+import hashlib
 import hmac
+import http.cookiejar
+import ipaddress
 import json
 import logging
 import os
@@ -18,15 +21,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, QueryParams
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, config, service, spotify, stream
+from .models import Unreachable
 from .service import Conflict, Deck, NotFound
 from .store import OWNER, Store
 
@@ -35,12 +42,96 @@ logger = logging.getLogger("tapedeck")
 WEB = Path(__file__).parent / "web"
 COVER_HOSTS = re.compile(r"^https://(lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|yt3\.ggpht\.com|"
                          r"i\.ytimg\.com|i\d?\.ytimg\.com|image-cdn-[a-z0-9-]+\.spotifycdn\.com|i\.scdn\.co)/")
-_covers: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()
+_covers: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
 _covers_lock = threading.Lock()
+_covers_inflight: dict[str, threading.Event] = {}
 COVER_MAX_BYTES = 5 * 1024 * 1024
 COVERS_KEPT = 400
 CARD_PX = 300  # the size the web app asks for on Discover cards (app.js `cover(t)` and `pArt(t, 300)`)
 _warming: set[str] = set()
+_HTTP: requests.Session | None = None
+_HTTP_LOCK = threading.Lock()
+_ORIG_REQUESTS_GET = requests.get
+
+
+def _http_get(url: str, **kwargs):
+    """Use the pooled Session in production; honor monkeypatched requests.get in tests."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _http_session().get(url, **kwargs)
+
+
+class _YtDlpErrorMiddleware:
+    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            if _is_ytdlp_error(exc):
+                resp = _upstream(Request(scope, receive), exc)
+                await resp(scope, receive, send)
+                return
+            raise
+
+
+def _is_ytdlp_error(exc: BaseException) -> bool:
+    """yt-dlp's DownloadError/ExtractorError or a subclass (GeoRestrictedError, UnsupportedError, ...), checked by
+    class name so yt_dlp itself is never imported just to answer an error."""
+    return any(c.__name__ in ("DownloadError", "ExtractorError") and c.__module__.startswith("yt_dlp")
+               for c in type(exc).__mro__)
+
+
+def _http_session() -> requests.Session:
+    global _HTTP
+    if _HTTP is None:
+        with _HTTP_LOCK:
+            if _HTTP is None:
+                s = requests.Session()
+                # Shared by every user and CDN: never keep or replay a cookie (tapedeck stays anonymous upstream).
+                s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                _HTTP = s
+    return _HTTP
+
+
+class _CachedStaticFiles(StaticFiles):
+    """Long-lived immutable cache for fonts/icons, short cache for JS/CSS, no-cache for HTML/SW."""
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            p = path.lower()
+            if p.endswith((".woff2", ".png", ".ico", ".jpg", ".webp")):
+                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif p in ("", ".", "index.html", "sw.js", "manifest.webmanifest") or p.endswith(".html"):
+                resp.headers["Cache-Control"] = "no-cache"
+            elif p.endswith((".js", ".css")):
+                # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+class _SelectiveGZip:
+    """Compress JSON/HTML/CSS/JS while leaving /api/stream/* untouched so audio streams aren't buffered."""
+
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=500)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
 
 
 def tokens() -> dict[str, str]:
@@ -63,7 +154,7 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     return ("owner", name) if name else None
 
 
-OPEN_PATHS = ("/api/health", "/api/login")
+OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
 
 
 class Auth:
@@ -170,6 +261,32 @@ async def r_playlist_item(request):
     if not found:
         raise NotFound("no such playlist entry")
     return ok({"ok": True})
+
+
+async def r_my_playlists(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlists()))
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).create_playlist(data.get("name"))), 201)
+
+
+async def r_my_playlist(request):
+    pid = request.path_params["pid"]
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).my_playlist(pid)))
+    if request.method == "PUT":
+        data = await body(request)
+        found = await _thread(lambda: deck(request).rename_playlist(pid, data.get("name")))
+    else:
+        found = await _thread(lambda: deck(request).delete_playlist(pid))
+    if not found:
+        raise NotFound("no such playlist")
+    return ok({"ok": True})
+
+
+async def r_my_playlist_import(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
 
 
 def r_playlist_forget(request):
@@ -299,6 +416,52 @@ async def r_login(request):
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 
+# First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
+# (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, only until the owner has a
+# login, and only to a browser on the home network or tailnet, so a port opened to the internet can't be claimed.
+_setup_lock = threading.Lock()
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT range); not "private" to Python
+
+
+def _from_home_network(request: Request) -> bool:
+    try:
+        ip = ipaddress.ip_address(request.client.host if request.client else "")
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
+
+
+def _setup_needed(store: Store) -> bool:
+    return os.environ.get("TAPEDECK_SETUP") == "open" and store.login_for(OWNER) is None
+
+
+def r_setup_needed(request):
+    return ok({"needed": _from_home_network(request) and _setup_needed(Store())})
+
+
+async def r_setup(request):
+    """Set the owner's username and password on first run; 409 once the owner has one. Returns a session token."""
+    data = await body(request)
+    username, password = data.get("username"), data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return JSONResponse({"error": "username and password are required"}, 400)
+    if not _from_home_network(request):
+        return JSONResponse({"error": "create the first login from a device on the same network as the server"}, 403)
+
+    def claim():
+        store = Store()
+        with _setup_lock:  # check and set together, so two first visitors can't both win
+            if not _setup_needed(store):
+                return None
+            store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
+        return store.new_session(OWNER)
+
+    token = await run_in_threadpool(claim)  # scrypt: off the event loop
+    if not token:
+        return JSONResponse({"error": "first-run setup is closed; sign in instead"}, 409)
+    return ok({"token": token, "account": OWNER, "username": username.strip().lower()})
+
+
 def r_logout(request):
     """Ends the session the request was made with (env tokens can't be ended this way)."""
     auth = request.headers.get("authorization", "")
@@ -328,7 +491,7 @@ def r_stream(request):
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-"}
     up = None
     for attempt in (0, 1):
-        up = requests.get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
         if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True)
@@ -348,7 +511,7 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from up.iter_content(64 * 1024)
+            yield from up.iter_content(128 * 1024)
         finally:
             up.close()
 
@@ -356,8 +519,70 @@ def r_stream(request):
 
 
 def _fetch_cover(u: str):
-    return requests.get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
-                        allow_redirects=False, stream=True)
+    return _http_get(u, headers={"User-Agent": config.UA}, timeout=15, proxies=config.proxies(),
+                     allow_redirects=False, stream=True)
+
+
+def _cover_disk_path(u: str) -> Path:
+    d = config.data_dir() / "covers"
+    h = hashlib.sha256(u.encode()).hexdigest()[:32]
+    return d / h
+
+
+def _cover_disk_read(u: str) -> tuple[bytes, str, str] | None:
+    p = _cover_disk_path(u)
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        ctype = "image/jpeg"
+    elif raw[:4] == b"\x89PNG":
+        ctype = "image/png"
+    else:
+        return None
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    return raw, ctype, etag
+
+
+def _cover_disk_write(u: str, data: bytes) -> None:
+    try:
+        p = _cover_disk_path(u)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(p)
+    except OSError:
+        return
+    global _cover_disk_writes
+    _cover_disk_writes += 1
+    if _cover_disk_writes % 50 == 0:
+        _cover_disk_prune(p.parent)
+
+
+COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
+_cover_disk_writes = 0
+
+
+def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
+    """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return 0
+    stamped = []
+    for f in entries:
+        if f.suffix == ".tmp":
+            continue  # another worker is still writing it
+        with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
+            stamped.append((f.stat().st_mtime, f))
+    files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
+    gone = 0
+    for f in files[: max(0, len(files) - keep)]:
+        with contextlib.suppress(OSError):
+            f.unlink()
+            gone += 1
+    return gone
 
 
 def _cover_url(u: str, size: int) -> str:
@@ -371,30 +596,60 @@ def _cover_url(u: str, size: int) -> str:
     return u
 
 
-def _cover(u: str) -> tuple[bytes, str] | str:
-    """(bytes, content type) for an upstream cover URL, from the cache or fetched once; an error line if not."""
-    with _covers_lock:
-        hit = _covers.get(u)
-        if hit:
-            _covers.move_to_end(u)
+def _cover(u: str) -> tuple[bytes, str, str] | str:
+    """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
+    per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
+    the upstream has no usable image."""
+    hit = None
+    wait_ev = None
+    owner = False
+    while True:
+        with _covers_lock:
+            hit = _covers.get(u)
+            if hit:
+                _covers.move_to_end(u)
+                break
+            wait_ev = _covers_inflight.get(u)
+            if wait_ev is None:
+                wait_ev = threading.Event()
+                _covers_inflight[u] = wait_ev
+                owner = True
+                break
+        wait_ev.wait(timeout=16)
+        wait_ev = None
     if hit:
         return hit
-    r = _fetch_cover(u)
-    ctype = r.headers.get("content-type", "").split(";")[0]
-    if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
-        r.close()
-        return f"cover unavailable ({r.status_code} {ctype})"
-    data = b""
-    for chunk in r.iter_content(64 * 1024):
-        data += chunk
-        if len(data) > COVER_MAX_BYTES:
-            r.close()
-            return "cover too large"
-    with _covers_lock:
-        _covers[u] = (data, ctype)
-        while len(_covers) > COVERS_KEPT:
-            _covers.popitem(last=False)
-    return data, ctype
+    try:
+        disk_hit = _cover_disk_read(u)
+        if disk_hit:
+            data, ctype, etag = disk_hit
+        else:
+            r = _fetch_cover(u)
+            try:
+                ctype = r.headers.get("content-type", "").split(";")[0]
+                if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
+                    return f"cover unavailable ({r.status_code} {ctype})"
+                buf = bytearray()
+                for chunk in r.iter_content(64 * 1024):
+                    buf.extend(chunk)
+                    if len(buf) > COVER_MAX_BYTES:
+                        return "cover too large"
+                data = bytes(buf)
+            finally:
+                r.close()
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+            _cover_disk_write(u, data)
+        with _covers_lock:
+            _covers[u] = (data, ctype, etag)
+            while len(_covers) > COVERS_KEPT:
+                _covers.popitem(last=False)
+        return data, ctype, etag
+    finally:
+        if owner:
+            with _covers_lock:
+                ev = _covers_inflight.pop(u, None)
+            if ev:
+                ev.set()
 
 
 def r_cover(request):
@@ -403,7 +658,11 @@ def r_cover(request):
     got = _cover(_cover_url(request.query_params.get("u", ""), size))
     if isinstance(got, str):
         return ok({"error": got}, 502)
-    return Response(got[0], media_type=got[1], headers={"Cache-Control": "private, max-age=86400"})
+    data, ctype, etag = got
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=604800, immutable"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type=ctype, headers=headers)
 
 
 def warm_covers(feed: dict, size: int = CARD_PX) -> int:
@@ -465,6 +724,8 @@ def _blocked(request, exc):
 
 
 def _internal(request, exc):
+    if _is_ytdlp_error(exc):
+        return _upstream(request, exc)
     logger.exception("internal error", exc_info=exc)
     return JSONResponse({"error": "internal error"}, 500)
 
@@ -479,6 +740,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     @contextlib.asynccontextmanager
     async def lifespan(app):
         service.reconcile_jobs()
+        service.fail_interrupted_imports()
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
@@ -489,6 +751,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
     routes = [
         Route("/api/health", r_health, methods=get),
         Route("/api/login", r_login, methods=["POST"]),
+        Route("/api/setup", r_setup_needed, methods=get),
+        Route("/api/setup", r_setup, methods=["POST"]),
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
@@ -506,6 +770,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/playlists/{pid}/items", r_playlist_items, methods=["GET", "POST"]),
         Route("/api/playlists/{pid}/items/{item:int}", r_playlist_item, methods=["PUT", "DELETE"]),
         Route("/api/playlists/{pid}", r_playlist_forget, methods=["DELETE"]),
+        Route("/api/my/playlists", r_my_playlists, methods=["GET", "POST"]),
+        Route("/api/my/playlists/import", r_my_playlist_import, methods=["POST"]),
+        Route("/api/my/playlists/{pid}", r_my_playlist, methods=["GET", "PUT", "DELETE"]),
         Route("/api/taste", r_taste, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
@@ -523,14 +790,14 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/cover", r_cover, methods=get),
         *mcp_app.routes,
     ]
-    import yt_dlp
-    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={
+    app = Starlette(routes=routes, lifespan=lifespan,
+                    middleware=[Middleware(_YtDlpErrorMiddleware)],
+                    exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
-        requests.RequestException: _upstream, yt_dlp.utils.DownloadError: _upstream,
-        yt_dlp.utils.ExtractorError: _upstream})
-    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
-    return Auth(app, toks)
+        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        requests.RequestException: _upstream})
+    app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
+    return Auth(_SelectiveGZip(app), toks)
 
 
 def _quiet(fn):

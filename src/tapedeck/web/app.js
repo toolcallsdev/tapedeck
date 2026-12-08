@@ -809,6 +809,9 @@ async function vSystem() {
     } }, icon("arrow-clockwise"), "Check YouTube");
     view.replaceChildren(page("System", check, h("button", { class: "btn", onclick: signOut }, "Sign out")),
       h("div", { class: "panel" }, h("h2", { text: "Status" }), h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono", text: v ?? "" })]))),
+      h("div", { class: "panel" }, h("h2", {}, icon("wifi-high"), " Listen anywhere"),
+        h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
+        h("a", { class: "btn", href: "#/anywhere" }, "How it works")),
       h("div", { class: "panel" }, h("h2", {}, icon("arrow-circle-down"), " Bring your library"),
         h("p", { text: "Move your playlists, liked songs and followed artists from Spotify, Apple Music or YouTube Music." }),
         h("a", { class: "btn", href: "#/import" }, "Bring your library")),
@@ -816,6 +819,37 @@ async function vSystem() {
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Print the token on the server with the command below; never give an agent the owner token." }),
         h("pre", { class: "mono", text: `tapedeck token --show agent\n\nclaude mcp add --transport http tapedeck ${mcp} \\\n  --header "Authorization: Bearer <agent token>"` })));
   } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
+}
+
+// ---------- Listen anywhere (help) ----------
+// The Mac app does the setup (Tapedeck menu › Listen Anywhere…); this page explains it to the phone in hand.
+// A *.ts.net address means the page came through Tailscale Serve, which works away from home.
+function anywhereParts() {
+  const viaTs = location.hostname.endsWith(".ts.net");
+  const status = viaTs
+    ? h("p", { class: "aw-ok" }, icon("check-circle"), " You're connected through Tailscale. This address works anywhere your phone has internet.")
+    : h("p", { class: "aw-home" }, icon("wifi-high"), " You're on your home network. This address only works at home.");
+  const steps = (items) => h("ol", { class: "aw-steps" }, items.map((t) => h("li", { text: t })));
+  return [
+    status,
+    h("p", { text: "Tapedeck runs on your own Mac, not on our servers. That's why there are no ads and no Tapedeck account. To play it away from home (at work, in the car, on cellular), your phone needs a private line to that Mac. An app called Tailscale makes that line. You sign in to Tailscale, not to us." }),
+    h("h3", { text: "On your Mac" }),
+    steps(["Open Tapedeck.", "In the menu bar, choose Tapedeck › Listen Anywhere…", "Follow the steps. It shows a code for your phone at the end."]),
+    h("h3", { text: "On your phone" }),
+    h("ol", { class: "aw-steps" },
+      h("li", {}, "Install Tailscale from the ", h("a", { href: "https://apps.apple.com/us/app/tailscale/id1470499037", target: "_blank", rel: "noopener", text: "App Store" }),
+        " or ", h("a", { href: "https://play.google.com/store/apps/details?id=com.tailscale.ipn", target: "_blank", rel: "noopener", text: "Google Play" }), "."),
+      ["Sign in with the same account as on your Mac.", "Scan the code the Mac shows, or open the https:// address it gives you.", "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
+    h("h3", { text: "If it stops working" }),
+    h("p", { text: "Your Mac has to be on and awake, and Tailscale has to be on, both on the Mac and on your phone. On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." }),
+  ];
+}
+function vAnywhere() {
+  view.replaceChildren(page("Listen anywhere"), h("div", { class: "panel aw" }, ...anywhereParts()));
+}
+function pAnywhere() {
+  view.classList.add("p-pg");
+  view.replaceChildren(pNav("#/system"), pTitle("Listen anywhere"), h("div", { class: "p-box pad aw" }, ...anywhereParts()));
 }
 
 // ---------- Bring your library: a Spotify, Apple Music or YouTube Music account export ----------
@@ -1884,6 +1918,9 @@ async function pSystem() {
         kv("YouTube audio", yt.youtube == null ? "not checked yet" : h("span", { class: `p-chip${yt.youtube ? "" : " bad"}`, title: yt.detail || "", text: yt.youtube ? "Reachable" : "Blocked" })),
         kv("Downloads", st.downloads), kv("Queue", st.queue), kv("Navidrome rescans", st.navidrome ? "on" : "off"),
         kv("Feed age", st.feed_age == null ? "not built yet" : `${Math.round(st.feed_age / 60)} min`)),
+      h("div", { class: "p-box pad" }, h("h4", {}, icon("wifi-high"), "Listen anywhere"),
+        h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
+        h("a", { class: "p-btn", href: "#/anywhere" }, icon("caret-right"), "How it works")),
       h("a", { class: "p-box pad imp-row", href: "#/import" }, h("h4", {}, icon("arrow-circle-down"), "Bring your library"),
         h("p", { text: "Move your playlists, liked songs and artists from Spotify, Apple Music or YouTube Music." })),
       h("div", { class: "p-box pad" }, h("h4", {}, icon("robot"), "Connect an agent"),
@@ -1920,7 +1957,7 @@ window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);
 
 // Phone router: returns false for a page that still uses the desktop view.
-const LIBRARY_TAB = ["library", "activity", "privacy", "system", "import"];
+const LIBRARY_TAB = ["library", "activity", "privacy", "system", "import", "anywhere"];
 function pRoute(name, id) {
   const tab = LIBRARY_TAB.includes(name) ? "library" : "discover";
   document.querySelectorAll("[data-tab]").forEach((a) => {
@@ -1938,7 +1975,7 @@ function pRoute(name, id) {
     discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); },
     library: () => (sub[id] || pLibrary)(),
     album: () => pDetail("album", id), artist: () => pDetail("artist", id), playlist: () => pDetail("playlist", id),
-    activity: pActivity, privacy: pPrivacy, system: pSystem, import: pImport,
+    activity: pActivity, privacy: pPrivacy, system: pSystem, import: pImport, anywhere: pAnywhere,
   };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;
@@ -1956,7 +1993,7 @@ function route() {
   clearTimeout(importTimer);
   if (PHONE() && pRoute(name, id)) return;
   ({
-    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, import: vImport,
+    discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, import: vImport, anywhere: vAnywhere,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id),
   }[name] || vDiscover)();
 }

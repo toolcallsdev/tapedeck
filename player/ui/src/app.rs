@@ -1389,7 +1389,7 @@ impl App {
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
-                self.want_discover_covers(true)
+                Task::batch([self.want_discover_covers(true), self.onboarding_feed_landed()])
             }
             Message::FeedLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.feed = Load::Failed(e)),
             Message::SearchInput(q) => {

@@ -437,10 +437,25 @@ impl App {
             }
             Step::Done => {
                 let load = if matches!(self.feed, Load::Idle | Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
-                let first: Vec<Track> = self.feed().and_then(|f| f.shelves.first()).map(|s| s.items.clone()).unwrap_or_default();
-                Task::batch([load, self.want_covers(first.iter().take(th::DONE_COVERS), PX_SHELF, true)])
+                Task::batch([load, self.onboarding_feed_landed()])
             }
             Step::Account | Step::Playlists => Task::none(),
+        }
+    }
+
+    /// The feed landed while the onboarding shows: the welcome wall and the Done shelf draw from it, at their size.
+    pub(crate) fn onboarding_feed_landed(&mut self) -> Task<Message> {
+        match self.onboarding_step() {
+            Some(Step::Welcome) => self.want_wall_covers(),
+            Some(Step::Done) => {
+                let first: Vec<Track> = self
+                    .feed()
+                    .and_then(|f| f.shelves.iter().find(|s| s.items.iter().any(|t| t.cover.is_some())))
+                    .map(|s| s.items.iter().filter(|t| t.cover.is_some()).take(th::DONE_COVERS).cloned().collect())
+                    .unwrap_or_default();
+                self.want_covers(first.iter(), PX_SHELF, true)
+            }
+            _ => Task::none(),
         }
     }
 

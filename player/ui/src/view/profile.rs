@@ -118,7 +118,7 @@ impl App {
         if artists.is_empty() {
             return empty(icon::MUSIC_NOTES, "No plays this month yet", "Artists you play most show here.", None);
         }
-        let n = fit(width, th::PROFILE_ARTIST, th::S12, artists.len());
+        let n = fit(width, th::PROFILE_ARTIST, th::S8, artists.len());
         let cards = artists.iter().take(n).map(|a| {
             let t = Track { title: a.name.clone(), cover: a.cover.clone(), ..Default::default() };
             let card = column![
@@ -141,7 +141,7 @@ impl App {
         if lists.is_empty() {
             return empty(icon::LIST_CHECKS, "No playlists yet", "Paste a playlist link in ⌘K, or import one from the welcome tour.", None);
         }
-        let n = fit(width, th::PROFILE_PLAYLIST, th::S12, lists.len());
+        let n = fit(width, th::PROFILE_PLAYLIST, th::S8, lists.len());
         let cards = lists.iter().take(n).map(|p| -> El<'a> {
             column![
                 self.mosaic(&p.covers, th::PROFILE_PLAYLIST),
@@ -194,7 +194,7 @@ impl App {
             r = r
                 .push(self.cover_of(&s.track, PX_SMALL, th::COVER_ROW, th::R_COVER_SM))
                 .push(column![w::one(s.track.title.as_str(), th::TITLE, th::TEXT), w::one(s.track.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::Fill))
-                .push(container(w::t(right, th::SECONDARY, th::TEXT_2)).align_right(th::PROFILE_PLAYS_W));
+                .push(container(w::one(right, th::SECONDARY, th::TEXT_2).shrink()).align_right(if ranked { th::PROFILE_PLAYS_W } else { th::UNDO_COL }));
             button(container(r).center_y(th::ROW))
                 .padding([0.0, th::S8])
                 .width(Length::Fill)

@@ -206,9 +206,17 @@ async def r_my_import(request):
     d._owner_only("library imports")  # before reading a large body
     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if ctype == "application/json":
-        if int(request.headers.get("content-length") or 0) > IMPORT_FILES_MAX:
-            raise ValueError("Those files are too large to be a music library")
-        data = await body(request)
+        raw = bytearray()
+        async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
+            raw += chunk
+            if len(raw) > IMPORT_FILES_MAX:
+                raise ValueError("Those files are too large to be a music library")
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ValueError("body must be JSON") from e
+        if not isinstance(data, dict):
+            raise ValueError("body must be a JSON object")
         files = data.get("files")
         if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
             raise ValueError('files must be {"path": "text"}')

@@ -269,3 +269,48 @@ def test_followed_artists_give_mixes_with_no_listening(deck_env, tmp_path):
     assert not feed["cold_start"]
     assert [sh["title"] for sh in feed["shelves"] if sh["id"].startswith("mix-")] == ["Fleetwood Mac Mix"]
     assert s.top_artists()[0]["name"] == "Fleetwood Mac"
+
+
+# ---- limits: a hostile or broken upload can't fill memory ---------------------------------------------------------
+def test_one_file_over_the_cap_is_refused(tmp_path, monkeypatch):
+    import zipfile
+    monkeypatch.setattr(exports, "MAX_FILE", 1000)
+    with zipfile.ZipFile(tmp_path / "big.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Spotify Account Data/YourLibrary.json", b"{" + b" " * 50_000 + b"}")
+    with pytest.raises(ValueError, match="too large"):
+        exports.read(exports.Export.from_path(tmp_path / "big.zip"))
+
+
+def test_many_files_under_the_cap_still_stop_at_the_total_budget(monkeypatch):
+    monkeypatch.setattr(exports, "MAX_TOTAL", 10_000)
+    files = {f"Spotify Account Data/Playlist{i}.json": b'{"playlists": []}' + b" " * 4000 for i in range(1, 6)}
+    with pytest.raises(ValueError, match="too large"):
+        exports.read(exports.Export.from_files(files))
+
+
+def test_zips_nested_deeper_than_apple_uses_are_not_opened(tmp_path):
+    import io
+    import zipfile
+
+    def wrap(name, data):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(name, data)
+        return buf.getvalue()
+    inner = wrap("Spotify Account Data/YourLibrary.json", b'{"artists": [{"name": "Deep"}]}')
+    (tmp_path / "deep.zip").write_bytes(wrap("a.zip", wrap("b.zip", wrap("c.zip", inner))))
+    assert exports.Export.from_path(tmp_path / "deep.zip").names() == []
+    (tmp_path / "ok.zip").write_bytes(wrap("a.zip", wrap("b.zip", inner)))
+    assert exports.Export.from_path(tmp_path / "ok.zip").names() == ["a.zip/b.zip/Spotify Account Data/YourLibrary.json"]
+
+
+def test_a_json_upload_is_capped_by_what_arrives_not_by_content_length(client, monkeypatch):
+    from tapedeck import server
+    monkeypatch.setattr(server, "IMPORT_FILES_MAX", 100)
+
+    def chunks():  # no Content-Length header: sent chunked
+        yield b'{"files": {"a.json": "'
+        yield b"x" * 500
+        yield b'"}}'
+    r = client.post("/api/my/import", content=chunks(), headers={**H, "Content-Type": "application/json"})
+    assert r.status_code == 400 and "too large" in r.json()["error"]

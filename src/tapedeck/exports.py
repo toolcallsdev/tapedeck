@@ -19,7 +19,10 @@ from xml.parsers.expat import ExpatError
 
 from .models import Track
 
-MAX_FILE = 300 * 1024 * 1024    # one file inside an export; a library file is a few MB even for 20,000 songs
+MAX_FILE = 100 * 1024 * 1024    # one file inside an export; a library file is tens of MB even for 20,000 songs
+MAX_TOTAL = 512 * 1024 * 1024   # everything read from one export, so a zip bomb can't fill memory
+MAX_ENTRIES = 200_000           # files listed across the export and the zips inside it
+MAX_DEPTH = 2                   # zips inside zips: Apple's export goes outer → Apple_Media_Services → Tracks.json.zip
 READ_SUFFIXES = (".json", ".csv", ".xml", ".txt")
 
 
@@ -43,6 +46,7 @@ class Export:
 
     def __init__(self, files: dict[str, Callable[[], bytes]]):
         self.files = files
+        self.total = 0
 
     @classmethod
     def from_files(cls, files: dict[str, bytes]) -> "Export":
@@ -56,21 +60,27 @@ class Export:
             for f in sorted(path.rglob("*")):
                 rel = f.relative_to(path).as_posix()
                 if f.is_file() and f.suffix.lower() == ".zip":
-                    out.update(_zip_files(zipfile.ZipFile(f), rel + "/"))
+                    out.update(_zip_files(zipfile.ZipFile(f), rel + "/", 0))
                 elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
-                    out[rel] = (lambda f=f: _read_capped(f.open("rb"), f.stat().st_size))
+                    out[rel] = (lambda f=f: _read_capped(f.open("rb")))
+                if len(out) > MAX_ENTRIES:
+                    raise ValueError("That folder has too many files to be a music export")
             return cls(out)
         if zipfile.is_zipfile(path):
-            return cls(_zip_files(zipfile.ZipFile(path)))
+            return cls(_zip_files(zipfile.ZipFile(path), "", 0))
         if path.suffix.lower() in READ_SUFFIXES:  # a single Library.xml or playlist file
-            return cls({path.name: lambda: _read_capped(path.open("rb"), path.stat().st_size)})
+            return cls({path.name: lambda: _read_capped(path.open("rb"))})
         raise ValueError("Choose the zip file or folder your music service sent you")
 
     def names(self) -> list[str]:
         return list(self.files)
 
     def read(self, name: str) -> bytes:
-        return self.files[name]()
+        data = self.files[name]()
+        self.total += len(data)
+        if self.total > MAX_TOTAL:
+            raise ValueError("That export is too large to be a music library")
+        return data
 
     def text(self, name: str) -> str:
         raw = self.read(name)
@@ -99,27 +109,35 @@ def _clean(p: str) -> str:
     return "/".join(parts)
 
 
-def _read_capped(f, size: int) -> bytes:
+def _read_capped(f) -> bytes:
+    """Read at most MAX_FILE bytes. A zip entry's declared size can lie, so the cap is on what is actually read."""
     with f:
-        if size > MAX_FILE:
-            raise ValueError("A file in that export is too large to be a music library")
-        return f.read()
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise ValueError("A file in that export is too large to be a music library")
+    return data
 
 
-def _zip_files(z: zipfile.ZipFile, prefix: str = "") -> dict[str, Callable[[], bytes]]:
+def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, seen: list[int] | None = None) -> dict[str, Callable[[], bytes]]:
+    seen = seen if seen is not None else [0]
     out: dict[str, Callable[[], bytes]] = {}
     for info in z.infolist():
+        seen[0] += 1
+        if seen[0] > MAX_ENTRIES:
+            raise ValueError("That zip has too many files to be a music export")
         if info.is_dir():
             continue
         name = _clean(prefix + info.filename)
         low = name.lower()
         if low.endswith(".zip"):  # Apple's export is a zip of zips
+            if depth >= MAX_DEPTH:
+                continue
             try:
-                out.update(_zip_files(zipfile.ZipFile(z.open(info)), name + "/"))
+                out.update(_zip_files(zipfile.ZipFile(z.open(info)), name + "/", depth + 1, seen))
             except zipfile.BadZipFile:
                 continue
         elif low.endswith(READ_SUFFIXES) and not PurePosixPath(name).name.startswith("._"):
-            out[name] = (lambda info=info: _read_capped(z.open(info), info.file_size))
+            out[name] = (lambda info=info: _read_capped(z.open(info)))
     return out
 
 

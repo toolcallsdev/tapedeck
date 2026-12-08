@@ -17,6 +17,9 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
+    /// A 400 with the server's own words (`{"error": ...}`), e.g. a link it can't read.
+    #[error("{0}")]
+    Rejected(String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -31,6 +34,20 @@ pub fn permission_body(p: Permission, on: bool) -> serde_json::Value {
     m.insert(p.key().to_owned(), serde_json::Value::Bool(on));
     serde_json::Value::Object(m)
 }
+
+/// What a 400 said: the body's `error` text, or the status when there is none.
+pub fn rejected(body: Option<&serde_json::Value>) -> Error {
+    let msg = body.and_then(|v| v["error"].as_str()).filter(|s| !s.is_empty()).unwrap_or("server said 400");
+    Error::Rejected(msg.to_owned())
+}
+
+/// `POST /api/playlists/{pid}/items` body: the song, at the end of the list.
+pub fn playlist_item_body(track: &Track) -> serde_json::Value {
+    json!({ "track": track, "slot": PLAYLIST_END })
+}
+
+/// A slot past any real one: the server sorts by slot, so the song lands last.
+pub const PLAYLIST_END: f64 = 1e9;
 
 /// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
 #[derive(Clone)]
@@ -114,6 +131,10 @@ impl Client {
         match resp.status().as_u16() {
             // The server answered; a body that doesn't parse is not "unreachable".
             200..=299 => resp.json().await.map_err(|e| Error::Decode(e.without_url().to_string())),
+            400 => {
+                let body: Option<serde_json::Value> = resp.json().await.ok();
+                Err(rejected(body.as_ref()))
+            }
             401 => Err(Error::Unauthorized),
             404 => Err(Error::NotFound),
             s => Err(Error::Status(s)),
@@ -308,5 +329,41 @@ impl Client {
 
     pub async fn remove_private_rule(&self, id: i64) -> Result<serde_json::Value, Error> {
         self.delete(&format!("api/private/{id}")).await
+    }
+
+    // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
+
+    pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
+        self.get("api/my/playlists", &[]).await
+    }
+
+    pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
+        self.get(&format!("api/my/playlists/{id}"), &[]).await
+    }
+
+    pub async fn create_playlist(&self, name: &str) -> Result<NewPlaylist, Error> {
+        self.send_json(reqwest::Method::POST, "api/my/playlists", json!({ "name": name })).await
+    }
+
+    pub async fn rename_playlist(&self, id: &str, name: &str) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::PUT, &format!("api/my/playlists/{id}"), json!({ "name": name })).await
+    }
+
+    pub async fn delete_playlist(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/my/playlists/{id}")).await
+    }
+
+    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link it can't read is `Rejected`.
+    pub async fn import_playlist(&self, link: &str) -> Result<ImportStarted, Error> {
+        self.send_json(reqwest::Method::POST, "api/my/playlists/import", json!({ "link": link })).await
+    }
+
+    /// Append a song to the end of playlist `pid`.
+    pub async fn add_to_playlist(&self, pid: &str, track: &Track) -> Result<NewItem, Error> {
+        self.send_json(reqwest::Method::POST, &format!("api/playlists/{pid}/items"), playlist_item_body(track)).await
+    }
+
+    pub async fn remove_from_playlist(&self, pid: &str, item: i64) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/playlists/{pid}/items/{item}")).await
     }
 }

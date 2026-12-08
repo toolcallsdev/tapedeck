@@ -12,6 +12,7 @@ mod now_playing;
 mod palette;
 mod activity;
 mod parts;
+mod playlists;
 mod queue;
 mod search;
 mod settings;
@@ -119,6 +120,7 @@ impl App {
             Route::Search => self.search_view(),
             Route::Album(_) => self.album_view(),
             Route::Playlist(_) => self.playlist_view(),
+            Route::MyPlaylist(_) => self.my_playlist_view(),
             Route::Artist(_) => self.artist_view(),
             Route::Library => self.library_view(),
             Route::Likes => self.likes_view(),
@@ -281,7 +283,11 @@ impl App {
         let up = column![head, column(rows)]
             .padding(Padding { top: th::S14, right: th::S12, bottom: 0.0, left: th::S12 })
             .height(Length::Fill);
-        container(column![top, container(up).clip(true).height(Length::Fill)])
+        let mut col = column![top, container(up).clip(true).height(Length::Fill)];
+        if let Some(lists) = self.column_playlists() {
+            col = col.push(lists);
+        }
+        container(col)
             .width(th::COLUMN_W)
             .height(Length::Fill)
             .into()

@@ -1,0 +1,20 @@
+[
+ {
+  "id": "td-4b79512a8850",
+  "name": "Today’s Hits",
+  "source": "apple",
+  "state": "importing",
+  "created": 1796701931.63518,
+  "updated": 1796701936.311507,
+  "count": 20
+ },
+ {
+  "id": "td-31baa18e9403",
+  "name": "Today’s Top Hits",
+  "source": "spotify",
+  "state": "ready",
+  "created": 1796701917.6129851,
+  "updated": 1796701935.167754,
+  "count": 50
+ }
+]

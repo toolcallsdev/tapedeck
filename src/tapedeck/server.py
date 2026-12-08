@@ -159,6 +159,57 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
 
 
 OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
+LOOPBACK = ("127.0.0.1", "::1")
+
+# The last request that reached us through Tailscale (Serve or Funnel), for the Mac app's "your phone is
+# connected" moment. In memory only: it answers "has a phone got through since the server started?".
+_remote: dict | None = None
+
+
+def forget_remote() -> None:
+    global _remote
+    _remote = None
+
+
+def _device(ua: str) -> str:
+    ua = ua.lower()
+    for key, name in (("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android phone")):
+        if key in ua:
+            return name
+    return "computer"
+
+
+def _note_remote(scope) -> None:
+    """Tailscale Serve proxies to 127.0.0.1 and adds Tailscale-User-Login for tailnet visitors
+    (https://tailscale.com/kb/1312/serve, "Identity headers"; it strips copies a client sends) or
+    Tailscale-Funnel-Request for internet ones (ipn/ipnlocal/serve.go). Anyone else talking to us directly
+    isn't loopback, so a LAN client can't fake a visit. Called only for signed-in /api/ requests."""
+    global _remote
+    client = scope.get("client") or ("", 0)
+    if client[0] not in LOOPBACK or scope["path"] == "/api/health":
+        return
+    hd = Headers(scope=scope)
+    via = "tailnet" if hd.get("tailscale-user-login") else "internet" if hd.get("tailscale-funnel-request") else None
+    if via:
+        _remote = {"at": time.time(), "via": via, "device": _device(hd.get("user-agent", ""))}
+
+
+def client_ip(request: Request) -> str:
+    """The real client: behind Tailscale Serve/Funnel every request comes from loopback, and Serve sets
+    X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback."""
+    peer = request.client.host if request.client else "?"
+    hd = request.headers
+    # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
+    # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
+    via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
+    fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
+    if not (peer in LOOPBACK and via_tailscale and fwd):
+        return peer
+    # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
+    with contextlib.suppress(ValueError):
+        if ipaddress.ip_address(fwd).version == 6:
+            return str(ipaddress.ip_network(f"{fwd}/64", strict=False))
+    return fwd
 
 
 class Auth:
@@ -179,6 +230,8 @@ class Auth:
                 state = scope.setdefault("state", {})
                 state["scope"] = "agent" if path.startswith("/mcp") else w[0]
                 state["account"] = OWNER if path.startswith("/mcp") else w[1]
+                if path.startswith("/api/"):
+                    _note_remote(scope)  # signed in: a scanner on a public address doesn't count as your phone
         await self.app(scope, receive, send)
 
 
@@ -446,20 +499,27 @@ def r_whoami(request):
 
 # Wrong passwords: 8 per client address per 10 minutes, then 429 until the window passes.
 LOGIN_WINDOW, LOGIN_MAX_FAILS = 600.0, 8
-_login_fails: dict[str, list[float]] = {}
+_login_fails: "OrderedDict[str, list[float]]" = OrderedDict()  # least recently used first
 _login_lock = threading.Lock()
+
+
+LOGIN_TABLE_MAX = 10_000
 
 
 def _recent_fails(ip: str, now: float) -> list[float]:
     fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
     _login_fails[ip] = fails
+    _login_fails.move_to_end(ip)
+    # A hard bound at O(1) per request (Funnel puts us on the internet): drop the least recently seen addresses.
+    while len(_login_fails) > LOGIN_TABLE_MAX:
+        _login_fails.popitem(last=False)
     return fails
 
 
 async def r_login(request):
     """Username + password -> a session token for this device. 401 on a wrong pair, 429 when rate-limited."""
     data = await body(request)
-    ip = request.client.host if request.client else "?"
+    ip = client_ip(request)
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
         return JSONResponse({"error": "username and password are required"}, 400)
@@ -480,6 +540,14 @@ async def r_login(request):
     return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
 
 
+def r_remote(request):
+    """The last visit through Tailscale, for the Mac app's Listen Anywhere screen. Owner only."""
+    # Person accounts also get the "owner" scope; this is the Mac owner's view only.
+    if request.state.scope != "owner" or request.state.account != OWNER:
+        raise PermissionError("owner only")
+    return ok({"last": _remote})
+
+
 # First run: a fresh Docker install has no owner login and no shell, so the first browser to open it picks one
 # (Navidrome does the same). Only a server started with TAPEDECK_SETUP=open offers this, only until the owner has a
 # login, and only to a browser on the home network or tailnet, so a port opened to the internet can't be claimed.
@@ -488,6 +556,10 @@ _TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (carrier-grade NAT
 
 
 def _from_home_network(request: Request) -> bool:
+    # Tailscale Funnel delivers internet visitors from 127.0.0.1, marked with this header (ipn/ipnlocal/serve.go):
+    # they are not on the home network, whatever their address looks like.
+    if request.headers.get("tailscale-funnel-request"):
+        return False
     try:
         ip = ipaddress.ip_address(request.client.host if request.client else "")
     except ValueError:
@@ -834,6 +906,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/logout", r_logout, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
+        Route("/api/remote", r_remote, methods=get),
         Route("/api/search", r_search, methods=get),
         Route("/api/album/{id}", r_album, methods=get),
         Route("/api/lyrics/{id}", r_lyrics, methods=get),

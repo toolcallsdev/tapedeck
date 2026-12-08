@@ -111,7 +111,7 @@ TD_REV=c27c9069275badf913ff23a00a459c40d4ca0b26   # public main: locks yt-dlp 20
 TD_TGZ="tapedeck-$TD_REV.tar.gz"
 TD_TGZ_SHA256="62ad9f60f873c16f2faf5d6eccbc9f31f8fce68d64ed7014ebef0b5cf06167b1"
 mkdir -p "$OUT/src" "$OUT/wheels"
-[ -f "$ROOT/dl/$TD_TGZ" ] || aria2c -x16 -s16 --enable-rpc=false -d "$ROOT/dl" -o "$TD_TGZ" "https://github.com/codeclawd/tapedeck/archive/$TD_REV.tar.gz"
+[ -f "$ROOT/dl/$TD_TGZ" ] || aria2c -x16 -s16 --enable-rpc=false -d "$ROOT/dl" -o "$TD_TGZ" "https://github.com/toolcallsdev/tapedeck/archive/$TD_REV.tar.gz"
 echo "$TD_TGZ_SHA256  $ROOT/dl/$TD_TGZ" | shasum -a 256 -c -
 tar -xzf "$ROOT/dl/$TD_TGZ" -C "$OUT/src"
 SRC="$OUT/src/tapedeck-$TD_REV"

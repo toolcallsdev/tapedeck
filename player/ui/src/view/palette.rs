@@ -174,10 +174,10 @@ impl App {
             .align_y(iced::Center)
             .into(),
             PItem::Link => {
-                let Some(l) = &self.palette.link else { return Space::new().into() };
+                let (Some(l), Some(title)) = (&self.palette.link, palette::link_title(self)) else { return Space::new().into() };
                 row![
                     glyph_box(l.glyph()),
-                    w::one(format!("Open {}", l.label().to_lowercase()), th::TITLE, th::fade(th::TEXT, a)).shrink(),
+                    w::one(title, th::TITLE, th::fade(th::TEXT, a)).shrink(),
                     w::one(l.id(), th::NUM, c2),
                 ]
                 .spacing(th::PANE_ROW_GAP)
@@ -193,14 +193,33 @@ impl App {
             .align_y(iced::Center)
             .into(),
             PItem::Import => row![
-                glyph_box(icon::SPOTIFY),
-                w::one("Paste a Spotify link", th::TITLE, th::fade(th::TEXT, a)).shrink(),
-                w::one("Playlist, album or track", th::BODY, c2),
+                glyph_box(icon::LINK),
+                w::one("Paste a playlist link", th::TITLE, th::fade(th::TEXT, a)).shrink(),
+                w::one("Spotify, Apple Music, YouTube Music", th::BODY, c2),
                 w::keys_on(&[Cap::Cmd, Cap::K("V")], th::fade(th::KEYCAP, a), c2),
             ]
             .spacing(th::PANE_ROW_GAP)
             .align_y(iced::Center)
             .into(),
+            PItem::AppleLink => row![
+                glyph_box(icon::PLAYLIST),
+                w::one("Apple Music link", th::TITLE, th::fade(th::TEXT, a)).shrink(),
+                w::one("Import it as a playlist", th::BODY, c2),
+            ]
+            .spacing(th::PANE_ROW_GAP)
+            .align_y(iced::Center)
+            .into(),
+            PItem::MyList(k) => {
+                let Some(p) = self.my_playlists.ready().and_then(|l| l.get(k)) else { return Space::new().into() };
+                row![
+                    glyph_box(icon::PLAYLIST),
+                    w::one(p.name.as_str(), th::TITLE, th::fade(th::TEXT, a)).shrink().max_width(th::PANE_TITLE_MAX),
+                    w::one(format!("{} song{}", p.count, if p.count == 1 { "" } else { "s" }), th::BODY, c2),
+                ]
+                .spacing(th::PANE_ROW_GAP)
+                .align_y(iced::Center)
+                .into()
+            }
             PItem::SpotifyList => {
                 let (name, sub) = match &self.palette.spotify {
                     Some((_, Load::Ready(s))) => (
@@ -277,11 +296,26 @@ impl App {
                 "Songs, albums and artists on one page".to_owned(),
             ),
             PItem::Import => (
-                big_glyph(icon::SPOTIFY),
-                "Import from Spotify".to_owned(),
-                "Paste a playlist, album or track link".to_owned(),
-                "Its songs download to your library".to_owned(),
+                big_glyph(icon::LINK),
+                "Import a playlist".to_owned(),
+                "Paste a Spotify, Apple Music or YouTube Music link".to_owned(),
+                "It becomes a playlist here".to_owned(),
             ),
+            PItem::AppleLink => (
+                big_glyph(icon::PLAYLIST),
+                "Apple Music link".to_owned(),
+                "Its songs are matched to YouTube Music".to_owned(),
+                "and become a playlist here".to_owned(),
+            ),
+            PItem::MyList(k) => match self.my_playlists.ready().and_then(|l| l.get(k)) {
+                Some(p) => (
+                    big_glyph(icon::PLAYLIST),
+                    p.name.clone(),
+                    format!("{} song{}", p.count, if p.count == 1 { "" } else { "s" }),
+                    crate::app::source_label(p.source.as_deref()).to_owned(),
+                ),
+                None => return Space::new().into(),
+            },
             PItem::SpotifyList | PItem::SpotifyTrack(_) => match &self.palette.spotify {
                 Some((_, Load::Ready(s))) => (
                     big_glyph(icon::SPOTIFY),

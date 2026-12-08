@@ -3,10 +3,11 @@
 
 pub mod audio;
 pub mod client;
+pub mod export;
 pub mod queue;
 pub mod types;
 
 pub use audio::AudioBackend;
-pub use client::{Client, Error, permission_body};
+pub use client::{Client, Error, PLAYLIST_END, permission_body, playlist_item_body, rejected};
 pub use queue::{Effect, Queue};
 pub use types::*;

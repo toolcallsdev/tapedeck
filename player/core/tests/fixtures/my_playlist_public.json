@@ -1,0 +1,81 @@
+{
+ "id": "td-31baa18e9403",
+ "name": "Today’s Top Hits",
+ "source": "spotify",
+ "source_url": "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+ "state": "ready",
+ "missed": [],
+ "created": 1796701917.6129851,
+ "updated": 1796701935.167754,
+ "items": [
+  {
+   "id": 1,
+   "slot": 1.0,
+   "added": 1796701920.488055,
+   "track": {
+    "title": "DtMF",
+    "artists": [
+     "Bad Bunny"
+    ],
+    "duration": 238,
+    "album": "DeBÍ TiRAR MáS FOToS",
+    "video_id": "TiebZllW8As",
+    "album_id": "MPREb_tZC7e1H5mfm",
+    "spotify_id": "3sK8wGT43QFpWrvNQsrQya",
+    "kind": "song",
+    "cover": "https://yt3.googleusercontent.com/yBcpSTWxVqyJr7enMy7HFv14Yb8p1jI5AS5o49Cvbeyc6zjvCvdLn_0_iAxz50MqxLx6hQDngWBeaC26=w544-h544-l90-rj",
+    "artist_id": "UCiY3z8HAGD6BlSNKVn2kSvQ",
+    "playlist_id": null,
+    "owned": false,
+    "liked": false
+   }
+  },
+  {
+   "id": 2,
+   "slot": 2.0,
+   "added": 1796701920.488055,
+   "track": {
+    "title": "Flower In A Hurricane [From GTAVI: Original Score] (feat. King Gizzard & the Lizard Wizard)",
+    "artists": [
+     "Justice",
+     "Tame Impala",
+     "SZA",
+     "Grand Theft Auto VI"
+    ],
+    "duration": 225,
+    "album": "Flower In A Hurricane (feat. Tame Impala, SZA, King Gizzard & the Lizard Wizard) [From GTAVI: Original Score]",
+    "video_id": "JWxoRY7AFSw",
+    "album_id": "MPREb_AoD8dkgVD8o",
+    "spotify_id": "4HCOHRCSQelz2GPX8iTamO",
+    "kind": "song",
+    "cover": "https://yt3.googleusercontent.com/9U8oOKXg5Q9nsqScuWMyqITQc5VxtHkG8ZbVRWZgpjFuBEcmkn2AvohK-SQWRGuLr3Fa2esEIU79RgOK=w544-h544-l90-rj",
+    "artist_id": "UCcJLC91v0A0iD-CMUWdZkig",
+    "playlist_id": null,
+    "owned": false,
+    "liked": false
+   }
+  },
+  {
+   "id": 3,
+   "slot": 3.0,
+   "added": 1796701920.488055,
+   "track": {
+    "title": "Housewife",
+    "artists": [
+     "Tate McRae"
+    ],
+    "duration": 209,
+    "album": "Housewife",
+    "video_id": "FXk4oLgkKL0",
+    "album_id": "MPREb_gDMKqwwGeaI",
+    "spotify_id": "2sFepQNyl1WjpROruP8bJ0",
+    "kind": "song",
+    "cover": "https://yt3.googleusercontent.com/lrCR7qsG1QldUGomffApTA7U1IY_wG0OCuyxz0WRMzKCPNZJ8gqqJ7PfubJnY4DQJBBNzyADKaDbdZOM=w544-h544-l90-rj",
+    "artist_id": "UCz86IA7ooUetFnUGa_YlsVw",
+    "playlist_id": null,
+    "owned": false,
+    "liked": false
+   }
+  }
+ ]
+}

@@ -377,6 +377,8 @@ pub const BADGE_H: f32 = 18.0;
 pub const BADGE_PAD: f32 = 5.0;
 /// Activity: how often the list reloads while a job is queued or running.
 pub const JOBS_POLL_MS: u64 = 2000;
+/// How often the Import page asks for progress while an import runs.
+pub const IMPORT_POLL_MS: u64 = 1500;
 /// Offline: seconds between checks of `/api/health`.
 pub const OFFLINE_RETRY_S: u64 = 5;
 /// Error toast: left and right padding, gap between its parts.
@@ -416,6 +418,35 @@ pub const SKEL_CARD_1: f32 = 120.0;
 pub const SKEL_CARD_2: f32 = 90.0;
 /// Rows a skeleton list draws while a page loads.
 pub const SKEL_ROWS: usize = 6;
+
+// Playlists: the sidebar section in the Now Playing column, and the lines under a playlist's hero.
+/// Sidebar playlist row, and the section's label line (its small New and Import buttons, and 2 under it).
+pub const SIDE_ROW: f32 = 34.0;
+pub const SIDE_HEAD: f32 = BUTTON_SM_H + S2;
+/// Height of the column above "Up next": brand, cover, title lines, seek, times, transport, as laid out.
+pub const COLUMN_TOP: f32 = S14
+    + ICON_BUTTON
+    + S12
+    + COLUMN_COVER
+    + S18
+    + COLUMN_TITLE.line
+    + LINE_GAP
+    + BODY.line
+    + S12
+    + SEEK_HIT
+    + S4
+    + NUM.line
+    + S2
+    + PLAY_COLUMN;
+/// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
+pub const NOTE_H: f32 = 28.0;
+pub const NOTE_LINE: f32 = 20.0;
+/// Playlists the "Add to playlist" menu lists before "New playlist".
+pub const ADD_MENU_ROWS: usize = 8;
+/// How often a playlist reloads while its import runs.
+pub const PLAYLIST_POLL_MS: u64 = 1500;
+/// Longest wait between polls after failed ones (they back off 3 s, 6, 12, 24, then this).
+pub const PLAYLIST_POLL_MAX_MS: u64 = 30_000;
 
 // Icon glyph sizes (Phosphor), by role.
 /// Icon buttons (`.ib`).
@@ -678,6 +709,9 @@ pub mod icon {
     pub const SHIELD_CHECK: char = '\u{e40c}';
     pub const CLOCK_BACK: char = '\u{e1a0}';
     pub const UNDO: char = '\u{e038}';
+    pub const PLAYLIST: char = '\u{e6aa}';
+    pub const SHUFFLE: char = '\u{e422}';
+    pub const PENCIL: char = '\u{e3b4}';
 }
 
 #[cfg(test)]
@@ -708,6 +742,7 @@ mod tests {
             ("view/now_playing.rs", include_str!("view/now_playing.rs")),
             ("view/palette.rs", include_str!("view/palette.rs")),
             ("view/parts.rs", include_str!("view/parts.rs")),
+            ("view/playlists.rs", include_str!("view/playlists.rs")),
             ("view/queue.rs", include_str!("view/queue.rs")),
             ("view/search.rs", include_str!("view/search.rs")),
             ("view/settings.rs", include_str!("view/settings.rs")),

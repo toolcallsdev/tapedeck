@@ -71,6 +71,8 @@ Search results, feed items and album tracks all have this shape:
 | POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
 | GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
 | DELETE | `/api/private/{id}` | owner only |
+| POST | `/api/my/import` | people only. Start a library import from an account export (Spotify, Apple Music, Google Takeout): the zip as the raw body with `Content-Type: application/zip` (4 GB cap), or JSON `{"files": {"path/in/export": "text"}, "raw"?: {"path": "base64"}, "zips"?: {"path/in/export.zip": "base64"}}` picked out of a folder (`raw` carries files whose exact bytes matter, such as the Music app's UTF-16 text export; `zips` carries zips inside an unpacked export, such as Apple's `Tracks.json.zip`). 201 with the import below; 400 when no library is found; 409 while one runs. Formats: `docs/import-formats.md`. |
+| GET | `/api/my/import` | people only. The latest import or `null`: `{id, service, state: matching\|done\|failed, error, total, done, playlists, songs, likes, artists: {total, done, matched, added}, missed: [label], missed_count}`. An import survives a server restart; importing the same export again adds only what is new. |
 
 ### Events feed the Genius algorithm
 - Send `play` when a song starts.

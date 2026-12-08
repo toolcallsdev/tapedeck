@@ -9,24 +9,56 @@ name = "tapedeck-player"
 path = "src/main.rs"
 
 [dependencies]
+# Listen anywhere: the phone address as a QR code (no image/svg renderers; the app draws the modules).
+qrcode = { version = "0.14", default-features = false }
 tapedeck-core = { path = "../core" }
 tapedeck-ui = { path = "../ui" }
 tapedeck-audio-native = { path = "../audio-native" }
 iced = { version = "0.14", features = ["advanced", "image", "tokio"] }
-keyring = { version = "3", features = ["apple-native"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
-muda = { version = "0.22", default-features = false }
 rfd = { version = "0.18", default-features = false }
 trash = "5"
+
+# The runtime archive on Linux and Windows (`runtime-<arch>.tar.gz`), unpacked in-process; macOS keeps /usr/bin/tar.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tar = "0.4"
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# Self-update: the manifest and DMG download (blocking, always on a worker thread), and its checks.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-minisign-verify = "0.3"
-sha2 = "0.10"
-url = "2"
+
+# The session store per OS: Keychain, Windows Credential Manager, the Secret Service (GNOME Keyring, KWallet).
+[target.'cfg(target_os = "macos")'.dependencies.keyring]
+version = "3"
+features = ["apple-native"]
+[target.'cfg(target_os = "windows")'.dependencies.keyring]
+version = "3"
+features = ["windows-native"]
+[target.'cfg(target_os = "linux")'.dependencies.keyring]
+version = "3"
+features = ["sync-secret-service", "crypto-rust"]
+
+# The app menu: the macOS menu bar, the window's menu on Windows. muda needs a GTK window on Linux, and iced's
+# window is not one, so Linux has no menu (the same actions are command-line flags there).
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+muda = { version = "0.22", default-features = false }
+
+# The window handle muda attaches the Windows menu to (the version iced 0.14 uses).
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+
+# rfd's Linux dialogs go through the XDG desktop portal (file picker) and zenity (message boxes).
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 # Dev-harness quiet mode: run as a background accessory (same objc2 versions winit 0.30 uses).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
+# Self-update (update.rs, macOS only): the manifest and DMG download (blocking, always on a worker thread), and its
+# checks.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+minisign-verify = "0.3"
+sha2 = "0.10"
+url = "2"

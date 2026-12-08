@@ -1,0 +1,137 @@
+# The desktop player on macOS, Linux and Windows: tests, a build, and (Linux, Windows) the bundled server runtime,
+# a real install of it as this user's background service, and the downloadable package as a workflow artifact.
+name: desktop
+
+# Every branch push (a PR shows the run for its head commit), so a branch is checked before its PR opens.
+on:
+  push:
+    paths: ["player/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  # The two pure-Python wheels (tapedeck, ytmusicapi), built once on Linux: there the ytmusicapi wheel matches
+  # YTM_WHL_SHA256 byte for byte; built on Windows it does not. The Windows runtime installs these.
+  wheels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build and check the wheels
+        id: w
+        run: echo "dir=$(player/packaging/build-runtime.sh wheels | tail -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wheels
+          path: ${{ steps.w.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 3
+
+  player:
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-14 is no longer in actions/runner-images; macos-15 is Apple silicon like the owner's Macs.
+          - { os: macos-15, target: mac }
+          - { os: ubuntu-24.04, target: linux }
+          - { os: windows-2022, target: windows }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+
+      - name: Linux libraries (audio, Secret Service, windowing)
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: player
+
+      - name: Tests
+        working-directory: player
+        run: cargo test -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
+
+      - name: Release build
+        working-directory: player
+        run: cargo build --release -p tapedeck-desktop
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: matrix.target != 'mac'
+
+      - uses: actions/download-artifact@v8.0.2
+        if: matrix.target == 'windows'
+        with:
+          name: wheels
+          path: player/target/wheels
+
+      - name: Server runtime
+        if: matrix.target != 'mac'
+        id: runtime
+        run: |
+          if [ "${{ matrix.target }}" = windows ]; then export TAPEDECK_WHEELS="$PWD/player/target/wheels"; fi
+          res="$(player/packaging/build-runtime.sh ${{ matrix.target }} | tail -1)"
+          # Git Bash paths (/d/a/...) mean nothing to the Rust test; D:/a/... works for both.
+          if [ "${{ matrix.target }}" = windows ]; then res="$(cygpath -m "$res")"; fi
+          ls -l "$res"
+          echo "res=$res" >> "$GITHUB_OUTPUT"
+
+      # systemd --user needs a user manager; a CI runner has no login session, so linger starts one.
+      - name: User systemd session (Linux)
+        if: matrix.target == 'linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 1 50); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.2; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+
+      - name: One-click server, for real (install, health, token check, restart, remove)
+        if: matrix.target != 'mac'
+        working-directory: player
+        env:
+          TAPEDECK_SERVICE_TEST_RES: ${{ steps.runtime.outputs.res }}
+        run: cargo test --release -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture
+
+      - name: Package
+        if: matrix.target != 'mac'
+        id: pkg
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' player/Cargo.toml | head -1)"
+          dist="player/target/dist"; app="$dist/Tapedeck"
+          mkdir -p "$app/resources"
+          cp "${{ steps.runtime.outputs.res }}"/runtime-x86_64.* "$app/resources/"
+          if [ "${{ matrix.target }}" = windows ]; then
+            cp player/target/release/tapedeck-player.exe "$app/"
+            name="Tapedeck-$version-windows-x86_64.zip"
+            (cd "$dist" && 7z a -tzip "$name" Tapedeck >/dev/null)
+          else
+            cp player/target/release/tapedeck-player "$app/"
+            name="Tapedeck-$version-linux-x86_64.tar.gz"
+            tar -C "$dist" -czf "$dist/$name" Tapedeck
+          fi
+          ls -l "$dist/$name"
+          echo "file=$dist/$name" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.target != 'mac'
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14

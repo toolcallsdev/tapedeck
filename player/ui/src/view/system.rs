@@ -98,7 +98,13 @@ impl App {
             set_row(icon::SPARKLE, "Home feed", Some("Rebuilds after 3 new plays, or every 30 min".to_owned()), feed.into()),
             set_row(icon::CLOCK_BACK, "Listening events", None, value(s.events.map_or("—".to_owned(), |n| n.to_string()))),
         ]);
-        vec![sect("YouTube audio", None, youtube), sect("Genius", None, genius)]
+        let import = boxed(vec![set_row(
+            icon::DOWNLOAD,
+            "Bring your library",
+            Some("From Spotify, Apple Music or YouTube Music".to_owned()),
+            w::pill(None, "Open", &[], Pill::Secondary, true, Some(Message::Go(Route::Import))),
+        )]);
+        vec![sect("YouTube audio", None, youtube), sect("Genius", None, genius), sect("Move to Tapedeck", None, import)]
     }
 }
 

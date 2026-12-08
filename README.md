@@ -9,7 +9,7 @@ A self-hosted music backend for YouTube Music and Spotify, with a Mac app, a web
 
 [**Download for Mac**](https://gettapedeck.pages.dev/download) · [Website](https://gettapedeck.pages.dev) · [Run it as a server](#quick-start)
 
-[![Release](https://img.shields.io/github/v/release/codeclawd/tapedeck?label=mac%20app&color=5FD4A8)](https://github.com/codeclawd/tapedeck/releases/latest)
+[![Release](https://img.shields.io/github/v/release/toolcallsdev/tapedeck?label=mac%20app&color=5FD4A8)](https://github.com/toolcallsdev/tapedeck/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP server](https://img.shields.io/badge/MCP-server-000000)](https://modelcontextprotocol.io/)
 [![Navidrome](https://img.shields.io/badge/works%20with-Navidrome-0084FF)](https://www.navidrome.org/)
@@ -67,11 +67,11 @@ You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and [Deno](http
 
 ```sh
 # Install the `tapedeck` command
-uv tool install git+https://github.com/codeclawd/tapedeck
+uv tool install git+https://github.com/toolcallsdev/tapedeck
 
 # Point it at your Navidrome music folder
 mkdir -p ~/.config/tapedeck
-curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/codeclawd/tapedeck/main/deploy/tapedeck.env.example
+curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/toolcallsdev/tapedeck/main/deploy/tapedeck.env.example
 chmod 600 ~/.config/tapedeck/env
 $EDITOR ~/.config/tapedeck/env          # set TAPEDECK_LIBRARY
 
@@ -110,6 +110,16 @@ tapedeck serve                        # listens on 0.0.0.0:4540
 ```
 
 Open `http://<your-server>:4540` and sign in. The server listens on every network interface by default. Tokens and logins protect it, but keep it on your LAN or a VPN such as Tailscale, or pass `--host 127.0.0.1`. On macOS, [`deploy/com.tapedeck.server.plist`](deploy/com.tapedeck.server.plist) runs the server as a launchd agent. Change the paths in it to your home folder first.
+
+### Docker
+
+```sh
+docker run -d --name tapedeck -p 4540:4540 \
+  -v tapedeck-data:/data -v /path/to/your/music:/music \
+  ghcr.io/toolcallsdev/tapedeck:0.2.1
+```
+
+The image runs as uid 1000, so `/path/to/your/music` must be writable by that user. On first start it makes its own random owner and agent tokens in `/data`. Open `http://<your-server>:4540`: the first visit asks you to create the owner login. It also asks for a one-time setup code, which the container prints in its log (`docker logs tapedeck` shows `First-run setup code: XXXX-XXXX-XXXX`). Only a browser on the same home network or tailnet is offered this, the code works once, and setup closes as soon as a login exists. Print the agent token with `docker exec tapedeck tapedeck token --show agent`.
 
 ## Connect an AI agent (MCP)
 
@@ -159,7 +169,7 @@ tapedeck sends no telemetry. To fetch music it talks to YouTube Music, Spotify's
 ## Development
 
 ```sh
-git clone https://github.com/codeclawd/tapedeck && cd tapedeck
+git clone https://github.com/toolcallsdev/tapedeck && cd tapedeck
 uv sync
 uv run pytest
 ```

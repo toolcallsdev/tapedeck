@@ -130,6 +130,40 @@ impl Covers {
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SIDE: u32 = 2048;
 
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn cover_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    // Strip the auth token query parameter so the cache survives session token refreshes.
+    let mut key = String::with_capacity(url.len());
+    if let Some((base, q)) = url.split_once('?') {
+        key.push_str(base);
+        for part in q.split('&') {
+            if !part.starts_with("t=") {
+                key.push('&');
+                key.push_str(part);
+            }
+        }
+    } else {
+        key.push_str(url);
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(std::path::PathBuf::from(home).join("Library/Caches/com.tapedeck.player/covers").join(format!("{h:016x}")))
+}
+
 pub async fn fetch(url: String) -> Result<Handle, String> {
     let bytes = fetch_bytes(&url).await?;
     decode(&bytes)
@@ -144,7 +178,15 @@ pub async fn fetch_tint(url: String) -> Result<Option<(iced::Color, iced::Color)
 }
 
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = reqwest::get(url).await.map_err(|e| e.without_url().to_string())?;
+    let cache_path = cover_cache_path(url);
+    if let Some(p) = &cache_path
+        && let Ok(bytes) = std::fs::read(p)
+        && !bytes.is_empty()
+        && bytes.len() <= MAX_BYTES
+    {
+        return Ok(bytes);
+    }
+    let mut resp = http_client().get(url).send().await.map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
         return Err(format!("cover: {}", resp.status().as_u16()));
     }
@@ -157,6 +199,18 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
             return Err("cover too large".into());
         }
         bytes.extend_from_slice(&chunk);
+    }
+    // Only a JPEG/PNG (by its magic bytes) is kept: a captive portal's HTML page must not become the cover forever.
+    // The caller decodes it next anyway, so it isn't decoded twice here.
+    if let Some(p) = cache_path
+        && image::guess_format(&bytes).is_ok_and(|f| matches!(f, image::ImageFormat::Jpeg | image::ImageFormat::Png))
+        && let Some(dir) = p.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
     }
     Ok(bytes)
 }

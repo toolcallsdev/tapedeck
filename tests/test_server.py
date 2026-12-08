@@ -12,7 +12,7 @@ OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
 @pytest.fixture
 def client(deck_env, tmp_path):
     app = create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)
-    with TestClient(app) as c:
+    with TestClient(app, client=("192.168.1.20", 50000)) as c:  # a browser on the home network
         yield c
 
 
@@ -92,3 +92,57 @@ def test_mcp_lists_tools_and_runs_them_in_agent_scope(client, tmp_path):
     payload = res.get("structuredContent") or json.loads(res["content"][0]["text"])
     rows = payload.get("result", payload) if isinstance(payload, dict) else payload
     assert rows == []
+
+
+# ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------
+def test_setup_is_closed_unless_the_server_was_started_with_it(client, monkeypatch):
+    monkeypatch.delenv("TAPEDECK_SETUP", raising=False)
+    assert client.get("/api/setup").json() == {"needed": False}
+    r = client.post("/api/setup", json={"username": "me", "password": "secret123"})
+    assert r.status_code == 409
+    assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 401
+
+
+def test_setup_creates_the_owner_login_once(client, monkeypatch):
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    assert client.get("/api/setup").json() == {"needed": True}
+    assert client.post("/api/setup", json={"username": "me", "password": "short"}).status_code == 400
+    r = client.post("/api/setup", json={"username": "Me", "password": "secret123"})
+    assert r.status_code == 200, r.text
+    who = client.get("/api/whoami", headers=h(r.json()["token"])).json()
+    assert (who["scope"], who["account"], who["username"]) == ("owner", "owner", "me")
+    # from now on it is closed: nobody else can take over the owner account
+    assert client.get("/api/setup").json() == {"needed": False}
+    assert client.post("/api/setup", json={"username": "evil", "password": "secret999"}).status_code == 409
+    assert client.post("/api/login", json={"username": "me", "password": "secret123"}).status_code == 200
+    assert client.post("/api/login", json={"username": "evil", "password": "secret999"}).status_code == 401
+
+
+def test_setup_stays_closed_when_the_owner_already_has_a_login(client, monkeypatch):
+    from tapedeck.store import Store
+    Store().set_login("owner", "boss", "secret123")
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    assert client.get("/api/setup").json() == {"needed": False}
+    assert client.post("/api/setup", json={"username": "boss", "password": "other999"}).status_code == 409
+    assert client.post("/api/login", json={"username": "boss", "password": "secret123"}).status_code == 200
+
+
+def test_setup_is_only_offered_on_the_home_network(deck_env, monkeypatch):
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    app = lambda: create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)  # one app per client
+    with TestClient(app(), client=("8.8.8.8", 50000)) as outside:
+        assert outside.get("/api/setup").json() == {"needed": False}
+        assert outside.post("/api/setup", json={"username": "evil", "password": "secret999"}).status_code == 403
+    with TestClient(app(), client=("100.101.102.103", 50000)) as tailnet:  # Tailscale counts as home
+        assert tailnet.get("/api/setup").json() == {"needed": True}
+
+
+def test_setup_rejects_missing_fields_and_only_one_of_two_racing_claims_wins(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv("TAPEDECK_SETUP", "open")
+    assert client.post("/api/setup", json={"username": "me"}).status_code == 400
+    assert client.post("/api/setup", json={"username": 5, "password": "secret123"}).status_code == 400
+    claims = [{"username": f"user{i}", "password": "secret123"} for i in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        codes = sorted(pool.map(lambda c: client.post("/api/setup", json=c).status_code, claims))
+    assert codes == [200, 409]

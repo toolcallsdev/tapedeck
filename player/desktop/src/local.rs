@@ -898,8 +898,10 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let keep = name == "current" || name == "current.txt" || name == build || Some(&name) == previous.as_ref();
-        if !keep {
-            to_trash(&e.path())?;
+        // The switch is done: an old build that can't move to the Trash now (a file still open, an antivirus scan)
+        // is left for the next upgrade instead of reporting the upgrade as failed.
+        if !keep && let Err(err) = to_trash(&e.path()) {
+            eprintln!("setup: left {} in place: {err}", e.path().display());
         }
     }
     Ok(())

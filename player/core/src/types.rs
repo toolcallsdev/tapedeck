@@ -257,6 +257,80 @@ pub struct SpotifyImport {
     pub tracks: Vec<Track>,
 }
 
+/// One kind of thing in a library import (songs in playlists, liked songs, artists).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ImportCount {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub matched: u64,
+    /// New to Tapedeck: not already in that playlist, liked or followed.
+    #[serde(default)]
+    pub added: u64,
+}
+
+/// `GET /api/my/import`: where a library import is, and what it missed.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ImportJob {
+    pub id: i64,
+    pub service: String,
+    /// "matching", "done" or "failed".
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub playlists: u64,
+    #[serde(default)]
+    pub songs: ImportCount,
+    #[serde(default)]
+    pub likes: ImportCount,
+    #[serde(default)]
+    pub artists: ImportCount,
+    #[serde(default)]
+    pub missed: Vec<String>,
+    #[serde(default)]
+    pub missed_count: u64,
+}
+
+impl ImportJob {
+    pub fn running(&self) -> bool {
+        self.state == "matching"
+    }
+
+    /// "Matching 412 of 2,031 songs", then the artists.
+    pub fn progress_line(&self) -> String {
+        let (done, total) = (self.songs.done + self.likes.done, self.songs.total + self.likes.total);
+        if done < total {
+            format!("Matching {} of {} songs", thousands(done), thousands(total))
+        } else {
+            format!("Finding {} of {} artists", thousands(self.artists.done), thousands(self.artists.total))
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { self.done as f32 / self.total as f32 }
+    }
+}
+
+/// 2031 → "2,031".
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct YoutubeReach {
     /// `None` until the server has checked once (it sends `null` and "not checked yet").

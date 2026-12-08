@@ -5,6 +5,7 @@
 mod detail;
 mod discover;
 mod history;
+mod import;
 mod library;
 mod login;
 mod narrow;
@@ -127,6 +128,7 @@ impl App {
             Route::Activity => self.activity_view(),
             Route::Privacy => self.privacy_view(),
             Route::System => self.system_view(),
+            Route::Import => self.import_view(),
             Route::Login | Route::NowPlaying => Space::new().into(),
         };
         // Offline: the banner under the top bar, and the last page dimmed to 40% and inert.

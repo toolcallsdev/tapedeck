@@ -1,7 +1,8 @@
 """Your month or year in Tapedeck, built from one account's own listening events.
 
 A "play" event is one listen. Minutes add the song length of every listen that reached the end (a "finish" event);
-a finished song whose length was never stored is counted in `untimed` instead of guessed.
+a finished song whose length was never stored is counted in `untimed` instead of guessed. Events brought over
+from another service (`imported`) are not listening and never count.
 Kept apart from the Profile page's weekly stats (`/api/profile`, another branch) on purpose.
 """
 import re
@@ -45,7 +46,7 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
     hi = (end.replace(tzinfo=timezone.utc) + shift).timestamp()
     rows = store.db.execute(
         "SELECT ts, video_id, title, artist, cover, event, duration FROM events"
-        " WHERE account=? AND event IN ('play','finish') AND ts>=? AND ts<? ORDER BY ts",
+        " WHERE account=? AND event IN ('play','finish') AND NOT imported AND ts>=? AND ts<? ORDER BY ts",
         (store.account, lo, hi)).fetchall()
     plays: Counter = Counter()
     artists: Counter = Counter()

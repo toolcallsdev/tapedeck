@@ -9,7 +9,7 @@ A self-hosted music backend for YouTube Music and Spotify, with a Mac app, a web
 
 [**Download for Mac**](https://gettapedeck.pages.dev/download) · [Website](https://gettapedeck.pages.dev) · [Run it as a server](#quick-start)
 
-[![Release](https://img.shields.io/github/v/release/codeclawd/tapedeck?label=mac%20app&color=5FD4A8)](https://github.com/codeclawd/tapedeck/releases/latest)
+[![Release](https://img.shields.io/github/v/release/toolcallsdev/tapedeck?label=mac%20app&color=5FD4A8)](https://github.com/toolcallsdev/tapedeck/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP server](https://img.shields.io/badge/MCP-server-000000)](https://modelcontextprotocol.io/)
 [![Navidrome](https://img.shields.io/badge/works%20with-Navidrome-0084FF)](https://www.navidrome.org/)
@@ -67,11 +67,11 @@ You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and [Deno](http
 
 ```sh
 # Install the `tapedeck` command
-uv tool install git+https://github.com/codeclawd/tapedeck
+uv tool install git+https://github.com/toolcallsdev/tapedeck
 
 # Point it at your Navidrome music folder
 mkdir -p ~/.config/tapedeck
-curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/codeclawd/tapedeck/main/deploy/tapedeck.env.example
+curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/toolcallsdev/tapedeck/main/deploy/tapedeck.env.example
 chmod 600 ~/.config/tapedeck/env
 $EDITOR ~/.config/tapedeck/env          # set TAPEDECK_LIBRARY
 
@@ -159,7 +159,7 @@ tapedeck sends no telemetry. To fetch music it talks to YouTube Music, Spotify's
 ## Development
 
 ```sh
-git clone https://github.com/codeclawd/tapedeck && cd tapedeck
+git clone https://github.com/toolcallsdev/tapedeck && cd tapedeck
 uv sync
 uv run pytest
 ```

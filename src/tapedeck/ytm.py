@@ -26,6 +26,11 @@ logger = logging.getLogger("tapedeck")
 # The album/single track ("ATV") and label-uploaded audio. Music videos (OMV) and fan uploads (UGC) are not audio
 # versions: they carry intros, skits and video-only edits.
 AUDIO_TYPES = {"MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"}
+CATALOG_TTL = 3 * 3600
+CATALOG_RETRY = 600  # seconds before a catalog part that failed is asked again
+TRENDING_TYPES = AUDIO_TYPES | {"MUSIC_VIDEO_TYPE_OMV", None}
+SHELF_ITEMS = 12
+MOODS = ("Feel good", "Chill", "Energize", "Focus", "Commute", "Workout")  # YouTube Music's own mood names, in order
 
 
 def is_audio(row: dict) -> bool:
@@ -154,6 +159,7 @@ class YTM:
         # Its own lock, not `_lock`: `_pace` sleeps while holding that one, and a cache hit must not wait for it.
         # Every read, insert and eviction takes this lock; imports call in from several threads at once.
         self._cache_lock = threading.Lock()
+        self._failed_parts: dict[object, float] = {}  # catalog part -> when it last failed
 
     @property
     def api(self):
@@ -282,6 +288,48 @@ class YTM:
 
     def home(self, limit: int = 6) -> list[dict]:
         return _home_shelves(self._cached(("home", limit), 1800, lambda: self.api.get_home(limit=limit)))
+
+    def catalog(self) -> list[dict]:
+        """YouTube Music's public catalog, the same for everyone and signed out: what is trending, new albums and
+        singles, two mood rows and the charts. A new listener's Discover is built from these until Genius has
+        their plays. Five paced calls, cached for 3 hours; a part that fails is left out, the rest still shows."""
+        def part(key, fn):
+            failed = self._failed_parts.get(key)
+            if failed and time.monotonic() - failed < CATALOG_RETRY:
+                return None  # failed a moment ago: don't spend another paced call on it every feed build
+            try:
+                return self._cached(("catalog", key), CATALOG_TTL, fn)
+            except Exception:
+                logger.exception("YouTube Music catalog part %s unavailable", key)
+                self._failed_parts[key] = time.monotonic()
+                return None
+
+        shelves = []
+        explore = part("explore", self.api.get_explore) or {}
+        # Trending is music videos (OMV) by nature; podcast episodes and other non-music rows are left out.
+        trending = [t for t in (_item(r) for r in (explore.get("trending") or {}).get("items") or []
+                                if r.get("videoType") in TRENDING_TYPES) if t]
+        if trending:
+            shelves.append({"id": "catalog-trending", "title": "Trending now", "items": trending})
+        new = [t for t in (_item(r) for r in explore.get("new_releases") or []) if t]
+        if new:
+            shelves.append({"id": "catalog-new", "title": "New albums and singles", "items": new})
+        moods = (part("moods", self.api.get_mood_categories) or {}).get("Moods & moments") or []
+        picked = [m for name in MOODS for m in moods if m.get("title") == name][:2]
+        for m in picked:
+            rows = part(("mood", m["params"]), lambda p=m["params"]: self.api.get_mood_playlists(p)) or []
+            items = [t for t in (_item(r) for r in rows[:SHELF_ITEMS]) if t]
+            if items:
+                shelves.append({"id": f"catalog-mood-{norm(m['title']).replace(' ', '-')}", "title": m["title"],
+                                "items": items})
+        charts = part("charts", self.api.get_charts) or {}
+        # Signed out with no country, YouTube Music answers with the global charts: 2 chart playlists and its top
+        # artists (2026-12-08); a country adds genre charts.
+        rows = (charts.get("videos") or []) + (charts.get("genres") or []) + (charts.get("artists") or [])
+        lists = [t for t in (_item(r) for r in rows) if t]
+        if lists:
+            shelves.append({"id": "catalog-charts", "title": "Charts", "items": lists[:SHELF_ITEMS]})
+        return shelves
 
     def lyrics(self, video_id: str) -> dict | None:
         """YouTube Music's own lyrics (often Musixmatch): timed when the mobile client has timings, else plain."""

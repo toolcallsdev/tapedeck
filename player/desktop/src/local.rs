@@ -871,7 +871,8 @@ impl SessionStore for DesktopStore {
             self.inner.clear();
         }
     }
-    // Device settings belong to this Mac, whichever server it uses.
+    // Settings kept beside the session, the same in local and remote mode: without these the trait's defaults ran,
+    // so the volume was never kept and the shortcuts tip showed on every launch.
     fn volume(&self) -> Option<f32> {
         self.inner.volume()
     }
@@ -883,6 +884,12 @@ impl SessionStore for DesktopStore {
     }
     fn save_output_device(&self, name: Option<&str>) {
         self.inner.save_output_device(name)
+    }
+    fn shortcuts_shown(&self) -> bool {
+        self.inner.shortcuts_shown()
+    }
+    fn save_shortcuts_shown(&self) {
+        self.inner.save_shortcuts_shown()
     }
 }
 
@@ -1292,6 +1299,55 @@ mod tests {
         assert_eq!(s.output_device().as_deref(), Some("AirPods"));
         s.save_output_device(None);
         assert_eq!(s.output_device(), None);
+    }
+
+    #[test]
+    fn desktop_store_keeps_volume_and_the_shortcuts_tip_in_both_modes() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Kept {
+            volume: Mutex<Option<f32>>,
+            tip: AtomicBool,
+        }
+        /// Stands in for the Keychain store (which writes under the real home): it keeps what it is given.
+        struct Shared(std::sync::Arc<Kept>);
+        impl SessionStore for Shared {
+            fn load(&self) -> Option<Session> {
+                None
+            }
+            fn save(&self, _: &Session) {}
+            fn clear(&self) {}
+            fn volume(&self) -> Option<f32> {
+                *self.0.volume.lock().unwrap()
+            }
+            fn save_volume(&self, v: f32) {
+                *self.0.volume.lock().unwrap() = Some(v);
+            }
+            fn shortcuts_shown(&self) -> bool {
+                self.0.tip.load(Ordering::Relaxed)
+            }
+            fn save_shortcuts_shown(&self) {
+                self.0.tip.store(true, Ordering::Relaxed);
+            }
+        }
+        let p = paths(&tmp("kept"));
+        for local in [false, true] {
+            if local {
+                write_mode(&p, Mode::Local).unwrap();
+            }
+            let kept = std::sync::Arc::new(Kept::default());
+            let s = DesktopStore {
+                inner: Box::new(Shared(kept.clone())),
+                paths: p.clone(),
+                signed_out: AtomicBool::new(false),
+                owner_ok: |_| true,
+            };
+            assert!(!s.shortcuts_shown() && s.volume().is_none());
+            s.save_volume(0.3);
+            s.save_shortcuts_shown();
+            assert_eq!(s.volume(), Some(0.3), "local mode {local}: the volume is kept");
+            assert!(s.shortcuts_shown(), "local mode {local}: the tip is said once, not on every launch");
+        }
     }
 
     #[test]

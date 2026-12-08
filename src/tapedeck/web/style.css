@@ -154,6 +154,7 @@ a.imp-row { display: block; color: inherit; }
 .imp-note { margin: 0; }
 .empty { padding: 48px 20px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--r-art); }
 .empty i { font-size: 30px; display: block; margin-bottom: 8px; }
+.empty .btn .ph { font-size: inherit; display: inline; margin: 0; }  /* an empty page's button keeps button-size icons */
 .skeleton .art, .skeleton .t, .skeleton .a { background: var(--panel-2); border-radius: var(--r); }
 .skeleton .t { height: 13px; width: 80%; } .skeleton .a { height: 11px; width: 55%; margin-top: 6px; }
 @media (prefers-reduced-motion: no-preference) {
@@ -472,6 +473,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-mt b { display: block; font-weight: 600; font-size: 15px; line-height: 20px; margin-top: 6px; }
   .p-mt p { font-size: 13px; line-height: 18px; color: var(--text-2); margin-top: 2px; }
   .p-mt .p-txtb { margin-top: 10px; gap: 6px; }
+  .p-mt .p-btn { margin: 14px auto 0; width: max-content; padding: 0 20px; flex: none; }  /* the one button that fills an empty page */
   .p-mt.err > .ph { color: var(--danger); }
   .p-txtb { height: 36px; padding: 0 14px; border-radius: 999px; background: var(--fill-2); border: 1px solid var(--line-2); display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; font-weight: 500; }
   @media (prefers-reduced-motion: no-preference) {

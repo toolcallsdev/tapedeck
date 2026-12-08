@@ -67,6 +67,54 @@ function swrWrite(key, val, persist = false) {
 }
 const cover = (t, s = 300) => (t && t.cover ? `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}` : "");
 const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
+// Covers load at most COVER_SLOTS at a time, and only once near the screen. A browser opens 6 connections to one
+// server; a first Discover asked for ~100 covers at once, so the song you tapped waited behind them (measured
+// 2026-12-08 on a fresh server: 2.7-4.1 s to first sound, 0.87 s with covers blocked). Three are left for the song.
+const COVER_SLOTS = 3;
+const coverQueue = [];
+let coverBusy = 0;
+function pumpCovers() {
+  while (coverBusy < COVER_SLOTS && coverQueue.length) {
+    const img = coverQueue.shift();
+    delete img.dataset.queued;
+    if (!img.isConnected) continue;
+    coverSeen.unobserve(img);
+    coverBusy += 1;
+    let freed = false;
+    const free = () => { if (freed) return; freed = true; coverBusy -= 1; pumpCovers(); };
+    img.addEventListener("load", free, { once: true });
+    img.addEventListener("error", free, { once: true });
+    setTimeout(free, 8000);  // a cover that never answers must not hold its slot
+    img.src = img.dataset.src;
+  }
+}
+// Queued once within 300 px of the page's scroll area (#view, so the margin applies); a cover scrolled past before
+// its turn leaves the queue, so after a fast scroll the ones you stopped on come first. A sideways shelf clips its
+// covers with no margin, so a cover coming into view also queues the next COVERS_AHEAD in its row.
+const COVERS_AHEAD = 4;
+function queueCover(img, ahead = false) {
+  if (img.dataset.queued || img.getAttribute("src")) return;
+  img.dataset.queued = ahead ? "ahead" : "1";
+  coverQueue.push(img);
+}
+const coverSeen = "IntersectionObserver" in window ? new IntersectionObserver((seen) => {
+  for (const { target: img, isIntersecting } of seen) {
+    if (isIntersecting) {
+      queueCover(img);
+      const row = img.closest(".row, .p-shelf");
+      if (row) {
+        const waiting = [...row.querySelectorAll("img[data-src]:not([src])")];
+        waiting.slice(waiting.indexOf(img) + 1, waiting.indexOf(img) + 1 + COVERS_AHEAD).forEach((n) => queueCover(n, true));
+      }
+    } else if (img.dataset.queued === "1") { delete img.dataset.queued; coverQueue.splice(coverQueue.indexOf(img), 1); }
+  }
+  pumpCovers();
+}, { root: view, rootMargin: "300px 0px" }) : null;
+function coverImg(src, attrs = {}) {
+  const img = h("img", { ...attrs, alt: "" });
+  if (coverSeen) { img.dataset.src = src; coverSeen.observe(img); } else img.src = src;
+  return img;
+}
 
 function toast(msg, isError = false, action = null) {
   const el = $("#toast");
@@ -393,7 +441,17 @@ $("#fs-prev").addEventListener("click", prev);
 // One volume: both sliders drive audio.volume, and both follow it.
 for (const id of ["#volume", "#fs-volume"]) $(id).addEventListener("input", (e) => (audio.volume = e.target.value / 100));
 audio.addEventListener("volumechange", () => { for (const id of ["#volume", "#fs-volume"]) $(id).value = Math.round(audio.volume * 100); });
-audio.volume = 0.9;
+// The last volume you set on this device; the first time, half (as the Mac app does), never full blast.
+const VOLUME_KEY = "tapedeck.volume";
+// Sliders are set here too: a saved 100% equals the element's own default, so no volumechange would fire to move them.
+function initVolume(saved, el, sliders) {
+  const v = parseFloat(saved);
+  el.volume = v >= 0 && v <= 1 ? v : 0.5;
+  for (const s of sliders) s.value = Math.round(el.volume * 100);
+}
+initVolume((() => { try { return localStorage.getItem(VOLUME_KEY); } catch (e) { return null; } })(), audio, [$("#volume"), $("#fs-volume")]);
+// Not while the sleep timer fades it: closing the page mid-fade would bring the next visit back near silent.
+audio.addEventListener("volumechange", () => { if (SLEEP.from != null) return; try { localStorage.setItem(VOLUME_KEY, String(audio.volume)); } catch (e) { /* private mode */ } });
 for (const id of ["#sleep-btn", "#fs-sleep"]) $(id).addEventListener("click", (e) => { e.stopPropagation(); openSleepMenu(e.currentTarget); });
 $("#np-like").addEventListener("click", () => toggleLike(current()));
 $("#fs-like").addEventListener("click", () => toggleLike(current()));
@@ -422,7 +480,28 @@ if ("mediaSession" in navigator) {
   set("stop", () => { audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 document.addEventListener("keydown", (e) => {
-  if (e.code === "Space" && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); $("#toggle").click(); }
+  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === "Space") { e.preventDefault(); $("#toggle").click(); }
+  else if (e.key === "/" && slashToSearch()) e.preventDefault();
+});
+// "/" opens Search with its field focused; already on Search (no hashchange to re-render), it only focuses the field.
+// Signed out there is no Search to open.
+function slashToSearch() {
+  if (!TOKEN) return false;
+  if (location.hash.startsWith("#/search")) {
+    const field = PHONE() ? $("#p-q") : view.querySelector('input[type="search"]');
+    if (field) field.focus();
+  } else location.hash = "#/search";
+  return true;
+}
+// The keyboard shortcuts, said once: on the first song this browser plays (not on a phone, which has no keys).
+const TIPS_KEY = "tapedeck.shortcuts-shown";
+audio.addEventListener("playing", () => {
+  try {
+    if (PHONE() || localStorage.getItem(TIPS_KEY)) return;
+    localStorage.setItem(TIPS_KEY, "1");
+  } catch (e) { return; }
+  toast("Tip: Space plays or pauses, and / jumps to Search.");
 });
 
 // ---------- queue panel ----------
@@ -704,7 +783,7 @@ function card(t, list) {
   const play = t.video_id ? h("button", { class: "play", title: "Play", onclick: (e) => { e.stopPropagation(); open(t, list); } }, icon("play")) : null;
   return h("div", { class: `card ${t.kind}`, tabindex: 0, onclick: () => open(t, list), onkeydown: (e) => e.key === "Enter" && open(t, list),
     oncontextmenu: (e) => { e.preventDefault(); openMenu(e.currentTarget, t); } },
-    h("div", { class: "art" }, t.cover ? h("img", { src: cover(t), alt: "", loading: "lazy" }) : null, play),
+    h("div", { class: "art" }, t.cover ? coverImg(cover(t)) : null, play),
     h("div", { class: "t", text: t.title }),
     h("div", { class: "a", text: t.kind === "artist" ? "Artist" : t.kind === "playlist" ? (artistsOf(t) || "Playlist") : artistsOf(t) }));
 }
@@ -723,7 +802,7 @@ function trackTable(tracks, { numbers = false, alone = false } = {}) {
       : t.video_id ? h("button", { class: "icon", title: "Download", onclick: (e) => { e.stopPropagation(); download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]); } }, icon("download-simple")) : null;
     return h("tr", { "data-vid": t.video_id || "", ondblclick: () => playAt(i) },
       h("td", { class: "mono", text: numbers ? i + 1 : "" }, numbers ? null : h("button", { class: "icon", title: "Play", onclick: () => playAt(i) }, icon("play"))),
-      h("td", {}, t.cover ? h("img", { class: "thumb", src: cover(t, 80), alt: "", loading: "lazy" }) : null),
+      h("td", {}, t.cover ? coverImg(cover(t, 80), { class: "thumb" }) : null),
       h("td", {}, h("div", { class: "ttl", text: t.title }), h("div", { class: "sub", text: artistsOf(t) })),
       h("td", { class: "sub hide-sm", text: t.album || "" }),
       h("td", { class: "dur mono", text: fmt(t.duration) }),
@@ -731,6 +810,23 @@ function trackTable(tracks, { numbers = false, alone = false } = {}) {
   })));
 }
 function empty(ic, msg, ...extra) { return h("div", { class: "empty" }, icon(ic), h("div", { text: msg }), ...extra); }
+const COLD_START = "Genius learns from what you play. Until it knows you, Discover shows what is popular on YouTube Music right now, with no account.";
+// An empty page says what goes there and offers one button that fills it.
+async function playMix() {
+  try {
+    const feed = await api("/api/feed");
+    const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
+    if (!s) { toast("Nothing to play yet. Try Search.", true); return; }
+    playList(s.items.filter((t) => t.video_id), 0, s.title);
+  } catch (err) { toast(err.message, true); }
+}
+const FILL = {
+  mix: ["play", "Play a mix", playMix],
+  search: ["magnifying-glass", "Search music", () => { location.hash = "#/search"; }],
+  link: ["link", "Paste a playlist link", () => { location.hash = "#/search"; }],
+};
+const fillButton = (kind, cls = "btn primary") => { const [ic, label, fn] = FILL[kind]; return h("button", { class: cls, onclick: fn }, icon(ic), label); };
+function emptyFill(ic, msg, kind) { return empty(ic, msg, h("div", { style: "margin-top:12px" }, fillButton(kind))); }
 function loadingShelves() {
   return [0, 1].map(() => h("section", { class: "shelf skeleton" }, h("h2", { text: " " }),
     h("div", { class: "row" }, Array.from({ length: 6 }, () => h("div", { class: "card" }, h("div", { class: "art" }), h("div", { class: "t" }), h("div", { class: "a" }))))));
@@ -745,7 +841,7 @@ async function vDiscover(refresh = false) {
   const live = fresh();
   const btn = h("button", { class: "btn", onclick: () => vDiscover(true) }, icon("arrow-clockwise"), "Refresh");
   const draw = (feed) => {
-    const intro = feed.cold_start ? h("p", { class: "muted", text: "Genius learns from what you play here. Until then, these are YouTube Music's shelves, fetched with no account." }) : null;
+    const intro = feed.cold_start ? h("p", { class: "muted", text: COLD_START }) : null;
     view.replaceChildren(...[page("Discover", btn), intro, ...feed.shelves.map(shelf)].filter(Boolean));
     markPlaying();
   };
@@ -762,10 +858,20 @@ async function vDiscover(refresh = false) {
 }
 
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
+// A YouTube Music (or YouTube) playlist link, "…?list=<id>": the playlist id, else null.
+function ytPlaylistId(q) {
+  let u;
+  try { u = new URL(String(q).trim()); } catch (e) { return null; }
+  if (!/^https?:$/.test(u.protocol) || !/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  // A song link that also names a mix (watch?v=…&list=RD…) is a song, not a playlist; WL/LL need a signed-in account.
+  if (u.searchParams.get("v")) return null;
+  const id = u.searchParams.get("list");
+  return id && /^[A-Za-z0-9_-]{12,64}$/.test(id) ? id : null;
+}
 let searchState = { q: "", kind: "songs" };
 let searchAbort = null;
 function vSearch() {
-  const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
+  const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify or YouTube Music link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
   const tabs = h("div", { class: "tabs" }, ["songs", "albums", "artists"].map((k) =>
     h("button", { class: searchState.kind === k ? "on" : "", onclick: () => { searchState.kind = k; run(); } }, k[0].toUpperCase() + k.slice(1))));
   const results = h("div", {});
@@ -775,7 +881,9 @@ function vSearch() {
   async function run() {
     tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.textContent.toLowerCase() === searchState.kind));
     const q = searchState.q;
-    if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a public Spotify playlist, album or track link.")); return; }
+    if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a YouTube Music playlist link or a public Spotify playlist, album or track link.")); return; }
+    const list = ytPlaylistId(q);
+    if (list) { searchState.q = ""; location.hash = `#/playlist/${list}`; return; }  // cleared: Back returns to Search, not here again
     if (searchAbort) searchAbort.abort();
     searchAbort = new AbortController();
     const { signal } = searchAbort;
@@ -835,7 +943,7 @@ async function vLibrary() {
     const tracks = rows.map((r) => ({ ...r, owned: true, duration: null }));
     view.replaceChildren(page("Library", h("span", { class: "muted", text: `${rows.length} downloaded by tapedeck` }),
       h("a", { class: "btn", href: "#/import" }, icon("arrow-circle-down"), "Bring your library")),
-      rows.length ? trackTable(tracks) : empty("music-notes", "Nothing downloaded yet. Use the download button on any song, album or Spotify link."));
+      rows.length ? trackTable(tracks) : emptyFill("music-notes", "Songs you download show up here. Paste a Spotify or YouTube Music playlist link to bring a whole list.", "link"));
     markPlaying();
   } catch (err) { view.replaceChildren(page("Library"), failed(err, vLibrary)); }
 }
@@ -854,7 +962,7 @@ async function vActivity() {
         h("td", {}, h("span", { class: `pill ${j.status}`, text: j.status || "done", title: j.error || "" })),
         h("td", { class: "muted", text: (j.created || "").slice(0, 16).replace("T", " ") }),
         h("td", {}, j.done && j.status !== "undone" ? h("button", { class: "btn danger", onclick: () => undo(j) }, icon("arrow-counter-clockwise"), "Undo") : null)))))
-      : empty("list-checks", "No downloads yet.");
+      : emptyFill("list-checks", "Downloads you or an agent start show up here.", "search");
     if (location.hash.startsWith("#/activity")) view.replaceChildren(page("Activity", h("button", { class: "btn", onclick: vActivity }, icon("arrow-clockwise"), "Refresh")), table);
     if (jobs.some((j) => j.status === "queued" || j.status === "running")) activityTimer = setTimeout(() => location.hash.startsWith("#/activity") && vActivity(), 3000);
   } catch (err) { view.replaceChildren(page("Activity"), failed(err, vActivity)); }
@@ -1191,7 +1299,9 @@ const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
 function pArt(t, size, cls = "", eager = false) {
   const src = cover(t, size);
   if (!src) return h("div", { class: `p-art ${cls}` });
-  const img = h("img", { class: `p-art ${cls}`, src, alt: "", loading: eager ? "eager" : "lazy", decoding: "async" });
+  // eager: load now; otherwise through the cover queue (coverImg), so the song you tap isn't stuck behind covers
+  const img = eager ? h("img", { class: `p-art ${cls}`, src, alt: "", loading: "eager", decoding: "async" })
+    : coverImg(src, { class: `p-art ${cls}`, decoding: "async" });
   img.addEventListener("error", () => img.replaceWith(h("div", { class: `p-art ${cls}` })));
   return img;
 }
@@ -1244,7 +1354,7 @@ async function pDiscover(refresh = false) {
   const live = fresh(), head = pHead("Discover");
   const draw = (feed) => {
     const parts = [head];
-    if (feed.cold_start) parts.push(h("p", { class: "p-intro", text: "Genius learns from what you play here. Until then, these are YouTube Music's shelves, fetched with no account." }));
+    if (feed.cold_start) parts.push(h("p", { class: "p-intro", text: COLD_START }));
     for (const s of feed.shelves) {
       if (!s.items.length) continue;
       if (s.id === "genius-mix") {
@@ -1613,7 +1723,7 @@ function recentSearches() {
 }
 const saveRecent = (list) => localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8)));
 function rememberSearch(q) {
-  if (SPOTIFY.test(q)) return;  // a pasted link is an import, not a search to repeat
+  if (SPOTIFY.test(q) || ytPlaylistId(q)) return;  // a pasted link is an import, not a search to repeat
   saveRecent([q, ...recentSearches().filter((x) => x.toLowerCase() !== q.toLowerCase())]);
 }
 function pSearchFor(q) {
@@ -1661,6 +1771,8 @@ function pResultRow(t) {
 }
 async function pResults(live) {
   const q = PS.q, box = h("div", { class: "p-rows" }, pSkeleton());
+  const list = ytPlaylistId(q);
+  if (list) { PS.q = ""; location.hash = `#/playlist/${list}`; return; }
   if (SPOTIFY.test(q)) {
     view.replaceChildren(box);
     try {
@@ -1684,7 +1796,7 @@ async function pResults(live) {
       const { songs = [], albums = [], artists = [] } = res || {};
       items = [artists[0], albums[0], ...songs.slice(0, 5), albums[1], artists[1], ...songs.slice(5), ...albums.slice(2), ...artists.slice(2)].filter(Boolean);
     }
-    box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify link.")]));
+    box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify or YouTube Music link.")]));
     markPlaying();
   } catch (err) { if (live()) box.replaceChildren(pFailed("Search failed", err, pSearch)); }
 }
@@ -1762,7 +1874,7 @@ async function pSongList({ title, url, sub, mark, second, empty, from, map = (x)
   try {
     const tracks = (await api(url)).map(map);
     if (!live()) return;
-    if (!tracks.length) { view.replaceChildren(nav, pTitle(title), pEmpty(...empty)); return; }
+    if (!tracks.length) { const [ic, head, msg, fill] = empty; view.replaceChildren(nav, pTitle(title), pEmpty(ic, head, msg, fillButton(fill, "p-btn pri"))); return; }
     view.replaceChildren(nav, pTitle(title, sub(tracks)),
       h("div", { class: "p-btns" }, h("button", { class: "p-btn pri", onclick: () => playList(tracks, 0, from) }, ficon("play"), "Play"), second(tracks)),
       h("div", { class: "p-rows", style: "padding-top:10px" }, tracks.map((t, k) => pRow(t, { onclick: () => playList(tracks, k, from), end: [h("span", { class: "p-ib on" }, ficon(mark)), pMore(t)] }))));
@@ -1776,14 +1888,14 @@ const pLikes = () => pSongList({
     const items = ts.filter((t) => !t.owned && t.video_id).map((t) => ({ video_id: t.video_id, title: t.title, artist: artistsOf(t) }));
     if (items.length) download(items, "Liked songs"); else toast("Every liked song is already in your library");
   } }, icon("download-simple"), "Download all"),
-  empty: ["heart", "No liked songs yet", "Tap Like on a song and it shows up here."],
+  empty: ["heart", "No liked songs yet", "Tap Like on a song and it shows up here.", "mix"],
 });
 const pDownloaded = () => pSongList({
   title: "Downloaded", url: "/api/library?limit=500", mark: "check-circle", from: "Downloaded",
   map: (r) => ({ ...r, kind: "song", owned: true }),
   sub: (ts) => `${plural(ts.length, "song")} · in your music folder on the server`,
   second: () => h("a", { class: "p-btn", href: "#/activity" }, icon("list-checks"), "Activity"),
-  empty: ["arrow-circle-down", "Nothing downloaded yet", "Use Keep on a song, or Download on an album or a Spotify link."],
+  empty: ["arrow-circle-down", "Nothing downloaded yet", "Paste a Spotify or YouTube Music playlist link to bring a whole list.", "link"],
 });
 // History: your plays, newest first, grouped by local day. Clear and per-row remove use DELETE /api/history.
 const dayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -1811,7 +1923,7 @@ async function pHistory() {
     }
     if (!live()) return;
     clear.hidden = !rows.length;
-    if (!rows.length) { view.replaceChildren(nav, title, pEmpty("clock-counter-clockwise", "Nothing played yet", "Songs you play show up here, grouped by day.")); return; }
+    if (!rows.length) { view.replaceChildren(nav, title, pEmpty("clock-counter-clockwise", "Nothing played yet", "Songs you play show up here, grouped by day.", fillButton("mix", "p-btn pri"))); return; }
     const tracks = rows.map((r) => ({ title: r.title, artists: r.artist ? [r.artist] : [], album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));
     const parts = [nav, title];
     let day = null, box = null;
@@ -1961,7 +2073,7 @@ async function pActivity() {
     view.replaceChildren(nav, title, ...(jobs.length ? [
       ...(run.length ? [...pCap("Running"), h("div", { class: "p-box" }, run.map(pJobRow))] : []),
       ...(rest.length ? [...pCap("Finished"), h("div", { class: "p-box" }, rest.map(pJobRow))] : []),
-    ] : [pEmpty("list-checks", "No downloads yet", "Keep a song, or download an album or a Spotify link, and it shows up here.")]));
+    ] : [pEmpty("list-checks", "No downloads yet", "Keep a song, or download an album or a Spotify link, and it shows up here.", fillButton("search", "p-btn pri"))]));
     if (run.length) activityTimer = setTimeout(() => { if (routeName() === "activity" && PHONE()) pActivity(); }, 3000);
   } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load Activity", err, pActivity)); }
 }

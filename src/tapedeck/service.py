@@ -702,7 +702,8 @@ class Deck:
                      shown=shown, outside=shared_outside().similar,
                      outside_artist=shared_outside().artist_similar,
                      resolve=lambda t: resolve_outside(self.ytm, self.store, t),
-                     personal_home=(lambda: shared_visitor().home()) if self.admin else None)
+                     personal_home=(lambda: shared_visitor().home()) if self.admin else None,
+                     catalog=self.ytm.catalog)
 
     def _take_spare(self, sig: str) -> dict | None:
         """The feed built ahead, if it still fits: same privacy rules, under the TTL, and not from before a history

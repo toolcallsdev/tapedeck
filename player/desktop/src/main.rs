@@ -100,6 +100,25 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, name.unwrap_or(""));
         }
     }
+    fn shortcuts_shown(&self) -> bool {
+        shortcuts_file().is_some_and(|f| f.exists())
+    }
+    fn save_shortcuts_shown(&self) {
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = shortcuts_file() {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, "1");
+        }
+    }
+}
+
+/// `~/Library/Application Support/tapedeck/shortcuts-shown`: there once the keyboard tip was shown.
+fn shortcuts_file() -> Option<std::path::PathBuf> {
+    volume_file().map(|f| f.with_file_name("shortcuts-shown"))
 }
 
 /// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.

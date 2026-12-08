@@ -10,7 +10,8 @@ for YouTube Recommendations" (Covington et al., 2016) and "On YouTube's recommen
 - explore/exploit (Spotify's bandit framing): a share of every list goes to artists you've never played.
 Shelves: Quick picks, Listen again (favourites you haven't played lately), artist mixes, a time-of-day row, Because
 you played (your most recent), New to you, new releases, albums, related artists, then YouTube Music's own shelves.
-A cold start (no history yet) falls back to YouTube Music's anonymous home shelves, the same for everyone.
+A cold start (no history yet) leads with YouTube Music's public catalog (trending, new releases, moods, charts) and
+its anonymous home shelves, the same for everyone. Those catalog rows thin out as your plays add up (WARM_UP).
 """
 import collections
 import logging
@@ -33,6 +34,7 @@ OUTSIDE_SEEDS = 3            # seeds whose Spotify/SoundCloud recommendations al
 OUTSIDE_NEW_PER_SEED = 6     # songs only another service suggested, matched to YouTube Music, per seed and service
 FOLLOW_AFFINITY = 0.5        # an artist you followed elsewhere, as if you had played them a little
 OUTSIDE_BUDGET = 20.0        # seconds a feed build may spend on other services; later seeds go YouTube-only
+WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
 
 _VIDEO_WORDS = re.compile(
@@ -189,6 +191,12 @@ class _Used:
         return out
 
 
+def catalog_rows(known: int) -> float:
+    """Share of the public catalog rows Discover shows when `known` songs have history: all of them at 0, none
+    from WARM_UP on."""
+    return max(0.0, (WARM_UP - known) / WARM_UP)
+
+
 def _song_seed(ytm, track: dict, exclude) -> dict:
     """A music video's radio is all videos; radio from its album track instead, unless that track is private."""
     if track.get("album") or not hasattr(ytm, "song_version"):
@@ -205,12 +213,13 @@ def _song_seed(ytm, track: dict, exclude) -> dict:
 
 def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude=None,
           shown: dict[str, float] | None = None, outside=None, resolve=None, outside_artist=None,
-          personal_home=None) -> dict:
+          personal_home=None, catalog=None) -> dict:
     """exclude(track_dict) -> True drops that history entry before anything is derived from it. The agent feed
     passes the privacy filter here, so a private song can't even shape what agents are recommended.
     shown: video_id -> how often earlier feeds showed it (decayed); those sink unless you played them.
     outside(seed) -> {service: [tracks]} and resolve(track) -> YouTube Music audio track: other services' votes
-    for the first OUTSIDE_SEEDS seeds (outside.py). outside_artist(seed): the same for artist mixes."""
+    for the first OUTSIDE_SEEDS seeds (outside.py). outside_artist(seed): the same for artist mixes.
+    catalog() -> YouTube Music's public shelves (YTM.catalog); shown while you have fewer than WARM_UP songs."""
     rng = rng or random.Random()
     shown = shown or {}
     now = time.time()
@@ -493,6 +502,33 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     if seeds or followed:
         orbit |= {_lead(e["track"]) for e in pool.c.values()}
 
+    # The public catalog fills Discover for a new listener, then gives way: with n of WARM_UP songs played, it keeps
+    # (WARM_UP - n) / WARM_UP of its rows, after your own shelves.
+    # Only songs that count for you (the ones pick_seeds can use): skips and a like taken back don't make you known.
+    liked = sum(1 for e in scores.values() if e["score"] > 0 and e["track"].get("title"))
+    show = catalog_rows(liked)
+    public_rows = 0
+    if catalog and show:
+        try:
+            public = catalog()
+        except Exception:
+            logger.exception("YouTube Music's public catalog is unavailable")
+            public = []
+        public = public[: max(1, round(len(public) * show))]
+        for c in public:
+            items = []
+            for t in (_d(x) for x in c["items"]):
+                if not t.get("video_id"):
+                    items.append(t)
+                elif used.free(t):
+                    used.mark(t)
+                    items.append(t)
+            if items:
+                sub = ("Popular on YouTube Music right now" if not liked
+                       else "From YouTube Music while Genius learns what you like")
+                shelves.append({"id": c["id"], "title": c["title"], "subtitle": sub, "items": items[:SHELF_SIZE]})
+                public_rows += 1
+
     # personal_home(): the home page of the owner's own anonymous visitor, which YouTube Music tunes from the plays
     # tapedeck reports to it (service.report_play). Everyone else gets the anonymous home, the same for all.
     home, personal = [], False
@@ -507,7 +543,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         except Exception:
             logger.exception("YouTube Music home shelves unavailable")
             home = []
-    for i, h in enumerate(home[: (3 if seeds else 6)]):
+    for i, h in enumerate(home[: (3 if seeds or public_rows else 6)]):
         items = []
         for t in (_d(x) for x in h["items"]):
             if not t.get("video_id"):

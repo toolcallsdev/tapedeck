@@ -78,9 +78,15 @@ pub struct Prepared {
     upgrade_failed: bool,
 }
 
+/// A player message as a setup message.
+fn app_msg(m: AppMsg) -> Msg {
+    Msg::App(Box::new(m))
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
-    App(AppMsg),
+    /// Boxed: a player message is far bigger than every setup message.
+    App(Box<AppMsg>),
     ChooseLocal(bool),
     ChangeFolder,
     Continue,
@@ -420,12 +426,12 @@ impl Setup {
             eprintln!("setup: signed in {:.1} s after Continue", t0.elapsed().as_secs_f32());
         }
         let session = Session { base: local::local_base(local::port(&self.p)), token };
-        Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(Msg::App), Task::done(Msg::Poll)])
+        Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(app_msg), Task::done(Msg::Poll)])
     }
 
     pub fn update(&mut self, m: Msg, app: &mut App) -> Task<Msg> {
         match m {
-            Msg::App(m) => app.update(m).map(Msg::App),
+            Msg::App(m) => app.update(*m).map(app_msg),
             Msg::ChooseLocal(local) => {
                 if let Stage::Choose(c) = &mut self.stage {
                     c.local = local;
@@ -462,7 +468,7 @@ impl Setup {
                     }
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
-                    return app.update(AppMsg::Go(Route::Login)).map(Msg::App);
+                    return app.update(AppMsg::Go(Route::Login)).map(app_msg);
                 }
                 if c.existing.is_none() && protected(&self.home, &c.folder) {
                     if let Stage::Choose(c) = &mut self.stage {
@@ -588,7 +594,7 @@ impl Setup {
                 if marker.exists() || std::fs::write(&marker, "").is_err() {
                     return Task::none();
                 }
-                app.update(AppMsg::TourStart).map(Msg::App)
+                app.update(AppMsg::TourStart).map(app_msg)
             }
             Msg::Poll => {
                 if self.polling || self.dev {

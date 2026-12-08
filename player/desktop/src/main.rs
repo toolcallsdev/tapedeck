@@ -23,6 +23,8 @@
 //!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
 //!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
 //!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
+//!   TAPEDECK_SPEAKER=<name>@<secs>  pick this speaker after <secs> (`-` for the system default); never saved
+//!   TAPEDECK_SPEAKER_MENU=1         open the speaker menu (beside the volume) once the app is up
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
@@ -162,9 +164,15 @@ struct Desktop {
     np: nowplaying::NowPlaying,
 }
 
+/// A player message as a desktop message.
+fn app_msg(m: Message) -> Msg {
+    Msg::App(Box::new(m))
+}
+
 #[derive(Debug, Clone)]
 enum Msg {
-    App(Message),
+    /// Boxed: a player message is far bigger than the others.
+    App(Box<Message>),
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
@@ -226,24 +234,24 @@ fn boot() -> (Desktop, Task<Msg>) {
     let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
     app.speaker_picker = picker;
-    let mut tasks = vec![first.map(Msg::App)];
+    let mut tasks = vec![first.map(app_msg)];
     app.perf = env("TAPEDECK_PERF").is_some();
     let route = env("TAPEDECK_ROUTE");
     match route.as_deref().map(|r| r.split_once(':').map_or((r, ""), |(k, a)| (k, a))) {
         Some(("cmdk", q)) => {
-            tasks.push(app.update(Message::CommandPalette(true)).map(Msg::App));
+            tasks.push(app.update(Message::CommandPalette(true)).map(app_msg));
             if !q.is_empty() {
-                tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
+                tasks.push(app.update(Message::SearchInput(q.to_owned())).map(app_msg));
             }
         }
         // The Search page for a query (search-results.png).
         Some(("search", q)) if !q.is_empty() => {
-            tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
-            tasks.push(app.update(Message::Go(Route::Search)).map(Msg::App));
+            tasks.push(app.update(Message::SearchInput(q.to_owned())).map(app_msg));
+            tasks.push(app.update(Message::Go(Route::Search)).map(app_msg));
         }
         _ => {
             if let Some(r) = route.as_deref().and_then(route_from_env) {
-                tasks.push(app.update(Message::Go(r)).map(Msg::App));
+                tasks.push(app.update(Message::Go(r)).map(app_msg));
             }
         }
     }
@@ -258,28 +266,37 @@ fn boot() -> (Desktop, Task<Msg>) {
     let plays = play_shelf.is_some() || env("TAPEDECK_PLAY").is_some();
     // It may be the middle of the night: the harness never plays loud.
     if let Some(v) = env("TAPEDECK_VOLUME").and_then(|v| v.parse::<f32>().ok()).or(plays.then_some(0.1)) {
-        tasks.push(app.update(Message::Volume(v.min(0.15))).map(Msg::App));
+        tasks.push(app.update(Message::Volume(v.min(0.15))).map(app_msg));
     }
     if let Some((si, ii)) = env("TAPEDECK_FOCUS").and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     }) {
-        tasks.push(app.update(Message::Focus(Some((si, ii)))).map(Msg::App));
+        tasks.push(app.update(Message::Focus(Some((si, ii)))).map(app_msg));
     }
     if env("TAPEDECK_HIDE_COLUMN").is_some() {
-        tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
+        tasks.push(app.update(Message::ToggleColumn).map(app_msg));
     }
     if let Some(n) = env("TAPEDECK_TOUR").and_then(|s| s.parse::<usize>().ok()) {
-        tasks.push(app.update(Message::TourStart).map(Msg::App));
+        tasks.push(app.update(Message::TourStart).map(app_msg));
         for _ in 1..n {
-            tasks.push(app.update(Message::TourNext).map(Msg::App));
+            tasks.push(app.update(Message::TourNext).map(app_msg));
         }
     }
     if let Some(secs) = env("TAPEDECK_PANE_AFTER").and_then(|s| s.parse::<f64>().ok()) {
-        tasks.push(after(secs, Msg::App(Message::CommandPalette(true))));
+        tasks.push(after(secs, app_msg(Message::CommandPalette(true))));
     }
     for secs in env("TAPEDECK_NEXT_AT").iter().flat_map(|v| v.split(',')).filter_map(|v| v.trim().parse::<f64>().ok()) {
-        tasks.push(after(secs, Msg::App(Message::Next)));
+        tasks.push(after(secs, app_msg(Message::Next)));
+    }
+    if let Some((name, secs)) = env("TAPEDECK_SPEAKER").and_then(|v| {
+        let (n, s) = v.rsplit_once('@')?;
+        Some(((n != "-").then(|| n.to_owned()), s.parse::<f64>().ok()?))
+    }) {
+        tasks.push(after(secs, app_msg(Message::PickSpeaker(name))));
+    }
+    if env("TAPEDECK_SPEAKER_MENU").is_some() {
+        tasks.push(after(1.0, app_msg(Message::SpeakerMenu(true))));
     }
     if env("TAPEDECK_SCROLL_BENCH").is_some() {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
@@ -288,8 +305,8 @@ fn boot() -> (Desktop, Task<Msg>) {
     if let Some(id) = env("TAPEDECK_PLAY") {
         let c = app.client().clone();
         tasks.push(Task::perform(async move { c.track(&id).await.ok() }, |t| match t {
-            Some(t) => Msg::App(Message::PlayList(vec![t], 0)),
-            None => Msg::App(Message::Ignore),
+            Some(t) => app_msg(Message::PlayList(vec![t], 0)),
+            None => app_msg(Message::Ignore),
         }));
     }
     if quiet_mode() {
@@ -351,7 +368,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 R::Seek(s) => Message::Seek(s),
                 R::Play | R::Pause => return Task::none(),
             };
-            d.app.update(m).map(Msg::App)
+            d.app.update(m).map(app_msg)
         }
         Msg::Art(id, bytes) => {
             if let Some(b) = bytes {
@@ -361,17 +378,18 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         }
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         Msg::App(m) => {
+            let m = *m;
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
-            let mut t = d.app.update(m).map(Msg::App);
+            let mut t = d.app.update(m).map(app_msg);
             if feed_landed && let Some((id, n)) = d.play_shelf.take() {
                 match d.app.feed().and_then(|f| f.shelves.iter().position(|s| s.id == id)) {
-                    Some(si) => t = Task::batch([t, d.app.update(Message::PlayShelf(si, n)).map(Msg::App)]),
+                    Some(si) => t = Task::batch([t, d.app.update(Message::PlayShelf(si, n)).map(app_msg)]),
                     None => eprintln!("harness: no feed shelf with id {id}"),
                 }
             }
             if ticked && d.app.position() > 0.2 && let Some(s) = d.seek.take() {
-                t = Task::batch([t, d.app.update(Message::Seek(s)).map(Msg::App)]);
+                t = Task::batch([t, d.app.update(Message::Seek(s)).map(app_msg)]);
             }
             if ticked && d.app.position() > 0.2 && d.app.feed().is_some() && let Some((id, n)) = d.queue_shelf.take() {
                 let songs: Vec<_> = d
@@ -381,7 +399,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                     .map(|s| s.items.iter().filter(|t| t.video_id.is_some()).take(n).cloned().collect())
                     .unwrap_or_default();
                 // "Play next" in reverse keeps shelf order and lands before Autoplay's picks.
-                let adds = songs.into_iter().rev().map(|s| d.app.update(Message::Enqueue(s, true)).map(Msg::App));
+                let adds = songs.into_iter().rev().map(|s| d.app.update(Message::Enqueue(s, true)).map(app_msg));
                 t = Task::batch(std::iter::once(t).chain(adds));
                 if let Some((n, dy)) = d.drag.take()
                     && let Some(cur) = d.app.current_index()
@@ -417,7 +435,7 @@ fn save_shot(path: &str, s: &window::Screenshot) {
         eprintln!("capture failed: bad buffer");
         return;
     };
-    let scale = s.scale_factor as f32;
+    let scale = s.scale_factor;
     let one_x = if scale > 1.01 {
         let hi = path.strip_suffix(".png").map_or_else(|| format!("{path}@2x.png"), |p| format!("{p}@2x.png"));
         match img.save(&hi) {
@@ -447,12 +465,12 @@ fn window_size() -> (f32, f32) {
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
-    setup::frame(&d.setup, d.app.view().map(Msg::App), Msg::Setup)
+    setup::frame(&d.setup, d.app.view().map(app_msg), Msg::Setup)
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
     Subscription::batch([
-        d.app.subscription().map(Msg::App),
+        d.app.subscription().map(app_msg),
         d.setup.subscription().map(Msg::Setup),
         nowplaying::commands().map(Msg::Remote),
     ])

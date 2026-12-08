@@ -377,6 +377,8 @@ pub const BADGE_H: f32 = 18.0;
 pub const BADGE_PAD: f32 = 5.0;
 /// Activity: how often the list reloads while a job is queued or running.
 pub const JOBS_POLL_MS: u64 = 2000;
+/// How often the Import page asks for progress while an import runs.
+pub const IMPORT_POLL_MS: u64 = 1500;
 /// Offline: seconds between checks of `/api/health`.
 pub const OFFLINE_RETRY_S: u64 = 5;
 /// Error toast: left and right padding, gap between its parts.

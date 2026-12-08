@@ -1,0 +1,25 @@
+# The server: its tests and ruff, on every push to main and every pull request into it.
+name: python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install (uv.lock, frozen)
+        run: uv sync --frozen
+      - name: Tests
+        run: uv run python -m pytest -q tests
+      - name: Ruff
+        run: uv run ruff check .

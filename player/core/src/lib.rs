@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod client;
+pub mod export;
 pub mod queue;
 pub mod types;
 

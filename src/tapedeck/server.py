@@ -487,9 +487,16 @@ _cover_disk_writes = 0
 def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
     """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
     try:
-        files = sorted((f for f in d.iterdir() if f.is_file()), key=lambda f: f.stat().st_mtime)
+        entries = list(d.iterdir())
     except OSError:
         return 0
+    stamped = []
+    for f in entries:
+        if f.suffix == ".tmp":
+            continue  # another worker is still writing it
+        with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
+            stamped.append((f.stat().st_mtime, f))
+    files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
     gone = 0
     for f in files[: max(0, len(files) - keep)]:
         with contextlib.suppress(OSError):

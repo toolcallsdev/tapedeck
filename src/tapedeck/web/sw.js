@@ -62,7 +62,10 @@ self.addEventListener("fetch", (event) => {
         if (hit) return hit;
         const resp = await fetch(req);
         if (resp.ok) {
-          event.waitUntil(cache.put(key, resp.clone()).then(() => trimCoverCache(cache)).catch(() => {}));
+          // A fresh Response: a clone would keep resp.url, which still holds the session token, in Cache Storage.
+          const copy = resp.clone();
+          const clean = new Response(copy.body, { status: copy.status, statusText: copy.statusText, headers: copy.headers });
+          event.waitUntil(cache.put(key, clean).then(() => trimCoverCache(cache)).catch(() => {}));
         }
         return resp;
       })

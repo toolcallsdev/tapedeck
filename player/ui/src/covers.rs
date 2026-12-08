@@ -200,9 +200,10 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    // Only an image that decodes is kept: a captive portal's HTML page must not become the cover forever.
+    // Only a JPEG/PNG (by its magic bytes) is kept: a captive portal's HTML page must not become the cover forever.
+    // The caller decodes it next anyway, so it isn't decoded twice here.
     if let Some(p) = cache_path
-        && decode_rgba(&bytes).is_ok()
+        && image::guess_format(&bytes).is_ok_and(|f| matches!(f, image::ImageFormat::Jpeg | image::ImageFormat::Png))
         && let Some(dir) = p.parent()
         && std::fs::create_dir_all(dir).is_ok()
     {

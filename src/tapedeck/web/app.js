@@ -91,6 +91,7 @@ function signOut() {
   localStorage.removeItem("tapedeck.token");
   localStorage.removeItem("tapedeck.swr.feed");
   SWR.clear();
+  fresh();  // nothing still loading may draw once signed out
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   $("#app").hidden = true;
@@ -609,7 +610,8 @@ async function vDiscover(refresh = false) {
   try {
     const asked = TOKEN;
     const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
-    if (TOKEN === asked) swrWrite("feed", feed, true);  // not after a sign-out or a new sign-in
+    if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
+    swrWrite("feed", feed, true);
     if (live()) draw(feed);
   } catch (err) { if (live() && !cached) view.replaceChildren(page("Discover", btn), failed(err, () => vDiscover(true))); }
 }
@@ -888,7 +890,8 @@ async function pDiscover(refresh = false) {
   try {
     const asked = TOKEN;
     const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
-    if (TOKEN === asked) swrWrite("feed", feed, true);  // not after a sign-out or a new sign-in
+    if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
+    swrWrite("feed", feed, true);
     if (live()) draw(feed);
   } catch (err) { if (live() && !cached) view.replaceChildren(head, pFailed("Could not load Discover", err, () => pDiscover(true))); }
 }
@@ -1732,6 +1735,7 @@ function pRoute(name, id) {
 
 // ---------- router ----------
 function route() {
+  fresh();  // every page change makes earlier in-flight views stale, desktop pages included
   closeMenu();
   const [, name = "discover", id] = location.hash.split("/");
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));

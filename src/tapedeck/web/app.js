@@ -96,19 +96,37 @@ function signOut() {
   TOKEN = "";
   $("#app").hidden = true;
   $("#login").hidden = false;
+  checkSetup();
+}
+// First run of a fresh install (the Docker image): no owner login yet, so this card creates one instead of signing in.
+let SETUP = false;
+async function checkSetup() {
+  const res = await fetch("/api/setup").catch(() => null);
+  const data = res && res.ok ? await res.json().catch(() => ({})) : {};
+  SETUP = data.needed === true;
+  $("#login-sub").textContent = SETUP ? "Welcome. Create your login." : "Sign in to your music server.";
+  $("#login-btn").textContent = SETUP ? "Create login" : "Sign in";
+  $("#login-hint").hidden = SETUP;
+  $("#setup-hint").hidden = !SETUP;
+  $("#password").autocomplete = SETUP ? "new-password" : "current-password";
+  for (const el of document.querySelectorAll("#login .setup-only")) el.hidden = !SETUP;
+  $("#password2").required = SETUP;
 }
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
-    const res = await fetch("/api/login", {
+    if (SETUP && $("#password").value !== $("#password2").value) throw new Error("The two passwords are different.");
+    const res = await fetch(SETUP ? "/api/setup" : "/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: $("#username").value.trim(), password: $("#password").value }),
     });
     const data = await res.json().catch(() => ({}));
+    if (SETUP && res.status === 409) checkSetup();  // someone already made the login: show the sign-in card
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     TOKEN = data.token;
     $("#password").value = "";
+    $("#password2").value = "";
     localStorage.setItem("tapedeck.token", TOKEN);
     start();
   } catch (err) {

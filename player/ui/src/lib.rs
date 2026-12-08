@@ -5,6 +5,7 @@
 pub mod app;
 mod coach;
 pub mod covers;
+pub mod onboard;
 mod palette;
 pub mod theme;
 mod tint;

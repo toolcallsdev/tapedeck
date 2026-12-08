@@ -341,3 +341,123 @@ pub struct PrivateRule {
     #[serde(default)]
     pub created: Option<serde_json::Value>,
 }
+
+/// An artist picked while onboarding (`POST /api/taste/seed`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pick {
+    pub artist_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cover: Option<String>,
+}
+
+/// `GET /api/taste/suggest`: artists to pick from (artist cards), and the picks saved so far.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TasteSuggest {
+    #[serde(default)]
+    pub artists: Vec<Track>,
+    #[serde(default)]
+    pub picked: Vec<Pick>,
+}
+
+/// `POST /api/my/playlists/import`: the playlist was read and is filling in the background.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportStarted {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `GET /api/my/playlists/{id}`: one of Tapedeck's own playlists. `state`: "importing", "ready" or "failed".
+#[derive(Debug, Clone, Deserialize)]
+pub struct MyPlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    /// Songs the import couldn't find in the catalog ("Title — Artist").
+    #[serde(default)]
+    pub missed: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<PlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaylistEntry {
+    pub id: i64,
+    pub track: Track,
+}
+
+/// `GET /api/profile`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Profile {
+    pub account: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub owner: bool,
+    /// Devices signed in with the username and password (this Mac signs in by itself and isn't counted).
+    #[serde(default)]
+    pub devices: u32,
+    pub stats: ProfileStats,
+    #[serde(default)]
+    pub top_artists: Vec<TopArtist>,
+    #[serde(default)]
+    pub top_songs: Vec<PlayedTrack>,
+    #[serde(default)]
+    pub playlists: Vec<PlaylistCard>,
+    #[serde(default)]
+    pub recent: Vec<PlayedTrack>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+pub struct ProfileStats {
+    #[serde(default)]
+    pub minutes_week: u64,
+    #[serde(default)]
+    pub streak_days: u32,
+    #[serde(default)]
+    pub plays_week: u32,
+    #[serde(default)]
+    pub downloads: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TopArtist {
+    pub name: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub plays: u32,
+}
+
+/// A song with how often (top songs) or when (recently played) it was played.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlayedTrack {
+    #[serde(flatten)]
+    pub track: Track,
+    #[serde(default)]
+    pub plays: u32,
+    #[serde(default)]
+    pub ts: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaylistCard {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub covers: Vec<String>,
+}

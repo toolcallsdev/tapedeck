@@ -17,6 +17,9 @@ pub enum Error {
     Url(String),
     #[error("bad answer from the server: {0}")]
     Decode(String),
+    /// A 400 with the server's own words (`{"error": "…"}`), for requests whose message the person reads.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl From<reqwest::Error> for Error {
@@ -308,5 +311,43 @@ impl Client {
 
     pub async fn remove_private_rule(&self, id: i64) -> Result<serde_json::Value, Error> {
         self.delete(&format!("api/private/{id}")).await
+    }
+
+    /// Onboarding: artists to pick from, and the picks saved so far.
+    pub async fn taste_suggest(&self) -> Result<TasteSuggest, Error> {
+        self.get("api/taste/suggest", &[]).await
+    }
+
+    /// Onboarding: save the picked artists (replaces earlier picks); Genius seeds a new listener's feed from them.
+    pub async fn taste_seed(&self, picks: &[Pick]) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, "api/taste/seed", json!({ "artists": picks })).await
+    }
+
+    pub async fn profile(&self) -> Result<Profile, Error> {
+        self.get("api/profile", &[]).await
+    }
+
+    /// Edit profile: the display name (not the sign-in username).
+    pub async fn set_display_name(&self, name: &str) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::PUT, "api/profile", json!({ "display_name": name })).await
+    }
+
+    /// Import a YouTube Music, Spotify or Apple Music playlist link. A link the server can't read comes back as
+    /// `Error::Refused` with its message ("Paste a YouTube Music, Spotify or Apple Music playlist link").
+    pub async fn import_playlist(&self, link: &str) -> Result<ImportStarted, Error> {
+        let mut req = self.http.post(self.url("api/my/playlists/import", &[])).json(&json!({ "link": link }));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        if resp.status().as_u16() == 400 {
+            let v: serde_json::Value = resp.json().await.unwrap_or_default();
+            return Err(Error::Refused(v["error"].as_str().unwrap_or("That link can't be imported").to_owned()));
+        }
+        Self::decode(resp).await
+    }
+
+    pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {
+        self.get(&format!("api/my/playlists/{id}"), &[]).await
     }
 }

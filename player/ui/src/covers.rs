@@ -161,7 +161,8 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<Handle, String> {
+/// A JPEG or PNG decoded to RGBA (bundled art too: the desktop's first-run welcome wall).
+pub fn decode(bytes: &[u8]) -> Result<Handle, String> {
     let img = decode_rgba(bytes)?;
     let (w, h) = img.dimensions();
     Ok(Handle::from_rgba(w, h, img.into_raw()))

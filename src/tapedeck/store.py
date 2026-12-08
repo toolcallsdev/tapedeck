@@ -2,6 +2,7 @@
 
 Everything stays in the local SQLite file. Nothing here is ever sent anywhere.
 """
+import datetime
 import hashlib
 import json
 import math
@@ -79,7 +80,7 @@ class Store:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
                                                album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
-                                               account TEXT NOT NULL DEFAULT 'owner');
+                                               account TEXT NOT NULL DEFAULT 'owner', duration REAL);
             CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
             CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
                                                 ref TEXT, label TEXT, created REAL,
@@ -98,6 +99,8 @@ class Store:
                                                   missed TEXT, created REAL, updated REAL);
             CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
             CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,
+                                              cover TEXT, ts REAL, PRIMARY KEY (account, artist_id));
         """)
         self._migrate()
 
@@ -106,6 +109,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "account" not in cols:
             self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+        if "duration" not in cols:  # 2026-12: song length, for "minutes listened" on the Profile page
+            self.db.execute("ALTER TABLE events ADD COLUMN duration REAL")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
         if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
             # one transaction: a crash midway leaves the old table intact, and a stray private_new is cleared
@@ -298,11 +303,13 @@ class Store:
             raise ValueError("event needs a video_id")
         arts = track.get("artists") or []
         artist = ", ".join(arts) if isinstance(arts, list) else str(arts)
-        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        length = track.get("duration")
+        good = isinstance(length, (int, float)) and not isinstance(length, bool) and length > 0
+        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
+                        " duration) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),
                          track.get("album"), track.get("album_id"), track.get("artist_id"), track.get("cover"), event,
-                         self.account))
+                         self.account, float(length) if good else None))
         self.db.commit()
 
     def history(self, n: int) -> list[dict]:
@@ -422,6 +429,121 @@ class Store:
                     a["artist_id"] = a["artist_id"] or e["track"].get("artist_id")
         return sorted(totals.values(), key=lambda a: -a["score"])[:n]
 
+    # ---- onboarding taste picks -------------------------------------------------------------
+    # Owner decision 2026-12-07: the artists a person picks while onboarding seed Genius until their own history is
+    # enough (genius.build tops its seeds up from these).
+    def set_picks(self, artists: list[dict]) -> int:
+        """Replace this account's picks, in the order given."""
+        now = time.time()
+        with self.db:
+            self.db.execute("DELETE FROM picks WHERE account=?", (self.account,))
+            self.db.executemany("INSERT OR IGNORE INTO picks (account, artist_id, name, cover, ts) VALUES (?,?,?,?,?)",
+                                [(self.account, a["artist_id"], a["name"], a.get("cover"), now + n / 1000)
+                                 for n, a in enumerate(artists)])
+        return len(artists)
+
+    def picks(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT artist_id, name, cover FROM picks WHERE account=? ORDER BY ts",
+                                                 (self.account,))]
+
+    # ---- Profile page ------------------------------------------------------------------------
+    UNKNOWN_LENGTH = 600.0    # a play whose song length isn't known counts at most 10 minutes
+    LONGEST_PLAY = 1800.0     # and no play counts more than 30, whatever the gaps say
+    STREAK_DAYS_MAX = 400     # a streak is counted over at most this many days (bounded read)
+    RECENT_DAYS = 90          # "Recently played" looks this far back
+
+    def profile_stats(self, now: float | None = None) -> dict:
+        """This week's minutes and plays, and the run of days (server local time) with at least one play.
+
+        Minutes are estimated from the event stream: a play lasts until the next play, finish or skip, at most the
+        song's length (10 minutes when unknown) and at most 30 minutes."""
+        now = now or time.time()
+        rows = self.db.execute("SELECT ts, event, duration FROM events WHERE account=? AND ts>=? AND ts<=?"
+                               " AND event IN ('play','finish','skip') ORDER BY ts",
+                               (self.account, now - 7 * 86400, now)).fetchall()
+        seconds, plays = 0.0, 0
+        for i, r in enumerate(rows):
+            if r["event"] != "play":
+                continue
+            plays += 1
+            end = rows[i + 1]["ts"] if i + 1 < len(rows) else now
+            seconds += max(0.0, min(end - r["ts"], r["duration"] or self.UNKNOWN_LENGTH, self.LONGEST_PLAY))
+        days = {datetime.date.fromtimestamp(r[0]).toordinal() for r in self.db.execute(
+            "SELECT ts FROM events WHERE account=? AND ts<=? AND ts>=? AND event IN ('play','finish')",
+            (self.account, now, now - self.STREAK_DAYS_MAX * 86400))}
+        day = datetime.date.fromtimestamp(now).toordinal()
+        if day not in days:  # nothing yet today: yesterday's run still counts until the day ends
+            day -= 1
+        streak = 0
+        while day in days:
+            streak += 1
+            day -= 1
+        return {"minutes_week": round(seconds / 60), "streak_days": streak, "plays_week": plays}
+
+    def _plays_since(self, since: float):
+        return self.db.execute("SELECT ts, video_id, title, artist, album, album_id, artist_id, cover, duration FROM events"
+                               " WHERE account=? AND event='play' AND ts>=? ORDER BY ts", (self.account, since))
+
+    def top_artists_since(self, since: float, n: int = 5) -> list[dict]:
+        """Lead artists by plays since `since`; a tie goes to the one played last."""
+        out: dict[str, dict] = {}
+        for r in self._plays_since(since):
+            name = (r["artist"] or "").split(", ")[0].strip()
+            if not name:
+                continue
+            a = out.setdefault(artist_key(name), {"name": name, "artist_id": None, "cover": None, "plays": 0, "last": 0.0})
+            a["plays"] += 1
+            a["last"] = r["ts"]
+            a["artist_id"] = r["artist_id"] or a["artist_id"]
+            a["cover"] = r["cover"] or a["cover"]
+        top = sorted(out.values(), key=lambda a: (-a["plays"], -a["last"]))[:n]
+        return [{k: v for k, v in a.items() if k != "last"} for a in top]
+
+    def top_songs_since(self, since: float, n: int = 5) -> list[dict]:
+        """Songs by plays since `since`; a tie goes to the one played last."""
+        out: dict[str, dict] = {}
+        for r in self._plays_since(since):
+            s = out.setdefault(r["video_id"], {"plays": 0})
+            s.update(_event_track(r), last=r["ts"])
+            s["plays"] += 1
+        top = sorted(out.values(), key=lambda s: (-s["plays"], -s["last"]))[:n]
+        return [{k: v for k, v in s.items() if k != "last"} for s in top]
+
+    def recent_songs(self, n: int = 5) -> list[dict]:
+        """The last `n` different songs played, newest first, with when."""
+        rows = self.db.execute(
+            "SELECT e.ts, e.video_id, e.title, e.artist, e.album, e.album_id, e.artist_id, e.cover, e.duration"
+            " FROM events e JOIN (SELECT video_id, MAX(ts) AS last FROM events WHERE account=? AND event='play'"
+            " AND ts>=? GROUP BY video_id) l ON e.video_id=l.video_id AND e.ts=l.last"
+            " WHERE e.account=? AND e.event='play' ORDER BY e.ts DESC LIMIT ?",
+            (self.account, time.time() - self.RECENT_DAYS * 86400, self.account, n))
+        return [{**_event_track(r), "ts": r["ts"]} for r in rows]
+
+    def playlist_covers(self, pid: str, n: int = 4) -> list[str]:
+        """The first `n` different covers in a playlist, in order (the Profile page's mosaic)."""
+        out: list[str] = []
+        for r in self.db.execute("SELECT track FROM playlist_items WHERE account=? AND playlist_id=? ORDER BY slot, id"
+                                 " LIMIT 50", (self.account, pid)):
+            c = json.loads(r[0]).get("cover")
+            if c and c not in out:
+                out.append(c)
+                if len(out) >= n:
+                    break
+        return out
+
+    def session_count(self) -> int:
+        """Devices signed in with this account's username and password."""
+        return self.db.execute("SELECT COUNT(*) FROM sessions WHERE account=?", (self.account,)).fetchone()[0]
+
+    def display_name(self) -> str | None:
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"profile:{self.account}",)).fetchone()
+        return json.loads(row[0]).get("display_name") if row else None
+
+    def set_display_name(self, name: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                        (f"profile:{self.account}", json.dumps({"display_name": name})))
+        self.db.commit()
+
     # ---- agent permissions -------------------------------------------------------------------
     def permissions(self) -> dict:
         import json
@@ -475,3 +597,11 @@ class Store:
         cur = self.db.execute("DELETE FROM private WHERE id=? AND account=?", (rule_id, self.account))
         self.db.commit()
         return cur.rowcount > 0
+
+
+def _event_track(r) -> dict:
+    """A song as the API sends it, from an events row."""
+    return {"video_id": r["video_id"], "title": r["title"],
+            "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
+            "album": r["album"], "album_id": r["album_id"], "artist_id": r["artist_id"], "cover": r["cover"],
+            "duration": int(r["duration"]) if r["duration"] else None}

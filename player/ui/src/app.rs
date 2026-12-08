@@ -57,6 +57,8 @@ pub enum Route {
     System,
     Queue,
     NowPlaying,
+    /// Your Profile page (the account menu's first row).
+    Profile,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +285,14 @@ pub enum Message {
     StreamChecked(Result<YoutubeReach, String>),
     /// Drop Likes rows whose fade-out has finished.
     LikesPrune,
+    /// The onboarding (steps 3 to 6, and a replay from Profile).
+    Onboard(crate::onboard::Msg),
+    // Profile
+    ProfileLoaded(Result<tapedeck_core::Profile, String>),
+    /// Edit profile: `Some` starts or types the display name, `None` cancels.
+    EditName(Option<String>),
+    SaveName,
+    NameSaved(Result<String, String>),
     Ignore,
 }
 
@@ -473,6 +483,13 @@ pub struct App {
     pub bench: Option<Bench>,
     /// Dev only: print the time from ⌘K to the pane's first frame.
     pub perf: bool,
+    /// The onboarding on screen (it covers the whole window), if any.
+    pub(crate) onboarding: Option<crate::onboard::Onboarding>,
+    /// Local mode: the Wi-Fi address phones open, from the desktop app.
+    pub(crate) lan: Option<String>,
+    /// The Profile page (`/api/profile`) and the display name being edited.
+    pub(crate) profile: Load<tapedeck_core::Profile>,
+    pub(crate) name_edit: Option<String>,
 }
 
 /// What a background task failed with, as one line for the UI.
@@ -613,6 +630,10 @@ impl App {
             pane_perf: None,
             bench: None,
             perf: false,
+            onboarding: None,
+            lan: None,
+            profile: Load::Idle,
+            name_edit: None,
         };
         let task = if signed_in {
             Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status()])
@@ -702,7 +723,7 @@ impl App {
         self.audio.duration().or_else(|| self.queue.current().and_then(|t| t.duration).map(f64::from)).unwrap_or(0.0)
     }
 
-    fn load_feed(&mut self, refresh: bool) -> Task<Message> {
+    pub(crate) fn load_feed(&mut self, refresh: bool) -> Task<Message> {
         if !matches!(self.feed, Load::Ready(_)) {
             self.feed = Load::Loading;
         }
@@ -1056,6 +1077,13 @@ impl App {
                 let t: Vec<Track> = self.queue.tracks().to_vec();
                 self.want_covers(t.iter(), PX_SMALL, true)
             }
+            Route::Profile => {
+                self.name_edit = None;
+                if !matches!(self.profile, Load::Ready(_)) {
+                    self.profile = Load::Loading;
+                }
+                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+            }
             _ => Task::none(),
         };
         Task::batch([reset, load])
@@ -1293,6 +1321,10 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 self.account = None;
+                self.onboarding = None;
+                self.profile = Load::Idle;
+                self.name_edit = None;
+                self.lan = None;
                 let old = self.client.clone();
                 let base = self.login.0.clone();
                 self.store.clear();
@@ -1389,6 +1421,43 @@ impl App {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
+            Message::Onboard(m) => self.onboard(m),
+            Message::ProfileLoaded(Ok(p)) => {
+                let covers: Vec<Track> = p
+                    .top_artists
+                    .iter()
+                    .map(|a| Track { cover: a.cover.clone(), ..Default::default() })
+                    .chain(p.playlists.iter().flat_map(|l| l.covers.iter()).map(|c| Track { cover: Some(c.clone()), ..Default::default() }))
+                    .collect();
+                let rows: Vec<Track> = p.top_songs.iter().chain(&p.recent).map(|s| s.track.clone()).collect();
+                self.profile = Load::Ready(p);
+                Task::batch([self.want_covers(covers.iter(), PX_SHELF, true), self.want_covers(rows.iter(), PX_SMALL, true)])
+            }
+            Message::ProfileLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.profile = Load::Failed(e)),
+            Message::EditName(v) => {
+                let starting = self.name_edit.is_none() && v.is_some();
+                self.name_edit = v;
+                if starting { iced::widget::operation::focus(crate::view::profile_name_field()) } else { Task::none() }
+            }
+            Message::SaveName => {
+                let Some(name) = self.name_edit.clone().filter(|n| !n.trim().is_empty()) else { return Task::none() };
+                let c = self.client.clone();
+                Task::perform(
+                    async move {
+                        let v = c.set_display_name(name.trim()).await.map_err(err)?;
+                        Ok(v["display_name"].as_str().unwrap_or(name.trim()).to_owned())
+                    },
+                    Message::NameSaved,
+                )
+            }
+            Message::NameSaved(Ok(name)) => {
+                self.name_edit = None;
+                if let Load::Ready(p) = &mut self.profile {
+                    p.display_name = name;
+                }
+                Task::none()
+            }
+            Message::NameSaved(Err(e)) => self.toast(format!("Couldn't save the name: {e}")),
             Message::TourStart => {
                 self.tour = Some(0);
                 self.account = None;
@@ -2327,6 +2396,20 @@ impl App {
         self.mods = m;
         let cmd = m.command();
         let shift = m.shift();
+        // The onboarding owns the keyboard: ↵ (outside a field) is Continue; player shortcuts wait until it closes.
+        if self.onboarding.is_some() {
+            return match key.as_ref() {
+                K::Named(Named::Enter)
+                    if !captured
+                        && !cmd
+                        && !repeat
+                        && self.onboarding.as_ref().is_some_and(|o| o.changed.elapsed() >= crate::onboard::ENTER_SETTLE) =>
+                {
+                    self.onboard(crate::onboard::Msg::Next)
+                }
+                _ => Task::none(),
+            };
+        }
         if self.palette.open {
             return self.palette_key(key, m, captured);
         }
@@ -2628,6 +2711,12 @@ impl App {
         }
         if self.offline.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(Message::OfflineTick));
+        }
+        // The onboarding's playlist import: re-read it until every song is matched.
+        if self.onboarding.as_ref().is_some_and(|o| o.importing()) {
+            subs.push(
+                iced::time::every(Duration::from_millis(crate::onboard::IMPORT_POLL_MS)).map(|_| Message::Onboard(crate::onboard::Msg::Poll)),
+            );
         }
         Subscription::batch(subs)
     }
@@ -3484,5 +3573,198 @@ mod tests {
         // Header-to-header pitch measured in design/final/discover.png: 223 px after quick picks, 277 after a cover shelf.
         assert_eq!(shelf_height("genius-mix") + th::SECTION_GAP, 223.0);
         assert!((shelf_height("moment") + th::SECTION_GAP - 277.0).abs() <= 1.0);
+    }
+
+    // ---------------------------------------------------------------- onboarding and Profile
+
+    use crate::onboard::{Msg as Ob, Step};
+
+    fn enter() -> Message {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Named(Named::Enter),
+                modified_key: K::Named(Named::Enter),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            },
+            false,
+        )
+    }
+
+    /// Steps 3 to 6 move by update() alone: Skip, Continue and Back, each step draws, and "Open Tapedeck" leaves
+    /// the person on Discover with the onboarding gone.
+    #[test]
+    fn onboarding_steps_move_by_update_and_finish_on_discover() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Taste, false)));
+        assert_eq!(app.onboarding_step(), Some(Step::Taste));
+        let _ = app.view();
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.onboarding_step(), Some(Step::Taste), "a first run can't go back to the account step");
+        let _ = app.update(Message::Onboard(Ob::Skip));
+        assert_eq!(app.onboarding_step(), Some(Step::Playlists));
+        let _ = app.view();
+        let _ = app.update(Message::Onboard(Ob::Next));
+        assert_eq!(app.onboarding_step(), Some(Step::Phone));
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.onboarding_step(), Some(Step::Playlists));
+        let _ = app.update(Message::Onboard(Ob::Next));
+        app.set_lan_address(Some("http://192.168.1.42:4540".into()));
+        let _ = app.view();
+        assert!(app.onboarding.as_ref().unwrap().qr.is_some(), "the phone step has a QR code for the address");
+        let _ = app.update(Message::Onboard(Ob::Next));
+        assert_eq!(app.onboarding_step(), Some(Step::Done));
+        let _ = app.view();
+        let _ = app.update(Message::Onboard(Ob::Next));
+        assert_eq!(app.onboarding_step(), None);
+        assert_eq!(app.route, Route::Discover);
+    }
+
+    /// ↵ outside a field is Continue; the player's shortcuts (⌘K) wait until the onboarding closes.
+    #[test]
+    fn enter_continues_and_player_shortcuts_wait() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let settle = |app: &mut App| app.onboarding.as_mut().unwrap().changed = Instant::now() - Duration::from_secs(1);
+        settle(&mut app);
+        let _ = app.update(enter());
+        assert_eq!(app.onboarding_step(), Some(Step::Phone));
+        let _ = app.update(enter());
+        assert_eq!(app.onboarding_step(), Some(Step::Phone), "a double press doesn't skip the next step");
+        settle(&mut app);
+        let _ = app.update(enter());
+        assert_eq!(app.onboarding_step(), Some(Step::Done));
+        let _ = app.update(press("k", Modifiers::COMMAND));
+        assert!(!app.palette.open);
+    }
+
+    /// Continue on the taste step saves the picks (and only a change); Skip leaves them.
+    #[test]
+    fn taste_continue_saves_picks_and_skip_does_not() {
+        let (mut app, _) = test_app();
+        let artist = |id: &str| Track { title: id.into(), artist_id: Some(id.into()), kind: Kind::Artist, ..Default::default() };
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Taste, false)));
+        let _ = app.update(Message::Onboard(Ob::Toggle(artist("UCa"))));
+        let _ = app.update(Message::Onboard(Ob::Skip));
+        assert!(app.onboarding.as_ref().unwrap().saved.is_empty(), "Skip saves nothing");
+        let _ = app.update(Message::Onboard(Ob::Back));
+        let _ = app.update(Message::Onboard(Ob::Toggle(artist("UCb"))));
+        let _ = app.update(Message::Onboard(Ob::Next));
+        let o = app.onboarding.as_ref().unwrap();
+        assert_eq!(o.saved.iter().map(|p| p.artist_id.as_str()).collect::<Vec<_>>(), ["UCa", "UCb"]);
+        assert_eq!(o.step, Step::Playlists);
+    }
+
+    fn answer(app: &App, m: Ob) -> Message {
+        Message::Onboard(Ob::Answer(app.onboarding.as_ref().unwrap().id, Box::new(m)))
+    }
+
+    /// An answer to a request made by an earlier onboarding (closed, or replayed since) changes nothing.
+    #[test]
+    fn stale_onboarding_answers_are_dropped() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Taste, false)));
+        let old = answer(&app, Ob::Suggested(Ok(tapedeck_core::TasteSuggest {
+            artists: vec![Track { title: "Old".into(), artist_id: Some("UCold".into()), ..Default::default() }],
+            picked: vec![],
+        })));
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Taste, true)));
+        let _ = app.update(old);
+        assert!(matches!(app.onboarding.as_ref().unwrap().suggest, Load::Loading), "the new onboarding's request is still out");
+    }
+
+    /// ↵ twice on the same link imports it once; a server that stops answering ends the watch with a message.
+    #[test]
+    fn an_import_runs_once_and_lost_contact_ends_visibly() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = app.update(Message::Onboard(Ob::Link("https://music.youtube.com/playlist?list=PLx".into())));
+        let _ = app.update(Message::Onboard(Ob::Import));
+        let started = tapedeck_core::ImportStarted { id: "td-1".into(), name: "Mix".into(), source: None, total: 10, truncated: false };
+        let _ = app.update(answer(&app, Ob::Imported(Ok(started))));
+        let _ = app.update(Message::Onboard(Ob::Import));
+        let o = app.onboarding.as_ref().unwrap();
+        assert!(matches!(o.import, Some(Load::Ready(_))) && o.polls == 1, "no second import, one read so far");
+        let read = |id: &str, state: &str| tapedeck_core::MyPlaylist {
+            id: id.into(),
+            name: "Mix".into(),
+            source: None,
+            state: state.into(),
+            missed: vec![],
+            items: vec![],
+        };
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(read("td-0", "ready")))));
+        assert!(app.onboarding.as_ref().unwrap().playlist.is_none(), "a read of another import is dropped");
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(read("td-1", "importing")))));
+        assert!(app.onboarding.as_ref().unwrap().importing());
+        for _ in 0..crate::onboard::IMPORT_POLL_FAILS {
+            let _ = app.update(answer(&app, Ob::PlaylistLoaded(Err("network: refused".into()))));
+        }
+        let o = app.onboarding.as_ref().unwrap();
+        assert!(matches!(o.import, Some(Load::Failed(_))) && !o.importing(), "polling stops with a message");
+        let _ = app.view();
+        // An import the server gave up on says so instead of "All done".
+        let _ = app.update(Message::Onboard(Ob::Link("https://music.youtube.com/playlist?list=PLy".into())));
+        let _ = app.update(Message::Onboard(Ob::Import));
+        let started = tapedeck_core::ImportStarted { id: "td-2".into(), name: "Mix".into(), source: None, total: 10, truncated: false };
+        let _ = app.update(answer(&app, Ob::Imported(Ok(started))));
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(read("td-2", "failed")))));
+        assert!(matches!(app.onboarding.as_ref().unwrap().import, Some(Load::Failed(_))));
+    }
+
+    /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.
+    #[test]
+    fn replay_opens_the_welcome_and_back_returns_to_it() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Welcome, true)));
+        let _ = app.view();
+        let _ = app.update(Message::Onboard(Ob::Next));
+        assert_eq!(app.onboarding_step(), Some(Step::Taste));
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.onboarding_step(), Some(Step::Welcome));
+    }
+
+    fn profile() -> tapedeck_core::Profile {
+        use tapedeck_core::{PlayedTrack, PlaylistCard, ProfileStats, TopArtist};
+        let snooze = Track { title: "Snooze".into(), artists: vec!["SZA".into()], video_id: Some("snoozeAAAAA".into()), ..Default::default() };
+        tapedeck_core::Profile {
+            account: "owner".into(),
+            username: Some("rowan".into()),
+            display_name: "rowan".into(),
+            owner: true,
+            devices: 1,
+            stats: ProfileStats { minutes_week: 812, streak_days: 9, plays_week: 214, downloads: 63 },
+            top_artists: vec![TopArtist { name: "SZA".into(), artist_id: Some("UCsza".into()), cover: Some("https://x/a".into()), plays: 97 }],
+            top_songs: vec![PlayedTrack { track: snooze.clone(), plays: 27, ts: 0.0 }],
+            playlists: vec![PlaylistCard {
+                id: "td-1".into(),
+                name: "Late drive".into(),
+                count: 24,
+                covers: ["1", "2", "3", "4"].map(|c| format!("https://x/{c}")).to_vec(),
+            }],
+            recent: vec![PlayedTrack { track: snooze, plays: 0, ts: 1.0 }],
+        }
+    }
+
+    #[test]
+    fn profile_page_loads_draws_and_edits_the_name() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Profile));
+        assert!(matches!(app.profile, Load::Loading));
+        let _ = app.update(Message::ProfileLoaded(Ok(profile())));
+        let _ = app.view();
+        let _ = app.update(Message::Resized(Size::new(1280.0, 720.0)));
+        let _ = app.view();
+        let _ = app.update(Message::EditName(Some("Rowan M".into())));
+        let _ = app.view();
+        let _ = app.update(Message::NameSaved(Ok("Rowan M".into())));
+        assert!(app.name_edit.is_none());
+        assert_eq!(app.profile.ready().map(|p| p.display_name.as_str()), Some("Rowan M"));
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        let _ = app.view();
     }
 }

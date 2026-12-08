@@ -3,7 +3,7 @@
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
 //!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
-//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|queue|now|profile|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
 //!   TAPEDECK_PLAY=<video_id>        start playing this song first
 //!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
 //!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
@@ -17,6 +17,10 @@
 //!                                   list page with TAPEDECK_ROUTE, e.g. library: up to 500 rows)
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
 //!   TAPEDECK_TOUR=<n>               show the first-run tour at stop n (1-5)
+//!   TAPEDECK_ONBOARD=<n>            show onboarding step n (1 welcome, 2 account, 3 taste, 4 playlists, 5 phone,
+//!                                   6 done) in its 980x660 window; 1 and 2 are previews that create nothing
+//!   TAPEDECK_ONBOARD_USER=<name>    the username the account preview shows typed in
+//!   TAPEDECK_IMPORT=<link>          on the playlists step, paste this link and import it
 //!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
 //!   TAPEDECK_PERF=1                 print the time from process start to the first frame, the time from opening the
 //!                                   command pane to its first presented frame, by stage, and how long each track
@@ -31,10 +35,11 @@
 //! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
 //! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
 //! below other windows; if anything activated it anyway, focus goes back to the app that had it.
-use iced::{Element, Subscription, Task, window};
+use iced::{Element, Size, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::AudioBackend;
+use tapedeck_ui::onboard::{self, Step as OnboardStep};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
 /// Server address + token as one Keychain item (service "tapedeck", account "session").
@@ -138,6 +143,10 @@ struct Desktop {
     was_front: Option<i32>,
     /// `TAPEDECK_PERF`: still waiting for the first frame.
     awaiting_first_frame: bool,
+    /// The window is in the onboarding's shape (980 x 660, titlebar hidden) now.
+    onboard_window: bool,
+    /// The player's window size, for when the onboarding closes.
+    player_size: Size,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +192,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "queue" => Route::Queue,
         "now" => Route::NowPlaying,
         "login" => Route::Login,
+        "profile" => Route::Profile,
         "album" => Route::Album(arg.into()),
         "artist" => Route::Artist(arg.into()),
         "playlist" => Route::Playlist(arg.into()),
@@ -286,16 +296,83 @@ fn boot() -> (Desktop, Task<Msg>) {
         Some((n.trim().parse().ok()?, dy.trim().parse().ok()?))
     });
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
-    let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
+    let dev = env("TAPEDECK_TOKEN").is_some();
+    let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
+    // Onboarding previews: 1-2 are the setup's own screens, 3-6 run on the signed-in player.
+    if let Some(step) = onboard_from_env() {
+        if dev {
+            // The phone step's address: this Mac's Wi-Fi IP with the dev server's port (read-only).
+            app.set_lan_address(local::lan_address(port_of(&base).unwrap_or(local::DEFAULT_PORT)));
+        }
+        match step {
+            OnboardStep::Welcome | OnboardStep::Account => setup.preview(step, env("TAPEDECK_ONBOARD_USER")),
+            _ => {
+                tasks.push(app.update(Message::Onboard(onboard::Msg::Start(step, false))).map(Msg::App));
+                if let Some(link) = env("TAPEDECK_IMPORT").filter(|_| step == OnboardStep::Playlists) {
+                    tasks.push(app.update(Message::Onboard(onboard::Msg::Link(link))).map(Msg::App));
+                    tasks.push(app.update(Message::Onboard(onboard::Msg::Import)).map(Msg::App));
+                }
+            }
+        }
+    }
     let awaiting_first_frame = app.perf;
-    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame }, Task::batch(tasks))
+    let onboard_window = starts_onboarding();
+    let (w, h) = window_size();
+    let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
+    let d = Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front, awaiting_first_frame, onboard_window, player_size };
+    (d, Task::batch(tasks))
+}
+
+/// The port of a server address such as `http://127.0.0.1:4595/`.
+fn port_of(base: &str) -> Option<u16> {
+    let host = base.split_once("://").map_or(base, |(_, rest)| rest);
+    host.split('/').next()?.rsplit_once(':')?.1.parse().ok()
+}
+
+fn onboard_from_env() -> Option<OnboardStep> {
+    std::env::var("TAPEDECK_ONBOARD").ok().and_then(|v| v.trim().parse().ok()).and_then(OnboardStep::number)
+}
+
+/// The window opens in the onboarding's shape: a dev preview, or a first run (no mode chosen, no session), which
+/// opens on the welcome.
+fn starts_onboarding() -> bool {
+    if onboard_from_env().is_some() {
+        return true;
+    }
+    if std::env::var_os("TAPEDECK_TOKEN").is_some() {
+        return false;
+    }
+    local::read_mode(&local::paths(&local::home())).is_none() && Keychain.load().is_none()
+}
+
+/// Give the window the onboarding's shape while an onboarding screen shows, and the player's back after.
+fn sync_window(d: &mut Desktop) -> Task<Msg> {
+    let want = d.setup.covers_window() || d.app.onboarding_step().is_some();
+    if want == d.onboard_window {
+        return Task::none();
+    }
+    d.onboard_window = want;
+    let size = if want { Size::new(theme::ONBOARD_W, theme::ONBOARD_H) } else { d.player_size };
+    window::latest().and_then(move |id| {
+        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, want)).discard(), window::resize(id, size)])
+    })
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    let t = update_inner(d, m);
+    Task::batch([t, sync_window(d)])
+}
+
+fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         Msg::App(m) => {
+            if let Message::Resized(s) = &m
+                && !d.onboard_window
+            {
+                d.player_size = *s;
+            }
             let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
             let mut t = d.app.update(m).map(Msg::App);
@@ -494,6 +571,33 @@ mod quiet {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod chrome {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use objc2_app_kit::{NSView, NSWindowStyleMask, NSWindowTitleVisibility};
+
+    /// The onboarding's window: content under a transparent titlebar, no title (the traffic lights sit over the
+    /// page, as in the mockups); `false` gives the player its normal titlebar back.
+    pub fn hidden_titlebar(w: &dyn iced::window::Window, on: bool) {
+        let Ok(h) = w.window_handle() else { return };
+        let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
+        // SAFETY: winit's AppKit handle points at the window's live content view, and iced runs window
+        // callbacks on the main thread, where AppKit must be used.
+        let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        let Some(win) = view.window() else { return };
+        let mut mask = win.styleMask();
+        mask.set(NSWindowStyleMask::FullSizeContentView, on);
+        win.setStyleMask(mask);
+        win.setTitlebarAppearsTransparent(on);
+        win.setTitleVisibility(if on { NSWindowTitleVisibility::NSWindowTitleHidden } else { NSWindowTitleVisibility::NSWindowTitleVisible });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod chrome {
+    pub fn hidden_titlebar(_: &dyn iced::window::Window, _: bool) {}
+}
+
 #[cfg(not(target_os = "macos"))]
 mod quiet {
     pub fn frontmost() -> Option<i32> {
@@ -510,12 +614,24 @@ fn main() -> iced::Result {
         quiet::rerun_in_bundle();
     }
     let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
+    let onboarding = starts_onboarding();
+    let size = if onboarding { (theme::ONBOARD_W, theme::ONBOARD_H) } else { window_size() };
     let mut a = iced::application(boot, update, view)
         .title(|d: &Desktop| d.app.title())
         .subscription(subscription)
         .theme(|_: &Desktop| iced::Theme::Dark)
         .default_font(theme::SANS)
-        .window_size(window_size());
+        .window(window::Settings {
+            size: Size::new(size.0, size.1),
+            // The onboarding draws under a hidden titlebar (traffic lights over the page), as the mockups do.
+            #[cfg(target_os = "macos")]
+            platform_specific: window::settings::PlatformSpecific {
+                title_hidden: onboarding,
+                titlebar_transparent: onboarding,
+                fullsize_content_view: onboarding,
+            },
+            ..window::Settings::default()
+        });
     if quiet {
         a = a.level(window::Level::AlwaysOnBottom);
     }

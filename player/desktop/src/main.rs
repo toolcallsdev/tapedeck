@@ -35,6 +35,12 @@
 //!   TAPEDECK_ANYWHERE_REACHABLE=1   treat the secure address as answering (the stand-in's address can't)
 //!   TAPEDECK_SIZE=<w>x<h>          window size (default 1440x900)
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
+//!   TAPEDECK_KEEP_ON=1              with TAPEDECK_TOKEN: treat the server at TAPEDECK_URL (a localhost port) as this Mac's
+//!                                   own, with "Keep my music on" switched on in memory: polls it, holds the power
+//!                                   assertion while it answers, shows the menu status row. Nothing is saved.
+//!   TAPEDECK_SETUP=keep-on          show setup's "Keep my music on" card
+//!   TAPEDECK_PANEL=power            open the "Keep My Music On…" panel
+//!   TAPEDECK_POWER=desktop|laptop|battery   use this power source instead of `pmset -g ps` (the panel's steps)
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -185,6 +191,7 @@ impl AudioBackend for NoAudio {
 }
 
 mod anywhere;
+mod awake;
 mod local;
 mod menu;
 mod setup;
@@ -254,6 +261,20 @@ fn route_from_env(v: &str) -> Option<Route> {
         "album" => Route::Album(arg.into()),
         "artist" => Route::Artist(arg.into()),
         "playlist" => Route::Playlist(arg.into()),
+        _ => return None,
+    })
+}
+
+/// `http://localhost:4570` -> 4570.
+fn port_of(base: &str) -> Option<u16> {
+    base.trim_end_matches('/').rsplit(':').next()?.parse().ok()
+}
+
+fn power_from_env(v: &str) -> Option<awake::Power> {
+    Some(match v {
+        "desktop" => awake::Power { laptop: false, on_battery: false },
+        "laptop" => awake::Power { laptop: true, on_battery: false },
+        "battery" => awake::Power { laptop: true, on_battery: true },
         _ => return None,
     })
 }
@@ -357,8 +378,13 @@ fn boot() -> (Desktop, Task<Msg>) {
         Some((n.trim().parse().ok()?, dy.trim().parse().ok()?))
     });
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
-    let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
+    let (mut setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
     tasks.push(setup_task.map(Msg::Setup));
+    let dev_server = env("TAPEDECK_KEEP_ON").filter(|v| v != "0").and_then(|_| Some((port_of(&base)?, env("TAPEDECK_TOKEN")?)));
+    let power = env("TAPEDECK_POWER").and_then(|v| power_from_env(&v));
+    let consent = env("TAPEDECK_SETUP").as_deref() == Some("keep-on");
+    let panel = env("TAPEDECK_PANEL").as_deref() == Some("power");
+    tasks.push(setup.harness(dev_server, consent, panel, power).map(Msg::Setup));
     if let Some(v) = env("TAPEDECK_ANYWHERE") {
         let (screen, press) = v.split_once(':').map_or((v.as_str(), ""), |(a, b)| (a, b));
         let mut open = |view| tasks.push(Task::done(Msg::Setup(setup::Msg::AnywhereOpen(view))));
@@ -681,6 +707,15 @@ mod tests {
         ] {
             assert_eq!(route_from_env(v), Some(want), "{v}");
         }
+    }
+
+    #[test]
+    fn harness_reads_the_dev_server_port_and_power_source() {
+        assert_eq!(port_of("http://localhost:4570"), Some(4570));
+        assert_eq!(port_of("http://127.0.0.1:4571/"), Some(4571));
+        assert_eq!(port_of("http://localhost"), None);
+        assert_eq!(power_from_env("battery"), Some(awake::Power { laptop: true, on_battery: true }));
+        assert_eq!(power_from_env("tablet"), None);
     }
 
     /// Harness runs (captures, benches, timings, quiet) never save the volume they set.

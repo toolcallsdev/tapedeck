@@ -27,6 +27,48 @@ const PHONES: &str = "Phones on this Wi-Fi:";
 pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
+pub const POWER_ITEM: &str = "Keep My Music On…";
+pub const POWER_REMOTE: &str = "Your music plays from your other computer, so this Mac can sleep. Keep that computer awake instead.";
+
+/// What the server is doing, as the menu's first row says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    /// This Mac runs the server (not "Connect to a server").
+    pub local: bool,
+    /// The last health check: `None` before the first one.
+    pub serving: Option<bool>,
+    /// The power assertion is held ("Keep my music on" is on and working).
+    pub awake: bool,
+    /// macOS said it is about to sleep.
+    pub sleeping: bool,
+    /// Other devices that played from this server in the last 10 minutes.
+    pub devices: Option<u32>,
+}
+
+/// "Serving music · 2 devices listening", "Paused: Mac going to sleep", …
+pub fn status_line(s: Status) -> String {
+    if !s.local {
+        return "Playing from your other server".into();
+    }
+    if s.sleeping {
+        return "Paused: Mac going to sleep".into();
+    }
+    match s.serving {
+        None => return "Starting the server…".into(),
+        Some(false) => return "Server stopped".into(),
+        Some(true) => {}
+    }
+    let mut parts = vec!["Serving music".to_owned()];
+    match s.devices {
+        Some(1) => parts.push("1 device listening".into()),
+        Some(n) if n > 1 => parts.push(format!("{n} devices listening")),
+        _ => {}
+    }
+    if !s.awake {
+        parts.push("this Mac may sleep".into());
+    }
+    parts.join(" · ")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -36,6 +78,7 @@ pub enum Action {
     Restart,
     Remove,
     IntelNote,
+    Power,
 }
 
 /// Keeps the menu alive; dropping it would remove the items.
@@ -46,6 +89,8 @@ pub struct Bar {
     restart: MenuItem,
     remove: MenuItem,
     lan: MenuItem,
+    status: MenuItem,
+    power: MenuItem,
     anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
@@ -66,6 +111,8 @@ impl Bar {
             }),
         );
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
+        let status = MenuItem::new("Starting the server…", false, None);
+        let power = MenuItem::new(POWER_ITEM, true, None);
         let anywhere = MenuItem::new(ANYWHERE_ITEM, true, None);
         let log = MenuItem::new("Show Server Log", true, None);
         let restart = MenuItem::new("Restart Server", true, None);
@@ -76,7 +123,9 @@ impl Bar {
             &[
                 &about,
                 &PredefinedMenuItem::separator(),
+                &status,
                 &lan,
+                &power,
                 &anywhere,
                 &log,
                 &restart,
@@ -99,7 +148,7 @@ impl Bar {
         }
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, log, restart, remove, lan, anywhere, intel })
+        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel })
     }
 
     /// Windows: one "Tapedeck" menu in the window's menu bar with the server items and About. (Hide, Show All and
@@ -129,7 +178,10 @@ impl Bar {
         menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
         // Listen Anywhere sets up Tailscale on macOS only: the item exists but is not in the Windows menu.
         let anywhere = MenuItem::new(ANYWHERE_ITEM, false, None);
-        Some(Self { _menu: menu, log, restart, remove, lan, anywhere, intel: None })
+        // "Keep my music on" holds a macOS power assertion: its status row and item are macOS-only too.
+        let status = MenuItem::new("", false, None);
+        let power = MenuItem::new(POWER_ITEM, false, None);
+        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None })
     }
 
     /// Windows: show the menu in the window `hwnd` (from `iced::window::run`). Call on the window's thread.
@@ -152,6 +204,10 @@ impl Bar {
         out
     }
 
+    pub fn set_status(&self, line: &str) {
+        self.status.set_text(line);
+    }
+
     pub fn match_id(&self, id: &muda::MenuId) -> Option<Action> {
         if *id == *self.anywhere.id() {
             Some(Action::Anywhere)
@@ -161,6 +217,8 @@ impl Bar {
             Some(Action::Restart)
         } else if *id == *self.remove.id() {
             Some(Action::Remove)
+        } else if *id == *self.power.id() {
+            Some(Action::Power)
         } else if self.intel.as_ref().is_some_and(|i| *id == *i.id()) {
             Some(Action::IntelNote)
         } else {
@@ -192,6 +250,7 @@ impl Bar {
         Vec::new()
     }
     pub fn set_lan(&self, _local: bool, _address: Option<&str>) {}
+    pub fn set_status(&self, _line: &str) {}
 }
 
 /// `Some(false)`: remove the server, keep data. `Some(true)`: remove data too. `None`: cancelled.
@@ -217,4 +276,22 @@ pub fn info(text: &str) {
 
 pub fn warn(text: &str) {
     MessageDialog::new().set_level(MessageLevel::Warning).set_title("Tapedeck").set_description(text).show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_status_row_says_what_the_server_is_doing() {
+        let s = Status { local: true, serving: Some(true), awake: true, sleeping: false, devices: Some(2) };
+        assert_eq!(status_line(s), "Serving music · 2 devices listening");
+        assert_eq!(status_line(Status { devices: Some(1), ..s }), "Serving music · 1 device listening");
+        assert_eq!(status_line(Status { devices: Some(0), ..s }), "Serving music");
+        assert_eq!(status_line(Status { awake: false, ..s }), "Serving music · 2 devices listening · this Mac may sleep");
+        assert_eq!(status_line(Status { sleeping: true, ..s }), "Paused: Mac going to sleep");
+        assert_eq!(status_line(Status { serving: Some(false), ..s }), "Server stopped");
+        assert_eq!(status_line(Status { serving: None, ..s }), "Starting the server…");
+        assert_eq!(status_line(Status { local: false, ..s }), "Playing from your other server");
+    }
 }

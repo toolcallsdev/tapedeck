@@ -279,6 +279,13 @@ impl App {
             self.volume_button(th::ICON),
         ]
         .align_y(iced::Center);
+        let volume = row![
+            w::ico(icon::SPEAKER_LOW, th::ICON_SM, th::TEXT_3),
+            w::volume(self.volume).width(Length::Fill),
+            w::ico(icon::SPEAKER, th::ICON_SM, th::TEXT_3),
+        ]
+        .spacing(th::S8)
+        .align_y(iced::Center);
 
         let top = column![
             brand,
@@ -292,6 +299,8 @@ impl App {
             times,
             Space::new().height(th::S2),
             transport,
+            Space::new().height(th::S6),
+            volume,
         ]
         .padding(Padding { top: th::S14, right: th::COLUMN_INSET, bottom: 0.0, left: th::COLUMN_INSET });
 
@@ -564,9 +573,13 @@ impl App {
             self.tour_at(Stop::Lyrics, Side::Above, w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying)))),
             w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::Go(Route::Queue))),
             self.volume_button(th::ICON),
-            w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)),
         ]
-        .spacing(th::S2);
+        .spacing(th::S2)
+        .align_y(iced::Center);
+        let end = if width >= th::CAPSULE_VOLUME_MIN_W { end.push(w::volume(self.volume).width(th::VOLUME_W)) } else { end };
+        let end = end
+            .push(Space::new().width(th::S2))
+            .push(w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)));
         let body = container(
             row![cover, info, transport, seek, end]
                 .spacing(th::S14)

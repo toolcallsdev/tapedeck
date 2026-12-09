@@ -796,6 +796,26 @@ pub fn seek<'a>(value: f64, max: f64) -> Element<'a, Message> {
         .into()
 }
 
+/// Volume rail: the seek rail's look, 0..1, sends `Volume` while it moves so the level changes as you drag.
+pub fn volume<'a>(value: f32) -> slider::Slider<'a, f32, Message> {
+    slider(0.0..=1.0, value.clamp(0.0, 1.0), Message::Volume)
+        .step(0.01)
+        .height(th::SEEK_HIT)
+        .style(|_, _| slider::Style {
+            rail: slider::Rail {
+                backgrounds: (th::TEXT.into(), th::RAIL.into()),
+                width: th::SEEK_H,
+                border: th::radius(th::SEEK_H / 2.0),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: 0.0 },
+                background: Color::TRANSPARENT.into(),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        })
+}
+
 pub fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)

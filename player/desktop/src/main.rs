@@ -1,5 +1,5 @@
-//! tapedeck desktop player: the shared UI with native audio and the session in the system's credential store
-//! (Keychain, Windows Credential Manager, the Secret Service on Linux).
+//! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
+//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
 //!
 //! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
 //! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
@@ -66,28 +66,43 @@ use tapedeck_core::AudioBackend;
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
-/// Server address + token as one credential-store item (service "tapedeck", account "session").
+/// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
+/// Keychain password prompt and a re-downloaded app signs straight back in; the Keychain item older builds wrote is
+/// read once to carry the login over and never changed. Elsewhere: one credential-store item (service "tapedeck",
+/// account "session") in Windows Credential Manager or the Secret Service.
 struct Keychain;
 
 impl Keychain {
     fn entry() -> Option<keyring::Entry> {
         keyring::Entry::new("tapedeck", "session").ok()
     }
+    fn stored() -> Option<Session> {
+        session::parse(&Self::entry()?.get_password().ok()?)
+    }
 }
 
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
-        let raw = Self::entry()?.get_password().ok()?;
-        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        Some(Session { base: v["base"].as_str()?.to_owned(), token: v["token"].as_str()?.to_owned() })
+        if cfg!(target_os = "macos") {
+            return session::load(&support_file("session")?, Self::stored);
+        }
+        Self::stored()
     }
     fn save(&self, s: &Session) {
-        if let Some(e) = Self::entry() {
-            let _ = e.set_password(&serde_json::json!({ "base": s.base, "token": s.token }).to_string());
+        if cfg!(target_os = "macos") {
+            if let Some(f) = support_file("session") {
+                let _ = session::save(&f, s);
+            }
+        } else if let Some(e) = Self::entry() {
+            let _ = e.set_password(&session::to_json(s));
         }
     }
     fn clear(&self) {
-        if let Some(e) = Self::entry() {
+        if cfg!(target_os = "macos") {
+            if let Some(f) = support_file("session") {
+                let _ = session::clear(&f);
+            }
+        } else if let Some(e) = Self::entry() {
             let _ = e.delete_credential();
         }
     }
@@ -228,6 +243,7 @@ mod awake;
 mod local;
 mod menu;
 mod nowplaying;
+mod session;
 mod setup;
 /// The self-updater replaces a Mac app bundle (hdiutil, codesign, renamex_np); elsewhere it is a stand-in that
 /// never checks or shows anything.

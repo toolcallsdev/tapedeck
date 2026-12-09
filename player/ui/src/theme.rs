@@ -321,6 +321,10 @@ pub const TOGGLE_H: f32 = 22.0;
 pub const TOGGLE_KNOB: f32 = 18.0;
 /// Below this volume the speaker shows its low glyph.
 pub const VOLUME_LOW: f32 = 0.5;
+/// Width of the volume slider in the bottom capsule.
+pub const VOLUME_W: f32 = 64.0;
+/// The capsule shows its volume slider only from this width; narrower, the seek bar keeps the room.
+pub const CAPSULE_VOLUME_MIN_W: f32 = 800.0;
 /// Account menu: width and row height.
 pub const MENU_W: f32 = 220.0;
 pub const MENU_ROW: f32 = 34.0;

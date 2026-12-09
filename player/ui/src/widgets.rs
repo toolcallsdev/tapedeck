@@ -799,7 +799,7 @@ pub fn seek<'a>(value: f64, max: f64) -> Element<'a, Message> {
 /// Volume rail: the seek rail's look, 0..1, sends `Volume` while it moves so the level changes as you drag.
 pub fn volume<'a>(value: f32) -> slider::Slider<'a, f32, Message> {
     slider(0.0..=1.0, value.clamp(0.0, 1.0), Message::Volume)
-        .step(0.01)
+        .step(0.01_f32)
         .height(th::SEEK_HIT)
         .style(|_, _| slider::Style {
             rail: slider::Rail {

@@ -4890,7 +4890,7 @@ dependencies = [
 
 [[package]]
 name = "tapedeck-audio-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "reqwest",
@@ -4901,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "tapedeck-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -4913,7 +4913,7 @@ dependencies = [
 
 [[package]]
 name = "tapedeck-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "flate2",
@@ -4943,7 +4943,7 @@ dependencies = [
 
 [[package]]
 name = "tapedeck-spike"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced",
  "window-vibrancy",
@@ -4951,7 +4951,7 @@ dependencies = [
 
 [[package]]
 name = "tapedeck-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced",
  "image",

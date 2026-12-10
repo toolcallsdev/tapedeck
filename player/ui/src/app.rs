@@ -8,7 +8,9 @@ use crate::theme::{self as th, motion};
 use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
 use iced::{Color, Event, Point, Size, Subscription, Task, window};
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
@@ -204,6 +206,7 @@ pub enum Message {
     /// The wait before asking once more for a song's untimed or missing lyrics is over.
     LyricsRetry(String),
     CoverLoaded(Key, Result<iced::widget::image::Handle, String>),
+    CoversBatchLoaded(Vec<(Key, Result<iced::widget::image::Handle, String>)>),
     TintLoaded(String, Result<Option<(Color, Color)>, String>),
     // Playback
     PlayList(Vec<Track>, usize),
@@ -623,6 +626,8 @@ pub struct App {
     pub(crate) login_health: Load<Health>,
     health_seq: u64,
     pub(crate) feed: Load<Feed>,
+    /// True while a user-initiated feed refresh (`Refresh` / `⌘R`) is in flight.
+    pub(crate) feed_refreshing: bool,
     /// Top y of each Discover shelf in the scrolled list, and the list's total height.
     pub(crate) shelf_y: (Vec<f32>, f32),
     pub(crate) shelf_page: HashMap<usize, usize>,
@@ -637,6 +642,10 @@ pub struct App {
     pub(crate) album: Load<Album>,
     pub(crate) artist: Load<Artist>,
     pub(crate) playlist: Load<Playlist>,
+    /// In-memory page caches so revisiting albums/artists/playlists opens instantly while refreshing.
+    album_cache: LruCache<String, Album>,
+    artist_cache: LruCache<String, Artist>,
+    playlist_cache: LruCache<String, Playlist>,
     pub(crate) library: Load<Vec<Track>>,
     /// Library filter (⌘F): title, artist or album contains it; and the rows it leaves.
     pub(crate) library_filter: String,
@@ -750,7 +759,60 @@ pub struct App {
     first_sound: Option<Instant>,
     /// The shortcuts tip was considered this run (shown, or already shown before).
     tip_said: bool,
+    /// Video id of the next queued song whose HTTP stream was already pre-warmed on `audio`.
+    preloaded_next: Option<String>,
 }
+
+fn feed_cache_path(base: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in base.trim_end_matches('/').as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(std::path::PathBuf::from(home).join("Library/Caches/com.tapedeck.player").join(format!("feed-{h:016x}.json")))
+}
+
+#[cfg(not(test))]
+fn load_cached_feed(base: &str) -> Option<Feed> {
+    let p = feed_cache_path(base)?;
+    let text = std::fs::read_to_string(p).ok()?;
+    Feed::from_json(&text)
+}
+
+#[cfg(test)]
+fn load_cached_feed(_base: &str) -> Option<Feed> {
+    None
+}
+
+#[cfg(not(test))]
+fn save_cached_feed(base: &str, feed: &Feed) {
+    let Some(p) = feed_cache_path(base) else { return };
+    let Some(json) = feed.to_json() else { return };
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(dir) = p.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn save_cached_feed(_base: &str, _feed: &Feed) {}
+
+#[cfg(not(test))]
+fn clear_cached_feed(base: &str) {
+    if let Some(p) = feed_cache_path(base) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+fn clear_cached_feed(_base: &str) {}
 
 /// What a background task failed with, as one line for the UI.
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -829,6 +891,7 @@ impl App {
             login_health: Load::Idle,
             health_seq: 0,
             feed: Load::Idle,
+            feed_refreshing: false,
             shelf_y: (Vec::new(), 0.0),
             shelf_page: HashMap::new(),
             quick_cols: [0.0; 3],
@@ -841,6 +904,9 @@ impl App {
             album: Load::Idle,
             artist: Load::Idle,
             playlist: Load::Idle,
+            album_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            artist_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            playlist_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
             library: Load::Idle,
             library_filter: String::new(),
             library_shown: Vec::new(),
@@ -925,9 +991,27 @@ impl App {
             pl_sync: PlSync::default(),
             first_sound: None,
             tip_said: false,
+            preloaded_next: None,
         };
         let task = if signed_in {
-            Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status(), app.load_my_playlists()])
+            // Hydrate Discover immediately from the local disk cache (no token stored) so reopening
+            // paints real shelves + cached covers on frame 1 while the fresh feed loads silently.
+            let warm_covers = if let Some(cached) = load_cached_feed(&app.login.0) {
+                app.feed = Load::Ready(cached);
+                app.layout_shelves();
+                app.layout_quick_cols();
+                app.want_discover_covers(false)
+            } else {
+                Task::none()
+            };
+            Task::batch([
+                warm_covers,
+                app.load_feed(false),
+                app.load_whoami(),
+                app.load_jobs(),
+                app.load_status(),
+                app.load_my_playlists(),
+            ])
         } else {
             // First run: say at once whether the default address answers.
             app.update(Message::CheckHealth(0))
@@ -1036,6 +1120,20 @@ impl App {
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
         (free / 2.0).max(th::SIDE_HEAD + 2.0 * th::SIDE_ROW + th::S8 + th::S12)
+    }
+
+    /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
+    pub(crate) fn column_upnext_fit(&self) -> usize {
+        let playlists_h = if self.playlists_forbidden() {
+            0.0
+        } else {
+            let n = self.my_playlists.ready().map_or(0, |v| v.len());
+            let want = th::SIDE_HEAD + (n + 2) as f32 * th::SIDE_ROW + th::S8 + th::S12;
+            want.min(self.column_lists_max())
+        };
+        let head_h = th::S14 + th::KEYCAP_SIZE + th::S6;
+        let avail = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP - playlists_h - head_h;
+        ((avail / th::ROW).floor() as usize).clamp(1, th::COLUMN_UPNEXT_ROWS)
     }
 
     fn load_status(&self) -> Task<Message> {
@@ -1187,11 +1285,65 @@ impl App {
     }
 
     pub(crate) fn load_feed(&mut self, refresh: bool) -> Task<Message> {
+        if refresh {
+            if self.feed_refreshing {
+                return Task::none();
+            }
+            self.feed_refreshing = true;
+        }
         if !matches!(self.feed, Load::Ready(_)) {
             self.feed = Load::Loading;
         }
         let c = self.client.clone();
         Task::perform(async move { c.feed(refresh).await.map_err(err) }, Message::FeedLoaded)
+    }
+
+    /// Reload the page currently open without blanking already-shown content (⌘R).
+    pub(crate) fn reload_current(&mut self) -> Task<Message> {
+        match self.route.clone() {
+            Route::Discover => self.load_feed(true),
+            Route::Album(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.album(&id).await.map_err(err) }, Message::AlbumLoaded)
+            }
+            Route::Artist(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.artist(&id).await.map_err(err) }, Message::ArtistLoaded)
+            }
+            Route::Playlist(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)
+            }
+            Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
+            Route::Library => {
+                let c = self.client.clone();
+                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+            }
+            Route::Likes => {
+                let c = self.client.clone();
+                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+            }
+            Route::History => {
+                let c = self.client.clone();
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+            }
+            Route::Activity => self.load_jobs(),
+            Route::System => Task::batch([self.load_status(), self.load_jobs()]),
+            Route::Privacy => {
+                let c = self.client.clone();
+                let c2 = c.clone();
+                Task::batch([
+                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                ])
+            }
+            Route::Profile => {
+                let c = self.client.clone();
+                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+            }
+            Route::Import => self.load_import(),
+            _ => self.load_feed(true),
+        }
     }
 
     /// Queue one cover (a page's hero art) at `px`, ahead of everything waiting.
@@ -1213,21 +1365,21 @@ impl App {
         self.pump_covers()
     }
 
-    /// Start fetches while fewer than six are in flight. The tint sample shares the slots.
+    /// Start disk-cached cover batches (zero network slots, one redraw per batch) and network fetches.
     fn pump_covers(&mut self) -> Task<Message> {
-        let tasks: Vec<Task<Message>> = self
-            .covers
-            .next_fetches()
-            .into_iter()
-            .map(|key| {
-                let url = self.client.cover_url(&key.0, key.1);
-                if key.1 == PX_TINT {
-                    Task::perform(covers::fetch_tint(url), move |r| Message::TintLoaded(key.0.clone(), r))
-                } else {
-                    Task::perform(covers::fetch(url), move |r| Message::CoverLoaded(key.clone(), r))
-                }
-            })
-            .collect();
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        let cached = self.covers.take_cached(|k| self.client.cover_url(&k.0, k.1));
+        if !cached.is_empty() {
+            tasks.push(Task::perform(covers::load_cached_batch(cached), Message::CoversBatchLoaded));
+        }
+        for key in self.covers.next_fetches() {
+            let url = self.client.cover_url(&key.0, key.1);
+            if key.1 == PX_TINT {
+                tasks.push(Task::perform(covers::fetch_tint(url), move |r| Message::TintLoaded(key.0.clone(), r)));
+            } else {
+                tasks.push(Task::perform(covers::fetch(url), move |r| Message::CoverLoaded(key.clone(), r)));
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -1399,6 +1551,7 @@ impl App {
             match fx {
                 Effect::Load { video_id, play, .. } => {
                     self.held_at_end = false;
+                    self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
                     if !play {
@@ -1516,16 +1669,38 @@ impl App {
         let load = match route {
             Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
-                self.album = Load::Loading;
-                Task::perform(async move { c.album(&id).await.map_err(err) }, Message::AlbumLoaded)
+                let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
+                    let cover = self.want_cover(a.cover.clone(), PX_LARGE);
+                    self.album = Load::Ready(a);
+                    cover
+                } else {
+                    self.album = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.album(&id).await.map_err(err) }, Message::AlbumLoaded)])
             }
             Route::Artist(id) => {
-                self.artist = Load::Loading;
-                Task::perform(async move { c.artist(&id).await.map_err(err) }, Message::ArtistLoaded)
+                let cached = if let Some(a) = self.artist_cache.get(&id).cloned() {
+                    let photo = self.want_cover(a.cover.clone(), PX_LARGE);
+                    let songs = a.songs.clone();
+                    self.artist = Load::Ready(a);
+                    Task::batch([photo, self.want_covers(songs.iter(), PX_SMALL, true)])
+                } else {
+                    self.artist = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.artist(&id).await.map_err(err) }, Message::ArtistLoaded)])
             }
             Route::Playlist(id) => {
-                self.playlist = Load::Loading;
-                Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)
+                let cached = if let Some(p) = self.playlist_cache.get(&id).cloned() {
+                    let t = Task::batch([self.want_cover(p.cover.clone(), PX_LARGE), self.want_covers(p.tracks.iter().take(40), PX_SMALL, true)]);
+                    self.playlist = Load::Ready(p);
+                    t
+                } else {
+                    self.playlist = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)])
             }
             Route::MyPlaylist(id) => {
                 self.pl_edit = None;
@@ -1883,6 +2058,8 @@ impl App {
                 self.forward.clear();
                 self.route = Route::Login;
                 self.feed = Load::Idle;
+                self.feed_refreshing = false;
+                clear_cached_feed(&base);
                 self.shelf_y = (Vec::new(), 0.0);
                 self.shelf_page.clear();
                 self.focus = None;
@@ -1891,6 +2068,10 @@ impl App {
                 self.album = Load::Idle;
                 self.artist = Load::Idle;
                 self.playlist = Load::Idle;
+                self.album_cache.clear();
+                self.artist_cache.clear();
+                self.playlist_cache.clear();
+                self.preloaded_next = None;
                 self.library = Load::Idle;
                 self.library_filter.clear();
                 self.library_shown.clear();
@@ -1948,12 +2129,21 @@ impl App {
             },
             Message::RefreshFeed => self.load_feed(true),
             Message::FeedLoaded(Ok(f)) => {
+                self.feed_refreshing = false;
+                save_cached_feed(&self.login.0, &f);
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
                 Task::batch([self.want_discover_covers(true), self.onboarding_feed_landed()])
             }
-            Message::FeedLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.feed = Load::Failed(e)),
+            Message::FeedLoaded(Err(e)) => {
+                self.feed_refreshing = false;
+                self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.feed, Load::Ready(_)) {
+                        a.feed = Load::Failed(e);
+                    }
+                })
+            }
             Message::SearchInput(q) => {
                 self.search_q = q;
                 self.search()
@@ -2078,6 +2268,7 @@ impl App {
             }
             Message::AlbumLoaded(r) => match r {
                 Ok(a) => {
+                    self.album_cache.put(a.album_id.clone(), a.clone());
                     let t = self.want_cover(a.cover.clone(), PX_LARGE);
                     self.album = Load::Ready(a);
                     t
@@ -2086,6 +2277,7 @@ impl App {
             },
             Message::ArtistLoaded(r) => match r {
                 Ok(a) => {
+                    self.artist_cache.put(a.artist_id.clone(), a.clone());
                     // Photo first, then the song rows, then the first page of each shelf.
                     let n = self.cards_per_page() + 1;
                     let shelves: Vec<Track> =
@@ -2100,6 +2292,7 @@ impl App {
             },
             Message::PlaylistLoaded(r) => match r {
                 Ok(p) => {
+                    self.playlist_cache.put(p.playlist_id.clone(), p.clone());
                     let t = Task::batch([self.want_cover(p.cover.clone(), PX_LARGE), self.want_covers(p.tracks.iter().take(40), PX_SMALL, true)]);
                     self.playlist = Load::Ready(p);
                     t
@@ -2149,6 +2342,10 @@ impl App {
             }
             Message::CoverLoaded(k, r) => {
                 self.covers.arrived(k, r);
+                self.pump_covers()
+            }
+            Message::CoversBatchLoaded(batch) => {
+                self.covers.arrived_cached(batch);
                 self.pump_covers()
             }
             Message::TintLoaded(cover, r) => {
@@ -3338,6 +3535,17 @@ impl App {
         }
         let dur = self.duration();
         fx.extend(self.queue.on_progress(self.position, dur));
+        // Pre-warm the next queued song's HTTP stream once this song is underway so Next or track
+        // end starts from RAM with zero network wait.
+        if self.audio.is_playing() && (self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
+            let next_id = self.upcoming().next().and_then(|t| t.video_id.clone());
+            if let Some(next_id) = next_id
+                && self.preloaded_next.as_deref() != Some(next_id.as_str())
+            {
+                self.audio.preload(&self.client.stream_url(&next_id));
+                self.preloaded_next = Some(next_id);
+            }
+        }
         let finished = self.audio.is_finished();
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
@@ -3516,7 +3724,7 @@ impl App {
             K::Character("[") if cmd => self.update(Message::Back),
             K::Character("]") if cmd => self.update(Message::Forward),
             K::Character("\\") if cmd => self.update(Message::ToggleColumn),
-            K::Character("r") if cmd => self.load_feed(true),
+            K::Character("r") if cmd => self.reload_current(),
             K::Character("l") if cmd => match self.selection() {
                 Some(t) => self.update(Message::Like(t)),
                 None => Task::none(),
@@ -3970,6 +4178,7 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub preloads: Vec<String>,
         pub pauses: usize,
         pub speaker: Option<String>,
         pub finished: bool,
@@ -3985,6 +4194,9 @@ mod tests {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
             c.paused = false;
+        }
+        fn preload(&mut self, url: &str) {
+            self.0.borrow_mut().preloads.push(url.to_owned());
         }
         fn play(&mut self) {
             self.0.borrow_mut().paused = false;
@@ -4887,16 +5099,17 @@ mod tests {
     #[test]
     fn tint_fetch_waits_for_a_cover_slot() {
         let (mut app, _) = test_app();
-        app.covers.want((0..6).map(|i| (format!("busy{i}"), PX_SMALL)), true);
+        let cap = covers::MAX_IN_FLIGHT;
+        app.covers.want((0..cap).map(|i| (format!("busy{i}"), PX_SMALL)), true);
         let _ = app.covers.next_fetches();
-        assert_eq!(app.covers.in_flight(), 6);
+        assert_eq!(app.covers.in_flight(), cap);
         let _ = app.update(Message::PlayList(vec![song("v1", "tint-me")], 0));
-        // Six already run: the tint sample may not start a seventh request.
-        assert_eq!(app.covers.in_flight(), 6);
+        // All slots already run: the tint sample may not start another request.
+        assert_eq!(app.covers.in_flight(), cap);
         // The first slot that frees up goes to the tint (it colours the whole window).
         let _ = app.update(Message::CoverLoaded(("busy0".into(), PX_SMALL), Err("gone".into())));
         assert!(app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
-        assert_eq!(app.covers.in_flight(), 6);
+        assert_eq!(app.covers.in_flight(), cap);
         // Its answer frees the slot again.
         let _ = app.update(Message::TintLoaded("tint-me".into(), Ok(None)));
         assert!(!app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
@@ -5784,5 +5997,91 @@ mod tests {
         let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
         assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
         assert!(!app.import_polling, "and polling can start again after signing back in");
+    }
+
+    #[test]
+    fn refresh_dedupes_in_flight_and_clears_on_response() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        assert!(!app.feed_refreshing);
+        let _ = app.update(Message::RefreshFeed);
+        assert!(app.feed_refreshing);
+        // A second refresh while one is already in flight is a no-op and keeps the existing feed shown.
+        let _ = app.update(Message::RefreshFeed);
+        assert!(app.feed_refreshing);
+        assert!(matches!(app.feed, Load::Ready(_)));
+        // A transient error keeps the existing feed on screen and clears the busy flag.
+        let _ = app.update(Message::FeedLoaded(Err("server said 503".into())));
+        assert!(!app.feed_refreshing);
+        assert!(matches!(app.feed, Load::Ready(_)));
+    }
+
+    #[test]
+    fn revisiting_cached_album_shows_immediately_and_signout_clears_cache() {
+        let (mut app, _) = test_app();
+        let alb = Album {
+            album_id: "MPRE1".into(),
+            title: "Test Album".into(),
+            year: Some("2026".into()),
+            cover: None,
+            artists: vec!["Artist".into()],
+            tracks: vec![song("v1", "c1")],
+        };
+        let _ = app.update(Message::Go(Route::Album("MPRE1".into())));
+        assert!(matches!(app.album, Load::Loading));
+        let _ = app.update(Message::AlbumLoaded(Ok(alb)));
+        let _ = app.update(Message::Go(Route::Discover));
+        // Revisiting the album hydrates immediately from the LRU cache instead of flashing a blank skeleton.
+        let _ = app.update(Message::Go(Route::Album("MPRE1".into())));
+        assert!(app.album.ready().is_some_and(|a| a.album_id == "MPRE1"));
+        // Sign out drops all cached pages so the next account sees nothing of the old one.
+        let _ = app.update(Message::SignOut);
+        assert!(app.album_cache.is_empty());
+    }
+
+    #[test]
+    fn cmd_r_reloads_current_page_without_marking_discover_refreshing() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Character("r".into()),
+                modified_key: K::Character("r".into()),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            },
+            false,
+        ));
+        assert!(!app.feed_refreshing, "⌘R on Library should reload Library, not mark Discover refreshing");
+    }
+
+    #[test]
+    fn column_upnext_fit_never_clips_at_900px() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        let fit = app.column_upnext_fit();
+        assert!((1..=4).contains(&fit), "at 900px with volume + playlists, expected 1..=4 whole rows, got {fit}");
+        let _ = app.update(Message::Resized(Size::new(1440.0, 1400.0)));
+        assert!(app.column_upnext_fit() > fit, "taller window shows more whole rows");
+    }
+
+    #[test]
+    fn tick_preloads_next_track_once_underway() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 2.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(calls.borrow().preloads.is_empty(), "too early to preload at 2 s");
+        calls.borrow_mut().pos = 9.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+        assert!(calls.borrow().preloads[0].contains("/api/stream/v2"));
+        // Subsequent ticks do not re-preload the same track.
+        calls.borrow_mut().pos = 12.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
     }
 }

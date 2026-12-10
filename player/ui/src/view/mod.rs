@@ -312,7 +312,8 @@ impl App {
         .align_y(iced::Center)
         .padding(Padding { top: 0.0, right: th::S12, bottom: th::S6, left: th::S12 });
         let start = self.queue.current_index().map_or(0, |i| i + 1);
-        let rows = self.queue.tracks().iter().enumerate().skip(start).take(th::COLUMN_UPNEXT_ROWS).map(|(k, t)| self.column_row(k, t));
+        let fit = self.column_upnext_fit();
+        let rows = self.queue.tracks().iter().enumerate().skip(start).take(fit).map(|(k, t)| self.column_row(k, t));
         let up = column![head, column(rows)]
             .padding(Padding { top: th::S14, right: th::S12, bottom: 0.0, left: th::S12 })
             .height(Length::Fill);

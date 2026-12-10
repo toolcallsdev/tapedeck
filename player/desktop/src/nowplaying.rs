@@ -38,8 +38,8 @@ pub struct Now<'a> {
 /// Publish again when the song, play/pause, length or artwork changed, or the position jumped (a seek):
 /// the system moves the time itself between updates from the rate, so ticks need no update.
 fn needs_publish(shown: &Shown, at: Option<(Instant, f64)>, now: &Now<'_>, has_art: bool, t: Instant) -> bool {
-    let id = now.track.and_then(|t| t.video_id.clone());
-    if shown.id != id || shown.playing != now.playing || shown.duration != now.duration || shown.has_art != has_art {
+    let id = now.track.and_then(|t| t.video_id.as_deref());
+    if shown.id.as_deref() != id || shown.playing != now.playing || shown.duration != now.duration || shown.has_art != has_art {
         return true;
     }
     match at {
@@ -89,14 +89,14 @@ impl NowPlaying {
     }
 
     pub fn sync(&mut self, now: &Now<'_>) {
-        let id = now.track.and_then(|t| t.video_id.clone());
-        let has_art = id.is_some() && self.art == id;
+        let id = now.track.and_then(|t| t.video_id.as_deref());
+        let has_art = id.is_some() && self.art.as_deref() == id;
         let t = Instant::now();
         if !needs_publish(&self.shown, self.at, now, has_art, t) {
             return;
         }
         self.sys.publish(now, has_art);
-        self.shown = Shown { id, playing: now.playing, duration: now.duration, has_art };
+        self.shown = Shown { id: id.map(str::to_owned), playing: now.playing, duration: now.duration, has_art };
         self.at = now.track.map(|_| (t, now.position));
     }
 }

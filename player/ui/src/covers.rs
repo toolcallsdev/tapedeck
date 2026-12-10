@@ -10,8 +10,11 @@ use lru::LruCache;
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 
-/// Concurrent cover requests (the server proxies each one to Google).
-pub const MAX_IN_FLIGHT: usize = 6;
+/// Concurrent network cover requests (the server proxies each one to Google and caches hits in ~20 ms).
+pub const MAX_IN_FLIGHT: usize = 12;
+/// How many disk-cached covers to decode in one background batch so reloads paint in 1-2 redraws
+/// instead of one redraw per cover.
+pub const DISK_BATCH: usize = 16;
 
 /// Request sizes in physical pixels (2x the drawn size, rounded up to share cache entries).
 /// Rows, the capsule and the pane (26 to 44 pt).
@@ -37,6 +40,8 @@ pub struct Covers {
     /// Wanted and not yet requested, front first.
     pending: VecDeque<Key>,
     in_flight: HashSet<Key>,
+    /// Disk-cached covers currently decoding in a background batch (do not occupy network slots).
+    disk_in_flight: HashSet<Key>,
     missing: HashSet<Key>,
 }
 
@@ -47,6 +52,7 @@ impl Default for Covers {
             ready: LruCache::new(NonZeroUsize::new(400).unwrap()),
             pending: VecDeque::new(),
             in_flight: HashSet::new(),
+            disk_in_flight: HashSet::new(),
             missing: HashSet::new(),
         }
     }
@@ -69,7 +75,11 @@ impl Covers {
     pub fn want(&mut self, keys: impl IntoIterator<Item = Key>, visible: bool) {
         let mut front = Vec::new();
         for k in keys {
-            if self.ready.get(&k).is_some() || self.missing.contains(&k) || self.in_flight.contains(&k) {
+            if self.ready.get(&k).is_some()
+                || self.missing.contains(&k)
+                || self.in_flight.contains(&k)
+                || self.disk_in_flight.contains(&k)
+            {
                 continue;
             }
             if visible {
@@ -86,6 +96,27 @@ impl Covers {
         for k in front.into_iter().rev() {
             self.pending.push_front(k);
         }
+    }
+
+    /// Pull up to [`DISK_BATCH`] pending keys whose bytes are already on disk, without consuming
+    /// network [`MAX_IN_FLIGHT`] slots. The caller decodes the whole batch on a blocking worker and
+    /// delivers it in one `CoversBatchLoaded` message.
+    pub fn take_cached(&mut self, url_for: impl Fn(&Key) -> String) -> Vec<(Key, String)> {
+        let mut out = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending.len());
+        while let Some(k) = self.pending.pop_front() {
+            if out.len() < DISK_BATCH && k.1 != PX_TINT {
+                let url = url_for(&k);
+                if is_cached_on_disk(&url) {
+                    self.disk_in_flight.insert(k.clone());
+                    out.push((k, url));
+                    continue;
+                }
+            }
+            remaining.push_back(k);
+        }
+        self.pending = remaining;
+        out
     }
 
     /// Keys to start fetching now, keeping at most [`MAX_IN_FLIGHT`] running.
@@ -114,12 +145,30 @@ impl Covers {
 
     pub fn arrived(&mut self, key: Key, result: Result<Handle, String>) {
         self.in_flight.remove(&key);
+        self.disk_in_flight.remove(&key);
         match result {
             Ok(h) => {
                 self.ready.put(key, h);
             }
             Err(_) => {
                 self.missing.insert(key);
+            }
+        }
+    }
+
+    pub fn arrived_cached(&mut self, batch: Vec<(Key, Result<Handle, String>)>) {
+        for (key, result) in batch {
+            self.disk_in_flight.remove(&key);
+            match result {
+                Ok(h) => {
+                    self.ready.put(key, h);
+                }
+                Err(_) => {
+                    // Corrupt or evicted cache file: fall back to a network fetch instead of sticking Missing.
+                    if !self.in_flight.contains(&key) && !self.pending.contains(&key) {
+                        self.pending.push_front(key);
+                    }
+                }
             }
         }
     }
@@ -164,23 +213,57 @@ fn cover_cache_path(url: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join("Library/Caches/com.tapedeck.player/covers").join(format!("{h:016x}")))
 }
 
+fn is_cached_on_disk(url: &str) -> bool {
+    cover_cache_path(url).is_some_and(|p| p.is_file())
+}
+
+/// Read and decode a batch of already-cached covers off the Tokio async executor in one task.
+pub async fn load_cached_batch(items: Vec<(Key, String)>) -> Vec<(Key, Result<Handle, String>)> {
+    tokio::task::spawn_blocking(move || {
+        items
+            .into_iter()
+            .map(|(k, url)| {
+                let res = cover_cache_path(&url)
+                    .ok_or_else(|| "no cache dir".to_owned())
+                    .and_then(|p| std::fs::read(&p).map_err(|e| e.to_string()))
+                    .and_then(|bytes| {
+                        if bytes.is_empty() || bytes.len() > MAX_BYTES {
+                            Err("bad cached cover".to_owned())
+                        } else {
+                            decode(&bytes)
+                        }
+                    });
+                (k, res)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 pub async fn fetch(url: String) -> Result<Handle, String> {
     let bytes = fetch_bytes(&url).await?;
-    decode(&bytes)
+    tokio::task::spawn_blocking(move || decode(&bytes))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Fetch the 64 px cover and run the tint algorithm on it, all off the UI thread.
 /// `Ok(None)` means a greyscale cover: use the fallback tint.
 pub async fn fetch_tint(url: String) -> Result<Option<(iced::Color, iced::Color)>, String> {
     let bytes = fetch_bytes(&url).await?;
-    let img = decode_rgba(&bytes)?;
-    Ok(crate::tint::from_rgba(&img))
+    tokio::task::spawn_blocking(move || {
+        let img = decode_rgba(&bytes)?;
+        Ok(crate::tint::from_rgba(&img))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let cache_path = cover_cache_path(url);
-    if let Some(p) = &cache_path
-        && let Ok(bytes) = std::fs::read(p)
+    if let Some(p) = cache_path.clone()
+        && let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&p)).await
         && !bytes.is_empty()
         && bytes.len() <= MAX_BYTES
     {
@@ -201,16 +284,21 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&chunk);
     }
     // Only a JPEG/PNG (by its magic bytes) is kept: a captive portal's HTML page must not become the cover forever.
-    // The caller decodes it next anyway, so it isn't decoded twice here.
+    // Persist off the async executor so disk writes never stall concurrent fetches.
     if let Some(p) = cache_path
         && image::guess_format(&bytes).is_ok_and(|f| matches!(f, image::ImageFormat::Jpeg | image::ImageFormat::Png))
-        && let Some(dir) = p.parent()
-        && std::fs::create_dir_all(dir).is_ok()
     {
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let to_save = bytes.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(dir) = p.parent()
+                && std::fs::create_dir_all(dir).is_ok()
+            {
+                let tmp = p.with_extension("tmp");
+                if std::fs::write(&tmp, &to_save).is_ok() {
+                    let _ = std::fs::rename(&tmp, &p);
+                }
+            }
+        });
     }
     Ok(bytes)
 }
@@ -274,20 +362,20 @@ mod tests {
     #[test]
     fn visible_covers_jump_the_queue_in_order() {
         let mut c = Covers::default();
-        let off: Vec<Key> = (0..10).map(|i| k(&format!("off{i}"))).collect();
+        let off: Vec<Key> = (0..20).map(|i| k(&format!("off{i}"))).collect();
         c.want(off.clone(), false);
         // Two on screen now, one of them already waiting at the back.
-        c.want([k("on1"), off[9].clone()], true);
+        c.want([k("on1"), off[19].clone()], true);
         let first = c.next_fetches();
-        assert_eq!(first[..2], [k("on1"), off[9].clone()]);
-        assert_eq!(first[2..], off[..4]);
+        assert_eq!(first[..2], [k("on1"), off[19].clone()]);
+        assert_eq!(first[2..], off[..MAX_IN_FLIGHT - 2]);
         // The moved key is not fetched twice.
         let mut rest = Vec::new();
         for key in first {
             c.arrived(key, Err("x".into()));
             rest.extend(c.next_fetches());
         }
-        assert_eq!(rest.iter().filter(|x| **x == off[9]).count(), 0);
+        assert_eq!(rest.iter().filter(|x| **x == off[19]).count(), 0);
     }
 
     #[test]

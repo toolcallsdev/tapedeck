@@ -561,7 +561,22 @@ fn sync_window(d: &mut Desktop) -> Task<Msg> {
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    let ui_only = matches!(
+        m,
+        Msg::App(
+            Message::Frame(_)
+                | Message::Hover(_)
+                | Message::Unhover(_)
+                | Message::CoverLoaded(_, _)
+                | Message::CoversBatchLoaded(_)
+                | Message::DiscoverScrolled(_)
+                | Message::ListScrolled(_)
+        )
+    );
     let t = update_inner(d, m);
+    if ui_only {
+        return t;
+    }
     Task::batch([t, sync_window(d), now_playing(d)])
 }
 

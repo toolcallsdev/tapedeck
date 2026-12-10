@@ -106,6 +106,27 @@ fn resume_verdict(code: u16, content_range: Option<&str>, have: u64, total: Opti
     }
 }
 
+/// Shared blocking HTTP client for production streams (`idle == IDLE_TIMEOUT`), so tracks reuse warm
+/// keep-alive connections instead of spawning a fresh Tokio runtime + TLS stack per song.
+///
+/// In reqwest's blocking client, `ClientBuilder::timeout` applies to each read wait on its own (headers,
+/// then every body `read`), not to the whole download. Tests that pass a custom short `idle` build a
+/// dedicated client with that per-read timeout so steady streams aren't cut off.
+fn shared_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(IDLE_TIMEOUT)
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(|e| e.without_url().to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 fn fetch(url: &str, shared: &Shared, idle: Duration) {
     let finish = |err: Option<String>| {
         let mut s = shared.state.lock().unwrap();
@@ -113,17 +134,22 @@ fn fetch(url: &str, shared: &Shared, idle: Duration) {
         s.error = err;
         shared.ready.notify_all();
     };
-    // In reqwest's blocking client this timeout applies to each wait on its own (the response headers, then every
-    // read of the body), not to the whole download: see reqwest 0.12 blocking/response.rs `impl Read`. A healthy
-    // stream of any length keeps going; a connection that goes silent (a Wi-Fi blackhole) errors after `idle` and
-    // falls into the reconnect loop below instead of hanging the song.
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(idle)
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return finish(Some(e.without_url().to_string())),
+    let custom;
+    let client: &reqwest::blocking::Client = if idle == IDLE_TIMEOUT {
+        match shared_client() {
+            Ok(c) => c,
+            Err(e) => return finish(Some(e)),
+        }
+    } else {
+        custom = match reqwest::blocking::Client::builder()
+            .timeout(idle)
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return finish(Some(e.without_url().to_string())),
+        };
+        &custom
     };
     let mut buf = vec![0u8; 64 * 1024];
     // A Wi-Fi blip drops the connection; reconnect and ask only for the bytes still missing, so the song keeps

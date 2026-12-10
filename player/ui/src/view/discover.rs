@@ -87,7 +87,11 @@ impl App {
                 w::t("Discover", th::PAGE_TITLE, th::TEXT),
                 Space::new().width(Length::Fill),
                 w::t(ago, th::SECONDARY, th::TEXT_3),
-                w::pill(Some(icon::REFRESH), "Refresh", &[Cap::Cmd, Cap::K("R")], Pill::Ghost, true, Some(Message::RefreshFeed)),
+                if self.feed_refreshing {
+                    w::pill(Some(icon::REFRESH), "Refreshing\u{2026}", &[], Pill::Ghost, true, None)
+                } else {
+                    w::pill(Some(icon::REFRESH), "Refresh", &[Cap::Cmd, Cap::K("R")], Pill::Ghost, true, Some(Message::RefreshFeed))
+                },
             ]
             .spacing(th::S8)
             .align_y(iced::Center),

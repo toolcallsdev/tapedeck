@@ -135,3 +135,23 @@ jobs:
           path: ${{ steps.pkg.outputs.file }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Package Mac binary
+        if: matrix.target == 'mac'
+        id: mac_pkg
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' player/Cargo.toml | head -1)"
+          mkdir -p player/target/dist
+          name="Tapedeck-$version-macos-arm64.tar.gz"
+          tar -C player/target/release -czf "player/target/dist/$name" tapedeck-player
+          ls -lh "player/target/dist/$name"
+          echo "file=player/target/dist/$name" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.target == 'mac'
+        with:
+          name: ${{ steps.mac_pkg.outputs.name }}
+          path: ${{ steps.mac_pkg.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14

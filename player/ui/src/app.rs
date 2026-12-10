@@ -8,7 +8,9 @@ use crate::theme::{self as th, motion};
 use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
 use iced::{Color, Event, Point, Size, Subscription, Task, window};
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
@@ -190,20 +192,21 @@ pub enum Message {
     Go(Route),
     Back,
     Forward,
-    FeedLoaded(Result<Feed, String>),
+    FeedLoaded(u64, u64, Result<Feed, String>),
     RefreshFeed,
     SearchInput(String),
     SearchFire(u64, String, Option<&'static str>),
     SearchDone(u64, Result<SearchAll, String>),
-    AlbumLoaded(Result<Album, String>),
-    ArtistLoaded(Result<Artist, String>),
-    PlaylistLoaded(Result<Playlist, String>),
+    AlbumLoaded(u64, Result<Album, String>),
+    ArtistLoaded(u64, Result<Artist, String>),
+    PlaylistLoaded(u64, Result<Playlist, String>),
     LibraryLoaded(Result<Vec<Track>, String>),
     LikesLoaded(Result<Vec<Track>, String>),
     LyricsLoaded(String, Result<Option<Lyrics>, String>),
     /// The wait before asking once more for a song's untimed or missing lyrics is over.
     LyricsRetry(String),
     CoverLoaded(Key, Result<iced::widget::image::Handle, String>),
+    CoversBatchLoaded(u64, Vec<(Key, Result<iced::widget::image::Handle, String>)>),
     TintLoaded(String, Result<Option<(Color, Color)>, String>),
     // Playback
     PlayList(Vec<Track>, usize),
@@ -623,6 +626,13 @@ pub struct App {
     pub(crate) login_health: Load<Health>,
     health_seq: u64,
     pub(crate) feed: Load<Feed>,
+    /// True while a user-initiated feed refresh (`Refresh` / `⌘R`) is in flight.
+    pub(crate) feed_refreshing: bool,
+    /// Monotonic feed request counter and the sequence of the active manual refresh.
+    feed_seq: u64,
+    feed_refresh_seq: u64,
+    /// Bumped on sign-out and sign-in so late feed/page/cover responses from a previous account are dropped.
+    session_gen: u64,
     /// Top y of each Discover shelf in the scrolled list, and the list's total height.
     pub(crate) shelf_y: (Vec<f32>, f32),
     pub(crate) shelf_page: HashMap<usize, usize>,
@@ -637,6 +647,10 @@ pub struct App {
     pub(crate) album: Load<Album>,
     pub(crate) artist: Load<Artist>,
     pub(crate) playlist: Load<Playlist>,
+    /// In-memory page caches so revisiting albums/artists/playlists opens instantly while refreshing.
+    album_cache: LruCache<String, Album>,
+    artist_cache: LruCache<String, Artist>,
+    playlist_cache: LruCache<String, Playlist>,
     pub(crate) library: Load<Vec<Track>>,
     /// Library filter (⌘F): title, artist or album contains it; and the rows it leaves.
     pub(crate) library_filter: String,
@@ -750,7 +764,103 @@ pub struct App {
     first_sound: Option<Instant>,
     /// The shortcuts tip was considered this run (shown, or already shown before).
     tip_said: bool,
+    /// Video id of the next queued song whose HTTP stream was already pre-warmed on `audio`.
+    preloaded_next: Option<String>,
 }
+
+fn feed_cache_path(base: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in base.trim_end_matches('/').as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(std::path::PathBuf::from(home).join("Library/Caches/com.tapedeck.player").join(format!("feed-{h:016x}.json")))
+}
+
+#[cfg(not(test))]
+fn feed_disk_state() -> (&'static std::sync::atomic::AtomicU64, &'static std::sync::Mutex<()>) {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    (&GEN, &LOCK)
+}
+
+#[cfg(not(test))]
+fn load_cached_feed(base: &str) -> Option<Feed> {
+    let (_, lock) = feed_disk_state();
+    let _g = lock.lock().unwrap();
+    let p = feed_cache_path(base)?;
+    let text = std::fs::read_to_string(p).ok()?;
+    Feed::from_json(&text)
+}
+
+#[cfg(test)]
+fn load_cached_feed(_base: &str) -> Option<Feed> {
+    None
+}
+
+#[cfg(not(test))]
+fn save_cached_feed(base: &str, feed: &Feed) {
+    let Some(p) = feed_cache_path(base) else { return };
+    let Some(json) = feed.to_json() else { return };
+    let (gen_ref, _) = feed_disk_state();
+    let expected = gen_ref.load(std::sync::atomic::Ordering::Acquire);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = tokio::task::spawn_blocking(move || {
+        let (gen_ref, lock) = feed_disk_state();
+        let _g = lock.lock().unwrap();
+        // A sign-out happened after this save was queued: never write the old account's feed to disk.
+        if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+            return;
+        }
+        if let Some(dir) = p.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+            let ok = {
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                        .and_then(|mut f| f.write_all(json.as_bytes()))
+                        .is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::write(&tmp, &json).is_ok()
+                }
+            };
+            if ok {
+                let _ = std::fs::rename(&tmp, &p);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn save_cached_feed(_base: &str, _feed: &Feed) {}
+
+#[cfg(not(test))]
+fn clear_cached_feed(base: &str) {
+    let (gen_ref, lock) = feed_disk_state();
+    gen_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _g = lock.lock().unwrap();
+    if let Some(p) = feed_cache_path(base) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+fn clear_cached_feed(_base: &str) {}
 
 /// What a background task failed with, as one line for the UI.
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -829,6 +939,10 @@ impl App {
             login_health: Load::Idle,
             health_seq: 0,
             feed: Load::Idle,
+            feed_refreshing: false,
+            feed_seq: 0,
+            feed_refresh_seq: 0,
+            session_gen: 0,
             shelf_y: (Vec::new(), 0.0),
             shelf_page: HashMap::new(),
             quick_cols: [0.0; 3],
@@ -841,6 +955,9 @@ impl App {
             album: Load::Idle,
             artist: Load::Idle,
             playlist: Load::Idle,
+            album_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            artist_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            playlist_cache: LruCache::new(NonZeroUsize::new(16).unwrap()),
             library: Load::Idle,
             library_filter: String::new(),
             library_shown: Vec::new(),
@@ -925,9 +1042,27 @@ impl App {
             pl_sync: PlSync::default(),
             first_sound: None,
             tip_said: false,
+            preloaded_next: None,
         };
         let task = if signed_in {
-            Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status(), app.load_my_playlists()])
+            // Hydrate Discover immediately from the local disk cache (no token stored) so reopening
+            // paints real shelves + cached covers on frame 1 while the fresh feed loads silently.
+            let warm_covers = if let Some(cached) = load_cached_feed(&app.login.0) {
+                app.feed = Load::Ready(cached);
+                app.layout_shelves();
+                app.layout_quick_cols();
+                app.want_discover_covers(false)
+            } else {
+                Task::none()
+            };
+            Task::batch([
+                warm_covers,
+                app.load_feed(false),
+                app.load_whoami(),
+                app.load_jobs(),
+                app.load_status(),
+                app.load_my_playlists(),
+            ])
         } else {
             // First run: say at once whether the default address answers.
             app.update(Message::CheckHealth(0))
@@ -1036,6 +1171,20 @@ impl App {
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
         (free / 2.0).max(th::SIDE_HEAD + 2.0 * th::SIDE_ROW + th::S8 + th::S12)
+    }
+
+    /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
+    pub(crate) fn column_upnext_fit(&self) -> usize {
+        let playlists_h = if self.playlists_forbidden() {
+            0.0
+        } else {
+            let n = self.my_playlists.ready().map_or(0, |v| v.len());
+            let want = th::SIDE_HEAD + (n + 2) as f32 * th::SIDE_ROW + th::S8 + th::S12;
+            want.min(self.column_lists_max())
+        };
+        let head_h = th::S14 + th::KEYCAP_SIZE + th::S6;
+        let avail = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP - playlists_h - head_h;
+        ((avail / th::ROW).floor() as usize).clamp(1, th::COLUMN_UPNEXT_ROWS)
     }
 
     fn load_status(&self) -> Task<Message> {
@@ -1187,11 +1336,70 @@ impl App {
     }
 
     pub(crate) fn load_feed(&mut self, refresh: bool) -> Task<Message> {
+        if refresh && self.feed_refreshing {
+            return Task::none();
+        }
+        self.feed_seq += 1;
+        let seq = self.feed_seq;
+        if refresh {
+            self.feed_refreshing = true;
+            self.feed_refresh_seq = seq;
+        }
         if !matches!(self.feed, Load::Ready(_)) {
             self.feed = Load::Loading;
         }
+        let session = self.session_gen;
         let c = self.client.clone();
-        Task::perform(async move { c.feed(refresh).await.map_err(err) }, Message::FeedLoaded)
+        Task::perform(async move { c.feed(refresh).await.map_err(err) }, move |r| Message::FeedLoaded(session, seq, r))
+    }
+
+    /// Reload the page currently open without blanking already-shown content (⌘R).
+    pub(crate) fn reload_current(&mut self) -> Task<Message> {
+        let session = self.session_gen;
+        match self.route.clone() {
+            Route::Discover => self.load_feed(true),
+            Route::Album(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.album(&id).await.map_err(err) }, move |r| Message::AlbumLoaded(session, r))
+            }
+            Route::Artist(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.artist(&id).await.map_err(err) }, move |r| Message::ArtistLoaded(session, r))
+            }
+            Route::Playlist(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.playlist(&id).await.map_err(err) }, move |r| Message::PlaylistLoaded(session, r))
+            }
+            Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
+            Route::Library => {
+                let c = self.client.clone();
+                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+            }
+            Route::Likes => {
+                let c = self.client.clone();
+                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+            }
+            Route::History => {
+                let c = self.client.clone();
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+            }
+            Route::Activity => self.load_jobs(),
+            Route::System => Task::batch([self.load_status(), self.load_jobs()]),
+            Route::Privacy => {
+                let c = self.client.clone();
+                let c2 = c.clone();
+                Task::batch([
+                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                ])
+            }
+            Route::Profile => {
+                let c = self.client.clone();
+                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+            }
+            Route::Import => self.load_import(),
+            Route::Login | Route::Search | Route::Queue | Route::NowPlaying => Task::none(),
+        }
     }
 
     /// Queue one cover (a page's hero art) at `px`, ahead of everything waiting.
@@ -1213,21 +1421,22 @@ impl App {
         self.pump_covers()
     }
 
-    /// Start fetches while fewer than six are in flight. The tint sample shares the slots.
+    /// Start disk-cached cover batches (zero network slots, one redraw per batch) and network fetches.
     fn pump_covers(&mut self) -> Task<Message> {
-        let tasks: Vec<Task<Message>> = self
-            .covers
-            .next_fetches()
-            .into_iter()
-            .map(|key| {
-                let url = self.client.cover_url(&key.0, key.1);
-                if key.1 == PX_TINT {
-                    Task::perform(covers::fetch_tint(url), move |r| Message::TintLoaded(key.0.clone(), r))
-                } else {
-                    Task::perform(covers::fetch(url), move |r| Message::CoverLoaded(key.clone(), r))
-                }
-            })
-            .collect();
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        let session = self.session_gen;
+        let cached = self.covers.take_cached(|k| self.client.cover_url(&k.0, k.1));
+        if !cached.is_empty() {
+            tasks.push(Task::perform(covers::load_cached_batch(cached), move |b| Message::CoversBatchLoaded(session, b)));
+        }
+        for key in self.covers.next_fetches() {
+            let url = self.client.cover_url(&key.0, key.1);
+            if key.1 == PX_TINT {
+                tasks.push(Task::perform(covers::fetch_tint(url), move |r| Message::TintLoaded(key.0.clone(), r)));
+            } else {
+                tasks.push(Task::perform(covers::fetch(url), move |r| Message::CoverLoaded(key.clone(), r)));
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -1399,6 +1608,7 @@ impl App {
             match fx {
                 Effect::Load { video_id, play, .. } => {
                     self.held_at_end = false;
+                    self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
                     if !play {
@@ -1410,10 +1620,11 @@ impl App {
                     self.lyric_line = (None, self.track_start);
                     let next: Vec<Track> = self.upcoming().take(8).cloned().collect();
                     let cur: Vec<Track> = self.queue.current().cloned().into_iter().collect();
-                    tasks.push(self.want_covers(cur.iter(), PX_LARGE, true));
-                    tasks.push(self.want_covers(cur.iter().chain(&next), PX_SMALL, true));
-                    // Last in, first out of the queue: the tint colours the whole window.
+                    self.covers.want(cur.iter().filter_map(|t| t.cover.clone()).map(|c| (c, PX_LARGE)), true);
+                    self.covers.want(cur.iter().chain(&next).filter_map(|t| t.cover.clone()).map(|c| (c, PX_SMALL)), true);
+                    // Last in, first out of the queue: the tint colours the whole window and takes the first free slot.
                     tasks.push(self.retint());
+                    tasks.push(self.pump_covers());
                     if self.route == Route::NowPlaying {
                         tasks.push(self.load_lyrics());
                     }
@@ -1516,16 +1727,41 @@ impl App {
         let load = match route {
             Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
-                self.album = Load::Loading;
-                Task::perform(async move { c.album(&id).await.map_err(err) }, Message::AlbumLoaded)
+                let session = self.session_gen;
+                let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
+                    let cover = self.want_cover(a.cover.clone(), PX_LARGE);
+                    self.album = Load::Ready(a);
+                    cover
+                } else {
+                    self.album = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.album(&id).await.map_err(err) }, move |r| Message::AlbumLoaded(session, r))])
             }
             Route::Artist(id) => {
-                self.artist = Load::Loading;
-                Task::perform(async move { c.artist(&id).await.map_err(err) }, Message::ArtistLoaded)
+                let session = self.session_gen;
+                let cached = if let Some(a) = self.artist_cache.get(&id).cloned() {
+                    let photo = self.want_cover(a.cover.clone(), PX_LARGE);
+                    let songs = a.songs.clone();
+                    self.artist = Load::Ready(a);
+                    Task::batch([photo, self.want_covers(songs.iter(), PX_SMALL, true)])
+                } else {
+                    self.artist = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.artist(&id).await.map_err(err) }, move |r| Message::ArtistLoaded(session, r))])
             }
             Route::Playlist(id) => {
-                self.playlist = Load::Loading;
-                Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)
+                let session = self.session_gen;
+                let cached = if let Some(p) = self.playlist_cache.get(&id).cloned() {
+                    let t = Task::batch([self.want_cover(p.cover.clone(), PX_LARGE), self.want_covers(p.tracks.iter().take(40), PX_SMALL, true)]);
+                    self.playlist = Load::Ready(p);
+                    t
+                } else {
+                    self.playlist = Load::Loading;
+                    Task::none()
+                };
+                Task::batch([cached, Task::perform(async move { c.playlist(&id).await.map_err(err) }, move |r| Message::PlaylistLoaded(session, r))])
             }
             Route::MyPlaylist(id) => {
                 self.pl_edit = None;
@@ -1844,6 +2080,7 @@ impl App {
                 )
             }
             Message::LoginDone(Ok(s)) => {
+                self.session_gen += 1;
                 self.store.save(&s);
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
@@ -1862,6 +2099,7 @@ impl App {
                 self.name_edit = None;
                 self.lan = None;
                 self.import_session += 1;
+                self.session_gen += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();
@@ -1870,7 +2108,7 @@ impl App {
                 let old = self.client.clone();
                 let base = self.login.0.clone();
                 self.store.clear();
-                self.audio.pause();
+                self.audio.stop();
                 self.sleep = None;
                 self.sleep_gain = 1.0;
                 self.held_at_end = false;
@@ -1883,6 +2121,8 @@ impl App {
                 self.forward.clear();
                 self.route = Route::Login;
                 self.feed = Load::Idle;
+                self.feed_refreshing = false;
+                clear_cached_feed(&base);
                 self.shelf_y = (Vec::new(), 0.0);
                 self.shelf_page.clear();
                 self.focus = None;
@@ -1891,6 +2131,10 @@ impl App {
                 self.album = Load::Idle;
                 self.artist = Load::Idle;
                 self.playlist = Load::Idle;
+                self.album_cache.clear();
+                self.artist_cache.clear();
+                self.playlist_cache.clear();
+                self.preloaded_next = None;
                 self.library = Load::Idle;
                 self.library_filter.clear();
                 self.library_shown.clear();
@@ -1947,13 +2191,27 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(Ok(f)) => {
+            Message::FeedLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::FeedLoaded(_, seq, Ok(f)) => {
+                if seq >= self.feed_refresh_seq {
+                    self.feed_refreshing = false;
+                }
+                save_cached_feed(&self.login.0, &f);
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
                 Task::batch([self.want_discover_covers(true), self.onboarding_feed_landed()])
             }
-            Message::FeedLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.feed = Load::Failed(e)),
+            Message::FeedLoaded(_, seq, Err(e)) => {
+                if seq >= self.feed_refresh_seq {
+                    self.feed_refreshing = false;
+                }
+                self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.feed, Load::Ready(_)) {
+                        a.feed = Load::Failed(e);
+                    }
+                })
+            }
             Message::SearchInput(q) => {
                 self.search_q = q;
                 self.search()
@@ -2076,16 +2334,34 @@ impl App {
                 }
                 Task::none()
             }
-            Message::AlbumLoaded(r) => match r {
+            Message::AlbumLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::AlbumLoaded(_, r) => match r {
                 Ok(a) => {
+                    self.album_cache.put(a.album_id.clone(), a.clone());
+                    let matches_route = match &self.route {
+                        Route::Album(id) => *id == a.album_id,
+                        _ => true,
+                    };
+                    if !matches_route {
+                        return Task::none();
+                    }
                     let t = self.want_cover(a.cover.clone(), PX_LARGE);
                     self.album = Load::Ready(a);
                     t
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.album = Load::Failed(e)),
             },
-            Message::ArtistLoaded(r) => match r {
+            Message::ArtistLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::ArtistLoaded(_, r) => match r {
                 Ok(a) => {
+                    self.artist_cache.put(a.artist_id.clone(), a.clone());
+                    let matches_route = match &self.route {
+                        Route::Artist(id) => *id == a.artist_id,
+                        _ => true,
+                    };
+                    if !matches_route {
+                        return Task::none();
+                    }
                     // Photo first, then the song rows, then the first page of each shelf.
                     let n = self.cards_per_page() + 1;
                     let shelves: Vec<Track> =
@@ -2098,8 +2374,17 @@ impl App {
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.artist = Load::Failed(e)),
             },
-            Message::PlaylistLoaded(r) => match r {
+            Message::PlaylistLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::PlaylistLoaded(_, r) => match r {
                 Ok(p) => {
+                    self.playlist_cache.put(p.playlist_id.clone(), p.clone());
+                    let matches_route = match &self.route {
+                        Route::Playlist(id) => *id == p.playlist_id,
+                        _ => true,
+                    };
+                    if !matches_route {
+                        return Task::none();
+                    }
                     let t = Task::batch([self.want_cover(p.cover.clone(), PX_LARGE), self.want_covers(p.tracks.iter().take(40), PX_SMALL, true)]);
                     self.playlist = Load::Ready(p);
                     t
@@ -2149,6 +2434,11 @@ impl App {
             }
             Message::CoverLoaded(k, r) => {
                 self.covers.arrived(k, r);
+                self.pump_covers()
+            }
+            Message::CoversBatchLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::CoversBatchLoaded(_, batch) => {
+                self.covers.arrived_cached(batch);
                 self.pump_covers()
             }
             Message::TintLoaded(cover, r) => {
@@ -3338,6 +3628,17 @@ impl App {
         }
         let dur = self.duration();
         fx.extend(self.queue.on_progress(self.position, dur));
+        // Pre-warm the next queued song's HTTP stream once this song is underway so Next or track
+        // end starts from RAM with zero network wait.
+        if self.audio.is_playing() && (self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
+            let next_id = self.upcoming().next().and_then(|t| t.video_id.clone());
+            if let Some(next_id) = next_id
+                && self.preloaded_next.as_deref() != Some(next_id.as_str())
+            {
+                self.audio.preload(&self.client.stream_url(&next_id));
+                self.preloaded_next = Some(next_id);
+            }
+        }
         let finished = self.audio.is_finished();
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
@@ -3516,7 +3817,7 @@ impl App {
             K::Character("[") if cmd => self.update(Message::Back),
             K::Character("]") if cmd => self.update(Message::Forward),
             K::Character("\\") if cmd => self.update(Message::ToggleColumn),
-            K::Character("r") if cmd => self.load_feed(true),
+            K::Character("r") if cmd => self.reload_current(),
             K::Character("l") if cmd => match self.selection() {
                 Some(t) => self.update(Message::Like(t)),
                 None => Task::none(),
@@ -3970,6 +4271,7 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub preloads: Vec<String>,
         pub pauses: usize,
         pub speaker: Option<String>,
         pub finished: bool,
@@ -3985,6 +4287,9 @@ mod tests {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
             c.paused = false;
+        }
+        fn preload(&mut self, url: &str) {
+            self.0.borrow_mut().preloads.push(url.to_owned());
         }
         fn play(&mut self) {
             self.0.borrow_mut().paused = false;
@@ -4468,7 +4773,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Album("MPREa".into())));
         let _ = app.view();
-        let _ = app.update(Message::AlbumLoaded(Ok(album())));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
         // The hero cover is fetched first.
         assert!(app.covers.is_in_flight(&("hero".into(), PX_LARGE)));
         let _ = app.view();
@@ -4516,7 +4821,7 @@ mod tests {
         };
         let _ = app.update(Message::Go(Route::Artist("UCd".into())));
         let _ = app.view();
-        let _ = app.update(Message::ArtistLoaded(Ok(a)));
+        let _ = app.update(Message::ArtistLoaded(0, Ok(a)));
         assert!(app.covers.is_in_flight(&("photo".into(), PX_LARGE)));
         let _ = app.view();
         let _ = app.update(Message::StripPage("artist-albums", 1));
@@ -4745,9 +5050,9 @@ mod tests {
     fn offline_blocks_play_until_the_server_answers() {
         let (mut app, calls) = test_app();
         // A bad answer is a page error, not offline.
-        let _ = app.update(Message::FeedLoaded(Err("bad answer from the server: missing field".into())));
+        let _ = app.update(Message::FeedLoaded(0, 1, Err("bad answer from the server: missing field".into())));
         assert!(app.offline.is_none());
-        let _ = app.update(Message::FeedLoaded(Err("network: connection refused".into())));
+        let _ = app.update(Message::FeedLoaded(0, 2, Err("network: connection refused".into())));
         assert!(app.offline.is_some());
         let _ = app.view();
         // Play and search are off; the pane does not open.
@@ -4798,7 +5103,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
         assert!(app.narrow() && !app.column_shown());
-        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
         let _ = app.view();
         // The "more" sheet on a Quick picks row.
         let _ = app.update(Message::PlayShelf(1, 0));
@@ -4820,7 +5125,7 @@ mod tests {
     #[test]
     fn top_bar_keeps_the_account_button_on_screen_at_every_width() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
         let mut compact_seen = false;
         let mut phone_seen = false;
         for w in (600..=1600).step_by(25) {
@@ -4851,7 +5156,7 @@ mod tests {
     #[test]
     fn tour_walks_five_stops_and_skip_ends_it() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
         let _ = app.update(Message::TourStart);
         for i in 0..crate::view::tour::STOPS.len() {
             assert_eq!(app.tour, Some(i));
@@ -4887,16 +5192,17 @@ mod tests {
     #[test]
     fn tint_fetch_waits_for_a_cover_slot() {
         let (mut app, _) = test_app();
-        app.covers.want((0..6).map(|i| (format!("busy{i}"), PX_SMALL)), true);
+        let cap = covers::MAX_IN_FLIGHT;
+        app.covers.want((0..cap).map(|i| (format!("busy{i}"), PX_SMALL)), true);
         let _ = app.covers.next_fetches();
-        assert_eq!(app.covers.in_flight(), 6);
+        assert_eq!(app.covers.in_flight(), cap);
         let _ = app.update(Message::PlayList(vec![song("v1", "tint-me")], 0));
-        // Six already run: the tint sample may not start a seventh request.
-        assert_eq!(app.covers.in_flight(), 6);
+        // All slots already run: the tint sample may not start another request.
+        assert_eq!(app.covers.in_flight(), cap);
         // The first slot that frees up goes to the tint (it colours the whole window).
         let _ = app.update(Message::CoverLoaded(("busy0".into(), PX_SMALL), Err("gone".into())));
         assert!(app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
-        assert_eq!(app.covers.in_flight(), 6);
+        assert_eq!(app.covers.in_flight(), cap);
         // Its answer frees the slot again.
         let _ = app.update(Message::TintLoaded("tint-me".into(), Ok(None)));
         assert!(!app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
@@ -5784,5 +6090,105 @@ mod tests {
         let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
         assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
         assert!(!app.import_polling, "and polling can start again after signing back in");
+    }
+
+    #[test]
+    fn refresh_dedupes_in_flight_and_clears_on_response() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        assert!(!app.feed_refreshing);
+        let _ = app.update(Message::RefreshFeed);
+        let refresh_seq = app.feed_refresh_seq;
+        assert!(app.feed_refreshing);
+        // A second refresh while one is already in flight is a no-op and keeps the existing feed shown.
+        let _ = app.update(Message::RefreshFeed);
+        assert!(app.feed_refreshing);
+        assert!(matches!(app.feed, Load::Ready(_)));
+        // An older startup feed response landing during a manual refresh does not clear `feed_refreshing`.
+        let _ = app.update(Message::FeedLoaded(0, refresh_seq - 1, Ok(feed())));
+        assert!(app.feed_refreshing);
+        // A transient error for the active refresh keeps the existing feed on screen and clears the busy flag.
+        let _ = app.update(Message::FeedLoaded(0, refresh_seq, Err("server said 503".into())));
+        assert!(!app.feed_refreshing);
+        assert!(matches!(app.feed, Load::Ready(_)));
+    }
+
+    #[test]
+    fn revisiting_cached_album_shows_immediately_and_signout_clears_cache() {
+        let (mut app, _) = test_app();
+        let alb = Album {
+            album_id: "MPRE1".into(),
+            title: "Test Album".into(),
+            year: Some("2026".into()),
+            cover: None,
+            artists: vec!["Artist".into()],
+            tracks: vec![song("v1", "c1")],
+        };
+        let _ = app.update(Message::Go(Route::Album("MPRE1".into())));
+        assert!(matches!(app.album, Load::Loading));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(alb.clone())));
+        let _ = app.update(Message::Go(Route::Discover));
+        // Revisiting the album hydrates immediately from the LRU cache instead of flashing a blank skeleton.
+        let _ = app.update(Message::Go(Route::Album("MPRE1".into())));
+        assert!(app.album.ready().is_some_and(|a| a.album_id == "MPRE1"));
+        // Sign out drops all cached pages and ignores late responses from the old session.
+        let _ = app.update(Message::SignOut);
+        assert!(app.album_cache.is_empty());
+        let _ = app.update(Message::FeedLoaded(0, 99, Ok(feed())));
+        assert!(matches!(app.feed, Load::Idle), "stale feed from signed-out session must be dropped");
+        let _ = app.update(Message::AlbumLoaded(0, Ok(alb)));
+        assert!(app.album_cache.is_empty(), "stale album from signed-out session must be dropped");
+    }
+
+    #[test]
+    fn cmd_r_reloads_current_page_without_marking_discover_refreshing() {
+        let (mut app, _) = test_app();
+        let cmd_r = || {
+            Message::Key(
+                keyboard::Event::KeyPressed {
+                    key: K::Character("r".into()),
+                    modified_key: K::Character("r".into()),
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard,
+                    modifiers: Modifiers::COMMAND,
+                    text: None,
+                    repeat: false,
+                },
+                false,
+            )
+        };
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(cmd_r());
+        assert!(!app.feed_refreshing, "⌘R on Library should reload Library, not mark Discover refreshing");
+        app.route = Route::Login;
+        let _ = app.update(cmd_r());
+        assert!(!app.feed_refreshing, "⌘R on Login must never trigger an unauthenticated feed refresh");
+    }
+
+    #[test]
+    fn column_upnext_fit_never_clips_at_900px() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        let fit = app.column_upnext_fit();
+        assert!((1..=4).contains(&fit), "at 900px with volume + playlists, expected 1..=4 whole rows, got {fit}");
+        let _ = app.update(Message::Resized(Size::new(1440.0, 1400.0)));
+        assert!(app.column_upnext_fit() > fit, "taller window shows more whole rows");
+    }
+
+    #[test]
+    fn tick_preloads_next_track_once_underway() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 2.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(calls.borrow().preloads.is_empty(), "too early to preload at 2 s");
+        calls.borrow_mut().pos = 9.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+        assert!(calls.borrow().preloads[0].contains("/api/stream/v2"));
+        // Subsequent ticks do not re-preload the same track.
+        calls.borrow_mut().pos = 12.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
     }
 }

@@ -3,8 +3,14 @@
 pub trait AudioBackend {
     /// Start loading `stream_url` (already carrying `?t=<token>`) and play it when ready.
     fn load(&mut self, stream_url: &str);
+    /// Pre-warm the next track's HTTP stream in the background so track transitions start without waiting.
+    fn preload(&mut self, _stream_url: &str) {}
     fn play(&mut self);
     fn pause(&mut self);
+    /// Stop playback and cancel any active or preloaded network stream (used on sign-out).
+    fn stop(&mut self) {
+        self.pause();
+    }
     fn seek(&mut self, seconds: f64);
     /// 0.0..=1.0
     fn set_volume(&mut self, volume: f32);

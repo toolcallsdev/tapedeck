@@ -79,7 +79,7 @@ pub enum Kind {
     Playlist,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Feed {
     pub generated: f64,
     #[serde(default)]
@@ -87,7 +87,17 @@ pub struct Feed {
     pub shelves: Vec<Shelf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Feed {
+    pub fn to_json(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    pub fn from_json(s: &str) -> Option<Self> {
+        serde_json::from_str(s).ok()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Shelf {
     pub id: String,
     pub title: String,

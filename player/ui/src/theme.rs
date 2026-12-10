@@ -430,7 +430,7 @@ pub const SKEL_ROWS: usize = 6;
 /// Sidebar playlist row, and the section's label line (its small New and Import buttons, and 2 under it).
 pub const SIDE_ROW: f32 = 34.0;
 pub const SIDE_HEAD: f32 = BUTTON_SM_H + S2;
-/// Height of the column above "Up next": brand, cover, title lines, seek, times, transport, as laid out.
+/// Height of the column above "Up next": brand, cover, title lines, seek, times, transport, volume, as laid out.
 pub const COLUMN_TOP: f32 = S14
     + ICON_BUTTON
     + S12
@@ -444,7 +444,9 @@ pub const COLUMN_TOP: f32 = S14
     + S4
     + NUM.line
     + S2
-    + PLAY_COLUMN;
+    + PLAY_COLUMN
+    + S6
+    + ICON_SM;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;

@@ -4959,6 +4959,7 @@ dependencies = [
  "lru 0.12.5",
  "reqwest",
  "tapedeck-core",
+ "tokio",
 ]
 
 [[package]]

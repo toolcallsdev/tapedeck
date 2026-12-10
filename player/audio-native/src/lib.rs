@@ -27,10 +27,23 @@ use symphonia::core::units::Time;
 use tapedeck_core::AudioBackend;
 
 const CHANNELS: usize = 2;
-/// About 1.5 s of audio at 48 kHz: enough to ride over a slow decode or network blip.
-const RING_SAMPLES: usize = 48_000 * CHANNELS * 3 / 2;
+/// About 4 s of audio at 48 kHz: generous headroom over decode bursts or brief network blips.
+const RING_SAMPLES: usize = 48_000 * CHANNELS * 4;
 /// Gain ramp length in output frames (~6 ms): long enough to avoid clicks, short enough to feel instant.
 const RAMP_FRAMES: f32 = 288.0;
+/// Short decay (~1.5 ms at 48 kHz) used when audio stops abruptly (flush or mid-song underrun) so the
+/// waveform eases to zero instead of snapping with a pop.
+const DECLICK_FRAMES: f32 = 72.0;
+/// Initial prebuffer before sound starts after a load or seek (~100 ms): short enough to feel instant,
+/// enough to absorb jitter between the first and second HTTP chunks.
+const START_PREBUFFER_MS: u32 = 100;
+/// Refill target after a mid-song underrun (~250 ms): stops rapid stutter-click loops on choppy Wi-Fi.
+const UNDERRUN_PREBUFFER_MS: u32 = 250;
+
+fn prebuffer_samples(rate: u32, ms: u32) -> u32 {
+    let frames = (rate as u64 * ms as u64 / 1000).max(256);
+    ((frames as usize * CHANNELS).min(RING_SAMPLES / 2)) as u32
+}
 
 fn f32_atomic(v: f32) -> AtomicU32 {
     AtomicU32::new(v.to_bits())
@@ -61,6 +74,13 @@ struct Shared {
     volume: AtomicU32,
     /// Decoder asks the callback to drop everything buffered (seek / new track).
     flush: AtomicBool,
+    /// Hold output silent until the ring accumulates `rebuffer_samples` (or `eof`) so playback never
+    /// starts on a single 23 ms AAC frame or rapid-stutters on a network blip.
+    buffering: AtomicBool,
+    rebuffer_samples: AtomicU32,
+    /// Monotonic generation bumped on every `load()`; old decode threads check this under the producer
+    /// lock so cancelled tracks can never push stale samples after a flush.
+    track_gen: AtomicU64,
     /// Frames the callback has played since the last flush.
     played: AtomicU64,
     /// Track time (seconds) at the last flush.
@@ -79,6 +99,9 @@ impl Shared {
             playing: AtomicBool::new(false),
             volume: f32_atomic(1.0),
             flush: AtomicBool::new(false),
+            buffering: AtomicBool::new(false),
+            rebuffer_samples: AtomicU32::new(prebuffer_samples(out_rate, START_PREBUFFER_MS)),
+            track_gen: AtomicU64::new(0),
             played: AtomicU64::new(0),
             base: AtomicU64::new(0f64.to_bits()),
             duration: AtomicU64::new(f64::NAN.to_bits()),
@@ -113,6 +136,8 @@ pub struct NativePlayer {
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
     current: Option<TrackHandle>,
+    /// Next track's HTTP stream warmed in the background so `load` starts with zero network wait.
+    preloaded: Option<(String, HttpSource)>,
     speakers: Arc<Speakers>,
     /// The output thread, woken at once when the pick changes.
     out_thread: Option<std::thread::Thread>,
@@ -132,38 +157,21 @@ impl NativePlayer {
         let rb = HeapRb::<f32>::new(RING_SAMPLES);
         let (producer, consumer) = rb.split();
         let consumer = Arc::new(Mutex::new(consumer));
+        // Start with macOS's typical 48 kHz native rate so the UI thread never blocks on CoreAudio
+        // startup; when the output thread opens the real speaker, any rate difference triggers a
+        // clean resampler swap via `rate_changed`.
+        let shared = Arc::new(Shared::new(48_000));
         let speakers = Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) });
-        let (tx, rx) = std::sync::mpsc::channel();
         let sp = speakers.clone();
+        let out_shared = shared.clone();
         // cpal::Stream is !Send on macOS, so it lives on its own thread for the whole session.
         let handle = std::thread::Builder::new()
             .name("tapedeck-audio-out".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let Some(device) = host.default_output_device() else {
-                    let _ = tx.send(Err("no audio output device".to_owned()));
-                    return;
-                };
-                let shared = match output_config(&device) {
-                    Ok(c) => Arc::new(Shared::new(c.sample_rate().0)),
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                };
-                let first = open_stream(&device, consumer.clone(), shared.clone(), sp.clone())
-                    .and_then(|(st, _)| st.play().map_err(|e| e.to_string()).map(|_| st));
-                let mut stream = match first {
-                    Ok(st) => Some(st),
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                };
-                *sp.open.lock().unwrap() = device.name().ok();
-                let _ = tx.send(Ok(shared.clone()));
-                loop {
-                    std::thread::park_timeout(DEVICE_CHECK);
+                let mut stream: Option<cpal::Stream> = None;
+                // Open the initial output right away (respecting any speaker already requested).
+                let open_now = |stream: &mut Option<cpal::Stream>| {
                     let wants_list = sp.want.lock().unwrap().is_some();
                     let available = if wants_list { device_names(&host) } else { Vec::new() };
                     let default = host.default_output_device().and_then(|d| d.name().ok());
@@ -171,15 +179,44 @@ impl NativePlayer {
                         &sp,
                         &available,
                         default.as_deref(),
-                        &mut stream,
-                        |target| host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target))),
-                        |device| switch_to(&device, &consumer, &shared, &sp),
+                        stream,
+                        |target| {
+                            if sp.want.lock().unwrap().is_none() {
+                                host.default_output_device()
+                                    .filter(|d| d.name().ok().as_deref() == Some(target))
+                                    .or_else(|| host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target))))
+                            } else {
+                                host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target)))
+                            }
+                        },
+                        |device| switch_to(&device, &consumer, &out_shared, &sp),
                     );
+                };
+                open_now(&mut stream);
+                if stream.is_none() {
+                    *out_shared.error.lock().unwrap() = Some("no audio output device".to_owned());
+                    sp.reopen.store(true, Ordering::Relaxed);
+                }
+                loop {
+                    std::thread::park_timeout(DEVICE_CHECK);
+                    open_now(&mut stream);
+                    if stream.is_some() {
+                        let mut err = out_shared.error.lock().unwrap();
+                        if err.as_deref() == Some("no audio output device") {
+                            *err = None;
+                        }
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
-        let shared = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { shared, producer: Arc::new(Mutex::new(producer)), current: None, speakers, out_thread: Some(handle.thread().clone()) })
+        Ok(Self {
+            shared,
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers,
+            out_thread: Some(handle.thread().clone()),
+        })
     }
 
     pub fn output_rate(&self) -> u32 {
@@ -235,11 +272,15 @@ fn switch_to(
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
 ) -> Result<cpal::Stream, String> {
-    // Where the music is, counted at the old rate (the new one would misread the frames played).
+    // Snapshot track generation and position at the old rate before blocking on CoreAudio open.
+    let gen_before = shared.track_gen.load(Ordering::Acquire);
     let pos = shared.position();
     let before = shared.out_rate.load(Ordering::Relaxed);
     let (stream, rate) = open_stream(device, cons.clone(), shared.clone(), sp.clone())?;
     if rate != before {
+        // If a new track loaded while `open_stream` blocked, never seek the new track to the old
+        // track's timestamp; start it cleanly at 0.0 instead.
+        let target_pos = if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { 0.0 };
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
         // over yet, and the re-seek decodes the ending again.
         shared.eof.store(false, Ordering::Relaxed);
@@ -248,24 +289,154 @@ fn switch_to(
         // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
         // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
         cons.lock().unwrap().clear();
-        request_flush(shared, pos);
+        request_flush(shared, target_pos);
         shared.rate_changed.store(true, Ordering::Release);
     }
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
-/// The format to open a speaker with. YouTube AAC is 44.1 kHz; opening the device at that rate means no
-/// resampling at all.
+/// The format to open a speaker with. Prefer the device's native default config when it is stereo
+/// F32 so CoreAudio never probes AUHAL formats (`supported_output_configs` triggers repeated
+/// `SelectDevice` / `AudioConverter` churn on macOS) or fights the hardware sample rate (e.g.
+/// forcing 44.1 kHz onto 48 kHz speakers or Bluetooth AirPods, which causes `StartIO` error 35
+/// stalls). Our cubic resampler handles 44.1 kHz → 48 kHz cleanly in-process.
 fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(def) = device.default_output_config()
+        && def.channels() as usize == CHANNELS
+        && def.sample_format() == cpal::SampleFormat::F32
+    {
+        return Ok(def);
+    }
     device
         .supported_output_configs()
         .map_err(|e| e.to_string())?
         .filter(|c| c.channels() as usize == CHANNELS && c.sample_format() == cpal::SampleFormat::F32)
-        .find(|c| (c.min_sample_rate().0..=c.max_sample_rate().0).contains(&44_100))
-        .map(|c| c.with_sample_rate(cpal::SampleRate(44_100)))
+        .find(|c| (c.min_sample_rate().0..=c.max_sample_rate().0).contains(&48_000))
+        .map(|c| c.with_sample_rate(cpal::SampleRate(48_000)))
+        .or_else(|| {
+            device
+                .supported_output_configs()
+                .ok()?
+                .find(|c| c.channels() as usize == CHANNELS && c.sample_format() == cpal::SampleFormat::F32)
+                .map(|c| c.with_max_sample_rate())
+        })
         .or_else(|| device.default_output_config().ok())
         .ok_or_else(|| "no usable output format".to_owned())
+}
+
+/// Real-time audio callback state: no locks, no allocations, smooth gain ramps and de-click tails.
+struct CallbackState {
+    gain: f32,
+    /// Last output sample emitted per channel, decayed smoothly to 0 on flush or underrun.
+    last: [f32; CHANNELS],
+    /// Remaining decay factor in `0.0..=1.0` for `last` after an abrupt stop.
+    declick: f32,
+}
+
+impl CallbackState {
+    fn new() -> Self {
+        Self { gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
+    }
+
+    #[inline]
+    fn write_tail(&mut self, chunk: &mut [f32]) {
+        if self.declick > 0.0 {
+            let decay_step = 1.0 / DECLICK_FRAMES;
+            self.declick = (self.declick - decay_step).max(0.0);
+            let scale = self.declick;
+            for (i, o) in chunk.iter_mut().enumerate() {
+                *o = self.last[i.min(CHANNELS - 1)] * scale;
+            }
+            if self.declick == 0.0 {
+                self.last = [0.0; CHANNELS];
+            }
+        } else {
+            chunk.fill(0.0);
+        }
+    }
+
+    fn start_declick(&mut self) {
+        if self.declick > 0.0 {
+            // Preserve the current decayed amplitude if a second stop arrives mid-tail so it never jumps up.
+            self.last = [self.last[0] * self.declick, self.last[1] * self.declick];
+        }
+        if self.last[0] != 0.0 || self.last[1] != 0.0 {
+            self.declick = 1.0;
+        }
+    }
+
+    fn render(&mut self, out: &mut [f32], out_channels: usize, cons: &mut HeapCons<f32>, s: &Shared) {
+        let step = 1.0 / RAMP_FRAMES;
+        let mut frame = [0f32; CHANNELS];
+        if s.flush.load(Ordering::Acquire) {
+            cons.clear();
+            s.played.store(0, Ordering::Relaxed);
+            // Set buffering atomically after clearing the old ring so an earlier callback can never
+            // prematurely clear `buffering` against the previous track's buffered audio.
+            let rate = s.out_rate.load(Ordering::Relaxed);
+            s.rebuffer_samples.store(prebuffer_samples(rate, START_PREBUFFER_MS), Ordering::Relaxed);
+            s.buffering.store(true, Ordering::Release);
+            s.flush.store(false, Ordering::Release);
+            // Reset gain so the next track or seek fades in cleanly, and decay any held sample to 0.
+            self.gain = 0.0;
+            self.start_declick();
+        }
+        if s.buffering.load(Ordering::Acquire) {
+            let need = s.rebuffer_samples.load(Ordering::Relaxed) as usize;
+            if cons.occupied_len() >= need || s.eof.load(Ordering::Acquire) {
+                s.buffering.store(false, Ordering::Release);
+            } else {
+                for chunk in out.chunks_mut(out_channels) {
+                    self.write_tail(chunk);
+                }
+                return;
+            }
+        }
+        let target = if s.playing.load(Ordering::Relaxed) { load_f32(&s.volume) } else { 0.0 };
+        let mut played = 0u64;
+        let mut underran = false;
+        for chunk in out.chunks_mut(out_channels) {
+            if underran {
+                self.write_tail(chunk);
+                continue;
+            }
+            let next_gain = if self.gain < target { (self.gain + step).min(target) } else { (self.gain - step).max(target) };
+            // Fully faded out while paused: stop consuming, so the position holds still.
+            if next_gain == 0.0 && target == 0.0 {
+                self.gain = 0.0;
+                self.write_tail(chunk);
+                continue;
+            }
+            if cons.pop_slice(&mut frame) == CHANNELS {
+                self.gain = next_gain;
+                self.declick = 0.0;
+                played += 1;
+                let l = frame[0] * self.gain;
+                let r = frame[1] * self.gain;
+                self.last = [l, r];
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    *o = if i == 0 { l } else { r };
+                }
+            } else {
+                // Mid-song underrun (not EOF): decay the last sample smoothly to zero and rebuffer
+                // ~250 ms before ramping back in, eliminating hard-zero click/stutter loops.
+                underran = true;
+                self.gain = 0.0;
+                self.start_declick();
+                if !s.eof.load(Ordering::Acquire) {
+                    let rate = s.out_rate.load(Ordering::Relaxed);
+                    s.rebuffer_samples.store(prebuffer_samples(rate, UNDERRUN_PREBUFFER_MS), Ordering::Relaxed);
+                    s.buffering.store(true, Ordering::Release);
+                }
+                self.write_tail(chunk);
+            }
+        }
+        s.played.fetch_add(played, Ordering::Relaxed);
+        if s.eof.load(Ordering::Acquire) && cons.is_empty() {
+            s.finished.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Build a stream on `device` that pulls from the ring, not started yet. Returns it with the device's rate;
@@ -280,9 +451,7 @@ fn open_stream(
     let out_channels = config.channels() as usize;
     let rate = config.sample_rate().0;
     let s = shared.clone();
-    let mut gain = 0.0f32;
-    let step = 1.0 / RAMP_FRAMES;
-    let mut frame = [0f32; CHANNELS];
+    let mut state = CallbackState::new();
     let stream = device
         .build_output_stream(
             &config.config(),
@@ -292,33 +461,7 @@ fn open_stream(
                     out.fill(0.0);
                     return;
                 };
-                if s.flush.load(Ordering::Acquire) {
-                    cons.clear();
-                    s.played.store(0, Ordering::Relaxed);
-                    s.flush.store(false, Ordering::Release);
-                }
-                let target = if s.playing.load(Ordering::Relaxed) { load_f32(&s.volume) } else { 0.0 };
-                let mut played = 0u64;
-                for chunk in out.chunks_mut(out_channels) {
-                    gain = if gain < target { (gain + step).min(target) } else { (gain - step).max(target) };
-                    // Fully faded out while paused: stop consuming, so the position holds still.
-                    if gain == 0.0 && target == 0.0 {
-                        chunk.fill(0.0);
-                        continue;
-                    }
-                    if cons.pop_slice(&mut frame) == CHANNELS {
-                        played += 1;
-                        for (i, o) in chunk.iter_mut().enumerate() {
-                            *o = frame[i.min(CHANNELS - 1)] * gain;
-                        }
-                    } else {
-                        chunk.fill(0.0);
-                    }
-                }
-                s.played.fetch_add(played, Ordering::Relaxed);
-                if s.eof.load(Ordering::Relaxed) && cons.is_empty() {
-                    s.finished.store(true, Ordering::Relaxed);
-                }
+                state.render(out, out_channels, &mut cons, &s);
             },
             // Unplugged or gone: the output thread reopens on the system default at its next check.
             move |e| {
@@ -331,7 +474,7 @@ fn open_stream(
     Ok((stream, rate))
 }
 
-/// Ask the callback to drop buffered audio and restart the position at `base`. Returns at once.
+/// Ask the callback to drop buffered audio, enter start prebuffering, and restart position at `base`.
 fn request_flush(shared: &Shared, base: f64) {
     store_f64(&shared.base, base);
     // The position reads `base` from now on, not the old track's time plus what it played.
@@ -357,22 +500,37 @@ fn flush_and_wait(shared: &Shared, base: f64, cancel: &AtomicBool) {
     wait_flushed(shared, cancel);
 }
 
+fn push_for_gen(shared: &Shared, producer: &Mutex<HeapProd<f32>>, generation: u64, samples: &[f32]) -> Option<usize> {
+    let mut prod = producer.lock().unwrap();
+    if shared.track_gen.load(Ordering::Acquire) != generation {
+        return None;
+    }
+    Some(prod.push_slice(samples))
+}
+
 fn decode_track(
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
+    generation: u64,
     cancel: Arc<AtomicBool>,
     seek: Arc<Mutex<Option<f64>>>,
     source: HttpSource,
 ) {
+    let stale = || cancel.load(Ordering::Relaxed) || shared.track_gen.load(Ordering::Acquire) != generation;
     let fail = |msg: String| {
-        if !cancel.load(Ordering::Relaxed) {
+        if !stale() {
             *shared.error.lock().unwrap() = Some(msg);
-            shared.eof.store(true, Ordering::Relaxed);
+            shared.eof.store(true, Ordering::Release);
         }
     };
     // `load` asked for the flush; nothing of this track is pushed until the callback did it.
     wait_flushed(&shared, &cancel);
-    let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions { buffer_len: 256 * 1024 });
+    if stale() {
+        return;
+    }
+    // MP4 ftyp+moov+sidx+first moof fit in the first ~4 KB; a 64 KB probe/read buffer starts decoding
+    // on the very first HTTP chunk instead of over-buffering 256 KB.
+    let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions { buffer_len: 64 * 1024 });
     let mut hint = Hint::new();
     hint.with_extension("m4a").mime_type("audio/mp4");
     let probed = match symphonia::default::get_probe().format(
@@ -389,31 +547,33 @@ fn decode_track(
     let Some(track) = format.default_track().cloned() else { return fail("no audio track".into()) };
     let params = &track.codec_params;
     let in_rate = params.sample_rate.unwrap_or(44_100);
-    if let (Some(n), Some(tb)) = (params.n_frames, params.time_base) {
-        let t = tb.calc_time(n);
-        store_f64(&shared.duration, t.seconds as f64 + t.frac);
-    } else if let Some(n) = params.n_frames {
-        store_f64(&shared.duration, n as f64 / in_rate as f64);
+    if !stale() {
+        if let (Some(n), Some(tb)) = (params.n_frames, params.time_base) {
+            let t = tb.calc_time(n);
+            store_f64(&shared.duration, t.seconds as f64 + t.frac);
+        } else if let Some(n) = params.n_frames {
+            store_f64(&shared.duration, n as f64 / in_rate as f64);
+        }
     }
     let mut decoder = match symphonia::default::get_codecs().make(params, &DecoderOptions::default()) {
         Ok(d) => d,
         Err(e) => return fail(format!("can't decode: {e}")),
     };
     let mut ratio = in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64;
-    let mut resampler = Linear::new(ratio);
+    let mut resampler = Cubic::new(ratio);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut out: Vec<f32> = Vec::with_capacity(8192);
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if stale() {
             return;
         }
         // A new speaker with another sample rate: what is buffered was made for the old one. Start again from
         // where the music is, resampled for the new speaker.
         if shared.rate_changed.swap(false, Ordering::AcqRel) {
             ratio = in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64;
-            resampler = Linear::new(ratio);
+            resampler = Cubic::new(ratio);
             let mut pending = seek.lock().unwrap();
             if pending.is_none() {
                 *pending = Some(shared.position());
@@ -432,6 +592,9 @@ fn decode_track(
                     None
                 }
             };
+            if stale() {
+                return;
+            }
             decoder.reset();
             resampler.reset();
             shared.eof.store(false, Ordering::Relaxed);
@@ -441,9 +604,11 @@ fn decode_track(
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                shared.eof.store(true, Ordering::Relaxed);
+                if !stale() {
+                    shared.eof.store(true, Ordering::Release);
+                }
                 // Stay alive so a seek after the end still works.
-                while !cancel.load(Ordering::Relaxed)
+                while !stale()
                     && seek.lock().unwrap().is_none()
                     && !shared.rate_changed.load(Ordering::Acquire)
                 {
@@ -484,10 +649,12 @@ fn decode_track(
         let mut off = 0;
         while off < samples.len() {
             // A seek or a new speaker rate: the rest of this packet is not wanted any more.
-            if cancel.load(Ordering::Relaxed) || seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) {
+            if stale() || seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) {
                 break;
             }
-            let pushed = producer.lock().unwrap().push_slice(&samples[off..]);
+            let Some(pushed) = push_for_gen(&shared, &producer, generation, &samples[off..]) else {
+                return;
+            };
             off += pushed;
             if off < samples.len() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -496,37 +663,67 @@ fn decode_track(
     }
 }
 
-/// Stereo linear-interpolation resampler, used only when the device can't run at the track's rate.
-struct Linear {
+/// Stereo 4-point Catmull-Rom cubic resampler: C1-continuous across packet boundaries and far
+/// cleaner than linear interpolation when converting 44.1 kHz AAC to macOS's native 48 kHz output.
+struct Cubic {
     ratio: f64,
     pos: f64,
-    last: [f32; 2],
+    /// Last 3 stereo frames before the current input buffer (`[t-3, t-2, t-1]`).
+    hist: [[f32; 2]; 3],
+    primed: bool,
 }
 
-impl Linear {
+impl Cubic {
     fn new(ratio: f64) -> Self {
-        Self { ratio, pos: 0.0, last: [0.0; 2] }
+        Self { ratio, pos: 0.0, hist: [[0.0; 2]; 3], primed: false }
     }
     fn reset(&mut self) {
         self.pos = 0.0;
-        self.last = [0.0; 2];
+        self.hist = [[0.0; 2]; 3];
+        self.primed = false;
     }
     fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let frames = input.len() / 2;
-        let at = |i: isize, c: usize, last: &[f32; 2]| if i < 0 { last[c] } else { input[i as usize * 2 + c] };
-        while self.pos < frames as f64 {
+        if frames == 0 {
+            return;
+        }
+        if !self.primed {
+            let first = [input[0], input[1]];
+            self.hist = [first; 3];
+            self.primed = true;
+        }
+        let sample_at = |idx: isize, c: usize, hist: &[[f32; 2]; 3]| -> f32 {
+            if idx < 0 {
+                hist[(3 + idx).clamp(0, 2) as usize][c]
+            } else {
+                let k = (idx as usize).min(frames - 1);
+                input[k * 2 + c]
+            }
+        };
+        // Stop with 2 frames of lookahead (`i + 2 < frames`) so `y3` is always a real sample from
+        // this packet and never clamped at packet boundaries; `self.hist` holds 3 trailing frames
+        // (`[t-3, t-2, t-1]`), so the next packet continues seamlessly from `pos` in `[-2.0, -1.0)`.
+        let limit = frames as f64;
+        while self.pos + 2.0 < limit {
             let i = self.pos.floor() as isize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..2 {
-                let a = at(i - 1, c, &self.last);
-                let b = at(i, c, &self.last);
-                out.push(a + (b - a) * t);
+                let y0 = sample_at(i - 1, c, &self.hist);
+                let y1 = sample_at(i, c, &self.hist);
+                let y2 = sample_at(i + 1, c, &self.hist);
+                let y3 = sample_at(i + 2, c, &self.hist);
+                let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+                let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let a2 = -0.5 * y0 + 0.5 * y2;
+                let a3 = y1;
+                out.push(((a0 * t + a1) * t + a2) * t + a3);
             }
             self.pos += self.ratio;
         }
         self.pos -= frames as f64;
-        if frames > 0 {
-            self.last = [input[(frames - 1) * 2], input[(frames - 1) * 2 + 1]];
+        for k in 0..3 {
+            let src = frames as isize - 3 + k as isize;
+            self.hist[k] = [sample_at(src, 0, &self.hist), sample_at(src, 1, &self.hist)];
         }
     }
 }
@@ -538,27 +735,64 @@ impl AudioBackend for NativePlayer {
             old.source.cancel.store(true, Ordering::Relaxed);
         }
         let s = &self.shared;
-        *s.error.lock().unwrap() = None;
-        s.eof.store(false, Ordering::Relaxed);
-        s.finished.store(false, Ordering::Relaxed);
-        store_f64(&s.duration, f64::NAN);
+        // Serialize generation bump + flush request against `push_for_gen` so an old decode thread
+        // that just passed its generation check finishes its ~µs ring memcpy before `flush` is raised.
+        let generation = {
+            let _prod = self.producer.lock().unwrap();
+            let g = s.track_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            *s.error.lock().unwrap() = None;
+            s.eof.store(false, Ordering::Relaxed);
+            s.finished.store(false, Ordering::Relaxed);
+            store_f64(&s.duration, f64::NAN);
+            request_flush(s, 0.0);
+            g
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        request_flush(s, 0.0);
-        let source = HttpSource::open(stream_url, None);
+        // Reuse the pre-warmed HTTP stream when it matches this track and hasn't failed; else open fresh.
+        let source = match self.preloaded.take() {
+            Some((u, src)) if u == stream_url && !src.has_error() => src,
+            Some((_, old)) => {
+                old.shared().cancel.store(true, Ordering::Relaxed);
+                HttpSource::open(stream_url, None)
+            }
+            None => HttpSource::open(stream_url, None),
+        };
         let seek = Arc::new(Mutex::new(None));
         self.current = Some(TrackHandle { cancel: cancel.clone(), seek: seek.clone(), source: source.shared().clone() });
         let (shared, producer) = (s.clone(), self.producer.clone());
         std::thread::Builder::new()
             .name("tapedeck-decode".into())
-            .spawn(move || decode_track(shared, producer, cancel, seek, source))
+            .spawn(move || decode_track(shared, producer, generation, cancel, seek, source))
             .expect("spawn decode thread");
         s.playing.store(true, Ordering::Relaxed);
+    }
+    fn preload(&mut self, stream_url: &str) {
+        if self.preloaded.as_ref().is_some_and(|(u, src)| u == stream_url && !src.has_error()) {
+            return;
+        }
+        if let Some((_, old)) = self.preloaded.take() {
+            old.shared().cancel.store(true, Ordering::Relaxed);
+        }
+        self.preloaded = Some((stream_url.to_owned(), HttpSource::open(stream_url, None)));
     }
     fn play(&mut self) {
         self.shared.playing.store(true, Ordering::Relaxed);
     }
     fn pause(&mut self) {
         self.shared.playing.store(false, Ordering::Relaxed);
+    }
+    fn stop(&mut self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+        if let Some(old) = self.current.take() {
+            old.cancel.store(true, Ordering::Relaxed);
+            old.source.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((_, old)) = self.preloaded.take() {
+            old.shared().cancel.store(true, Ordering::Relaxed);
+        }
+        let _prod = self.producer.lock().unwrap();
+        self.shared.track_gen.fetch_add(1, Ordering::AcqRel);
+        request_flush(&self.shared, 0.0);
     }
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
@@ -620,6 +854,7 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
+            preloaded: None,
             speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
             out_thread: None,
         };
@@ -647,6 +882,7 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
+            preloaded: None,
             speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
             out_thread: None,
         };
@@ -718,6 +954,7 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
+            preloaded: None,
             speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
             out_thread: None,
         };
@@ -731,13 +968,144 @@ mod tests {
     #[test]
     fn resampler_keeps_length_and_dc_level() {
         // 44.1k -> 48k: 441 input frames of a constant become ~480 output frames of that constant.
-        let mut r = Linear::new(44_100.0 / 48_000.0);
+        let mut r = Cubic::new(44_100.0 / 48_000.0);
         let input = vec![0.5f32; 441 * 2];
         let mut out = Vec::new();
         r.process(&input, &mut out);
         r.process(&input, &mut out);
         let frames = out.len() / 2;
-        assert!((958..=962).contains(&frames), "{frames}");
-        assert!(out[4..].iter().all(|s| (s - 0.5).abs() < 1e-6));
+        assert!((956..=962).contains(&frames), "{frames}");
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn resampler_is_exact_across_packet_boundaries() {
+        // Chunked packet-by-packet resampling of a sine wave must match single-buffer resampling
+        // sample-for-sample (no boundary clamping artifacts on y3).
+        let total_frames = 2048usize;
+        let mut full = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let v = (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin() as f32;
+            full.push(v);
+            full.push(-v);
+        }
+        let mut whole = Cubic::new(44_100.0 / 48_000.0);
+        let mut out_whole = Vec::new();
+        whole.process(&full, &mut out_whole);
+
+        let mut chunked = Cubic::new(44_100.0 / 48_000.0);
+        let mut out_chunked = Vec::new();
+        for pkt in full.chunks(512) {
+            chunked.process(pkt, &mut out_chunked);
+        }
+        assert_eq!(out_whole.len(), out_chunked.len());
+        let max_diff = out_whole
+            .iter()
+            .zip(&out_chunked)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "packet boundary discontinuity: max_diff={max_diff}");
+    }
+
+    #[test]
+    fn callback_prebuffers_and_fades_in_without_click() {
+        let rb = HeapRb::<f32>::new(2048);
+        let (mut prod, mut cons) = rb.split();
+        let s = Shared::new(48_000);
+        s.playing.store(true, Ordering::Relaxed);
+        s.rebuffer_samples.store(400, Ordering::Relaxed);
+        s.buffering.store(true, Ordering::Release);
+        let mut cb = CallbackState::new();
+        // Fewer than 400 samples buffered: stays silent and holds position at 0.
+        prod.push_slice(&vec![0.8f32; 200]);
+        let mut out = vec![0.0f32; 128];
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(out.iter().all(|&v| v == 0.0));
+        assert_eq!(s.played.load(Ordering::Relaxed), 0);
+        assert!(s.buffering.load(Ordering::Acquire));
+        // Reach threshold: begins playing with a smooth ramp from ~0 (never jumping straight to 0.8).
+        prod.push_slice(&vec![0.8f32; 300]);
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(!s.buffering.load(Ordering::Acquire));
+        assert!(out[0] > 0.0 && out[0] < 0.02, "first sample must ramp in, got {}", out[0]);
+        assert!(out[out.len() - 2] > out[0], "ramp must climb smoothly");
+    }
+
+    #[test]
+    fn callback_declicks_and_rebuffers_on_mid_song_underrun() {
+        let rb = HeapRb::<f32>::new(2048);
+        let (mut prod, mut cons) = rb.split();
+        let s = Shared::new(48_000);
+        s.playing.store(true, Ordering::Relaxed);
+        let mut cb = CallbackState::new();
+        cb.gain = 1.0;
+        // Only 10 stereo frames in the ring: mid-song underrun inside a 64-frame callback.
+        prod.push_slice(&vec![0.8f32; 20]);
+        let mut out = vec![0.0f32; 128];
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(s.buffering.load(Ordering::Acquire), "must enter rebuffer mode on underrun");
+        assert_eq!(cb.gain, 0.0, "gain must reset so recovery ramps back in");
+        // Right after the last real sample (index 18, value 0.8), the next frame (index 20) must decay
+        // smoothly rather than snapping straight to 0.0.
+        assert!((out[18] - 0.8).abs() < 1e-5);
+        assert!(out[20] > 0.7 && out[20] < 0.8, "underrun must decay smoothly, got {}", out[20]);
+        assert!(out[out.len() - 2] < out[20], "decay tail must fall toward zero");
+    }
+
+    #[test]
+    fn callback_flush_resets_gain_and_declicks() {
+        let rb = HeapRb::<f32>::new(1024);
+        let (mut prod, mut cons) = rb.split();
+        let s = Shared::new(48_000);
+        s.playing.store(true, Ordering::Relaxed);
+        let mut cb = CallbackState::new();
+        cb.gain = 1.0;
+        cb.last = [0.6, 0.6];
+        prod.push_slice(&vec![0.6f32; 200]);
+        request_flush(&s, 0.0);
+        let mut out = vec![0.0f32; 64];
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(!s.flush.load(Ordering::Acquire));
+        assert!(cons.is_empty());
+        assert_eq!(cb.gain, 0.0);
+        assert!(out[0] > 0.5 && out[0] < 0.6, "flush must decay last sample smoothly, got {}", out[0]);
+    }
+
+    #[test]
+    fn stale_track_generation_is_rejected_by_producer() {
+        let rb = HeapRb::<f32>::new(256);
+        let (prod, cons) = rb.split();
+        let prod = Mutex::new(prod);
+        let s = Shared::new(48_000);
+        s.track_gen.store(2, Ordering::Release);
+        assert_eq!(push_for_gen(&s, &prod, 1, &[0.5, 0.5]), None);
+        assert!(cons.is_empty());
+        assert_eq!(push_for_gen(&s, &prod, 2, &[0.5, 0.5]), Some(2));
+        assert_eq!(cons.occupied_len(), 2);
+    }
+
+    #[test]
+    fn preload_reuses_matching_source_and_cancels_mismatched() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(48_000)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        p.preload("http://127.0.0.1:9/next");
+        let pre_shared = p.preloaded.as_ref().unwrap().1.shared().clone();
+        // Matching load consumes the preloaded source instead of cancelling it.
+        p.load("http://127.0.0.1:9/next");
+        assert!(p.preloaded.is_none());
+        assert!(!pre_shared.cancel.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&p.current.as_ref().unwrap().source, &pre_shared));
+        // Mismatched load cancels the unused preloaded source.
+        p.preload("http://127.0.0.1:9/other");
+        let unused = p.preloaded.as_ref().unwrap().1.shared().clone();
+        p.load("http://127.0.0.1:9/different");
+        assert!(unused.cancel.load(Ordering::Relaxed));
     }
 }

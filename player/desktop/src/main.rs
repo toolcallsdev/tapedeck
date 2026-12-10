@@ -561,7 +561,22 @@ fn sync_window(d: &mut Desktop) -> Task<Msg> {
 }
 
 fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    let ui_only = matches!(
+        m,
+        Msg::App(
+            Message::Frame(_)
+                | Message::Hover(_)
+                | Message::Unhover(_)
+                | Message::CoverLoaded(_, _)
+                | Message::CoversBatchLoaded(_, _)
+                | Message::DiscoverScrolled(_)
+                | Message::ListScrolled(_)
+        )
+    );
     let t = update_inner(d, m);
+    if ui_only {
+        return t;
+    }
     Task::batch([t, sync_window(d), now_playing(d)])
 }
 
@@ -637,7 +652,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             {
                 d.player_size = *s;
             }
-            let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
+            let feed_landed = matches!(m, Message::FeedLoaded(_, _, Ok(_)));
             let ticked = matches!(m, Message::Tick(_));
             let mut t = d.app.update(m).map(Msg::App);
             if feed_landed && let Some((id, n)) = d.play_shelf.take() {

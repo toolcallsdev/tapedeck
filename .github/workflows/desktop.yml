@@ -143,7 +143,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' player/Cargo.toml | head -1)"
           mkdir -p player/target/dist
           name="Tapedeck-$version-macos-arm64.tar.gz"
-          tar -C player/target/release -czf "player/target/dist/$name" tapedeck-player
+          COPYFILE_DISABLE=1 tar -C player/target/release -czf "player/target/dist/$name" tapedeck-player
           ls -lh "player/target/dist/$name"
           echo "file=player/target/dist/$name" >> "$GITHUB_OUTPUT"
           echo "name=$name" >> "$GITHUB_OUTPUT"

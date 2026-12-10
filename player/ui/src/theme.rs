@@ -446,7 +446,7 @@ pub const COLUMN_TOP: f32 = S14
     + S2
     + PLAY_COLUMN
     + S6
-    + SEEK_HIT;
+    + ICON_SM;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;

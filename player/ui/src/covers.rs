@@ -42,6 +42,9 @@ pub struct Covers {
     in_flight: HashSet<Key>,
     /// Disk-cached covers currently decoding in a background batch (do not occupy network slots).
     disk_in_flight: HashSet<Key>,
+    /// Keys already checked on disk and absent or corrupt, so `take_cached` never re-stats them
+    /// (avoids O(N²) UI-thread `stat()` calls and prevents infinite retry loops on corrupt files).
+    disk_skip: HashSet<Key>,
     missing: HashSet<Key>,
 }
 
@@ -53,6 +56,7 @@ impl Default for Covers {
             pending: VecDeque::new(),
             in_flight: HashSet::new(),
             disk_in_flight: HashSet::new(),
+            disk_skip: HashSet::new(),
             missing: HashSet::new(),
         }
     }
@@ -105,13 +109,14 @@ impl Covers {
         let mut out = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.pending.len());
         while let Some(k) = self.pending.pop_front() {
-            if out.len() < DISK_BATCH && k.1 != PX_TINT {
+            if out.len() < DISK_BATCH && k.1 != PX_TINT && !self.disk_skip.contains(&k) {
                 let url = url_for(&k);
                 if is_cached_on_disk(&url) {
                     self.disk_in_flight.insert(k.clone());
                     out.push((k, url));
                     continue;
                 }
+                self.disk_skip.insert(k.clone());
             }
             remaining.push_back(k);
         }
@@ -164,7 +169,9 @@ impl Covers {
                     self.ready.put(key, h);
                 }
                 Err(_) => {
-                    // Corrupt or evicted cache file: fall back to a network fetch instead of sticking Missing.
+                    // Corrupt or evicted cache file: mark disk-skipped so `take_cached` never loops
+                    // on it, then fall back to a network fetch.
+                    self.disk_skip.insert(key.clone());
                     if !self.in_flight.contains(&key) && !self.pending.contains(&key) {
                         self.pending.push_front(key);
                     }
@@ -213,39 +220,60 @@ fn cover_cache_path(url: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join("Library/Caches/com.tapedeck.player/covers").join(format!("{h:016x}")))
 }
 
+fn unique_tmp_path(p: &std::path::Path) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    p.with_extension(format!("tmp.{}.{n}", std::process::id()))
+}
+
 fn is_cached_on_disk(url: &str) -> bool {
     cover_cache_path(url).is_some_and(|p| p.is_file())
 }
 
 /// Read and decode a batch of already-cached covers off the Tokio async executor in one task.
+/// Removes any corrupt/empty cache file so the network fallback writes a clean copy.
 pub async fn load_cached_batch(items: Vec<(Key, String)>) -> Vec<(Key, Result<Handle, String>)> {
+    let fallback: Vec<(Key, Result<Handle, String>)> =
+        items.iter().map(|(k, _)| (k.clone(), Err("disk decode panicked".to_owned()))).collect();
     tokio::task::spawn_blocking(move || {
         items
             .into_iter()
             .map(|(k, url)| {
-                let res = cover_cache_path(&url)
-                    .ok_or_else(|| "no cache dir".to_owned())
-                    .and_then(|p| std::fs::read(&p).map_err(|e| e.to_string()))
-                    .and_then(|bytes| {
-                        if bytes.is_empty() || bytes.len() > MAX_BYTES {
-                            Err("bad cached cover".to_owned())
-                        } else {
-                            decode(&bytes)
+                let res = match cover_cache_path(&url) {
+                    None => Err("no cache dir".to_owned()),
+                    Some(p) => {
+                        let decoded = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|bytes| {
+                            if bytes.is_empty() || bytes.len() > MAX_BYTES {
+                                Err("bad cached cover".to_owned())
+                            } else {
+                                decode(&bytes)
+                            }
+                        });
+                        if decoded.is_err() {
+                            let _ = std::fs::remove_file(&p);
                         }
-                    });
+                        decoded
+                    }
+                };
                 (k, res)
             })
             .collect()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or(fallback)
 }
 
 pub async fn fetch(url: String) -> Result<Handle, String> {
     let bytes = fetch_bytes(&url).await?;
-    tokio::task::spawn_blocking(move || decode(&bytes))
+    let res = tokio::task::spawn_blocking(move || decode(&bytes))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if res.is_err()
+        && let Some(p) = cover_cache_path(&url)
+    {
+        let _ = std::fs::remove_file(p);
+    }
+    res
 }
 
 /// Fetch the 64 px cover and run the tint algorithm on it, all off the UI thread.
@@ -264,10 +292,16 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let cache_path = cover_cache_path(url);
     if let Some(p) = cache_path.clone()
         && let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&p)).await
-        && !bytes.is_empty()
-        && bytes.len() <= MAX_BYTES
     {
-        return Ok(bytes);
+        if !bytes.is_empty()
+            && bytes.len() <= MAX_BYTES
+            && image::guess_format(&bytes).is_ok_and(|f| matches!(f, image::ImageFormat::Jpeg | image::ImageFormat::Png))
+        {
+            return Ok(bytes);
+        }
+        if let Some(bad) = cache_path.clone() {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(bad)).await;
+        }
     }
     let mut resp = http_client().get(url).send().await.map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
@@ -284,7 +318,7 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&chunk);
     }
     // Only a JPEG/PNG (by its magic bytes) is kept: a captive portal's HTML page must not become the cover forever.
-    // Persist off the async executor so disk writes never stall concurrent fetches.
+    // Persist off the async executor with a unique temp file so concurrent writes never collide.
     if let Some(p) = cache_path
         && image::guess_format(&bytes).is_ok_and(|f| matches!(f, image::ImageFormat::Jpeg | image::ImageFormat::Png))
     {
@@ -293,7 +327,7 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
             if let Some(dir) = p.parent()
                 && std::fs::create_dir_all(dir).is_ok()
             {
-                let tmp = p.with_extension("tmp");
+                let tmp = unique_tmp_path(&p);
                 if std::fs::write(&tmp, &to_save).is_ok() {
                     let _ = std::fs::rename(&tmp, &p);
                 }
@@ -393,5 +427,19 @@ mod tests {
         let mut huge = png;
         huge[16..20].copy_from_slice(&100_000u32.to_be_bytes());
         assert!(decode(&huge).is_err());
+    }
+
+    #[test]
+    fn corrupt_disk_cache_falls_back_to_network_without_spinning() {
+        let mut c = Covers::default();
+        let key = k("corrupt");
+        c.want([key.clone()], true);
+        // Simulate a failed disk batch: key must be marked disk-skipped and queued for network fetch.
+        c.disk_in_flight.insert(key.clone());
+        c.pending.clear();
+        c.arrived_cached(vec![(key.clone(), Err("bad cached cover".into()))]);
+        assert!(c.disk_skip.contains(&key));
+        assert!(c.take_cached(|k| format!("http://x/{}", k.0)).is_empty(), "must not re-enter disk path");
+        assert_eq!(c.next_fetches(), vec![key], "must fall back to network fetch");
     }
 }

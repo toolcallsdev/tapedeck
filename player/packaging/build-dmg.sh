@@ -95,8 +95,8 @@ PY="$OUT/runtime-arm64/bin/python3"
 #    --require-hashes, and the guard at the top of step 2 stops the build if one of them does not.
 #    ytmusicapi is a git pin in uv.lock (uv cannot hash-check git): its GitHub archive for YTM_REV is sha256-checked,
 #    built with hash-pinned setuptools/setuptools-scm, and the wheel itself is sha256-checked (the build is reproducible).
-#    The server (tapedeck) and its uv.lock come from the public repo at TD_REV, not from this branch's checkout: the
-#    GitHub archive for TD_REV is sha256-checked. TD_REV must lock a yt-dlp that solves YouTube's current challenges.
+#    The server (tapedeck) and its uv.lock come from this checkout ($REPO), staged into $OUT/src/tapedeck so the build
+#    never writes to $REPO or packs caches/build output. uv.lock must lock a yt-dlp that solves YouTube's challenges.
 if grep -nE '^[^#]*uv (pip install|pip sync|build) ' "$0" | grep -v -e '--require-hashes'; then
   echo "every uv install and build in this script must pass --require-hashes" >&2; exit 2
 fi
@@ -107,14 +107,12 @@ YTM_VER="1.12.4.dev9+g86fcd17ee"   # setuptools-scm's version for YTM_REV (the w
 YTM_TGZ="ytmusicapi-$YTM_REV.tar.gz"
 YTM_TGZ_SHA256="deab33964b3f97159e90512bba4bf673e9b930e6dc40d8431c30ec9981e224bf"
 YTM_WHL_SHA256="aa826d171a55b9e58730148120f348992080ffdf66585f332d74392ec634f7e3"
-TD_REV=c27c9069275badf913ff23a00a459c40d4ca0b26   # public main: locks yt-dlp 2026.11.23
-TD_TGZ="tapedeck-$TD_REV.tar.gz"
-TD_TGZ_SHA256="62ad9f60f873c16f2faf5d6eccbc9f31f8fce68d64ed7014ebef0b5cf06167b1"
-mkdir -p "$OUT/src" "$OUT/wheels"
-[ -f "$ROOT/dl/$TD_TGZ" ] || aria2c -x16 -s16 --enable-rpc=false -d "$ROOT/dl" -o "$TD_TGZ" "https://github.com/toolcallsdev/tapedeck/archive/$TD_REV.tar.gz"
-echo "$TD_TGZ_SHA256  $ROOT/dl/$TD_TGZ" | shasum -a 256 -c -
-tar -xzf "$ROOT/dl/$TD_TGZ" -C "$OUT/src"
-SRC="$OUT/src/tapedeck-$TD_REV"
+SRC="$OUT/src/tapedeck"
+mkdir -p "$SRC" "$OUT/wheels"
+# Stage server inputs without caches/build output; $REPO stays read-only inside the sandbox.
+COPYFILE_DISABLE=1 tar -C "$REPO" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+  --exclude='.DS_Store' --exclude='*.egg-info' \
+  -cf - pyproject.toml uv.lock README.md LICENSE src | tar -C "$SRC" -xf -
 grep -q "ytmusicapi?rev=$YTM_REV" "$SRC/uv.lock" || { echo "uv.lock no longer pins ytmusicapi at $YTM_REV: update YTM_* here" >&2; exit 1; }
 (cd "$SRC" && uv export --frozen --no-dev --no-emit-project --no-emit-package ytmusicapi --format requirements.txt -o "$OUT/requirements.txt")
 if grep -nE ' @ |git\+' "$OUT/requirements.txt"; then echo "uv.lock has a direct reference this script does not hash-check" >&2; exit 1; fi
@@ -156,7 +154,15 @@ for a in $ARCHES; do
   echo "runtime-$a: cryptography $CRYPTO_VER (uv.lock: $LOCK_CRYPTO)"
   [ "$a" = x86_64 ] || [ "$CRYPTO_VER" = "$LOCK_CRYPTO" ] || { echo "runtime-$a must use the locked cryptography" >&2; exit 1; }
   if [ "$BREAK" != 1 ]; then
-    run "$RT/bin/python3" -I -c 'import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi; print("imports ok", platform.machine())'
+    run "$RT/bin/python3" -I -c '
+import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi
+inner = tapedeck.server.create_app({"owner": "smoke", "agent": "smoke-a"}, prewarm=False)
+while hasattr(inner, "app"):
+    inner = inner.app
+routes = {getattr(r, "path", None) for r in inner.routes}
+missing = sorted({"/api/my/playlists", "/api/my/playlists/import", "/api/my/import", "/api/profile"} - routes)
+assert not missing, f"bundled server missing routes: {missing}"
+print("imports ok", platform.machine())'
   fi
   run "$RT/bin/deno" --version | head -1 | grep -q '^deno 2\.'
 

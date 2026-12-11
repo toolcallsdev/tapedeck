@@ -5,7 +5,7 @@ name: desktop
 # Every branch push (a PR shows the run for its head commit), so a branch is checked before its PR opens.
 on:
   push:
-    paths: ["player/**", ".github/workflows/desktop.yml"]
+    paths: ["player/**", "src/**", "pyproject.toml", "uv.lock", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
 permissions:

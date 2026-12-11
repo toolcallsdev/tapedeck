@@ -641,7 +641,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             }
         }
         Msg::App(Message::OpenLink(url)) => {
-            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+            if let Err(e) = open_browser(url) {
                 eprintln!("couldn't open {url}: {e}");
             }
             Task::none()
@@ -714,10 +714,30 @@ fn begin_pick(picking: &mut bool) -> bool {
     !std::mem::replace(picking, true)
 }
 
+/// Open a static https guide URL in the default browser on macOS, Windows, and Linux.
+fn open_browser(url: &str) -> std::io::Result<()> {
+    if !url.starts_with("https://") {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "only https URLs may open in a browser"));
+    }
+    let mut c = match local::Os::CURRENT {
+        local::Os::Mac => {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg("--");
+            cmd
+        }
+        local::Os::Windows => std::process::Command::new("explorer"),
+        local::Os::Linux => std::process::Command::new("xdg-open"),
+    };
+    let mut child = c.arg(url).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// The picker behind "Choose file or folder…": a zip, a Library.xml, or an unpacked export folder.
 async fn choose_export() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let downloads = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir());
+    let downloads = Some(local::home().join("Downloads")).filter(|d| d.is_dir());
     let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose your music export");
     if let Some(d) = &downloads {
         dialog = dialog.set_directory(d);
@@ -1000,5 +1020,13 @@ mod tests {
         assert!(quiet_from(only("TAPEDECK_SPEAKER_MENU", "1")));
         assert!(!quiet_from(only("TAPEDECK_QUIET", "0")));
         assert!(!quiet_from(|_: &str| None));
+    }
+
+    #[test]
+    fn open_browser_rejects_non_https_urls() {
+        for bad in ["http://example.com", "file:///etc/passwd", r"\\server\share", "/select,C:\\Windows"] {
+            let err = open_browser(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 }

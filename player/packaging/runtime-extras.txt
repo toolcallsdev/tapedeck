@@ -1,8 +1,7 @@
 # yt-dlp's YouTube challenge solver (yt-dlp-ejs + Deno) and the rest of yt-dlp[default,deno], every file sha256-pinned.
 # build-dmg.sh installs this with --require-hashes next to the hashed `uv export` of uv.lock. Versions shared with
 # uv.lock (yt-dlp, certifi, requests, urllib3, mutagen, idna, charset-normalizer) must equal the lock's; the script
-# fails if yt-dlp differs. Regenerate after a lock change, in a scratch folder holding the TD_REV source tree that
-# build-dmg.sh unpacks; run the export inside that tree:
+# fails if yt-dlp differs. Regenerate after a lock change from the repo root (writing outputs into a scratch folder):
 #   uv export --frozen --no-dev --no-emit-project --no-emit-package ytmusicapi --no-hashes -o ../lock-constraints.txt
 #   echo 'yt-dlp[default,deno]==<lock version>' > extras.in
 #   uv pip compile extras.in -c lock-constraints.txt --generate-hashes --python-version 3.13 \

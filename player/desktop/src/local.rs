@@ -2884,10 +2884,34 @@ mod tests {
         assert!(matches!(&err, LocalError::Io(m) if m.starts_with("tar:")), "{err:?}");
     }
 
+    /// Small HTTP/1.0 JSON request over loopback for the CI service smoke check.
+    fn http_json(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<&str>) -> Option<(u16, String)> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+        let payload = body.unwrap_or("");
+        let extra = if body.is_some() {
+            format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len())
+        } else {
+            String::new()
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n{extra}Connection: close\r\n\r\n{payload}"
+        );
+        s.write_all(req.as_bytes()).ok()?;
+        let mut buf = Vec::new();
+        s.take(1 << 20).read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let (head, resp_body) = text.split_once("\r\n\r\n")?;
+        let code = head.split_whitespace().nth(1)?.parse().ok()?;
+        Some((code, resp_body.to_owned()))
+    }
+
     /// CI only, on a throwaway machine: installs the real runtime from `TAPEDECK_SERVICE_TEST_RES` (build-runtime.sh's
     /// resources folder) as this user's service under the real home, the way setup does, then checks it answers,
-    /// that the owner token may go to it, that it restarts, and that it stops and unregisters. `cargo test -p
-    /// tapedeck-desktop real_service_round_trip -- --ignored --nocapture` with `CI=true`.
+    /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, and that
+    /// it stops and unregisters. `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture`
+    /// with `CI=true`.
     #[test]
     #[ignore]
     fn real_service_round_trip() {
@@ -2910,6 +2934,20 @@ mod tests {
         let token = owner_token(&fs::read_to_string(&p.env).unwrap()).unwrap();
         assert!(token_target_ok(port), "the listener is this user's service process");
         assert!(token_works(port, &token));
+        // Guard against bundling an outdated server (e.g. POST /api/my/playlists falling through to StaticFiles -> 405).
+        let addr = loopback(port);
+        assert_eq!(http_json(addr, "GET", "/api/my/playlists", &token, None).map(|(c, _)| c), Some(200));
+        let (code, body) = http_json(addr, "POST", "/api/my/playlists", &token, Some(r#"{"name":"CI smoke"}"#))
+            .expect("POST /api/my/playlists answered");
+        assert_eq!(code, 201, "POST /api/my/playlists failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).expect("playlist JSON");
+        let pid = created["id"].as_str().expect("playlist id");
+        let (imp_code, imp_body) = http_json(addr, "POST", "/api/my/playlists/import", &token, Some(r#"{"link":"not-a-link"}"#))
+            .expect("POST /api/my/playlists/import answered");
+        assert_eq!(imp_code, 400, "POST /api/my/playlists/import should reject invalid link with 400, not 405: {imp_body}");
+        assert_eq!(http_json(addr, "DELETE", &format!("/api/my/playlists/{pid}"), &token, None).map(|(c, _)| c), Some(200));
+        assert_eq!(http_json(addr, "GET", "/api/my/import", &token, None).map(|(c, _)| c), Some(200));
+        assert_eq!(http_json(addr, "GET", "/api/profile", &token, None).map(|(c, _)| c), Some(200));
         restart().unwrap();
         wait_healthy(port, 120).unwrap();
         // uninstall() without the Trash (tests never use the real Trash): stop and unregister the service.

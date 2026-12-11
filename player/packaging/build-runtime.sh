@@ -5,9 +5,9 @@
 #   TAPEDECK_WHEELS=<that folder> build-runtime.sh windows   (on Windows x86_64, in Git Bash)
 # Windows installs the wheels built on Linux: built on Windows the ytmusicapi wheel differs from the one pinned by
 # YTM_WHL_SHA256, so it could not be checked.
-# The same runtime as build-dmg.sh's: python-build-standalone, tapedeck and ytmusicapi from sha256-checked GitHub
-# archives, every dependency installed with --require-hashes. The pins (Python, TD_REV, YTM_*) are read from
-# build-dmg.sh, so the three platforms never drift apart. Writes only under $ROOT; prints the resources folder last.
+# The same runtime as build-dmg.sh's: python-build-standalone, ytmusicapi from its sha256-checked GitHub archive,
+# tapedeck from this checkout ($REPO), every dependency installed with --require-hashes. The pins (Python, YTM_*) are
+# read from build-dmg.sh, so the three platforms never drift apart. Writes only under $ROOT; prints the resources folder last.
 set -euo pipefail
 OS="${1:?usage: build-runtime.sh linux|windows|wheels}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -16,8 +16,7 @@ ROOT="${TAPEDECK_BUILD_ROOT:-$REPO/player/target/runtime-build}"
 pin() { sed -n "s/^$1=\"\{0,1\}\([^\" ]*\)\"\{0,1\}.*/\1/p" "$PKG/build-dmg.sh" | head -1; }
 PY_TAG="$(pin PY_TAG)"; PY_VER="$(pin PY_VER)"
 YTM_REV="$(pin YTM_REV)"; YTM_VER="$(pin YTM_VER)"; YTM_TGZ_SHA256="$(pin YTM_TGZ_SHA256)"; YTM_WHL_SHA256="$(pin YTM_WHL_SHA256)"
-TD_REV="$(pin TD_REV)"; TD_TGZ_SHA256="$(pin TD_TGZ_SHA256)"
-for v in PY_TAG PY_VER YTM_REV YTM_VER YTM_TGZ_SHA256 YTM_WHL_SHA256 TD_REV TD_TGZ_SHA256; do
+for v in PY_TAG PY_VER YTM_REV YTM_VER YTM_TGZ_SHA256 YTM_WHL_SHA256; do
   [ -n "${!v}" ] || { echo "could not read $v from build-dmg.sh" >&2; exit 2; }
 done
 # sha256 of each python-build-standalone archive, from the release's SHA256SUMS (tag $PY_TAG, Python $PY_VER).
@@ -48,11 +47,11 @@ PY="$RT/$PYREL"
 
 # 2. tapedeck + locked deps + yt-dlp's challenge solver, every file sha256-checked (see build-dmg.sh step 2).
 export UV_REQUIRE_HASHES=1
-TD_TGZ="tapedeck-$TD_REV.tar.gz"
-get "$ROOT/dl/$TD_TGZ" "https://github.com/codeclawd/tapedeck/archive/$TD_REV.tar.gz"
-sha_ok "$TD_TGZ_SHA256" "$ROOT/dl/$TD_TGZ"
-tar -xzf "$ROOT/dl/$TD_TGZ" -C "$OUT/src"
-SRC="$OUT/src/tapedeck-$TD_REV"
+SRC="$OUT/src/tapedeck"
+mkdir -p "$SRC"
+COPYFILE_DISABLE=1 tar -C "$REPO" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+  --exclude='.DS_Store' --exclude='*.egg-info' \
+  -cf - pyproject.toml uv.lock README.md LICENSE src | tar -C "$SRC" -xf -
 grep -q "ytmusicapi?rev=$YTM_REV" "$SRC/uv.lock" || { echo "uv.lock no longer pins ytmusicapi at $YTM_REV" >&2; exit 1; }
 (cd "$SRC" && uv export --frozen --no-dev --no-emit-project --no-emit-package ytmusicapi --format requirements.txt -o "$OUT/requirements.txt")
 if grep -nE ' @ |git\+' "$OUT/requirements.txt"; then echo "uv.lock has a direct reference this script does not hash-check" >&2; exit 1; fi
@@ -84,7 +83,15 @@ printf 'tapedeck @ %s --hash=sha256:%s\n' "$(uri "$TD_WHL")" "$(sha256sum "$TD_W
 uv pip install --python "$PY" --python-platform "$TRIPLE" --break-system-packages --require-hashes \
   --no-deps --no-build --compile-bytecode -r "$OUT/requirements.txt" -r "$PKG/runtime-extras.txt" -r "$OUT/local-wheels.txt"
 uv pip check --python "$PY" --python-platform "$TRIPLE"
-"$PY" -I -c 'import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi; print("imports ok", platform.system(), platform.machine())'
+"$PY" -I -c '
+import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi
+inner = tapedeck.server.create_app({"owner": "smoke", "agent": "smoke-a"}, prewarm=False)
+while hasattr(inner, "app"):
+    inner = inner.app
+routes = {getattr(r, "path", None) for r in inner.routes}
+missing = sorted({"/api/my/playlists", "/api/my/playlists/import", "/api/my/import", "/api/profile"} - routes)
+assert not missing, f"bundled server missing routes: {missing}"
+print("imports ok", platform.system(), platform.machine())'
 "$RT/$DENO" --version | head -1 | grep -q '^deno 2\.'
 YTDLP_VER="$("$PY" -I -c 'import importlib.metadata as m; print(m.version("yt-dlp"))' | tr -d '\r')"
 

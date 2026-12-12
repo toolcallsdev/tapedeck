@@ -1,16 +1,18 @@
-# Releasing the Mac app
+# Releasing the desktop apps
 
-The Mac app updates itself (`player/desktop/src/update.rs`). Once a day, and from Tapedeck › Check for Updates…,
-it reads `latest.json` from the newest GitHub release:
+Tapedeck updates itself on macOS, Windows, and Linux (`player/desktop/src/update.rs`). Once a day (and from
+Tapedeck › Check for Updates… on macOS and Windows), it reads `latest.json` from the newest GitHub release:
 
     https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json
 
-When that file names a newer version and build, the app shows "Tapedeck <version> is ready to install". Install
-downloads the DMG and checks its size, its SHA-256 and a minisign signature against the public key compiled into
-the app (`tapedeck-update.pub`). The signature's trusted comment must read `tapedeck <version> <build>`. The app
-then copies the new `Tapedeck.app` next to itself, checks the bundle id, version and code signature, and swaps the
-two with renames. The old app stays as `Tapedeck.app.previous` until the new one has run for 10 seconds, then goes
-to the Trash.
+When that file names a newer version and build for this platform, the app shows "Tapedeck <version> is ready to
+install". Install downloads the platform package (DMG on macOS, `.zip` on Windows, `.tar.gz` on Linux) and checks
+its size, its SHA-256, and a minisign signature against the public key compiled into the app (`tapedeck-update.pub`).
+The signature's trusted comment must read `tapedeck <version> <build>` on macOS, or
+`tapedeck <version> <build> <platform>` (`windows-x86_64` / `linux-x86_64`) on Windows and Linux. On macOS the app
+copies and atomically swaps `Tapedeck.app`; on Linux it unpacks and swaps the `Tapedeck` folder; on Windows it
+unpacks and swaps `tapedeck-player.exe` and `resources/` in place. The old files stay as `.previous` until the new
+version has run for 10 seconds, then go to the Trash / Recycle Bin.
 
 No Apple Developer account is involved. The minisign key is the only thing that proves an update came from you.
 
@@ -52,18 +54,23 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
 
 1. Raise `version` in `player/Cargo.toml` (the app compares version, then the build id).
 2. Build: `player/packaging/build-dmg.sh` writes `player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg`.
-3. Sign and write the manifest:
+3. Sign and write the manifest (pass the Windows zip and Linux tar.gz from the `desktop` workflow alongside the DMG
+   so all three platforms get signed entries in `latest.json`):
 
        TAPEDECK_MINISIGN_KEYCHAIN=tapedeck-minisign \
-         player/packaging/release-manifest.sh player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg
+         player/packaging/release-manifest.sh \
+           player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg \
+           Tapedeck-<version>-windows-x86_64.zip \
+           Tapedeck-<version>-linux-x86_64.tar.gz
 
-   It signs the DMG, checks the signature with `tapedeck-update.pub` (so a wrong secret key stops here), and writes
-   `latest.json` and `<dmg>.minisig` next to the DMG. The manifest points at
-   `https://github.com/toolcallsdev/tapedeck/releases/download/v<version>/Tapedeck-<version>-<build>.dmg`; set
-   `TAPEDECK_RELEASE_URL` if you upload it under another name (it must stay under that `releases/download/` path).
-4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg` and `latest.json`. Both must be on
-   the release marked Latest, because the app reads `releases/latest/download/latest.json`. If the README or the
-   website links `Tapedeck.dmg`, upload a second copy under that name too.
+   It checks each package's metadata, signs each file with minisign, verifies every signature with
+   `tapedeck-update.pub`, and writes `latest.json` and `<asset>.minisig`. Top-level fields stay macOS-compatible
+   while `platforms.windows-x86_64` and `platforms.linux-x86_64` serve Windows and Linux. Set
+   `TAPEDECK_RELEASE_BASE_URL` if the tag differs from `v<version>` (must stay under `releases/download/`).
+4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg`, `Tapedeck-<version>-windows-x86_64.zip`,
+   `Tapedeck-<version>-linux-x86_64.tar.gz`, and `latest.json`. They must be on the release marked Latest, because
+   the app reads `releases/latest/download/latest.json`. If the README or the website links unversioned names
+   (`Tapedeck.dmg`, `Tapedeck-windows-x86_64.zip`, `Tapedeck-linux-x86_64.tar.gz`), upload those copies too.
 5. Check it: `curl -sL https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json` shows the
    new version. On a Mac with the previous version, Tapedeck › Check for Updates… shows the banner.
 

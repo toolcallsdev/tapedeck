@@ -245,12 +245,7 @@ mod menu;
 mod nowplaying;
 mod session;
 mod setup;
-/// The self-updater replaces a Mac app bundle (hdiutil, codesign, renamex_np); elsewhere it is a stand-in that
-/// never checks or shows anything.
-#[cfg(target_os = "macos")]
-mod update;
-#[cfg(not(target_os = "macos"))]
-#[path = "update_off.rs"]
+/// Self-updater across macOS (DMG + .app), Windows (zip), and Linux (tar.gz).
 mod update;
 
 struct Desktop {

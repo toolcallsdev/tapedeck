@@ -148,3 +148,12 @@ def test_staged_server_sources_export_cleanly(tmp_path):
     text = req.read_text(encoding="utf-8")
     assert "yt-dlp==" in text
     assert "--hash=sha256:" in text
+
+
+def test_release_manifest_supports_windows_and_linux():
+    script = (PKG / "release-manifest.sh").read_text(encoding="utf-8")
+    assert "windows-x86_64" in script
+    assert "linux-x86_64" in script
+    assert '"platforms"' in script
+    r = subprocess.run(["bash", "-n", str(PKG / "release-manifest.sh")], capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr

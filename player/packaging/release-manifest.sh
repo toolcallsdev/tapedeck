@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
-# Signs a built DMG and writes latest.json for the app's self-updater (desktop/src/update.rs). See RELEASING.md.
+# Signs release packages and writes latest.json for the app's self-updater (desktop/src/update.rs). See RELEASING.md.
 #
-#   release-manifest.sh <Tapedeck-<version>-<build>.dmg>
+#   release-manifest.sh <Tapedeck-<version>-<build>.dmg> [Tapedeck-<version>-windows-x86_64.zip] [Tapedeck-<version>-linux-x86_64.tar.gz]
 #
 # The secret key is never in the repo. Give it one of two ways:
 #   TAPEDECK_MINISIGN_KEY=<path to the minisign secret key file>
 #   TAPEDECK_MINISIGN_KEYCHAIN=<Keychain item name>   (a generic password holding the key file, base64-encoded)
 # Optional:
-#   TAPEDECK_RELEASE_URL=<url>     where the DMG will be downloaded from
-#                                  (default https://github.com/toolcallsdev/tapedeck/releases/download/v<version>/<dmg name>)
-#   TAPEDECK_NOTES_URL=<url>       the release page (default .../releases/tag/v<version>)
-#   TAPEDECK_UPDATE_PUBKEY=<file>  the public key to check the signature with (default: tapedeck-update.pub here).
-#                                  Only the update e2e test changes it.
-# Writes, next to the DMG: <dmg>.minisig and latest.json. Upload both DMG and latest.json to the release.
+#   TAPEDECK_RELEASE_BASE_URL=<url>  base download URL for all assets (default https://github.com/toolcallsdev/tapedeck/releases/download/v<version>)
+#   TAPEDECK_RELEASE_URL=<url>       override download URL for the DMG (default <base>/<dmg name>)
+#   TAPEDECK_NOTES_URL=<url>         the release page (default .../releases/tag/v<version>)
+#   TAPEDECK_UPDATE_PUBKEY=<file>    the public key to check signatures with (default: tapedeck-update.pub here).
+#                                    Only the update e2e test changes it.
+# Writes, next to the DMG: <asset>.minisig for each signed file and latest.json. Upload the packages and latest.json
+# to the release marked Latest.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 die() { echo "release-manifest: $*" >&2; exit 2; }
 
-[ $# -eq 1 ] || die "usage: release-manifest.sh <Tapedeck-<version>-<build>.dmg>"
+[ $# -ge 1 ] && [ $# -le 3 ] || die "usage: release-manifest.sh <Tapedeck-<version>-<build>.dmg> [windows.zip] [linux.tar.gz]"
 DMG="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+shift
 [ -f "$DMG" ] || die "no file at $DMG"
 NAME="$(basename "$DMG")"
 [[ "$NAME" =~ ^Tapedeck-([0-9]+(\.[0-9]+)*)-([A-Za-z0-9.-]+)\.dmg$ ]] || die "$NAME is not named Tapedeck-<version>-<build>.dmg (build-dmg.sh names it)"
@@ -65,24 +67,85 @@ else
 fi
 
 SIG="$DMG.minisig"
-# The trusted comment is signed too; the app requires exactly "tapedeck <version> <build>".
+# The trusted comment is signed too; macOS requires "tapedeck <version> <build>".
 sign -t "tapedeck $VERSION $BUILD" -x "$SIG" -m "$DMG"
 # Proves the secret key matches the public key the app carries, before anything is uploaded.
 minisign -V -q -P "$PUBKEY" -x "$SIG" -m "$DMG" || die "the signature does not verify with $PUB: wrong secret key?"
 
+BASE_URL="${TAPEDECK_RELEASE_BASE_URL:-https://github.com/toolcallsdev/tapedeck/releases/download/v$VERSION}"
 SHA256="$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
-URL="${TAPEDECK_RELEASE_URL:-https://github.com/toolcallsdev/tapedeck/releases/download/v$VERSION/$NAME}"
+URL="${TAPEDECK_RELEASE_URL:-$BASE_URL/$NAME}"
 NOTES="${TAPEDECK_NOTES_URL:-https://github.com/toolcallsdev/tapedeck/releases/tag/v$VERSION}"
 OUT="$(dirname "$DMG")/latest.json"
+
+# Optional Windows zip and Linux tar.gz packages: verify contents, sign with platform-bound trusted comment, and record.
+EXTRA_ENTRIES=()
+for extra in "$@"; do
+  EPATH="$(cd "$(dirname "$extra")" && pwd)/$(basename "$extra")"
+  [ -f "$EPATH" ] || die "no file at $EPATH"
+  ENAME="$(basename "$EPATH")"
+  if [[ "$ENAME" =~ ^Tapedeck-([0-9]+(\.[0-9]+)*)-windows-x86_64\.zip$ ]]; then
+    EPLAT="windows-x86_64"; EOS="windows"; EEXE="Tapedeck/tapedeck-player.exe"
+  elif [[ "$ENAME" =~ ^Tapedeck-([0-9]+(\.[0-9]+)*)-linux-x86_64\.tar\.gz$ ]]; then
+    EPLAT="linux-x86_64"; EOS="linux"; EEXE="Tapedeck/tapedeck-player"
+  else
+    die "$ENAME must be named Tapedeck-<version>-windows-x86_64.zip or Tapedeck-<version>-linux-x86_64.tar.gz"
+  fi
+  EVER="${BASH_REMATCH[1]}"
+  [ "$EVER" = "$VERSION" ] || die "$ENAME is version $EVER, but the DMG is version $VERSION"
+  ESIZE="$(stat -f %z "$EPATH")"
+  [ "$ESIZE" -le 1073741824 ] || die "$ENAME is $ESIZE bytes; exceeds 1 GiB limit"
+  EBUILD="$(/usr/bin/python3 -I -c '
+import json, sys, tarfile, zipfile
+path, eos, eexe, ever = sys.argv[1:]
+meta_path = "Tapedeck/resources/runtime-x86_64.json"
+rt_path = "Tapedeck/resources/runtime-x86_64.tar.gz"
+if eos == "windows":
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        for need in (eexe, meta_path, rt_path):
+            assert need in names, f"missing {need} in {path}"
+        meta = json.loads(z.read(meta_path))
+else:
+    with tarfile.open(path, "r:gz") as t:
+        names = {m.name.lstrip("./") for m in t.getmembers()}
+        for need in (eexe, meta_path, rt_path):
+            assert need in names, f"missing {need} in {path}"
+        f = t.extractfile(next(m for m in t.getmembers() if m.name.lstrip("./") == meta_path))
+        meta = json.loads(f.read())
+assert meta.get("os") == eos and meta.get("arch") == "x86_64", f"wrong runtime meta: {meta}"
+assert meta.get("version") == ever, f"runtime version {meta.get(\"version\")} != {ever}"
+build = meta.get("build") or ""
+assert build, "empty build in runtime-x86_64.json"
+print(build)
+' "$EPATH" "$EOS" "$EEXE" "$EVER")" || die "invalid package $ENAME"
+  ESIG="$EPATH.minisig"
+  sign -t "tapedeck $EVER $EBUILD $EPLAT" -x "$ESIG" -m "$EPATH"
+  minisign -V -q -P "$PUBKEY" -x "$ESIG" -m "$EPATH" || die "the signature for $ENAME does not verify with $PUB"
+  ESHA="$(shasum -a 256 "$EPATH" | cut -d' ' -f1)"
+  EURL="$BASE_URL/$ENAME"
+  EXTRA_ENTRIES+=("$EPLAT" "$EVER" "$EBUILD" "$EURL" "$ESHA" "$ESIZE" "$ESIG")
+  echo "signed $ENAME ($EPLAT, version $EVER, build $EBUILD, $ESIZE bytes)"
+done
+
 /usr/bin/python3 -I -c '
 import json, sys
-version, build, url, sha256, size, notes, sig_path, out = sys.argv[1:]
+version, build, url, sha256, size, notes, sig_path, out, *rest = sys.argv[1:]
 manifest = {"version": version, "build": build, "url": url, "sha256": sha256, "size": int(size),
             "notes_url": notes, "signature": open(sig_path).read()}
+if rest:
+    platforms = {}
+    for i in range(0, len(rest), 7):
+        plat, ev, eb, eu, esha, esz, esig = rest[i:i+7]
+        platforms[plat] = {
+            "version": ev, "build": eb, "url": eu, "sha256": esha,
+            "size": int(esz), "signature": open(esig).read(),
+        }
+    manifest["platforms"] = platforms
 with open(out, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
-' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT"
+' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT" "${EXTRA_ENTRIES[@]}"
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
-echo "upload to release v$VERSION: $NAME and latest.json"
+echo "upload to release v$VERSION: $NAME, any Windows/Linux packages, and latest.json"

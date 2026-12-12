@@ -240,7 +240,7 @@ esac
         assert launcher.exists() and os.access(launcher, os.X_OK)
         assert desktop_unit.read_text(encoding="utf-8") == "# desktop app unit\n"
         desktop_text = desktop.read_text(encoding="utf-8")
-        assert "Name=Tapedeck" in desktop_text
+        assert "Name=Start Tapedeck" in desktop_text
         assert f"Exec={launcher}" in desktop_text
         assert f"Icon={icon_file}" in desktop_text
         unit_text = unit.read_text(encoding="utf-8")
@@ -272,21 +272,34 @@ esac
             assert chk.returncode == 0, chk.stdout + chk.stderr
 
         # Browser opener ran with http://localhost:<port>
-        for _ in range(20):
+        # The launcher opens Chrome in the background; on a busy machine that can take a few seconds.
+        for _ in range(100):
             if opened_log.exists() and f"http://localhost:{port}" in opened_log.read_text(encoding="utf-8"):
                 break
             time.sleep(0.1)
-        assert opened_log.exists() and f"http://localhost:{port}" in opened_log.read_text(encoding="utf-8")
+        assert opened_log.exists() and f"http://localhost:{port}" in opened_log.read_text(encoding="utf-8"), r.stdout + r.stderr
 
         # Launcher --status reports running
         st = subprocess.run([str(launcher), "--status"], env=env, capture_output=True, text=True, check=False)
         assert st.returncode == 0 and f"running (http://localhost:{port})" in st.stdout
 
-        # 2. Idempotent re-run (update) preserves existing tokens AND leaves server healthy
-        r2 = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert f"TAPEDECK_PORT={port}" in first_env, "the port must be saved so a plain re-run keeps it"
+
+        # 2. Idempotent re-run (update) preserves existing tokens, replaces the server process, and stays healthy.
+        # The plain update command has no TAPEDECK_PORT: the saved one must be used.
+        old_pid = pid_file.read_text(encoding="utf-8").strip()
+        env_update = {k: v for k, v in env.items() if k != "TAPEDECK_PORT"}
+        r2 = subprocess.run(["/bin/sh", str(SCRIPT)], env=env_update, capture_output=True, text=True, check=False, timeout=45)
         assert r2.returncode == 0, r2.stderr
         assert env_file.read_text(encoding="utf-8") == first_env
         assert _health_ok(port), "server not healthy after upgrade re-run"
+        new_pid = pid_file.read_text(encoding="utf-8").strip()
+        assert new_pid != old_pid, "the update must stop the old server and start the new one"
+        try:
+            os.kill(int(old_pid), 0)
+            raise AssertionError("the old server is still running after the update")
+        except ProcessLookupError:
+            pass
 
         # 3. Uninstall stops server, removes integration files, keeps user data & desktop app unit
         u = subprocess.run(
@@ -426,3 +439,90 @@ def test_site_chromebook_guide_and_js_syntax(tmp_path):
                 js_file.write_text(body, encoding="utf-8")
                 chk = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
                 assert chk.returncode == 0, f"{page_name} script #{i}: {chk.stderr}"
+
+
+def _script_functions() -> str:
+    """The installer's functions without running its top-level dispatch."""
+    return SCRIPT.read_text(encoding="utf-8").split("\ncase \"${1:-}\" in", 1)[0]
+
+
+def _sh() -> str:
+    return shutil.which("dash") or ("/bin/dash" if pathlib.Path("/bin/dash").exists() else "/bin/sh")
+
+
+def test_env_file_edits_survive_missing_newline_and_empty_values(tmp_path, monkeypatch):
+    """A file whose last line has no newline, or an empty TAPEDECK_LIBRARY=, must still end up with good values."""
+    env_file = tmp_path / "env"
+    env_file.write_text("TAPEDECK_OWNER_TOKEN=tok1\nexport TAPEDECK_LIBRARY=\nTAPEDECK_AGENT_TOKEN=tok2", encoding="utf-8")
+    probe = _script_functions() + f"""
+ENV_FILE='{env_file}'
+ensure_library_env '{tmp_path / "music"}'
+remember_settings 4545
+"""
+    r = subprocess.run([_sh(), "-c", probe], env={**os.environ, "TAPEDECK_DATA": str(tmp_path / "data")},
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    for k in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN", "TAPEDECK_LIBRARY", "TAPEDECK_PORT", "TAPEDECK_DATA"):
+        monkeypatch.delenv(k, raising=False)
+    config.load_env_file(env_file)
+    assert os.environ["TAPEDECK_OWNER_TOKEN"] == "tok1"
+    assert os.environ["TAPEDECK_AGENT_TOKEN"] == "tok2"
+    assert os.environ["TAPEDECK_LIBRARY"] == str(tmp_path / "music")
+    assert os.environ["TAPEDECK_PORT"] == "4545"
+    assert os.environ["TAPEDECK_DATA"] == str(tmp_path / "data")
+    assert env_file.read_text(encoding="utf-8").count("TAPEDECK_LIBRARY=") == 1
+
+
+def _stubborn_server(tmp_path: pathlib.Path) -> subprocess.Popen:
+    """A process named like the server that ignores SIGTERM, as a server busy with a stream can."""
+    script = tmp_path / "tapedeck-stub.sh"
+    script.write_text("trap '' TERM\nwhile :; do sleep 0.2; done\n", encoding="utf-8")
+    p = subprocess.Popen(["/bin/sh", str(script)], start_new_session=True)
+    time.sleep(0.3)
+    return p
+
+
+def test_stop_escalates_and_keeps_pid_file_until_the_server_is_gone(tmp_path):
+    pid_file = tmp_path / "server.pid"
+    p = _stubborn_server(tmp_path)
+    try:
+        pid_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        probe = _script_functions() + f"\nPID_FILE='{pid_file}'\nstop_fallback_pid\n"
+        r = subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=False, timeout=20)
+        assert r.returncode == 0, r.stderr
+        assert p.wait(timeout=5) is not None, "a server that ignores SIGTERM must get SIGKILL"
+        assert not pid_file.exists()
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def test_launcher_waits_for_a_server_that_is_still_starting(tmp_path):
+    """A second click while the first server starts must not start another one (it would lose the port)."""
+    home = tmp_path / "home"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    starts = tmp_path / "starts.log"
+    _write_exec(venv_bin / "tapedeck", f"#!/bin/sh\nprintf 'start\\n' >> '{starts}'\n")
+    p = _stubborn_server(tmp_path)
+    try:
+        env = {**os.environ, "HOME": str(home), "TAPEDECK_NO_SYSTEMD": "1", "TAPEDECK_WAIT": "1"}
+        probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"; PID_FILE="$STATE_DIR/server.pid"
+write_launcher '{venv_bin}' {_free_port()} ''
+mkdir -p "$STATE_DIR"; printf '%s\\n' {p.pid} > "$PID_FILE"
+"$LAUNCHER" --start-only || true
+"""
+        r = subprocess.run([_sh(), "-c", probe], env=env, capture_output=True, text=True, check=False, timeout=30)
+        assert "did not answer" in r.stderr, r.stdout + r.stderr
+        assert not starts.exists(), "a second server was started while the first was still starting"
+        launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+        sc = shutil.which("shellcheck")
+        if sc:
+            chk = subprocess.run([sc, "-s", "sh", str(launcher)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, chk.stdout + chk.stderr
+    finally:
+        p.kill()

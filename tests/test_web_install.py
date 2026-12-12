@@ -1,5 +1,8 @@
 """The web UI can be added to a Home Screen: manifest, icons and touch icon load without a login."""
+import json
+import shutil
 import struct
+import subprocess
 
 import pytest
 from starlette.testclient import TestClient
@@ -75,7 +78,48 @@ def test_chromebook_pwa_install_button_wired(client):
     assert "beforeinstallprompt" in js
     assert "appinstalled" in js
     assert "#install-app" in js
-    assert "(min-width: 761px)" in js
     css = client.get("/style.css").text
     assert ".side-install" in css
+
+
+# Runs the real install-button code from app.js in Node with a stand-in window, button and install event.
+INSTALL_HARNESS = r"""
+const src = process.argv[1];
+const start = src.indexOf("// Chrome/ChromeOS PWA install button");
+const end = src.indexOf("if (TOKEN) {", start);
+if (start < 0 || end < 0) throw new Error("install block not found");
+const block = src.slice(start, end);
+async function run(phone) {
+  const handlers = {};
+  const btn = { hidden: true, listeners: {}, addEventListener(t, f) { this.listeners[t] = f; }, focus() { document.activeElement = btn; } };
+  const view = { focus() { document.activeElement = view; } };
+  const document = { activeElement: null };
+  const window = { addEventListener(t, f) { handlers[t] = f; } };
+  const $ = (q) => (q === "#install-app" ? btn : null);
+  const PHONE = () => phone;
+  new Function("window", "document", "$", "PHONE", "view", block)(window, document, $, PHONE, view);
+  let prevented = false, prompted = false;
+  const ev = { preventDefault() { prevented = true; }, prompt: async () => { prompted = true; }, userChoice: Promise.resolve({ outcome: "accepted" }) };
+  handlers.beforeinstallprompt(ev);
+  const shown = !btn.hidden;
+  btn.focus();
+  if (btn.listeners.click) await btn.listeners.click();
+  return { prevented, shown, prompted, hiddenAfter: btn.hidden, focusOnView: document.activeElement === view };
+}
+(async () => { console.log(JSON.stringify({ desktop: await run(false), phone: await run(true) })); })();
+"""
+
+
+def test_install_button_behaviour_in_node(client):
+    """Desktop: the install event is held, the button shows, a click prompts and hides it, focus moves to the page.
+    Phone width: the event is left to Chrome's own banner and the button stays hidden."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    js = client.get("/app.js").text
+    assert subprocess.run([node, "--check", "-"], check=False, input=js, text=True, capture_output=True).returncode == 0
+    out = subprocess.run([node, "-e", INSTALL_HARNESS, js], text=True, capture_output=True, check=True, timeout=30)
+    got = json.loads(out.stdout)
+    assert got["desktop"] == {"prevented": True, "shown": True, "prompted": True, "hiddenAfter": True, "focusOnView": True}
+    assert got["phone"]["prevented"] is False and got["phone"]["shown"] is False and got["phone"]["prompted"] is False
 

@@ -2470,7 +2470,7 @@ const hideInstallBtn = () => {
   if (hadFocus && view) view.focus();
 };
 window.addEventListener("beforeinstallprompt", (e) => {
-  if (!installBtn || !window.matchMedia("(min-width: 761px)").matches) return;
+  if (!installBtn || PHONE()) return;  // phones keep Chrome's own install banner
   e.preventDefault();
   installPrompt = e;
   installBtn.hidden = false;

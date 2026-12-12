@@ -4,7 +4,7 @@
 #
 # Install or update:
 #   curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh
-# Uninstall (keeps your music and history in ~/.local/share/tapedeck):
+# Uninstall (keeps your playlists and history in ~/.local/share/tapedeck and your music in ~/Music/Tapedeck):
 #   curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh -s -- --uninstall
 set -eu
 
@@ -74,17 +74,44 @@ resolve_library_dir() {
   printf '%s\n' "$d"
 }
 
+# Sets KEY=VALUE in $ENV_FILE: drops any earlier KEY line (with or without "export"), keeps every other line,
+# and always ends lines with a newline (a file without one would glue the new line onto the last token).
+set_env_var() {
+  key="$1"
+  val="$2"
+  mkdir -p "$(dirname "$ENV_FILE")"
+  (
+    umask 077
+    tmp="$ENV_FILE.tmp.$$"
+    if [ -f "$ENV_FILE" ]; then
+      awk -v k="$key" '{ l = $0; sub(/^[ \t]+/, "", l); sub(/^export[ \t]+/, "", l); if (index(l, k "=") == 1) next; print }' \
+        "$ENV_FILE" > "$tmp"
+    else
+      : > "$tmp"
+    fi
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv "$tmp" "$ENV_FILE"
+  )
+  chmod 0600 "$ENV_FILE"
+}
+
 ensure_library_env() {
   lib_dir="$1"
   mkdir -p "$lib_dir"
-  existing="$(read_env_var TAPEDECK_LIBRARY)"
-  if [ -z "$existing" ]; then
-    mkdir -p "$(dirname "$ENV_FILE")"
-    (
-      umask 077
-      printf 'TAPEDECK_LIBRARY=%s\n' "$lib_dir" >> "$ENV_FILE"
-    )
-    chmod 0600 "$ENV_FILE"
+  if [ -z "$(read_env_var TAPEDECK_LIBRARY)" ]; then
+    set_env_var TAPEDECK_LIBRARY "$lib_dir"
+  fi
+}
+
+# Writes what this install was set up with, so a plain re-run (the update command) and the server after a
+# restart keep the same port and data folder.
+remember_settings() {
+  port="$1"
+  if [ "$(read_env_var TAPEDECK_PORT)" != "$port" ]; then
+    set_env_var TAPEDECK_PORT "$port"
+  fi
+  if [ -n "${TAPEDECK_DATA:-}" ] && [ "$(read_env_var TAPEDECK_DATA)" != "$TAPEDECK_DATA" ]; then
+    set_env_var TAPEDECK_DATA "$TAPEDECK_DATA"
   fi
 }
 
@@ -128,12 +155,13 @@ pid_is_tapedeck() {
   esac
 }
 
+# The PID file stays until the server is really gone: a server busy with a stream may ignore SIGTERM, so after
+# 3 s it gets SIGKILL. Removing the file first would leave a running server nothing can stop.
 stop_fallback_pid() {
   [ -f "$PID_FILE" ] || return 0
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  rm -f "$PID_FILE"
   case "$pid" in
-    *[!0-9]*|"") return 0 ;;
+    *[!0-9]*|"") rm -f "$PID_FILE"; return 0 ;;
   esac
   if kill -0 "$pid" 2>/dev/null && pid_is_tapedeck "$pid"; then
     kill "$pid" 2>/dev/null || true
@@ -142,7 +170,16 @@ stop_fallback_pid() {
       waited=$((waited + 1))
       sleep 0.1
     done
+    if kill -0 "$pid" 2>/dev/null && pid_is_tapedeck "$pid"; then
+      kill -9 "$pid" 2>/dev/null || true
+      waited=0
+      while [ "$waited" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+        waited=$((waited + 1))
+        sleep 0.1
+      done
+    fi
   fi
+  rm -f "$PID_FILE"
 }
 
 do_uninstall() {
@@ -185,6 +222,12 @@ ensure_linux() {
       exit 1
       ;;
   esac
+  # Some older ARM Chromebooks run a 32-bit Linux on a 64-bit kernel: uname says aarch64, but 64-bit programs fail.
+  bits="$(getconf LONG_BIT 2>/dev/null || printf '64')"
+  if [ "$bits" != "64" ]; then
+    err "this installer needs 64-bit Chromebook Linux; this Linux is ${bits}-bit."
+    exit 1
+  fi
 }
 
 ensure_curl() {
@@ -200,8 +243,8 @@ ensure_git() {
   fi
   say "Installing git (needed once to fetch Tapedeck)..."
   if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-    sudo apt-get update -qq
-    sudo apt-get install -y -qq git ca-certificates
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates </dev/null
   else
     err "git is not installed. Run: sudo apt-get update && sudo apt-get install -y git"
     exit 1
@@ -240,7 +283,7 @@ desktop_escape_exec() {
   # whitespace or reserved characters are double-quoted with double-escaped specials.
   pct="$(printf '%s' "$1" | sed 's/%/%%/g')"
   case "$pct" in
-    *[[:space:]\"\'\\\`\$\(\)\;\|\&\<\>\*\?\~]*)
+    *[[:space:]\"\'\\\`\$\(\)\;\|\&\<\>\*\?\~\#]*)
       # shellcheck disable=SC2016
       escaped="$(printf '%s' "$pct" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/\$/\\\\\$/g; s/`/\\\\`/g')"
       printf '"%s"' "$escaped"
@@ -265,20 +308,13 @@ VENV_BIN='$(printf '%s' "$venv_bin" | sed "s/'/'\\\\''/g")'
 DEFAULT_PORT='$port'
 CERT_FILE='$(printf '%s' "$cert_file" | sed "s/'/'\\\\''/g")'
 UNIT_NAME='$UNIT_NAME'
-ENV_FILE="\$HOME/.config/tapedeck/env"
 STATE_DIR="\$HOME/.local/state/tapedeck-chromebook"
 LOG_FILE="\$STATE_DIR/server.log"
 PID_FILE="\$STATE_DIR/server.pid"
 
-read_port() {
-  p="\${TAPEDECK_PORT:-}"
-  if [ -z "\$p" ] && [ -f "\$ENV_FILE" ]; then
-    p="\$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}TAPEDECK_PORT=["'\'']\{0,1\}\([0-9]\{1,\}\)["'\'']\{0,1\}[[:space:]]*$/\2/p' "\$ENV_FILE" | head -n 1)"
-  fi
-  printf '%s\n' "\${p:-\$DEFAULT_PORT}"
-}
-
-PORT="\$(read_port)"
+# The port the installer set up (and wrote into the systemd unit). To change it, run the installer again with
+# TAPEDECK_PORT=<port>; reading it from elsewhere here would make this launcher and the unit disagree.
+PORT="\$DEFAULT_PORT"
 HEALTH_URL="http://127.0.0.1:\${PORT}/api/health"
 OPEN_URL="http://localhost:\${PORT}"
 
@@ -292,31 +328,52 @@ has_systemd() {
     && systemctl --user show-environment >/dev/null 2>&1
 }
 
-stop_fallback() {
+pid_is_tapedeck() {
+  args=""
+  if [ -r "/proc/\$1/cmdline" ]; then
+    args="\$(tr '\\0' ' ' < "/proc/\$1/cmdline" 2>/dev/null || true)"
+  elif command -v ps >/dev/null 2>&1; then
+    args="\$(ps -p "\$1" -o args= 2>/dev/null || true)"
+  fi
+  case "\$args" in
+    *tapedeck*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The PID of a fallback server that is still running (it may still be starting), or nothing.
+fallback_pid() {
   [ -f "\$PID_FILE" ] || return 0
   pid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
-  rm -f "\$PID_FILE"
   case "\$pid" in
     *[!0-9]*|"") return 0 ;;
   esac
-  if kill -0 "\$pid" 2>/dev/null; then
-    args=""
-    if [ -r "/proc/\$pid/cmdline" ]; then
-      args="\$(tr '\\0' ' ' < "/proc/\$pid/cmdline" 2>/dev/null || true)"
-    elif command -v ps >/dev/null 2>&1; then
-      args="\$(ps -p "\$pid" -o args= 2>/dev/null || true)"
-    fi
-    case "\$args" in
-      *tapedeck*)
-        kill "\$pid" 2>/dev/null || true
-        waited=0
-        while [ "\$waited" -lt 30 ] && kill -0 "\$pid" 2>/dev/null; do
-          waited=\$((waited + 1))
-          sleep 0.1
-        done
-        ;;
-    esac
+  if kill -0 "\$pid" 2>/dev/null && pid_is_tapedeck "\$pid"; then
+    printf '%s\n' "\$pid"
   fi
+}
+
+# The PID file stays until the server is really gone: a server busy with a stream may ignore SIGTERM, so after
+# 3 s it gets SIGKILL.
+stop_fallback() {
+  pid="\$(fallback_pid)"
+  if [ -n "\$pid" ]; then
+    kill "\$pid" 2>/dev/null || true
+    waited=0
+    while [ "\$waited" -lt 30 ] && kill -0 "\$pid" 2>/dev/null; do
+      waited=\$((waited + 1))
+      sleep 0.1
+    done
+    if kill -0 "\$pid" 2>/dev/null && pid_is_tapedeck "\$pid"; then
+      kill -9 "\$pid" 2>/dev/null || true
+      waited=0
+      while [ "\$waited" -lt 20 ] && kill -0 "\$pid" 2>/dev/null; do
+        waited=\$((waited + 1))
+        sleep 0.1
+      done
+    fi
+  fi
+  rm -f "\$PID_FILE"
 }
 
 start_server() {
@@ -324,13 +381,15 @@ start_server() {
     return 0
   fi
   mkdir -p "\$STATE_DIR"
-  used_systemd=0
+  chmod 0700 "\$STATE_DIR"
   if has_systemd && [ -f "\$HOME/.config/systemd/user/\$UNIT_NAME" ]; then
-    if systemctl --user start "\$UNIT_NAME" >/dev/null 2>&1; then
-      used_systemd=1
+    # The unit restarts the server itself; starting a second copy beside it would fight it for the port.
+    if ! systemctl --user start "\$UNIT_NAME" >/dev/null 2>&1; then
+      printf 'tapedeck: could not start %s. Check: systemctl --user status %s\n' "\$UNIT_NAME" "\$UNIT_NAME" >&2
+      return 1
     fi
-  fi
-  if [ "\$used_systemd" -eq 0 ]; then
+  elif [ -z "\$(fallback_pid)" ]; then
+    # A second click while the first server is still starting waits for it instead of starting another.
     if [ -n "\$CERT_FILE" ] && [ -f "\$CERT_FILE" ]; then
       export SSL_CERT_FILE="\$CERT_FILE"
     fi
@@ -405,8 +464,8 @@ write_desktop_entry() {
   cat > "$DESKTOP_FILE.tmp" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Tapedeck
-Comment=Search any song, play it ad-free, and keep it in your library
+Name=Start Tapedeck
+Comment=Starts Tapedeck's server in Linux and opens Tapedeck in Chrome
 Exec=$exec_val
 Icon=$ICON_PATH
 Terminal=false
@@ -477,9 +536,13 @@ do_install() {
   "$VENV_BIN/deno" --version >/dev/null
 
   say "Setting up local tokens, music folder, and app icon..."
-  env -u CLAUDECODE -u AI_AGENT -u TAPEDECK_SCOPE "$VENV_BIN/tapedeck" token --init >/dev/null
+  (umask 077; env -u CLAUDECODE -u AI_AGENT -u TAPEDECK_SCOPE "$VENV_BIN/tapedeck" token --init >/dev/null)
   LIB_DIR="$(resolve_library_dir)"
   ensure_library_env "$LIB_DIR"
+  remember_settings "$PORT"
+  # The server log holds the first-run setup code: only this user may read it.
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
 
   "$VENV_BIN/python" - "$ICON_PATH" <<'PY'
 import importlib.resources, pathlib, shutil, sys
@@ -522,9 +585,11 @@ PY
     fi
   fi
   say ""
-  say "Tip: Click 'Install app' in Tapedeck's sidebar (or the install icon in Chrome's"
-  say "address bar) to pin Tapedeck to your Chromebook shelf."
-  say "Next time, click Tapedeck in your Chromebook app launcher."
+  say "Next time, open 'Start Tapedeck' from your Chromebook launcher. It starts Linux and"
+  say "Tapedeck's server, then opens Tapedeck. After you restart your Chromebook, open"
+  say "'Start Tapedeck' first: the Tapedeck app window can't start Linux by itself."
+  say "Tip: click 'Install app' in Tapedeck's sidebar for its own window, then right-click"
+  say "its icon on the shelf and choose Pin."
 
   "$LAUNCHER"
 }

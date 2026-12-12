@@ -69,11 +69,11 @@ def reset_fast() -> None:
     The old session is dropped, not closed: another song's lookup may still be using it. At most once a minute, so a
     refused server doesn't fetch the home page again for every song."""
     with _fast_lock:
-        if time.time() - _fast["reset_at"] < RESET_EVERY:
+        if _fast["reset_at"] and time.monotonic() - _fast["reset_at"] < RESET_EVERY:
             return
         _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
         _fast["gen"] += 1
-        _fast["reset_at"] = time.time()
+        _fast["reset_at"] = time.monotonic()
 
 
 def _visitor(force: bool = False) -> str | None:

@@ -81,7 +81,13 @@ def test_chromebook_script_syntax_and_shellcheck():
 def test_chromebook_rejects_non_linux_32bit_arch_and_privileged_port(tmp_path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    base_env = {**os.environ, "HOME": str(tmp_path / "home"), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    _write_exec(fake_bin / "uv-fail", "#!/bin/sh\necho 'unexpected uv call' >&2; exit 99\n")
+    base_env = {
+        **os.environ,
+        "HOME": str(tmp_path / "home"),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv-fail"),
+    }
 
     _write_fake_uname(fake_bin, "Darwin", "arm64")
     r = subprocess.run(["/bin/sh", str(SCRIPT)], env=base_env, capture_output=True, text=True, check=False)
@@ -242,11 +248,12 @@ esac
         assert "TAPEDECK_SETUP=open" in unit_text
         assert "After=network-online.target" not in unit_text
 
-        # Prove config.js_runtimes() resolves deno using the exact PATH written to the systemd unit
+        # Prove the exact PATH written to the systemd unit resolves deno in the venv (not a fallback)
         m_path = re.search(r'Environment="PATH=([^"]+)"', unit_text)
         assert m_path, f"PATH missing from systemd unit:\n{unit_text}"
+        assert shutil.which("deno", path=m_path.group(1)) == str(venv_bin / "deno")
         monkeypatch.setenv("PATH", m_path.group(1))
-        assert "deno" in config.js_runtimes()
+        assert config.js_runtimes() == {"deno": {}}
 
         # Validate unit syntax with systemd-analyze when available
         sd_analyze = shutil.which("systemd-analyze")

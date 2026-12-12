@@ -787,7 +787,7 @@ def note_listener(host: str, now: float) -> None:
 
 
 def _note(request) -> None:
-    note_listener(request.client.host if request.client else "", time.time())
+    note_listener(client_ip(request) if request.client else "", time.time())
 
 
 def r_listeners(request):

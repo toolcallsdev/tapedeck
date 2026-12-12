@@ -1,6 +1,9 @@
 """Download a YouTube Music track, tag it, and file it where Navidrome looks."""
+import errno
+import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 from datetime import UTC, datetime
@@ -10,9 +13,11 @@ from typing import ClassVar
 import requests
 
 from . import config
+from .http_pool import thread_session
 
 _LOG_INITED: set[tuple[Path, int, int]] = set()
 _LOG_LOCK = threading.Lock()
+_DEFAULT_REQUESTS_GET = requests.get
 
 FORMAT = "140/bestaudio[ext=m4a]"  # AAC m4a: plays natively on iOS, no re-encode
 
@@ -56,12 +61,34 @@ def fetch_audio(video_id: str, workdir: Path) -> tuple[Path, dict]:
 def fetch_cover(url: str | None) -> bytes | None:
     if not url:
         return None
-    url = re.sub(r"=w\d+-h\d+", "=w1200-h1200", url)  # YTM art is resizable; ask for a larger square
+    url = re.sub(r"=w\d+-h\d+.*$", "=w1200-h1200-l90-rj", url)  # force JPEG: mutagen skips WebP
+    if "/vi_webp/" in url or re.match(r"^https?://i\d?\.ytimg\.com/", url):
+        url = url.replace("/vi_webp/", "/vi/").replace(".webp", ".jpg")
+        if re.match(r"^https?://i\d?\.ytimg\.com/vi/[^/?#]+/[^/?#.]+$", url):
+            url += ".jpg"
+    getter = requests.get if requests.get is not _DEFAULT_REQUESTS_GET else thread_session("covers", cookies=False).get
     try:
-        r = requests.get(url, headers={"User-Agent": config.UA}, proxies=config.proxies(), timeout=20)
-        return r.content if r.ok else None
+        r = getter(url, headers={"User-Agent": config.UA}, proxies=config.proxies(), timeout=(5, 15))
+        try:
+            return r.content if r.ok else None
+        finally:
+            close = getattr(r, "close", None)
+            if callable(close):
+                close()
     except requests.RequestException:
         return None
+
+
+def _conn_db_key(db: sqlite3.Connection) -> tuple[Path, int, int] | None:
+    from .store import _db_key
+    try:
+        rows = db.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        if row[1] == "main" and row[2]:
+            return _db_key(Path(row[2]))
+    return None
 
 
 class Log:
@@ -71,34 +98,62 @@ class Log:
     JOB_COLS: ClassVar[dict[str, str]] = {"status": "TEXT", "label": "TEXT", "actor": "TEXT", "total": "INTEGER", "done": "INTEGER",
                 "failed": "INTEGER", "error": "TEXT", "finished": "TEXT"}
 
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, *, db: sqlite3.Connection | None = None):
         from .store import _db_key, connect
-        db_path = (path or config.data_dir() / "tapedeck.db").resolve()
-        self.db = connect(db_path)
-        key = _db_key(db_path)
-        if key not in _LOG_INITED:
+        if db is not None:
+            self.db = db
+            self._owns_db = False
+            db_path = None
+            key = _conn_db_key(db)
+        else:
+            db_path = (path or config.data_dir() / "tapedeck.db").resolve()
+            self.db = connect(db_path, pooled=False)
+            self._owns_db = True
+            key = _db_key(db_path)
+        if key is None or key not in _LOG_INITED:
             with _LOG_LOCK:
-                key = _db_key(db_path)
-                if key not in _LOG_INITED:
-                    self.db.execute("""CREATE TABLE IF NOT EXISTS files (job INTEGER, video_id TEXT, spotify_id TEXT,
-                                       path TEXT UNIQUE, created TEXT)""")
-                    self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT)")
-                    for table, cols in (("files", self.FILE_COLS), ("jobs", self.JOB_COLS)):  # phase-1 DBs lack these
-                        have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
-                        for name, typ in cols.items():
-                            if name not in have:
-                                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-                    # phase-1 jobs: give them a status and real counts so the UI can show and undo them
-                    self.db.execute("""UPDATE jobs SET status='done',
-                                       done=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id),
-                                       total=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id), failed=0
-                                       WHERE status IS NULL""")
-                    # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
-                    self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
-                    self.db.execute("CREATE INDEX IF NOT EXISTS files_vid ON files(video_id)")
-                    self.db.execute("CREATE INDEX IF NOT EXISTS files_job ON files(job)")
-                    self.db.commit()
-                    _LOG_INITED.add(_db_key(db_path))
+                if key is not None:
+                    key = _conn_db_key(self.db) if db is not None else _db_key(db_path)
+                if key is None or key not in _LOG_INITED:
+                    self._init_schema()
+                    if key is not None:
+                        final_key = _conn_db_key(self.db) if db is not None else _db_key(db_path)
+                        if final_key is not None:
+                            _LOG_INITED.add(final_key)
+
+    def _init_schema(self) -> None:
+        started_tx = False
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS files (job INTEGER, video_id TEXT, spotify_id TEXT,
+                               path TEXT UNIQUE, created TEXT)""")
+            self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT)")
+            for table, cols in (("files", self.FILE_COLS), ("jobs", self.JOB_COLS)):  # phase-1 DBs lack these
+                have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for name, typ in cols.items():
+                    if name not in have:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+            # phase-1 jobs: give them a status and real counts so the UI can show and undo them
+            self.db.execute("""UPDATE jobs SET status='done',
+                               done=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id),
+                               total=(SELECT COUNT(*) FROM files WHERE files.job=jobs.id), failed=0
+                               WHERE status IS NULL""")
+            # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
+            self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
+            self.db.execute("CREATE INDEX IF NOT EXISTS files_vid ON files(video_id)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS files_job ON files(job)")
+            if started_tx:
+                self.db.commit()
+        except BaseException:
+            if started_tx and self.db.in_transaction:
+                self.db.rollback()
+            raise
+
+    def close(self) -> None:
+        if self._owns_db:
+            self.db.close()
 
     def ask(self, job: int, video_ids: list[str]) -> None:
         self.db.executemany("INSERT OR IGNORE INTO asked VALUES (?,?)", [(job, v) for v in video_ids if v])
@@ -174,21 +229,58 @@ class Log:
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
 
+    def count_for(self, actor: str) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM files f JOIN jobs j ON f.job=j.id WHERE j.actor=?",
+            (actor,),
+        ).fetchone()[0]
+
 
 def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
     """meta: title, artist, album, album_artist, track, total, year, cover_url, comment.
     Returns (path, created). created=False means the library already had that file; it is left untouched."""
+    meta = {**meta}
+    pre_artist = meta.get("album_artist") or meta.get("artist")
+    if meta.get("title") and meta.get("album") and pre_artist:
+        early_dest = target_path(root, pre_artist, meta["album"], meta.get("track"), meta["title"])
+        if early_dest.exists():
+            return early_dest, False
     with tempfile.TemporaryDirectory(prefix="tapedeck-") as tmp:
         src, info = fetch_audio(video_id, Path(tmp))
-        meta = {**meta}
+        meta["title"] = meta.get("title") or info.get("title") or video_id
         meta["album"] = meta.get("album") or info.get("album") or "Singles"
         meta["artist"] = meta.get("artist") or info.get("artist") or info.get("uploader")
         meta["album_artist"] = meta.get("album_artist") or meta["artist"]
         meta["year"] = meta.get("year") or info.get("release_year")
-        tag(src, meta, fetch_cover(meta.get("cover_url") or info.get("thumbnail")))
         dest = target_path(root, meta["album_artist"], meta["album"], meta.get("track"), meta["title"])
         if dest.exists():
             return dest, False
+        tag(src, meta, fetch_cover(meta.get("cover_url") or info.get("thumbnail")))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), dest)
-        return dest, True
+        part = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+        try:
+            try:
+                os.replace(src, part)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                with open(src, "rb") as rf, open(part, "wb") as wf:
+                    shutil.copyfileobj(rf, wf)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            else:
+                with open(part, "r+b") as wf:
+                    os.fsync(wf.fileno())
+            try:
+                os.link(part, dest)
+            except FileExistsError:
+                return dest, False
+            except OSError as e:
+                if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL, errno.EXDEV, errno.EMLINK):
+                    raise
+                if dest.exists():
+                    return dest, False
+                os.replace(part, dest)
+            return dest, True
+        finally:
+            part.unlink(missing_ok=True)

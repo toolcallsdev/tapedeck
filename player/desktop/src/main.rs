@@ -1,8 +1,9 @@
 //! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
 //! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
 //!
-//! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
-//! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
+//! `tapedeck-player --remove-server [--delete-data] [--quiet]` removes the local server without opening a window
+//! (what the "Remove Tapedeck Server…" menu item does; Linux has no menu bar). `--quiet` only prints the result, for
+//! the Windows uninstaller.
 //!
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
@@ -174,14 +175,15 @@ fn support_file(name: &str) -> Option<std::path::PathBuf> {
     Some(local::paths(&local::home()).support.join(name))
 }
 
-/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
+/// `--remove-server [--delete-data] [--quiet]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
 /// service left behind without its mode file (an earlier removal that the running app undid). The result is printed,
-/// and on Windows shown in a dialog too (a release build there has no console).
-fn remove_server(delete_data: bool) -> ! {
+/// and on Windows shown in a dialog too (a release build there has no console), unless `quiet` (the uninstaller,
+/// which may run silently).
+fn remove_server(delete_data: bool, quiet: bool) -> ! {
     let p = local::paths(&local::home());
     let say = |ok: bool, text: &str| {
         if ok { println!("{text}") } else { eprintln!("{text}") }
-        if cfg!(windows) {
+        if cfg!(windows) && !quiet {
             if ok { menu::info(text) } else { menu::warn(text) }
         }
     };
@@ -355,16 +357,19 @@ fn power_from_env(v: &str) -> Option<awake::Power> {
 fn boot() -> (Desktop, Task<Msg>) {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let base = env("TAPEDECK_URL").unwrap_or_else(|| "http://localhost:4540".into());
+    perf_mark("window open, boot starts");
     let audio: Box<dyn AudioBackend> = match NativePlayer::new() {
         Ok(p) => Box::new(p),
         Err(e) => Box::new(NoAudio(format!("no audio output: {e}"))),
     };
+    perf_mark("audio output open");
     let store: Box<dyn SessionStore> = match env("TAPEDECK_TOKEN") {
         Some(token) => Box::new(EnvSession(Session { base: base.clone(), token })),
         None => Box::new(local::DesktopStore::new(Box::new(Keychain))),
     };
     let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
+    perf_mark("session loaded");
     app.speaker_picker = picker;
     let mut tasks = vec![first.map(Msg::App)];
     app.perf = env("TAPEDECK_PERF").is_some();
@@ -467,6 +472,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let dev = env("TAPEDECK_TOKEN").is_some();
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
+    perf_mark("setup checked");
     tasks.push(setup_task.map(Msg::Setup));
     let dev_server = env("TAPEDECK_KEEP_ON").filter(|v| v != "0").and_then(|_| Some((port_of(&base)?, env("TAPEDECK_TOKEN")?)));
     let power = env("TAPEDECK_POWER").and_then(|v| power_from_env(&v));
@@ -506,6 +512,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         }
     }
     let (updater, update_task) = update::Updater::boot(quiet_mode());
+    perf_mark("updater checked");
     tasks.push(update_task.map(Msg::Update));
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
@@ -949,19 +956,53 @@ mod quiet {
     pub fn step_back(_: Option<i32>) {}
 }
 
-fn removal_mode(args: &[String]) -> Option<bool> {
-    match args {
-        [remove] if remove == "--remove-server" => Some(false),
-        [remove, delete] if remove == "--remove-server" && delete == "--delete-data" => Some(true),
+/// `--remove-server [--delete-data] [--quiet]`, in that order and nothing else: (delete data, quiet).
+fn removal_mode(args: &[String]) -> Option<(bool, bool)> {
+    let (first, rest) = args.split_first()?;
+    if first != "--remove-server" {
+        return None;
+    }
+    match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Some((false, false)),
+        ["--delete-data"] => Some((true, false)),
+        ["--quiet"] => Some((false, true)),
+        ["--delete-data", "--quiet"] => Some((true, true)),
         _ => None,
+    }
+}
+
+/// Windows: a named mutex held while the player runs. The installer and uninstaller (`AppMutex` in
+/// `packaging/windows/Tapedeck.iss`) look for it and ask to close the app first, so no file they replace or remove
+/// is in use. Released by Windows when the process ends.
+#[cfg_attr(not(windows), allow(dead_code))]
+const APP_MUTEX: &str = "TapedeckPlayer";
+
+#[cfg(windows)]
+fn hold_app_mutex() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = APP_MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; null attributes mean the defaults.
+    // The handle is kept open (never closed) for the life of the process on purpose.
+    let _ = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+/// `TAPEDECK_PERF`: when a step before the first frame finished, so a slow start can be traced to its step.
+fn perf_mark(step: &str) {
+    if std::env::var_os("TAPEDECK_PERF").is_some_and(|v| !v.is_empty() && v != "0")
+        && let Some(t0) = STARTED.get()
+    {
+        eprintln!("perf: {step} at {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
 }
 
 fn main() -> iced::Result {
     let _ = STARTED.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(delete_data) = removal_mode(&args) {
-        remove_server(delete_data);
+    if let Some((delete_data, quiet)) = removal_mode(&args) {
+        remove_server(delete_data, quiet);
     }
     if args.first().is_some_and(|arg| arg == "--url")
         && !(args.len() == 2 && args[1].starts_with("tapedeck://"))
@@ -982,8 +1023,12 @@ fn main() -> iced::Result {
             }
         }
     }
+    #[cfg(windows)]
+    hold_app_mutex();
+    perf_mark("single-instance check");
     let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
     let onboarding = starts_onboarding();
+    perf_mark("window shape chosen");
     let size = if onboarding { (theme::ONBOARD_W, theme::ONBOARD_H) } else { window_size() };
     let mut a = iced::application(boot, update, view)
         .title(|d: &Desktop| d.app.title())
@@ -1019,8 +1064,25 @@ mod tests {
         assert_eq!(mode(&["--remove-server", "tapedeck://x"]), None);
         assert_eq!(mode(&["--url", "--remove-server", "--delete-data"]), None);
         assert_eq!(mode(&["--remove-server", "--delete-data", "extra"]), None);
-        assert_eq!(mode(&["--remove-server"]), Some(false));
-        assert_eq!(mode(&["--remove-server", "--delete-data"]), Some(true));
+        assert_eq!(mode(&["--remove-server"]), Some((false, false)));
+        assert_eq!(mode(&["--remove-server", "--delete-data"]), Some((true, false)));
+        // The Windows uninstaller's call (Tapedeck.iss): keeps the data, shows no dialog.
+        assert_eq!(mode(&["--remove-server", "--quiet"]), Some((false, true)));
+        assert_eq!(mode(&["--remove-server", "--delete-data", "--quiet"]), Some((true, true)));
+        assert_eq!(mode(&["--remove-server", "--quiet", "--delete-data"]), None);
+        assert_eq!(mode(&["--quiet", "--remove-server"]), None);
+    }
+
+    /// The installer and the app agree: its uninstaller removes the server with the data kept and no dialog, and it
+    /// waits for the mutex the running app holds.
+    #[test]
+    fn the_windows_uninstaller_removes_the_server_quietly_and_keeps_the_data() {
+        let iss = include_str!("../../packaging/windows/Tapedeck.iss").replace("\r\n", "\n");
+        let line = iss.lines().find(|l| l.contains("--remove-server")).expect("[UninstallRun] calls --remove-server");
+        let params = line.split("Parameters: \"").nth(1).and_then(|r| r.split('"').next()).expect("Parameters");
+        let args: Vec<String> = params.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(super::removal_mode(&args), Some((false, true)), "{line}");
+        assert!(iss.lines().any(|l| l == format!("AppMutex={}", super::APP_MUTEX)), "AppMutex matches the app's mutex");
     }
 
     use super::*;

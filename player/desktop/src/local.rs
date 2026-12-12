@@ -2912,25 +2912,70 @@ mod tests {
     /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, and that
     /// it stops and unregisters. `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture`
     /// with `CI=true`.
+    /// Runs `f`, printing how long it took as a `startup:` line (the workflow prints these as self-measured timings).
+    fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        let t0 = Instant::now();
+        let r = f();
+        eprintln!("startup: {what}: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        r
+    }
+
+    /// The first-run install the way setup does it, timed step by step: unpack and check, switch, tokens, service,
+    /// health. Returns the port.
+    fn install_service_for_real(res: &Path, p: &Paths) -> u16 {
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this installs a service for the real user: CI only");
+        assert!(read_mode(p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
+        let port = DEFAULT_PORT + 7;
+        save_port(p, port).unwrap();
+        write_env(p, &home().join("Music/Tapedeck")).unwrap();
+        let staged = timed("first run: unpack and check the runtime", || {
+            stage_runtime(res, p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap()
+        });
+        timed("first run: switch to the new runtime", || activate_runtime(p, &staged).unwrap());
+        assert!(runtime_dir(p).join("RUNTIME.json").is_file(), "current points at the new build");
+        let files: Vec<PathBuf> = walk(&runtime_dir(p));
+        let ext = |e: &str| files.iter().filter(|f| f.extension().is_some_and(|x| x == e)).count();
+        eprintln!("startup: runtime has {} files ({} .py, {} .pyc)", files.len(), ext("py"), ext("pyc"));
+        timed("first run: make tokens", || init_tokens(p).unwrap());
+        let t0 = Instant::now();
+        timed("service: register and start", || bootstrap(p).unwrap());
+        wait_healthy(port, 120).unwrap_or_else(|e| panic!("{e}; log:\n{}", fs::read_to_string(&p.log).unwrap_or_default()));
+        eprintln!("service answered {:.1} s after bootstrap", t0.elapsed().as_secs_f32());
+        port
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) { out.extend(walk(&path)) } else { out.push(path) }
+        }
+        out
+    }
+
+    /// The checks every launch of the app runs against a running server, timed.
+    fn time_launch_checks(p: &Paths, port: u16) {
+        assert!(timed("launch: is the service running", is_loaded));
+        assert!(!timed("launch: is the service switched off", is_disabled));
+        assert!(timed("launch: is the listener ours (session check)", || token_target_ok(port)), "the listener is this user's service process");
+        timed("launch: health", || assert!(healthy(port)));
+        timed("launch: owner login (Python)", || owner_login(p).unwrap());
+        let py = |what: &str| timed(what, || {
+            let o = python(&runtime_dir(p)).args(["-I", "-c", "import tapedeck.server"]).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        });
+        py("python: import tapedeck.server");
+        py("python: import tapedeck.server again");
+    }
+
     #[test]
     #[ignore]
     fn real_service_round_trip() {
         let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
-        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this installs a service for the real user: CI only");
         let p = paths(&home());
-        assert!(read_mode(&p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
-        let port = DEFAULT_PORT + 7;
-        save_port(&p, port).unwrap();
-        write_env(&p, &home().join("Music/Tapedeck")).unwrap();
-        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
-        activate_runtime(&p, &staged).unwrap();
-        assert!(runtime_dir(&p).join("RUNTIME.json").is_file(), "current points at the new build");
-        init_tokens(&p).unwrap();
-        let t0 = Instant::now();
-        bootstrap(&p).unwrap();
-        wait_healthy(port, 120).unwrap_or_else(|e| panic!("{e}; log:\n{}", fs::read_to_string(&p.log).unwrap_or_default()));
-        eprintln!("service answered {:.1} s after bootstrap", t0.elapsed().as_secs_f32());
+        let port = install_service_for_real(&res, &p);
         assert!(is_loaded() && !is_disabled());
+        time_launch_checks(&p, port);
         let token = owner_token(&fs::read_to_string(&p.env).unwrap()).unwrap();
         assert!(token_target_ok(port), "the listener is this user's service process");
         assert!(token_works(port, &token));
@@ -2959,5 +3004,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         }
         assert!(!healthy(port), "the server stopped with its service");
+    }
+
+    /// CI only: the install `real_service_round_trip` makes, left running as a finished setup leaves it (mode Local,
+    /// the account marked set up), so the workflow can time a warm launch of the installed app; the uninstaller's
+    /// `--remove-server` removes it. `TAPEDECK_SERVICE_TEST_RES` is the installed app's `resources` folder.
+    #[test]
+    #[ignore]
+    fn real_service_left_running() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
+        let p = paths(&home());
+        let port = install_service_for_real(&res, &p);
+        write_mode(&p, Mode::Local).unwrap();
+        fs::write(p.support.join(crate::setup::ACCOUNT_OK), "").unwrap();
+        time_launch_checks(&p, port);
+    }
+
+    /// CI only, with the real runtime: a home folder with a space and an accent (`C:\Users\José Smith` on Windows,
+    /// whose default code page is not UTF-8). The runtime unpacks and runs from it, and the library path the app
+    /// writes to the env file (UTF-8) reaches the server's Python unchanged.
+    #[test]
+    #[ignore]
+    fn real_runtime_under_a_unicode_home() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
+        let home = tmp("unicode-home").join("José Smith");
+        let p = paths_for(Os::CURRENT, &home);
+        let library = home.join("Music").join("Tapedeck");
+        write_env(&p, &library).unwrap();
+        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        activate_runtime(&p, &staged).unwrap();
+        let code = "import os, sys\nfrom pathlib import Path\nfrom tapedeck import config\nconfig.load_env_file(Path(sys.argv[1]))\nsys.stdout.buffer.write(os.environ['TAPEDECK_LIBRARY'].encode('utf-8'))";
+        let out = python(&runtime_dir(&p)).env_remove("TAPEDECK_LIBRARY").args(["-I", "-c", code]).arg(&p.env).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), library.to_string_lossy(), "the server's Python read the library path");
+        let _ = fs::remove_dir_all(home.parent().unwrap());
     }
 }

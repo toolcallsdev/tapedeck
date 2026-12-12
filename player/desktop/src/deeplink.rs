@@ -252,4 +252,17 @@ mod tests {
         assert!(!primary(&dir, "tapedeck://play/dQw4w9WgXcQ?t=42", tx).unwrap());
         assert!(matches!(iced::futures::executor::block_on(rx.next()), Some(Some(DeepLink::Play { seconds: 42, .. }))));
     }
+
+    /// CI only (it writes this user's tapedeck:// handler): what registering the handler costs each start.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn url_registration_timing() {
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this changes the real user's link handler: CI only");
+        for run in ["first", "again"] {
+            let t0 = std::time::Instant::now();
+            register().unwrap();
+            eprintln!("startup: tapedeck:// registration ({run}): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
 }

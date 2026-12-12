@@ -105,7 +105,8 @@ jobs:
         working-directory: player
         env:
           TAPEDECK_SERVICE_TEST_RES: ${{ steps.runtime.outputs.res }}
-        run: cargo test --release -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture
+        # Windows also times the tapedeck:// registration every launch does (`startup:` lines, self-measured).
+        run: cargo test --release -p tapedeck-desktop -- --ignored --nocapture real_service_round_trip url_registration_timing
 
       - name: Package
         if: matrix.target != 'mac'
@@ -135,6 +136,65 @@ jobs:
           path: ${{ steps.pkg.outputs.file }}
           if-no-files-found: error
           retention-days: 14
+
+      # The per-user installer (Inno Setup 6, preinstalled on windows-2022 per actions/runner-images'
+      # Windows2022-Readme.md) from the zip's own Tapedeck folder.
+      - name: Installer (Windows)
+        if: matrix.target == 'windows'
+        id: setup_exe
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path player/Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $dist = (Resolve-Path player/target/dist).Path
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$version" "/DSourceDir=$dist\Tapedeck" "/DOutputDir=$dist" player\packaging\windows\Tapedeck.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $name = "Tapedeck-Setup-$version-windows-x86_64.exe"
+          Copy-Item "$dist\$name" "$dist\Tapedeck-Setup-windows-x86_64.exe"
+          Get-ChildItem "$dist\*.exe" | Format-Table Name, Length
+          Add-Content $env:GITHUB_OUTPUT "file=$dist\$name"
+          Add-Content $env:GITHUB_OUTPUT "name=$name"
+          Add-Content $env:GITHUB_OUTPUT "fixed=$dist\Tapedeck-Setup-windows-x86_64.exe"
+
+      # Install silently, check files, shortcuts and the uninstall entry, time a first and a warm launch of the installed
+      # app, uninstall silently and check the server is gone and the user's data stays.
+      - name: Installer, for real (install, launch timings, uninstall)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        working-directory: player
+        run: ./packaging/windows/installer-check.ps1 -SetupExe "${{ steps.setup_exe.outputs.file }}" -Out "${{ github.workspace }}\player\target\installer-check"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.target == 'windows'
+        with:
+          name: ${{ steps.setup_exe.outputs.name }}
+          path: ${{ steps.setup_exe.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.target == 'windows'
+        with:
+          name: Tapedeck-Setup-windows-x86_64.exe
+          path: ${{ steps.setup_exe.outputs.fixed }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # Logs and the launch captures, also when the check fails.
+      - uses: actions/upload-artifact@v7.0.2
+        if: always() && matrix.target == 'windows'
+        with:
+          name: installer-check
+          path: player/target/installer-check
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # A home folder with a space and an accent (C:\Users\José Smith), with the real runtime.
+      - name: Unicode home folder (real runtime)
+        if: matrix.target != 'mac'
+        working-directory: player
+        env:
+          TAPEDECK_SERVICE_TEST_RES: ${{ steps.runtime.outputs.res }}
+        run: cargo test --release -p tapedeck-desktop real_runtime_under_a_unicode_home -- --ignored --nocapture
 
       - name: Package Mac binary
         if: matrix.target == 'mac'

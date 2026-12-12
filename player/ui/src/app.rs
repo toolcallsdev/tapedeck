@@ -4344,6 +4344,8 @@ mod tests {
         pub speaker: Option<String>,
         pub finished: bool,
         pub paused: bool,
+        /// What `error()` answers: the native backend reports a failed load as an error and as finished.
+        pub error: Option<String>,
         /// What `position()` answers: above 0 once "audio" is sounding.
         pub pos: f64,
     }
@@ -4395,7 +4397,7 @@ mod tests {
             self.0.borrow().finished
         }
         fn error(&self) -> Option<String> {
-            None
+            self.0.borrow().error.clone()
         }
     }
 
@@ -5156,6 +5158,33 @@ mod tests {
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// 2026-12-12: the server got only the first 1 MB of every song, and the app went through ~110 songs at ~3 a
+    /// second, each logged as "finish". A song that fails to load stays put with its Retry toast.
+    #[test]
+    fn a_failed_song_does_not_count_as_finished_or_skip_ahead() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("bad", "c"), song("next", "c")], 0));
+        let loads = calls.borrow().loads;
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("server said 502".into());
+            c.finished = true;
+        }
+        for _ in 0..5 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert_eq!(calls.borrow().loads, loads, "moved on to the next song after a failed one");
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+        assert!(app.row_errors.contains_key("bad"));
+        assert!(app.toast_retry.is_some(), "no Retry offered");
+        // Retry loads the same song again.
+        calls.borrow_mut().error = None;
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::RetryPlay);
+        assert_eq!(calls.borrow().loads, loads + 1);
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
     }
 
     #[test]

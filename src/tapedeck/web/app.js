@@ -1076,9 +1076,11 @@ function vSearch() {
 }
 
 async function vDetail(kind, id) {
+  const live = fresh();
   view.replaceChildren(...loadingShelves());
   try {
     const d = await api(`/api/${kind}/${encodeURIComponent(id)}`);
+    if (!live()) return;
     const tracks = d.tracks || d.songs || [];
     const title = d.title || d.name;
     const actions = h("div", { class: "actions" },
@@ -1102,19 +1104,21 @@ async function vDetail(kind, id) {
     }
     view.replaceChildren(...parts.filter(Boolean));
     markPlaying();
-  } catch (err) { view.replaceChildren(failed(err, () => vDetail(kind, id))); }
+  } catch (err) { if (live()) view.replaceChildren(failed(err, () => vDetail(kind, id))); }
 }
 
 async function vLibrary() {
+  const live = fresh();
   view.replaceChildren(page("Library"), h("p", { class: "muted", text: "Loading…" }));
   try {
     const rows = await api("/api/library?limit=500");
+    if (!live()) return;
     const tracks = rows.map((r) => ({ ...r, owned: true, duration: null }));
     view.replaceChildren(page("Library", h("span", { class: "muted", text: `${rows.length} downloaded by tapedeck` }),
       h("a", { class: "btn", href: "#/import" }, icon("arrow-circle-down"), "Bring your library")),
       rows.length ? trackTable(tracks) : emptyFill("music-notes", "Songs you download show up here. Paste a Spotify or YouTube Music playlist link to bring a whole list.", "link"));
     markPlaying();
-  } catch (err) { view.replaceChildren(page("Library"), failed(err, vLibrary)); }
+  } catch (err) { if (live()) view.replaceChildren(page("Library"), failed(err, vLibrary)); }
 }
 
 let activityTimer = null;
@@ -1160,6 +1164,7 @@ async function pollBusy(force = false) {
 }
 
 async function vPrivacy() {
+  const live = fresh();
   const kind = h("select", { "aria-label": "Kind" }, ["artist", "song", "album"].map((k) => h("option", { value: k, text: k[0].toUpperCase() + k.slice(1) })));
   const key = h("input", { type: "text", placeholder: "Artist name, or a song/album id", style: "min-width:260px" });
   const add = h("form", { class: "form-row", onsubmit: async (e) => {
@@ -1191,18 +1196,21 @@ async function vPrivacy() {
   }
   try {
     const rules = await api("/api/private");
+    if (!live()) return;
     const list = rules.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, ["Kind", "Hidden", "Since", ""].map((c) => h("th", { text: c })))),
       h("tbody", {}, rules.map((r) => h("tr", {}, h("td", { text: r.kind }), h("td", { text: r.label || r.key }),
         h("td", { class: "muted", text: new Date(r.created * 1000).toLocaleDateString() }),
         h("td", {}, h("button", { class: "btn", onclick: async () => { await api(`/api/private/${r.id}`, { method: "DELETE" }); toast(`Agents can see ${r.label || r.key} again`); vPrivacy(); } }, icon("trash"), "Unhide"))))))
       : empty("shield-check", "Nothing hidden. Agents see your listening, minus file paths and play times.");
     view.replaceChildren(page("Privacy"), perms, explain, list);
-  } catch (err) { view.replaceChildren(page("Privacy"), failed(err, vPrivacy)); }
+  } catch (err) { if (live()) view.replaceChildren(page("Privacy"), failed(err, vPrivacy)); }
 }
 
 async function vSystem() {
+  const live = fresh();
   try {
     const s = await api("/api/status");
+    if (!live()) return;
     const rows = [["tapedeck", s.version], ["yt-dlp", s.yt_dlp], ["Downloads", s.downloads], ["Queue", s.queue], ["Navidrome rescans", s.navidrome ? "on" : "off"],
       ["YouTube audio", s.youtube.youtube == null ? "not checked yet" : `${s.youtube.youtube ? "reachable" : "BLOCKED"} (${s.youtube.detail})`],
       ["Listening events", s.events], ["Privacy rules", s.private_rules], ["Feed age", s.feed_age == null ? "not built yet" : `${Math.round(s.feed_age / 60)} min`], ["Library folder", s.library]];
@@ -1224,7 +1232,7 @@ async function vSystem() {
       h("div", { class: "panel" }, h("h2", {}, icon("robot"), " Connect an agent"),
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Print the token on the server with the command below; never give an agent the owner token." }),
         h("pre", { class: "mono", text: `tapedeck token --show agent\n\nclaude mcp add --transport http tapedeck ${mcp} \\\n  --header "Authorization: Bearer <agent token>"` })));
-  } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
+  } catch (err) { if (live()) view.replaceChildren(page("System"), failed(err, vSystem)); }
 }
 
 // ---------- Listen anywhere (help) ----------
@@ -2444,6 +2452,7 @@ function recapPeriods(now = new Date()) {
 }
 let recapPeriod = "";
 async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
+  const live = fresh();
   recapPeriod = period;
   const show = (...kids) => view.replaceChildren(h("div", { class: "recap" }, ...kids));
   const chips = h("div", { class: "recap-chips" }, recapPeriods().map(([label, p]) =>
@@ -2451,7 +2460,7 @@ async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
   show(page("Recap"), chips, ...loadingShelves());
   try {
     const r = await api(`/api/recap?period=${period}&tz=${new Date().getTimezoneOffset()}`);
-    if (!location.hash.startsWith("#/recap") || recapPeriod !== period) return;
+    if (!live() || !location.hash.startsWith("#/recap") || recapPeriod !== period) return;
     if (!r.plays) return show(page("Recap"), chips, empty("calendar-blank", `No listening in ${r.label} yet.`));
     const stat = (n, label) => h("div", { class: "recap-stat" }, h("b", { text: n.toLocaleString() }), h("span", { class: "muted", text: label }));
     const tracks = r.top_songs.map((t) => ({ ...t, artists: t.artist ? t.artist.split(", ") : [] }));
@@ -2472,7 +2481,7 @@ async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
         h("section", {}, h("h3", { text: "Top songs" }), h("ol", { class: "recap-list" }, tracks.map(songRow))),
         h("section", {}, h("h3", { text: "Top artists" }), h("ol", { class: "recap-list" }, r.top_artists.map(artistRow)),
           busy ? h("p", { class: "muted recap-busy", text: `Busiest day: ${busy}, ${plural(r.busiest_day.plays, "play")}.` }) : null)));
-  } catch (err) { show(page("Recap"), chips, failed(err, () => vRecap(period))); }
+  } catch (err) { if (live()) show(page("Recap"), chips, failed(err, () => vRecap(period))); }
 }
 // A 1080 x 1350 picture (the size Instagram and Messages show whole): covers come through /api/cover, same origin,
 // so the canvas stays readable and can be saved.

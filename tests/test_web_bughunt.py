@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
 def fn(name: str) -> str:
     """The source of top-level `function name(...) {...}` in app.js (it ends at the first line that is just `}`)."""
-    m = re.search(rf"^function {name}\(.*?^}}$", APP.read_text(), re.MULTILINE | re.DOTALL)
+    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", APP.read_text(), re.MULTILINE | re.DOTALL)
     assert m, f"app.js has no function {name}"
     return m.group(0)
 
@@ -158,3 +158,30 @@ def test_queue_buttons_keep_keyboard_focus_after_the_list_is_redrawn():
     """)
     assert got == {"first": {"inList": True, "row": 1, "title": "Remove from queue"},
                    "second": {"row": 0, "title": "Remove from queue"}, "empty": "close"}
+
+
+def test_stale_desktop_view_answers_do_not_overwrite_the_current_page():
+    # Open an album, navigate away before it lands: neither a late success nor a late failure may replace the new page.
+    got = run(fn("vDetail") + fn("vLibrary") + """
+    let viewSeq = 0;
+    const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
+    const draws = [];
+    const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
+    const h = (tag, attrs = {}) => attrs.text || tag;
+    const icon = () => "ic", page = (t) => t, loadingShelves = () => ["loading"], failed = () => "failed";
+    const trackTable = () => "table", emptyFill = () => "empty", cover = () => "", markPlaying = () => {};
+    let resolveAlbum, rejectLib;
+    const api = (url) => url.startsWith("/api/album/")
+      ? new Promise((r) => { resolveAlbum = r; })
+      : new Promise((_, rej) => { rejectLib = rej; });
+    const p1 = vDetail("album", "MPREa");
+    fresh();  // user navigated to another page (or signed out)
+    draws.length = 0;
+    resolveAlbum({ title: "Old Album", tracks: [] });
+    const p2 = vLibrary();
+    fresh();  // navigated away again before Library failed
+    const libDrawsBefore = draws.length;
+    rejectLib(new Error("502"));
+    Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ albumDrew: draws.slice(0, libDrawsBefore - 1), libDrewAfterNav: draws.slice(libDrawsBefore) })));
+    """)
+    assert got == {"albumDrew": [], "libDrewAfterNav": []}

@@ -71,3 +71,30 @@ def test_sign_out_stops_the_music():
     console.log(JSON.stringify({ paused: audio.paused, src: audio.src, queue: P.queue.length, i: P.i, wait: P.playWhenFetched }));
     """)
     assert got == {"paused": True, "src": "", "queue": 0, "i": -1, "wait": False}
+
+
+def _escape(menu_open: bool, queue_open: bool, fs_open: bool):
+    return run(fn("onEscape") + f"""
+    const state = {{ menu: {json.dumps(menu_open)}, queue: {json.dumps(queue_open)}, fs: {json.dumps(fs_open)} }};
+    let focused = null;
+    const $ = (s) => s === "#menu" ? {{ hidden: !state.menu }} : {{ focus() {{ focused = s; }} }};
+    const queuePanel = {{ get hidden() {{ return !state.queue; }} }};
+    const PHONE = () => false, pEscape = () => false;
+    const closeMenu = () => {{ state.menu = false; }};
+    const closeQueue = () => {{ state.queue = false; }};
+    const fsOpen = () => state.fs;
+    const closeFs = () => {{ state.queue = false; state.fs = false; }};
+    onEscape();
+    console.log(JSON.stringify({{ ...state, focused }}));
+    """)
+
+
+def test_escape_closes_one_layer_at_a_time():
+    # The queue opened over the full-screen player closes alone; the player stays.
+    assert _escape(False, True, True) == {"menu": False, "queue": False, "fs": True, "focused": "#fs-queue"}
+    # A menu closes alone, over the queue and the player.
+    assert _escape(True, True, True) == {"menu": False, "queue": True, "fs": True, "focused": None}
+    # Then the player itself.
+    assert _escape(False, False, True)["fs"] is False
+    # Without the player, the queue closes and focus goes back to its button.
+    assert _escape(False, True, False) == {"menu": False, "queue": False, "fs": False, "focused": "#queue-btn"}

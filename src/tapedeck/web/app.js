@@ -740,12 +740,19 @@ function closeFs() {
 $("#expand").addEventListener("click", openFs);
 $("#np-open").addEventListener("click", openFs);
 $("#fs-close").addEventListener("click", closeFs);
-document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
+// Escape closes the top layer only: an open menu, then the queue (also when it is open over the full-screen
+// player), then the full-screen player. Focus goes back to the button that opened the queue.
+function onEscape() {
+  if (!$("#menu").hidden) return closeMenu();
   if (PHONE() && pEscape()) return;
-  if (fsOpen()) closeFs();  // the full-screen player owns Escape while it is open
-  else closeQueue();
-});
+  if (!queuePanel.hidden) {
+    closeQueue();
+    $(fsOpen() ? "#fs-queue" : "#queue-btn").focus();
+    return;
+  }
+  if (fsOpen()) closeFs();
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") onEscape(); });
 
 function toggleLike(t) {
   if (!t) return;
@@ -903,7 +910,6 @@ function openSleepMenu(anchor) {
 // A click on something that is no longer on the page (a menu item that swapped the menu for another, like
 // "Sleep timer") is not a click outside the menu.
 document.addEventListener("click", (e) => { if (e.target.isConnected && !e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
 async function startRadio(t) {
   handoff.detach();

@@ -146,6 +146,7 @@ tapedeck reads environment variables. It also loads `~/.config/tapedeck/env`, an
 | `TAPEDECK_PORT` | `4540` | Port for `tapedeck serve`. Set it in the shell environment, not in the env file. |
 | `TAPEDECK_SLEEP` | `3-8` | Seconds between downloads in a batch |
 | `TAPEDECK_PROXY` | none | HTTP proxy for YouTube and Spotify traffic, e.g. `http://127.0.0.1:8080` |
+| `TAPEDECK_BACKROOMS_DEV` | none | `1` lets the Backrooms link point at `http://127.0.0.1:<port>` for local testing. Never set it on a real server. |
 | `TAPEDECK_ON_STREAM_BLOCKED` | none | Command to run when YouTube refuses audio, e.g. to send you a notification |
 | `NAVIDROME_URL`, `NAVIDROME_USER`, `NAVIDROME_PASSWORD` | none | Trigger a Navidrome rescan after downloads |
 

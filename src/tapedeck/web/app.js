@@ -210,6 +210,18 @@ function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+// Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
+// passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
+// Along) or nothing loaded shows nothing.
+function reportNow() {
+  const t = current();
+  const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
+  const now = t && t.video_id && audio.src && !handoff.following ? {
+    video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
+    position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
+  } : null;
+  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+}
 
 const handoff = createHandoff({
   audio, api,
@@ -339,6 +351,7 @@ function removeFromQueue(k) {
     audio.removeAttribute("src");
     audio.load();
     renderNow();
+    reportNow();  // already paused: no "pause" event will say that nothing plays now
     return;
   }
   load(k - 1, false);  // nothing after it: cue the last track, and let Autoplay continue if we were playing
@@ -361,7 +374,7 @@ function load(i, autoplay = true) {
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
       else toast(plainError(err), true);
     });
-  } else setPlayIcon(false);
+  } else { setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
   renderNow();
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
 }
@@ -449,8 +462,9 @@ audio.addEventListener("playing", () => {
   setPlayIcon(true, false);
   syncPosition();
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
+  reportNow();
 });
-audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); });
+audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); reportNow(); });
 audio.addEventListener("timeupdate", () => {
   const d = audio.duration || 0, c = audio.currentTime || 0;
   const isPhone = PHONE();
@@ -537,6 +551,7 @@ function syncPosition() {
 audio.addEventListener("durationchange", syncPosition);
 audio.addEventListener("ratechange", syncPosition);
 audio.addEventListener("seeked", syncPosition);
+audio.addEventListener("seeked", reportNow);
 // iOS 16.4+: mark our audio as media playback, so it is treated like a music app's when the screen locks.
 if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch (e) { /* unsupported */ } }
 if ("mediaSession" in navigator) {

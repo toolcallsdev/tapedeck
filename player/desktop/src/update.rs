@@ -1,19 +1,27 @@
-//! Self-update. The app reads `latest.json` from GitHub Releases, downloads the DMG it names, and proves the DMG
-//! came from the owner before it changes anything: the size and SHA-256 must match, and a minisign (Ed25519)
-//! signature must verify against the public key compiled into this app (`packaging/tapedeck-update.pub`). The
-//! signature's trusted comment must name the same version and build, so an old signed DMG can't be passed off as new.
+//! Self-update. The app reads `latest.json` from GitHub Releases, downloads the release package for this OS (DMG on
+//! macOS, zip on Windows, tar.gz on Linux), and proves the download came from the owner before changing anything:
+//! the size and SHA-256 must match, and a minisign (Ed25519) signature must verify against the public key compiled
+//! into this app (`packaging/tapedeck-update.pub`). The signature's trusted comment must name the same version and
+//! build (and platform target on Windows/Linux), so an old or cross-platform signed file can't be replayed.
 //!
-//! Install: attach the DMG read-only, copy `Tapedeck.app` next to the running app as `Tapedeck.app.new`, check its
-//! bundle id, version and code signature, then swap with two renames (the old app becomes `Tapedeck.app.previous`).
-//! Any failure before or during the swap leaves the running app where it was. The relaunched app moves
-//! `Tapedeck.app.previous` to the Trash once it has been up for a few seconds. Its first launch also picks up the
-//! new server runtime: `setup::prepare` compares the bundle's runtime stamp with the installed one.
+//! Install:
+//! - macOS: attach the DMG read-only, copy `Tapedeck.app` next to the running app as `.new`, check its bundle id,
+//!   version and code signature, then swap with `renamex_np(RENAME_SWAP)` (or two-rename fallback with rollback).
+//! - Linux: unpack `Tapedeck/` from the `.tar.gz` next to the install folder as `.new`, check its executable and
+//!   `resources/runtime-x86_64.json`, then swap with `renameat2(RENAME_EXCHANGE)` (or two-rename fallback).
+//! - Windows: unpack `Tapedeck/` from the `.zip` next to the install folder as `.new`, check its executable and
+//!   `resources/runtime-x86_64.json`, then swap `tapedeck-player.exe` and `resources/` in place (Windows allows
+//!   renaming a running `.exe` on the same volume) with full rollback on any error.
+//!
+//! Any failure before or during the swap leaves the running app where it was. The relaunched app moves `.previous`
+//! to the Trash once it has been up for a few seconds. Its first launch also picks up the new server runtime:
+//! `setup::prepare` compares the package's `runtime-*.json` stamp with the installed one.
 //!
 //! Env (testing): `TAPEDECK_UPDATE_URL` replaces the manifest address (and allows http and checks on every launch),
-//! `TAPEDECK_UPDATE_APP` names the bundle to replace instead of the running one (it is relaunched by running its
-//! executable directly, so LaunchServices never registers it), `TAPEDECK_UPDATE_AUTO=1` presses Install as soon as
-//! an update shows and quits after the outcome. Compile time only: `TAPEDECK_TEST_UPDATE_PUBKEY` (base64) replaces
-//! the committed public key; build-dmg.sh refuses to build with it set.
+//! `TAPEDECK_UPDATE_APP` names the app bundle/folder to replace instead of the running one (on macOS, relaunched by
+//! running its executable directly so LaunchServices never registers it), `TAPEDECK_UPDATE_AUTO=1` presses Install
+//! as soon as an update shows and quits after the outcome. Compile time only: `TAPEDECK_TEST_UPDATE_PUBKEY` (base64)
+//! replaces the committed public key; build-dmg.sh refuses to build with it set.
 use crate::{local, menu};
 use iced::widget::{button, container, row, text};
 use iced::{Background, Element, Length, Padding, Subscription, Task};
@@ -22,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering as Cmp;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -35,9 +43,23 @@ pub const RELEASES_PAGE: &str = "https://github.com/toolcallsdev/tapedeck/releas
 const PUBKEY_FILE: &str = include_str!("../../packaging/tapedeck-update.pub");
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_MANIFEST: u64 = 64 * 1024;
-/// Far above a real DMG (about 160 MB); stops a bad manifest from filling the disk.
+/// Far above a real DMG/zip/tar.gz (100–160 MB); stops a bad manifest or archive bomb from filling the disk.
 const MAX_DMG: u64 = 1 << 30;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const APP_NAME: &str = "Tapedeck.app";
+/// Platform key in `latest.json` (macOS reads top-level fields; Windows and Linux read `platforms.<key>`).
+#[cfg(target_os = "macos")]
+pub const CURRENT_PLATFORM: Option<&str> = Some("macos");
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const CURRENT_PLATFORM: Option<&str> = Some("windows-x86_64");
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const CURRENT_PLATFORM: Option<&str> = Some("linux-x86_64");
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+)))]
+pub const CURRENT_PLATFORM: Option<&str> = None;
 /// latest.json itself is not signed (only the DMG is), so its addresses must stay inside the owner's GitHub
 /// releases: the DMG under `…/releases/download/`, the page the banner opens under `…/releases/`.
 const DMG_PATH: &str = "/toolcallsdev/tapedeck/releases/download/";
@@ -111,21 +133,37 @@ pub fn release_url(s: &str, path: &str, test: bool) -> Option<url::Url> {
 
 /// `test`: see `release_url`.
 pub fn parse_manifest(text: &str, test: bool) -> Result<Manifest, String> {
+    parse_manifest_for(text, CURRENT_PLATFORM, test)
+}
+
+/// Parses `latest.json` for `platform`: `"macos"` reads top-level fields (compatible with Mac 0.2.0/0.3.0);
+/// `"windows-x86_64"` and `"linux-x86_64"` read `platforms.<platform>`, falling back to top-level `version` and
+/// `notes_url` when omitted in the platform object.
+pub fn parse_manifest_for(text: &str, platform: Option<&str>, test: bool) -> Result<Manifest, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the update information is not valid JSON ({e})"))?;
-    let s = |k: &str| {
-        v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("the update information has no {k}"))
+    let Some(plat) = platform else {
+        return Err(NO_MANIFEST.into());
     };
-    let url = release_url(&s("url")?, DMG_PATH, test).ok_or("the update's download address is not in Tapedeck's GitHub releases")?;
+    let src = if plat == "macos" {
+        &v
+    } else {
+        v.get("platforms").and_then(|p| p.get(plat)).filter(|x| x.is_object()).ok_or_else(|| NO_MANIFEST.to_owned())?
+    };
+    let s = |obj: &serde_json::Value, k: &str| {
+        obj[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("the update information has no {k}"))
+    };
+    let version = s(src, "version").or_else(|_| s(&v, "version"))?;
+    let url = release_url(&s(src, "url")?, DMG_PATH, test).ok_or("the update's download address is not in Tapedeck's GitHub releases")?;
     // Only ever opened in the browser: a bad one falls back to the releases page instead of refusing the update.
-    let notes = v["notes_url"].as_str().and_then(|n| release_url(n, NOTES_PATH, test));
+    let notes = src["notes_url"].as_str().or_else(|| v["notes_url"].as_str()).and_then(|n| release_url(n, NOTES_PATH, test));
     let m = Manifest {
-        version: s("version")?,
-        build: s("build")?,
+        version,
+        build: s(src, "build")?,
         url: url.to_string(),
-        sha256: s("sha256")?.to_ascii_lowercase(),
-        size: v["size"].as_u64().filter(|&n| n > 0).ok_or("the update information has no size")?,
+        sha256: s(src, "sha256")?.to_ascii_lowercase(),
+        size: src["size"].as_u64().filter(|&n| n > 0).ok_or("the update information has no size")?,
         notes_url: notes.map_or_else(|| RELEASES_PAGE.to_owned(), |u| u.to_string()),
-        signature: s("signature")?,
+        signature: s(src, "signature")?,
     };
     if version_parts(&m.version).is_none() {
         return Err(format!("the update information has a bad version ({})", m.version));
@@ -143,9 +181,13 @@ pub fn parse_manifest(text: &str, test: bool) -> Result<Manifest, String> {
     Ok(m)
 }
 
-/// The trusted comment release-manifest.sh signs: `tapedeck <version> <build>`.
-pub fn trusted_comment(m: &Manifest) -> String {
-    format!("tapedeck {} {}", m.version, m.build)
+/// The trusted comment release-manifest.sh signs: `tapedeck <version> <build>` on macOS,
+/// `tapedeck <version> <build> <platform>` on Windows and Linux (so a signature for one OS can't replay on another).
+pub fn trusted_comment_for(m: &Manifest, platform: Option<&str>) -> String {
+    match platform {
+        Some("macos") | None => format!("tapedeck {} {}", m.version, m.build),
+        Some(p) => format!("tapedeck {} {} {p}", m.version, m.build),
+    }
 }
 
 /// The compiled-in release key, or `None` while `tapedeck-update.pub` is the placeholder.
@@ -162,8 +204,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Size, SHA-256, then the minisign signature against `key`, reading the file once.
 pub fn verify_file(path: &Path, m: &Manifest, key: &PublicKey) -> Result<(), String> {
+    verify_file_for(path, m, key, CURRENT_PLATFORM)
+}
+
+pub fn verify_file_for(path: &Path, m: &Manifest, key: &PublicKey, platform: Option<&str>) -> Result<(), String> {
     let sig = Signature::decode(&m.signature).map_err(|_| "the update's signature is unreadable".to_owned())?;
-    if sig.trusted_comment() != trusted_comment(m) {
+    let expected_comment = trusted_comment_for(m, platform);
+    if sig.trusted_comment() != expected_comment {
         return Err(format!("the signature is for \"{}\", not Tapedeck {} ({})", sig.trusted_comment(), m.version, m.build));
     }
     let mut verifier = key.verify_stream(&sig).map_err(|e| match e {
@@ -198,12 +245,14 @@ pub struct Installed {
     pub build: String,
 }
 
+#[cfg(target_os = "macos")]
 fn plist_value(info: &Path, key: &str) -> Option<String> {
     let out = Command::new("/usr/bin/plutil").args(["-extract", key, "raw", "-o", "-"]).arg(info).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 /// Bundle id, version and build from `<app>/Contents/Info.plist`.
+#[cfg(target_os = "macos")]
 pub fn bundle_info(app: &Path) -> Option<(String, String, String)> {
     let info = app.join("Contents/Info.plist");
     Some((
@@ -213,42 +262,130 @@ pub fn bundle_info(app: &Path) -> Option<(String, String, String)> {
     ))
 }
 
-/// `TAPEDECK_UPDATE_APP`, or the bundle this binary runs from. Only a bundle with Tapedeck's id counts (not the
-/// dev harness's quiet bundle, not `cargo run`).
+/// `(os, arch, version, build)` from `<dir>/resources/runtime-x86_64.json`, when `<dir>/<exe>` is a real file.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn package_info(dir: &Path, expected_os: &str) -> Option<(String, String, String, String)> {
+    let exe = if expected_os == "windows" { "tapedeck-player.exe" } else { "tapedeck-player" };
+    if !fs::symlink_metadata(dir.join(exe)).ok()?.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(dir.join("resources").join("runtime-x86_64.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let s = |k: &str| v[k].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
+    let (os, arch, version, build) = (s("os")?, s("arch")?, s("version")?, s("build")?);
+    (os == expected_os && arch == "x86_64").then_some((os, arch, version, build))
+}
+
+/// Recover a Windows install folder if a previous run crashed mid-swap between moving `resources` / the `.exe`
+/// aside and moving the new copy in. Called before `package_info` so `installed()` and `setup::prepare` recover.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn recover_windows_swap(dir: &Path) {
+    let exe = dir.join("tapedeck-player.exe");
+    let prev_exe = dir.join("tapedeck-player.exe.previous");
+    if !exe.exists() && prev_exe.is_file() {
+        let _ = fs::rename(&prev_exe, &exe);
+    }
+    let res = dir.join("resources");
+    let prev_res = dir.join("resources.previous");
+    if !res.exists() && prev_res.is_dir() {
+        let _ = fs::rename(&prev_res, &res);
+    }
+}
+
+/// `TAPEDECK_UPDATE_APP`, or the bundle/folder this binary runs from. Only a packaged copy counts (not `cargo run`).
 fn installed(test_app: Option<PathBuf>) -> Option<Installed> {
-    let path = match test_app {
-        Some(p) => p,
-        None => std::env::current_exe().ok()?.parent()?.parent()?.parent()?.to_path_buf(),
-    };
-    let (id, version, build) = bundle_info(&path)?;
-    (id == local::BUNDLE_ID).then_some(Installed { path, version, build })
+    #[cfg(target_os = "macos")]
+    {
+        let path = match test_app {
+            Some(p) => p,
+            None => std::env::current_exe().ok()?.parent()?.parent()?.parent()?.to_path_buf(),
+        };
+        let (id, version, build) = bundle_info(&path)?;
+        (id == local::BUNDLE_ID).then_some(Installed { path, version, build })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let path = match test_app {
+            Some(p) => p,
+            None => std::env::current_exe().ok()?.parent()?.to_path_buf(),
+        };
+        #[cfg(target_os = "windows")]
+        recover_windows_swap(&path);
+        let expected_os = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+        let (_, _, version, build) = package_info(&path, expected_os)?;
+        Some(Installed { path, version, build })
+    }
 }
 
 /// Can this app replace itself where it is? `Err` is a sentence for the banner.
 pub fn writable(app: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     if app.to_string_lossy().contains("/AppTranslocation/") {
         return Err("macOS runs this copy from a temporary read-only place. Move Tapedeck to Applications to update it here.".into());
     }
     let parent = app.parent().ok_or("Tapedeck can't find its own folder")?;
-    let ok = |p: &Path| {
-        std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
-            // SAFETY: a valid NUL-terminated path; access() only reads it.
-            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
-    };
-    if ok(parent) && ok(app) {
-        Ok(())
-    } else {
-        Err(format!("Tapedeck can't replace itself in {}.", parent.display()))
+    #[cfg(unix)]
+    {
+        let ok = |p: &Path| {
+            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+                // SAFETY: a valid NUL-terminated path; access() only reads it.
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+        };
+        if ok(parent) && ok(app) {
+            Ok(())
+        } else {
+            Err(format!("Tapedeck can't replace itself in {}.", parent.display()))
+        }
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, `Permissions::readonly` does not reflect NTFS ACLs (such as Program Files): probe with a file.
+        let probe_dir = |dir: &Path| -> bool {
+            if !dir.is_dir() {
+                return false;
+            }
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let p = dir.join(format!(".tapedeck-write-probe-{}-{nonce}", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(f) => {
+                    drop(f);
+                    let _ = fs::remove_file(&p);
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if probe_dir(parent) && probe_dir(app) {
+            Ok(())
+        } else {
+            Err(format!("Tapedeck can't replace itself in {}.", parent.display()))
+        }
     }
 }
 
 fn sibling(app: &Path, suffix: &str) -> PathBuf {
-    let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| APP_NAME.into());
+    let fallback = if cfg!(target_os = "macos") { APP_NAME } else { "Tapedeck" };
+    let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.into());
     app.with_file_name(format!("{name}{suffix}"))
 }
 
 pub fn cache_dir() -> PathBuf {
-    local::home().join("Library/Caches/Tapedeck/updates")
+    #[cfg(target_os = "macos")]
+    {
+        local::home().join("Library/Caches/Tapedeck/updates")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        local::paths(&local::home()).support.join("updates")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| local::home().join(".cache"))
+            .join("tapedeck-app/updates")
+    }
 }
 
 /// Redirects stay on https GitHub hosts (`test`: loopback too), at most 10.
@@ -302,10 +439,20 @@ pub struct Job {
     phase: AtomicU8,
 }
 
-/// Streams the DMG to `<dir>/<name>.part`, then renames it. Never writes more than the manifest's size.
+/// Download filename in `cache_dir()` for this platform.
+fn download_name(m: &Manifest) -> String {
+    match CURRENT_PLATFORM {
+        Some("macos") => format!("Tapedeck-{}-{}.dmg", m.version, m.build),
+        Some("windows-x86_64") => format!("Tapedeck-{}-{}-windows-x86_64.zip", m.version, m.build),
+        Some("linux-x86_64") => format!("Tapedeck-{}-{}-linux-x86_64.tar.gz", m.version, m.build),
+        _ => format!("Tapedeck-{}-{}.bin", m.version, m.build),
+    }
+}
+
+/// Streams the update archive to `<dir>/<name>.part`, then renames it. Never writes more than the manifest's size.
 fn download(m: &Manifest, dir: &Path, job: &Job, test: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    let name = format!("Tapedeck-{}-{}.dmg", m.version, m.build);
+    let name = download_name(m);
     let (part, dest) = (dir.join(format!("{name}.part")), dir.join(&name));
     let mut resp = http(Duration::from_secs(60), test)?.get(&m.url).send().map_err(|e| format!("the download didn't start ({e})"))?;
     if !resp.status().is_success() {
@@ -337,13 +484,16 @@ fn download(m: &Manifest, dir: &Path, job: &Job, test: bool) -> Result<PathBuf, 
 }
 
 /// How long one hdiutil, ditto or codesign may take before the install gives up (a 160 MB app copies in seconds).
+#[cfg(target_os = "macos")]
 const TOOL_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Runs a tool with no input and a deadline; `Err` names the step and the tool's last error line.
+#[cfg(target_os = "macos")]
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
     run_within(cmd, what, TOOL_DEADLINE)
 }
 
+#[cfg(target_os = "macos")]
 fn run_within(cmd: &mut Command, what: &str, deadline: Duration) -> Result<(), String> {
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: {e}"))?;
@@ -379,7 +529,7 @@ fn run_within(cmd: &mut Command, what: &str, deadline: Duration) -> Result<(), S
 /// The renames of the swap, so tests can make one fail.
 pub trait Ops {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    /// Swap two paths in one step (`renamex_np` with `RENAME_SWAP`); on error nothing has moved.
+    /// Swap two paths in one step (`renamex_np` on macOS, `renameat2` on Linux); on error nothing has moved.
     fn exchange(&self, a: &Path, b: &Path) -> io::Result<()>;
 }
 
@@ -387,31 +537,76 @@ pub struct RealOps;
 
 impl Ops for RealOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            // Windows Defender often briefly holds a freshly unpacked `.exe` open (sharing violation / access denied).
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let mut last = None;
+            for attempt in 0..5 {
+                match fs::rename(from, to) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) && attempt < 4 => {
+                        last = Some(e);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(last.unwrap_or_else(|| io::Error::other("rename failed")));
+        }
+        #[cfg(not(windows))]
         fs::rename(from, to)
     }
 
     fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).map_err(io::Error::other);
-        let (a, b) = (c(a)?, c(b)?);
-        // SAFETY: two valid NUL-terminated paths that outlive the call.
-        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        #[cfg(target_os = "macos")]
+        {
+            let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).map_err(io::Error::other);
+            let (a, b) = (c(a)?, c(b)?);
+            // SAFETY: two valid NUL-terminated paths that outlive the call.
+            if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).map_err(io::Error::other);
+            let (a, b) = (c(a)?, c(b)?);
+            const RENAME_EXCHANGE: libc::c_uint = 2;
+            // SAFETY: two valid NUL-terminated paths that outlive the syscall.
+            if unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (a, b);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "atomic exchange is not supported on this OS"))
         }
     }
 }
 
-/// `renamex_np(RENAME_SWAP)` errors that mean "this volume can't", not "this failed" (renamex_np(2)).
+/// Errors from `exchange` that mean "this volume can't", not "this failed".
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn exchange_unsupported(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL))
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 /// Puts `new` at `target` and keeps the old app as `.previous`. First choice: one atomic exchange of `new` and
-/// `target` (APFS and HFS+), so a crash or quit at any moment leaves a runnable `Tapedeck.app`; the old app, now at
-/// `.new`, is then renamed to `.previous` (if that fails, the cleanup after the next launch trashes `.new`).
-/// Volumes without exchange: `target` → `.previous`, then `new` → `target`, and `.previous` goes back if the second
-/// rename fails.
+/// `target` (APFS/HFS+ on macOS, ext4/btrfs/xfs on Linux), so a crash or quit at any moment leaves a runnable app;
+/// the old app, now at `.new`, is then renamed to `.previous` (if that fails, the cleanup after the next launch
+/// trashes `.new`). Volumes without exchange: `target` → `.previous`, then `new` → `target`, and `.previous` goes
+/// back if the second rename fails.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn swap(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
     let prev = sibling(target, ".previous");
     local::to_trash(&prev).map_err(|e| format!("can't clear an old {}: {e}", prev.display()))?;
@@ -422,7 +617,7 @@ pub fn swap(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
             }
             return Ok(());
         }
-        // Only a volume that can't exchange takes the two-rename path (it has a moment with no Tapedeck.app).
+        // Only a volume that can't exchange takes the two-rename path (it has a moment with no app folder).
         Err(e) if exchange_unsupported(&e) => {}
         Err(e) => return Err(format!("can't put the new app in place ({e})")),
     }
@@ -436,7 +631,195 @@ pub fn swap(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows cannot rename a folder holding a running `.exe`, but it allows renaming the running `.exe` itself on the
+/// same volume. Swap `tapedeck-player.exe` and `resources/` in place, keeping the previous copies as `.previous`
+/// until the relaunched app trashes them; any failure rolls back every completed step.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn swap_windows(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
+    let cur_exe = target.join("tapedeck-player.exe");
+    let prev_exe = target.join("tapedeck-player.exe.previous");
+    let new_exe = new.join("tapedeck-player.exe");
+    let cur_res = target.join("resources");
+    let prev_res = target.join("resources.previous");
+    let new_res = new.join("resources");
+
+    local::to_trash(&prev_exe).map_err(|e| format!("can't clear an old {}: {e}", prev_exe.display()))?;
+    local::to_trash(&prev_res).map_err(|e| format!("can't clear an old {}: {e}", prev_res.display()))?;
+
+    ops.rename(&cur_exe, &prev_exe).map_err(|e| format!("can't move the current app aside ({e})"))?;
+    if let Err(e) = ops.rename(&new_exe, &cur_exe) {
+        return Err(match ops.rename(&prev_exe, &cur_exe) {
+            Ok(()) => format!("can't put the new app in place ({e})"),
+            Err(e2) => format!("can't put the new app in place ({e}) or restore the current one ({e2}); it is at {}", prev_exe.display()),
+        });
+    }
+    if let Err(e) = ops.rename(&cur_res, &prev_res) {
+        let rb = ops.rename(&cur_exe, &new_exe).and_then(|()| ops.rename(&prev_exe, &cur_exe));
+        return Err(match rb {
+            Ok(()) => format!("can't move the current resources aside ({e})"),
+            Err(e2) => format!("can't move the current resources aside ({e}) or restore the current one ({e2}); it is at {}", prev_exe.display()),
+        });
+    }
+    if let Err(e) = ops.rename(&new_res, &cur_res) {
+        let rb = ops.rename(&prev_res, &cur_res).and_then(|()| ops.rename(&cur_exe, &new_exe)).and_then(|()| ops.rename(&prev_exe, &cur_exe));
+        return Err(match rb {
+            Ok(()) => format!("can't put the new resources in place ({e})"),
+            Err(e2) => format!("can't put the new resources in place ({e}) or restore the current one ({e2}); it is at {}", prev_exe.display()),
+        });
+    }
+    let _ = fs::remove_dir_all(new);
+    Ok(())
+}
+
+/// Validates an archive entry path: must stay inside the top-level `Tapedeck/` folder with no traversal or prefixes.
+/// Returns `Ok(None)` for the `Tapedeck/` directory entry itself.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn safe_package_rel(raw: &Path) -> Result<Option<PathBuf>, String> {
+    let mut parts = Vec::new();
+    for c in raw.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(p) => parts.push(p),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("the update archive has an unsafe path ({})", raw.display()));
+            }
+        }
+    }
+    match parts.first().and_then(|p| p.to_str()) {
+        Some("Tapedeck") => {}
+        _ => return Err(format!("the update archive has an unexpected path ({})", raw.display())),
+    }
+    if parts.len() == 1 {
+        return Ok(None);
+    }
+    let mut rel = PathBuf::new();
+    for p in &parts[1..] {
+        rel.push(p);
+    }
+    Ok(Some(rel))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn copy_capped<R: Read, W: Write>(reader: &mut R, writer: &mut W, total: &mut u64) -> Result<(), String> {
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        let k = reader.read(&mut buf).map_err(|e| format!("can't unpack the update: {e}"))?;
+        if k == 0 {
+            return Ok(());
+        }
+        *total = total.saturating_add(k as u64);
+        if *total > MAX_DMG {
+            return Err("the unpacked update is larger than Tapedeck accepts".into());
+        }
+        writer.write_all(&buf[..k]).map_err(|e| format!("can't write the unpacked update: {e}"))?;
+    }
+}
+
+/// Unpacks a Linux release `.tar.gz` (`Tapedeck/...`) into `dest` in-process, rejecting symlinks, traversal, and bombs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("can't make {}: {e}", dest.display()))?;
+    let f = fs::File::open(archive).map_err(|e| format!("can't open the update archive: {e}"))?;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+    let mut total = 0u64;
+    for entry in ar.entries().map_err(|e| format!("can't read the update archive: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("can't read the update archive: {e}"))?;
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            return Err("the update archive contains a link, which Tapedeck refuses".into());
+        }
+        if !(kind.is_file() || kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path().map_err(|e| format!("bad path in the update archive: {e}"))?.into_owned();
+        let Some(rel) = safe_package_rel(&path)? else { continue };
+        let out = dest.join(&rel);
+        if kind.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("can't create folder {}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("can't create folder {}: {e}", parent.display()))?;
+        }
+        let mut dst = fs::File::create(&out).map_err(|e| format!("can't write {}: {e}", out.display()))?;
+        copy_capped(&mut entry, &mut dst, &mut total)?;
+        drop(dst);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(perms));
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a Windows release `.zip` (`Tapedeck/...`) into `dest` in-process, rejecting symlinks, traversal, and bombs.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("can't make {}: {e}", dest.display()))?;
+    let f = fs::File::open(archive).map_err(|e| format!("can't open the update archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("can't read the update zip: {e}"))?;
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| format!("can't read the update zip: {e}"))?;
+        if entry.is_symlink() {
+            return Err("the update archive contains a link, which Tapedeck refuses".into());
+        }
+        let enclosed = entry.enclosed_name().ok_or_else(|| "the update archive has an unsafe path".to_owned())?;
+        let Some(rel) = safe_package_rel(&enclosed)? else { continue };
+        let out = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("can't create folder {}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("can't create folder {}: {e}", parent.display()))?;
+        }
+        let mut dst = fs::File::create(&out).map_err(|e| format!("can't write {}: {e}", out.display()))?;
+        copy_capped(&mut entry, &mut dst, &mut total)?;
+    }
+    Ok(())
+}
+
+/// Checks an unpacked Windows/Linux package folder against the signed manifest before swapping.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn check_new_package(new: &Path, m: &Manifest, expected_os: &str) -> Result<(), String> {
+    let (_, _, version, build) =
+        package_info(new, expected_os).ok_or("the new package is missing Tapedeck files or is for another system")?;
+    if (version.as_str(), build.as_str()) != (m.version.as_str(), m.build.as_str()) {
+        return Err(format!("the new app is version {version} ({build}), not {} ({})", m.version, m.build));
+    }
+    if !fs::symlink_metadata(new.join("resources").join("runtime-x86_64.tar.gz")).is_ok_and(|md| md.is_file()) {
+        return Err("the new package has no server runtime".into());
+    }
+    #[cfg(unix)]
+    if expected_os == "linux" {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = new.join("tapedeck-player");
+        let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// Unpack a verified Windows `.zip` or Linux `.tar.gz` next to `target` as `.new`, check it, and swap. On any error
+/// the `.new` folder is removed and `target` is unchanged.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn install_from_archive(archive: &Path, target: &Path, m: &Manifest, expected_os: &str, ops: &dyn Ops) -> Result<(), String> {
+    let new = sibling(target, ".new");
+    local::to_trash(&new).map_err(|e| format!("can't clear an old {}: {e}", new.display()))?;
+    let r = (if expected_os == "windows" { extract_zip(archive, &new) } else { extract_tar_gz(archive, &new) })
+        .and_then(|()| check_new_package(&new, m, expected_os))
+        .and_then(|()| if expected_os == "windows" { swap_windows(target, &new, ops) } else { swap(target, &new, ops) });
+    if r.is_err() {
+        let _ = fs::remove_dir_all(&new);
+    }
+    r
+}
+
 /// The copied bundle must be Tapedeck, exactly the version the signed manifest names, with an intact signature.
+#[cfg(target_os = "macos")]
 fn check_new(new: &Path, m: &Manifest) -> Result<(), String> {
     let (id, version, build) = bundle_info(new).ok_or("the new app has no readable Info.plist")?;
     if id != local::BUNDLE_ID {
@@ -450,6 +833,7 @@ fn check_new(new: &Path, m: &Manifest) -> Result<(), String> {
 
 /// Copy `<volume>/Tapedeck.app` next to `target` as `.new`, check it, and swap. On any error the `.new` copy goes
 /// and `target` is as it was.
+#[cfg(target_os = "macos")]
 pub fn install_from_volume(volume: &Path, target: &Path, m: &Manifest, ops: &dyn Ops) -> Result<(), String> {
     let src = volume.join(APP_NAME);
     if !src.is_dir() {
@@ -472,6 +856,7 @@ pub fn install_from_volume(volume: &Path, target: &Path, m: &Manifest, ops: &dyn
     r
 }
 
+#[cfg(target_os = "macos")]
 fn attach(dmg: &Path, mount: &Path) -> Result<(), String> {
     fs::create_dir_all(mount).map_err(|e| format!("can't make {}: {e}", mount.display()))?;
     run(
@@ -480,6 +865,7 @@ fn attach(dmg: &Path, mount: &Path) -> Result<(), String> {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn detach(mount: &Path) {
     let plain = run(Command::new("/usr/bin/hdiutil").arg("detach").arg(mount), "detach");
     if plain.is_err() {
@@ -488,56 +874,117 @@ fn detach(mount: &Path) {
     let _ = fs::remove_dir(mount);
 }
 
-/// Download, verify, attach, install, detach. Runs on a worker thread.
+/// Download, verify, unpack/attach, install, clean up. Runs on a worker thread.
 /// `test`: `TAPEDECK_UPDATE_URL` is set (see `release_url`).
 pub fn install(m: &Manifest, target: &Path, cache: &Path, key: &PublicKey, test: bool, job: &Job) -> Result<(), String> {
     // parse_manifest checked this already; checked again so no other caller can skip it.
     if release_url(&m.url, DMG_PATH, test).is_none() {
         return Err("the update's download address is not in Tapedeck's GitHub releases".into());
     }
-    let dmg = download(m, cache, job, test)?;
+    let archive = download(m, cache, job, test)?;
     job.phase.store(VERIFYING, Ordering::Relaxed);
-    if let Err(e) = verify_file(&dmg, m, key) {
-        let _ = fs::remove_file(&dmg);
+    if let Err(e) = verify_file(&archive, m, key) {
+        let _ = fs::remove_file(&archive);
         return Err(e);
     }
     job.phase.store(INSTALLING, Ordering::Relaxed);
-    let mount = cache.join(format!("mount-{}", std::process::id()));
-    let r = attach(&dmg, &mount).and_then(|()| {
-        let r = install_from_volume(&mount, target, m, &RealOps);
-        detach(&mount);
+    #[cfg(target_os = "macos")]
+    let r = {
+        let mount = cache.join(format!("mount-{}", std::process::id()));
+        let r = attach(&archive, &mount).and_then(|()| {
+            let r = install_from_volume(&mount, target, m, &RealOps);
+            detach(&mount);
+            r
+        });
+        let _ = fs::remove_dir(&mount);
         r
-    });
-    // The DMG is not needed again, whatever happened (a failed attach leaves only an empty folder).
-    let _ = fs::remove_dir(&mount);
-    let _ = fs::remove_file(&dmg);
+    };
+    #[cfg(not(target_os = "macos"))]
+    let r = {
+        let expected_os = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+        install_from_archive(&archive, target, m, expected_os, &RealOps)
+    };
+    let _ = fs::remove_file(&archive);
     r
 }
 
-/// After this process exits, start `app`: with `open` normally, or its executable directly (test copies, so
-/// LaunchServices never registers them).
+/// After this process exits, start `app`: on macOS with `open` (or direct executable in test mode), on Linux by
+/// executing `<app>/tapedeck-player`, on Windows via a hidden PowerShell waiter that launches `<app>\tapedeck-player.exe`.
 pub fn relaunch_after_exit(app: &Path, direct: bool) -> io::Result<()> {
-    let exe = plist_value(&app.join("Contents/Info.plist"), "CFBundleExecutable").unwrap_or_else(|| "tapedeck-player".into());
-    let launch = if direct { "exec \"$2/Contents/MacOS/$3\"" } else { "exec /usr/bin/open \"$2\"" };
-    Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; {launch}"))
-        .arg("sh")
-        .arg(std::process::id().to_string())
-        .arg(app)
-        .arg(exe)
+    #[cfg(target_os = "macos")]
+    {
+        let exe = plist_value(&app.join("Contents/Info.plist"), "CFBundleExecutable").unwrap_or_else(|| "tapedeck-player".into());
+        let launch = if direct { "exec \"$2/Contents/MacOS/$3\"" } else { "exec /usr/bin/open \"$2\"" };
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; {launch}"))
+            .arg("sh")
+            .arg(std::process::id().to_string())
+            .arg(app)
+            .arg(exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = direct;
+        let exe = app.join("tapedeck-player");
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"")
+            .arg("sh")
+            .arg(std::process::id().to_string())
+            .arg(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = direct;
+        let exe = app.join("tapedeck-player.exe");
+        let ps = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell"));
+        let mut cmd = Command::new(ps);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Wait-Process -Id ([int]$env:TAPEDECK_WAIT_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:TAPEDECK_RELAUNCH_EXE -WorkingDirectory (Split-Path -Parent $env:TAPEDECK_RELAUNCH_EXE)",
+        ])
+        .env("TAPEDECK_WAIT_PID", std::process::id().to_string())
+        .env("TAPEDECK_RELAUNCH_EXE", &exe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map(|_| ())
+    }
 }
 
-/// Run once the new app has been up a while: the kept old app goes to the Trash, and downloads and disk-image
-/// mounts left by earlier runs go. Only files from before `launched` are touched, and never this process's own
+/// Run once the new app has been up a while: the kept old app goes to the Trash, and downloads (and macOS disk-image
+/// mounts) left by earlier runs go. Only files from before `launched` are touched, and never this process's own
 /// mount, so an install started meanwhile keeps its download.
 pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
-    for leftover in [sibling(app, ".previous"), sibling(app, ".new")] {
+    let mut leftovers = vec![sibling(app, ".previous"), sibling(app, ".new")];
+    if cfg!(windows) || app.join("tapedeck-player.exe.previous").exists() || app.join("resources.previous").exists() {
+        leftovers.push(app.join("tapedeck-player.exe.previous"));
+        leftovers.push(app.join("resources.previous"));
+    }
+    for leftover in leftovers {
         if let Err(e) = local::to_trash(&leftover) {
             eprintln!("update: couldn't move {} to the Trash: {e}", leftover.display());
         }
@@ -549,10 +996,13 @@ pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
         if !old || name == own_mount {
             continue;
         }
-        if name.ends_with(".dmg") || name.ends_with(".dmg.part") {
+        let is_download = [".dmg", ".dmg.part", ".zip", ".zip.part", ".tar.gz", ".tar.gz.part"]
+            .iter()
+            .any(|ext| name.ends_with(ext));
+        if is_download {
             let _ = fs::remove_file(e.path());
         } else if name.starts_with("mount-") {
-            // An install that was quit or crashed while the disk image was attached.
+            #[cfg(target_os = "macos")]
             detach(&e.path());
         }
     }
@@ -572,9 +1022,22 @@ pub fn due(last: Option<SystemTime>, now: SystemTime) -> bool {
     last.is_none_or(|t| now.duration_since(t).map_or(true, |d| d >= CHECK_EVERY))
 }
 
-/// `url` comes from `release_url` (https github.com) or is `RELEASES_PAGE`; `--` keeps it from being read as an option.
+/// `url` comes from `release_url` (https github.com, or loopback in tests) or is `RELEASES_PAGE`.
 fn open_url(url: &str) {
-    let _ = Command::new("/usr/bin/open").arg("--").arg(url).spawn();
+    let mut c = match local::Os::CURRENT {
+        local::Os::Mac => {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg("--");
+            cmd
+        }
+        local::Os::Windows => Command::new("explorer"),
+        local::Os::Linux => Command::new("xdg-open"),
+    };
+    if let Ok(mut child) = c.arg(url).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 // ---------------------------------------------------------------- the banner
@@ -824,9 +1287,14 @@ impl Updater {
         }
     }
 
-    /// The bundle to replace, if this copy can update itself.
+    /// The bundle or folder to replace, if this copy can update itself.
     fn installable(&self) -> Result<PathBuf, String> {
-        let c = self.current.as_ref().ok_or("This copy of Tapedeck isn't running from Tapedeck.app.")?;
+        let missing = if cfg!(target_os = "macos") {
+            "This copy of Tapedeck isn't running from Tapedeck.app."
+        } else {
+            "This copy of Tapedeck isn't running from a packaged Tapedeck folder."
+        };
+        let c = self.current.as_ref().ok_or(missing)?;
         if release_key().is_none() {
             return Err("This copy of Tapedeck has no update key.".into());
         }
@@ -940,12 +1408,15 @@ fn pill<'a>(label: &'a str, primary: bool, on: Msg) -> Element<'a, Msg> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     const PAYLOAD: &[u8] = include_bytes!("../fixtures/update/payload.bin");
     const SIG: &str = include_str!("../fixtures/update/payload.bin.minisig");
     const SIG_OTHER_KEY: &str = include_str!("../fixtures/update/payload.other-key.minisig");
     const TEST_PUB: &str = include_str!("../fixtures/update/test.pub");
+    const SIG_LINUX: &str = include_str!("../fixtures/update/payload.linux.minisig");
+    const LINUX_PUB: &str = include_str!("../fixtures/update/linux.pub");
 
     fn test_key() -> PublicKey {
         PublicKey::decode(TEST_PUB).unwrap()
@@ -1004,13 +1475,13 @@ mod tests {
             "version": "0.2.0", "build": "20261207000000", "url": f.url,
             "sha256": sha(PAYLOAD).to_uppercase(), "size": 95, "notes_url": f.notes_url, "signature": SIG,
         });
-        let m = parse_manifest(&good.to_string(), false).unwrap();
+        let m = parse_manifest_for(&good.to_string(), Some("macos"), false).unwrap();
         assert_eq!((m.version.as_str(), m.size, m.sha256.as_str()), ("0.2.0", 95, sha(PAYLOAD).as_str()));
         assert_eq!((m.url.as_str(), m.notes_url.as_str(), m.signature.as_str()), (f.url.as_str(), f.notes_url.as_str(), SIG));
         let with = |k: &str, v: serde_json::Value| {
             let mut j = good.clone();
             j[k] = v;
-            parse_manifest(&j.to_string(), false)
+            parse_manifest_for(&j.to_string(), Some("macos"), false)
         };
         assert!(with("sha256", "abc".into()).unwrap_err().contains("checksum"));
         assert!(with("version", "v0.2".into()).unwrap_err().contains("version"));
@@ -1018,7 +1489,61 @@ mod tests {
         assert!(with("size", 0.into()).unwrap_err().contains("size"));
         assert!(with("size", (MAX_DMG + 1).into()).unwrap_err().contains("larger"));
         assert!(with("signature", serde_json::Value::Null).unwrap_err().contains("signature"));
-        assert!(parse_manifest("<html>", false).is_err());
+        assert!(parse_manifest_for("<html>", Some("macos"), false).is_err());
+    }
+
+    #[test]
+    fn manifest_parses_windows_and_linux_platforms_and_handles_missing_platform() {
+        let f = fixture_manifest();
+        let win_url = format!("https://github.com{DMG_PATH}v0.3.1/Tapedeck-0.3.1-windows-x86_64.zip");
+        let lin_url = format!("https://github.com{DMG_PATH}v0.3.1/Tapedeck-0.3.1-linux-x86_64.tar.gz");
+        let multi = serde_json::json!({
+            "version": "0.3.1",
+            "build": "20261211180000",
+            "url": f.url,
+            "sha256": sha(PAYLOAD),
+            "size": 95,
+            "notes_url": f.notes_url,
+            "signature": SIG,
+            "platforms": {
+                "windows-x86_64": {
+                    "build": "20261211175500",
+                    "url": win_url,
+                    "sha256": sha(PAYLOAD),
+                    "size": 95,
+                    "signature": SIG,
+                },
+                "linux-x86_64": {
+                    "version": "0.3.1",
+                    "build": "20261211175512",
+                    "url": lin_url,
+                    "sha256": sha(PAYLOAD),
+                    "size": 95,
+                    "signature": SIG,
+                }
+            }
+        });
+        let win = parse_manifest_for(&multi.to_string(), Some("windows-x86_64"), false).unwrap();
+        assert_eq!((win.version.as_str(), win.build.as_str(), win.url.as_str()), ("0.3.1", "20261211175500", win_url.as_str()));
+        assert_eq!(win.notes_url, f.notes_url, "inherits top-level notes_url");
+        let lin = parse_manifest_for(&multi.to_string(), Some("linux-x86_64"), false).unwrap();
+        assert_eq!((lin.version.as_str(), lin.build.as_str(), lin.url.as_str()), ("0.3.1", "20261211175512", lin_url.as_str()));
+        let mac = parse_manifest_for(&multi.to_string(), Some("macos"), false).unwrap();
+        assert_eq!(mac.build, "20261211180000");
+
+        // An older Mac-only manifest has no `platforms` object: Windows/Linux treat it as NO_MANIFEST, not an error.
+        let mac_only = serde_json::json!({
+            "version": "0.3.0", "build": "20261209134305", "url": f.url,
+            "sha256": sha(PAYLOAD), "size": 95, "notes_url": f.notes_url, "signature": SIG,
+        });
+        assert_eq!(parse_manifest_for(&mac_only.to_string(), Some("windows-x86_64"), false).unwrap_err(), NO_MANIFEST);
+        assert_eq!(parse_manifest_for(&mac_only.to_string(), Some("linux-x86_64"), false).unwrap_err(), NO_MANIFEST);
+        assert_eq!(parse_manifest_for(&multi.to_string(), None, false).unwrap_err(), NO_MANIFEST);
+
+        // Trusted comments bind Windows/Linux signatures to their platform.
+        assert_eq!(trusted_comment_for(&mac, Some("macos")), "tapedeck 0.3.1 20261211180000");
+        assert_eq!(trusted_comment_for(&win, Some("windows-x86_64")), "tapedeck 0.3.1 20261211175500 windows-x86_64");
+        assert_eq!(trusted_comment_for(&lin, Some("linux-x86_64")), "tapedeck 0.3.1 20261211175512 linux-x86_64");
     }
 
     /// latest.json is not signed: its two addresses must stay in the owner's GitHub releases. A bad download
@@ -1031,7 +1556,7 @@ mod tests {
                 "version": "0.2.0", "build": "20261207000000", "url": url, "sha256": sha(PAYLOAD),
                 "size": 95, "notes_url": notes, "signature": SIG,
             });
-            parse_manifest(&j.to_string(), false)
+            parse_manifest_for(&j.to_string(), Some("macos"), false)
         };
         let bad = [
             "file:///Applications/Calculator.app",
@@ -1064,7 +1589,7 @@ mod tests {
                 "version": "0.2.0", "build": "1", "url": url, "sha256": sha(PAYLOAD), "size": 95, "notes_url": url,
                 "signature": SIG,
             });
-            parse_manifest(&j.to_string(), true)
+            parse_manifest_for(&j.to_string(), Some("macos"), true)
         };
         assert_eq!(local("http://127.0.0.1:8000/good/T.dmg").unwrap().notes_url, "http://127.0.0.1:8000/good/T.dmg");
         assert!(local("file:///tmp/T.dmg").is_err());
@@ -1087,10 +1612,22 @@ mod tests {
     fn signature_from_the_minisign_cli_verifies() {
         let d = tmp("sig-ok");
         let f = write(&d, "u.dmg", PAYLOAD);
-        verify_file(&f, &fixture_manifest(), &test_key()).unwrap();
+        verify_file_for(&f, &fixture_manifest(), &test_key(), Some("macos")).unwrap();
+        // The same macOS-signed file cannot be replayed as a Windows or Linux update.
+        let e = verify_file_for(&f, &fixture_manifest(), &test_key(), Some("windows-x86_64")).unwrap_err();
+        assert!(e.contains("signature is for"), "{e}");
+        let e = verify_file_for(&f, &fixture_manifest(), &test_key(), Some("linux-x86_64")).unwrap_err();
+        assert!(e.contains("signature is for"), "{e}");
+
+        // A real platform-bound signature (`tapedeck 0.2.0 20261207000000 linux-x86_64`) verifies only for linux-x86_64.
+        let lin_key = PublicKey::decode(LINUX_PUB).unwrap();
+        let lin_m = Manifest { signature: SIG_LINUX.into(), ..fixture_manifest() };
+        verify_file_for(&f, &lin_m, &lin_key, Some("linux-x86_64")).unwrap();
+        assert!(verify_file_for(&f, &lin_m, &lin_key, Some("windows-x86_64")).unwrap_err().contains("signature is for"));
+        assert!(verify_file_for(&f, &lin_m, &lin_key, Some("macos")).unwrap_err().contains("signature is for"));
     }
 
-    /// The attacker controls latest.json too: a changed DMG with a matching size and checksum must still fail.
+    /// The attacker controls latest.json too: a changed file with a matching size and checksum must still fail.
     #[test]
     fn a_tampered_file_is_refused_even_with_a_matching_checksum() {
         let d = tmp("sig-tampered");
@@ -1098,7 +1635,7 @@ mod tests {
         bytes[10] ^= 1;
         let f = write(&d, "u.dmg", &bytes);
         let m = Manifest { sha256: sha(&bytes), ..fixture_manifest() };
-        let e = verify_file(&f, &m, &test_key()).unwrap_err();
+        let e = verify_file_for(&f, &m, &test_key(), Some("macos")).unwrap_err();
         assert!(e.contains("signature doesn't match"), "{e}");
     }
 
@@ -1107,20 +1644,20 @@ mod tests {
         let d = tmp("sig-other");
         let f = write(&d, "u.dmg", PAYLOAD);
         let m = Manifest { signature: SIG_OTHER_KEY.into(), ..fixture_manifest() };
-        let e = verify_file(&f, &m, &test_key()).unwrap_err();
+        let e = verify_file_for(&f, &m, &test_key(), Some("macos")).unwrap_err();
         assert!(e.contains("key Tapedeck doesn't trust"), "{e}");
         // The other key's own signature is good, so the refusal is about the key, not the file.
         let other = PublicKey::from_base64("RWT0Z8UrszPl98WEo/yP4ymkTg7XFB/5lXff5ea5y0ktcT+z9NKEBtwi").unwrap();
-        verify_file(&f, &m, &other).unwrap();
+        verify_file_for(&f, &m, &other, Some("macos")).unwrap();
     }
 
-    /// A good signature for another release (an older DMG replayed under a newer version number) is refused.
+    /// A good signature for another release (an older file replayed under a newer version number) is refused.
     #[test]
     fn a_signature_for_another_version_is_refused() {
         let d = tmp("sig-version");
         let f = write(&d, "u.dmg", PAYLOAD);
         let m = Manifest { version: "9.0.0".into(), ..fixture_manifest() };
-        let e = verify_file(&f, &m, &test_key()).unwrap_err();
+        let e = verify_file_for(&f, &m, &test_key(), Some("macos")).unwrap_err();
         assert!(e.contains("signature is for"), "{e}");
     }
 
@@ -1128,9 +1665,9 @@ mod tests {
     fn size_and_checksum_must_match() {
         let d = tmp("sig-size");
         let f = write(&d, "u.dmg", PAYLOAD);
-        let e = verify_file(&f, &Manifest { size: 5, ..fixture_manifest() }, &test_key()).unwrap_err();
+        let e = verify_file_for(&f, &Manifest { size: 5, ..fixture_manifest() }, &test_key(), Some("macos")).unwrap_err();
         assert!(e.contains("bytes, not 5"), "{e}");
-        let e = verify_file(&f, &Manifest { sha256: "0".repeat(64), ..fixture_manifest() }, &test_key()).unwrap_err();
+        let e = verify_file_for(&f, &Manifest { sha256: "0".repeat(64), ..fixture_manifest() }, &test_key(), Some("macos")).unwrap_err();
         assert!(e.contains("checksum"), "{e}");
     }
 
@@ -1142,6 +1679,7 @@ mod tests {
     }
 
     /// A fake Tapedeck.app: Info.plist, a shell-script executable, ad-hoc signed like build-dmg.sh does.
+    #[cfg(target_os = "macos")]
     fn fake_app(dir: &Path, id: &str, version: &str, build: &str) -> PathBuf {
         let app = dir.join("Tapedeck.app");
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -1166,11 +1704,13 @@ mod tests {
         app
     }
 
+    #[cfg(target_os = "macos")]
     fn version_of(app: &Path) -> String {
         bundle_info(app).map(|(_, v, b)| format!("{v} {b}")).unwrap_or_default()
     }
 
     /// An "installed" app at version 0.1.0 and a volume holding `new` (id, version, build).
+    #[cfg(target_os = "macos")]
     fn installed_and_volume(name: &str, new: (&str, &str, &str)) -> (PathBuf, PathBuf) {
         let d = tmp(name);
         let (apps, vol) = (d.join("Applications"), d.join("volume"));
@@ -1181,6 +1721,7 @@ mod tests {
         (target, vol)
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_good_update_swaps_the_app_and_keeps_the_previous_one() {
         let (target, vol) = installed_and_volume("swap-ok", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1193,12 +1734,14 @@ mod tests {
         assert_eq!(version_of(&target), "0.2.0 20261207000000");
     }
 
+    #[cfg(target_os = "macos")]
     fn assert_untouched(target: &Path) {
         assert_eq!(version_of(target), "0.1.0 20261205120000", "the installed app is unchanged");
         assert!(!sibling(target, ".new").exists(), "the copy is gone");
         assert!(!sibling(target, ".previous").exists());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn another_apps_bundle_is_refused() {
         let (target, vol) = installed_and_volume("swap-id", ("com.example.other", "0.2.0", "20261207000000"));
@@ -1207,6 +1750,7 @@ mod tests {
         assert_untouched(&target);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_bundle_of_another_version_is_refused() {
         let (target, vol) = installed_and_volume("swap-version", (local::BUNDLE_ID, "0.0.9", "20261207000000"));
@@ -1215,6 +1759,7 @@ mod tests {
         assert_untouched(&target);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_bundle_changed_after_signing_is_refused() {
         let (target, vol) = installed_and_volume("swap-codesign", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1225,19 +1770,25 @@ mod tests {
     }
 
     /// The real operations, except that the calls numbered in `fail` (1-based, exchanges and renames together)
-    /// fail without doing anything, with ENOTSUP (what a volume without exchange answers). Counts calls.
+    /// fail without doing anything, with Unsupported (what a volume without exchange answers). Counts calls.
     struct FailOn(&'static [usize], Cell<usize>);
 
     impl FailOn {
         fn next(&self) -> io::Result<()> {
             self.1.set(self.1.get() + 1);
-            if self.0.contains(&self.1.get()) { Err(io::Error::from_raw_os_error(libc::ENOTSUP)) } else { Ok(()) }
+            if self.0.contains(&self.1.get()) {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "simulated failure"))
+            } else {
+                Ok(())
+            }
         }
     }
 
     /// The exchange fails for a reason other than "unsupported" (a permission error); renames are counted.
+    #[cfg(unix)]
     struct ExchangeDenied(Cell<usize>);
 
+    #[cfg(unix)]
     impl Ops for ExchangeDenied {
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             self.0.set(self.0.get() + 1);
@@ -1249,6 +1800,7 @@ mod tests {
     }
 
     /// Only "this volume can't exchange" takes the two-rename path, which has a moment with no Tapedeck.app.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_refused_exchange_does_not_fall_back_to_two_renames() {
         let (target, vol) = installed_and_volume("swap-eperm", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1271,6 +1823,7 @@ mod tests {
     }
 
     /// The temp folder's volume (APFS) supports the one-step exchange the real install uses.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_swap_is_one_atomic_exchange_on_apfs() {
         let (target, vol) = installed_and_volume("swap-exchange", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1283,6 +1836,7 @@ mod tests {
 
     /// A quit or crash right after the exchange: Tapedeck.app is the new version and runs; the old one waits at
     /// `.new` and the cleanup after the next launch removes it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn stopping_after_the_exchange_leaves_a_runnable_app() {
         let (target, vol) = installed_and_volume("swap-stop", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1295,6 +1849,7 @@ mod tests {
     }
 
     /// Volumes without the exchange use two renames; a failed second rename puts the current app back.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_swap_puts_the_current_app_back() {
         let (target, vol) = installed_and_volume("swap-rollback", (local::BUNDLE_ID, "0.2.0", "20261207000000"));
@@ -1311,6 +1866,242 @@ mod tests {
         install_from_volume(&vol, &target, &fixture_manifest(), &FailOn(&[1], Cell::new(0))).unwrap();
         assert_eq!(version_of(&target), "0.2.0 20261207000000");
         assert_eq!(version_of(&sibling(&target, ".previous")), "0.1.0 20261205120000");
+    }
+
+    /// A fake Windows or Linux packaged Tapedeck folder (`tapedeck-player(.exe)` + `resources/runtime-x86_64.*`).
+    fn fake_package(dir: &Path, os: &str, version: &str, build: &str, marker: &[u8]) -> PathBuf {
+        let app = dir.join("Tapedeck");
+        fs::create_dir_all(app.join("resources")).unwrap();
+        let exe = if os == "windows" { "tapedeck-player.exe" } else { "tapedeck-player" };
+        fs::write(app.join(exe), marker).unwrap();
+        let meta = serde_json::json!({
+            "version": version, "build": build, "arch": "x86_64", "os": os, "python": "3.13.18", "yt_dlp": "2026.11.23"
+        });
+        fs::write(app.join("resources/runtime-x86_64.json"), meta.to_string()).unwrap();
+        fs::write(app.join("resources/runtime-x86_64.tar.gz"), marker).unwrap();
+        app
+    }
+
+    fn make_tar_gz(path: &Path, files: &[(&str, &[u8], u32)]) {
+        let gz = flate2::write::GzEncoder::new(fs::File::create(path).unwrap(), flate2::Compression::fast());
+        let mut b = tar::Builder::new(gz);
+        for (name, bytes, mode) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(*mode);
+            h.set_cksum();
+            b.append_data(&mut h, name, *bytes).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn make_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zw = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in files {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn linux_tar_gz_installs_swaps_and_rejects_bad_archives() {
+        let d = tmp("linux-pkg");
+        let target = fake_package(&d.join("install"), "linux", "0.1.0", "20261205120000", b"old-linux");
+        let meta_new = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "linux"}).to_string();
+        let good = d.join("good.tar.gz");
+        make_tar_gz(
+            &good,
+            &[
+                ("Tapedeck/tapedeck-player", b"new-linux", 0o755),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_new.as_bytes(), 0o644),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt-new", 0o644),
+            ],
+        );
+
+        // Wrong OS or wrong version in runtime json is rejected before touching target.
+        let wrong_os = d.join("wrong-os.tar.gz");
+        let meta_win = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "windows"}).to_string();
+        make_tar_gz(
+            &wrong_os,
+            &[
+                ("Tapedeck/tapedeck-player", b"x", 0o755),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_win.as_bytes(), 0o644),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"x", 0o644),
+            ],
+        );
+        assert!(install_from_archive(&wrong_os, &target, &fixture_manifest(), "linux", &RealOps).is_err());
+        assert_eq!(fs::read(target.join("tapedeck-player")).unwrap(), b"old-linux");
+
+        // Symlink inside tar.gz is rejected.
+        let sym = d.join("sym.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(fs::File::create(&sym).unwrap(), flate2::Compression::fast());
+            let mut b = tar::Builder::new(gz);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_cksum();
+            b.append_link(&mut h, "Tapedeck/evil", "/etc/passwd").unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(install_from_archive(&sym, &target, &fixture_manifest(), "linux", &RealOps).unwrap_err().contains("link"));
+
+        // Path traversal / outside Tapedeck/ is rejected.
+        assert!(safe_package_rel(Path::new("../outside")).is_err());
+        assert!(safe_package_rel(Path::new("Tapedeck/../escape")).is_err());
+        assert!(safe_package_rel(Path::new("OtherDir/tapedeck-player")).is_err());
+
+        // Good archive swaps cleanly (two-rename path works on every OS).
+        install_from_archive(&good, &target, &fixture_manifest(), "linux", &FailOn(&[1], Cell::new(0))).unwrap();
+        assert_eq!(fs::read(target.join("tapedeck-player")).unwrap(), b"new-linux");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(target.join("tapedeck-player")).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "extracted linux binary must stay executable");
+        }
+        assert_eq!(package_info(&target, "linux").unwrap().2, "0.2.0");
+        assert_eq!(fs::read(sibling(&target, ".previous").join("tapedeck-player")).unwrap(), b"old-linux");
+        cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
+        assert!(!sibling(&target, ".previous").exists());
+    }
+
+    /// Real Linux `RealOps` path (exercises `renameat2(RENAME_EXCHANGE)` or fallback on the real kernel).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_real_ops_swaps_and_sets_executable_bit() {
+        let d = tmp("linux-real-ops");
+        let target = fake_package(&d.join("install"), "linux", "0.1.0", "20261205120000", b"old-linux");
+        let meta_new = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "linux"}).to_string();
+        let good = d.join("good.tar.gz");
+        make_tar_gz(
+            &good,
+            &[
+                ("Tapedeck/tapedeck-player", b"new-linux", 0o644),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_new.as_bytes(), 0o644),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt-new", 0o644),
+            ],
+        );
+        install_from_archive(&good, &target, &fixture_manifest(), "linux", &RealOps).unwrap();
+        assert_eq!(fs::read(target.join("tapedeck-player")).unwrap(), b"new-linux");
+        let mode = fs::metadata(target.join("tapedeck-player")).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "check_new_package enforces executable bit on linux");
+        assert_eq!(fs::read(sibling(&target, ".previous").join("tapedeck-player")).unwrap(), b"old-linux");
+        cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
+        assert!(!sibling(&target, ".previous").exists());
+    }
+
+    #[test]
+    fn windows_zip_installs_swaps_and_rolls_back_on_every_step() {
+        let d = tmp("win-pkg");
+        let target = fake_package(&d.join("install"), "windows", "0.1.0", "20261205120000", b"old-win");
+        let meta_new = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "windows"}).to_string();
+        let good = d.join("good.zip");
+        make_zip(
+            &good,
+            &[
+                ("Tapedeck/tapedeck-player.exe", b"new-win"),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_new.as_bytes()),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt-new"),
+            ],
+        );
+
+        // Path traversal, absolute paths, backslash traversal, and drive prefixes inside zip are rejected.
+        for bad_entry in ["Tapedeck/../../escape.txt", "/etc/passwd", r"Tapedeck\..\escape.txt", "C:escape.txt"] {
+            let evil = d.join("evil.zip");
+            make_zip(&evil, &[(bad_entry, b"boom")]);
+            assert!(
+                install_from_archive(&evil, &target, &fixture_manifest(), "windows", &RealOps).is_err(),
+                "must reject {bad_entry}"
+            );
+            assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"old-win");
+        }
+
+        // Symlink inside zip is rejected.
+        let sym_zip = d.join("sym.zip");
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(&sym_zip).unwrap());
+            zw.add_symlink("Tapedeck/evil", "/etc/passwd", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(install_from_archive(&sym_zip, &target, &fixture_manifest(), "windows", &RealOps).unwrap_err().contains("link"));
+
+        // Crash recovery restores missing resources or exe from `.previous`.
+        let crash_dir = fake_package(&d.join("crash"), "windows", "0.1.0", "20261205120000", b"old-win");
+        fs::rename(crash_dir.join("resources"), crash_dir.join("resources.previous")).unwrap();
+        assert!(package_info(&crash_dir, "windows").is_none());
+        recover_windows_swap(&crash_dir);
+        assert_eq!(package_info(&crash_dir, "windows").unwrap().2, "0.1.0");
+        fs::rename(crash_dir.join("tapedeck-player.exe"), crash_dir.join("tapedeck-player.exe.previous")).unwrap();
+        recover_windows_swap(&crash_dir);
+        assert_eq!(fs::read(crash_dir.join("tapedeck-player.exe")).unwrap(), b"old-win");
+
+        // Failing any of the 4 renames in swap_windows rolls back cleanly so target stays at 0.1.0.
+        for step in [1usize, 2, 3, 4] {
+            let ops = FailOn(match step { 1 => &[1], 2 => &[2], 3 => &[3], _ => &[4] }, Cell::new(0));
+            let err = install_from_archive(&good, &target, &fixture_manifest(), "windows", &ops).unwrap_err();
+            assert!(!err.contains("restore the current one"), "step {step} rollback must succeed: {err}");
+            assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"old-win", "step {step} exe restored");
+            assert_eq!(package_info(&target, "windows").unwrap().2, "0.1.0", "step {step} resources restored");
+            assert!(!sibling(&target, ".new").exists(), "step {step} staging cleaned");
+        }
+
+        // Good swap moves old exe + resources to .previous, installs new ones, and cleanup removes .previous.
+        install_from_archive(&good, &target, &fixture_manifest(), "windows", &RealOps).unwrap();
+        assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"new-win");
+        assert_eq!(package_info(&target, "windows").unwrap().2, "0.2.0");
+        assert_eq!(fs::read(target.join("tapedeck-player.exe.previous")).unwrap(), b"old-win");
+        assert!(target.join("resources.previous").is_dir());
+        assert!(!sibling(&target, ".new").exists());
+        cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
+        assert!(!target.join("tapedeck-player.exe.previous").exists());
+        assert!(!target.join("resources.previous").exists());
+    }
+
+    /// Real Windows OS proof: while `target\tapedeck-player.exe` is an actively executing image (cannot be deleted
+    /// or its parent folder renamed), `install_from_archive` still swaps in the new binary and resources cleanly.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_swaps_an_actively_running_executable() {
+        let d = tmp("win-live-exe");
+        let target = fake_package(&d.join("install"), "windows", "0.1.0", "20261205120000", b"placeholder");
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\ping.exe");
+        let cur_exe = target.join("tapedeck-player.exe");
+        fs::copy(&ping, &cur_exe).unwrap();
+
+        let mut running = Command::new(&cur_exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn running copy of tapedeck-player.exe");
+        std::thread::sleep(Duration::from_millis(200));
+        // Prove the OS genuinely holds the executing image locked against deletion.
+        assert!(fs::remove_file(&cur_exe).is_err(), "running exe should be locked on Windows");
+
+        let meta_new = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "windows"}).to_string();
+        let good = d.join("good.zip");
+        make_zip(
+            &good,
+            &[
+                ("Tapedeck/tapedeck-player.exe", b"new-win-binary"),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_new.as_bytes()),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt-new"),
+            ],
+        );
+        let swap_res = install_from_archive(&good, &target, &fixture_manifest(), "windows", &RealOps);
+        let _ = running.kill();
+        let _ = running.wait();
+        swap_res.expect("swap_windows succeeds while the old exe is running");
+        assert_eq!(fs::read(&cur_exe).unwrap(), b"new-win-binary");
+        assert_eq!(package_info(&target, "windows").unwrap().2, "0.2.0");
+        assert!(target.join("tapedeck-player.exe.previous").is_file());
+        cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
+        assert!(!target.join("tapedeck-player.exe.previous").exists());
+        assert!(!target.join("resources.previous").exists());
     }
 
     /// An updater whose installed app is a path that doesn't exist (so nothing can be installed or relaunched).
@@ -1412,6 +2203,7 @@ mod tests {
     }
 
     /// A tool that never answers is stopped; the install reports it instead of hanging.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_hung_tool_is_stopped() {
         let t = std::time::Instant::now();
@@ -1424,6 +2216,7 @@ mod tests {
         run_within(&mut Command::new("/usr/bin/true"), "x", TOOL_DEADLINE).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_app_in_a_read_only_place_says_so() {
         let d = tmp("writable");
@@ -1434,6 +2227,16 @@ mod tests {
         let r = writable(&target);
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.unwrap_err().contains("can't replace itself"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn writable_accepts_a_user_owned_package_folder() {
+        let d = tmp("writable-pkg");
+        let os = if cfg!(target_os = "windows") { "windows" } else { "linux" };
+        let target = fake_package(&d, os, "0.1.0", "1", b"x");
+        writable(&target).unwrap();
+        assert!(writable(&d.join("missing/Tapedeck")).is_err());
     }
 
     #[test]

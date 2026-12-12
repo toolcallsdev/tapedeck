@@ -19,13 +19,15 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = { version = "0.18", default-features = false }
 trash = "5"
-# Cover artwork for Now Playing (same features the ui crate already builds).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-
-# The runtime archive on Linux and Windows (`runtime-<arch>.tar.gz`), unpacked in-process; macOS keeps /usr/bin/tar.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Cover artwork for Now Playing, and self-update (blocking client, always on a worker thread).
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# Self-update (update.rs) and in-process runtime/update archive extraction on all desktop platforms.
+minisign-verify = "0.3"
+sha2 = "0.10"
+url = "2"
 tar = "0.4"
 flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -59,12 +61,6 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # NSView / NSWindow: the onboarding's hidden titlebar (content under the traffic lights), switched at run time.
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
-# Self-update (update.rs, macOS only): the manifest and DMG download (blocking, always on a worker thread), and its
-# checks.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-minisign-verify = "0.3"
-sha2 = "0.10"
-url = "2"
 # Now Playing (Control Center, media keys, AirPods): MediaPlayer.framework through the objc2 0.6 crates muda
 # already builds (no MediaPlayer binding crate: `nowplaying.rs` sends the few messages it needs itself).
 objc2-06 = { package = "objc2", version = "0.6" }

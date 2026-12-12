@@ -28,8 +28,8 @@ pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
 pub const POWER_ITEM: &str = "Keep My Music On…";
-/// macOS only: the self-updater (update.rs) replaces a Mac app bundle.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Shown in the Tapedeck menu on macOS and Windows (Linux has no menu bar; daily checks still show the banner).
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub const UPDATES_ITEM: &str = "Check for Updates…";
 pub const POWER_REMOTE: &str = "Your music plays from your other computer, so this Mac can sleep. Keep that computer awake instead.";
 
@@ -98,7 +98,7 @@ pub struct Bar {
     anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
-    /// "Check for Updates…": macOS only.
+    /// "Check for Updates…": macOS and Windows.
     updates: Option<MenuItem>,
 }
 
@@ -172,6 +172,7 @@ impl Bar {
                 ..Default::default()
             }),
         );
+        let updates = MenuItem::new(UPDATES_ITEM, true, None);
         let lan = MenuItem::new(format!("{PHONES} …"), false, None);
         let log = MenuItem::new("Show Server Log", true, None);
         let restart = MenuItem::new("Restart Server", true, None);
@@ -179,7 +180,17 @@ impl Bar {
         let app = Submenu::with_items(
             "Tapedeck",
             true,
-            &[&lan, &log, &restart, &PredefinedMenuItem::separator(), &remove, &PredefinedMenuItem::separator(), &about],
+            &[
+                &updates,
+                &PredefinedMenuItem::separator(),
+                &lan,
+                &log,
+                &restart,
+                &PredefinedMenuItem::separator(),
+                &remove,
+                &PredefinedMenuItem::separator(),
+                &about,
+            ],
         )
         .map_err(|e| eprintln!("menu: {e}"))
         .ok()?;
@@ -190,7 +201,7 @@ impl Bar {
         // "Keep my music on" holds a macOS power assertion: its status row and item are macOS-only too.
         let status = MenuItem::new("", false, None);
         let power = MenuItem::new(POWER_ITEM, false, None);
-        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None, updates: None })
+        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None, updates: Some(updates) })
     }
 
     /// Windows: show the menu in the window `hwnd` (from `iced::window::run`). Call on the window's thread.

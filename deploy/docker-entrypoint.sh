@@ -3,5 +3,7 @@
 # $HOME/.config/tapedeck/env (mode 600, in the data volume) and never printed; existing ones are kept.
 # Print the agent token with: docker exec <container> tapedeck token --show agent
 set -e
-tapedeck token --init >/dev/null
+if [ "${1:-}" = "serve" ] && { [ -z "${TAPEDECK_OWNER_TOKEN:-}" ] || [ -z "${TAPEDECK_AGENT_TOKEN:-}" ]; }; then
+  tapedeck token --init >/dev/null
+fi
 exec tapedeck "$@"

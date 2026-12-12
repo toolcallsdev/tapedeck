@@ -8,8 +8,9 @@ import time
 
 import requests
 
-from . import config
+from . import config, http_pool
 from .library import FORMAT
+from .models import Unreachable
 
 BLOCKED_MESSAGE = ("YouTube is blocking the server's connection right now. It's switching to another one; "
                    "try again in a minute.")
@@ -54,42 +55,102 @@ VISITOR_TTL = 3600
 RESET_EVERY = 60  # seconds: while YouTube refuses every song, start over at most once a minute
 _fast = {"session": None, "visitor": None, "at": 0.0, "gen": 0, "reset_at": 0.0}
 _fast_lock = threading.Lock()
+_tls = threading.local()
+
+
+class _VisitorFlight:
+    __slots__ = ("error", "event", "gen", "ok", "value")
+
+    def __init__(self, gen: int):
+        self.event = threading.Event()
+        self.gen = gen
+        self.ok = False
+        self.value: str | None = None
+        self.error: BaseException | None = None
+
+
+_visitor_flight: _VisitorFlight | None = None
 
 
 def _session() -> requests.Session:
     with _fast_lock:
-        if _fast["session"] is None:
-            _fast["session"] = requests.Session()  # keep-alive: no new TLS handshake per song
-        return _fast["session"]
+        gen = _fast["gen"]
+    prev = getattr(_tls, "gen", None)
+    if prev is not None and prev != gen:
+        sessions = getattr(http_pool._local, "sessions", None)
+        if isinstance(sessions, dict):
+            old = sessions.pop(("stream", False), None)
+            if old is not None:
+                old.close()
+    s = http_pool.thread_session("stream", cookies=False)
+    _tls.gen = gen
+    return s
 
 
 def reset_fast() -> None:
     """Forget the cached session and visitor id. 2026-12-12: a long-running server got only the first ~1 MB of every
     song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean.
-    The old session is dropped, not closed: another song's lookup may still be using it. At most once a minute, so a
+    Per-thread sessions drop and rebuild lazily on the next call for each worker thread. At most once a minute, so a
     refused server doesn't fetch the home page again for every song."""
+    global _visitor_flight
     with _fast_lock:
         if _fast["reset_at"] and time.monotonic() - _fast["reset_at"] < RESET_EVERY:
             return
         _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
         _fast["gen"] += 1
         _fast["reset_at"] = time.monotonic()
+        _visitor_flight = None
 
 
 def _visitor(force: bool = False) -> str | None:
     """YouTube Music's anonymous visitor id, read from its home page once an hour (what the watch page gave yt-dlp)."""
-    with _fast_lock:
-        if not force and _fast["visitor"] and time.time() - _fast["at"] < VISITOR_TTL:
-            return _fast["visitor"]
-        gen = _fast["gen"]
-    html = _session().get("https://music.youtube.com/", headers={"User-Agent": config.UA}, timeout=10,
-                          proxies=config.proxies()).text
-    m = re.search(r'"VISITOR_DATA":"([^"]+)"', html)
-    visitor = m.group(1) if m else None
-    with _fast_lock:
-        if _fast["gen"] == gen:  # a reset during the fetch wins: this id came from the session it threw away
-            _fast["visitor"], _fast["at"] = visitor, time.time()
-        return visitor
+    global _visitor_flight
+    while True:
+        with _fast_lock:
+            if not force and _fast["visitor"] and time.time() - _fast["at"] < VISITOR_TTL:
+                return _fast["visitor"]
+            gen = _fast["gen"]
+            flight = _visitor_flight
+            if flight is None or flight.gen != gen or force:
+                flight = _VisitorFlight(gen)
+                _visitor_flight = flight
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                resp = _session().get("https://music.youtube.com/", headers={"User-Agent": config.UA}, timeout=10,
+                                      proxies=config.proxies())
+                try:
+                    html = resp.text
+                finally:
+                    close = getattr(resp, "close", None)
+                    if callable(close):
+                        close()
+                m = re.search(r'"VISITOR_DATA":"([^"]+)"', html)
+                visitor = m.group(1) if m else None
+            except BaseException as e:
+                with _fast_lock:
+                    flight.ok = False
+                    flight.error = e
+                    if _visitor_flight is flight:
+                        _visitor_flight = None
+                    flight.event.set()
+                raise
+            with _fast_lock:
+                if _fast["gen"] == gen:  # a reset during the fetch wins: this id came from the session it threw away
+                    _fast["visitor"], _fast["at"] = visitor, time.time()
+                flight.ok = True
+                flight.value = visitor
+                if _visitor_flight is flight:
+                    _visitor_flight = None
+                flight.event.set()
+            return visitor
+        flight.event.wait()
+        if flight.ok:
+            return flight.value
+        if flight.error is not None:
+            raise flight.error
 
 
 def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
@@ -101,8 +162,18 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
             "contentCheckOk": True, "racyCheckOk": True}
     headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
                "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
-    j = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies()).json()
-    status = j.get("playabilityStatus") or {}
+    resp = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies())
+    try:
+        j = resp.json()
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    if not isinstance(j, dict):
+        return None
+    status = j.get("playabilityStatus")
+    if not isinstance(status, dict):
+        status = {}
     if status.get("status") != "OK":
         reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
         if "not a bot" in reason or "Sign in to confirm" in reason:
@@ -110,8 +181,10 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
         if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
             raise Gone("This song isn't on YouTube anymore.")
         return None
-    for f in (j.get("streamingData") or {}).get("adaptiveFormats") or []:
-        if f.get("itag") == 140 and f.get("url"):
+    streaming = j.get("streamingData")
+    formats = streaming.get("adaptiveFormats") if isinstance(streaming, dict) else None
+    for f in formats or []:
+        if isinstance(f, dict) and f.get("itag") == 140 and isinstance(f.get("url"), str) and f["url"]:
             ms = f.get("approxDurationMs")
             return f["url"], (int(ms) / 1000 if ms and str(ms).isdigit() else None)
     return None  # signed (cipher) URLs or no m4a: yt-dlp knows how to handle those
@@ -125,17 +198,21 @@ def resolve(video_id: str) -> str:
             return hit[0]
     except (Blocked, Gone):
         raise
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
         logger.info("fast resolve of %s failed; using yt-dlp", video_id, exc_info=True)
     import yt_dlp
     try:
         with yt_dlp.YoutubeDL(config.ytdl_opts(format=FORMAT)) as y:
-            return y.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)["url"]
+            info = y.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)
     except yt_dlp.utils.DownloadError as e:
         err = classify(e)
         if err is e:
             raise
         raise err from e
+    url = info.get("url") if isinstance(info, dict) else None
+    if not isinstance(url, str) or not url:
+        raise Unreachable(f"YouTube didn't return an audio URL for {video_id}")
+    return url
 
 
 def play(url: str, title: str = "") -> int:

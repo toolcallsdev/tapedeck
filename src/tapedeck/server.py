@@ -1190,4 +1190,8 @@ def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning", timeout_keep_alive=65)
+    # SIGTERM (systemd, launchd) waits at most this long for open streams; without it a playing song kept the
+    # server up until the service manager killed it. Keep-alive outlasts a paused song so the next request reuses
+    # the connection.
+    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning",
+                timeout_keep_alive=65, timeout_graceful_shutdown=5)

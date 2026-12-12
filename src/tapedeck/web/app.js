@@ -2459,24 +2459,32 @@ function start() {
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
-// Chrome/ChromeOS PWA install button: shown only when the browser offers one-click install.
+// Chrome/ChromeOS PWA install button: shown only on desktop-width layouts where the sidebar is visible,
+// so narrow windows and Android phones keep Chrome's native install banner.
 let installPrompt = null;
 const installBtn = $("#install-app");
+const hideInstallBtn = () => {
+  if (!installBtn) return;
+  const hadFocus = document.activeElement === installBtn;
+  installBtn.hidden = true;
+  if (hadFocus && view) view.focus();
+};
 window.addEventListener("beforeinstallprompt", (e) => {
+  if (!installBtn || !window.matchMedia("(min-width: 761px)").matches) return;
   e.preventDefault();
   installPrompt = e;
-  if (installBtn) installBtn.hidden = false;
+  installBtn.hidden = false;
 });
 window.addEventListener("appinstalled", () => {
   installPrompt = null;
-  if (installBtn) installBtn.hidden = true;
+  hideInstallBtn();
 });
 if (installBtn) {
   installBtn.addEventListener("click", async () => {
     if (!installPrompt) return;
     const p = installPrompt;
     installPrompt = null;
-    installBtn.hidden = true;
+    hideInstallBtn();
     try {
       await p.prompt();
       await p.userChoice;

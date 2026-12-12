@@ -9,9 +9,9 @@
 set -eu
 
 REPO_URL="${TAPEDECK_REPO_URL:-git+https://github.com/toolcallsdev/tapedeck@main}"
-UNIT_NAME="tapedeck-server.service"
+UNIT_NAME="tapedeck-chromebook.service"
 ENV_FILE="$HOME/.config/tapedeck/env"
-STATE_DIR="$HOME/.local/state/tapedeck-app"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
 LOG_FILE="$STATE_DIR/server.log"
 PID_FILE="$STATE_DIR/server.pid"
 BIN_DIR="$HOME/.local/bin"
@@ -114,6 +114,20 @@ find_uv() {
   return 1
 }
 
+pid_is_tapedeck() {
+  pid="$1"
+  args=""
+  if [ -r "/proc/$pid/cmdline" ]; then
+    args="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  elif command -v ps >/dev/null 2>&1; then
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  fi
+  case "$args" in
+    *tapedeck*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 stop_fallback_pid() {
   [ -f "$PID_FILE" ] || return 0
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -121,13 +135,13 @@ stop_fallback_pid() {
   case "$pid" in
     *[!0-9]*|"") return 0 ;;
   esac
-  if kill -0 "$pid" 2>/dev/null; then
-    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-    case "$args" in
-      *tapedeck*)
-        kill "$pid" 2>/dev/null || true
-        ;;
-    esac
+  if kill -0 "$pid" 2>/dev/null && pid_is_tapedeck "$pid"; then
+    kill "$pid" 2>/dev/null || true
+    waited=0
+    while [ "$waited" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+      waited=$((waited + 1))
+      sleep 0.1
+    done
   fi
 }
 
@@ -152,7 +166,8 @@ do_uninstall() {
   say "Done. Tapedeck has been removed."
   say "Your playlists and history were kept in: $data_dir"
   say "Your saved music files were kept in: $lib_dir"
-  say "Delete those folders if you want to remove them too."
+  say "Your config and logs were kept in: $ENV_FILE and $STATE_DIR"
+  say "Delete those if you want to remove everything."
 }
 
 ensure_linux() {
@@ -162,6 +177,14 @@ ensure_linux() {
     err "Get the Mac, Windows, or Linux app at https://gettapedeck.pages.dev"
     exit 1
   fi
+  arch="$(uname -m 2>/dev/null || printf 'unknown')"
+  case "$arch" in
+    x86_64|aarch64) ;;
+    *)
+      err "this installer needs 64-bit Chromebook Linux (x86_64 or aarch64), not $arch."
+      exit 1
+      ;;
+  esac
 }
 
 ensure_curl() {
@@ -213,14 +236,17 @@ sd_escape_path() {
 }
 
 desktop_escape_exec() {
-  case "$1" in
-    *[[:space:]\"\'\\]*)
+  # Freedesktop Desktop Entry Spec: '%' is always doubled to '%%'; paths with
+  # whitespace or reserved characters are double-quoted with double-escaped specials.
+  pct="$(printf '%s' "$1" | sed 's/%/%%/g')"
+  case "$pct" in
+    *[[:space:]\"\'\\\`\$\(\)\;\|\&\<\>\*\?\~]*)
       # shellcheck disable=SC2016
-      escaped="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\\$/g; s/`/\\`/g')"
+      escaped="$(printf '%s' "$pct" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/\$/\\\\\$/g; s/`/\\\\`/g')"
       printf '"%s"' "$escaped"
       ;;
     *)
-      printf '%s' "$1"
+      printf '%s' "$pct"
       ;;
   esac
 }
@@ -240,7 +266,7 @@ DEFAULT_PORT='$port'
 CERT_FILE='$(printf '%s' "$cert_file" | sed "s/'/'\\\\''/g")'
 UNIT_NAME='$UNIT_NAME'
 ENV_FILE="\$HOME/.config/tapedeck/env"
-STATE_DIR="\$HOME/.local/state/tapedeck-app"
+STATE_DIR="\$HOME/.local/state/tapedeck-chromebook"
 LOG_FILE="\$STATE_DIR/server.log"
 PID_FILE="\$STATE_DIR/server.pid"
 
@@ -274,9 +300,21 @@ stop_fallback() {
     *[!0-9]*|"") return 0 ;;
   esac
   if kill -0 "\$pid" 2>/dev/null; then
-    args="\$(ps -p "\$pid" -o args= 2>/dev/null || true)"
+    args=""
+    if [ -r "/proc/\$pid/cmdline" ]; then
+      args="\$(tr '\\0' ' ' < "/proc/\$pid/cmdline" 2>/dev/null || true)"
+    elif command -v ps >/dev/null 2>&1; then
+      args="\$(ps -p "\$pid" -o args= 2>/dev/null || true)"
+    fi
     case "\$args" in
-      *tapedeck*) kill "\$pid" 2>/dev/null || true ;;
+      *tapedeck*)
+        kill "\$pid" 2>/dev/null || true
+        waited=0
+        while [ "\$waited" -lt 30 ] && kill -0 "\$pid" 2>/dev/null; do
+          waited=\$((waited + 1))
+          sleep 0.1
+        done
+        ;;
     esac
   fi
 }
@@ -301,8 +339,13 @@ start_server() {
       >>"\$LOG_FILE" 2>&1 </dev/null &
     printf '%s\n' "\$!" > "\$PID_FILE"
   fi
+  wait_sec="\${TAPEDECK_WAIT:-30}"
+  case "\$wait_sec" in
+    *[!0-9]*|"") wait_sec=30 ;;
+  esac
+  max_tries=\$((wait_sec * 4))
   tries=0
-  while [ "\$tries" -lt 60 ]; do
+  while [ "\$tries" -lt "\$max_tries" ]; do
     if is_healthy; then
       return 0
     fi
@@ -392,8 +435,7 @@ write_systemd_unit() {
   fi
   cat > "$UNIT_FILE.tmp" <<EOF
 [Unit]
-Description=Tapedeck music server
-After=network-online.target
+Description=Tapedeck music server (Chromebook)
 
 [Service]
 ExecStart="$tapedeck_q" serve --host 0.0.0.0 --port $port
@@ -435,7 +477,7 @@ do_install() {
   "$VENV_BIN/deno" --version >/dev/null
 
   say "Setting up local tokens, music folder, and app icon..."
-  "$VENV_BIN/tapedeck" token --init >/dev/null
+  env -u CLAUDECODE -u AI_AGENT -u TAPEDECK_SCOPE "$VENV_BIN/tapedeck" token --init >/dev/null
   LIB_DIR="$(resolve_library_dir)"
   ensure_library_env "$LIB_DIR"
 
@@ -460,10 +502,10 @@ PY
     systemctl --user daemon-reload
     systemctl --user enable "$UNIT_NAME" >/dev/null 2>&1 || true
     systemctl --user restart "$UNIT_NAME"
-    "$LAUNCHER" --start-only
+    TAPEDECK_WAIT="${TAPEDECK_WAIT:-90}" "$LAUNCHER" --start-only
   else
     stop_fallback_pid
-    "$LAUNCHER" --start-only
+    TAPEDECK_WAIT="${TAPEDECK_WAIT:-90}" "$LAUNCHER" --start-only
   fi
 
   say ""

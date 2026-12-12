@@ -70,10 +70,12 @@ def test_chromebook_pwa_install_button_wired(client):
     html = client.get("/").text
     assert 'id="install-app"' in html
     assert 'class="side-install" hidden' in html
+    assert 'ph-download-simple" aria-hidden="true"' in html
     js = client.get("/app.js").text
-    assert 'beforeinstallprompt' in js
-    assert 'appinstalled' in js
-    assert '#install-app' in js
+    assert "beforeinstallprompt" in js
+    assert "appinstalled" in js
+    assert "#install-app" in js
+    assert "(min-width: 761px)" in js
     css = client.get("/style.css").text
     assert ".side-install" in css
 

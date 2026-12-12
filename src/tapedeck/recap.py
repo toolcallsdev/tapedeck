@@ -10,14 +10,14 @@ import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
-from .store import Store, artist_key
+from .store import Store, _row_artists, artist_key
 
-PERIOD = re.compile(r"^(\d{4})(?:-(\d{2}))?$")
+PERIOD = re.compile(r"^(\d{4})(?:-(\d{2}))?\Z")
 TOP = 5
 
 
 def _range(period: str) -> tuple[datetime, datetime, str]:
-    m = PERIOD.match(period or "")
+    m = PERIOD.fullmatch(period) if isinstance(period, str) else None
     if not m:
         raise ValueError("period must be a year (2026) or a month (2026-12)")
     year, month = int(m.group(1)), m.group(2)
@@ -45,8 +45,8 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
     lo = (start.replace(tzinfo=UTC) + shift).timestamp()
     hi = (end.replace(tzinfo=UTC) + shift).timestamp()
     rows = store.db.execute(
-        "SELECT ts, video_id, title, artist, cover, event, duration FROM events"
-        " WHERE account=? AND event IN ('play','finish') AND NOT imported AND ts>=? AND ts<? ORDER BY ts",
+        "SELECT ts, video_id, title, artist, artists_json, cover, event, duration FROM events"
+        " WHERE account=? AND event IN ('play','finish') AND NOT imported AND ts>=? AND ts<? ORDER BY ts, rowid",
         (store.account, lo, hi)).fetchall()
     plays: Counter = Counter()
     artists: Counter = Counter()
@@ -56,7 +56,13 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
     seconds, untimed = 0.0, 0
     for r in rows:
         vid = r["video_id"]
-        info[vid] = {"video_id": vid, "title": r["title"], "artist": r["artist"], "cover": r["cover"]}
+        prev = info.get(vid)
+        if prev is None:
+            info[vid] = {"video_id": vid, "title": r["title"], "artist": r["artist"], "cover": r["cover"]}
+        else:
+            for field in ("title", "artist", "cover"):
+                if r[field]:
+                    prev[field] = r[field]
         if r["event"] == "finish":
             if r["duration"]:
                 seconds += r["duration"]
@@ -66,9 +72,11 @@ def build(store: Store, period: str, tz_offset_min: int = 0) -> dict:
         plays[vid] += 1
         local = datetime.fromtimestamp(r["ts"], UTC) - shift
         days[local.strftime("%Y-%m-%d")] += 1
-        for name in (n.strip() for n in (r["artist"] or "").split(",")):
-            if name:
-                k = artist_key(name)
+        seen_artists: set[str] = set()
+        for name in _row_artists(r):
+            k = artist_key(name)
+            if k and k not in seen_artists:
+                seen_artists.add(k)
                 names.setdefault(k, name)
                 artists[k] += 1
     busiest = max(days.items(), key=lambda kv: (kv[1], kv[0])) if days else None

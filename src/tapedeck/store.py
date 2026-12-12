@@ -2,6 +2,8 @@
 
 Everything stays in the local SQLite file. Nothing here is ever sent anywhere.
 """
+import collections
+import contextlib
 import datetime
 import hashlib
 import json
@@ -13,8 +15,10 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Self
 
 from . import config
+from .match import norm
 from .privacy import key
 
 EVENTS = ("play", "finish", "skip", "like", "unlike", "dislike")
@@ -24,17 +28,27 @@ RULE_KINDS = ("song", "artist", "album")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
 
-def connect(path: Path | None = None) -> sqlite3.Connection:
-    """One short-lived connection per Deck (per request). A request may hop from the event loop to a worker
-    thread, but never uses its connection from two threads at once, so cross-thread use is safe."""
-    db = sqlite3.connect(path or config.data_dir() / "tapedeck.db", timeout=10, check_same_thread=False)
+_THREAD_LOCAL = threading.local()
+
+
+def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path]], threading.Lock]:
+    pool = getattr(_THREAD_LOCAL, "pool", None)
+    if pool is None:
+        pool = ({}, threading.Lock())
+        _THREAD_LOCAL.pool = pool
+    return pool
+
+
+def _open_conn(path: Path) -> sqlite3.Connection:
+    existed = path.exists()
+    db = sqlite3.connect(path, timeout=10, check_same_thread=False)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
+    if not existed:
+        db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA temp_store=MEMORY")
     db.execute("PRAGMA cache_size=-16000")
     db.execute("PRAGMA mmap_size=134217728")
-    db.execute("PRAGMA busy_timeout=10000")
     return db
 
 
@@ -45,6 +59,70 @@ def _db_key(path: Path) -> tuple[Path, int, int]:
         return (resolved, st.st_dev, st.st_ino)
     except OSError:
         return (resolved, 0, 0)
+
+
+def _pool_get(
+    raw_path: Path,
+) -> tuple[
+    sqlite3.Connection,
+    dict[tuple[int, int], tuple[sqlite3.Connection, Path]],
+    threading.Lock,
+    tuple[int, int],
+    Path,
+]:
+    """Look up or open the current thread's pooled connection, keyed by (st_dev, st_ino).
+    Fast path uses a single os.stat() (~2 us) without walking parent directories via Path.resolve()."""
+    conns, lock = _thread_pool()
+    try:
+        st = os.stat(raw_path)
+        ino_key = (st.st_dev, st.st_ino)
+    except OSError:
+        ino_key = (0, 0)
+    with lock:
+        if ino_key[1] != 0:
+            hit = conns.get(ino_key)
+            if hit is not None:
+                return hit[0], conns, lock, ino_key, hit[1]
+        resolved = raw_path.resolve()
+        db = _open_conn(resolved)
+        try:
+            st = os.stat(resolved)
+            ino_key = (st.st_dev, st.st_ino)
+        except OSError:
+            ino_key = (0, 0)
+        for stale_k in [ok for ok, (_, p) in conns.items() if p == resolved and ok != ino_key]:
+            stale_db, _ = conns.pop(stale_k)
+            try:
+                stale_db.close()
+            except sqlite3.Error:
+                pass
+        conns[ino_key] = (db, resolved)
+        return db, conns, lock, ino_key, resolved
+
+
+def connect(path: Path | None = None, *, pooled: bool = True) -> sqlite3.Connection:
+    """Thread-local pooled SQLite connection per (resolved path, dev, ino), shared by Store and Log."""
+    raw = Path(path) if path is not None else config.data_dir() / "tapedeck.db"
+    if not pooled:
+        return _open_conn(raw.resolve())
+    return _pool_get(raw)[0]
+
+
+def close_thread_conns() -> None:
+    """Run PRAGMA optimize and close every pooled SQLite connection owned by the current thread."""
+    conns, lock = _thread_pool()
+    with lock:
+        items = list(conns.values())
+        conns.clear()
+    for db, _ in items:
+        try:
+            db.execute("PRAGMA optimize")
+        except sqlite3.Error:
+            pass
+        try:
+            db.close()
+        except sqlite3.Error:
+            pass
 
 
 _STORE_INITED: set[tuple[Path, int, int]] = set()
@@ -72,7 +150,52 @@ def _label(want: dict, state: str = "miss") -> str:
 
 
 OWNER = "owner"
-ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+
+
+def _check_slot(slot) -> float:
+    if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
+        raise ValueError("slot must be a finite number >= 0")
+    return float(slot)
+
+
+def _row_artists(r) -> list[str]:
+    """Read artist list from an events row: prefers lossless artists_json, falls back to comma-split text."""
+    try:
+        raw_json = r["artists_json"]
+    except (IndexError, KeyError):
+        raw_json = None
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                return [str(a).strip() for a in parsed if isinstance(a, str) and a.strip()]
+        except ValueError:
+            pass
+    return [a.strip() for a in (r["artist"] or "").split(",") if a.strip()]
+
+
+def _merge_event_track(existing: dict | None, r) -> dict:
+    """Fold an events row into a Track dict without overwriting known fields with None/empty."""
+    vid = r["video_id"]
+    base = existing if existing else {
+        "video_id": vid, "title": None, "artists": [], "album": None,
+        "album_id": None, "artist_id": None, "cover": None, "duration": None,
+    }
+    for field in ("title", "album", "album_id", "artist_id", "cover"):
+        val = r[field]
+        if val:
+            base[field] = val
+    arts = _row_artists(r)
+    if arts:
+        base["artists"] = arts
+    try:
+        dur = r["duration"]
+    except (IndexError, KeyError):
+        dur = None
+    if dur:
+        base["duration"] = int(dur)
+    return base
 
 
 def _hash(token: str) -> str:
@@ -118,81 +241,203 @@ class Store:
     "owner" is the person behind the env owner token. Agent permissions and the account list are shared."""
 
     def __init__(self, path: Path | None = None, account: str = OWNER):
-        self._path = (path or config.data_dir() / "tapedeck.db").resolve()
-        self.db = connect(self._path)
+        raw = Path(path) if path is not None else config.data_dir() / "tapedeck.db"
         self.account = account
-        key = _db_key(self._path)
-        if key not in _STORE_INITED:
+        self._closed = False
+        self._custom_db: sqlite3.Connection | None = None
+        db, pool, lock, ino_key, resolved = _pool_get(raw)
+        self._path = resolved
+        self._last_db = db
+        self._last_pool = pool
+        self._last_lock = lock
+        self._last_key = ino_key
+        self._last_tid = threading.get_ident()
+        init_key = (resolved, ino_key[0], ino_key[1])
+        if init_key not in _STORE_INITED:
             with _STORE_LOCK:
-                key = _db_key(self._path)
-                if key not in _STORE_INITED:
-                    self.db.executescript("""
-                    CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,
-                                                       album_id TEXT, artist_id TEXT, cover TEXT, event TEXT,
-                                                       account TEXT NOT NULL DEFAULT 'owner');
-                    CREATE INDEX IF NOT EXISTS events_vid ON events(video_id);
-                    CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,
-                                                        ref TEXT, label TEXT, created REAL,
-                                                        account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key));
-                    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-                    CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL);
-                    CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,
-                                                       pw TEXT NOT NULL, created REAL);
-                    CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL);
-                    CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
-                                                               playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL,
-                                                               track TEXT NOT NULL, added REAL);
-                    CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id);
-                    CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,
-                                                          source TEXT, source_url TEXT, state TEXT NOT NULL DEFAULT 'ready',
-                                                          missed TEXT, created REAL, updated REAL);
-                    CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account);
-                    CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL);
-                    CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
-                                                        service TEXT NOT NULL, state TEXT NOT NULL, error TEXT,
-                                                        created REAL, updated REAL);
-                    CREATE TABLE IF NOT EXISTS import_items (import_id INTEGER NOT NULL, seq INTEGER NOT NULL,
-                                                             what TEXT NOT NULL, target TEXT, want TEXT NOT NULL,
-                                                             state TEXT NOT NULL DEFAULT 'pending', added INTEGER,
-                                                             PRIMARY KEY (import_id, seq));
-                    CREATE TABLE IF NOT EXISTS followed (account TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,
-                                                         artist_id TEXT, source TEXT, added REAL, PRIMARY KEY (account, key));
-                    CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,
-                                                      cover TEXT, ts REAL, PRIMARY KEY (account, artist_id));
-                    """)
+                init_key = _db_key(self._path)
+                if init_key not in _STORE_INITED:
+                    self.db.execute("PRAGMA journal_mode=WAL")
+                    self._init_schema()
                     self._migrate()
+                    self.db.execute("PRAGMA optimize")
                     _STORE_INITED.add(_db_key(self._path))
 
+    @contextlib.contextmanager
+    def _write_tx(self):
+        """Atomic BEGIN IMMEDIATE write transaction (or SAVEPOINT if already in a transaction)."""
+        db = self.db
+        if db.in_transaction:
+            sp = f"sp_{secrets.token_hex(4)}"
+            db.execute(f"SAVEPOINT {sp}")
+            try:
+                yield db
+            except BaseException:
+                db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                db.execute(f"RELEASE SAVEPOINT {sp}")
+                raise
+            else:
+                db.execute(f"RELEASE SAVEPOINT {sp}")
+            return
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        else:
+            if db.in_transaction:
+                db.commit()
+
+    def _init_schema(self) -> None:
+        stmts = (
+            (
+                "CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,"
+                " album_id TEXT, artist_id TEXT, cover TEXT, event TEXT, account TEXT NOT NULL DEFAULT 'owner',"
+                " duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT)"
+            ),
+            "CREATE INDEX IF NOT EXISTS events_vid ON events(video_id)",
+            (
+                "CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,"
+                " ref TEXT, label TEXT, created REAL, account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key))"
+            ),
+            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
+            "CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL)",
+            (
+                "CREATE TABLE IF NOT EXISTS logins (username TEXT PRIMARY KEY, account TEXT UNIQUE NOT NULL,"
+                " pw TEXT NOT NULL, created REAL)"
+            ),
+            "CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL)",
+            (
+                "CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,"
+                " playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL, track TEXT NOT NULL, added REAL)"
+            ),
+            "CREATE INDEX IF NOT EXISTS playlist_items_pid ON playlist_items(account, playlist_id)",
+            (
+                "CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,"
+                " source TEXT, source_url TEXT, state TEXT NOT NULL DEFAULT 'ready', missed TEXT, created REAL, updated REAL)"
+            ),
+            "CREATE INDEX IF NOT EXISTS playlists_account ON playlists(account)",
+            "CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL)",
+            (
+                "CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,"
+                " service TEXT NOT NULL, state TEXT NOT NULL, error TEXT, created REAL, updated REAL)"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS import_items (import_id INTEGER NOT NULL, seq INTEGER NOT NULL,"
+                " what TEXT NOT NULL, target TEXT, want TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', added INTEGER,"
+                " PRIMARY KEY (import_id, seq))"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS followed (account TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,"
+                " artist_id TEXT, source TEXT, added REAL, PRIMARY KEY (account, key))"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,"
+                " cover TEXT, ts REAL, PRIMARY KEY (account, artist_id))"
+            ),
+        )
+        with self._write_tx() as db:
+            for sql in stmts:
+                db.execute(sql)
+
+    @property
+    def db(self) -> sqlite3.Connection:
+        if self._custom_db is not None:
+            return self._custom_db
+        if self._closed:
+            return self._last_db
+        tid = threading.get_ident()
+        if tid == self._last_tid and self._last_pool is not None:
+            hit = self._last_pool.get(self._last_key)
+            if hit is not None and hit[0] is self._last_db:
+                return self._last_db
+        db, pool, lock, ino_key, resolved = _pool_get(self._path)
+        self._path = resolved
+        self._last_db = db
+        self._last_pool = pool
+        self._last_lock = lock
+        self._last_key = ino_key
+        self._last_tid = tid
+        return db
+
+    @db.setter
+    def db(self, value: sqlite3.Connection) -> None:
+        self._custom_db = value
+
     def close(self) -> None:
-        self.db.close()
+        self._closed = True
+        if self._custom_db is not None:
+            self._custom_db.close()
+            return
+        db, pool, lock, key = self._last_db, self._last_pool, self._last_lock, self._last_key
+        if pool is not None and lock is not None:
+            with lock:
+                hit = pool.get(key)
+                if hit is not None and hit[0] is db:
+                    pool.pop(key, None)
+        if db is not None:
+            db.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def _migrate(self) -> None:
-        """0.2.0 databases had no accounts: their events and rules become the owner's."""
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
-        if "account" not in cols:
-            self.db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
-        if "duration" not in cols:  # song length in seconds, for the recap's minutes; older events stay NULL
-            self.db.execute("ALTER TABLE events ADD COLUMN duration REAL")
-        if "imported" not in cols:  # a like brought over from another service: taste, but not listening history
-            self.db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(private)")}
-        if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
-            # one transaction: a crash midway leaves the old table intact, and a stray private_new is cleared
-            self.db.executescript("""
-                BEGIN IMMEDIATE;
-                DROP TABLE IF EXISTS private_new;
-                CREATE TABLE private_new (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, ref TEXT,
-                                          label TEXT, created REAL, account TEXT NOT NULL DEFAULT 'owner',
-                                          UNIQUE(account, kind, key));
-                INSERT INTO private_new (id, kind, key, ref, label, created, account)
-                    SELECT id, kind, key, ref, label, created, 'owner' FROM private;
-                DROP TABLE private;
-                ALTER TABLE private_new RENAME TO private;
-                COMMIT;
-            """)
-        self.db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
-        self.db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
-        self.db.commit()
+        """0.2.0 databases had no accounts: their events and rules become the owner's.
+        Serialized inside BEGIN IMMEDIATE so multiple processes opening the DB never collide."""
+        with self._write_tx() as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "events" in tables:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(events)")}
+                if "account" not in cols:
+                    db.execute("ALTER TABLE events ADD COLUMN account TEXT NOT NULL DEFAULT 'owner'")
+                if "duration" not in cols:  # song length in seconds, for the recap's minutes; older events stay NULL
+                    db.execute("ALTER TABLE events ADD COLUMN duration REAL")
+                if "imported" not in cols:  # a like brought over from another service: taste, but not listening history
+                    db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
+                if "artists_json" not in cols:  # preserves exact artist list (e.g. "Tyler, The Creator")
+                    db.execute("ALTER TABLE events ADD COLUMN artists_json TEXT")
+                db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
+                db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
+                db.execute("CREATE INDEX IF NOT EXISTS events_account_vid_event ON events(account, video_id, event)")
+            if "private" in tables:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(private)")}
+                if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
+                    db.execute("DROP TABLE IF EXISTS private_new")
+                    db.execute(
+                        "CREATE TABLE private_new (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, ref TEXT,"
+                        " label TEXT, created REAL, account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key))"
+                    )
+                    db.execute(
+                        "INSERT INTO private_new (id, kind, key, ref, label, created, account)"
+                        " SELECT id, kind, key, ref, label, created, 'owner' FROM private"
+                    )
+                    db.execute("DROP TABLE private")
+                    db.execute("ALTER TABLE private_new RENAME TO private")
+            if "playlist_items" in tables:
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS playlist_items_order"
+                    " ON playlist_items(account, playlist_id, slot, id)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS playlist_items_vid"
+                    " ON playlist_items(account, playlist_id, video_id)"
+                )
+            if "sessions" in tables:
+                db.execute("CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account)")
+            if "imports" in tables:
+                db.execute("CREATE INDEX IF NOT EXISTS imports_account_state ON imports(account, state, id)")
+            if "import_items" in tables:
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS import_items_pending ON import_items(import_id, state, seq)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS import_items_target ON import_items(import_id, target, state, seq)"
+                )
 
     # ---- accounts ---------------------------------------------------------------------------
     def add_account(self, name: str) -> str:
@@ -201,11 +446,15 @@ class Store:
             raise ValueError("account names are 1-32 lowercase letters, digits, - or _")
         if name in (OWNER, "agent"):
             raise ValueError(f'"{name}" is reserved (the env tokens use it)')
-        if self.db.execute("SELECT 1 FROM accounts WHERE name=?", (name,)).fetchone():
-            raise ValueError(f"account {name!r} already exists")
         token = secrets.token_urlsafe(24)
-        self.db.execute("INSERT INTO accounts VALUES (?,?,?)", (name, _hash(token), time.time()))
-        self.db.commit()
+        token_hash = _hash(token)
+        with self._write_tx() as db:
+            if db.execute("SELECT 1 FROM accounts WHERE name=?", (name,)).fetchone():
+                raise ValueError(f"account {name!r} already exists")
+            try:
+                db.execute("INSERT INTO accounts VALUES (?,?,?)", (name, token_hash, time.time()))
+            except sqlite3.IntegrityError as e:
+                raise ValueError(f"account {name!r} already exists") from e
         return token
 
     def account_for_token(self, token: str) -> str | None:
@@ -215,10 +464,11 @@ class Store:
         # No cache: `tapedeck account remove/password` changes logins from another process, and the indexed lookup
         # costs ~26 us (a cache saved ~5 us, measured 2026-12-08).
         h = _hash(token)
-        row = self.db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone()
+        db = self.db
+        row = db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone()
         name = row[0] if row else None
         if not name:
-            row = self.db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
+            row = db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
             name = row[0] if row else None
         return name
 
@@ -228,11 +478,15 @@ class Store:
 
     def remove_account(self, name: str) -> bool:
         """Revokes the token, the login and every signed-in device. Their listening history stays."""
-        cur = self.db.execute("DELETE FROM accounts WHERE name=?", (name,))
-        self.db.execute("DELETE FROM logins WHERE account=?", (name,))
-        self.db.execute("DELETE FROM sessions WHERE account=?", (name,))
-        self.db.commit()
-        return cur.rowcount > 0
+        if name == OWNER:
+            return False
+        with self._write_tx() as db:
+            cur = db.execute("DELETE FROM accounts WHERE name=?", (name,))
+            if cur.rowcount == 0:
+                return False
+            db.execute("DELETE FROM logins WHERE account=?", (name,))
+            db.execute("DELETE FROM sessions WHERE account=?", (name,))
+            return True
 
     # ---- username + password sign-in (like Sonarr/Radarr) -----------------------------------
     def set_login(self, account: str, username: str, password: str) -> None:
@@ -245,13 +499,20 @@ class Store:
             raise ValueError("usernames are 1-32 lowercase letters, digits, - or _")
         if not isinstance(password, str) or len(password) < PASSWORD_MIN:
             raise ValueError(f"passwords need at least {PASSWORD_MIN} characters")
-        taken = self.db.execute("SELECT account FROM logins WHERE username=?", (username,)).fetchone()
-        if taken and taken[0] != account:
-            raise ValueError(f"username {username!r} is taken")
-        with self.db:
-            self.db.execute("DELETE FROM logins WHERE account=?", (account,))
-            self.db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, account, hash_password(password), time.time()))
-            self.db.execute("DELETE FROM sessions WHERE account=?", (account,))
+        # Compute scrypt BEFORE acquiring the SQLite write lock so concurrent writers are never stalled.
+        pw_hash = hash_password(password)
+        with self._write_tx() as db:
+            if account != OWNER and not db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone():
+                raise LookupError(f"no account {account!r}")
+            taken = db.execute("SELECT account FROM logins WHERE username=?", (username,)).fetchone()
+            if taken and taken[0] != account:
+                raise ValueError(f"username {username!r} is taken")
+            db.execute("DELETE FROM logins WHERE account=?", (account,))
+            try:
+                db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, account, pw_hash, time.time()))
+            except sqlite3.IntegrityError as e:
+                raise ValueError(f"username {username!r} is taken") from e
+            db.execute("DELETE FROM sessions WHERE account=?", (account,))
 
     def has_username(self, username: str) -> bool:
         return self.db.execute("SELECT 1 FROM logins WHERE username=?",
@@ -288,23 +549,47 @@ class Store:
         return [{"id": r["id"], "slot": r["slot"], "added": r["added"], "track": json.loads(r["track"])} for r in rows]
 
     def add_playlist_item(self, playlist_id: str, track: dict, slot: float) -> int:
-        cur = self.db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
-                              " VALUES (?,?,?,?,?,?)",
-                              (self.account, playlist_id, float(slot), track["video_id"], json.dumps(track), time.time()))
-        self.db.commit()
-        return cur.lastrowid
+        slot_f = _check_slot(slot)
+        now = time.time()
+        with self._write_tx() as db:
+            if playlist_id.startswith("td-") and not db.execute(
+                "SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, playlist_id)
+            ).fetchone():
+                raise LookupError("no such playlist")
+            cur = db.execute(
+                "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
+                " VALUES (?,?,?,?,?,?)",
+                (self.account, playlist_id, slot_f, track["video_id"], json.dumps(track), now),
+            )
+            db.execute("UPDATE playlists SET updated=? WHERE account=? AND id=?", (now, self.account, playlist_id))
+            return cur.lastrowid
 
     def remove_playlist_item(self, playlist_id: str, item_id: int) -> bool:
-        cur = self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=? AND id=?",
-                              (self.account, playlist_id, item_id))
-        self.db.commit()
-        return cur.rowcount > 0
+        with self._write_tx() as db:
+            cur = db.execute(
+                "DELETE FROM playlist_items WHERE account=? AND playlist_id=? AND id=?",
+                (self.account, playlist_id, item_id),
+            )
+            if cur.rowcount > 0:
+                db.execute(
+                    "UPDATE playlists SET updated=? WHERE account=? AND id=?",
+                    (time.time(), self.account, playlist_id),
+                )
+            return cur.rowcount > 0
 
     def move_playlist_item(self, playlist_id: str, item_id: int, slot: float) -> bool:
-        cur = self.db.execute("UPDATE playlist_items SET slot=? WHERE account=? AND playlist_id=? AND id=?",
-                              (float(slot), self.account, playlist_id, item_id))
-        self.db.commit()
-        return cur.rowcount > 0
+        slot_f = _check_slot(slot)
+        with self._write_tx() as db:
+            cur = db.execute(
+                "UPDATE playlist_items SET slot=? WHERE account=? AND playlist_id=? AND id=?",
+                (slot_f, self.account, playlist_id, item_id),
+            )
+            if cur.rowcount > 0:
+                db.execute(
+                    "UPDATE playlists SET updated=? WHERE account=? AND id=?",
+                    (time.time(), self.account, playlist_id),
+                )
+            return cur.rowcount > 0
 
     def drop_playlist(self, playlist_id: str) -> int:
         cur = self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, playlist_id))
@@ -349,10 +634,10 @@ class Store:
         self.db.commit()
 
     def delete_playlist(self, pid: str) -> bool:
-        with self.db:  # the playlist and its songs go together, or not at all
-            cur = self.db.execute("DELETE FROM playlists WHERE account=? AND id=?", (self.account, pid))
+        with self._write_tx() as db:  # the playlist and its songs go together, or not at all
+            cur = db.execute("DELETE FROM playlists WHERE account=? AND id=?", (self.account, pid))
             if cur.rowcount:
-                self.db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, pid))
+                db.execute("DELETE FROM playlist_items WHERE account=? AND playlist_id=?", (self.account, pid))
         return cur.rowcount > 0
 
     def fail_importing_playlists(self) -> int:
@@ -369,16 +654,16 @@ class Store:
     def add_playlist_items(self, pid: str, tracks: list[dict]) -> int:
         """Append songs in order after the last one already there. Raises LookupError when this account has no
         playlist `pid` (deleted while an import was still filling it)."""
-        with self.db:
-            if not self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone():
+        with self._write_tx() as db:
+            if not db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone():
                 raise LookupError("no such playlist")
-            top =self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
-                                  (self.account, pid)).fetchone()[0]
+            top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                             (self.account, pid)).fetchone()[0]
             now = time.time()
-            self.db.executemany(
+            db.executemany(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added) VALUES (?,?,?,?,?,?)",
                 [(self.account, pid, top + n, t["video_id"], json.dumps(t), now) for n, t in enumerate(tracks, 1)])
-            self.db.execute("UPDATE playlists SET updated=? WHERE account=? AND id=?", (now, self.account, pid))
+            db.execute("UPDATE playlists SET updated=? WHERE account=? AND id=?", (now, self.account, pid))
         return len(tracks)
 
     # ---- bringing a whole library over from another service (exports.py, bulk.py) -------------
@@ -389,31 +674,28 @@ class Store:
         """playlists: (source key, name, songs). A playlist imported before from the same service and key is reused,
         so importing the same export again only adds what is new."""
         now = time.time()
-        if self.db.in_transaction:
-            self.db.commit()
-        self.db.execute("BEGIN IMMEDIATE")  # the running-import check and the insert can't interleave with another
-        with self.db:
-            if self.db.execute("SELECT 1 FROM imports WHERE account=? AND state='matching'", (self.account,)).fetchone():
+        with self._write_tx() as db:  # the running-import check and the insert can't interleave with another
+            if db.execute("SELECT 1 FROM imports WHERE account=? AND state='matching'", (self.account,)).fetchone():
                 raise ImportRunning("An import is already running. Wait for it to finish, then try again.")
-            cur = self.db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
-                                  (self.account, service, "matching", now, now))
+            cur = db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
+                             (self.account, service, "matching", now, now))
             iid = cur.lastrowid
             # Only the latest import's work list is kept (its summary is what the page shows); older finished ones
             # go, so importing again and again doesn't grow the database without end.
-            self.db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=? AND"
-                            " id<? AND state!='matching')", (self.account, iid))
+            db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=? AND"
+                       " id<? AND state!='matching')", (self.account, iid))
             rows, seq = [], 0
             for key_, name, songs in playlists:
                 url = f"export:{service}:{key_}"
-                found = self.db.execute("SELECT id FROM playlists WHERE account=? AND source_url=?",
-                                        (self.account, url)).fetchone()
+                found = db.execute("SELECT id FROM playlists WHERE account=? AND source_url=?",
+                                   (self.account, url)).fetchone()
                 if found:
                     pid = found[0]
-                    self.db.execute("UPDATE playlists SET state='importing', updated=? WHERE id=?", (now, pid))
+                    db.execute("UPDATE playlists SET state='importing', updated=? WHERE id=?", (now, pid))
                 else:
                     pid = "td-" + secrets.token_hex(6)
-                    self.db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
-                                    " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, service, url, "importing", now, now))
+                    db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
+                               " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, service, url, "importing", now, now))
                 for t in songs:
                     seq += 1
                     rows.append((iid, seq, "song", pid, json.dumps(t)))
@@ -421,7 +703,7 @@ class Store:
                 for t in items:
                     seq += 1
                     rows.append((iid, seq, what, None, json.dumps(t)))
-            self.db.executemany("INSERT INTO import_items (import_id, seq, what, target, want) VALUES (?,?,?,?,?)", rows)
+            db.executemany("INSERT INTO import_items (import_id, seq, what, target, want) VALUES (?,?,?,?,?)", rows)
         return iid
 
     def importing(self) -> int | None:
@@ -432,7 +714,7 @@ class Store:
     @staticmethod
     def unfinished_imports(path: Path | None = None) -> list[tuple[int, str]]:
         """(import id, account) of every import a stopped server left half done."""
-        db = connect(path)
+        db = connect(path, pooled=False)
         try:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='imports'").fetchone():
                 return []
@@ -449,56 +731,67 @@ class Store:
         """Write each matched item where it belongs and mark it settled, all in one transaction. Nothing is added
         twice: a song already in that playlist, a song you already have an opinion on, an artist already followed."""
         now = time.time()
-        with self.db:
+        with self._write_tx() as db:
             for item, hit in done:
                 added = 0
                 if hit and item["what"] == "song":
                     pid = item["target"]
                     # a playlist deleted while its import runs gets no more songs (they'd be rows nothing shows)
-                    if self.db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
-                            and not self.db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
-                                                    " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
-                        top = self.db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
-                                              " playlist_id=?", (self.account, pid)).fetchone()[0]
-                        self.db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
-                                        " VALUES (?,?,?,?,?,?)",
-                                        (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
+                    if db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
+                            and not db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
+                                               " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
+                        top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
+                                         " playlist_id=?", (self.account, pid)).fetchone()[0]
+                        db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
+                                   " VALUES (?,?,?,?,?,?)",
+                                   (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
                         added = 1
                 elif hit and item["what"] == "like":
-                    if not self.db.execute("SELECT 1 FROM events WHERE account=? AND video_id=? AND event IN"
-                                           " ('like','unlike','dislike')", (self.account, hit["video_id"])).fetchone():
-                        arts = hit.get("artists") or []
-                        self.db.execute(
+                    if not db.execute("SELECT 1 FROM events WHERE account=? AND video_id=? AND event IN"
+                                      " ('like','unlike','dislike')", (self.account, hit["video_id"])).fetchone():
+                        arts = [str(a).strip() for a in (hit.get("artists") or []) if isinstance(a, str) and a.strip()]
+                        db.execute(
                             "INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event,"
-                            " account, imported) VALUES (?,?,?,?,?,?,?,?,?,?,1)",
+                            " account, imported, artists_json) VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
                             (now, hit["video_id"], hit.get("title"), ", ".join(arts), hit.get("album"), hit.get("album_id"),
-                             hit.get("artist_id"), hit.get("cover"), "like", self.account))
+                             hit.get("artist_id"), hit.get("cover"), "like", self.account,
+                             json.dumps(arts) if arts else None))
                         added = 1
                 elif hit and item["what"] == "artist":
-                    cur = self.db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
-                                          " VALUES (?,?,?,?,?,?)", (self.account, artist_key(hit["name"]), hit["name"],
-                                                                    hit.get("artist_id"), "import", now))
+                    cur = db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
+                                     " VALUES (?,?,?,?,?,?)", (self.account, artist_key(hit["name"]), hit["name"],
+                                                               hit.get("artist_id"), "import", now))
                     added = cur.rowcount
                 state = "hit" if hit else "unchecked" if item.get("unchecked") else "miss"
-                self.db.execute("UPDATE import_items SET state=?, added=? WHERE import_id=? AND seq=?",
-                                (state, added, iid, item["seq"]))
-            self.db.execute("UPDATE imports SET updated=? WHERE id=?", (now, iid))
+                db.execute("UPDATE import_items SET state=?, added=? WHERE import_id=? AND seq=?",
+                           (state, added, iid, item["seq"]))
+            db.execute("UPDATE imports SET updated=? WHERE id=?", (now, iid))
 
     def finish_import(self, iid: int, state: str = "done", error: str | None = None) -> None:
         """Close the import and its playlists: each lists the songs it couldn't match."""
         now = time.time()
-        with self.db:
-            for (pid,) in self.db.execute("SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'",
-                                          (iid,)).fetchall():
-                missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+        with self._write_tx() as db:
+            imp = db.execute("SELECT service FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone()
+            for (pid,) in db.execute(
+                "SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'", (iid,)
+            ).fetchall():
+                missed = [_label(json.loads(r[0]), r[1]) for r in db.execute(
                     "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
                     " ORDER BY seq", (iid, pid))]
-                unsettled = self.db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
-                                            " state='pending'", (iid, pid)).fetchone()
-                self.db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
-                                ("failed" if unsettled else "ready", json.dumps(missed) if missed else None, now,
-                                 self.account, pid))
-            self.db.execute("UPDATE imports SET state=?, error=?, updated=? WHERE id=?", (state, error, now, iid))
+                unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
+                                       " state='pending'", (iid, pid)).fetchone()
+                pl_state = "failed" if (unsettled or state == "failed") else "ready"
+                db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
+                           (pl_state, json.dumps(missed) if missed else None, now, self.account, pid))
+            if imp:
+                empty_state = "failed" if state == "failed" else "ready"
+                db.execute(
+                    "UPDATE playlists SET state=?, updated=? WHERE account=? AND state='importing'"
+                    " AND source_url LIKE ? AND id NOT IN"
+                    " (SELECT target FROM import_items WHERE import_id=? AND what='song' AND target IS NOT NULL)",
+                    (empty_state, now, self.account, f"export:{imp['service']}:%", iid),
+                )
+            db.execute("UPDATE imports SET state=?, error=?, updated=? WHERE id=?", (state, error, now, iid))
 
     def import_summary(self, iid: int | None = None, misses: int = 2000) -> dict | None:
         """The latest import (or this one): where it is, counts per kind, and the songs and artists it missed."""
@@ -538,22 +831,28 @@ class Store:
             raise ValueError(f"event must be one of {', '.join(EVENTS)}")
         if not track.get("video_id"):
             raise ValueError("event needs a video_id")
-        arts = track.get("artists") or []
-        artist = ", ".join(arts) if isinstance(arts, list) else str(arts)
+        raw_arts = track.get("artists")
+        if isinstance(raw_arts, list):
+            clean_arts = [str(a).strip() for a in raw_arts if isinstance(a, str) and a.strip()]
+            artist = ", ".join(clean_arts)
+            artists_json = json.dumps(clean_arts) if clean_arts else None
+        else:
+            artist = str(raw_arts) if raw_arts else ""
+            artists_json = None
         duration = track.get("duration")
         ok = isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration < 86400
         duration = float(duration) if ok else None  # a JSON true is not a length
         self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
-                        " duration) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        " duration, artists_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),
                          track.get("album"), track.get("album_id"), track.get("artist_id"), track.get("cover"), event,
-                         self.account, duration))
+                         self.account, duration, artists_json))
         self.db.commit()
 
     def history(self, n: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
-            " WHERE account=? AND NOT imported ORDER BY ts DESC LIMIT ?", (self.account, n))]
+            " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
 
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 
@@ -568,8 +867,11 @@ class Store:
         return cur.rowcount
 
     def recently_played(self, n: int = 50) -> set[str]:
+        if n <= 0:
+            return set()
         return {r[0] for r in self.db.execute(
-            "SELECT video_id FROM events WHERE account=? AND event IN ('play','finish') ORDER BY ts DESC LIMIT ?",
+            "SELECT video_id FROM events WHERE account=? AND event IN ('play','finish')"
+            " GROUP BY video_id ORDER BY MAX(ts) DESC LIMIT ?",
             (self.account, n))}
 
     def count_events(self, events: tuple[str, ...] | None = None) -> int:
@@ -581,15 +883,69 @@ class Store:
 
     def _latest(self, events: tuple[str, ...]) -> dict[str, tuple[str, float]]:
         """video_id -> (latest event among `events`, its time). The latest opinion wins."""
-        out: dict[str, tuple[str, float]] = {}
+        best: dict[str, tuple[float, int, str]] = {}
         marks = ",".join("?" * len(events))
-        for r in self.db.execute(f"SELECT video_id, event, ts FROM events WHERE account=? AND event IN ({marks}) ORDER BY ts",
-                                 (self.account, *events)):
-            out[r["video_id"]] = (r["event"], r["ts"])
-        return out
+        # Omit SQL ORDER BY so SQLite always uses events_account_event (no full account scan or temp B-tree).
+        for r in self.db.execute(
+            f"SELECT video_id, event, ts, rowid FROM events WHERE account=? AND event IN ({marks})",
+            (self.account, *events),
+        ):
+            vid = r["video_id"]
+            pos = (r["ts"], r["rowid"])
+            prev = best.get(vid)
+            if prev is None or pos > (prev[0], prev[1]):
+                best[vid] = (r["ts"], r["rowid"], r["event"])
+        return {vid: (ev, ts) for vid, (ts, _, ev) in best.items()}
 
     def liked(self) -> set[str]:
         return {v for v, (e, _) in self._latest(("like", "unlike", "dislike")).items() if e == "like"}
+
+    def liked_tracks(self) -> list[dict]:
+        """Liked songs with merged non-null metadata across their events, without full decayed track_scores()."""
+        latest = self._latest(("like", "unlike", "dislike"))
+        liked = sorted(((v, ts) for v, (ev, ts) in latest.items() if ev == "like"), key=lambda x: -x[1])
+        if not liked:
+            return []
+        ids = [v for v, _ in liked]
+        merged: dict[str, dict] = {}
+        db = self.db
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows = db.execute(
+                "SELECT video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
+                f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))})"
+                " ORDER BY ts, rowid",
+                (self.account, *chunk),
+            )
+            for r in rows:
+                vid = r["video_id"]
+                merged[vid] = _merge_event_track(merged.get(vid), r)
+        return [merged[v] for v in ids if v in merged]
+
+    def history_summary(self, keep: set[str] | None = None) -> dict:
+        """Per song: last play time and local play hours; per artist: play/finish/skip counts (for genius.py)."""
+        last: dict[str, float] = {}
+        hours: dict[str, collections.Counter] = {}
+        artists: dict[str, collections.Counter] = {}
+        if keep is not None and not keep:
+            return {"last": last, "hours": hours, "artists": artists}
+        for r in self.db.execute(
+            "SELECT video_id, artist, artists_json, artist_id, event, ts FROM events"
+            " WHERE account=? AND event IN ('play','finish','skip')",
+            (self.account,),
+        ):
+            v = r["video_id"]
+            if keep is not None and v not in keep:
+                continue
+            ev = r["event"]
+            if ev in ("play", "finish"):
+                last[v] = max(last.get(v, 0.0), r["ts"])
+                hours.setdefault(v, collections.Counter())[time.localtime(r["ts"]).tm_hour] += 1
+            arts = _row_artists(r)
+            lead = norm(arts[0]) if arts else ""
+            for k in {r["artist_id"], lead} - {None, ""}:
+                artists.setdefault(k, collections.Counter())[ev] += 1
+        return {"last": last, "hours": hours, "artists": artists}
 
     # Spotify/SoundCloud song -> its YouTube Music audio track. Shared by every account (it's catalog, not history).
     # A miss is cached too (track NULL), so a song YouTube Music doesn't have isn't searched for on every autoplay.
@@ -607,6 +963,13 @@ class Store:
                         (k, json.dumps(track) if track else None, now or time.time()))
         self.db.commit()
 
+    def prune_xmatch(self, now: float | None = None) -> int:
+        """Delete expired xmatch cache rows older than XMATCH_TTL."""
+        cutoff = (now if now is not None else time.time()) - self.XMATCH_TTL
+        with self._write_tx() as db:
+            cur = db.execute("DELETE FROM xmatch WHERE ts < ?", (cutoff,))
+            return cur.rowcount
+
     def titles(self, ids) -> list[dict]:
         """Title and artists last recorded for these songs (any event), to recognise other uploads of them."""
         ids = [v for v in ids if v]
@@ -614,10 +977,14 @@ class Store:
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             rows = self.db.execute(
-                f"SELECT video_id, title, artist FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))})"
-                " AND title IS NOT NULL GROUP BY video_id", (self.account, *chunk))
-            out += [{"video_id": r["video_id"], "title": r["title"], "artists": (r["artist"] or "").split(", ")}
-                    for r in rows]
+                "SELECT video_id, title, artist, artists_json FROM ("
+                " SELECT video_id, title, artist, artists_json,"
+                " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
+                f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))}) AND title IS NOT NULL"
+                ") WHERE rn = 1",
+                (self.account, *chunk),
+            )
+            out += [{"video_id": r["video_id"], "title": r["title"], "artists": _row_artists(r)} for r in rows]
         return out
 
     def disliked(self) -> set[str]:
@@ -634,17 +1001,14 @@ class Store:
         now = now or time.time()
         out: dict[str, dict] = {}
         verdict: dict[str, str] = {}
-        for r in self.db.execute("SELECT * FROM events WHERE account=? ORDER BY ts", (self.account,)):
+        for r in self.db.execute("SELECT * FROM events WHERE account=? ORDER BY ts, rowid", (self.account,)):
             ev = r["event"]
             vid = r["video_id"]
             if ev in ("like", "unlike", "dislike"):
                 verdict[vid] = ev
             w = WEIGHT.get(ev)
             entry = out.setdefault(vid, {"score": 0.0, "track": {}})
-            entry["track"] = {"video_id": vid, "title": r["title"],
-                              "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
-                              "album": r["album"], "album_id": r["album_id"], "artist_id": r["artist_id"],
-                              "cover": r["cover"]}
+            entry["track"] = _merge_event_track(entry["track"], r)
             if w is not None:
                 age_days = max(0.0, (now - r["ts"]) / 86400)
                 entry["score"] += w * math.pow(0.5, age_days / HALF_LIFE_DAYS)
@@ -687,12 +1051,14 @@ class Store:
     def set_picks(self, artists: list[dict]) -> int:
         """Replace this account's picks, in the order given."""
         now = time.time()
-        with self.db:
-            self.db.execute("DELETE FROM picks WHERE account=?", (self.account,))
-            self.db.executemany("INSERT OR IGNORE INTO picks (account, artist_id, name, cover, ts) VALUES (?,?,?,?,?)",
-                                [(self.account, a["artist_id"], a["name"], a.get("cover"), now + n / 1000)
-                                 for n, a in enumerate(artists)])
-        return len(artists)
+        with self._write_tx() as db:
+            db.execute("DELETE FROM picks WHERE account=?", (self.account,))
+            db.executemany(
+                "INSERT OR IGNORE INTO picks (account, artist_id, name, cover, ts) VALUES (?,?,?,?,?)",
+                [(self.account, a["artist_id"], a["name"], a.get("cover"), now + n / 1000)
+                 for n, a in enumerate(artists)],
+            )
+            return db.execute("SELECT COUNT(*) FROM picks WHERE account=?", (self.account,)).fetchone()[0]
 
     def picks(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT artist_id, name, cover FROM picks WHERE account=? ORDER BY ts",
@@ -711,7 +1077,7 @@ class Store:
         song's length (10 minutes when unknown) and at most 30 minutes."""
         now = now or time.time()
         rows = self.db.execute("SELECT ts, event, duration FROM events WHERE account=? AND ts>=? AND ts<=?"
-                               " AND event IN ('play','finish','skip') ORDER BY ts",
+                               " AND event IN ('play','finish','skip') ORDER BY ts, rowid",
                                (self.account, now - 7 * 86400, now)).fetchall()
         seconds, plays = 0.0, 0
         for i, r in enumerate(rows):
@@ -720,9 +1086,15 @@ class Store:
             plays += 1
             end = rows[i + 1]["ts"] if i + 1 < len(rows) else now
             seconds += max(0.0, min(end - r["ts"], r["duration"] or self.UNKNOWN_LENGTH, self.LONGEST_PLAY))
-        days = {datetime.date.fromtimestamp(r[0]).toordinal() for r in self.db.execute(
-            "SELECT ts FROM events WHERE account=? AND ts<=? AND ts>=? AND event IN ('play','finish')",
-            (self.account, now, now - self.STREAK_DAYS_MAX * 86400))}
+        days = {
+            datetime.date.fromisoformat(r[0]).toordinal()
+            for r in self.db.execute(
+                "SELECT DISTINCT date(ts, 'unixepoch', 'localtime') FROM events"
+                " WHERE account=? AND ts<=? AND ts>=? AND event IN ('play','finish')",
+                (self.account, now, now - self.STREAK_DAYS_MAX * 86400),
+            )
+            if r[0]
+        }
         day = datetime.date.fromtimestamp(now).toordinal()
         if day not in days:  # nothing yet today: yesterday's run still counts until the day ends
             day -= 1
@@ -733,14 +1105,17 @@ class Store:
         return {"minutes_week": round(seconds / 60), "streak_days": streak, "plays_week": plays}
 
     def _plays_since(self, since: float):
-        return self.db.execute("SELECT ts, video_id, title, artist, album, album_id, artist_id, cover, duration FROM events"
-                               " WHERE account=? AND event='play' AND ts>=? ORDER BY ts", (self.account, since))
+        return self.db.execute(
+            "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM events"
+            " WHERE account=? AND event='play' AND ts>=? ORDER BY ts, rowid",
+            (self.account, since),
+        )
 
     def top_artists_since(self, since: float, n: int = 5) -> list[dict]:
         """Lead artists by plays since `since`; a tie goes to the one played last."""
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
-            name = (r["artist"] or "").split(", ")[0].strip()
+            name = (r["artist"] or "").split(",")[0].strip()
             if not name:
                 continue
             a = out.setdefault(artist_key(name), {"name": name, "artist_id": None, "cover": None, "plays": 0, "last": 0.0})
@@ -755,33 +1130,58 @@ class Store:
         """Songs by plays since `since`; a tie goes to the one played last."""
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
-            s = out.setdefault(r["video_id"], {"plays": 0})
-            s.update(_event_track(r), last=r["ts"])
-            s["plays"] += 1
+            vid = r["video_id"]
+            entry = out.get(vid)
+            if entry is None:
+                entry = {**_merge_event_track(None, r), "plays": 0, "last": 0.0}
+                out[vid] = entry
+            else:
+                _merge_event_track(entry, r)
+            entry["last"] = r["ts"]
+            entry["plays"] += 1
         top = sorted(out.values(), key=lambda s: (-s["plays"], -s["last"]))[:n]
         return [{k: v for k, v in s.items() if k != "last"} for s in top]
 
     def recent_songs(self, n: int = 5) -> list[dict]:
         """The last `n` different songs played, newest first, with when."""
         rows = self.db.execute(
-            "SELECT e.ts, e.video_id, e.title, e.artist, e.album, e.album_id, e.artist_id, e.cover, e.duration"
-            " FROM events e JOIN (SELECT video_id, MAX(ts) AS last FROM events WHERE account=? AND event='play'"
-            " AND ts>=? GROUP BY video_id) l ON e.video_id=l.video_id AND e.ts=l.last"
-            " WHERE e.account=? AND e.event='play' ORDER BY e.ts DESC LIMIT ?",
-            (self.account, time.time() - self.RECENT_DAYS * 86400, self.account, n))
+            "SELECT MAX(ts) AS ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
+            " FROM events WHERE account=? AND event='play' AND ts>=?"
+            " GROUP BY video_id ORDER BY ts DESC, MAX(rowid) DESC LIMIT ?",
+            (self.account, time.time() - self.RECENT_DAYS * 86400, n),
+        )
         return [{**_event_track(r), "ts": r["ts"]} for r in rows]
+
+    def playlist_covers_many(self, playlist_ids: list[str], limit: int = 4) -> dict[str, list[str]]:
+        """Up to `limit` distinct cover URLs per playlist, in slot order, in one SQLite query."""
+        pids = list(dict.fromkeys(playlist_ids))
+        out: dict[str, list[str]] = {pid: [] for pid in pids}
+        if not pids or limit <= 0:
+            return out
+        db = self.db
+        for i in range(0, len(pids), 500):
+            chunk = pids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = db.execute(
+                "SELECT playlist_id, json_extract(track, '$.cover') AS cover FROM ("
+                " SELECT playlist_id, track,"
+                " ROW_NUMBER() OVER (PARTITION BY playlist_id ORDER BY slot, id) AS rn"
+                f" FROM playlist_items WHERE account=? AND playlist_id IN ({marks})"
+                ") WHERE rn <= 50 ORDER BY playlist_id, rn",
+                (self.account, *chunk),
+            )
+            for r in rows:
+                covers = out[r["playlist_id"]]
+                if len(covers) >= limit:
+                    continue
+                c = r["cover"]
+                if isinstance(c, str) and c and c not in covers:
+                    covers.append(c)
+        return out
 
     def playlist_covers(self, pid: str, n: int = 4) -> list[str]:
         """The first `n` different covers in a playlist, in order (the Profile page's mosaic)."""
-        out: list[str] = []
-        for r in self.db.execute("SELECT track FROM playlist_items WHERE account=? AND playlist_id=? ORDER BY slot, id"
-                                 " LIMIT 50", (self.account, pid)):
-            c = json.loads(r[0]).get("cover")
-            if c and c not in out:
-                out.append(c)
-                if len(out) >= n:
-                    break
-        return out
+        return self.playlist_covers_many([pid], limit=n)[pid]
 
     def session_count(self) -> int:
         """Devices signed in with this account's username and password."""
@@ -798,27 +1198,25 @@ class Store:
 
     # ---- agent permissions -------------------------------------------------------------------
     def permissions(self) -> dict:
-        import json
-
         from .privacy import PERMISSIONS
         row = self.db.execute("SELECT value FROM settings WHERE key='agent_permissions'").fetchone()
         saved = json.loads(row[0]) if row else {}
         return {k: saved.get(k, v) for k, v in PERMISSIONS.items()}
 
     def set_permissions(self, changes: dict) -> dict:
-        import json
-
         from .privacy import PERMISSIONS
-        perms = self.permissions()
         for k, v in changes.items():
             if k not in PERMISSIONS:
                 raise ValueError(f"unknown permission {k!r}")
             ok = v in ("off", "own", "all") if k == "undo" else isinstance(v, bool)
             if not ok:
                 raise ValueError(f"bad value for {k}: {v!r}")
-            perms[k] = v
-        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('agent_permissions', ?)", (json.dumps(perms),))
-        self.db.commit()
+        with self._write_tx() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='agent_permissions'").fetchone()
+            saved = json.loads(row[0]) if row else {}
+            perms = {k: saved.get(k, v) for k, v in PERMISSIONS.items()}
+            perms.update(changes)
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('agent_permissions', ?)", (json.dumps(perms),))
         return perms
 
     # ---- privacy rules ----------------------------------------------------------------------
@@ -835,15 +1233,29 @@ class Store:
             raise ValueError("key, ref and label must be strings")
         if kind == "artist":
             key = artist_key(key)
-        elif kind == "album" and ref:
-            ref = artist_key(ref)  # album titles compare the same way as artist names
+        else:
+            key = key.strip()
+            if kind == "album" and ref:
+                ref = artist_key(ref)  # album titles compare the same way as artist names
         if not key:
             raise ValueError("rule needs a key")
-        self.db.execute("INSERT OR IGNORE INTO private (kind, key, ref, label, created, account) VALUES (?,?,?,?,?,?)",
-                        (kind, key, ref, label, time.time(), self.account))
-        self.db.commit()
-        return dict(self.db.execute("SELECT id, kind, key, ref, label, created FROM private WHERE account=? AND kind=? AND key=?",
-                                    (self.account, kind, key)).fetchone())
+        if ref is not None:
+            ref = ref.strip() or None
+        if label is not None:
+            label = label.strip() or None
+        with self._write_tx() as db:
+            db.execute(
+                "INSERT INTO private (kind, key, ref, label, created, account) VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(account, kind, key) DO UPDATE SET"
+                " ref = COALESCE(excluded.ref, private.ref),"
+                " label = COALESCE(excluded.label, private.label)",
+                (kind, key, ref, label, time.time(), self.account),
+            )
+            row = db.execute(
+                "SELECT id, kind, key, ref, label, created FROM private WHERE account=? AND kind=? AND key=?",
+                (self.account, kind, key),
+            ).fetchone()
+            return dict(row)
 
     def remove_rule(self, rule_id: int) -> bool:
         cur = self.db.execute("DELETE FROM private WHERE id=? AND account=?", (rule_id, self.account))
@@ -854,6 +1266,6 @@ class Store:
 def _event_track(r) -> dict:
     """A song as the API sends it, from an events row."""
     return {"video_id": r["video_id"], "title": r["title"],
-            "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
+            "artists": _row_artists(r),
             "album": r["album"], "album_id": r["album_id"], "artist_id": r["artist_id"], "cover": r["cover"],
             "duration": int(r["duration"]) if r["duration"] else None}

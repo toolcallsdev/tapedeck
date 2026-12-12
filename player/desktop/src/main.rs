@@ -1078,7 +1078,7 @@ mod tests {
     #[test]
     fn the_windows_uninstaller_removes_the_server_quietly_and_keeps_the_data() {
         let iss = include_str!("../../packaging/windows/Tapedeck.iss").replace("\r\n", "\n");
-        let line = iss.lines().find(|l| l.contains("--remove-server")).expect("[UninstallRun] calls --remove-server");
+        let line = iss.lines().find(|l| l.starts_with("Filename:") && l.contains("--remove-server")).expect("[UninstallRun] calls --remove-server");
         let params = line.split("Parameters: \"").nth(1).and_then(|r| r.split('"').next()).expect("Parameters");
         let args: Vec<String> = params.split_whitespace().map(str::to_owned).collect();
         assert_eq!(super::removal_mode(&args), Some((false, true)), "{line}");

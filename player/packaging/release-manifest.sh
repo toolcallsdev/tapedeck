@@ -114,7 +114,8 @@ else:
         f = t.extractfile(next(m for m in t.getmembers() if m.name.lstrip("./") == meta_path))
         meta = json.loads(f.read())
 assert meta.get("os") == eos and meta.get("arch") == "x86_64", f"wrong runtime meta: {meta}"
-assert meta.get("version") == ever, f"runtime version {meta.get(\"version\")} != {ever}"
+got_ver = meta.get("version")
+assert got_ver == ever, f"runtime version {got_ver} != {ever}"
 build = meta.get("build") or ""
 assert build, "empty build in runtime-x86_64.json"
 print(build)
@@ -137,6 +138,7 @@ if rest:
     platforms = {}
     for i in range(0, len(rest), 7):
         plat, ev, eb, eu, esha, esz, esig = rest[i:i+7]
+        assert plat not in platforms, f"duplicate package for {plat}"
         platforms[plat] = {
             "version": ev, "build": eb, "url": eu, "sha256": esha,
             "size": int(esz), "signature": open(esig).read(),
@@ -145,7 +147,7 @@ if rest:
 with open(out, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
-' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT" "${EXTRA_ENTRIES[@]}"
+' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
 echo "upload to release v$VERSION: $NAME, any Windows/Linux packages, and latest.json"

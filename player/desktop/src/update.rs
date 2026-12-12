@@ -276,6 +276,22 @@ pub fn package_info(dir: &Path, expected_os: &str) -> Option<(String, String, St
     (os == expected_os && arch == "x86_64").then_some((os, arch, version, build))
 }
 
+/// Recover a Windows install folder if a previous run crashed mid-swap between moving `resources` / the `.exe`
+/// aside and moving the new copy in. Called before `package_info` so `installed()` and `setup::prepare` recover.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn recover_windows_swap(dir: &Path) {
+    let exe = dir.join("tapedeck-player.exe");
+    let prev_exe = dir.join("tapedeck-player.exe.previous");
+    if !exe.exists() && prev_exe.is_file() {
+        let _ = fs::rename(&prev_exe, &exe);
+    }
+    let res = dir.join("resources");
+    let prev_res = dir.join("resources.previous");
+    if !res.exists() && prev_res.is_dir() {
+        let _ = fs::rename(&prev_res, &res);
+    }
+}
+
 /// `TAPEDECK_UPDATE_APP`, or the bundle/folder this binary runs from. Only a packaged copy counts (not `cargo run`).
 fn installed(test_app: Option<PathBuf>) -> Option<Installed> {
     #[cfg(target_os = "macos")]
@@ -293,6 +309,8 @@ fn installed(test_app: Option<PathBuf>) -> Option<Installed> {
             Some(p) => p,
             None => std::env::current_exe().ok()?.parent()?.to_path_buf(),
         };
+        #[cfg(target_os = "windows")]
+        recover_windows_swap(&path);
         let expected_os = if cfg!(target_os = "windows") { "windows" } else { "linux" };
         let (_, _, version, build) = package_info(&path, expected_os)?;
         Some(Installed { path, version, build })
@@ -519,6 +537,25 @@ pub struct RealOps;
 
 impl Ops for RealOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            // Windows Defender often briefly holds a freshly unpacked `.exe` open (sharing violation / access denied).
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let mut last = None;
+            for attempt in 0..5 {
+                match fs::rename(from, to) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) && attempt < 4 => {
+                        last = Some(e);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(last.unwrap_or_else(|| io::Error::other("rename failed")));
+        }
+        #[cfg(not(windows))]
         fs::rename(from, to)
     }
 
@@ -913,7 +950,11 @@ pub fn relaunch_after_exit(app: &Path, direct: bool) -> io::Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = direct;
         let exe = app.join("tapedeck-player.exe");
-        let mut cmd = Command::new("powershell");
+        let ps = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell"));
+        let mut cmd = Command::new(ps);
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -922,7 +963,7 @@ pub fn relaunch_after_exit(app: &Path, direct: bool) -> io::Result<()> {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "Wait-Process -Id ([int]$env:TAPEDECK_WAIT_PID) -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath $env:TAPEDECK_RELAUNCH_EXE -WorkingDirectory (Split-Path -Parent $env:TAPEDECK_RELAUNCH_EXE)",
+            "Wait-Process -Id ([int]$env:TAPEDECK_WAIT_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:TAPEDECK_RELAUNCH_EXE -WorkingDirectory (Split-Path -Parent $env:TAPEDECK_RELAUNCH_EXE)",
         ])
         .env("TAPEDECK_WAIT_PID", std::process::id().to_string())
         .env("TAPEDECK_RELAUNCH_EXE", &exe)
@@ -1374,6 +1415,8 @@ mod tests {
     const SIG: &str = include_str!("../fixtures/update/payload.bin.minisig");
     const SIG_OTHER_KEY: &str = include_str!("../fixtures/update/payload.other-key.minisig");
     const TEST_PUB: &str = include_str!("../fixtures/update/test.pub");
+    const SIG_LINUX: &str = include_str!("../fixtures/update/payload.linux.minisig");
+    const LINUX_PUB: &str = include_str!("../fixtures/update/linux.pub");
 
     fn test_key() -> PublicKey {
         PublicKey::decode(TEST_PUB).unwrap()
@@ -1575,6 +1618,13 @@ mod tests {
         assert!(e.contains("signature is for"), "{e}");
         let e = verify_file_for(&f, &fixture_manifest(), &test_key(), Some("linux-x86_64")).unwrap_err();
         assert!(e.contains("signature is for"), "{e}");
+
+        // A real platform-bound signature (`tapedeck 0.2.0 20261207000000 linux-x86_64`) verifies only for linux-x86_64.
+        let lin_key = PublicKey::decode(LINUX_PUB).unwrap();
+        let lin_m = Manifest { signature: SIG_LINUX.into(), ..fixture_manifest() };
+        verify_file_for(&f, &lin_m, &lin_key, Some("linux-x86_64")).unwrap();
+        assert!(verify_file_for(&f, &lin_m, &lin_key, Some("windows-x86_64")).unwrap_err().contains("signature is for"));
+        assert!(verify_file_for(&f, &lin_m, &lin_key, Some("macos")).unwrap_err().contains("signature is for"));
     }
 
     /// The attacker controls latest.json too: a changed file with a matching size and checksum must still fail.
@@ -1906,7 +1956,37 @@ mod tests {
         // Good archive swaps cleanly (two-rename path works on every OS).
         install_from_archive(&good, &target, &fixture_manifest(), "linux", &FailOn(&[1], Cell::new(0))).unwrap();
         assert_eq!(fs::read(target.join("tapedeck-player")).unwrap(), b"new-linux");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(target.join("tapedeck-player")).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "extracted linux binary must stay executable");
+        }
         assert_eq!(package_info(&target, "linux").unwrap().2, "0.2.0");
+        assert_eq!(fs::read(sibling(&target, ".previous").join("tapedeck-player")).unwrap(), b"old-linux");
+        cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
+        assert!(!sibling(&target, ".previous").exists());
+    }
+
+    /// Real Linux `RealOps` path (exercises `renameat2(RENAME_EXCHANGE)` or fallback on the real kernel).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_real_ops_swaps_and_sets_executable_bit() {
+        let d = tmp("linux-real-ops");
+        let target = fake_package(&d.join("install"), "linux", "0.1.0", "20261205120000", b"old-linux");
+        let meta_new = serde_json::json!({"version": "0.2.0", "build": "20261207000000", "arch": "x86_64", "os": "linux"}).to_string();
+        let good = d.join("good.tar.gz");
+        make_tar_gz(
+            &good,
+            &[
+                ("Tapedeck/tapedeck-player", b"new-linux", 0o644),
+                ("Tapedeck/resources/runtime-x86_64.json", meta_new.as_bytes(), 0o644),
+                ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt-new", 0o644),
+            ],
+        );
+        install_from_archive(&good, &target, &fixture_manifest(), "linux", &RealOps).unwrap();
+        assert_eq!(fs::read(target.join("tapedeck-player")).unwrap(), b"new-linux");
+        let mode = fs::metadata(target.join("tapedeck-player")).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "check_new_package enforces executable bit on linux");
         assert_eq!(fs::read(sibling(&target, ".previous").join("tapedeck-player")).unwrap(), b"old-linux");
         cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
         assert!(!sibling(&target, ".previous").exists());
@@ -1927,11 +2007,35 @@ mod tests {
             ],
         );
 
-        // Path traversal inside zip is rejected without touching target.
-        let evil = d.join("evil.zip");
-        make_zip(&evil, &[("Tapedeck/../../escape.txt", b"boom")]);
-        assert!(install_from_archive(&evil, &target, &fixture_manifest(), "windows", &RealOps).unwrap_err().contains("unsafe path"));
-        assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"old-win");
+        // Path traversal, absolute paths, backslash traversal, and drive prefixes inside zip are rejected.
+        for bad_entry in ["Tapedeck/../../escape.txt", "/etc/passwd", r"Tapedeck\..\escape.txt", "C:escape.txt"] {
+            let evil = d.join("evil.zip");
+            make_zip(&evil, &[(bad_entry, b"boom")]);
+            assert!(
+                install_from_archive(&evil, &target, &fixture_manifest(), "windows", &RealOps).is_err(),
+                "must reject {bad_entry}"
+            );
+            assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"old-win");
+        }
+
+        // Symlink inside zip is rejected.
+        let sym_zip = d.join("sym.zip");
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(&sym_zip).unwrap());
+            zw.add_symlink("Tapedeck/evil", "/etc/passwd", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(install_from_archive(&sym_zip, &target, &fixture_manifest(), "windows", &RealOps).unwrap_err().contains("link"));
+
+        // Crash recovery restores missing resources or exe from `.previous`.
+        let crash_dir = fake_package(&d.join("crash"), "windows", "0.1.0", "20261205120000", b"old-win");
+        fs::rename(crash_dir.join("resources"), crash_dir.join("resources.previous")).unwrap();
+        assert!(package_info(&crash_dir, "windows").is_none());
+        recover_windows_swap(&crash_dir);
+        assert_eq!(package_info(&crash_dir, "windows").unwrap().2, "0.1.0");
+        fs::rename(crash_dir.join("tapedeck-player.exe"), crash_dir.join("tapedeck-player.exe.previous")).unwrap();
+        recover_windows_swap(&crash_dir);
+        assert_eq!(fs::read(crash_dir.join("tapedeck-player.exe")).unwrap(), b"old-win");
 
         // Failing any of the 4 renames in swap_windows rolls back cleanly so target stays at 0.1.0.
         for step in [1usize, 2, 3, 4] {

@@ -5,11 +5,16 @@ pinned an old TD_REV commit from before playlists, library import, and profile r
 existed, so POST /api/my/playlists fell through to StaticFiles and returned HTTP 405.
 """
 
+import io
+import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
+import tarfile
+import zipfile
 
 import pytest
 from starlette.routing import Match, Route
@@ -150,10 +155,90 @@ def test_staged_server_sources_export_cleanly(tmp_path):
     assert "--hash=sha256:" in text
 
 
-def test_release_manifest_supports_windows_and_linux():
-    script = (PKG / "release-manifest.sh").read_text(encoding="utf-8")
+def test_release_manifest_supports_windows_and_linux(tmp_path):
+    script_path = PKG / "release-manifest.sh"
+    script = script_path.read_text(encoding="utf-8")
     assert "windows-x86_64" in script
     assert "linux-x86_64" in script
     assert '"platforms"' in script
-    r = subprocess.run(["bash", "-n", str(PKG / "release-manifest.sh")], capture_output=True, text=True, check=False)
+
+    # Syntax-check under system /bin/bash (3.2 on macOS) when present, else PATH bash.
+    bash = "/bin/bash" if pathlib.Path("/bin/bash").exists() else "bash"
+    r = subprocess.run([bash, "-n", str(script_path)], capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
+
+    # Extract and actually run both inline Python snippets (using macOS /usr/bin/python3 3.9 when present!).
+    snippets = re.findall(r"/usr/bin/python3 -I -c '\n(.*?)\n'", script, flags=re.DOTALL)
+    assert len(snippets) == 2, f"expected 2 inline python snippets in release-manifest.sh, found {len(snippets)}"
+    inspect_py, write_py = snippets
+    py = "/usr/bin/python3" if pathlib.Path("/usr/bin/python3").exists() else sys.executable
+
+    # Build a fake Windows zip and Linux tar.gz and run the real inspection snippet against both.
+    win_zip = tmp_path / "Tapedeck-0.3.1-windows-x86_64.zip"
+    with zipfile.ZipFile(win_zip, "w") as z:
+        z.writestr("Tapedeck/tapedeck-player.exe", b"exe")
+        z.writestr("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt")
+        z.writestr("Tapedeck/resources/runtime-x86_64.json", json.dumps({
+            "version": "0.3.1", "build": "20261211175500", "arch": "x86_64", "os": "windows",
+        }))
+    r = subprocess.run(
+        [py, "-I", "-c", inspect_py, str(win_zip), "windows", "Tapedeck/tapedeck-player.exe", "0.3.1"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "20261211175500"
+
+    lin_tgz = tmp_path / "Tapedeck-0.3.1-linux-x86_64.tar.gz"
+    with tarfile.open(lin_tgz, "w:gz") as t:
+        for name, data in [
+            ("Tapedeck/tapedeck-player", b"bin"),
+            ("Tapedeck/resources/runtime-x86_64.tar.gz", b"rt"),
+            ("Tapedeck/resources/runtime-x86_64.json", json.dumps({
+                "version": "0.3.1", "build": "20261211175512", "arch": "x86_64", "os": "linux",
+            }).encode()),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    r = subprocess.run(
+        [py, "-I", "-c", inspect_py, str(lin_tgz), "linux", "Tapedeck/tapedeck-player", "0.3.1"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "20261211175512"
+
+    # Run the manifest-writing snippet for DMG-only, multi-platform, and duplicate-platform rejection.
+    sig = tmp_path / "a.minisig"
+    sig.write_text("sig-body\n", encoding="utf-8")
+    out_mac = tmp_path / "mac.json"
+    r = subprocess.run(
+        [py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_mac)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    mac_data = json.loads(out_mac.read_text(encoding="utf-8"))
+    assert "platforms" not in mac_data
+
+    out_multi = tmp_path / "multi.json"
+    r = subprocess.run(
+        [
+            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_multi),
+            "windows-x86_64", "0.3.1", "20261211175500", "https://u/w.zip", "1" * 64, "200", str(sig),
+            "linux-x86_64", "0.3.1", "20261211175512", "https://u/l.tar.gz", "2" * 64, "300", str(sig),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    multi = json.loads(out_multi.read_text(encoding="utf-8"))
+    assert set(multi["platforms"]) == {"windows-x86_64", "linux-x86_64"}
+
+    out_dup = tmp_path / "dup.json"
+    r = subprocess.run(
+        [
+            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_dup),
+            "windows-x86_64", "0.3.1", "1", "https://u/w1.zip", "1" * 64, "200", str(sig),
+            "windows-x86_64", "0.3.1", "2", "https://u/w2.zip", "1" * 64, "200", str(sig),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode != 0 and "duplicate package" in r.stderr

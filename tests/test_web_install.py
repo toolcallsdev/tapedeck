@@ -84,7 +84,8 @@ def test_chromebook_pwa_install_button_wired(client):
 
 # Runs the real install-button code from app.js in Node with a stand-in window, button and install event.
 INSTALL_HARNESS = r"""
-const src = process.argv[1];
+// app.js comes in on stdin: Linux limits one command-line argument to 128 KB.
+const src = require("fs").readFileSync(0, "utf8");
 const start = src.indexOf("// Chrome/ChromeOS PWA install button");
 const end = src.indexOf("if (TOKEN) {", start);
 if (start < 0 || end < 0) throw new Error("install block not found");
@@ -118,7 +119,7 @@ def test_install_button_behaviour_in_node(client):
         pytest.skip("node not installed")
     js = client.get("/app.js").text
     assert subprocess.run([node, "--check", "-"], check=False, input=js, text=True, capture_output=True).returncode == 0
-    out = subprocess.run([node, "-e", INSTALL_HARNESS, js], text=True, capture_output=True, check=True, timeout=30)
+    out = subprocess.run([node, "-e", INSTALL_HARNESS], input=js, text=True, capture_output=True, check=True, timeout=30)
     got = json.loads(out.stdout)
     assert got["desktop"] == {"prevented": True, "shown": True, "prompted": True, "hiddenAfter": True, "focusOnView": True}
     assert got["phone"]["prevented"] is False and got["phone"]["shown"] is False and got["phone"]["prompted"] is False

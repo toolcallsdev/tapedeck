@@ -19,6 +19,7 @@
   <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2" crossorigin>
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
+  <script src="handoff.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -146,6 +147,11 @@
   </aside>
   <div id="menu" class="menu" hidden></div>
   <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i><b id="offline-msg">Can't reach your tapedeck server</b><span>Retrying…</span></div>
+  <aside id="follow" aria-live="polite" hidden>
+    <i class="ph ph-music-notes"></i><span id="follow-label"></span>
+    <button id="follow-leave" type="button" class="btn">Leave</button>
+  </aside>
+  <div id="play-prompt" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <audio id="audio" preload="auto"></audio>
 </body>

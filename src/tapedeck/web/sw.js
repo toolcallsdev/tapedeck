@@ -9,6 +9,7 @@ const SHELL_ASSETS = [
   "/index.html",
   "/style.css",
   "/icons.css",
+  "/handoff.js",
   "/app.js",
   "/manifest.webmanifest",
   "/Geist-Regular.woff2",

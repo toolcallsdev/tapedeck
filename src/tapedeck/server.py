@@ -471,6 +471,11 @@ async def r_event(request):
     return ok({"ok": True})
 
 
+def r_private_check(request):
+    private = deck(request).private_check(request.query_params.get("video_id", ""))
+    return JSONResponse({"private": private}, headers={"Cache-Control": "no-store"})
+
+
 async def r_rules(request):
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).rules()))
@@ -1096,6 +1101,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/autoplay/{id}", r_autoplay, methods=get),
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),
+        Route("/api/private/check", r_private_check, methods=get),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/permissions", r_permissions, methods=["GET", "PUT"]),
         Route("/api/check-stream", r_check_stream, methods=["POST"]),

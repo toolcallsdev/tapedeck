@@ -672,6 +672,7 @@ pub const PROFILE_COL_GAP: f32 = 40.0;
 pub const PROFILE_HEAD_GAP: f32 = 22.0;
 pub const PROFILE_PLAYS_W: f32 = 60.0;
 pub const NAME_FIELD_W: f32 = 260.0;
+pub const PAIR_CODE_W: f32 = 148.0;
 
 // ---------------------------------------------------------------- borders and shadows
 

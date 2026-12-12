@@ -2,3 +2,4 @@
 /download/mac https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck.dmg 302
 /download/windows https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck-windows-x86_64.zip 302
 /download/linux https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck-linux-x86_64.tar.gz 302
+/play/* /play/index.html 200

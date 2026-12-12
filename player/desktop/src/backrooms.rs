@@ -1,0 +1,743 @@
+//! Backrooms requests never carry the Tapedeck token, and vice versa.
+//! A single writer orders activity updates and the final clear on shutdown.
+use crate::nowplaying::Now;
+use iced::{Task, futures::SinkExt};
+use reqwest::{blocking::Client as Http, redirect::Policy};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tapedeck_core::{
+    Client, Track,
+    backrooms::{Change, DeepLink, FollowEvent, FollowStream, Frame, Publisher, video_id},
+};
+use tapedeck_ui::{App, Message, Session, app::BackroomsProfile};
+
+fn http_client() -> reqwest::Result<Http> {
+    Http::builder().redirect(Policy::none()).timeout(Duration::from_secs(4)).build()
+}
+
+struct Snapshot {
+    id: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    position: u64,
+    duration: Option<u64>,
+    paused: bool,
+    at: Instant,
+}
+
+fn label(s: &str) -> Option<String> {
+    let safe = s.trim().chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    let mut out = String::new();
+    let mut left = 180;
+    for c in safe {
+        if c.len_utf16() > left {
+            break;
+        }
+        left -= c.len_utf16();
+        out.push(c);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn delete(http: &Http, cred: &Session, path: &str) -> reqwest::Result<()> {
+    http.delete(format!("{}/api/integrations/{path}", cred.base)).bearer_auth(&cred.token).send()?.error_for_status()?;
+    Ok(())
+}
+
+fn publish(
+    http: &Http,
+    cred: &Session,
+    local: &Client,
+    state: &mut Publisher,
+    snap: &Snapshot,
+    now: Duration,
+    current: impl Fn() -> bool,
+) -> reqwest::Result<()> {
+    let title = label(&snap.title);
+    let private = local.token().and_then(|token| {
+        let url = local.url("api/private/check", &[("video_id", &snap.id)]);
+        let response = http.get(url).bearer_auth(token).timeout(Duration::from_millis(1200)).send().ok()?;
+        if !response.status().is_success() || title.is_none() {
+            return None;
+        }
+        response.json::<Value>().ok()?["private"].as_bool()
+    });
+    if !current() {
+        return Ok(());
+    }
+    match state.observe(&snap.id, snap.position, snap.paused, private, now) {
+        Change::None => Ok(()),
+        Change::Clear => delete(http, cred, "activity"),
+        Change::Publish => {
+            let elapsed = if snap.paused { 0 } else { snap.at.elapsed().as_millis() as u64 };
+            let pos = (snap.position + elapsed).min(snap.duration.unwrap_or(i32::MAX as u64));
+            http.put(format!("{}/api/integrations/activity", cred.base))
+                .bearer_auth(&cred.token)
+                .json(&json!({"kind":"listening", "itemId":snap.id, "title":title,
+                    "subtitle":label(&snap.artist), "detail":snap.album.as_deref().and_then(label),
+                    "positionMs":pos, "durationMs":snap.duration, "paused":snap.paused}))
+                .send()?
+                .error_for_status()?;
+            Ok(())
+        }
+    }
+}
+
+use crate::{
+    Msg,
+    session::{self, Connection},
+};
+
+// AppKit's terminate: can exit without unwinding the iced state. Use the same
+// ordered writer for the final clear, even when the user quits from the Dock.
+#[cfg(target_os = "macos")]
+mod quit {
+    use super::*;
+    use std::sync::{Mutex, Once};
+
+    type Endpoint = (mpsc::Sender<(u64, Option<Snapshot>)>, mpsc::Receiver<()>);
+    static CURRENT: Mutex<Option<Endpoint>> = Mutex::new(None);
+    static INSTALL: Once = Once::new();
+
+    extern "C" fn clear() {
+        if let Ok(mut slot) = CURRENT.lock()
+            && let Some((tx, done)) = slot.take()
+        {
+            let _ = tx.send((0, None));
+            let _ = done.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    pub(super) fn register(tx: mpsc::Sender<(u64, Option<Snapshot>)>) -> mpsc::Sender<()> {
+        INSTALL.call_once(|| {
+            // The callback has process lifetime, takes no arguments and never unwinds.
+            unsafe {
+                libc::atexit(clear);
+            }
+        });
+        let (done, rx) = mpsc::channel();
+        *CURRENT.lock().unwrap() = Some((tx, rx));
+        done
+    }
+}
+
+struct Writer {
+    connection: Connection,
+    local: Client,
+    tx: mpsc::Sender<(u64, Option<Snapshot>)>,
+    revision: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    observed: Publisher,
+    active: bool,
+    checked: Option<Instant>,
+    start: Instant,
+}
+
+impl Writer {
+    fn new(connection: Connection, local: Client) -> Self {
+        let cred = connection.credentials.clone();
+        let client = local.clone();
+        let (tx, rx) = mpsc::channel::<(u64, Option<Snapshot>)>();
+        let revision = Arc::new(AtomicU64::new(0));
+        let latest = revision.clone();
+        let start = Instant::now();
+        #[cfg(target_os = "macos")]
+        let done = quit::register(tx.clone());
+        let handle = std::thread::spawn(move || {
+            let Ok(http) = http_client() else { return };
+            let mut state = Publisher::default();
+            while let Ok((seq, snap)) = rx.recv() {
+                if seq == 0 {
+                    let _ = delete(&http, &cred, "activity");
+                    #[cfg(target_os = "macos")]
+                    let _ = done.send(());
+                    break;
+                }
+                let current = || latest.load(Ordering::Acquire) == seq;
+                if !current() {
+                    continue;
+                }
+                if let Some(snap) = snap {
+                    if publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current).is_err() {
+                        state = Publisher::default();
+                    }
+                } else {
+                    state = Publisher::default();
+                    let _ = delete(&http, &cred, "activity");
+                }
+            }
+        });
+        Self { connection, local, tx, revision, handle: Some(handle), observed: Publisher::default(), active: false, checked: None, start }
+    }
+
+    fn send(&self, snapshot: Option<Snapshot>) {
+        let seq = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send((seq, snapshot));
+    }
+
+    fn sync(&mut self, now: &Now<'_>, following: bool) {
+        let track = now.track.filter(|_| !following && !self.connection.paused);
+        let Some((t, id)) = track.and_then(|t| Some((t, t.video_id.as_deref()?))).filter(|(_, id)| video_id(id)) else {
+            if self.active {
+                self.observed = Publisher::default();
+                self.send(None);
+                self.active = false;
+            }
+            return;
+        };
+        let at = Instant::now();
+        let duration = now.duration.or_else(|| t.duration.map(f64::from)).map(millis).filter(|s| *s > 0);
+        let position = millis(now.position).min(duration.unwrap_or(i32::MAX as u64));
+        let paused = !now.playing;
+        // Local rules can also change on another client. Re-check without
+        // republishing an unchanged public song.
+        if self.observed.observe(id, position, paused, Some(false), at.duration_since(self.start)) == Change::None
+            && self.checked.is_some_and(|last| last.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        self.active = true;
+        self.checked = Some(at);
+        self.send(Some(Snapshot {
+            id: id.into(),
+            title: t.title.clone(),
+            artist: t.artist_line(),
+            album: t.album.clone(),
+            position,
+            duration,
+            paused,
+            at,
+        }));
+    }
+}
+
+fn millis(seconds: f64) -> u64 {
+    (seconds * 1000.).round().clamp(0., i32::MAX as f64) as u64
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        let _ = self.tx.send((0, None));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn pair(origin: String, code: String) -> Option<Connection> {
+    let response = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?
+        .post(format!("{origin}/api/integrations/pair"))
+        .json(&json!({"code":code,"deviceLabel":"Desktop"}))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let data = response.json::<Value>().await.ok()?;
+    let token = data["token"].as_str()?.to_owned();
+    let username = data["username"].as_str()?.to_owned();
+    if !token.starts_with("br_app_") || username.is_empty() {
+        return None;
+    }
+    Some(Connection { credentials: Session { base: origin, token }, username, paused: false })
+}
+
+fn revoke(connection: Connection) -> Task<Msg> {
+    Task::perform(
+        async move {
+            let cred = connection.credentials;
+            let Ok(http) = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build() else {
+                return false;
+            };
+            http.delete(format!("{}/api/integrations/pair", cred.base))
+                .bearer_auth(cred.token)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success() || r.status().as_u16() == 401)
+        },
+        |ok| Msg::Backrooms(Event::Revoked(ok)),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Paired(u64, Option<Connection>),
+    Revoked(bool),
+    Follow(u64, FollowEvent, Instant),
+    Loaded(u64, String, Option<Track>),
+}
+
+fn follow_stream(origin: String, host: String, token: String, generation: u64) -> impl iced::futures::Stream<Item = Event> {
+    iced::stream::channel(8, async move |mut output| {
+        let run = async {
+            let mut response = reqwest::Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+                .ok()?
+                .get(format!("{origin}/api/integrations/follow/{host}"))
+                .bearer_auth(token)
+                .header("Accept", "text/event-stream")
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut parser = FollowStream::default();
+            while let Some(bytes) = response.chunk().await.ok()? {
+                for event in parser.push(&bytes) {
+                    if matches!(event, FollowEvent::Ended) {
+                        return None;
+                    }
+                    output.send(Event::Follow(generation, event, Instant::now())).await.ok()?;
+                }
+            }
+            Some(())
+        };
+        let _ = run.await;
+        let _ = output.send(Event::Follow(generation, FollowEvent::Ended, Instant::now())).await;
+    })
+}
+
+#[derive(Default)]
+pub struct Bridge {
+    writer: Option<Writer>,
+    restore: Option<fn(&Client) -> Option<Connection>>,
+    persist: bool,
+    pending: Option<DeepLink>,
+    generation: u64,
+    intent: u64,
+    stream: Option<iced::task::Handle>,
+    frame: Option<(Frame, Instant)>,
+    loading: Option<String>,
+    play_at: u32,
+    pair_seq: u64,
+}
+
+impl Bridge {
+    pub fn new(app: &mut App, persist: bool) -> Self {
+        let mut bridge = Self { persist, restore: persist.then_some(session::load_connection), ..Self::default() };
+        app.backrooms = Some(BackroomsProfile::default());
+        bridge.restore_after_login(app);
+        bridge
+    }
+
+    fn restore_after_login(&mut self, app: &mut App) {
+        if app.client().token().is_some()
+            && let Some(load) = self.restore.take()
+            && let Some(connection) = load(app.client())
+        {
+            self.attach(app, connection);
+        }
+    }
+
+    fn attach(&mut self, app: &mut App, c: Connection) {
+        app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
+        self.writer = Some(Writer::new(c, app.client().clone()));
+    }
+
+    fn detach(&mut self, app: &mut App) {
+        self.generation += 1;
+        self.intent = app.playback_intent;
+        self.stream = None;
+        self.frame = None;
+        self.loading = None;
+        app.following = None;
+    }
+
+    pub fn enqueue(&mut self, link: DeepLink) {
+        self.pending = Some(link);
+    }
+
+    pub fn controls(&mut self, app: &mut App, message: Message) -> Task<Msg> {
+        let Some(profile) = &mut app.backrooms else { return Task::none() };
+        match message {
+            Message::ConnectBackrooms if !profile.pairing => {
+                let code = std::mem::take(&mut profile.code);
+                if code.is_empty() {
+                    let _ = crate::open_browser("https://thebackrooms.app");
+                } else if code.len() == 12 && code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    self.enqueue(DeepLink::Pair { origin: "https://thebackrooms.app".into(), code });
+                } else {
+                    return notice(app, "Enter the 12-character code from Backrooms.");
+                }
+            }
+            Message::PauseSharing => {
+                if let Some(writer) = &mut self.writer {
+                    let c = &mut writer.connection;
+                    c.paused = !c.paused;
+                    profile.paused = c.paused;
+                    if self.persist && !session::save_connection(app.client(), Some(c)) {
+                        return self.disconnect(app);
+                    }
+                }
+            }
+            Message::DisconnectBackrooms => return self.disconnect(app),
+            _ => (),
+        }
+        Task::none()
+    }
+
+    fn disconnect(&mut self, app: &mut App) -> Task<Msg> {
+        self.restore = None;
+        self.pair_seq += 1;
+        app.backrooms = Some(BackroomsProfile::default());
+        if let Some(writer) = self.writer.take() {
+            if self.persist {
+                session::save_connection(app.client(), None);
+            }
+            return revoke(writer.connection.clone());
+        }
+        Task::none()
+    }
+
+    pub fn sync(&mut self, app: &mut App, ready: bool, rules_changed: bool) -> Task<Msg> {
+        if self.intent != app.playback_intent || (self.stream.is_some() && app.following.is_none()) {
+            self.detach(app);
+        }
+        if self.writer.as_ref().is_some_and(|w| w.local.token() != app.client().token()) {
+            return self.disconnect(app);
+        }
+        if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
+            return self.disconnect(app);
+        }
+        self.restore_after_login(app);
+        if rules_changed && let Some(writer) = &mut self.writer {
+            writer.checked = None;
+        }
+        if !ready || !app.ready_for_handoff() {
+            return Task::none();
+        }
+        let Some(link) = self.pending.take() else { return Task::none() };
+        match link {
+            DeepLink::Pair { origin, code } => {
+                if app.backrooms.as_ref().is_some_and(|p| p.pairing) {
+                    return Task::none();
+                }
+                if let Some(p) = &mut app.backrooms {
+                    p.pairing = true;
+                }
+                self.pair_seq += 1;
+                let seq = self.pair_seq;
+                Task::perform(pair(origin, code), move |c| Msg::Backrooms(Event::Paired(seq, c)))
+            }
+            DeepLink::Play { id, seconds } => {
+                self.detach(app);
+                self.play_at = seconds;
+                self.lookup(app, id)
+            }
+            DeepLink::Follow { origin, host, token } => {
+                self.detach(app);
+                app.following = Some(host.clone());
+                let (task, handle) = Task::run(follow_stream(origin, host, token, self.generation), Msg::Backrooms).abortable();
+                self.stream = Some(handle.abort_on_drop());
+                task
+            }
+        }
+    }
+
+    pub fn publish(&mut self, now: &Now<'_>, following: bool) {
+        if let Some(writer) = &mut self.writer {
+            writer.sync(now, following);
+        }
+    }
+
+    fn lookup(&mut self, app: &App, id: String) -> Task<Msg> {
+        if self.loading.as_ref() == Some(&id) {
+            return Task::none();
+        }
+        self.loading = Some(id.clone());
+        let client = app.client().clone();
+        let generation = self.generation;
+        Task::perform(
+            async move {
+                let track = client.track(&id).await.ok().filter(|t| t.video_id.as_ref() == Some(&id));
+                Event::Loaded(generation, id, track)
+            },
+            Msg::Backrooms,
+        )
+    }
+
+    pub fn update(&mut self, app: &mut App, event: Event) -> Task<Msg> {
+        match event {
+            Event::Paired(seq, result) => {
+                if seq != self.pair_seq {
+                    return result.map_or_else(Task::none, revoke);
+                }
+                if let Some(p) = &mut app.backrooms {
+                    p.pairing = false;
+                }
+                let Some(c) = result else {
+                    return notice(app, "Could not connect. Get a fresh Backrooms code.");
+                };
+                // A website may launch a pairing URL. Show the identity before sharing any listening history.
+                let confirmed = rfd::MessageDialog::new()
+                    .set_title("Connect Backrooms")
+                    .set_description(format!("Share your public listening activity with @{} on {}?", c.username, c.credentials.base))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if !confirmed {
+                    return revoke(c);
+                }
+                if self.persist && !session::save_connection(app.client(), Some(&c)) {
+                    return Task::batch([revoke(c), notice(app, "Could not save this connection.")]);
+                }
+                let previous = self.writer.take().map(|writer| revoke(writer.connection.clone()));
+                self.attach(app, c);
+                Task::batch([previous.unwrap_or_else(Task::none), notice(app, "Connected to Backrooms.")])
+            }
+            Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
+            Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
+                let FollowEvent::Activity(frame) = event else {
+                    self.detach(app);
+                    return notice(app, "Listen Along ended.");
+                };
+                if self.frame.as_ref().is_some_and(|(old, _)| old.server_now_ms > frame.server_now_ms) {
+                    return Task::none();
+                }
+                let id = frame.item_id.clone();
+                let current = app.current_track().and_then(|t| t.video_id.as_ref()) == Some(&id);
+                self.frame = Some((frame, received));
+                if !current {
+                    return self.lookup(app, id);
+                }
+                self.loading = None;
+                self.apply(app, None)
+            }
+            Event::Loaded(seq, id, track) if seq == self.generation && self.loading.as_ref() == Some(&id) => {
+                self.loading = None;
+                if track.is_none() {
+                    self.detach(app);
+                    return notice(app, "Could not load this song.");
+                }
+                self.apply(app, track)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn apply(&self, app: &mut App, track: Option<Track>) -> Task<Msg> {
+        let (seek, paused) = match &self.frame {
+            Some((frame, at)) => {
+                let seek = if track.is_some() {
+                    Some(frame.target(at.elapsed()) as f64 / 1000.)
+                } else {
+                    frame.seek(millis(app.position()), at.elapsed())
+                };
+                (seek, frame.paused)
+            }
+            None => (Some(f64::from(self.play_at)), false),
+        };
+        let seek = seek.map(|s| s.min(track.as_ref().and_then(|t| t.duration).map_or(2147483., f64::from)));
+        app.handoff(track, seek, paused).map(Msg::App)
+    }
+}
+
+fn notice(app: &mut App, text: &str) -> Task<Msg> {
+    app.toast(text.into()).map(Msg::App)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn follow_authenticates_without_url_secrets_and_stops_on_ended() {
+        use iced::futures::StreamExt;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let remote = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+            let body = "event: activity\ndata: {\"itemId\":\"dQw4w9WgXcQ\",\"serverNowMs\":123,\"positionMs\":7200,\"paused\":true}\n\nevent: ended\ndata: {}\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            request
+        });
+        let runtime = iced::executor::Default::new().unwrap();
+        let events = runtime.block_on(follow_stream(origin, "alice".into(), "fixture".into(), 7).collect::<Vec<_>>());
+        assert!(matches!(
+            &events[..],
+            [
+                Event::Follow(7, FollowEvent::Activity(Frame { paused: true, position_ms: 7200, .. }), _),
+                Event::Follow(7, FollowEvent::Ended, _)
+            ]
+        ));
+        let request = remote.join().unwrap();
+        assert!(request.starts_with("GET /api/integrations/follow/alice HTTP/1.1\r\n"));
+        assert!(request.contains("Bearer fixture"));
+    }
+
+    #[test]
+    fn delayed_login_restores_paused_connection_once() {
+        let base = "http://127.0.0.1:9";
+        let session = Session { base: base.into(), token: "fixture".into() };
+        let store = crate::EnvSession(session.clone());
+        let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let _ = app.update(Message::SignOut);
+        assert!(app.client().token().is_none());
+        let mut bridge = Bridge::new(&mut app, true);
+        bridge.restore = Some(|client| {
+            assert_eq!(client.token(), Some("fixture"));
+            Some(Connection {
+                credentials: Session { base: "http://127.0.0.1:9".into(), token: "fixture".into() },
+                username: "alice".into(),
+                paused: true,
+            })
+        });
+        let _ = bridge.sync(&mut app, false, false);
+        assert!(bridge.writer.is_none());
+        let _ = app.update(Message::LoginDone(Ok(session)));
+        let _ = bridge.sync(&mut app, true, false);
+        let profile = app.backrooms.as_ref().unwrap();
+        assert_eq!(profile.username.as_deref(), Some("alice"));
+        assert!(profile.paused);
+        assert!(bridge.writer.is_some());
+        bridge.persist = false;
+        let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
+        let _ = bridge.sync(&mut app, true, false);
+        assert!(bridge.writer.is_none());
+        assert!(app.backrooms.as_ref().unwrap().username.is_none());
+    }
+
+    #[test]
+    fn leaving_aborts_the_subscription_and_late_metadata_cannot_replace_the_queue() {
+        let base = "http://127.0.0.1:9";
+        let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
+        let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.enqueue(DeepLink::Follow { origin: base.into(), host: "alice".into(), token: "fixture".into() });
+        let _stream = bridge.sync(&mut app, true, false);
+        assert_eq!(app.following.as_deref(), Some("alice"));
+        let seq = bridge.generation;
+        let id = "dQw4w9WgXcQ".to_owned();
+        let frame = Frame { item_id: id.clone(), server_now_ms: 50, duration_ms: None, position_ms: 9000, paused: true };
+        let _load = bridge.update(&mut app, Event::Follow(seq, FollowEvent::Activity(frame), Instant::now()));
+        let _ = app.update(Message::Next);
+        let _ = bridge.sync(&mut app, true, false);
+        assert!(bridge.stream.is_none());
+        let t = Track { video_id: Some(id.clone()), ..Default::default() };
+        let _ = bridge.update(&mut app, Event::Loaded(seq, id, Some(t)));
+        assert!(app.current_track().is_none());
+        assert!(app.following.is_none());
+    }
+
+    #[test]
+    fn follower_and_paused_sharing_send_no_track_and_quit_clears() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let remote = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            request
+        });
+        let client = Client::new(&origin, Some("local-only".into())).unwrap();
+        let connection =
+            Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false };
+        let mut writer = Writer::new(connection, client);
+        let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
+        let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true };
+        writer.sync(&now, true);
+        writer.connection.paused = true;
+        writer.sync(&now, false);
+        assert!(!writer.active);
+        drop(writer);
+        let request = remote.join().unwrap();
+        assert!(request.starts_with("DELETE /api/integrations/activity "));
+        assert!(!request.contains("hidden") && !request.contains("local-only"));
+    }
+
+    #[test]
+    fn pairing_uses_the_scoped_token_and_redacts_the_result() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+            let body = r#"{"username":"alice","token":"br_app_fixture","audience":"close_friends"}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            request
+        });
+        let runtime = iced::executor::Default::new().unwrap();
+        let connection = runtime.block_on(pair(origin, "ABC123XYZ456".into())).unwrap();
+        assert_eq!(connection.username, "alice");
+        assert!(!format!("{connection:?}").contains("fixture"));
+        assert!(peer.join().unwrap().starts_with("POST /api/integrations/pair "));
+    }
+
+    #[test]
+    fn only_an_explicit_public_answer_allows_metadata_over_the_wire() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let remote = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in [r#"{"private":false}"#, "{}", r#"{"private":true}"#, "{}", "{}", "{}"] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                let mut size = 0;
+                while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {
+                    if let Some(n) = request.lines().last().unwrap().to_lowercase().strip_prefix("content-length: ") {
+                        size = n.parse().unwrap();
+                    }
+                }
+                let mut data = vec![0; size];
+                reader.read_exact(&mut data).unwrap();
+                requests.push(request + &String::from_utf8(data).unwrap());
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let client = Client::new(&origin, Some("local-only".into())).unwrap();
+        let cred = Session { base: origin, token: "scoped".into() };
+        let http = http_client().unwrap();
+        let mut state = Publisher::default();
+        for (title, id) in [("public", "dQw4w9WgXcQ"), ("hidden", "dQw4w9WgXcQ"), ("unverified", "M7lc1UVf-VE")] {
+            let snap = Snapshot {
+                id: id.into(),
+                title: title.into(),
+                artist: "artist".into(),
+                album: None,
+                position: 42000,
+                duration: Some(180000),
+                paused: false,
+                at: Instant::now(),
+            };
+            publish(&http, &cred, &client, &mut state, &snap, Duration::ZERO, || true).unwrap();
+        }
+        let req = remote.join().unwrap();
+        assert!(req[0].starts_with("GET /api/private/check?video_id=dQw4w9WgXcQ "));
+        assert!(req[0].contains("Bearer local-only"));
+        assert!(req[1].starts_with("PUT /api/integrations/activity "));
+        assert!(req[1].contains("Bearer scoped") && req[1].contains("public"));
+        for i in [3, 5] {
+            assert!(req[i].starts_with("DELETE /api/integrations/activity "));
+            assert!(!req[i].contains("artist"));
+        }
+        assert!(!req.join("").contains("hidden") && !req.join("").contains("unverified"));
+    }
+}

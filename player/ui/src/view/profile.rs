@@ -62,7 +62,34 @@ impl App {
         } else {
             column![left, Space::new().height(th::S24), right].into()
         };
-        column![self.profile_head(p), Space::new().height(th::S24), stats(p), Space::new().height(th::S28), grid].into()
+        let mut body = column![self.profile_head(p), Space::new().height(th::S24)];
+        if let Some(status) = &self.backrooms {
+            let (caption, controls) = if let Some(name) = &status.username {
+                let (label, suffix) = if status.paused { ("Resume sharing", " · Sharing paused") } else { ("Pause sharing", "") };
+                (format!("Connected as @{name}{suffix}"), row![
+                    w::pill(None, label, &[], Pill::Ghost, true, Some(Message::PauseSharing)),
+                    w::pill(None, "Disconnect", &[], Pill::GhostDanger, true, Some(Message::DisconnectBackrooms))
+                ])
+            } else {
+                let code = text_input("Pairing code", &status.code)
+                    .width(th::PAIR_CODE_W).size(th::BODY.size).padding([th::S6, th::S8]).style(ob::field_style)
+                    .on_input(|s| Message::PairInput(crate::app::PairCode(s)))
+                    .on_submit(Message::ConnectBackrooms);
+                let caption = "Get a code in Backrooms → Settings → Privacy → Connected Apps.";
+                (caption.to_owned(), row![code, w::pill(None, if status.pairing { "Connecting…" } else { "Connect" },
+                    &[], Pill::Primary, true, (!status.pairing).then_some(Message::ConnectBackrooms))])
+            };
+            let label = column![w::t("Backrooms", th::TITLE, th::TEXT), w::t(caption, th::SECONDARY, th::TEXT_2)]
+                .width(Length::Fill).spacing(th::S4);
+            let controls = controls.align_y(iced::Center).spacing(th::S8);
+            let content: El<'_> = if wide < th::NARROW_BELOW {
+                column![label, controls].spacing(th::S8).into()
+            } else {
+                row![label, controls].align_y(iced::Center).spacing(th::S12).into()
+            };
+            body = body.push(content).push(Space::new().height(th::S24));
+        }
+        body.push(stats(p)).push(Space::new().height(th::S28)).push(grid).into()
     }
 
     fn profile_head<'a>(&'a self, p: &'a Profile) -> El<'a> {

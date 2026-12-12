@@ -240,6 +240,8 @@ impl AudioBackend for NoAudio {
 
 mod anywhere;
 mod awake;
+mod backrooms;
+mod deeplink;
 mod local;
 mod menu;
 mod nowplaying;
@@ -249,6 +251,7 @@ mod setup;
 mod update;
 
 struct Desktop {
+    backrooms: backrooms::Bridge,
     app: App,
     setup: setup::Setup,
     updater: update::Updater,
@@ -275,6 +278,8 @@ struct Desktop {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Msg {
+    Link(Option<tapedeck_core::backrooms::DeepLink>),
+    Backrooms(backrooms::Event),
     App(Message),
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
@@ -508,6 +513,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     let (w, h) = window_size();
     let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
     let d = Desktop {
+        backrooms: backrooms::Bridge::new(&mut app, !dev && !quiet_mode()),
         app,
         setup,
         updater,
@@ -568,11 +574,13 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 | Message::ListScrolled(_)
         )
     );
+    let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
     let t = update_inner(d, m);
     if ui_only {
         return t;
     }
-    Task::batch([t, sync_window(d), now_playing(d)])
+    let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
+    Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
 
 /// One HTTP client for cover art (one TLS setup, a time limit so a stuck fetch can't pile up).
@@ -585,7 +593,9 @@ fn art_client() -> &'static reqwest::Client {
 fn now_playing(d: &mut Desktop) -> Task<Msg> {
     let app = &d.app;
     let track = app.current_track();
-    d.np.sync(&nowplaying::Now { track, playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() });
+    let now = nowplaying::Now { track, playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() };
+    d.np.sync(&now);
+    d.backrooms.publish(&now, app.following.is_some());
     let Some(id) = d.np.want_art(track) else { return Task::none() };
     let Some(url) = track.and_then(|t| t.cover.as_deref()).map(|c| app.client().cover_url(c, 600)) else { return Task::none() };
     Task::perform(
@@ -599,6 +609,14 @@ fn now_playing(d: &mut Desktop) -> Task<Msg> {
 
 fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Link(link) => {
+            if let Some(link) = link { d.backrooms.enqueue(link); }
+            window::latest().and_then(|id| window::minimize(id, false).chain(window::gain_focus(id)))
+        }
+        Msg::Backrooms(event) => d.backrooms.update(&mut d.app, event),
+        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms)) => {
+            d.backrooms.controls(&mut d.app, m)
+        }
         Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
         Msg::Remote(r) => {
             use nowplaying::Remote as R;
@@ -794,6 +812,7 @@ fn subscription(d: &Desktop) -> Subscription<Msg> {
         d.setup.subscription().map(Msg::Setup),
         d.updater.subscription().map(Msg::Update),
         nowplaying::commands().map(Msg::Remote),
+        deeplink::links().map(Msg::Link),
     ];
     if d.awaiting_first_frame {
         subs.push(window::frames().map(|_| Msg::FirstFrame));
@@ -939,6 +958,16 @@ fn main() -> iced::Result {
     let quiet = quiet_mode();
     if quiet {
         quiet::rerun_in_bundle();
+    }
+    if !quiet {
+        match deeplink::start(&args) {
+            Ok(true) => (),
+            Ok(false) => return Ok(()),
+            Err(_) => {
+                menu::warn("Could not reach the Tapedeck player. Please try opening it again.");
+                return Ok(());
+            }
+        }
     }
     let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
     let onboarding = starts_onboarding();

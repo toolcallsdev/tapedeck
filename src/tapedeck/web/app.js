@@ -1,6 +1,17 @@
 // tapedeck web console. Vanilla JS, no build step. Every catalog string is inserted with textContent (no innerHTML).
 "use strict";
 
+// Consume once, before the phone navigation stack sees the fragment. If signed out,
+// keep the link only in memory until login. Neither a resize nor Back replays it.
+function takeLink() {
+  const hash = location.hash;
+  if (!/^#\/(play|listen-along)\//.test(hash)) return null;
+  history.replaceState(null, "", "#/discover");
+  return hash;
+}
+let pendingLink = takeLink();
+window.addEventListener("hashchange", () => { pendingLink = takeLink(); });
+
 const $ = (sel) => document.querySelector(sel);
 const view = $("#view");
 let TOKEN = localStorage.getItem("tapedeck.token") || "";
@@ -134,6 +145,7 @@ function toast(msg, isError = false, action = null) {
 
 // ---------- auth ----------
 function signOut() {
+  handoff.detach();
   if (TOKEN) fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } }).catch(() => {});
   closeFs();
   closeQueue();
@@ -199,7 +211,34 @@ function event(track, kind) {
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
 
+const handoff = createHandoff({
+  audio, api,
+  cue: track => setList([track], 0, "", false),
+  notify: message => toast(message, true),
+  status(host, prompt) {
+    $("#follow").hidden = !host;
+    $("#follow-label").textContent = host ? `Listening along with @${host}` : "";
+    const box = $("#play-prompt");
+    box.hidden = !prompt;
+    box.replaceChildren();
+    if (!prompt) return;
+    const { track, seconds, play } = prompt;
+    box.append(h("section", { class: "play-card" }, pArt(track, 480, "", true),
+      h("strong", { text: track.title }), h("span", { class: "muted", text: artistsOf(track) }),
+      h("button", { class: "btn primary", onclick: play }, icon("play"),
+        host ? "Tap to listen along" : seconds ? `Tap to play at ${fmt(seconds)}` : "Tap to play"),
+      h("button", { class: "btn", onclick: handoff.detach }, host ? "Leave" : "Cancel")));
+  },
+});
+$("#follow-leave").addEventListener("click", handoff.detach);
+window.addEventListener("pagehide", handoff.detach);
+
 function leaveCurrent() {
+  handoff.detach();
+  recordSkip();
+}
+
+function recordSkip() {
   const t = current();
   if (!t || !P.sentPlay || P.sentFinish) return;
   const pos = audio.currentTime || 0;
@@ -208,19 +247,24 @@ function leaveCurrent() {
 
 // from: what the list is called ("Quick picks", an album title); the phone's Now Playing shows it.
 function playList(tracks, i = 0, from = "") {
+  handoff.detach();
+  setList(tracks, i, from, true);
+}
+function setList(tracks, i, from, autoplay) {
   P.endedAt = 0;  // someone chose this: never "the player moving on by itself" for the sleep timer
   const songs = tracks.filter((t) => t.video_id);
   if (!songs.length) return;
   const start = Math.max(0, songs.indexOf(tracks[i]));
-  leaveCurrent();
+  recordSkip();
   P.queue = songs;
   P.from = from;
   P.auto = new Set();
   P.playWhenFetched = false;
-  load(start);
+  load(start, autoplay);
 }
 // Autoplay: with two songs or fewer left, ask tapedeck what follows the last one (Up Next re-ranked by your taste).
 function topUp(thenPlay = false) {
+  if (handoff.following) return;
   const last = P.queue[P.queue.length - 1];
   // A request already in flight plays its first new track when it lands, so Next at the end never goes nowhere.
   if (P.fetching) { if (thenPlay) P.playWhenFetched = true; return; }
@@ -374,7 +418,7 @@ function setPlayIcon(playing, loading = false) {
   }
 }
 function next() { leaveCurrent(); if (P.i + 1 < P.queue.length) load(P.i + 1); else topUp(true); }
-function prev() { if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
+function prev() { handoff.detach(); if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
 function markPlaying() {
   const vid = current() && current().video_id;
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
@@ -427,7 +471,8 @@ audio.addEventListener("timeupdate", () => {
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
-  if (SLEEP.endOfSong) { endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  if (SLEEP.endOfSong) { handoff.detach(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
   next();
 });
@@ -452,11 +497,11 @@ audio.addEventListener("error", () => streamTrouble(true));
 audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
 let seeking = false;
 for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
-  $(id).addEventListener("input", () => (seeking = true));
+  $(id).addEventListener("input", () => { handoff.detach(); seeking = true; });
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
-const togglePlay = () => { if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
+const togglePlay = () => { handoff.detach(); if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -500,9 +545,9 @@ if ("mediaSession" in navigator) {
   set("previoustrack", prev);
   set("play", () => { if (audio.paused) togglePlay(); });
   set("pause", () => { if (!audio.paused) togglePlay(); });
-  set("seekto", (d) => { if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
+  set("seekto", (d) => { handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { handoff.detach(); audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 document.addEventListener("keydown", (e) => {
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -755,7 +800,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { P.endedAt = 0; audio.pause(); endSleep(); }
+function sleepNow() { handoff.detach(); P.endedAt = 0; audio.pause(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -790,6 +835,7 @@ document.addEventListener("click", (e) => { if (e.target.isConnected && !e.targe
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
 async function startRadio(t) {
+  handoff.detach();
   try {
     const tracks = await api(`/api/radio/${t.video_id}`);
     playList(tracks, 0);
@@ -838,6 +884,7 @@ function empty(ic, msg, ...extra) { return h("div", { class: "empty" }, icon(ic)
 const COLD_START = "Genius learns from what you play. Until it knows you, Discover shows what is popular on YouTube Music right now, with no account.";
 // An empty page says what goes there and offers one button that fills it.
 async function playMix() {
+  handoff.detach();
   try {
     const feed = await api("/api/feed");
     const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
@@ -1613,7 +1660,7 @@ function pLyricsUi() {
   if (none && pTab === "lyrics") pTab = "queue";
   const box = $("#ps-lyrics"), d = LY.data;
   box.classList.toggle("plain", !!(d && !d.synced));
-  box.replaceChildren(...(d ? d.lines.map((l) => h("p", { text: l.text, onclick: () => { if (d.synced && l.t != null && audio.duration) { audio.currentTime = l.t; } } })) : []));
+  box.replaceChildren(...(d ? d.lines.map((l) => h("p", { text: l.text, onclick: () => { if (d.synced && l.t != null && audio.duration) { handoff.detach(); audio.currentTime = l.t; } } })) : []));
   $("#ps-src").textContent = d ? `Lyrics from ${d.source}${d.synced ? " · tap a line to jump there" : ""}` : "";
   LY.k = -1;
   pLyricLine(audio.currentTime || 0);
@@ -2381,9 +2428,15 @@ async function drawRecap(r) {
 
 // ---------- router ----------
 function route() {
+  if (!TOKEN) return;
+  if (pendingLink) {
+    handoff.open(pendingLink);
+    pendingLink = null;
+  }
   fresh();  // every page change makes earlier in-flight views stale, desktop pages included
   closeMenu();
   const [, name = "discover", id] = location.hash.split("/");
+  if (name === "search") handoff.detach();
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
   view.scrollTop = 0;
   clearTimeout(importTimer);

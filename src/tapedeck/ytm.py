@@ -346,15 +346,19 @@ class YTM:
         return {"synced": False, "source": source,
                 "lines": [{"t": None, "text": ln.strip()} for ln in res["lyrics"].strip("\n").splitlines()]}
 
-    def song(self, video_id: str) -> Track:
+    def song_row(self, video_id: str) -> dict:
+        """Keep every credited channel available to privacy checks, including featured artists."""
         try:
             t = self._cached(("song", video_id), 3600,
                              lambda: self.api.get_watch_playlist(videoId=video_id, limit=1))["tracks"][0]
         except Exception as e:
             raise LookupError(f"YouTube Music has no track with id {video_id} ({type(e).__name__})") from e
-        tr = _track(t)
-        tr.video_id = video_id
-        return tr
+        if t.get("videoId") != video_id:
+            raise LookupError("YouTube Music returned another track")
+        return t
+
+    def song(self, video_id: str) -> Track:
+        return _track(self.song_row(video_id))
 
     def match(self, want: Track) -> Track | None:
         """YTM search results vary between calls, so try a second, cleaner query before giving up."""

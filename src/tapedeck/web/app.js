@@ -2459,6 +2459,38 @@ function start() {
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
+// Chrome/ChromeOS PWA install button: shown only on desktop-width layouts where the sidebar is visible,
+// so narrow windows and Android phones keep Chrome's native install banner.
+let installPrompt = null;
+const installBtn = $("#install-app");
+const hideInstallBtn = () => {
+  if (!installBtn) return;
+  const hadFocus = document.activeElement === installBtn;
+  installBtn.hidden = true;
+  if (hadFocus && view) view.focus();
+};
+window.addEventListener("beforeinstallprompt", (e) => {
+  if (!installBtn || PHONE()) return;  // phones keep Chrome's own install banner
+  e.preventDefault();
+  installPrompt = e;
+  installBtn.hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  hideInstallBtn();
+});
+if (installBtn) {
+  installBtn.addEventListener("click", async () => {
+    if (!installPrompt) return;
+    const p = installPrompt;
+    installPrompt = null;
+    hideInstallBtn();
+    try {
+      await p.prompt();
+      await p.userChoice;
+    } catch { /* ignore */ }
+  });
+}
 if (TOKEN) {
   start();
   api("/api/whoami").then((w) => { if (w.scope !== "owner") signOut(); }).catch(() => {});

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Play a shared song in tapedeck</title>
-<meta name="description" content="Open the song in tapedeck or download the free desktop app for Mac, Windows or Linux.">
+<meta name="description" content="Open the song in tapedeck or set up the free app for Mac, Windows, Linux or Chromebook.">
 <link rel="icon" href="/assets/icon.png">
 <style>
   :root {
@@ -52,16 +52,21 @@
   <a id="open" class="action" hidden>Open in tapedeck</a>
   <a id="download" class="action" hidden></a>
   <nav aria-label="Desktop downloads">
-    <a href="/download/mac">Mac</a><a href="/download/windows">Windows</a><a href="/download/linux">Linux</a>
+    <a href="/download/mac">Mac</a><a href="/download/windows">Windows</a><a href="/download/linux">Linux</a><a href="/#chromebook">Chromebook</a>
   </nav>
   <a id="preview" hidden>Open via song.link</a>
 </main>
 <script>
   const ua = navigator.userAgent;
   const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-  const os = mobile ? null : /Windows/.test(ua) ? "Windows" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : null;
+  const chromebook = !mobile && /CrOS/.test(ua);
+  const os = mobile || chromebook ? null : /Windows/.test(ua) ? "Windows" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : null;
   const el = id => document.getElementById(id);
-  if (os) {
+  if (chromebook) {
+    el("download").textContent = "Set up on Chromebook";
+    el("download").href = "/#chromebook";
+    el("download").hidden = false;
+  } else if (os) {
     el("download").textContent = "Download for " + os;
     el("download").href = "/download/" + os.toLowerCase();
     el("download").hidden = false;

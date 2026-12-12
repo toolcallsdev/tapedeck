@@ -662,8 +662,20 @@ function renderQueue() {
   if (PHONE()) pRenderQueue();
   if (queuePanel.hidden) return;
   $("#queue-count").textContent = P.queue.length ? `${P.queue.length - P.i - 1 < 0 ? 0 : P.queue.length - P.i - 1} up next` : "";
-  if (!P.queue.length) { queueList.replaceChildren(h("li", { class: "q-empty muted", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." })); return; }
+  // The redraw replaces the button that was pressed (Remove, Play next): focus moves to the same button on the
+  // row now in its place (or the row above), so the keyboard never drops back to the top of the page.
+  const was = queueList.contains(document.activeElement) ? document.activeElement : null;
+  const at = was ? [...queueList.children].indexOf(was.closest("li")) : -1;
+  if (!P.queue.length) {
+    queueList.replaceChildren(h("li", { class: "q-empty muted", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." }));
+    if (was) $("#queue-close").focus();
+    return;
+  }
   queueList.replaceChildren(...P.queue.map((t, k) => queueRow(t, k)));
+  if (at < 0) return;
+  const row = queueList.children[Math.min(at, queueList.children.length - 1)];
+  const same = [...row.querySelectorAll("button")].find((b) => b.title === was.title && !b.disabled);
+  (same || row.querySelector("button")).focus();
 }
 function queueRow(t, k) {
   const grip = h("button", { class: "icon q-grip", title: "Drag to reorder (or Up and Down arrow keys)", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));

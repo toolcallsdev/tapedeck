@@ -117,3 +117,44 @@ def test_space_presses_a_button_reached_with_the_keyboard():
     # A button only clicked with the mouse keeps Space as play/pause, as does the page itself.
     assert _space("BUTTON", False) == {"toggled": 1, "prevented": True}
     assert _space("BODY", False) == {"toggled": 1, "prevented": True}
+
+
+QUEUE_DOM = """
+const TITLES = ["Play this track", "Play next", "Remove from queue"];
+function queueRow(t, k) {
+  const li = { k, buttons: [] };
+  for (const title of TITLES) li.buttons.push({ title, disabled: false, closest: () => li, focus() { document.activeElement = this; } });
+  li.querySelectorAll = () => li.buttons;
+  li.querySelector = () => li.buttons[0];
+  return li;
+}
+globalThis.document = { activeElement: null };
+const queueList = { children: [], contains(e) { return this.children.some((r) => r.buttons.includes(e)); },
+                    replaceChildren(...rows) { this.children = rows.filter((r) => r.buttons); } };
+const queuePanel = { hidden: false };
+const closeBtn = { focus() { document.activeElement = this; }, id: "close" };
+const $ = (s) => s === "#queue-close" ? closeBtn : { textContent: "" };
+const PHONE = () => false, h = () => ({}), pRenderQueue = () => {};
+const P = { queue: ["a", "b", "c"].map((v) => ({ video_id: v })), i: 0 };
+"""
+
+
+def test_queue_buttons_keep_keyboard_focus_after_the_list_is_redrawn():
+    got = run(fn("renderQueue") + QUEUE_DOM + """
+    renderQueue();
+    queueList.children[1].buttons[2].focus();     // Remove on the second row, reached with the keyboard
+    P.queue.splice(1, 1);                         // removeFromQueue, then the redraw
+    renderQueue();
+    const a = document.activeElement;
+    const first = { inList: queueList.contains(a), row: a.closest().k, title: a.title };
+    // Remove the last row: focus moves to the row above it.
+    P.queue.splice(1, 1);
+    renderQueue();
+    const b = document.activeElement;
+    // Nothing left: focus goes to the panel's close button.
+    P.queue = []; P.i = -1;
+    renderQueue();
+    console.log(JSON.stringify({ first, second: { row: b.closest().k, title: b.title }, empty: document.activeElement.id }));
+    """)
+    assert got == {"first": {"inList": True, "row": 1, "title": "Remove from queue"},
+                   "second": {"row": 0, "title": "Remove from queue"}, "empty": "close"}

@@ -208,7 +208,7 @@ fn register() -> io::Result<()> {
     };
     run(&["add", root, "/ve", "/d", "URL:Tapedeck", "/f"])?;
     run(&["add", root, "/v", "URL Protocol", "/d", "", "/f"])?;
-    run(&["add", &command, "/ve", "/d", &format!("\"{}\" \"%1\"", exe.display()), "/f"])
+    run(&["add", &command, "/ve", "/d", &format!("\"{}\" --url \"%1\"", exe.display()), "/f"])
 }
 
 #[cfg(target_os = "linux")]

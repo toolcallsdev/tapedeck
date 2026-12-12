@@ -949,11 +949,24 @@ mod quiet {
     pub fn step_back(_: Option<i32>) {}
 }
 
+fn removal_mode(args: &[String]) -> Option<bool> {
+    match args {
+        [remove] if remove == "--remove-server" => Some(false),
+        [remove, delete] if remove == "--remove-server" && delete == "--delete-data" => Some(true),
+        _ => None,
+    }
+}
+
 fn main() -> iced::Result {
     let _ = STARTED.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--remove-server") {
-        remove_server(args.iter().any(|a| a == "--delete-data"));
+    if let Some(delete_data) = removal_mode(&args) {
+        remove_server(delete_data);
+    }
+    if args.first().is_some_and(|arg| arg == "--url")
+        && !(args.len() == 2 && args[1].starts_with("tapedeck://"))
+    {
+        return Ok(());
     }
     let quiet = quiet_mode();
     if quiet {
@@ -999,6 +1012,17 @@ fn main() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_launches_never_select_server_removal() {
+        let mode = |args: &[&str]| super::removal_mode(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(mode(&["tapedeck://x", "--remove-server", "--delete-data"]), None);
+        assert_eq!(mode(&["--remove-server", "tapedeck://x"]), None);
+        assert_eq!(mode(&["--url", "--remove-server", "--delete-data"]), None);
+        assert_eq!(mode(&["--remove-server", "--delete-data", "extra"]), None);
+        assert_eq!(mode(&["--remove-server"]), Some(false));
+        assert_eq!(mode(&["--remove-server", "--delete-data"]), Some(true));
+    }
+
     use super::*;
 
     #[test]

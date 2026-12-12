@@ -85,6 +85,7 @@ def _spare_lock(key: str) -> threading.Lock:
     with _feed_locks_guard:
         return _spare_locks.setdefault(key, threading.Lock())
 _streams: dict[str, tuple[str, float]] = {}
+_streams_inflight: dict[str, list] = {}  # video_id -> [Event, url | None, BaseException | None]
 _streams_lock = threading.Lock()
 _jobs: "queue.Queue[tuple[int | None, list[dict] | None]]" = queue.Queue()
 _worker: threading.Thread | None = None
@@ -316,20 +317,45 @@ def _prefetch_feed(shelves: list[dict]) -> None:
 
 
 def resolve_stream(video_id: str, fresh: bool = False) -> str:
+    slot = None
+    wait_slot = None
     with _streams_lock:
         hit = _streams.get(video_id)
-    if hit and not fresh and time.time() < hit[1]:
-        return hit[0]
-    if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
-        stream.reset_fast()
-    url = stream.resolve(video_id)
-    exp = parse_qs(urlparse(url).query).get("expire", [None])[0]
-    with _streams_lock:
-        _streams[video_id] = (url, (float(exp) if exp else time.time() + 3 * 3600) - 600)
-        if len(_streams) > 500:
-            for k in sorted(_streams, key=lambda k: _streams[k][1])[:100]:
-                _streams.pop(k, None)
-    return url
+        if hit and not fresh and time.time() < hit[1]:
+            return hit[0]
+        if not fresh:
+            wait_slot = _streams_inflight.get(video_id)
+            if wait_slot is None:
+                slot = [threading.Event(), None, None]
+                _streams_inflight[video_id] = slot
+    if wait_slot is not None and wait_slot[0].wait(timeout=30):
+        if wait_slot[2] is not None:
+            raise wait_slot[2]
+        if wait_slot[1] is not None:
+            return wait_slot[1]
+    try:
+        if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
+            stream.reset_fast()
+        url = stream.resolve(video_id)
+        exp = parse_qs(urlparse(url).query).get("expire", [None])[0]
+        with _streams_lock:
+            _streams[video_id] = (url, (float(exp) if exp else time.time() + 3 * 3600) - 600)
+            if len(_streams) > 500:
+                for k in sorted(_streams, key=lambda k: _streams[k][1])[:100]:
+                    _streams.pop(k, None)
+        if slot is not None:
+            slot[1] = url
+        return url
+    except BaseException as exc:
+        if slot is not None:
+            slot[2] = exc
+        raise
+    finally:
+        if slot is not None:
+            with _streams_lock:
+                if _streams_inflight.get(video_id) is slot:
+                    _streams_inflight.pop(video_id, None)
+            slot[0].set()
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------

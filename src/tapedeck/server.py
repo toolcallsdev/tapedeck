@@ -812,11 +812,24 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from up.iter_content(128 * 1024)
+            yield from _stream_chunks(up)
         finally:
             up.close()
 
     return StreamingResponse(chunks(), status_code=status, media_type="audio/mp4", headers=out)
+
+
+def _stream_chunks(up, size: int = 64 * 1024):
+    """Forward upstream audio as soon as bytes arrive. requests' iter_content(N) calls urllib3's read(N),
+    which blocks until a full N bytes accumulate; read1(N) yields the first TCP read right away so MP4
+    headers (~3 KB) reach the player immediately instead of waiting for a full chunk."""
+    raw = getattr(up, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    if callable(read1):
+        while chunk := read1(size):
+            yield chunk
+        return
+    yield from up.iter_content(size)
 
 
 def _fetch_cover(u: str):
@@ -1135,4 +1148,4 @@ def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning")
+    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning", timeout_keep_alive=65)

@@ -70,6 +70,10 @@ Check ((Test-Path $startLnk) -and $shell.CreateShortcut($startLnk).TargetPath -e
 Check ((Test-Path $desktopLnk) -and $shell.CreateShortcut($desktopLnk).TargetPath -eq $exe) "desktop shortcut $desktopLnk opens the app"
 Check ((Get-ItemProperty $uninstallKey -ErrorAction SilentlyContinue).DisplayName -eq 'Tapedeck') 'Apps & Features entry (per user)'
 Check ((Get-ItemProperty $linkKey).'(default)' -eq "`"$exe`" --url `"%1`"") 'tapedeck:// opens the installed app'
+# The self-updater (update.rs installed() and writable()) accepts the installed folder.
+$env:TAPEDECK_INSTALLED_APP = $app
+cargo test --release -p tapedeck-desktop the_installed_app_can_update_itself -- --ignored --nocapture
+if ($LASTEXITCODE -ne 0) { throw "the_installed_app_can_update_itself failed ($LASTEXITCODE)" }
 
 # 2. First launch on a computer without a server: the welcome screen (it starts unpacking the runtime behind it).
 Time-Launch 'first'

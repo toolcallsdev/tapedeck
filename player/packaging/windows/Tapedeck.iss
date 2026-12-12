@@ -76,8 +76,8 @@ Filename: "{app}\tapedeck-player.exe"; Description: "Launch Tapedeck"; Flags: po
 
 [UninstallRun]
 ; Stops and removes the background server the app set up, keeping the user's data; --quiet prints instead of
-; showing a dialog.
-Filename: "{app}\tapedeck-player.exe"; Parameters: "--remove-server --quiet"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServer"
+; showing a dialog, and logoutput puts what it prints in the uninstall log (/LOG).
+Filename: "{app}\tapedeck-player.exe"; Parameters: "--remove-server --quiet"; Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveServer"
 
 [UninstallDelete]
 ; What the app's self-updater (update.rs) leaves between an update and the next launch.

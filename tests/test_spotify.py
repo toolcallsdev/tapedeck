@@ -80,8 +80,8 @@ def test_partial_data_does_not_crash():
 def test_malformed_pages_raise_valueerror(entity):
     try:
         parse_embed(page(entity))
-    except ValueError:
-        pass
+    except ValueError as e:
+        assert "TypeError" not in str(e) and "KeyError" not in str(e) and "AttributeError" not in str(e)
 
 
 def test_http_404_or_403_says_playlist_is_private_not_down(monkeypatch):

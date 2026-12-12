@@ -30,7 +30,7 @@ def parse_embed(html: str) -> tuple[str, list[Track], bool]:
     try:
         return _parse(html)
     except (AttributeError, KeyError, TypeError) as e:
-        raise ValueError(f"Spotify embed page has an unexpected shape ({type(e).__name__}: {e})") from e
+        raise ValueError("Spotify embed page has an unexpected shape; the page format may have changed") from e
 
 
 NOT_SHARED = ("Spotify won't show this playlist: it's private or it was deleted. In Spotify, open the playlist, "

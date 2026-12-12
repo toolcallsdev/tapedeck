@@ -40,6 +40,7 @@ impl State {
 pub struct HttpSource {
     shared: Arc<Shared>,
     pos: u64,
+    seekable: Arc<AtomicBool>,
 }
 
 impl HttpSource {
@@ -58,7 +59,17 @@ impl HttpSource {
             .name("tapedeck-fetch".into())
             .spawn(move || fetch(&url, &bg, idle))
             .expect("spawn fetch thread");
-        Self { shared, pos: 0 }
+        Self { shared, pos: 0, seekable: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// A fresh seekable view over the same background download starting at byte 0.
+    pub fn rewind_view(&self) -> Self {
+        Self { shared: self.shared.clone(), pos: 0, seekable: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// Shared handle controlling what `MediaSource::is_seekable` reports.
+    pub fn seekable_flag(&self) -> Arc<AtomicBool> {
+        self.seekable.clone()
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -287,7 +298,7 @@ impl Seek for HttpSource {
 
 impl symphonia::core::io::MediaSource for HttpSource {
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable.load(Ordering::Acquire)
     }
     fn byte_len(&self) -> Option<u64> {
         self.wait_len()

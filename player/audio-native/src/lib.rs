@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -508,6 +508,40 @@ fn push_for_gen(shared: &Shared, producer: &Mutex<HeapProd<f32>>, generation: u6
     Some(prod.push_slice(samples))
 }
 
+fn probe_source(source: HttpSource) -> symphonia::core::errors::Result<Box<dyn FormatReader>> {
+    // MP4 ftyp+moov+sidx+first moof fit in the first ~4 KB; a 64 KB probe/read buffer starts decoding
+    // on the very first HTTP chunk instead of over-buffering 256 KB.
+    let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions { buffer_len: 64 * 1024 });
+    let mut hint = Hint::new();
+    hint.with_extension("m4a").mime_type("audio/mp4");
+    symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+        .map(|p| p.format)
+}
+
+/// Read the stream's header and get a reader for its packets.
+///
+/// Symphonia's ISO-MP4 reader walks every top-level atom when the source reports itself as
+/// seekable, which forces a fragmented YouTube m4a (20–35 moof/mdat pairs) to finish downloading
+/// before the first sample plays. Probe as non-seekable first so it stops right after `sidx`, then
+/// turn seeking back on; if `moov` sits at the end of the file, fall back to a full seekable probe
+/// reusing the same background download.
+fn open_format(source: HttpSource) -> Result<Box<dyn FormatReader>, String> {
+    let fallback = source.rewind_view();
+    let seekable = source.seekable_flag();
+    seekable.store(false, Ordering::Release);
+    match probe_source(source) {
+        Ok(format) => {
+            seekable.store(true, Ordering::Release);
+            Ok(format)
+        }
+        // I/O failure (cancelled, 404, connection lost): retrying the same download won't help.
+        // Never put the URL in a message: it carries the token as `?t=`.
+        Err(symphonia::core::errors::Error::IoError(e)) => Err(format!("can't read the stream: {e}")),
+        Err(_) => probe_source(fallback).map_err(|e| format!("can't read the stream: {e}")),
+    }
+}
+
 fn decode_track(
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
@@ -528,30 +562,19 @@ fn decode_track(
     if stale() {
         return;
     }
-    // MP4 ftyp+moov+sidx+first moof fit in the first ~4 KB; a 64 KB probe/read buffer starts decoding
-    // on the very first HTTP chunk instead of over-buffering 256 KB.
-    let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions { buffer_len: 64 * 1024 });
-    let mut hint = Hint::new();
-    hint.with_extension("m4a").mime_type("audio/mp4");
-    let probed = match symphonia::default::get_probe().format(
-        &hint,
-        mss,
-        &FormatOptions { enable_gapless: true, ..Default::default() },
-        &MetadataOptions::default(),
-    ) {
-        Ok(p) => p,
-        // Never put `url` in a message: it carries the token as `?t=`.
-        Err(e) => return fail(format!("can't read the stream: {e}")),
+    let mut format = match open_format(source) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
     };
-    let mut format = probed.format;
     let Some(track) = format.default_track().cloned() else { return fail("no audio track".into()) };
     let params = &track.codec_params;
     let in_rate = params.sample_rate.unwrap_or(44_100);
     if !stale() {
-        if let (Some(n), Some(tb)) = (params.n_frames, params.time_base) {
+        let n_frames = params.n_frames.filter(|&n| n > 0);
+        if let (Some(n), Some(tb)) = (n_frames, params.time_base) {
             let t = tb.calc_time(n);
             store_f64(&shared.duration, t.seconds as f64 + t.frac);
-        } else if let Some(n) = params.n_frames {
+        } else if let Some(n) = n_frames {
             store_f64(&shared.duration, n as f64 / in_rate as f64);
         }
     }
@@ -1108,5 +1131,111 @@ mod tests {
         let unused = p.preloaded.as_ref().unwrap().1.shared().clone();
         p.load("http://127.0.0.1:9/different");
         assert!(unused.cancel.load(Ordering::Relaxed));
+    }
+
+    /// Laid out like YouTube's m4a: ftyp, moov, sidx, then eight 1 s moof+mdat fragments (a quiet 440 Hz tone).
+    const FRAGMENTED: &[u8] = include_bytes!("../tests/fixtures/fragmented.m4a");
+    /// A plain MP4 with its index (moov) after the audio, as ffmpeg writes by default.
+    const MOOV_AT_END: &[u8] = include_bytes!("../tests/fixtures/moov-at-end.m4a");
+
+    /// A one-connection server: says the whole length, sends the first `send` bytes, then keeps the connection
+    /// open and silent for `hold` (a slow link that has not delivered the rest yet).
+    fn serve(body: &'static [u8], send: usize, hold: Duration) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/s", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).is_ok_and(|n| n > 0) && line.trim() != "" {
+                line.clear();
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n", body.len());
+            let _ = c.write_all(head.as_bytes());
+            let _ = c.write_all(&body[..send]);
+            let _ = c.flush();
+            std::thread::sleep(hold);
+        });
+        url
+    }
+
+    /// First packet decoded, and the seconds the reader says the song lasts.
+    fn first_sound(source: HttpSource) -> Result<(usize, f64), String> {
+        let mut format = open_format(source)?;
+        let track = format.default_track().cloned().ok_or("no track")?;
+        let tb = track.codec_params.time_base.ok_or("no time base")?;
+        let t = tb.calc_time(track.codec_params.n_frames.ok_or("no length")?);
+        let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
+        loop {
+            let packet = format.next_packet().map_err(|e| e.to_string())?;
+            let frames = dec.decode(&packet).map_err(|e| e.to_string())?.frames();
+            if frames > 0 {
+                return Ok((frames, t.seconds as f64 + t.frac));
+            }
+        }
+    }
+
+    /// On a slow link the first sound must not wait for the whole song: YouTube's m4a has its fragment headers spread
+    /// over the file, and reading all of them first meant downloading all of it (12 s on a 2.4 Mbit/s link).
+    #[test]
+    fn sound_starts_before_the_whole_song_arrives() {
+        // ftyp + moov + sidx + the first two fragments; the other six are still on their way.
+        let url = serve(FRAGMENTED, 7722, Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(first_sound(HttpSource::open(&url, None))));
+        let got = rx.recv_timeout(Duration::from_secs(3)).expect("waited for the rest of the song before playing");
+        let (frames, secs) = got.expect("the first fragment decodes");
+        assert!(frames > 0);
+        assert!((secs - 8.0).abs() < 0.2, "length {secs}");
+    }
+
+    /// A file with its index at the end can only be read by looking at the end: that still works.
+    #[test]
+    fn a_file_with_its_index_at_the_end_still_plays() {
+        let url = serve(MOOV_AT_END, MOOV_AT_END.len(), Duration::ZERO);
+        let (frames, secs) = first_sound(HttpSource::open(&url, None)).expect("moov after mdat still opens");
+        assert!(frames > 0);
+        assert!((secs - 2.0).abs() < 0.2, "length {secs}");
+    }
+
+    /// After the quick start, seeking inside the song still lands where asked.
+    #[test]
+    fn a_quick_start_can_still_seek() {
+        let url = serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO);
+        let mut format = open_format(HttpSource::open(&url, None)).unwrap();
+        let track = format.default_track().cloned().unwrap();
+        for to in [5.0f64, 1.5, 6.5] {
+            let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
+            let s = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }).expect("seek");
+            let t = track.codec_params.time_base.unwrap().calc_time(s.actual_ts);
+            let landed = t.seconds as f64 + t.frac;
+            assert!((landed - to).abs() < 0.1, "asked {to}, landed {landed}");
+            assert!(format.next_packet().is_ok(), "a packet follows the seek to {to}");
+        }
+    }
+
+    /// After the quick start, playing straight through a fragmented m4a reaches EOF cleanly.
+    #[test]
+    fn a_quick_start_plays_to_the_end() {
+        let url = serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO);
+        let mut format = open_format(HttpSource::open(&url, None)).unwrap();
+        let track = format.default_track().cloned().unwrap();
+        let rate = track.codec_params.sample_rate.unwrap() as f64;
+        let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
+        let mut total_frames = 0usize;
+        loop {
+            match format.next_packet() {
+                Ok(packet) => {
+                    total_frames += dec.decode(&packet).unwrap().frames();
+                }
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(e) => panic!("unexpected error before EOF: {e}"),
+            }
+        }
+        let secs = total_frames as f64 / rate;
+        assert!((secs - 8.0).abs() < 0.3, "decoded {secs:.2} s from an 8 s fixture");
     }
 }

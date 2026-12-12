@@ -887,8 +887,9 @@ mod tests {
             out_thread: None,
         };
         p.load("http://127.0.0.1:9/never");
-        // A song that failed to load (what the decoder's `fail` leaves): its "finished" is what moves the
-        // queue on, and no decoder is left to set it again, so a seek must not clear it. (The decoder here is
+        // A song that failed to load (what the decoder's `fail` leaves): it stays finished with its error (the
+        // app keeps a never-started failed song current with Retry), and no decoder is left to set it again,
+        // so a seek must not clear it. (The decoder here is
         // still retrying the dead address for many seconds, so it doesn't touch these meanwhile.)
         *p.shared.error.lock().unwrap() = Some("can't read the stream".into());
         p.shared.finished.store(true, Ordering::Relaxed);

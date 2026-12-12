@@ -1656,6 +1656,8 @@ impl App {
             match fx {
                 Effect::Load { video_id, play, .. } => {
                     self.held_at_end = false;
+                    // A new try: an old failure of this song must not keep its next failure quiet.
+                    self.row_errors.remove(&video_id);
                     self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
@@ -3707,7 +3709,12 @@ impl App {
                 self.preloaded_next = Some(next_id);
             }
         }
-        let finished = self.audio.is_finished();
+        // A song that failed to load also reports finished (the native backend ends its stream on an error). It never
+        // started, so it is not a play: it stays current with its red row and Retry, instead of logging "finish" and
+        // starting the next song, which fails the same way while the server is refused (2026-12-12: ~110 songs at
+        // ~3 a second). A song that breaks after it started still moves on, as before.
+        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let finished = self.audio.is_finished() && !failed_to_start;
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
@@ -3729,7 +3736,8 @@ impl App {
             self.held_at_end |= finished;
             return self.run(fx);
         }
-        if finished && !self.held_at_end && self.following.is_none() {
+        let moved_on = finished && !self.held_at_end && self.following.is_none();
+        if moved_on {
             fx.extend(self.queue.on_ended());
         }
         // Lyric line change starts its 180 ms highlight.
@@ -3739,18 +3747,22 @@ impl App {
                 self.lyric_line = (at, Instant::now());
             }
         }
-        if let Some(e) = self.audio.error() {
+        // After moving on, the error belongs to the song that just ended, not the new current one; the load clears it.
+        if let Some(e) = self.audio.error().filter(|_| !moved_on) {
             // The playing song's row turns red with the reason; a toast repeats it with Retry.
             let cur = self.queue.current().cloned();
             let why = play_error(&e);
-            if let Some(v) = cur.as_ref().and_then(|t| t.video_id.clone()) {
-                self.row_errors.entry(v).or_insert_with(|| why.to_owned());
-            }
             let msg = match &cur {
                 Some(t) => format!("Could not play \u{201c}{}\u{201d}. {why}.", t.title),
                 None => format!("Can't play: {e}"),
             };
-            if self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg) {
+            // Said once per failure: the error stays until the next load, and a closed or expired toast must not
+            // come back on the next tick (nor push out other toasts).
+            let new = match cur.as_ref().and_then(|t| t.video_id.clone()) {
+                Some(v) => self.row_errors.insert(v, why.to_owned()).is_none(),
+                None => self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg),
+            };
+            if new {
                 return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
@@ -4344,6 +4356,8 @@ mod tests {
         pub speaker: Option<String>,
         pub finished: bool,
         pub paused: bool,
+        /// What `error()` answers: the native backend reports a failed load as an error and as finished.
+        pub error: Option<String>,
         /// What `position()` answers: above 0 once "audio" is sounding.
         pub pos: f64,
     }
@@ -4395,7 +4409,7 @@ mod tests {
             self.0.borrow().finished
         }
         fn error(&self) -> Option<String> {
-            None
+            self.0.borrow().error.clone()
         }
     }
 
@@ -5156,6 +5170,87 @@ mod tests {
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// 2026-12-12: the server got only the first 1 MB of every song, and the app went through ~110 songs at ~3 a
+    /// second, each logged as "finish". A song that fails to load stays put with its Retry toast.
+    #[test]
+    fn a_failed_song_does_not_count_as_finished_or_skip_ahead() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("bad", "c"), song("next", "c")], 0));
+        let loads = calls.borrow().loads;
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("server said 502".into());
+            c.finished = true;
+        }
+        for _ in 0..5 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert_eq!(calls.borrow().loads, loads, "moved on to the next song after a failed one");
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+        assert!(app.row_errors.contains_key("bad"));
+        assert!(app.toast_retry.is_some(), "no Retry offered");
+        // Closed, the toast stays closed while the error is still there.
+        let _ = app.update(Message::ToastClose);
+        for _ in 0..3 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(app.toast.is_none(), "the error toast came back after it was closed");
+        // Retry loads the same song again.
+        calls.borrow_mut().error = None;
+        calls.borrow_mut().finished = false;
+        let _ = app.update(Message::RetryPlay);
+        assert_eq!(calls.borrow().loads, loads + 1);
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+    }
+
+    /// A song that fails, is left with Next, and fails again when it comes back is announced again.
+    #[test]
+    fn a_song_that_fails_again_is_announced_again() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("x", "c"), song("y", "c")], 0));
+        let fail = |calls: &Rc<RefCell<Calls>>| {
+            let mut c = calls.borrow_mut();
+            c.error = Some("server said 502".into());
+            c.finished = true;
+        };
+        fail(&calls);
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast_retry.is_some());
+        let _ = app.update(Message::ToastClose);
+        // Next, then back: each load clears the backend's error (as the native one does).
+        for m in [Message::Next, Message::Prev] {
+            {
+                let mut c = calls.borrow_mut();
+                c.error = None;
+                c.finished = false;
+            }
+            let _ = app.update(m);
+        }
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("x"));
+        fail(&calls);
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast_retry.is_some(), "a second failure of the same song said nothing");
+    }
+
+    /// A song that breaks after it started playing still moves on to the next one, as before.
+    #[test]
+    fn a_song_that_breaks_after_it_started_moves_on() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let loads = calls.borrow().loads;
+        calls.borrow_mut().pos = 150.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection reset".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().loads, loads + 1, "stuck on a song that had played");
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v2"));
+        assert!(!app.row_errors.contains_key("v2"), "the next song was blamed for the last one's error");
     }
 
     #[test]

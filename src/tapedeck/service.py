@@ -320,6 +320,8 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
         hit = _streams.get(video_id)
     if hit and not fresh and time.time() < hit[1]:
         return hit[0]
+    if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
+        stream.reset_fast()
     url = stream.resolve(video_id)
     exp = parse_qs(urlparse(url).query).get("expire", [None])[0]
     with _streams_lock:

@@ -1,15 +1,19 @@
 """Spotify catalog without an account or API key: public embed pages carry the track list."""
 import json
 import re
+from collections.abc import Callable
 
 import requests
 
-from . import config
+from . import config, http_pool
 from .models import Track, Unreachable
 
 LINK = re.compile(r"(?:open\.spotify\.com/(?:intl-[\w-]+/)?|spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})")
-NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL)
+NEXT_DATA = re.compile(r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.DOTALL)
 EMBED_CAP = 100  # playlist embeds stop at 100 tracks (probe 2026-11-02)
+MAX_BYTES = 4 * 1024 * 1024
+TIMEOUT = (5, 15)
+_ORIG_GET = requests.get
 
 
 def parse_link(text: str) -> tuple[str, str] | None:
@@ -22,6 +26,8 @@ def _id(uri: str | None) -> str | None:
 
 
 def _secs(ms) -> int | None:
+    if isinstance(ms, bool):
+        return None
     return round(ms / 1000) if ms else None
 
 
@@ -56,25 +62,56 @@ def _parse(html: str) -> tuple[str, list[Track], bool]:
         raise ValueError("Spotify embed page has no track data; the page format may have changed") from e
     name = entity.get("name") or entity.get("title") or ""
     if entity.get("type") == "track":
-        t = Track(title=name, artists=[a["name"] for a in entity.get("artists") or [] if isinstance(a, dict) and a.get("name")],
-                  duration=_secs(entity.get("duration")), spotify_id=_id(entity.get("uri")))
+        t = Track(
+            title=name,
+            artists=[a["name"] for a in entity.get("artists") or []
+                     if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]],
+            duration=_secs(entity.get("duration")),
+            spotify_id=_id(entity.get("uri")),
+        )
         return name, [t], False
     album = name if entity.get("type") == "album" else None
     tracks = [
-        Track(title=i["title"], artists=[i["subtitle"]] if i.get("subtitle") else [],
-              duration=_secs(i.get("duration")), album=album, spotify_id=_id(i.get("uri")))
+        Track(
+            title=i["title"],
+            artists=[i["subtitle"]] if isinstance(i.get("subtitle"), str) and i["subtitle"].strip() else [],
+            duration=_secs(i.get("duration")),
+            album=album,
+            spotify_id=_id(i.get("uri")),
+        )
         for i in entity.get("trackList") or []
-        if isinstance(i, dict) and i.get("title")
+        if isinstance(i, dict) and isinstance(i.get("title"), str) and i["title"]
     ]
     return name, tracks, entity.get("type") == "playlist" and len(entity.get("trackList") or []) >= EMBED_CAP
 
 
-def fetch(link: str) -> tuple[str, list[Track], bool]:
+def fetch(link: str, *, fetch: Callable | None = None) -> tuple[str, list[Track], bool]:
     parsed = parse_link(link)
     if not parsed:
         raise ValueError(f"Not a Spotify playlist/album/track link: {link}")
     kind, sid = parsed
-    r = requests.get(f"https://open.spotify.com/embed/{kind}/{sid}", headers={"User-Agent": config.UA},
-                     proxies=config.proxies(), timeout=20)
-    r.raise_for_status()
-    return parse_embed(r.text)
+    url = f"https://open.spotify.com/embed/{kind}/{sid}"
+    headers = {"User-Agent": config.UA}
+    proxies = config.proxies()
+    try:
+        if fetch is not None:
+            r = fetch(url, headers=headers, proxies=proxies, timeout=TIMEOUT)
+        elif requests.get is not _ORIG_GET:
+            r = requests.get(url, headers=headers, proxies=proxies, timeout=TIMEOUT)
+        else:
+            r = http_pool.fetch_limited(
+                http_pool.thread_session("spotify"),
+                url,
+                max_bytes=MAX_BYTES,
+                timeout=TIMEOUT,
+                headers=headers,
+                proxies=proxies,
+            )
+        if getattr(r, "status_code", 200) in (403, 404):
+            raise ValueError(NOT_SHARED)
+        r.raise_for_status()
+    except requests.RequestException as e:
+        raise Unreachable(DOWN) from e
+    raw = getattr(r, "content", None)
+    html = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else (getattr(r, "text", "") or "")
+    return parse_embed(html)

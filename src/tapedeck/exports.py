@@ -36,6 +36,25 @@ PEEK_TOTAL = 256 * 1024 * 1024  # all the heads looked at in one export (200,000
 Opener = Callable[[], BinaryIO]
 
 
+class _LimitError(ValueError):
+    """A size, count, or nesting limit was exceeded — never swallowed by format detectors."""
+
+
+_ARCHIVE_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    zlib.error,
+    RuntimeError,
+    NotImplementedError,
+    EOFError,
+)
+
+
+def _archive_error(e: BaseException) -> ValueError:
+    return ValueError(f"Part of that export is damaged or unreadable ({type(e).__name__}). "
+                      "Download it again and retry.")
+
+
 @dataclass
 class Playlist:
     key: str          # stable id within the service, so importing the same export again reuses the playlist
@@ -74,21 +93,22 @@ class Export:
     def from_files(cls, files: dict[str, bytes], zips: dict[str, bytes] | None = None) -> "Export":
         """Files picked out of an unpacked export folder; `zips` are zips inside it (Apple's Tracks.json.zip)."""
         if len(files) + len(zips or {}) > MAX_ENTRIES:
-            raise ValueError("Those are too many files to be a music export")
+            raise _LimitError("Those are too many files to be a music export")
         if any(len(b) > MAX_FILE for b in files.values()):
-            raise ValueError("A file in that export is too large to be a music library")
+            raise _LimitError("A file in that export is too large to be a music library")
         walk = _Walk()
         try:
             out: dict[str, Opener] = {_clean(p): (lambda b=b: io.BytesIO(b)) for p, b in files.items() if _clean(p)}
+            walk.entries = len(out)
             for p, b in (zips or {}).items():
                 walk.nested += 1
                 if walk.nested > MAX_NESTED:
-                    raise ValueError("Those are too many zips to be a music export")
+                    raise _LimitError("Those are too many zips to be a music export")
                 try:
                     inner = walk.stack.enter_context(walk.open_zip(io.BytesIO(b)))
-                except zipfile.BadZipFile:
+                    out.update(_zip_files(inner, _clean(p) + "/", 1, walk))
+                except _ARCHIVE_ERRORS:
                     continue
-                out.update(_zip_files(inner, _clean(p) + "/", 1, walk))
         except BaseException:
             walk.stack.close()  # nothing returned, so nothing else would close what was opened
             raise
@@ -102,16 +122,31 @@ class Export:
             if path.is_dir():
                 out: dict[str, Opener] = {}
                 for f in sorted(path.rglob("*")):
+                    if not f.is_file():
+                        continue
+                    walk.entries += 1
+                    if walk.entries > MAX_ENTRIES:
+                        raise _LimitError("That folder has too many files to be a music export")
                     rel = f.relative_to(path).as_posix()
-                    if f.is_file() and f.suffix.lower() == ".zip":
-                        out.update(_zip_files(walk.stack.enter_context(walk.open_zip(f)), rel + "/", 0, walk))
-                    elif f.is_file() and f.suffix.lower() in READ_SUFFIXES:
+                    if f.suffix.lower() == ".zip":
+                        walk.nested += 1
+                        if walk.nested > MAX_NESTED:
+                            raise _LimitError("That folder has too many zips to be a music export")
+                        try:
+                            inner = walk.stack.enter_context(walk.open_zip(f))
+                            out.update(_zip_files(inner, rel + "/", 0, walk))
+                        except _ARCHIVE_ERRORS:
+                            continue
+                    elif f.suffix.lower() in READ_SUFFIXES:
                         out[rel] = (lambda f=f: f.open("rb"))
                     if len(out) > MAX_ENTRIES:
-                        raise ValueError("That folder has too many files to be a music export")
+                        raise _LimitError("That folder has too many files to be a music export")
                 return cls(out, walk.stack)
             if zipfile.is_zipfile(path):
-                return cls(_zip_files(walk.stack.enter_context(walk.open_zip(path)), "", 0, walk), walk.stack)
+                try:
+                    return cls(_zip_files(walk.stack.enter_context(walk.open_zip(path)), "", 0, walk), walk.stack)
+                except _ARCHIVE_ERRORS as e:
+                    raise _archive_error(e) from e
         except BaseException:
             walk.stack.close()
             raise
@@ -129,7 +164,7 @@ class Export:
             data = f.read(n)
         self.peeked += len(data)
         if self.peeked > PEEK_TOTAL:
-            raise ValueError("That export has too many files to look through. Choose the export your music service sent you.")
+            raise _LimitError("That export has too many files to look through. Choose the export your music service sent you.")
         return data
 
     def head_text(self, name: str, n: int = HEAD) -> str:
@@ -142,7 +177,7 @@ class Export:
         data = _read_capped(self.files[name]())
         self.total += len(data)
         if self.total > MAX_TOTAL:
-            raise ValueError("That export is too large to be a music library")
+            raise _LimitError("That export is too large to be a music library")
         return data
 
     def text(self, name: str) -> str:
@@ -198,7 +233,7 @@ def _read_capped(f) -> bytes:
     with f:
         data = f.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
-        raise ValueError("A file in that export is too large to be a music library")
+        raise _LimitError("A file in that export is too large to be a music library")
     return data
 
 
@@ -207,8 +242,8 @@ class _Walk:
 
     def __init__(self):
         self.stack = ExitStack()
-        # memory up to 32 MB, then disk; every one is entered on `stack`, which closes it
-        self.temp = functools.partial(tempfile.SpooledTemporaryFile, max_size=32 * 1024 * 1024)
+        # memory up to 4 MB, then disk; every one is entered on `stack`, which closes it
+        self.temp = functools.partial(tempfile.SpooledTemporaryFile, max_size=4 * 1024 * 1024)
         self.entries = 0
         self.nested = 0
         self.spooled = 0
@@ -224,11 +259,11 @@ class _Walk:
             declared = _declared_entries(src)
             src.seek(0)
         if self.entries + declared > MAX_ENTRIES:
-            raise ValueError("That zip has too many files to be a music export")
+            raise _LimitError("That zip has too many files to be a music export")
         return zipfile.ZipFile(src)
 
     def spool(self, z: zipfile.ZipFile, info: zipfile.ZipInfo):
-        """Copy a zip inside a zip out once (memory up to 32 MB, then a temporary file), so reading its files
+        """Copy a zip inside a zip out once (memory up to 4 MB, then a temporary file), so reading its files
         doesn't decompress the outer entry again on every seek. Stops once this export's copies pass NESTED_MAX,
         whatever the entries claim."""
         f = self.stack.enter_context(self.temp())
@@ -236,7 +271,7 @@ class _Walk:
             while chunk := src.read(1024 * 1024):
                 self.spooled += len(chunk)
                 if self.spooled > NESTED_MAX:
-                    raise ValueError("A zip inside that export is too large")
+                    raise _LimitError("A zip inside that export is too large")
                 f.write(chunk)
         f.seek(0)
         return f
@@ -247,7 +282,7 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
     for info in z.infolist():
         walk.entries += 1
         if walk.entries > MAX_ENTRIES:
-            raise ValueError("That zip has too many files to be a music export")
+            raise _LimitError("That zip has too many files to be a music export")
         if info.is_dir():
             continue
         name = _clean(prefix + info.filename)
@@ -257,12 +292,12 @@ def _zip_files(z: zipfile.ZipFile, prefix: str, depth: int, walk: _Walk) -> dict
                 continue
             walk.nested += 1
             if walk.nested > MAX_NESTED:
-                raise ValueError("That zip has too many zips inside it to be a music export")
+                raise _LimitError("That zip has too many zips inside it to be a music export")
             try:
                 inner = walk.stack.enter_context(walk.open_zip(walk.spool(z, info)))
-            except zipfile.BadZipFile:
+                out.update(_zip_files(inner, name + "/", depth + 1, walk))
+            except _ARCHIVE_ERRORS:
                 continue
-            out.update(_zip_files(inner, name + "/", depth + 1, walk))
         elif low.endswith(READ_SUFFIXES) and not PurePosixPath(name).name.startswith("._"):
             out[name] = (lambda info=info, z=z: z.open(info))
     return out
@@ -276,10 +311,8 @@ def read(export: Export) -> Library:
             lib = detect(export)
         # A damaged or odd file says so, no 500: a cut-off download (zlib.error), an encrypted entry (RuntimeError),
         # a compression Python can't read (NotImplementedError).
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, csv.Error, UnicodeError, EOFError, zlib.error,
-                NotImplementedError, RuntimeError) as e:
-            raise ValueError(f"Part of that export is damaged or unreadable ({type(e).__name__}). "
-                             "Download it again and retry.") from e
+        except (*_ARCHIVE_ERRORS, csv.Error, UnicodeError) as e:
+            raise _archive_error(e) from e
         if lib is not None:
             return lib
     raise ValueError("Tapedeck can't find a Spotify, Apple Music or YouTube Music library in that export")
@@ -323,11 +356,11 @@ def _spotify(export: Export) -> Library | None:
     seen_keys: dict[str, int] = {}
     for name in lists:
         data = export.json(name)
-        for p in (data.get("playlists") if isinstance(data, dict) else None) or []:
+        for p in _seq(data.get("playlists") if isinstance(data, dict) else None):
             if not isinstance(p, dict):
                 continue
             songs = []
-            for item in p.get("items") or []:
+            for item in _seq(p.get("items")):
                 t = item.get("track") if isinstance(item, dict) else None
                 if not isinstance(t, dict):  # a podcast episode, an audiobook or a file from the phone
                     continue
@@ -345,12 +378,12 @@ def _spotify(export: Export) -> Library | None:
         data = export.json(name)
         if not isinstance(data, dict):
             continue
-        for t in data.get("tracks") or []:
+        for t in _seq(data.get("tracks")):
             tr = isinstance(t, dict) and _track(t.get("track"), t.get("artist"), _str(t.get("album")),
                                                 spotify_id=_spotify_id(t.get("uri")))
             if tr:
                 lib.likes.append(tr)
-        for a in data.get("artists") or []:
+        for a in _seq(data.get("artists")):
             if isinstance(a, dict) and _str(a.get("name")):
                 lib.artists.append({"name": _str(a["name"])})
     return _finish(lib)
@@ -382,7 +415,7 @@ def _apple_privacy(export: Export) -> Library | None:
         for p in _list(export.json(name)):
             if p.get("Container Type") not in (None, "Playlist"):  # folders, favourites and subscribed lists
                 continue
-            ids = p.get("Playlist Item Identifiers") or []
+            ids = _seq(p.get("Playlist Item Identifiers"))
             songs = [by_id[str(i)] for i in ids if str(i) in by_id]  # songs not in your library aren't named
             title = _str(p.get("Title")) or "Apple Music playlist"
             lib.playlists.append(Playlist(str(p.get("Container Identifier") or title), title, songs))
@@ -431,8 +464,11 @@ def _apple_xml(export: Export) -> Library | None:
             head = export.head(name, 4096)  # a Music library says so at the top; anything else is never read
             if b"<plist" not in head or b"Major Version" not in head:
                 continue
+            raw = export.read(name)
             try:
-                data = plistlib.loads(export.read(name))
+                data = plistlib.loads(raw)
+            except _LimitError:
+                raise
             except (plistlib.InvalidFileException, ValueError, ExpatError):
                 continue  # an XML file that isn't a Music library
             if not isinstance(data, dict) or not isinstance(data.get("Tracks"), dict):
@@ -447,11 +483,11 @@ def _apple_xml(export: Export) -> Library | None:
                     by_id[str(t.get("Track ID", tid))] = tr
                     if t.get("Loved") or t.get("Favorited"):
                         lib.likes.append(tr)
-            for p in data.get("Playlists") or []:
+            for p in _seq(data.get("Playlists")):
                 if not isinstance(p, dict) or any(p.get(k) for k in ("Master", "Distinguished Kind", "Smart Info",
                                                                       "Smart Criteria", "Folder")):
                     continue
-                songs = [by_id[str(i.get("Track ID"))] for i in p.get("Playlist Items") or []
+                songs = [by_id[str(i.get("Track ID"))] for i in _seq(p.get("Playlist Items"))
                          if isinstance(i, dict) and str(i.get("Track ID")) in by_id]
                 title = _str(p.get("Name")) or "Apple Music playlist"
                 lib.playlists.append(Playlist(str(p.get("Playlist Persistent ID") or title), title, songs))
@@ -560,6 +596,10 @@ def _str(v) -> str:
     if isinstance(v, list):
         return ", ".join(x for x in (_str(i) for i in v) if x)
     return "" if v is None or isinstance(v, dict) else str(v).strip()
+
+
+def _seq(data) -> list:
+    return data if isinstance(data, list) else []
 
 
 def _list(data) -> list[dict]:

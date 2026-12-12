@@ -74,11 +74,20 @@ def test_partial_data_does_not_crash():
     assert [t.title for t in tracks] == ["ok"]
 
 
-@pytest.mark.parametrize("entity", [None, [], {"type": "track", "name": "x", "artists": [None]},
-                                    {"type": "playlist", "name": "p", "trackList": [None]},
-                                    {"type": "playlist", "name": "p", "trackList": [{"title": "t", "duration": "abc"}]}])
+@pytest.mark.parametrize("entity", [
+    None,
+    [],
+    {"type": "playlist", "name": "p", "trackList": [{"title": "t", "duration": "abc"}]},
+])
 def test_malformed_pages_raise_valueerror(entity):
-    try:
+    with pytest.raises(ValueError):
         parse_embed(page(entity))
-    except ValueError:
-        pass
+
+
+def test_malformed_rows_are_skipped_cleanly():
+    name, tracks, truncated = parse_embed(page({"type": "track", "name": "x", "artists": [None]}))
+    assert (name, truncated) == ("x", False)
+    assert len(tracks) == 1 and tracks[0].artists == []
+
+    name2, tracks2, truncated2 = parse_embed(page({"type": "playlist", "name": "p", "trackList": [None]}))
+    assert (name2, tracks2, truncated2) == ("p", [], False)

@@ -562,7 +562,8 @@ for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
-const togglePlay = () => { handoff.detach(); if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
+// Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
+const togglePlay = () => { handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -609,7 +610,7 @@ if ("mediaSession" in navigator) {
   set("pause", () => { if (!audio.paused) togglePlay(); });
   set("seekto", (d) => { handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { handoff.detach(); audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 document.addEventListener("keydown", (e) => {
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;

@@ -1,0 +1,52 @@
+"""Web app player bugs, run in node: each function is taken from app.js as written and called with small
+stand-ins for the page (the same approach as test_web_first_hour.py)."""
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+APP = Path(__file__).parents[1] / "src/tapedeck/web/app.js"
+NODE = shutil.which("node")
+pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
+
+
+def fn(name: str) -> str:
+    """The source of top-level `function name(...) {...}` in app.js (it ends at the first line that is just `}`)."""
+    m = re.search(rf"^function {name}\(.*?^}}$", APP.read_text(), re.MULTILINE | re.DOTALL)
+    assert m, f"app.js has no function {name}"
+    return m.group(0)
+
+
+def const(name: str) -> str:
+    """A one-line top-level `const name = ...;` from app.js."""
+    m = re.search(rf"^const {name} = .*$", APP.read_text(), re.MULTILINE)
+    assert m, f"app.js has no const {name}"
+    return m.group(0)
+
+
+def run(js: str):
+    out = subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=20, check=False)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def test_pause_while_autoplay_is_fetching_keeps_the_next_song_from_starting():
+    # Next on the last song asks Autoplay and plays its first pick when it lands. Pause before it lands must win.
+    got = run(fn("topUp") + const("togglePlay") + """
+    const handoff = { following: false, detach() {} };
+    const audio = { paused: false, pause() { this.paused = true; }, play() { this.paused = false; } };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa" }], i: 0, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
+    let land;
+    const api = () => new Promise((r) => { land = r; });
+    const renderQueue = () => {};
+    const loads = [];
+    const load = (i) => loads.push(i);
+    topUp(true);           // Next at the end of the queue
+    togglePlay();          // Pause, while Autoplay is still being asked
+    land([{ video_id: "bbbbbbbbbbb" }]);
+    setTimeout(() => console.log(JSON.stringify({ loads, paused: audio.paused, queued: P.queue.length })), 0);
+    """)
+    assert got == {"loads": [], "paused": True, "queued": 2}, "the pick is queued, but nothing starts after Pause"

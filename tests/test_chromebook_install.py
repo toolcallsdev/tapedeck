@@ -1,0 +1,349 @@
+"""End-to-end and static checks for the Chromebook Option B installer and website guide."""
+
+import os
+import pathlib
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "site" / "chromebook.sh"
+SITE_INDEX = REPO / "site" / "index.html"
+SITE_PLAY = REPO / "site" / "play" / "index.html"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_exec(path: pathlib.Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _health_ok(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _stop_pid_file(pid_file: pathlib.Path) -> None:
+    if not pid_file.exists():
+        return
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, signal.SIGTERM)
+    except (ValueError, OSError):
+        pass
+
+
+def test_chromebook_script_syntax_and_shellcheck():
+    r = subprocess.run(["/bin/sh", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+
+    dash = shutil.which("dash") or ("/bin/dash" if pathlib.Path("/bin/dash").exists() else None)
+    if dash:
+        r = subprocess.run([dash, "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stderr
+
+    sc = shutil.which("shellcheck")
+    if sc:
+        r = subprocess.run([sc, "-s", "sh", str(SCRIPT)], capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_chromebook_rejects_non_linux_and_privileged_port(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _write_exec(fake_bin / "uname", "#!/bin/sh\nprintf 'Darwin\\n'\n")
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert r.returncode != 0
+    assert "gettapedeck.pages.dev" in r.stderr
+
+    _write_exec(fake_bin / "uname", "#!/bin/sh\nprintf 'Linux\\n'\n")
+    env["TAPEDECK_PORT"] = "80"
+    r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert r.returncode != 0
+    assert "1024" in r.stderr
+
+
+def test_chromebook_end_to_end_install_upgrade_and_uninstall(tmp_path):
+    """Run site/chromebook.sh against a real local tapedeck server in a temp HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    tool_dir = tmp_path / "uv-tools"
+    venv_bin = tool_dir / "tapedeck" / "bin"
+    opened_log = tmp_path / "opened.log"
+    uv_log = tmp_path / "uv.log"
+    port = _free_port()
+
+    _write_exec(fake_bin / "uname", "#!/bin/sh\nprintf 'Linux\\n'\n")
+    _write_exec(
+        fake_bin / "garcon-url-handler",
+        f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{opened_log}'\n",
+    )
+    # Build the fake uv shim that populates tool_dir/tapedeck/bin with this repo's real Python/tapedeck.
+    py = sys.executable
+    src_dir = str(REPO / "src")
+    _write_exec(
+        fake_bin / "uv",
+        f"""#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> '{uv_log}'
+case "${{1:-}} ${{2:-}}" in
+  "tool dir")
+    printf '%s\\n' '{tool_dir}'
+    ;;
+  "tool install")
+    mkdir -p '{venv_bin}'
+    cat > '{venv_bin}/python' <<'PYSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' "$@"
+PYSH
+    cat > '{venv_bin}/tapedeck' <<'TDSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' -c 'import sys; from tapedeck.cli import main; main(sys.argv[1:])' "$@"
+TDSH
+    cat > '{venv_bin}/deno' <<'DNSH'
+#!/bin/sh
+printf 'deno 2.9.9\\n'
+DNSH
+    chmod 0755 '{venv_bin}/python' '{venv_bin}/tapedeck' '{venv_bin}/deno'
+    ;;
+  "tool uninstall")
+    rm -rf '{tool_dir}/tapedeck'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+""",
+    )
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_PORT": str(port),
+        "TAPEDECK_NO_SYSTEMD": "1",
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
+    }
+    pid_file = home / ".local" / "state" / "tapedeck-app" / "server.pid"
+    try:
+        # 1. Fresh install
+        r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert _health_ok(port), "tapedeck server did not answer /api/health"
+
+        # Setup code generated by real tapedeck server and printed by installer
+        setup_code_file = home / ".local" / "share" / "tapedeck" / "setup-code"
+        assert setup_code_file.exists(), "expected TAPEDECK_SETUP=open to create setup-code"
+        code = setup_code_file.read_text(encoding="utf-8").strip()
+        assert len(code) == 14 and code in r.stdout
+
+        # Token env file created with mode 0600
+        env_file = home / ".config" / "tapedeck" / "env"
+        assert env_file.exists()
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+        first_env = env_file.read_text(encoding="utf-8")
+        assert "TAPEDECK_OWNER_TOKEN=" in first_env
+        assert f"TAPEDECK_LIBRARY={home / 'Music' / 'Tapedeck'}" in first_env
+        assert (home / "Music" / "Tapedeck").is_dir()
+
+        # Icon extracted as real 512x512 PNG
+        icon_file = home / ".local" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "tapedeck.png"
+        icon_bytes = icon_file.read_bytes()
+        assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+        assert struct.unpack(">II", icon_bytes[16:24]) == (512, 512)
+
+        # Desktop entry + systemd unit + launcher created cleanly
+        launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+        desktop = home / ".local" / "share" / "applications" / "tapedeck.desktop"
+        unit = home / ".config" / "systemd" / "user" / "tapedeck-server.service"
+        assert launcher.exists() and os.access(launcher, os.X_OK)
+        desktop_text = desktop.read_text(encoding="utf-8")
+        assert "Name=Tapedeck" in desktop_text
+        assert f"Exec={launcher}" in desktop_text
+        assert f"Icon={icon_file}" in desktop_text
+        unit_text = unit.read_text(encoding="utf-8")
+        assert f"--host 0.0.0.0 --port {port}" in unit_text
+        assert 'TAPEDECK_SETUP=open' in unit_text
+
+        # Generated launcher itself passes dash -n and shellcheck
+        dash = shutil.which("dash") or ("/bin/dash" if pathlib.Path("/bin/dash").exists() else None)
+        if dash:
+            chk = subprocess.run([dash, "-n", str(launcher)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, chk.stderr
+        sc = shutil.which("shellcheck")
+        if sc:
+            chk = subprocess.run([sc, "-s", "sh", str(launcher)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, chk.stdout + chk.stderr
+
+        # Browser opener ran with http://localhost:<port>
+        for _ in range(20):
+            if opened_log.exists() and f"http://localhost:{port}" in opened_log.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.1)
+        assert opened_log.exists() and f"http://localhost:{port}" in opened_log.read_text(encoding="utf-8")
+
+        # Launcher --status reports running
+        st = subprocess.run([str(launcher), "--status"], env=env, capture_output=True, text=True, check=False)
+        assert st.returncode == 0 and f"running (http://localhost:{port})" in st.stdout
+
+        # 2. Idempotent re-run (update) preserves existing tokens
+        r2 = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert r2.returncode == 0, r2.stderr
+        assert env_file.read_text(encoding="utf-8") == first_env
+
+        # 3. Uninstall stops server, removes integration files, keeps user data
+        u = subprocess.run(
+            ["/bin/sh", str(SCRIPT), "--uninstall"], env=env, capture_output=True, text=True, check=False, timeout=20,
+        )
+        assert u.returncode == 0, u.stderr
+        for _ in range(20):
+            if not _health_ok(port):
+                break
+            time.sleep(0.1)
+        assert not _health_ok(port), "server still running after --uninstall"
+        assert not desktop.exists()
+        assert not icon_file.exists()
+        assert not unit.exists()
+        assert not launcher.exists()
+        assert (home / ".local" / "share" / "tapedeck").exists()
+        assert "tool uninstall tapedeck" in uv_log.read_text(encoding="utf-8")
+    finally:
+        _stop_pid_file(pid_file)
+
+
+def test_chromebook_systemd_branch_does_not_spawn_duplicate_fallback(tmp_path):
+    """When systemctl --user is active, the launcher uses systemd and never spawns a competing fallback PID."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    tool_dir = tmp_path / "uv-tools"
+    venv_bin = tool_dir / "tapedeck" / "bin"
+    sd_log = tmp_path / "systemctl.log"
+    sd_pid = tmp_path / "systemd.pid"
+    port = _free_port()
+    py = sys.executable
+    src_dir = str(REPO / "src")
+
+    _write_exec(fake_bin / "uname", "#!/bin/sh\nprintf 'Linux\\n'\n")
+    _write_exec(fake_bin / "garcon-url-handler", "#!/bin/sh\nexit 0\n")
+    _write_exec(
+        fake_bin / "uv",
+        f"""#!/bin/sh
+set -eu
+case "${{1:-}} ${{2:-}}" in
+  "tool dir") printf '%s\\n' '{tool_dir}' ;;
+  "tool install")
+    mkdir -p '{venv_bin}'
+    cat > '{venv_bin}/python' <<'PYSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' "$@"
+PYSH
+    cat > '{venv_bin}/tapedeck' <<'TDSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' -c 'import sys; from tapedeck.cli import main; main(sys.argv[1:])' "$@"
+TDSH
+    cat > '{venv_bin}/deno' <<'DNSH'
+#!/bin/sh
+printf 'deno 2.9.9\\n'
+DNSH
+    chmod 0755 '{venv_bin}/python' '{venv_bin}/tapedeck' '{venv_bin}/deno'
+    ;;
+  "tool uninstall") rm -rf '{tool_dir}/tapedeck' ;;
+esac
+""",
+    )
+    _write_exec(
+        fake_bin / "systemctl",
+        f"""#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> '{sd_log}'
+case "$*" in
+  "--user show-environment") exit 0 ;;
+  "--user daemon-reload"|"--user enable "*) exit 0 ;;
+  "--user restart "*|"--user start "*)
+    if [ -f '{sd_pid}' ]; then
+      old="$(cat '{sd_pid}' 2>/dev/null || true)"
+      [ -n "$old" ] && kill "$old" 2>/dev/null || true
+    fi
+    TAPEDECK_SETUP=open nohup '{venv_bin}/tapedeck' serve --host 0.0.0.0 --port {port} >/dev/null 2>&1 </dev/null &
+    printf '%s\\n' "$!" > '{sd_pid}'
+    exit 0
+    ;;
+  "--user disable --now "*|"--user stop "*)
+    if [ -f '{sd_pid}' ]; then
+      old="$(cat '{sd_pid}' 2>/dev/null || true)"
+      [ -n "$old" ] && kill "$old" 2>/dev/null || true
+      rm -f '{sd_pid}'
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+""",
+    )
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_PORT": str(port),
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
+    }
+    fallback_pid = home / ".local" / "state" / "tapedeck-app" / "server.pid"
+    try:
+        r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert _health_ok(port)
+        assert not fallback_pid.exists(), "fallback PID file must not be created when systemd succeeded"
+        sd_calls = sd_log.read_text(encoding="utf-8")
+        assert "--user restart tapedeck-server.service" in sd_calls
+    finally:
+        _stop_pid_file(sd_pid)
+        _stop_pid_file(fallback_pid)
+
+
+def test_site_chromebook_guide_and_js_syntax(tmp_path):
+    index_html = SITE_INDEX.read_text(encoding="utf-8")
+    play_html = SITE_PLAY.read_text(encoding="utf-8")
+
+    # Exact URL consistency across the site and script
+    install_cmd = "curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh"
+    uninstall_cmd = f"{install_cmd} -s -- --uninstall"
+    assert install_cmd in index_html
+    assert uninstall_cmd in index_html
+    assert 'data-os="chromebook" id="chromebook"' in index_html
+    assert "/CrOS/.test(ua)" in index_html
+    assert "/CrOS/.test(ua)" in play_html
+    assert 'href="/#chromebook"' in play_html
+
+    # Syntax-check every inline <script> block in both pages with node
+    node = shutil.which("node")
+    if node:
+        for page_name, html in (("index.html", index_html), ("play/index.html", play_html)):
+            scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.DOTALL)
+            assert scripts, f"no inline <script> in {page_name}"
+            for i, body in enumerate(scripts):
+                js_file = tmp_path / f"{page_name.replace('/', '_')}_{i}.js"
+                js_file.write_text(body, encoding="utf-8")
+                chk = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
+                assert chk.returncode == 0, f"{page_name} script #{i}: {chk.stderr}"

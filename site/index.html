@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tapedeck: your music, ad-free, on your own computer</title>
-<meta name="description" content="Search any song, play it ad-free and keep it in your own music library. A free, open-source music app for Mac, with Windows and Linux in preview.">
+<meta name="description" content="Search any song, play it ad-free and keep it in your own music library. A free, open-source music app for Mac, with Windows, Linux and Chromebook in preview.">
 <meta property="og:title" content="tapedeck: your music, ad-free">
-<meta property="og:description" content="Search any song, play it ad-free and keep it in your own music library. Free and open source for Mac, Windows and Linux.">
+<meta property="og:description" content="Search any song, play it ad-free and keep it in your own music library. Free and open source for Mac, Windows, Linux and Chromebook.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://gettapedeck.pages.dev/">
 <meta property="og:site_name" content="tapedeck">
@@ -143,10 +143,10 @@
   }
   .source i { font-size: 16px; }
 
-  /* Downloads: the Mac is the main build, Windows and Linux are previews. */
+  /* Downloads: the Mac is the main build, Windows, Linux and Chromebook are previews. */
   .downloads { margin-top: 150px; scroll-margin-top: 24px; }
   .downloads > p { color: var(--ink-2); font-size: 18px; line-height: 1.55; margin-top: 14px; max-width: 52ch; }
-  .dl { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 16px; margin-top: 36px; }
+  .dl { display: grid; grid-template-columns: 1.15fr 1fr 1fr 1fr; gap: 16px; margin-top: 36px; }
   .dl > div {
     display: flex; flex-direction: column; padding: 26px; border-radius: 14px;
     background: var(--panel); border: 1px solid var(--panel-line);
@@ -197,6 +197,21 @@
     background: var(--panel); border: 1px solid var(--panel-line); border-radius: 6px; padding: 1px 6px;
     overflow-wrap: anywhere;
   }
+  .cmd {
+    display: flex; align-items: center; gap: 10px; margin: 10px 0 4px;
+    padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--panel-line);
+  }
+  .cmd code { flex: 1; background: none; border: 0; padding: 0; font-size: 13.5px; }
+  .copy-btn {
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+    padding: 6px 12px; border-radius: 999px; border: 1px solid var(--panel-line);
+    background: var(--panel); color: var(--ink); font: 500 13px "General Sans", system-ui, sans-serif;
+    cursor: pointer; transition: background .2s, transform .2s;
+  }
+  .copy-btn:hover { background: var(--bg-top); }
+  .copy-btn:active { transform: translateY(1px); }
+  .copy-btn:focus-visible { outline: 3px solid var(--mint); outline-offset: 2px; }
+  .copy-btn i { font-size: 15px; }
 
   footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 110px 0 40px; color: var(--ink-3); font-size: 14px; }
   footer nav { display: flex; gap: 18px; }
@@ -214,12 +229,15 @@
     .js .reveal.in { opacity: 1; transform: none; }
   }
 
+  @media (max-width: 1080px) {
+    .dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   @media (max-width: 860px) {
     .split, .split.flip { grid-template-columns: 1fr; gap: 32px; }
     .split.flip .copy { order: 0; }
-    .dl { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
+    .dl { grid-template-columns: 1fr; }
     .nav .hide-sm { display: none; }
     .hero { padding-top: 40px; }
     .sub { font-size: 17px; }
@@ -253,7 +271,7 @@
         <p class="sub">Search any song, play it ad-free and keep it in your own library. Set up in one window.</p>
         <a class="cta" id="cta" href="/download"><i class="ph ph-apple-logo" aria-hidden="true"></i><span>Download for Mac</span></a>
         <p class="compat" id="compat">Free and open source. macOS 13 or newer, Apple silicon and Intel.</p>
-        <p class="compat"><a href="#download" id="others">Also for Windows and Linux, in preview.</a></p>
+        <p class="compat"><a href="#download" id="others">Also for Windows, Linux and Chromebook, in preview.</a></p>
       </section>
 
       <figure class="shot">
@@ -327,7 +345,7 @@
 
       <section class="downloads reveal" id="download">
         <h2>Download tapedeck.</h2>
-        <p>Free and open source. Each app sets up its own server, so there's nothing else to install. Windows and Linux are new, so they're marked Preview.</p>
+        <p>Free and open source. Each app sets up its own server, so there's nothing else to install. Windows, Linux and Chromebook are new, so they're marked Preview.</p>
         <div class="dl">
           <div class="main" data-os="mac">
             <span class="os"><i class="ph ph-apple-logo" aria-hidden="true"></i>Mac</span>
@@ -343,6 +361,11 @@
             <span class="os"><i class="ph ph-linux-logo" aria-hidden="true"></i>Linux<span class="tag">Preview</span></span>
             <p>64-bit (x86_64). The built-in server runs as a systemd user service.</p>
             <a class="get" href="/download/linux"><i class="ph ph-download-simple" aria-hidden="true"></i>Download .tar.gz</a>
+          </div>
+          <div data-os="chromebook">
+            <span class="os"><i class="ph ph-google-chrome-logo" aria-hidden="true"></i>Chromebook<span class="tag">Preview</span></span>
+            <p>Personal Google accounts (Intel and ARM). Runs locally in ChromeOS Linux and opens as a Chrome app.</p>
+            <a class="get" href="#chromebook"><i class="ph ph-list-checks" aria-hidden="true"></i>Setup guide</a>
           </div>
         </div>
         <p class="server">Running it on a home server? There's a <a href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Docker image</a>. Every build is on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>.</p>
@@ -384,6 +407,26 @@
             <p>"Use this computer" installs the server as a systemd user service, so it keeps running after you close the app.</p>
           </div>
         </details>
+
+        <details data-os="chromebook" id="chromebook">
+          <summary><i class="ph ph-google-chrome-logo" aria-hidden="true"></i>Chromebook<i class="ph ph-caret-down caret" aria-hidden="true"></i></summary>
+          <div class="panel">
+            <p>Works on personal Chromebooks (Intel and ARM) signed in with a normal Google account. School-managed Chromebooks usually turn Linux off.</p>
+            <ol class="steps">
+              <li>Open Chromebook <kbd>Settings</kbd> &gt; <kbd>About ChromeOS</kbd> &gt; <kbd>Developers</kbd>, then click <kbd>Turn on</kbd> next to <strong>Linux development environment</strong>. Wait about two minutes until a black <kbd>Terminal</kbd> window opens.</li>
+              <li>Paste this one line into <kbd>Terminal</kbd> and press <kbd>Enter</kbd>:
+                <div class="cmd">
+                  <code id="chromebook-cmd">curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh</code>
+                  <button type="button" class="copy-btn" data-copy="curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh"><i class="ph ph-copy" aria-hidden="true"></i><span>Copy</span></button>
+                </div>
+              </li>
+              <li>Wait about a minute while it installs Tapedeck. When it finishes, Terminal prints a one-time <strong>setup code</strong> and opens Tapedeck in Chrome.</li>
+              <li>Pick a username and password and paste that setup code to create your login.</li>
+              <li>Click <kbd>Install app</kbd> in Tapedeck's sidebar (or the install icon in Chrome's address bar) to pin Tapedeck to your Chromebook shelf. After that, click <strong>Tapedeck</strong> in your Chromebook launcher to start it.</li>
+            </ol>
+            <p>To update later, run the same command again. To remove it (keeping your saved music and history), run: <code>curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh -s -- --uninstall</code></p>
+          </div>
+        </details>
       </section>
     </main>
 
@@ -408,13 +451,16 @@
 
   // The main button follows the visitor's computer; Mac stays the default (phones included).
   const ua = navigator.userAgent, plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
-  const os = /win/i.test(plat) || /Windows/.test(ua) ? 'windows'
+  const os = /CrOS/.test(ua) || /chrome\s*os/i.test(plat) ? 'chromebook'
+           : /win/i.test(plat) || /Windows/.test(ua) ? 'windows'
            : (/linux/i.test(plat) || /Linux/.test(ua)) && !/Android/.test(ua) ? 'linux' : 'mac';
   const builds = {
     windows: { icon: 'ph-windows-logo', label: 'Download for Windows', href: '/download/windows',
-               compat: 'Free and open source. 64-bit Windows, in preview.', others: 'Also for Mac and Linux.' },
+               compat: 'Free and open source. 64-bit Windows, in preview.', others: 'Also for Mac, Linux and Chromebook.' },
     linux:   { icon: 'ph-linux-logo', label: 'Download for Linux', href: '/download/linux',
-               compat: 'Free and open source. 64-bit Linux, in preview.', others: 'Also for Mac and Windows.' },
+               compat: 'Free and open source. 64-bit Linux, in preview.', others: 'Also for Mac, Windows and Chromebook.' },
+    chromebook: { icon: 'ph-google-chrome-logo', label: 'Set up on Chromebook', href: '#chromebook',
+               compat: 'Free and open source. Personal Chromebooks (Intel and ARM), in preview.', others: 'Also for Mac, Windows and Linux.' },
   };
   if (builds[os]) {
     const b = builds[os], cta = document.getElementById('cta');
@@ -425,6 +471,42 @@
     document.getElementById('others').textContent = b.others;
     document.querySelectorAll('details[data-os]').forEach(d => { d.open = d.dataset.os === os; });
   }
+
+  // Open the matching setup panel when jumping directly to #windows, #linux, or #chromebook.
+  function openHashPanel() {
+    const id = location.hash.slice(1);
+    const panel = id && document.getElementById(id);
+    if (panel && panel.tagName === 'DETAILS') {
+      document.querySelectorAll('details[data-os]').forEach(d => { d.open = d === panel; });
+    }
+  }
+  openHashPanel();
+  window.addEventListener('hashchange', openHashPanel);
+  document.querySelectorAll('a[href^="#"]').forEach(a => a.addEventListener('click', () => {
+    const target = document.getElementById(a.getAttribute('href').slice(1));
+    if (target && target.tagName === 'DETAILS') {
+      document.querySelectorAll('details[data-os]').forEach(d => { d.open = d === target; });
+    }
+  }));
+
+  // Copy button for terminal commands.
+  document.querySelectorAll('.copy-btn').forEach(btn => btn.addEventListener('click', async () => {
+    const text = btn.dataset.copy;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    const label = btn.querySelector('span'), ic = btn.querySelector('i');
+    label.textContent = 'Copied';
+    ic.className = 'ph ph-check';
+    clearTimeout(btn._t);
+    btn._t = setTimeout(() => { label.textContent = 'Copy'; ic.className = 'ph ph-copy'; }, 1800);
+  }));
 
   // Sections slide in once as they reach the screen.
   if ('IntersectionObserver' in window && !matchMedia('(prefers-reduced-motion: reduce)').matches) {

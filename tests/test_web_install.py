@@ -63,3 +63,17 @@ def test_phone_layout_assets_are_public(client):
     html = client.get("/").text
     assert 'id="dock"' in html
     assert '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">' in html
+
+
+def test_chromebook_pwa_install_button_wired(client):
+    """Desktop/ChromeOS web UI exposes a hidden-by-default Install app button driven by beforeinstallprompt."""
+    html = client.get("/").text
+    assert 'id="install-app"' in html
+    assert 'class="side-install" hidden' in html
+    js = client.get("/app.js").text
+    assert 'beforeinstallprompt' in js
+    assert 'appinstalled' in js
+    assert '#install-app' in js
+    css = client.get("/style.css").text
+    assert ".side-install" in css
+

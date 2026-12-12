@@ -2459,6 +2459,30 @@ function start() {
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
+// Chrome/ChromeOS PWA install button: shown only when the browser offers one-click install.
+let installPrompt = null;
+const installBtn = $("#install-app");
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  if (installBtn) installBtn.hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  if (installBtn) installBtn.hidden = true;
+});
+if (installBtn) {
+  installBtn.addEventListener("click", async () => {
+    if (!installPrompt) return;
+    const p = installPrompt;
+    installPrompt = null;
+    installBtn.hidden = true;
+    try {
+      await p.prompt();
+      await p.userChoice;
+    } catch { /* ignore */ }
+  });
+}
 if (TOKEN) {
   start();
   api("/api/whoami").then((w) => { if (w.scope !== "owner") signOut(); }).catch(() => {});

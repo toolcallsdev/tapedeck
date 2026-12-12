@@ -36,7 +36,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, config, exports, service, spotify, stream
+from . import __version__, backrooms, config, exports, service, spotify, stream
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
@@ -469,6 +469,29 @@ async def r_event(request):
     _note(request)
     await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
     return ok({"ok": True})
+
+
+def _owner_scope(request) -> str:
+    if request.state.scope != "owner":
+        raise PermissionError("owner only")
+    return request.state.account
+
+
+async def r_backrooms(request):
+    """The account's Backrooms link: the Mac app hands it over (PUT); nothing ever returns the token."""
+    account = _owner_scope(request)
+    if request.method == "GET":
+        return ok(await _thread(lambda: backrooms.status(account)))
+    if request.method == "DELETE":
+        return ok(await _thread(lambda: backrooms.forget(account)))
+    data = await body(request)
+    return ok(await _thread(lambda: backrooms.adopt(account, data)))
+
+
+async def r_backrooms_now(request):
+    account = _owner_scope(request)
+    data = await body(request)
+    return ok(await _thread(lambda: backrooms.report(account, data.get("now"))))
 
 
 def r_private_check(request):
@@ -1059,8 +1082,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
-        async with mcp_app.router.lifespan_context(mcp_app):
-            yield
+        stop = threading.Event()
+        backrooms.start_keepalive(stop)  # a phone's page can sleep while its song plays on
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
+        finally:
+            stop.set()
 
     get = ["GET"]
     routes = [
@@ -1102,6 +1130,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),
         Route("/api/private/check", r_private_check, methods=get),
+        Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/permissions", r_permissions, methods=["GET", "PUT"]),
         Route("/api/check-stream", r_check_stream, methods=["POST"]),

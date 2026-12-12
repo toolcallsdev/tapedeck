@@ -1,0 +1,147 @@
+"""The account's Backrooms link: the Mac app hands it to the server, and any device on the account shows."""
+from types import SimpleNamespace
+
+import pytest
+from starlette.testclient import TestClient
+
+from tapedeck import backrooms
+from tapedeck.server import create_app
+
+OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
+TOKEN = "br_app_00000000-0000-0000-0000-000000000000." + "a" * 43
+LINK = {"base": "https://thebackrooms.app", "token": TOKEN, "username": "alice", "paused": False}
+SONG = {"video_id": "dQw4w9WgXcQ", "title": "Never Gonna", "artist": "Rick", "album": "Whenever",
+        "position_ms": 1000, "duration_ms": 200000, "paused": False}
+H = {"Authorization": f"Bearer {OWNER}"}
+
+
+@pytest.fixture
+def wire(deck_env, monkeypatch):
+    """Every request the server would send Backrooms, and a privacy rule hiding one song."""
+    w = SimpleNamespace(calls=[], code=200)
+
+    def send(link, method, body=None):
+        w.calls.append((link["base"], link["token"], method, body))
+        return w.code
+
+    monkeypatch.setattr(backrooms, "_send", send)
+    monkeypatch.setattr(backrooms, "_private", lambda account, vid: vid == "privateSong")
+    backrooms._seen.clear()
+    yield w
+    backrooms._seen.clear()
+
+
+@pytest.fixture
+def client(wire):
+    app = create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)
+    with TestClient(app, client=("192.168.1.20", 50000)) as c:
+        yield c
+
+
+def now(c, song):
+    return c.post("/api/backrooms/now", headers=H, json={"now": song})
+
+
+def test_link_is_owner_only_and_the_token_never_comes_back(client, wire):
+    assert client.get("/api/backrooms", headers=H).json() == {"connected": False, "username": None, "paused": False}
+    assert client.put("/api/backrooms", headers=H, json={**LINK, "base": "https://evil.example"}).status_code == 400
+    assert client.put("/api/backrooms", headers=H, json={**LINK, "token": "br_app_short"}).status_code == 400
+    assert client.put("/api/backrooms", headers=H, json={**LINK, "username": "Bad Name"}).status_code == 400
+    assert client.put("/api/backrooms", headers=H, json=LINK).json() == {"connected": True, "username": "alice", "paused": False}
+    got = client.get("/api/backrooms", headers=H)
+    assert TOKEN not in got.text and "token" not in got.json()
+    agent = {"Authorization": f"Bearer {AGENT}"}
+    assert client.get("/api/backrooms", headers=agent).status_code == 403
+    assert client.put("/api/backrooms", headers=agent, json=LINK).status_code == 403
+    assert client.post("/api/backrooms/now", headers=agent, json={"now": SONG}).status_code == 403
+    assert client.delete("/api/backrooms", headers=H).json()["connected"] is False
+    assert wire.calls == []
+
+
+def test_a_phone_song_reaches_backrooms_once_per_change(client, wire):
+    assert now(client, SONG).json() == {"shared": False}  # no link yet: nothing to send
+    assert wire.calls == []
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert now(client, SONG).json() == {"shared": True}
+    assert wire.calls == [("https://thebackrooms.app", TOKEN, "PUT", {
+        "kind": "listening", "itemId": "dQw4w9WgXcQ", "title": "Never Gonna", "subtitle": "Rick", "detail": "Whenever",
+        "positionMs": 1000, "durationMs": 200000, "paused": False})]
+    assert now(client, {**SONG, "position_ms": 1500}).json() == {"shared": True}  # same song playing on: no request
+    assert len(wire.calls) == 1
+    now(client, {**SONG, "position_ms": 90000})  # a seek
+    now(client, {**SONG, "position_ms": 90000, "paused": True})
+    assert [(m, b["positionMs"], b["paused"]) for _, _, m, b in wire.calls[1:]] == [("PUT", 90000, False), ("PUT", 90000, True)]
+    now(client, None)  # stopped
+    now(client, None)
+    assert [m for _, _, m, _ in wire.calls[3:]] == ["DELETE"]
+
+
+def test_private_songs_never_go_out_and_a_shown_one_is_taken_down(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert now(client, {**SONG, "video_id": "privateSong"}).json() == {"shared": False}
+    assert wire.calls == []  # and nothing of ours was showing, so nothing to clear
+    now(client, SONG)
+    now(client, {**SONG, "video_id": "privateSong"})
+    assert [m for _, _, m, _ in wire.calls] == ["PUT", "DELETE"]
+    assert all("privateSong" not in str(b) for *_, b in wire.calls)
+
+
+def test_paused_sharing_sends_nothing_and_a_revoked_link_is_forgotten(client, wire):
+    client.put("/api/backrooms", headers=H, json={**LINK, "paused": True})
+    assert now(client, SONG).json() == {"shared": False}
+    assert wire.calls == []
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.code = 401  # the Mac app disconnected or paired again
+    assert now(client, SONG).json() == {"shared": False}
+    assert client.get("/api/backrooms", headers=H).json()["connected"] is False
+    now(client, SONG)
+    assert len(wire.calls) == 1  # no retry loop with a dead token
+
+
+def test_bad_reports_are_400(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert now(client, {**SONG, "video_id": "../etc"}).status_code == 400
+    assert now(client, {**SONG, "title": "  "}).status_code == 400
+    assert now(client, {**SONG, "position_ms": -1}).status_code == 400
+    assert now(client, {**SONG, "paused": "no"}).status_code == 400
+    clean = now(client, {**SONG, "title": "A" + chr(0x202E) + "B" + chr(0) + "C" + "x" * 300, "position_ms": 999999999})
+    assert clean.status_code == 200
+    body = wire.calls[-1][3]
+    assert body["title"].startswith("ABC") and len(body["title"]) == 180
+    assert body["positionMs"] == 200000  # never past the end (Backrooms refuses that)
+
+
+def test_keepalive_holds_a_playing_song_until_its_end(wire):
+    backrooms.adopt("owner", LINK)
+    backrooms.report("owner", SONG, clock=0)
+    assert backrooms.tick(clock=50) == 0
+    assert backrooms.tick(clock=101) == 1
+    assert wire.calls[-1][2:] == ("PUT", {**wire.calls[0][3], "positionMs": 102000})
+    assert backrooms.tick(clock=150) == 0  # 49 s since the last keepalive
+    assert backrooms.tick(clock=202) == 0  # the song ended at 200 s: let Backrooms forget it
+    backrooms.report("owner", {**SONG, "video_id": "M7lc1UVf-VE", "paused": True}, clock=300)
+    assert backrooms.tick(clock=1000) == 0  # paused: Backrooms shows it until it expires, no keepalive
+    assert len(wire.calls) == 3
+
+
+def test_infinite_numbers_are_a_400_not_a_crash(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    raw = '{"now": {"video_id": "dQw4w9WgXcQ", "title": "t", "position_ms": Infinity, "paused": false}}'
+    assert client.post("/api/backrooms/now", headers={**H, "Content-Type": "application/json"}, content=raw).status_code == 400
+
+
+def test_pausing_sharing_on_the_mac_takes_down_the_phone_song(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    client.put("/api/backrooms", headers=H, json={**LINK, "paused": True})
+    assert [m for _, _, m, _ in wire.calls] == ["PUT", "DELETE"]
+
+
+def test_removing_an_account_drops_its_link(wire):
+    from tapedeck.store import Store
+    store = Store()
+    store.add_account("ipad")
+    backrooms.adopt("ipad", LINK)
+    assert backrooms.status("ipad")["connected"]
+    store.remove_account("ipad")
+    assert not backrooms.status("ipad")["connected"]

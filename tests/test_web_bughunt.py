@@ -50,3 +50,24 @@ def test_pause_while_autoplay_is_fetching_keeps_the_next_song_from_starting():
     setTimeout(() => console.log(JSON.stringify({ loads, paused: audio.paused, queued: P.queue.length })), 0);
     """)
     assert got == {"loads": [], "paused": True, "queued": 2}, "the pick is queued, but nothing starts after Pause"
+
+
+def test_sign_out_stops_the_music():
+    got = run(fn("signOut") + """
+    const els = {};
+    const $ = (s) => (els[s] ||= { hidden: false });
+    const handoff = { detach() {} };
+    const fetch = () => Promise.resolve();
+    const closeFs = () => {}, closeQueue = () => {}, PHONE = () => false, fresh = () => {}, checkSetup = () => {};
+    const renderNow = () => {};
+    const SWR = { clear() {} };
+    globalThis.localStorage = { removeItem() {} };
+    globalThis.window = {};
+    let TOKEN = "tok";
+    const audio = { paused: false, src: "/api/stream/aaaaaaaaaaa", pause() { this.paused = true; },
+                    removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa" }, { video_id: "bbbbbbbbbbb" }], i: 0, resumeAt: null, playWhenFetched: true };
+    signOut();
+    console.log(JSON.stringify({ paused: audio.paused, src: audio.src, queue: P.queue.length, i: P.i, wait: P.playWhenFetched }));
+    """)
+    assert got == {"paused": True, "src": "", "queue": 0, "i": -1, "wait": False}

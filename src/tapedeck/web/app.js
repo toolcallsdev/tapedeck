@@ -157,6 +157,14 @@ function signOut() {
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   P.resumeAt = null;  // nothing of this session's playback comes back after sign-out
+  // The music stops too: the next person at this browser must not hear (or be able to resume) this account's queue.
+  P.playWhenFetched = false;
+  P.queue = [];
+  P.i = -1;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  renderNow();
   $("#app").hidden = true;
   $("#login").hidden = false;
   checkSetup();

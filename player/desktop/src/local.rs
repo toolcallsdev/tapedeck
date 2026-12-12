@@ -2927,6 +2927,8 @@ mod tests {
         assert!(read_mode(p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
         let port = DEFAULT_PORT + 7;
         save_port(p, port).unwrap();
+        // As setup's `prepare` does: the music folder, then the env file naming it.
+        fs::create_dir_all(home().join("Music/Tapedeck")).unwrap();
         write_env(p, &home().join("Music/Tapedeck")).unwrap();
         let staged = timed("first run: unpack and check the runtime", || {
             stage_runtime(res, p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap()

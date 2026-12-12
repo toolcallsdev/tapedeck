@@ -83,7 +83,8 @@ Check ($null -ne (Get-ScheduledTask -TaskName 'Tapedeck Server' -ErrorAction Sil
 Time-Launch 'warm'
 $tokens = Join-Path $env:USERPROFILE '.config\tapedeck\env'
 $music = Join-Path $env:USERPROFILE 'Music\Tapedeck'
-Check ((Test-Path $tokens) -and (Test-Path $music)) 'user data in place before uninstalling'
+Check (Test-Path $tokens) "sign-in tokens at $tokens before uninstalling"
+Check (Test-Path $music) "music folder at $music before uninstalling"
 
 # 4. Silent uninstall. The uninstaller hands over to a copy of itself; wait for the app folder to go.
 $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Out 'uninstall.log')" -Wait -PassThru

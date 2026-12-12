@@ -1,0 +1,271 @@
+//! Validated desktop handoffs and the playback clock shared with Backrooms.
+use url::Url;
+
+#[derive(Clone)]
+pub enum DeepLink {
+    Play { id: String, seconds: u32 },
+    Pair { origin: String, code: String },
+    Follow { origin: String, host: String, token: String },
+}
+
+// iced can print messages in debug mode. Never expose the URL, pairing code or bearer.
+impl std::fmt::Debug for DeepLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeepLink")
+    }
+}
+
+pub fn video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+pub fn trusted_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let origin = url.origin().ascii_serialization();
+    let local = cfg!(any(debug_assertions, test))
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && matches!(url.scheme(), "http" | "https");
+    ((raw == origin || raw == format!("{origin}/")) && (origin == "https://thebackrooms.app" || local)).then_some(origin)
+}
+
+impl DeepLink {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.len() > 4096 || raw.bytes().any(|c| c.is_ascii_control()) {
+            return None;
+        }
+        let u = Url::parse(raw).ok()?;
+        let action = u.host_str()?;
+        if u.fragment().is_some() || raw.split('?').next()? != format!("tapedeck://{action}{}", u.path()) {
+            return None;
+        }
+        let mut q = std::collections::HashMap::new();
+        for (k, v) in u.query_pairs() {
+            if q.insert(k, v.into_owned()).is_some() {
+                return None;
+            }
+        }
+        let link = match (action, u.path()) {
+            ("play", path) => {
+                let id = path.strip_prefix('/')?;
+                if !video_id(id) {
+                    return None;
+                }
+                let seconds = q.remove("t").map(|s| s.parse()).transpose().ok()?.unwrap_or(0);
+                Self::Play { id: id.into(), seconds }
+            }
+            ("pair", "" | "/") => {
+                let origin = trusted_origin(&q.remove("origin")?)?;
+                let code = q.remove("code")?;
+                if code.len() != 12 || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                Self::Pair { origin, code }
+            }
+            ("listen-along", "" | "/") => {
+                let origin = trusted_origin(&q.remove("origin")?)?;
+                let host = q.remove("host")?;
+                let token = q.remove("token")?;
+                if !(3..=20).contains(&host.len())
+                    || !host.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                    || token.is_empty()
+                    || !token.bytes().all(|c| c.is_ascii_graphic())
+                {
+                    return None;
+                }
+                Self::Follow { origin, host, token }
+            }
+            _ => return None,
+        };
+        q.is_empty().then_some(link)
+    }
+}
+
+use std::time::Duration;
+
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    Publish,
+    Clear,
+    None,
+}
+
+#[derive(Default)]
+pub struct Publisher {
+    cleared: Option<String>,
+    last: Option<(String, u64, bool, Duration)>,
+}
+
+impl Publisher {
+    pub fn observe(&mut self, id: &str, position: u64, paused: bool, private: Option<bool>, now: Duration) -> Change {
+        let hidden = !video_id(id) || private != Some(false);
+        if let Some((last, pos, stopped, at)) = &self.last {
+            let elapsed = now.saturating_sub(*at);
+            let expected = pos.saturating_add(if *stopped { 0 } else { elapsed.as_millis() as u64 });
+            if last == id
+                && !hidden
+                && paused == *stopped
+                && expected.abs_diff(position) <= 2000
+                && (paused || elapsed < Duration::from_secs(120))
+            {
+                return Change::None;
+            }
+        }
+        if hidden {
+            if self.cleared.as_deref() == Some(id) {
+                return Change::None;
+            }
+            self.last = None;
+            self.cleared = Some(id.to_owned());
+            return Change::Clear;
+        }
+        self.cleared = None;
+        self.last = Some((id.to_owned(), position, paused, now));
+        Change::Publish
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+    pub item_id: String,
+    pub server_now_ms: u64,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub paused: bool,
+}
+
+impl Frame {
+    /// positionMs is already advanced to serverNowMs. Anchor that instant at
+    /// receipt on the monotonic clock, including any time spent loading audio.
+    pub fn target(&self, elapsed: Duration) -> u64 {
+        let delta = if self.paused { 0 } else { elapsed.as_millis() as u64 };
+        self.position_ms.saturating_add(delta).min(self.duration_ms.unwrap_or(u64::MAX))
+    }
+
+    pub fn seek(&self, local_ms: u64, elapsed: Duration) -> Option<f64> {
+        let target = self.target(elapsed);
+        (target.abs_diff(local_ms) > 2500).then_some(target as f64 / 1000.)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FollowEvent {
+    Activity(Frame),
+    Ended,
+}
+
+#[derive(Default)]
+pub struct FollowStream {
+    buffer: Vec<u8>,
+}
+
+impl FollowStream {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<FollowEvent> {
+        let mut events = Vec::new();
+        for &byte in chunk {
+            if byte == b'\r' {
+                continue;
+            }
+            self.buffer.push(byte);
+            if self.buffer.len() > 64 * 1024 {
+                events.push(FollowEvent::Ended);
+                break;
+            }
+            if self.buffer.ends_with(b"\n\n") {
+                let mut event = "";
+                let mut data = String::new();
+                for line in std::str::from_utf8(&self.buffer).unwrap_or("").lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim();
+                    }
+                    if let Some(v) = line.strip_prefix("data:") {
+                        data.push_str(v);
+                        data.push('\n');
+                    }
+                }
+                match event {
+                    "activity" => match serde_json::from_str::<Frame>(&data) {
+                        Ok(f) if video_id(&f.item_id) => events.push(FollowEvent::Activity(f)),
+                        _ => events.push(FollowEvent::Ended),
+                    },
+                    "ended" => events.push(FollowEvent::Ended),
+                    _ => (),
+                }
+                self.buffer.clear();
+                if matches!(events.last(), Some(FollowEvent::Ended)) {
+                    break;
+                }
+            }
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_only_transitions_and_playing_heartbeats_and_clear_on_unknown_privacy() {
+        let mut state = Publisher::default();
+        let mut step = |sec: u64, pos: u64, paused, private| state.observe("dQw4w9WgXcQ", pos, paused, private, Duration::from_secs(sec));
+        assert_eq!(step(0, 0, false, Some(false)), Change::Publish);
+        assert_eq!(step(1, 3000, false, Some(false)), Change::None);
+        assert_eq!(step(2, 4001, false, Some(false)), Change::Publish);
+        assert_eq!(step(121, 123001, false, Some(false)), Change::None);
+        assert_eq!(step(122, 124001, false, Some(false)), Change::Publish);
+        assert_eq!(step(123, 125001, true, Some(false)), Change::Publish);
+        assert_eq!(step(250, 125001, true, Some(false)), Change::None);
+        assert_eq!(step(251, 125001, true, Some(true)), Change::Clear);
+        assert_eq!(step(251, 125001, true, Some(true)), Change::None);
+        assert_eq!(step(252, 125001, false, Some(false)), Change::Publish);
+        assert_eq!(step(253, 126001, false, None), Change::Clear);
+        assert_eq!(state.observe("M7lc1UVf-VE", 0, false, Some(true), Duration::from_secs(254)), Change::Clear);
+    }
+
+    #[test]
+    fn fragmented_follow_stream_uses_elapsed_time_since_receipt_and_ends() {
+        let mut sse = FollowStream::default();
+        assert!(sse.push(b": ping\r\n\r\nevent: activity\r\ndata: {\"itemId\":\"dQw4w9WgXcQ\",").is_empty());
+        let events = sse
+            .push(b"\"serverNowMs\":12000,\"positionMs\":42000,\"durationMs\":120000,\"paused\":false}\r\n\r\nevent: ended\ndata: {}\n\n");
+        let [FollowEvent::Activity(frame), FollowEvent::Ended] = &events[..] else { panic!() };
+        assert_eq!(frame.target(Duration::from_secs(3)), 45000);
+        assert_eq!(frame.target(Duration::from_secs(100)), 120000);
+        assert_eq!(frame.seek(42500, Duration::from_secs(3)), None);
+        assert_eq!(frame.seek(42499, Duration::from_secs(3)), Some(45.0));
+        let mut paused = frame.clone();
+        paused.paused = true;
+        assert_eq!(paused.target(Duration::from_secs(3)), 42000);
+        assert!(matches!(&sse.push(b"event: activity\ndata: {\"itemId\":\"../\"}\n\n")[..], [FollowEvent::Ended]));
+    }
+
+    #[test]
+    fn links_accept_only_authorized_origins_and_one_valid_action() {
+        assert!(matches!(DeepLink::parse("tapedeck://play/dQw4w9WgXcQ?t=42"), Some(DeepLink::Play { seconds: 42, .. })));
+        let pair = "tapedeck://pair?code=aBc123xyz456&origin=https%3A%2F%2Fthebackrooms.app";
+        assert!(matches!(DeepLink::parse(pair), Some(DeepLink::Pair { .. })));
+        let follow = "tapedeck://listen-along?host=bob&origin=http://127.0.0.1:3000&token=synthetic";
+        let link = DeepLink::parse(follow).unwrap();
+        assert!(matches!(link, DeepLink::Follow { .. }));
+        assert!(!format!("{link:?}").contains("synthetic"));
+        for bad in [
+            pair.replace("pair?", "pair:9000?"),
+            pair.replace("pair?", "pair/../?"),
+            pair.replace("app", "app.example"),
+            pair.replace("https", "http"),
+            pair.replace("aBc123xyz456", "short"),
+            format!("{pair}&code=bBc123xyz456"),
+            follow.replace("bob", "%2F.."),
+            follow.replace("127.0.0.1", "localhost.example"),
+            follow.replace("127.0.0.1", "user@localhost"),
+            follow.replace("synthetic", ""),
+            "tapedeck://play/..%2Fanything".into(),
+            "tapedeck://play/dQw4w9WgXcQ?t=-1".into(),
+            "tapedeck://play/dQw4w9WgXcQ?t=NaN".into(),
+            "tapedeck://play/dQw4w9WgXcQ?t=1&t=2".into(),
+        ] {
+            assert!(DeepLink::parse(&bad).is_none());
+        }
+    }
+}

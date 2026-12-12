@@ -3,6 +3,14 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>com.tapedeck.player</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.tapedeck.player</string>
+      <key>CFBundleURLSchemes</key><array><string>tapedeck</string></array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict>
+  </array>
   <key>CFBundleName</key><string>Tapedeck</string>
   <key>CFBundleDisplayName</key><string>Tapedeck</string>
   <key>CFBundleExecutable</key><string>tapedeck-player</string>

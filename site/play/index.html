@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Play a shared song in tapedeck</title>
+<meta name="description" content="Open the song in tapedeck or download the free desktop app for Mac, Windows or Linux.">
+<link rel="icon" href="/assets/icon.png">
+<style>
+  :root {
+    --ink: #0f1a2b; --ink-2: #4a5568; --mint: #5fd4a8; --mint-ink: #0e3b2c;
+    --bg-top: #eef5fb; --bg-mid: #cfe3f6; --bg-low: #8fb9e6;
+    --panel: rgb(255 255 255 / .55); --line: rgb(15 26 43 / .10);
+    --shadow: 0 18px 44px rgb(31 66 112 / .20), 0 4px 12px rgb(31 66 112 / .10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #eef3f9; --ink-2: #b4c0d0; --bg-top: #0b1422; --bg-mid: #12253f; --bg-low: #1f4a7c;
+      --panel: rgb(255 255 255 / .05); --line: rgb(255 255 255 / .10); --shadow: 0 18px 44px rgb(0 0 0 / .35);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100dvh; display: grid; place-items: center; padding: 20px; color: var(--ink);
+    font: 16px/1.5 system-ui, sans-serif;
+    background: radial-gradient(ellipse at bottom left, rgb(255 196 160 / .4), transparent 55%),
+      linear-gradient(var(--bg-top), var(--bg-mid), var(--bg-low));
+  }
+  main {
+    width: min(440px, 100%); padding: clamp(22px, 6vw, 40px); text-align: center;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 28px; box-shadow: var(--shadow);
+  }
+  a { color: inherit; text-underline-offset: 3px; }
+  img { display: block; width: 76px; margin: 0 auto 22px; border-radius: 18px; box-shadow: var(--shadow); }
+  h1 { font-size: clamp(26px, 6vw, 32px); line-height: 1.15; letter-spacing: -.04em; }
+  p { color: var(--ink-2); margin: 12px 0 24px; }
+  .action { display: block; padding: 13px 16px; margin: 12px 0; border-radius: 28px; border: 1px solid var(--line); font-weight: 600; text-decoration: none; }
+  #download { background: var(--mint); color: var(--mint-ink); }
+  .action:hover { box-shadow: var(--shadow); }
+  nav { display: flex; gap: 18px; justify-content: center; flex-wrap: wrap; }
+  nav, #preview { font-size: 14px; color: var(--ink-2); }
+  #preview { display: block; margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--line); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <a href="/"><img src="/assets/icon.png" alt="tapedeck home" width="76" height="76"></a>
+  <h1 id="title">Play in tapedeck</h1>
+  <p id="intro">Listen free and ad-free on your computer. Choose a desktop download below.</p>
+  <a id="open" class="action" hidden>Open in tapedeck</a>
+  <a id="download" class="action" hidden></a>
+  <nav aria-label="Desktop downloads">
+    <a href="/download/mac">Mac</a><a href="/download/windows">Windows</a><a href="/download/linux">Linux</a>
+  </nav>
+  <a id="preview" hidden>Open via song.link</a>
+</main>
+<script>
+  const ua = navigator.userAgent;
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const os = mobile ? null : /Windows/.test(ua) ? "Windows" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : null;
+  const el = id => document.getElementById(id);
+  if (os) {
+    el("download").textContent = "Download for " + os;
+    el("download").href = "/download/" + os.toLowerCase();
+    el("download").hidden = false;
+  }
+  const match = location.pathname.match(/^\/play\/([a-zA-Z0-9_-]{11})\/?$/);
+  if (!match) {
+    el("title").textContent = "Invalid song link";
+    el("intro").textContent = "Ask your friend to share the song again.";
+  } else {
+    const id = match[1];
+    el("preview").href = "https://song.link/y/" + id;
+    el("preview").hidden = false;
+    if (os) {
+      const t = new URLSearchParams(location.search).get("t");
+      const offset = /^\d+$/.test(t) && Number.isSafeInteger(Number(t)) ? "?t=" + Number(t) : "";
+      const url = "tapedeck://play/" + id + offset;
+      el("intro").textContent = "If the song didn’t open, try again or get the free desktop app.";
+      el("open").href = url;
+      el("open").hidden = false;
+      window.addEventListener("load", () => location.assign(url), { once: true });
+    }
+  }
+</script>
+</body>
+</html>

@@ -224,3 +224,56 @@ def test_setup_rejects_missing_fields_and_only_one_of_two_racing_claims_wins(cli
     with ThreadPoolExecutor(2) as pool:
         codes = sorted(pool.map(lambda i: _claim(client, code, username=f"user{i}").status_code, range(2)))
     assert codes == [200, 409]
+
+
+@pytest.mark.parametrize("rule", [
+    {"kind": "song", "key": "aaaaaaaaaaa"},
+    {"kind": "artist", "key": "Güest"},
+    {"kind": "artist", "key": "Previous name", "ref": "UCguest"},
+    {"kind": "album", "key": "MPREsecret"},
+    {"kind": "album", "key": "OtherEdition", "ref": "Hidden album!"},
+])
+def test_private_check_is_owner_only_and_applies_every_credit(client, monkeypatch, rule):
+    from tapedeck import service
+    from tapedeck.ytm import YTM
+
+    class Catalog:
+        def get_watch_playlist(self, videoId, limit):
+            return {"tracks": [{"videoId": videoId, "title": "First song",
+                                "artists": [{"name": "Public", "id": "UCpublic"}, {"name": "Guest", "id": "UCguest"}],
+                                "album": {"name": "Hidden Album", "id": "MPREsecret"}}]}
+
+    ytm = YTM(gap=0)
+    ytm.api = Catalog()
+    monkeypatch.setattr(service, "_ytm", ytm)
+    url = "/api/private/check?video_id=aaaaaaaaaaa"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=h(AGENT)).status_code == 403
+    assert client.get(url, headers=h(OWNER)).json() == {"private": False}
+    assert client.post("/api/private", headers=h(OWNER), json=rule).status_code == 201
+    answer = client.get(url, headers=h(OWNER))
+    assert answer.json() == {"private": True}
+    assert "no-store" in answer.headers["cache-control"]
+
+
+def test_private_check_fails_closed_on_uncertain_catalog_data(client, monkeypatch):
+    from tapedeck import service
+    from tapedeck.ytm import YTM
+
+    class Catalog:
+        def get_watch_playlist(self, videoId, limit):
+            if videoId.startswith("x"):
+                raise TimeoutError()
+            return {"tracks": [{"videoId": "aaaaaaaaaaa" if videoId.startswith("b") else videoId,
+                                "title": "Track", "artists": [] if videoId.startswith("c") else [{"name": "Public"}]}]}
+
+    ytm = YTM(gap=0)
+    ytm.api = Catalog()
+    monkeypatch.setattr(service, "_ytm", ytm)
+    url = "/api/private/check?video_id="
+    assert client.get(url + "short", headers=h(OWNER)).status_code == 400
+    for letter in "xbc":
+        assert client.get(url + letter * 11, headers=h(OWNER)).json() == {"private": True}
+    assert client.get(url + "a" * 11, headers=h(OWNER)).json() == {"private": False}
+    client.post("/api/private", headers=h(OWNER), json={"kind": "album", "key": "MPREhidden"})
+    assert client.get(url + "a" * 11, headers=h(OWNER)).json() == {"private": True}

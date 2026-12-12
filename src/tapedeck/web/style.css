@@ -622,3 +622,28 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .recap-stats { grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
   .recap-stat b { font-size: 24px; }
 }
+
+/* Playback links share the same controls on desktop and phone. */
+#follow {
+  position: fixed; z-index: 45; bottom: calc(var(--player) + var(--safe-b) + 12px); left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 24px);
+  padding: 4px 5px 4px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 26px;
+  box-shadow: 0 6px 24px #0005; overflow-wrap: anywhere;
+}
+#follow i { color: var(--accent); font-size: 20px; }
+#follow-leave { border-radius: 20px; min-height: 40px; }
+#play-prompt {
+  position: fixed; inset: 0; z-index: 85; display: grid; place-items: center;
+  background: rgb(4 6 7 / 72%); overflow-y: auto; padding: 20px;
+}
+.play-card {
+  display: grid; justify-items: center; width: min(320px, 100%); text-align: center; overflow-wrap: anywhere;
+  border-radius: 20px; background: var(--panel); border: 1px solid var(--line); padding: 24px; gap: 6px;
+}
+.play-card .p-art { width: min(200px, 46vw, 32dvh); aspect-ratio: 1; border-radius: var(--r-art); margin-bottom: 12px; }
+.play-card strong { font-size: 20px; }
+.play-card .btn { width: 100%; justify-content: center; min-height: 46px; border-radius: 24px; }
+.play-card .primary { margin-top: 16px; }
+@media (max-width: 760px) {
+  #follow { bottom: calc(152px + var(--safe-b)); font-size: 13px; }
+}

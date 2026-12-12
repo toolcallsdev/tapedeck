@@ -172,6 +172,11 @@ pub struct Drag {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    PairInput(PairCode),
+    ConnectBackrooms,
+    PauseSharing,
+    DisconnectBackrooms,
+    LeaveFollow,
     // Session
     LoginField(LoginField, String),
     LoginSubmit,
@@ -604,7 +609,25 @@ pub struct Bench {
     pub done: bool,
 }
 
+#[derive(Default)]
+pub struct BackroomsProfile {
+    pub username: Option<String>,
+    pub paused: bool,
+    pub pairing: bool,
+    pub code: String,
+}
+
+#[derive(Clone)]
+pub struct PairCode(pub String);
+impl std::fmt::Debug for PairCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PairCode") }
+}
+
 pub struct App {
+    pub backrooms: Option<BackroomsProfile>,
+    pub following: Option<String>,
+    /// A user command invalidates any pending link lookup, even through a keyboard shortcut.
+    pub playback_intent: u64,
     /// The backend can pick a speaker (the desktop app; a browser can't): show the speaker button.
     pub speaker_picker: bool,
     /// The speaker menu is open with these speakers.
@@ -923,6 +946,9 @@ impl App {
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let mut app = Self {
+            backrooms: None,
+            following: None,
+            playback_intent: 0,
             speaker_picker: false,
             speakers: None,
             sleep: None,
@@ -1276,6 +1302,28 @@ impl App {
         (self.history.len(), self.forward.len())
     }
 
+    pub fn ready_for_handoff(&self) -> bool {
+        self.client.token().is_some() && self.offline.is_none() && self.onboarding.is_none()
+    }
+
+    /// Host commands use the normal queue and audio backend without being mistaken for manual input.
+    pub fn handoff(&mut self, track: Option<Track>, seconds: Option<f64>, paused: bool) -> Task<Message> {
+        let load = if let Some(track) = track {
+            let effects = self.queue.play_list(&[track], 0, self.position);
+            self.run(effects)
+        } else { Task::none() };
+        if let Some(seconds) = seconds {
+            self.held_at_end = false;
+            self.seek_drag = None;
+            self.position = seconds;
+            self.audio.seek(seconds);
+        }
+        if self.audio.is_playing() == paused {
+            if paused { self.audio.pause(); } else { self.audio.play(); }
+        }
+        load
+    }
+
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -1543,7 +1591,7 @@ impl App {
         self.shelf_y = (ys, y);
     }
 
-    fn toast(&mut self, text: String) -> Task<Message> {
+    pub fn toast(&mut self, text: String) -> Task<Message> {
         self.toast_seq += 1;
         let id = self.toast_seq;
         self.toast = Some((id, text, Instant::now()));
@@ -1856,6 +1904,7 @@ impl App {
     }
 
     fn open_palette(&mut self) -> Task<Message> {
+        self.take_control();
         if self.offline.is_some() {
             return Task::none();
         }
@@ -2024,11 +2073,30 @@ impl App {
         }
     }
 
+    fn take_control(&mut self) {
+        self.following = None;
+        self.playback_intent += 1;
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::LeaveFollow | Message::SignOut | Message::Next | Message::Prev
+            | Message::TogglePlay | Message::Seek(_) | Message::SeekDrag(_) | Message::SearchInput(_)
+            | Message::Go(Route::Search) | Message::PlayList(..) | Message::PlayShelf(..) | Message::PlayRow(_)
+            | Message::PlayMix | Message::PlayHistory(_) | Message::QueueJump(_) | Message::QueueRemove(_)
+            | Message::Radio(_) | Message::RetryPlay) {
+            self.take_control();
+        }
         if self.offline.is_some() && needs_server(&message) {
             return Task::none();
         }
         match message {
+            Message::PairInput(PairCode(code)) => {
+                if let Some(profile) = &mut self.backrooms {
+                    profile.code = code.trim().chars().take(13).collect();
+                }
+                Task::none()
+            }
+            Message::LeaveFollow | Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms => Task::none(),
             Message::LoginField(f, v) => {
                 match f {
                     LoginField::Base => {
@@ -3661,7 +3729,7 @@ impl App {
             self.held_at_end |= finished;
             return self.run(fx);
         }
-        if finished && !self.held_at_end {
+        if finished && !self.held_at_end && self.following.is_none() {
             fx.extend(self.queue.on_ended());
         }
         // Lyric line change starts its 180 ms highlight.
@@ -4402,6 +4470,25 @@ mod tests {
             },
             false,
         )
+    }
+
+    #[test]
+    fn host_commands_use_audio_without_detaching_and_manual_controls_take_over() {
+        for action in [Message::Next, Message::Prev, Message::TogglePlay, Message::SearchInput("new".into()),
+            Message::Seek(9.), Message::LeaveFollow, Message::PlayList(vec![song("my choice", "c")], 0)] {
+            let (mut app, calls) = test_app();
+            app.following = Some("host".into());
+            let _ = app.handoff(Some(song("dQw4w9WgXcQ", "c")), Some(42.), true);
+            assert_eq!(app.current_track().unwrap().title, "dQw4w9WgXcQ");
+            assert_eq!(calls.borrow().loads, 1);
+            assert!(calls.borrow().paused);
+            let _ = app.handoff(None, None, false);
+            assert!(!calls.borrow().paused);
+            assert_eq!(calls.borrow().seeks, [42.]);
+            assert!(app.following.is_some());
+            let _ = app.update(action);
+            assert!(app.following.is_none());
+        }
     }
 
     #[test]

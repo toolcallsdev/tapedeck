@@ -55,6 +55,14 @@ impl App {
             },
             _ => self.shell(),
         };
+        let body: El<'_> = if let Some(host) = &self.following {
+            let bar = row![
+                w::one(format!("Listening along with @{host}"), th::LABEL, th::ACCENT),
+                Space::new().width(Length::Fill),
+                w::pill(None, "Leave", &[], Pill::Ghost, true, Some(Message::LeaveFollow)),
+            ].align_y(iced::Center).padding([th::S4, th::S12]);
+            column![bar, body].into()
+        } else { body };
         container(body)
             .width(Length::Fill)
             .height(Length::Fill)

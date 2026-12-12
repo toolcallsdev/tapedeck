@@ -61,6 +61,59 @@ fn write(path: &Path, body: &str) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Separate from the music-server login: a server sign-in must never overwrite
+/// a Backrooms bearer, nor may another music account inherit sharing.
+#[derive(Clone)]
+pub struct Connection {
+    pub credentials: Session,
+    pub username: String,
+    pub paused: bool,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Connection") }
+}
+
+fn account(client: &tapedeck_core::Client) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(client.url("", &[]).as_str());
+    hash.update([0]);
+    hash.update(client.token()?);
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn backrooms_entry() -> Option<keyring::Entry> {
+    keyring::Entry::new("tapedeck", "backrooms").ok()
+}
+
+pub fn load_connection(client: &tapedeck_core::Client) -> Option<Connection> {
+    let owner = account(client)?;
+    let raw = if cfg!(target_os = "macos") {
+        fs::read_to_string(crate::support_file("backrooms")?).ok()?
+    } else {
+        backrooms_entry()?.get_password().ok()?
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if value["owner"].as_str()? != owner { return None; }
+    let mut credentials = parse(&raw)?;
+    credentials.base = tapedeck_core::backrooms::trusted_origin(&credentials.base)?;
+    Some(Connection { credentials, username: value["username"].as_str()?.into(), paused: value["paused"].as_bool()? })
+}
+
+pub fn save_connection(client: &tapedeck_core::Client, connection: Option<&Connection>) -> bool {
+    let raw = match connection {
+        Some(c) => serde_json::json!({"owner":account(client), "username":c.username, "paused":c.paused,
+            "base":c.credentials.base, "token":c.credentials.token}).to_string(),
+        None => "{}".into(),
+    };
+    if cfg!(target_os = "macos") {
+        crate::support_file("backrooms").is_some_and(|path| write(&path, &raw).is_ok())
+    } else {
+        backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

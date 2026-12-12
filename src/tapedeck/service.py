@@ -1269,6 +1269,28 @@ class Deck:
         self.perms = self.store.set_permissions(changes)
         return dict(self.perms)
 
+    def private_check(self, video_id: str) -> bool:
+        """A publisher gets neither owner visibility nor the agent's download exemptions."""
+        self._owner_only("privacy check")
+        check_video_id(video_id)
+        if video_id in self.filter.songs:
+            return True
+        try:
+            row = self.ytm.song_row(video_id)
+            track = _track(row).to_dict()
+            # A slow lookup must not ignore a privacy change made while it was in flight.
+            rules = Filter("agent", self.store.rules())
+            credits = row.get("artists")
+            if not credits or not all(a.get("name", "").strip() for a in credits):
+                return True
+            if rules.artist_ids and any(not a.get("id") or a["id"] in rules.artist_ids for a in credits):
+                return True
+            if (rules.album_ids and not track["album_id"]) or (rules.album_keys and not track["album"]):
+                return True
+            return rules.hidden(track)
+        except (LookupError, TypeError, AttributeError, ValueError):
+            return True
+
     def rules(self) -> list[dict]:
         self._owner_only("privacy rules")
         self._admin_only("privacy rules")  # they hide things from agents, who only ever see the owner account

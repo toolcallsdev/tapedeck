@@ -3707,7 +3707,10 @@ impl App {
                 self.preloaded_next = Some(next_id);
             }
         }
-        let finished = self.audio.is_finished();
+        // A song that failed to load also reports finished (the native backend ends its stream on an error). It is
+        // not a play: it stays current with its red row and Retry, instead of logging "finish" and starting the next
+        // song, which fails the same way while the server is refused (2026-12-12: ~110 songs at ~3 a second).
+        let finished = self.audio.is_finished() && self.audio.error().is_none();
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);

@@ -273,6 +273,24 @@ fn revoke(connection: Connection) -> Task<Msg> {
     )
 }
 
+/// The signed-in Tapedeck server keeps a copy of the link, so every device that plays through it (a
+/// phone's web player through Listen Anywhere) shows in Backrooms too. `None` removes the copy. Best
+/// effort: a server from before this answers 404, and only this Mac shares, as before.
+async fn share_request(url: url::Url, local_token: String, connection: Option<Connection>) -> Option<u16> {
+    let http = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
+    let request = match connection {
+        Some(c) => http.put(url).json(&json!({"base": c.credentials.base, "token": c.credentials.token,
+            "username": c.username, "paused": c.paused})),
+        None => http.delete(url),
+    };
+    Some(request.bearer_auth(local_token).send().await.ok()?.status().as_u16())
+}
+
+fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
+    let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
+    Task::future(share_request(local.url("api/backrooms", &[]), token, connection)).discard()
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Paired(u64, Option<Connection>),
@@ -328,6 +346,8 @@ pub struct Bridge {
     loading: Option<String>,
     play_at: u32,
     pair_seq: u64,
+    /// The link to hand the server on the next sync (attach and Pause sharing happen outside a Task).
+    share: Option<Connection>,
 }
 
 impl Bridge {
@@ -349,6 +369,7 @@ impl Bridge {
 
     fn attach(&mut self, app: &mut App, c: Connection) {
         app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
+        self.share = Some(c.clone());
         self.writer = Some(Writer::new(c, app.client().clone()));
     }
 
@@ -383,6 +404,7 @@ impl Bridge {
                     let c = &mut writer.connection;
                     c.paused = !c.paused;
                     profile.paused = c.paused;
+                    self.share = Some(c.clone());
                     if self.persist && !session::save_connection(app.client(), Some(c)) {
                         return self.disconnect(app);
                     }
@@ -398,11 +420,13 @@ impl Bridge {
         self.restore = None;
         self.pair_seq += 1;
         app.backrooms = Some(BackroomsProfile::default());
+        self.share = None;
         if let Some(writer) = self.writer.take() {
             if self.persist {
                 session::save_connection(app.client(), None);
             }
-            return revoke(writer.connection.clone());
+            // The server the link was shared with: after a sign-in change app.client() is someone else's.
+            return Task::batch([revoke(writer.connection.clone()), share(&writer.local, None)]);
         }
         Task::none()
     }
@@ -421,6 +445,11 @@ impl Bridge {
         if rules_changed && let Some(writer) = &mut self.writer {
             writer.checked = None;
         }
+        let shared = self.share.take().map_or_else(Task::none, |c| share(app.client(), Some(c)));
+        Task::batch([shared, self.open_link(app, ready)])
+    }
+
+    fn open_link(&mut self, app: &mut App, ready: bool) -> Task<Msg> {
         if !ready || !app.ready_for_handoff() {
             return Task::none();
         }
@@ -558,6 +587,60 @@ fn notice(app: &mut App, text: &str) -> Task<Msg> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn the_link_goes_to_the_signed_in_server_with_its_own_token() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+            let length = request
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()))
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            request + &String::from_utf8(body).unwrap()
+        });
+        let connection = Connection {
+            credentials: Session { base: "https://thebackrooms.app".into(), token: "br_app_fixture".into() },
+            username: "alice".into(),
+            paused: true,
+        };
+        let url = url::Url::parse(&format!("{origin}/api/backrooms")).unwrap();
+        let runtime = iced::executor::Default::new().unwrap();
+        assert_eq!(runtime.block_on(share_request(url, "local-only".into(), Some(connection))), Some(200));
+        let request = peer.join().unwrap();
+        assert!(request.starts_with("PUT /api/backrooms "));
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer local-only"));
+        let body: Value = serde_json::from_str(request.rsplit("\r\n\r\n").next().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"base": "https://thebackrooms.app", "token": "br_app_fixture", "username": "alice", "paused": true})
+        );
+    }
+
+    #[test]
+    fn connecting_or_pausing_queues_the_link_for_the_server_and_disconnect_drops_it() {
+        let base = "http://127.0.0.1:9";
+        let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
+        let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let mut bridge = Bridge::new(&mut app, false);
+        let connection =
+            Connection { credentials: Session { base: base.into(), token: "fixture".into() }, username: "alice".into(), paused: false };
+        bridge.attach(&mut app, connection);
+        assert!(bridge.share.as_ref().is_some_and(|c| !c.paused));
+        let _ = bridge.sync(&mut app, false, false);
+        assert!(bridge.share.is_none());
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        assert!(bridge.share.as_ref().is_some_and(|c| c.paused));
+        let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
+        assert!(bridge.share.is_none() && bridge.writer.is_none());
+    }
 
     #[test]
     fn follow_authenticates_without_url_secrets_and_stops_on_ended() {

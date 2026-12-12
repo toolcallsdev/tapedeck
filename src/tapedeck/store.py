@@ -231,6 +231,7 @@ class Store:
         cur = self.db.execute("DELETE FROM accounts WHERE name=?", (name,))
         self.db.execute("DELETE FROM logins WHERE account=?", (name,))
         self.db.execute("DELETE FROM sessions WHERE account=?", (name,))
+        self.db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{name}",))
         self.db.commit()
         return cur.rowcount > 0
 
@@ -794,6 +795,18 @@ class Store:
     def set_display_name(self, name: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
                         (f"profile:{self.account}", json.dumps({"display_name": name})))
+        self.db.commit()
+
+    # ---- Backrooms link (one per account, shared by every device on it) ------------------------
+    def backrooms(self) -> dict | None:
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"backrooms:{self.account}",)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_backrooms(self, link: dict | None) -> None:
+        if link is None:
+            self.db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{self.account}",))
+        else:
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (f"backrooms:{self.account}", json.dumps(link)))
         self.db.commit()
 
     # ---- agent permissions -------------------------------------------------------------------

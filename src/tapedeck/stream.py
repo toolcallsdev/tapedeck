@@ -64,11 +64,10 @@ def _session() -> requests.Session:
 
 def reset_fast() -> None:
     """Forget the cached session and visitor id. 2026-12-12: a long-running server got only the first ~1 MB of every
-    song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean."""
+    song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean.
+    The old session is dropped, not closed: another song's lookup may still be using it."""
     with _fast_lock:
-        old, _fast["session"], _fast["visitor"], _fast["at"] = _fast["session"], None, None, 0.0
-    if old is not None:
-        old.close()
+        _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
 
 
 def _visitor(force: bool = False) -> str | None:

@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tapedeck: your music, ad-free, on your own computer</title>
-<meta name="description" content="Search any song, play it ad-free and keep it in your own music library. A free, open-source music app for Mac, with Windows, Linux and Chromebook in preview.">
+<title>tapedeck: ad-free music app and self-hosted YouTube Music server</title>
+<meta name="description" content="Search any song, play it ad-free and keep it in your own library. A free, open-source music app for Mac, Windows and Linux, and a self-hosted server for Docker that saves songs into Navidrome.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/">
 <meta property="og:title" content="tapedeck: your music, ad-free">
 <meta property="og:description" content="Search any song, play it ad-free and keep it in your own music library. Free and open source for Mac, Windows, Linux and Chromebook.">
 <meta property="og:type" content="website">
@@ -20,8 +21,29 @@
 <meta name="twitter:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
 <link rel="icon" href="/assets/icon.png">
 <link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@500&f[]=general-sans@400,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css" media="print" onload="this.media='all'">
+<noscript>
 <link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@500&f[]=general-sans@400,500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
+</noscript>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "tapedeck",
+  "url": "https://gettapedeck.pages.dev/",
+  "description": "Search any song, play it ad-free and keep it in your own library. Desktop apps for Mac, Windows and Linux, and a self-hosted server for Docker that saves songs into Navidrome.",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "macOS, Windows, Linux",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "image": "https://gettapedeck.pages.dev/assets/og.jpg",
+  "downloadUrl": "https://gettapedeck.pages.dev/download",
+  "codeRepository": "https://github.com/toolcallsdev/tapedeck"
+}
+</script>
 <style>
   :root {
     --ink: #0f1a2b;
@@ -272,6 +294,7 @@
         <a class="cta" id="cta" href="/download"><i class="ph ph-apple-logo" aria-hidden="true"></i><span>Download for Mac</span></a>
         <p class="compat" id="compat">Free and open source. macOS 13 or newer, Apple silicon and Intel.</p>
         <p class="compat"><a href="#download" id="others">Also for Windows, Linux and Chromebook, in preview.</a></p>
+        <p class="compat">Self-hosting? <a href="https://github.com/toolcallsdev/tapedeck#docker">Run the server with Docker</a>, with downloads into Navidrome.</p>
       </section>
 
       <figure class="shot">

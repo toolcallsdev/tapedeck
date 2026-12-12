@@ -62,6 +62,15 @@ def _session() -> requests.Session:
         return _fast["session"]
 
 
+def reset_fast() -> None:
+    """Forget the cached session and visitor id. 2026-12-12: a long-running server got only the first ~1 MB of every
+    song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean."""
+    with _fast_lock:
+        old, _fast["session"], _fast["visitor"], _fast["at"] = _fast["session"], None, None, 0.0
+    if old is not None:
+        old.close()
+
+
 def _visitor(force: bool = False) -> str | None:
     """YouTube Music's anonymous visitor id, read from its home page once an hour (what the watch page gave yt-dlp)."""
     with _fast_lock:

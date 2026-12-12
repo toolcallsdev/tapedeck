@@ -620,11 +620,19 @@ if ("mediaSession" in navigator) {
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
   set("stop", () => { handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
-document.addEventListener("keydown", (e) => {
-  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.code === "Space") { e.preventDefault(); $("#toggle").click(); }
+// Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
+// A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
+function shortcutKey(e) {
+  const el = document.activeElement;
+  if (/INPUT|SELECT|TEXTAREA/.test(el.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === "Space") {
+    if (el.tagName === "BUTTON" && el.matches(":focus-visible")) return;
+    e.preventDefault();
+    $("#toggle").click();
+  }
   else if (e.key === "/" && slashToSearch()) e.preventDefault();
-});
+}
+document.addEventListener("keydown", shortcutKey);
 // "/" opens Search with its field focused; already on Search (no hashchange to re-render), it only focuses the field.
 // Signed out there is no Search to open.
 function slashToSearch() {

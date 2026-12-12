@@ -98,3 +98,22 @@ def test_escape_closes_one_layer_at_a_time():
     assert _escape(False, False, True)["fs"] is False
     # Without the player, the queue closes and focus goes back to its button.
     assert _escape(False, True, False) == {"menu": False, "queue": False, "fs": False, "focused": "#queue-btn"}
+
+
+def _space(tag: str, keyboard_focus: bool):
+    return run(fn("shortcutKey") + f"""
+    let toggled = 0, prevented = false;
+    globalThis.document = {{ activeElement: {{ tagName: {json.dumps(tag)}, matches: (q) => q === ":focus-visible" && {json.dumps(keyboard_focus)} }} }};
+    const $ = () => ({{ click() {{ toggled++; }} }});
+    const slashToSearch = () => false;
+    shortcutKey({{ code: "Space", key: " ", preventDefault() {{ prevented = true; }} }});
+    console.log(JSON.stringify({{ toggled, prevented }}));
+    """)
+
+
+def test_space_presses_a_button_reached_with_the_keyboard():
+    # Tab to a button, press Space: the button acts (the browser's own Space), the music is left alone.
+    assert _space("BUTTON", True) == {"toggled": 0, "prevented": False}
+    # A button only clicked with the mouse keeps Space as play/pause, as does the page itself.
+    assert _space("BUTTON", False) == {"toggled": 1, "prevented": True}
+    assert _space("BODY", False) == {"toggled": 1, "prevented": True}

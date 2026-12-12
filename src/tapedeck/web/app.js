@@ -265,6 +265,7 @@ function setList(tracks, i, from, autoplay) {
 // Autoplay: with two songs or fewer left, ask tapedeck what follows the last one (Up Next re-ranked by your taste).
 function topUp(thenPlay = false) {
   if (handoff.following) return;
+  if (REPEAT === "all") return;  // the queue loops on itself: nothing is added, and next() wraps to the first song
   const last = P.queue[P.queue.length - 1];
   // A request already in flight plays its first new track when it lands, so Next at the end never goes nowhere.
   if (P.fetching) { if (thenPlay) P.playWhenFetched = true; return; }
@@ -341,6 +342,7 @@ function removeFromQueue(k) {
     renderNow();
     return;
   }
+  if (REPEAT === "all") return load(0, playing);  // looping: the first song follows the last
   load(k - 1, false);  // nothing after it: cue the last track, and let Autoplay continue if we were playing
   if (playing) topUp(true);
 }
@@ -417,8 +419,39 @@ function setPlayIcon(playing, loading = false) {
     b.classList.toggle("loading", loading);
   }
 }
-function next() { leaveCurrent(); if (P.i + 1 < P.queue.length) load(P.i + 1); else topUp(true); }
-function prev() { handoff.detach(); if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
+function next() {
+  leaveCurrent();
+  if (P.i + 1 < P.queue.length) load(P.i + 1);
+  else if (REPEAT === "all" && P.queue.length) load(0);  // after the last song, the first
+  else topUp(true);
+}
+function prev() {
+  handoff.detach();
+  if (audio.currentTime > 4) { audio.currentTime = 0; return; }
+  leaveCurrent();
+  load(P.i === 0 && REPEAT === "all" ? P.queue.length - 1 : Math.max(0, P.i - 1));  // looping: before the first is the last
+}
+// Repeat: off, all (after the last song comes the first, with no Autoplay) or one (the same song again). Next and
+// Previous still move. Saved on this device, like the volume.
+const REPEAT_KEY = "tapedeck.repeat";
+const REPEAT_MODES = ["off", "all", "one"];
+const REPEAT_LABEL = { off: "Repeat: off", all: "Repeat: all songs", one: "Repeat: this song" };
+let REPEAT = (() => { try { const v = localStorage.getItem(REPEAT_KEY); return REPEAT_MODES.includes(v) ? v : "off"; } catch (e) { return "off"; } })();
+function renderRepeat() {
+  for (const b of document.querySelectorAll("[data-repeat]")) {
+    b.classList.toggle("on", REPEAT !== "off");
+    b.title = REPEAT_LABEL[REPEAT];
+    b.setAttribute("aria-label", REPEAT_LABEL[REPEAT]);
+    b.replaceChildren(h("i", { class: `ph ${b.classList.contains("p-ib") ? "fill " : ""}ph-${REPEAT === "one" ? "repeat-once" : "repeat"}` }));  // the phone's buttons use the filled set
+  }
+}
+function cycleRepeat() {
+  REPEAT = REPEAT_MODES[(REPEAT_MODES.indexOf(REPEAT) + 1) % REPEAT_MODES.length];
+  try { localStorage.setItem(REPEAT_KEY, REPEAT); } catch (e) { /* private mode */ }
+  renderRepeat();
+}
+document.querySelectorAll("[data-repeat]").forEach((b) => b.addEventListener("click", cycleRepeat));
+renderRepeat();
 function markPlaying() {
   const vid = current() && current().video_id;
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
@@ -474,6 +507,12 @@ audio.addEventListener("ended", () => {
   if (SLEEP.endOfSong) { handoff.detach(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
+  if (REPEAT === "one") {  // the same song again, counted as a new listen
+    P.sentPlay = P.sentFinish = false;
+    audio.currentTime = 0;
+    audio.play().catch(() => {});
+    return;
+  }
   next();
 });
 // A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).

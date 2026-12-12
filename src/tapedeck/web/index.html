@@ -65,6 +65,7 @@
           <button id="prev" class="icon" title="Previous"><i class="ph ph-skip-back"></i></button>
           <button id="toggle" class="icon big" title="Play"><i class="ph ph-play"></i></button>
           <button id="next" class="icon" title="Next"><i class="ph ph-skip-forward"></i></button>
+          <button id="repeat" class="icon" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
         </div>
         <div class="seek"><span id="t-cur" class="mono">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="t-dur" class="mono">0:00</span></div>
       </div>
@@ -104,6 +105,7 @@
         <button id="fs-prev" class="icon" title="Previous"><i class="ph ph-skip-back"></i></button>
         <button id="fs-toggle" class="icon big" title="Play"><i class="ph ph-play"></i></button>
         <button id="fs-next" class="icon" title="Next"><i class="ph ph-skip-forward"></i></button>
+        <button id="fs-repeat" class="icon" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
         <button id="fs-queue" class="icon" title="Queue"><i class="ph ph-queue"></i></button>
         <button id="fs-sleep" class="icon" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
       </div>
@@ -123,7 +125,7 @@
       <button id="act-hide" class="p-act"><i class="ph ph-eye-slash"></i><span>Hide from agents</span></button>
     </div>
     <input id="pnp-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="pnp-t-cur">0:00</span><span id="pnp-t-dur">0:00</span></div>
-    <div class="p-tp"><button id="pnp-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="pnp-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="pnp-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button></div>
+    <div class="p-tp"><button id="pnp-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="pnp-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="pnp-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button><button id="pnp-repeat" class="p-ib p-rep" aria-label="Repeat: off" data-repeat><i class="ph fill ph-repeat"></i></button></div>
     <div id="peek" class="p-peek"><div class="p-seg"><button data-sheet="lyrics">Lyrics</button><button data-sheet="queue">Up next</button></div><div id="peek-body" class="p-peek-body"></div></div>
   </section>
   <section id="psheet" class="p-full" role="dialog" aria-modal="true" aria-label="Lyrics and Up next" hidden>
@@ -134,7 +136,7 @@
     <div id="ps-lyrics" class="p-biglyr"></div>
     <div id="ps-src" class="p-src"></div>
     <div id="ps-queue" class="p-qlist" hidden></div>
-    <div class="p-ctl"><input id="ps-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="ps-t-cur">0:00</span><span id="ps-t-dur">0:00</span></div><div class="p-tp"><button id="ps-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="ps-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="ps-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button></div></div>
+    <div class="p-ctl"><input id="ps-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="ps-t-cur">0:00</span><span id="ps-t-dur">0:00</span></div><div class="p-tp"><button id="ps-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="ps-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="ps-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button><button id="ps-repeat" class="p-ib p-rep" aria-label="Repeat: off" data-repeat><i class="ph fill ph-repeat"></i></button></div></div>
   </section>
   <div id="acct-scrim" class="p-scrim" hidden></div>
   <section id="acct" class="p-acct" role="dialog" aria-modal="true" aria-label="Account" hidden>

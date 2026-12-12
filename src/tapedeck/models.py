@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -20,11 +20,33 @@ class Track:
         return ", ".join(self.artists)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "title": self.title,
+            "artists": list(self.artists),
+            "duration": self.duration,
+            "album": self.album,
+            "video_id": self.video_id,
+            "album_id": self.album_id,
+            "spotify_id": self.spotify_id,
+            "kind": self.kind,
+            "cover": self.cover,
+            "artist_id": self.artist_id,
+            "playlist_id": self.playlist_id,
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "Track":
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+        data = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        if "artists" in data:
+            raw = data["artists"]
+            if isinstance(raw, str):
+                s = raw.strip()
+                data["artists"] = [s] if s else []
+            elif isinstance(raw, (list, tuple)):
+                data["artists"] = [a.strip() for a in raw if isinstance(a, str) and a.strip()]
+            else:
+                data["artists"] = []
+        return cls(**data)
 
 
 class Unreachable(Exception):

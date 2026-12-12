@@ -3707,10 +3707,12 @@ impl App {
                 self.preloaded_next = Some(next_id);
             }
         }
-        // A song that failed to load also reports finished (the native backend ends its stream on an error). It is
-        // not a play: it stays current with its red row and Retry, instead of logging "finish" and starting the next
-        // song, which fails the same way while the server is refused (2026-12-12: ~110 songs at ~3 a second).
-        let finished = self.audio.is_finished() && self.audio.error().is_none();
+        // A song that failed to load also reports finished (the native backend ends its stream on an error). It never
+        // started, so it is not a play: it stays current with its red row and Retry, instead of logging "finish" and
+        // starting the next song, which fails the same way while the server is refused (2026-12-12: ~110 songs at
+        // ~3 a second). A song that breaks after it started still moves on, as before.
+        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let finished = self.audio.is_finished() && !failed_to_start;
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
@@ -3746,14 +3748,17 @@ impl App {
             // The playing song's row turns red with the reason; a toast repeats it with Retry.
             let cur = self.queue.current().cloned();
             let why = play_error(&e);
-            if let Some(v) = cur.as_ref().and_then(|t| t.video_id.clone()) {
-                self.row_errors.entry(v).or_insert_with(|| why.to_owned());
-            }
             let msg = match &cur {
                 Some(t) => format!("Could not play \u{201c}{}\u{201d}. {why}.", t.title),
                 None => format!("Can't play: {e}"),
             };
-            if self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg) {
+            // Said once per failure: the error stays until the next load, and a closed or expired toast must not
+            // come back on the next tick (nor push out other toasts).
+            let new = match cur.as_ref().and_then(|t| t.video_id.clone()) {
+                Some(v) => self.row_errors.insert(v, why.to_owned()).is_none(),
+                None => self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg),
+            };
+            if new {
                 return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
@@ -5182,12 +5187,36 @@ mod tests {
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
         assert!(app.row_errors.contains_key("bad"));
         assert!(app.toast_retry.is_some(), "no Retry offered");
+        // Closed, the toast stays closed while the error is still there.
+        let _ = app.update(Message::ToastClose);
+        for _ in 0..3 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(app.toast.is_none(), "the error toast came back after it was closed");
         // Retry loads the same song again.
         calls.borrow_mut().error = None;
         calls.borrow_mut().finished = false;
         let _ = app.update(Message::RetryPlay);
         assert_eq!(calls.borrow().loads, loads + 1);
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+    }
+
+    /// A song that breaks after it started playing still moves on to the next one, as before.
+    #[test]
+    fn a_song_that_breaks_after_it_started_moves_on() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let loads = calls.borrow().loads;
+        calls.borrow_mut().pos = 150.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection reset".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().loads, loads + 1, "stuck on a song that had played");
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v2"));
     }
 
     #[test]

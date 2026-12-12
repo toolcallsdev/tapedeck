@@ -23,6 +23,8 @@ def _cached(monkeypatch):
     monkeypatch.setitem(stream._fast, "session", old)
     monkeypatch.setitem(stream._fast, "visitor", "stale-visitor")
     monkeypatch.setitem(stream._fast, "at", time.time())
+    monkeypatch.setitem(stream._fast, "gen", 0)
+    monkeypatch.setitem(stream._fast, "reset_at", 0.0)
     monkeypatch.setattr(service, "_streams", {})
     return old
 
@@ -41,3 +43,32 @@ def test_a_normal_resolve_keeps_the_cached_session(monkeypatch):
     service.resolve_stream("aaaaaaaaaaa")
     assert seen["visitor"] == "stale-visitor"
     assert seen["session"] is old
+
+
+def test_resets_happen_at_most_once_a_minute(monkeypatch):
+    """While YouTube refuses every song, each request re-resolves: only the first in a minute starts over."""
+    _cached(monkeypatch)
+    _seen_by_resolve(monkeypatch)
+    service.resolve_stream("aaaaaaaaaaa", fresh=True)
+    newer = requests.Session()
+    monkeypatch.setitem(stream._fast, "session", newer)
+    monkeypatch.setitem(stream._fast, "visitor", "new-visitor")
+    service.resolve_stream("bbbbbbbbbbb", fresh=True)
+    assert stream._fast["session"] is newer and stream._fast["visitor"] == "new-visitor"
+
+
+def test_a_visitor_fetched_across_a_reset_is_not_kept(monkeypatch):
+    """A home-page fetch that started before a reset must not put the old session's visitor id back."""
+    _cached(monkeypatch)
+    monkeypatch.setitem(stream._fast, "visitor", None)
+
+    class Page:
+        text = '"VISITOR_DATA":"from-old-session"'
+
+    class Old:
+        def get(self, *a, **k):
+            stream.reset_fast()  # lands while this fetch is in flight
+            return Page()
+    monkeypatch.setattr(stream, "_session", lambda: Old())
+    assert stream._visitor() == "from-old-session"  # this caller still gets an answer
+    assert stream._fast["visitor"] is None  # but it isn't cached for the next song

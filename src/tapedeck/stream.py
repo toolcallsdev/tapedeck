@@ -51,7 +51,8 @@ _VISION = {"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "App
            "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en"}
 PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 VISITOR_TTL = 3600
-_fast = {"session": None, "visitor": None, "at": 0.0}
+RESET_EVERY = 60  # seconds: while YouTube refuses every song, start over at most once a minute
+_fast = {"session": None, "visitor": None, "at": 0.0, "gen": 0, "reset_at": 0.0}
 _fast_lock = threading.Lock()
 
 
@@ -65,9 +66,14 @@ def _session() -> requests.Session:
 def reset_fast() -> None:
     """Forget the cached session and visitor id. 2026-12-12: a long-running server got only the first ~1 MB of every
     song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean.
-    The old session is dropped, not closed: another song's lookup may still be using it."""
+    The old session is dropped, not closed: another song's lookup may still be using it. At most once a minute, so a
+    refused server doesn't fetch the home page again for every song."""
     with _fast_lock:
+        if time.time() - _fast["reset_at"] < RESET_EVERY:
+            return
         _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
+        _fast["gen"] += 1
+        _fast["reset_at"] = time.time()
 
 
 def _visitor(force: bool = False) -> str | None:
@@ -75,12 +81,15 @@ def _visitor(force: bool = False) -> str | None:
     with _fast_lock:
         if not force and _fast["visitor"] and time.time() - _fast["at"] < VISITOR_TTL:
             return _fast["visitor"]
+        gen = _fast["gen"]
     html = _session().get("https://music.youtube.com/", headers={"User-Agent": config.UA}, timeout=10,
                           proxies=config.proxies()).text
     m = re.search(r'"VISITOR_DATA":"([^"]+)"', html)
+    visitor = m.group(1) if m else None
     with _fast_lock:
-        _fast["visitor"], _fast["at"] = (m.group(1) if m else None), time.time()
-        return _fast["visitor"]
+        if _fast["gen"] == gen:  # a reset during the fetch wins: this id came from the session it threw away
+            _fast["visitor"], _fast["at"] = visitor, time.time()
+        return visitor
 
 
 def fast_resolve(video_id: str) -> tuple[str, float | None] | None:

@@ -76,5 +76,7 @@ def fetch(link: str) -> tuple[str, list[Track], bool]:
     kind, sid = parsed
     r = requests.get(f"https://open.spotify.com/embed/{kind}/{sid}", headers={"User-Agent": config.UA},
                      proxies=config.proxies(), timeout=20)
+    if r.status_code in (403, 404):
+        raise ValueError(NOT_SHARED)
     r.raise_for_status()
     return parse_embed(r.text)

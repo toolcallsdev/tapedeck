@@ -335,8 +335,8 @@ pub enum Message {
     /// Reload the jobs (every 2 s while one is queued or running).
     JobsPoll(Instant),
     // Privacy
-    PermissionsLoaded(Result<Permissions, String>),
-    RulesLoaded(Result<Vec<PrivateRule>, String>),
+    PermissionsLoaded(u64, Result<Permissions, String>),
+    RulesLoaded(u64, Result<Vec<PrivateRule>, String>),
     /// Turn one agent permission on or off (`PUT /api/permissions` with that key only).
     SetPermission(Permission, bool),
     /// Which jobs an agent may undo: "off", "own" or "all".
@@ -1466,8 +1466,8 @@ impl App {
                 let c = self.client.clone();
                 let c2 = c.clone();
                 Task::batch([
-                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
-                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                    Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                 ])
             }
             Route::Profile => {
@@ -1881,6 +1881,7 @@ impl App {
                 Task::batch([self.load_status(), self.load_jobs()])
             }
             Route::Privacy => {
+                let session = self.session_gen;
                 if !matches!(self.permissions, Load::Ready(_)) {
                     self.permissions = Load::Loading;
                 }
@@ -1889,8 +1890,8 @@ impl App {
                 }
                 let c2 = c.clone();
                 Task::batch([
-                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
-                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                    Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                 ])
             }
             Route::Activity => {
@@ -2812,14 +2813,30 @@ impl App {
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.jobs = Load::Failed(e)),
             },
             Message::JobsPoll(_) => self.load_jobs(),
-            Message::PermissionsLoaded(r) => {
-                self.permissions = r.map_or_else(Load::Failed, Load::Ready);
-                Task::none()
-            }
-            Message::RulesLoaded(r) => {
-                self.rules = r.map_or_else(Load::Failed, Load::Ready);
-                Task::none()
-            }
+            Message::PermissionsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::PermissionsLoaded(_, r) => match r {
+                Ok(p) => {
+                    self.permissions = Load::Ready(p);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.permissions, Load::Ready(_)) {
+                        a.permissions = Load::Failed(e);
+                    }
+                }),
+            },
+            Message::RulesLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RulesLoaded(_, r) => match r {
+                Ok(list) => {
+                    self.rules = Load::Ready(list);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.rules, Load::Ready(_)) {
+                        a.rules = Load::Failed(e);
+                    }
+                }),
+            },
             Message::SetPermission(p, on) => {
                 let Load::Ready(perms) = &mut self.permissions else { return Task::none() };
                 set_permission(perms, p, on);
@@ -2933,8 +2950,9 @@ impl App {
                 if self.route != Route::Privacy {
                     return Task::none();
                 }
+                let session = self.session_gen;
                 let c = self.client.clone();
-                Task::perform(async move { c.private_rules().await.map_err(err) }, Message::RulesLoaded)
+                Task::perform(async move { c.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r))
             }
             Message::HistoryLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::HistoryLoaded(_, r) => match r {
@@ -4831,15 +4849,15 @@ mod tests {
         let (mut app, _) = test_app();
         let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
         let rule = PrivateRule { id: 1, kind: "song".into(), key: "k1".into(), r#ref: None, label: Some("secret".into()), created: None };
-        let _ = app.update(Message::PermissionsLoaded(Ok(perms.clone())));
-        let _ = app.update(Message::RulesLoaded(Ok(vec![rule.clone()])));
-        let _ = app.update(Message::PermissionsLoaded(Err("502 Bad Gateway".into())));
-        let _ = app.update(Message::RulesLoaded(Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms.clone())));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule.clone()])));
+        let _ = app.update(Message::PermissionsLoaded(0, Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::RulesLoaded(0, Err("502 Bad Gateway".into())));
         assert!(matches!(app.permissions, Load::Ready(_)), "a failed refresh must not blank permissions");
         assert!(matches!(app.rules, Load::Ready(_)), "a failed refresh must not blank privacy rules");
         let _ = app.update(Message::SignOut);
-        let _ = app.update(Message::PermissionsLoaded(Ok(perms)));
-        let _ = app.update(Message::RulesLoaded(Ok(vec![rule])));
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms)));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule])));
         assert!(matches!(app.permissions, Load::Idle), "old account's permissions must be dropped");
         assert!(matches!(app.rules, Load::Idle), "old account's privacy rules must be dropped");
     }
@@ -5516,9 +5534,9 @@ mod tests {
         let _ = app.update(Message::Go(Route::Privacy));
         let _ = app.view();
         let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
-        let _ = app.update(Message::PermissionsLoaded(Ok(perms)));
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms)));
         let rule = |id: i64, kind: &str| PrivateRule { id, kind: kind.into(), key: format!("k{id}"), r#ref: None, label: Some(format!("rule {id}")), created: None };
-        let _ = app.update(Message::RulesLoaded(Ok(vec![rule(1, "song"), rule(2, "artist"), rule(3, "album")])));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule(1, "song"), rule(2, "artist"), rule(3, "album")])));
         let _ = app.view();
         let _ = app.update(Message::SetPermission(Permission::Feed, true));
         let _ = app.update(Message::SetUndo("all"));
@@ -5527,7 +5545,7 @@ mod tests {
         let _ = app.update(Message::RemoveRule(2));
         assert_eq!(app.rules.ready().unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
         // An agent token gets 403 for the rules: the page still draws, read-only.
-        let _ = app.update(Message::RulesLoaded(Err("server said 403".into())));
+        let _ = app.update(Message::RulesLoaded(0, Err("server said 403".into())));
         let _ = app.view();
     }
 

@@ -25,6 +25,36 @@ targets:
     scheme: {}
     dependencies:
       - package: TapeDeckKit
+    # CarPlay, off by default (docs/CARPLAY.md). TAPEDECK_CARPLAY = YES in Local.xcconfig (default NO in Signing.xcconfig)
+    # makes this copy of Info.plist with the CarPlay scene, and the settings below switch to it, compile Sources/CarPlay,
+    # add the CarPlay audio entitlement and sign with your own profile. With it off, none of that is in the app.
+    preBuildScripts:
+      - name: CarPlay scene in Info.plist (TAPEDECK_CARPLAY = YES only)
+        inputFiles: ["$(SRCROOT)/Tapedeck/Info.plist"]
+        outputFiles: ["$(DERIVED_FILE_DIR)/CarPlay-Info.plist"]
+        showEnvVars: false
+        script: |
+          set -eu
+          [ "${TAPEDECK_CARPLAY:-NO}" = YES ] || exit 0
+          out="${DERIVED_FILE_DIR}/CarPlay-Info.plist"
+          mkdir -p "${DERIVED_FILE_DIR}"
+          cp "${SRCROOT}/Tapedeck/Info.plist" "$out"
+          pb() { /usr/libexec/PlistBuddy -c "$1" "$out"; }
+          ensure() { pb "Print $1" >/dev/null 2>&1 || pb "Add $1 dict"; }
+          # The keys from Apple's "Building your app's initial CarPlay interface"; a phone scene manifest, if the app
+          # ever gets one, is kept.
+          m=:UIApplicationSceneManifest
+          r=$m:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication
+          ensure $m
+          ensure $m:UISceneConfigurations
+          pb "Delete $m:UIApplicationSupportsMultipleScenes" >/dev/null 2>&1 || true
+          pb "Add $m:UIApplicationSupportsMultipleScenes bool true"
+          pb "Delete $r" >/dev/null 2>&1 || true
+          pb "Add $r array"
+          pb "Add $r:0 dict"
+          pb "Add $r:0:UISceneClassName string CPTemplateApplicationScene"
+          pb "Add $r:0:UISceneConfigurationName string CarPlay"
+          pb "Add $r:0:UISceneDelegateClassName string ${PRODUCT_MODULE_NAME}.CarPlaySceneDelegate"
     info:
       path: Tapedeck/Info.plist
       properties:
@@ -60,3 +90,17 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: false
         SWIFT_VERSION: "5.0"
+        # The CarPlay switch (see preBuildScripts). Each setting picks its _YES or _NO value from TAPEDECK_CARPLAY.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(TAPEDECK_CARPLAY_SWIFT_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_SWIFT_YES: TAPEDECK_CARPLAY
+        INFOPLIST_FILE: "$(TAPEDECK_CARPLAY_INFOPLIST_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_INFOPLIST_NO: Tapedeck/Info.plist
+        TAPEDECK_CARPLAY_INFOPLIST_YES: "$(DERIVED_FILE_DIR)/CarPlay-Info.plist"
+        CODE_SIGN_ENTITLEMENTS: "$(TAPEDECK_CARPLAY_ENTITLEMENTS_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_ENTITLEMENTS_YES: Tapedeck/Config/CarPlay.entitlements
+        # Apple: a CarPlay app needs a provisioning profile chosen by hand; automatic signing doesn't install it in CarPlay.
+        CODE_SIGN_STYLE: "$(TAPEDECK_CARPLAY_SIGNING_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_SIGNING_NO: Automatic
+        TAPEDECK_CARPLAY_SIGNING_YES: Manual
+        PROVISIONING_PROFILE_SPECIFIER: "$(TAPEDECK_CARPLAY_PROFILE_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_PROFILE_YES: "$(TAPEDECK_CARPLAY_PROFILE)"

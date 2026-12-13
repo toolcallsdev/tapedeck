@@ -1,5 +1,9 @@
-// Copy this file to Local.xcconfig (same folder) and fill in both lines.
+// Copy this file to Local.xcconfig (same folder) and fill in the first two settings.
 // Your Team ID: see step 3 of ios/README.md (the 10 characters after OU= in your Apple Development certificate).
 DEVELOPMENT_TEAM = ABCDE12345
 // Anything unique to you (letters and digits). A free Apple ID can't reuse an app ID someone else registered.
 TAPEDECK_ID_SUFFIX = yourname
+// CarPlay (ios/docs/CARPLAY.md): only for a paid team that Apple has granted the CarPlay audio entitlement. Remove the
+// // from both lines and put in the name of the provisioning profile you made for the app with that entitlement.
+// TAPEDECK_CARPLAY = YES
+// TAPEDECK_CARPLAY_PROFILE = Tapedeck CarPlay

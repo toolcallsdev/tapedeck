@@ -4,5 +4,8 @@ PRODUCT_BUNDLE_IDENTIFIER = com.tapedeck.player.$(TAPEDECK_ID_SUFFIX)
 TAPEDECK_ID_SUFFIX = local
 CODE_SIGN_STYLE = Automatic
 DEVELOPMENT_TEAM =
+// CarPlay is off unless Local.xcconfig turns it on (ios/docs/CARPLAY.md).
+TAPEDECK_CARPLAY = NO
+TAPEDECK_CARPLAY_PROFILE =
 
 #include? "Local.xcconfig"

@@ -42,6 +42,10 @@ enum Th {
     static let motionSkeleton = 0.2
     /// Opacity of a disabled control.
     static let disabled = 0.4
+    /// iPhone only: a control with no surface of its own, while a finger is on it.
+    static let pressed = 0.6
+    /// `SHADOW_TOAST` (menus and toasts): 18 down, 44 of blur, black at 55%.
+    static let shadowToast: (y: CGFloat, blur: CGFloat, a: Double) = (18, 44, 0.55)
 
     /// The window background: `linear-gradient(150deg, a 0%, b 46%, base 100%)`.
     static func window(_ a: Color = fallbackA, _ b: Color = fallbackB) -> LinearGradient {
@@ -75,6 +79,11 @@ enum Th {
     static let num = TypeStyle(size: 12, line: 12, cut: .mono)
     static let monoField = TypeStyle(size: 13.5, line: 20, cut: .mono)
     static let caption = TypeStyle(size: 12, line: 17, cut: .regular)
+    /// The web player's tab label (`.p-tabs a`: 500 11px/13px).
+    static let pTab = TypeStyle(size: 11, line: 13, cut: .medium)
+    /// iPhone only: text typed into a field. 16 pt, the size iOS expects for input; the Mac types at `body` (14).
+    static let input = TypeStyle(size: 16, line: 22, cut: .regular)
+    static let monoInput = TypeStyle(size: 16, line: 22, cut: .mono)
 
     // MARK: spacing and radii
     static let s2: CGFloat = 2, s4: CGFloat = 4, s6: CGFloat = 6, s8: CGFloat = 8, s12: CGFloat = 12, s14: CGFloat = 14
@@ -82,6 +91,7 @@ enum Th {
     static let sectionGap: CGFloat = 28, shelfGap: CGFloat = 18
     static let rCoverSm: CGFloat = 6, rCoverMd: CGFloat = 7, rIconButton: CGFloat = 9, rRow: CGFloat = 10, rField: CGFloat = 10
     static let rShelfCover: CGFloat = 12, rBanner: CGFloat = 12
+    static let rCmdRow: CGFloat = 8
     static let rBox: CGFloat = 14, rPanel: CGFloat = 16, rCapsule: CGFloat = 20, rFullCover: CGFloat = 20, rPill: CGFloat = 999
     static let fieldH: CGFloat = 40, buttonH: CGFloat = 32, buttonSmH: CGFloat = 28, coverShelf: CGFloat = 160
     static let lineW: CGFloat = 1
@@ -92,6 +102,10 @@ enum Th {
     static let captionGap: CGFloat = 10, captionLineGap: CGFloat = 1
     static let chipH: CGFloat = 22, chipGap: CGFloat = 5, iconChip: CGFloat = 13
     static let bannerH: CGFloat = 44, bannerPadL: CGFloat = 16, bannerPadR: CGFloat = 10, bannerGap: CGFloat = 10
+    /// Menus (`menu_box`, `menu_row`) and settings rows (`.set`).
+    static let menuW: CGFloat = 220, menuRow: CGFloat = 34, rowPadX: CGFloat = 10, paneRowGap: CGFloat = 11, lineGap: CGFloat = 3
+    static let settingsRow: CGFloat = 56, settingsPadY: CGFloat = 9, settingsPadX: CGFloat = 16, settingsIconW: CGFloat = 20
+    static let sectLineGap: CGFloat = 4
     /// Login card.
     static let loginW: CGFloat = 400, loginPad: CGFloat = 26, loginPadBottom: CGFloat = 24, loginBrandGap: CGFloat = 22
     static let labelTop: CGFloat = 14, labelGap: CGFloat = 6, loginButtonGap: CGFloat = 20, loginHintGap: CGFloat = 16
@@ -111,15 +125,37 @@ enum Th {
     static let header390: CGFloat = 52, headerPadL390: CGFloat = 16, headerPadR390: CGFloat = 12
     static let touch: CGFloat = 40, icon390: CGFloat = 20
     static let capsuleH390: CGFloat = 60, capsuleBottom390: CGFloat = 12, capsuleSide390: CGFloat = 10
+    static let navPill390: CGFloat = 36, navPillPad: CGFloat = 13
+    static let coverCapsule390: CGFloat = 42, capsuleLine390: CGFloat = 2
     static let shelfGap390: CGFloat = 14, pageInset390: CGFloat = 16
     static let titleTop390: CGFloat = 18, titleGap390: CGFloat = 16, quickGap390: CGFloat = 22, shelfGapY390: CGFloat = 24
 
+    // The web player's phone dock (`src/tapedeck/web/style.css`, `.p-dock` and the rules after it): a glass pill of tabs
+    // with a round Search button beside it, and the mini-player capsule above them.
+    /// `.p-glass`: `solid-2` at 90% over a 12 px blur, a `line-2` border and two shadows.
+    static let pGlass = Color(.sRGB, red: 31 / 255, green: 34 / 255, blue: 35 / 255, opacity: 0.90)
+    static let pGlassShadows: [(y: CGFloat, blur: CGFloat, a: Double)] = [(10, 24, 0.45), (2, 6, 0.35)]
+    /// `.p-dock`: 16 from each side, 28 of fade above, and `max(safe area - 12, 12)` under the bar.
+    static let pDockSide: CGFloat = 16, pDockTop: CGFloat = 28, pDockLift: CGFloat = 12
+    /// The fade behind the dock: `base` at 0, 80, 98 and 100% opacity.
+    static let pDockFade: [(a: Double, at: CGFloat)] = [(0, 0), (0.80, 0.30), (0.98, 0.62), (1, 1)]
+    /// `.p-bar`, `.p-tabs`, `.p-round`.
+    static let pBarGap: CGFloat = 10, pTabsH: CGFloat = 56, pTabsPad: CGFloat = 4, pTabGap: CGFloat = 2, pTabIcon: CGFloat = 22
+    static let pRound: CGFloat = 56, pRoundIcon: CGFloat = 23
+    /// `.p-capsule`: 58 high, radius 20, a 42 cover with radius 12, 44 buttons with 23 icons, a 2 px line 20 from each end.
+    static let pCapsuleH: CGFloat = 58, pCapsuleGap: CGFloat = 8, pCapsulePadL: CGFloat = 8, pCapsulePadR: CGFloat = 6
+    static let pCapsuleItemGap: CGFloat = 4, pCapsuleTextGap: CGFloat = 11, pCapsuleIcon: CGFloat = 23, pProgInset: CGFloat = 20
+    /// A sheet from the bottom (`.p-acct`: radius 24) and the song at its top (`.p-mh`: a 48 cover).
+    static let rSheet: CGFloat = 24, sheetCover: CGFloat = 48
+    /// iPhone only: the height of a song's "more" sheet with one row.
+    static let sheetH: CGFloat = s28 + sheetCover + 2 * s12 + lineW + minTap + s24
+    /// `.p-rb`: the round back button of a page behind another (36, on `fill-2` with a `line-2` border, a 17 icon).
+    static let pNavH: CGFloat = 44, pRoundButton: CGFloat = 36, pRoundButtonIcon: CGFloat = 17
+
+    /// iPhone only: a text field and the Sign in button are 48 pt high (the Mac's `FIELD_H` is 40, for a pointer).
+    static let field390: CGFloat = 48
     /// iPhone only: the smallest tap target. The Mac's `touch` (40) is the drawn box; the hit area is this.
     static let minTap: CGFloat = 44
-    /// iPhone only: the room a page leaves at the end of its scroll for the floating capsule (the Mac's
-    /// `CAPSULE_H_390 + CAPSULE_BOTTOM_390 + S24`).
-    static let capsuleClearance390 = capsuleH390 + capsuleBottom390 + s24
-
     /// The font of a row of the type table. It grows with the Dynamic Type setting; at the default setting it is
     /// the Mac app's size.
     static func font(_ t: TypeStyle) -> Font { .custom(t.cut.rawValue, size: t.size, relativeTo: .body) }
@@ -138,6 +174,9 @@ enum Icon: Character {
     case plus = "\u{e3d4}", radio = "\u{e77e}", disc = "\u{e564}", close = "\u{e4f6}"
     case note = "\u{e33c}", warning = "\u{e4e0}", check = "\u{e182}", signOut = "\u{e42a}"
     case caretLeft = "\u{e138}", caretRight = "\u{e13a}", caretDown = "\u{e136}"
+    case musicNotes = "\u{e340}", sparkle = "\u{e6a2}", listChecks = "\u{eadc}", link = "\u{e2e2}"
+    case userCircle = "\u{e4c4}", shieldCheck = "\u{e40c}", clockBack = "\u{e1a0}", hardDrives = "\u{e2a0}"
+    case export = "\u{eaf0}", eyeSlash = "\u{e224}"
 }
 
 extension Text {

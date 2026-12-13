@@ -58,6 +58,21 @@ def test_link_is_owner_only_and_the_token_never_comes_back(client, wire):
     assert wire.calls == []
 
 
+def test_only_the_owner_account_may_hand_this_server_a_backrooms_link(client, wire):
+    """The server's owner can read anything stored here, so a person signed in from their own Mac must not leave
+    their Backrooms token with it."""
+    from tapedeck.store import Store
+    person = {"Authorization": f"Bearer {Store().add_account('sara')}"}
+    refused = client.put("/api/backrooms", headers=person, json=LINK)
+    assert refused.status_code == 403
+    assert "owner" in refused.json()["error"]
+    assert not backrooms.status("sara")["connected"]
+    assert client.get("/api/backrooms", headers=person).json()["connected"] is False
+    assert client.delete("/api/backrooms", headers=person).status_code == 200
+    assert client.put("/api/backrooms", headers=H, json=LINK).status_code == 200
+    assert wire.calls == []
+
+
 def test_a_phone_song_reaches_backrooms_once_per_change(client, wire):
     assert now(client, SONG).json() == {"shared": False}  # no link yet: nothing to send
     assert wire.calls == []

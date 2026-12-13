@@ -484,6 +484,9 @@ async def r_backrooms(request):
         return ok(await _thread(lambda: backrooms.status(account)))
     if request.method == "DELETE":
         return ok(await _thread(lambda: backrooms.forget(account)))
+    # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
+    if account != OWNER:
+        raise PermissionError("only the owner account can link Backrooms on this server")
     data = await body(request)
     return ok(await _thread(lambda: backrooms.adopt(account, data)))
 

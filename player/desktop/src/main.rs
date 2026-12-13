@@ -607,7 +607,11 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
         )
     );
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
-    let t = update_inner(d, m);
+    let card_was_up = card_up(d);
+    let mut t = update_inner(d, m);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     if ui_only {
         return t;
     }

@@ -99,11 +99,24 @@ struct KeyTrap<'a, M, Theme, Renderer> {
 }
 
 /// The events `KeyTrap` keeps from the layers underneath.
+/// Input-method events that only clear a composition (`Closed`, an empty `Preedit`) pass: a field underneath that was
+/// composing (Japanese, or a dead key such as ⌥E) when the card opened must still hear that it ended, or its
+/// half-typed text stays painted over the card. They change no text and submit nothing.
 fn trapped(e: &iced::Event) -> bool {
-    matches!(
-        e,
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }) | iced::Event::InputMethod(_)
-    )
+    use iced::advanced::input_method::Event as Ime;
+    match e {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }) => true,
+        iced::Event::InputMethod(Ime::Closed) => false,
+        iced::Event::InputMethod(Ime::Preedit(text, _)) => !text.is_empty(),
+        iced::Event::InputMethod(Ime::Opened | Ime::Commit(_)) => true,
+        _ => false,
+    }
+}
+
+/// Run when a card appears: whatever had keyboard focus underneath (a search field, a rename) lets go, so the
+/// system's input method turns off while the card is up.
+pub fn unfocus_underneath<M: Send + 'static>() -> iced::Task<M> {
+    iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus::<()>()).discard()
 }
 
 impl<M, Theme, Renderer> iced::advanced::Widget<M, Theme, Renderer> for KeyTrap<'_, M, Theme, Renderer>
@@ -271,7 +284,13 @@ mod tests {
     fn the_card_layer_traps_keys_and_typed_text() {
         assert!(trapped(&iced::Event::Keyboard(press(Key::Character("a".into()), false))));
         assert!(trapped(&iced::Event::Keyboard(press(Key::Named(Named::Enter), false))));
-        assert!(trapped(&iced::Event::InputMethod(iced::advanced::input_method::Event::Commit("あ".into()))));
+        use iced::advanced::input_method::Event as Ime;
+        assert!(trapped(&iced::Event::InputMethod(Ime::Commit("あ".into()))), "typed text stays with the card");
+        assert!(trapped(&iced::Event::InputMethod(Ime::Opened)));
+        assert!(trapped(&iced::Event::InputMethod(Ime::Preedit("か".into(), Some(0..3)))), "a new composition");
+        // Endings pass, so a field that was composing when the card opened clears its half-typed text.
+        assert!(!trapped(&iced::Event::InputMethod(Ime::Closed)));
+        assert!(!trapped(&iced::Event::InputMethod(Ime::Preedit(String::new(), None))));
         assert!(!trapped(&iced::Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::SHIFT))));
         assert!(!trapped(&iced::Event::Mouse(iced::advanced::mouse::Event::CursorLeft)));
     }

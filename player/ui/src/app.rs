@@ -1211,8 +1211,9 @@ impl App {
         th::HERO_BLOCK + self.playlist_notes().iter().map(|n| n.height()).sum::<f32>()
     }
 
-    /// Most the sidebar's Playlists section may take: half the column under the player, and never less than the
-    /// label line, one playlist and the pinned New playlist and Import rows.
+    /// Most the sidebar's Playlists section may take: what Up next's queued songs leave of the column under the
+    /// player, at least half of it, and never less than the label line, one playlist and the pinned New playlist
+    /// and Import rows.
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
         // Up next keeps its label line and a row for each queued song; the playlists may use the rest, and never

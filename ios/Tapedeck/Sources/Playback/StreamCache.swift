@@ -1,4 +1,5 @@
 import Foundation
+import TapeDeckKit
 import Observation
 
 // Ported from an earlier iPhone player's StreamCache.swift, unchanged apart from isolation. Keys are YouTube video ids.
@@ -55,7 +56,8 @@ final class StreamCache {
     /// Fetches the song once, stores it if the server sent a format the player can use, then trims the cache to the limit.
     /// `protected` keys (the playing song and the one queued next) are never trimmed.
     func fill(key: String, from url: URL, limitMB: Int, protected: Set<String>) {
-        guard limitMB > 0, !filling.contains(key), !entries.contains(where: { $0.key == key }) else { return }
+        // Keys become file names: only real video ids, so a server can't name a path outside the cache folder.
+        guard OfflineID.isValid(key), limitMB > 0, !filling.contains(key), !entries.contains(where: { $0.key == key }) else { return }
         filling.insert(key)
         Task { [download] in
             defer { filling.remove(key) }
@@ -103,6 +105,10 @@ final class StreamCache {
     /// Moves a downloaded file into the cache as `<key>.<ext>`.
     func store(key: String, from temporary: URL, ext: String) {
         let fileManager = FileManager.default
+        guard OfflineID.isValid(key), ext.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+            try? fileManager.removeItem(at: temporary)
+            return
+        }
         try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         let name = "\(key).\(ext)"
         let destination = root.appending(path: name)

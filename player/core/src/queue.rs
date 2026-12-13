@@ -167,6 +167,7 @@ impl Queue {
     fn load(&mut self, index: usize, play: bool, out: &mut Vec<Effect>) {
         let Some(id) = self.tracks.get(index).and_then(vid).map(str::to_owned) else { return };
         self.current = Some(index);
+        self.play_when_fetched = false;
         self.sent_play = false;
         self.sent_finish = false;
         out.push(Effect::Load { index, video_id: id, play });
@@ -405,6 +406,7 @@ impl Queue {
 
     /// Returns `None` when the song should just restart from 0 (played > 4 s).
     pub fn prev(&mut self, position: f64) -> Option<Vec<Effect>> {
+        self.play_when_fetched = false;
         if position > RESTART_AFTER_SECS {
             return None;
         }

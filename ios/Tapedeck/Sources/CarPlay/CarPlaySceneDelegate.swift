@@ -40,8 +40,18 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     // MARK: Connecting
 
-    func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
-                                  didConnect interfaceController: CPInterfaceController) {
+    // CarPlay calls these on the main queue; the SDK's protocol isn't marked main-actor, so they say so themselves.
+    nonisolated func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
+                                              didConnect interfaceController: CPInterfaceController) {
+        MainActor.assumeIsolated { connect(interfaceController) }
+    }
+
+    nonisolated func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
+                                              didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        MainActor.assumeIsolated { disconnect() }
+    }
+
+    private func connect(_ interfaceController: CPInterfaceController) {
         interface = interfaceController
         discover.tabTitle = "Discover"
         discover.tabImage = UIImage(systemName: "sparkles")
@@ -61,8 +71,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         observe()
     }
 
-    func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
-                                  didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+    private func disconnect() {
         CPNowPlayingTemplate.shared.remove(self)
         feedTask?.cancel()
         interface = nil

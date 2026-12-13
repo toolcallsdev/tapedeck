@@ -14,7 +14,8 @@ pub const KEEP_DATA: &str = "Remove Server, Keep My Data";
 pub const DELETE_DATA: &str = "Remove Server and My Data";
 pub const REMOVED: &str = match crate::local::Os::CURRENT {
     crate::local::Os::Mac => "Tapedeck's server is removed. To finish, drag Tapedeck from Applications to the Trash.",
-    crate::local::Os::Windows => "Tapedeck's server is removed. To finish, delete the Tapedeck folder you unzipped.",
+    // The installer's copy is removed in Settings > Apps; a copy from the zip is just its folder.
+    crate::local::Os::Windows => "Tapedeck's server is removed. To finish, uninstall Tapedeck in Settings > Apps, or delete its folder if you unzipped it.",
     crate::local::Os::Linux => "Tapedeck's server is removed. To finish, delete the Tapedeck folder you unpacked.",
 };
 pub const NOTHING_HERE: &str = if cfg!(target_os = "macos") {

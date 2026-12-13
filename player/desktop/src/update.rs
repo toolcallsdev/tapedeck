@@ -2239,6 +2239,19 @@ mod tests {
         assert!(writable(&d.join("missing/Tapedeck")).is_err());
     }
 
+    /// CI only (`packaging/windows/installer-check.ps1`): the folder the Windows installer made is one this app
+    /// recognises as its own package and may replace in place, so it updates itself there as from the zip.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn the_installed_app_can_update_itself() {
+        let app = PathBuf::from(std::env::var("TAPEDECK_INSTALLED_APP").expect("TAPEDECK_INSTALLED_APP"));
+        let found = installed(Some(app.clone())).expect("installed() reads the installer's folder");
+        assert_eq!(found.version, env!("CARGO_PKG_VERSION"));
+        writable(&app).expect("writable() accepts the installer's folder");
+        eprintln!("updater: {} is version {} ({}) and replaceable", app.display(), found.version, found.build);
+    }
+
     #[test]
     fn checks_run_once_a_day() {
         let now = SystemTime::now();

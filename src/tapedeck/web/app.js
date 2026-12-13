@@ -442,13 +442,14 @@ function renderRepeat() {
     b.classList.toggle("on", REPEAT !== "off");
     b.title = REPEAT_LABEL[REPEAT];
     b.setAttribute("aria-label", REPEAT_LABEL[REPEAT]);
-    b.replaceChildren(h("i", { class: `ph ${b.classList.contains("p-ib") ? "fill " : ""}ph-${REPEAT === "one" ? "repeat-once" : "repeat"}` }));  // the phone's buttons use the filled set
+    b.replaceChildren(h("i", { class: `ph ph-${REPEAT === "one" ? "repeat-once" : "repeat"}` }));  // the regular set: the filled subset has no repeat glyphs
   }
 }
 function cycleRepeat() {
   REPEAT = REPEAT_MODES[(REPEAT_MODES.indexOf(REPEAT) + 1) % REPEAT_MODES.length];
   try { localStorage.setItem(REPEAT_KEY, REPEAT); } catch (e) { /* private mode */ }
   renderRepeat();
+  if (PHONE()) { pPeek(); pRenderQueue(); }  // their "what comes next" lines depend on the mode
 }
 document.querySelectorAll("[data-repeat]").forEach((b) => b.addEventListener("click", cycleRepeat));
 renderRepeat();

@@ -507,10 +507,11 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: 5px; border-radius: 999px; background: var(--text); opacity: 0; }
   .p-seek:active::-webkit-slider-thumb { opacity: 1; }
   .p-times { display: flex; justify-content: space-between; margin-top: -2px; font: 400 12px/12px "Geist Mono", ui-monospace, monospace; color: var(--text-2); flex: none; }
-  .p-tp { display: flex; align-items: center; justify-content: center; gap: 42px; margin-top: 4px; flex: none; position: relative; }
+  .p-tp { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; flex: none; }
   .p-tp .p-ib { width: 56px; height: 56px; font-size: 32px; color: var(--text); }
-  /* Repeat sits at the right edge so Play stays centred. */
-  .p-tp .p-ib.p-rep, .p-ctl .p-tp .p-ib.p-rep { position: absolute; right: 0; width: 44px; height: 44px; font-size: 22px; color: var(--text-2); }
+  /* Repeat is the last item; an empty box of the same width opens the row so Play stays centred and nothing overlaps. */
+  .p-tp::before { content: ""; width: 44px; flex: none; }
+  .p-tp .p-ib.p-rep, .p-ctl .p-tp .p-ib.p-rep { width: 44px; height: 44px; font-size: 22px; color: var(--text-2); }
   .p-tp .p-ib.p-rep.on { color: var(--accent); }
   .p-play { width: 68px; height: 68px; border-radius: 999px; background: var(--text); color: var(--base); display: grid; place-items: center; font-size: 28px; flex: none; }
   .p-peek { flex: 1; min-height: 0; margin: 18px -12px 0; border-radius: 20px 20px 0 0; background: var(--panel); border: 1px solid var(--line); border-bottom: 0; padding: 14px 20px 0; touch-action: none; overflow: hidden; }
@@ -555,7 +556,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-q.dragging { background: var(--solid-2); outline: 1px solid var(--line-2); box-shadow: 0 16px 36px rgba(0,0,0,.50); z-index: 3; transition: none; }
   .p-ctl { flex: none; padding: 10px 24px calc(var(--sab) + 6px); }
   .p-ctl .p-seek { margin-top: 0; }
-  .p-ctl .p-tp { gap: 36px; margin-top: 0; }
+  .p-ctl .p-tp { margin-top: 0; }
   .p-ctl .p-play { width: 60px; height: 60px; font-size: 25px; }
   .p-ctl .p-tp .p-ib { font-size: 28px; }
 

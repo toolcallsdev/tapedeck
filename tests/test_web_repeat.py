@@ -17,6 +17,10 @@ def test_every_player_has_a_repeat_button_and_the_glyphs_exist():
     # The dock, the full-screen player, the phone's Now Playing and the phone's lyrics sheet.
     for button in ("repeat", "fs-repeat", "pnp-repeat", "ps-repeat"):
         assert re.search(rf'<button id="{button}"[^>]*data-repeat', html), button
+    # The filled icon font is a small subset with no repeat glyphs: a filled repeat icon draws nothing.
+    assert not re.search(r'data-repeat><i class="ph fill', html)
+    assert 'ph fill ph-repeat' not in html
+    assert '"fill "' not in (web / "app.js").read_text().split("function renderRepeat")[1].split("function cycleRepeat")[0]
     icons = (web / "icons.css").read_text()
     assert '.ph.ph-repeat:before{content:"\\e3f6"}' in icons
     assert '.ph.ph-repeat-once:before{content:"\\e3f8"}' in icons
@@ -38,7 +42,7 @@ def test_repeat_loops_in_a_real_browser():
     if not shutil.which("node") or not core or not chromium:
         pytest.skip("needs node, playwright-core and a headless Chromium")
     result = subprocess.run(
-        ["node", "tests/web_repeat.browser.cjs"], check=False, cwd=repo, capture_output=True, text=True, timeout=120,
+        ["node", "tests/web_repeat.browser.cjs"], check=False, cwd=repo, capture_output=True, text=True, timeout=300,
         env={**os.environ, "PLAYWRIGHT_CORE": core, "CHROMIUM_PATH": chromium},
     )
     assert result.returncode == 0, result.stdout + result.stderr

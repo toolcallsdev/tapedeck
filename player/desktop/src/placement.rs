@@ -184,7 +184,11 @@ mod mac {
         let (_, sv, sb) = update::bundle_info(src).ok_or("this copy of Tapedeck has no readable Info.plist")?;
         fs::create_dir_all(dir).map_err(|e| format!("can't make {} ({e})", dir.display()))?;
         let dest = dir.join(APP_NAME);
-        let exists = fs::symlink_metadata(&dest).is_ok();
+        let meta = fs::symlink_metadata(&dest);
+        if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link to somewhere else, and Tapedeck won't replace a link", dest.display()));
+        }
+        let exists = meta.is_ok();
         if exists {
             match update::bundle_info(&dest) {
                 Some((id, _, _)) if id != local::BUNDLE_ID => {
@@ -210,13 +214,24 @@ mod mac {
                 if exists {
                     update::swap(&dest, &new, ops)
                 } else {
-                    ops.rename(&new, &dest).map_err(|e| format!("can't put Tapedeck in {} ({e})", dir.display()))
+                    rename_excl(&new, &dest).map_err(|e| match e.kind() {
+                        io::ErrorKind::AlreadyExists => format!("something appeared at {} meanwhile; nothing was replaced", dest.display()),
+                        _ => format!("can't put Tapedeck in {} ({e})", dir.display()),
+                    })
                 }
             });
         if r.is_err() {
             let _ = fs::remove_dir_all(&new);
         }
         r.map(|()| dest)
+    }
+
+    /// Rename `from` to `to` only if nothing is at `to` (`renamex_np` with `RENAME_EXCL`), so a folder made there
+    /// meanwhile is never silently replaced.
+    pub fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+        let (Some(a), Some(b)) = (c_path(from), c_path(to)) else { return Err(io::ErrorKind::InvalidInput.into()) };
+        // SAFETY: two valid NUL-terminated paths; the call only reads them.
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
     /// Move this copy: where it goes, then the copy (see `install_copy`).
@@ -694,6 +709,33 @@ mod tests {
             fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(r.is_err());
             assert!(fs::read_dir(&ro).unwrap().next().is_none());
+        }
+
+        /// A link at the destination is refused (the folder it points to stays as it was); the last step never
+        /// replaces something that appeared at the destination meanwhile.
+        #[test]
+        fn a_linked_or_newly_appeared_destination_is_left_alone() {
+            let d = tmp("move-link");
+            let (vol, apps, elsewhere) = (d.join("volume"), d.join("Applications"), d.join("elsewhere"));
+            fs::create_dir_all(&vol).unwrap();
+            fs::create_dir_all(&apps).unwrap();
+            fs::create_dir_all(&elsewhere).unwrap();
+            let src = fake_app(&vol, local::BUNDLE_ID, "0.5.0", "2");
+            let target = fake_app(&elsewhere, local::BUNDLE_ID, "0.4.0", "1");
+            std::os::unix::fs::symlink(&target, apps.join("Tapedeck.app")).unwrap();
+            let e = install_copy(&src, &apps, &update::RealOps).unwrap_err();
+            assert!(e.contains("link"), "{e}");
+            assert!(fs::symlink_metadata(apps.join("Tapedeck.app")).unwrap().file_type().is_symlink(), "the link stays");
+            assert_eq!(version_of(&target), "0.4.0 1", "what it points to stays");
+            assert!(!apps.join("Tapedeck.app.new").exists());
+            // rename_excl refuses to replace a folder that is there, and keeps both.
+            let (a, b) = (d.join("a"), d.join("b"));
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            assert_eq!(rename_excl(&a, &b).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(a.is_dir() && b.is_dir());
+            rename_excl(&a, &d.join("c")).unwrap();
+            assert!(!a.exists() && d.join("c").is_dir());
         }
 
         /// An installed copy loses its quarantine at launch (every file, only when there is one).

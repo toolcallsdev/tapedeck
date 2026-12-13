@@ -47,7 +47,7 @@ struct ActivityPage: View {
                     ForEach(jobs) { job in row(job, now: now) }
                 }
                 .padding(.top, Th.s12)
-                Color.clear.frame(height: Th.capsuleClearance390)
+                Color.clear.frame(height: Th.s24)
             }
         } else if let failure {
             LibraryFailure(error: failure) {

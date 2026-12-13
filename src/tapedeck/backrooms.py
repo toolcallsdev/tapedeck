@@ -18,7 +18,7 @@ import requests
 
 from . import http_pool
 from .service import Deck
-from .store import Store
+from .store import OWNER, Store
 
 logger = logging.getLogger("tapedeck")
 
@@ -130,6 +130,20 @@ def adopt(account: str, data: dict) -> dict:
             _clear(account, link)
         _pop_seen(account)
     return status(account)
+
+
+def drop_person_links() -> int:
+    """Only the owner account may keep a Backrooms link here: whoever runs the server can read what it stores.
+    Links that people's accounts stored before that rule are removed at every start (none after the first). Their
+    tokens stay valid in Backrooms, so each person's own desktop app keeps sharing."""
+    removed = Store().drop_backrooms_except(OWNER)
+    with _lock:
+        for account in [a for a in _seen if a != OWNER]:
+            _seen.pop(account, None)
+    if removed:
+        logger.info("Removed %d Backrooms link(s) that people's accounts had stored; only the owner's account keeps one now",
+                    removed)
+    return removed
 
 
 def forget(account: str) -> dict:

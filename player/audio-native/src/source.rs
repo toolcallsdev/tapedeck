@@ -40,6 +40,7 @@ impl State {
 pub struct HttpSource {
     shared: Arc<Shared>,
     pos: u64,
+    seekable: Arc<AtomicBool>,
 }
 
 impl HttpSource {
@@ -58,7 +59,17 @@ impl HttpSource {
             .name("tapedeck-fetch".into())
             .spawn(move || fetch(&url, &bg, idle))
             .expect("spawn fetch thread");
-        Self { shared, pos: 0 }
+        Self { shared, pos: 0, seekable: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// A fresh seekable view over the same background download starting at byte 0.
+    pub fn rewind_view(&self) -> Self {
+        Self { shared: self.shared.clone(), pos: 0, seekable: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// Shared handle controlling what `MediaSource::is_seekable` reports.
+    pub fn seekable_flag(&self) -> Arc<AtomicBool> {
+        self.seekable.clone()
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -271,23 +282,26 @@ impl Read for HttpSource {
 
 impl Seek for HttpSource {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let len = self.wait_len().map(|n| n as i64);
+        // i128: an MP4 box that "runs to the end of the file" has symphonia skip by nearly i64::MAX, which would
+        // overflow i64 arithmetic. A position past the end just reads as the end of the song.
         let new = match to {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
-            SeekFrom::End(d) => len.ok_or_else(|| io::Error::other("unknown length"))? + d,
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            SeekFrom::End(d) => {
+                i128::from(self.wait_len().ok_or_else(|| io::Error::other("unknown length"))?) + i128::from(d)
+            }
         };
         if new < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start"));
         }
-        self.pos = new as u64;
+        self.pos = u64::try_from(new).unwrap_or(u64::MAX);
         Ok(self.pos)
     }
 }
 
 impl symphonia::core::io::MediaSource for HttpSource {
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable.load(Ordering::Acquire)
     }
     fn byte_len(&self) -> Option<u64> {
         self.wait_len()
@@ -377,6 +391,19 @@ mod tests {
             s.total = Some(body.len() as u64);
         }
         HttpSource::start(url, shared, idle)
+    }
+
+    #[test]
+    fn a_huge_relative_seek_lands_at_the_end_instead_of_overflowing() {
+        let body = song();
+        let (url, _server) = scripted_server(vec![the_rest(body.clone())]);
+        let mut src = HttpSource::open(&url, None);
+        let mut head = vec![0u8; 100_000];
+        src.read_exact(&mut head).unwrap();
+        let at = src.seek(SeekFrom::Current(i64::MAX - 65_536)).expect("a skip past the end is not an error");
+        assert!(at > body.len() as u64);
+        let mut rest = Vec::new();
+        assert_eq!(src.read_to_end(&mut rest).unwrap(), 0, "past the end reads as the end of the song");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use iced::{Background, Length, Padding};
 use tapedeck_core::{Kind, Shelf, Track};
 
 /// The page pills, in the wide top bar's order.
-const PAGES: [(&str, Route); 7] = [
+pub(crate) const PAGES: [(&str, Route); 7] = [
     ("Discover", Route::Discover),
     ("Library", Route::Library),
     ("Likes", Route::Likes),
@@ -278,6 +278,7 @@ impl App {
             w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
         ];
         let transport = row![
+            self.sleep_button(th::ICON_NP_390, th::TOUCH_TRANSPORT),
             Space::new().width(Length::Fill),
             w::icon_button_sized(w::ico(icon::SKIP_BACK, th::ICON_TRANSPORT_390, th::TEXT), th::TOUCH_TRANSPORT, Some(Message::Prev)),
             Space::new().width(Length::Fill),
@@ -285,6 +286,7 @@ impl App {
             Space::new().width(Length::Fill),
             w::icon_button_sized(w::ico(icon::SKIP_FORWARD, th::ICON_TRANSPORT_390, th::TEXT), th::TOUCH_TRANSPORT, Some(Message::Next)),
             Space::new().width(Length::Fill),
+            self.repeat_button(th::ICON_NP_390, th::TOUCH_TRANSPORT),
         ]
         .align_y(iced::Center);
         let top = column![

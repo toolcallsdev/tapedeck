@@ -54,23 +54,31 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
 
 1. Raise `version` in `player/Cargo.toml` (the app compares version, then the build id).
 2. Build: `player/packaging/build-dmg.sh` writes `player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg`.
-3. Sign and write the manifest (pass the Windows zip and Linux tar.gz from the `desktop` workflow alongside the DMG
-   so all three platforms get signed entries in `latest.json`):
+3. Sign and write the manifest (pass the Windows zip, the Linux tar.gz and the Windows installer from the `desktop`
+   workflow alongside the DMG, so all three platforms get signed entries in `latest.json`):
 
        TAPEDECK_MINISIGN_KEYCHAIN=tapedeck-minisign \
          player/packaging/release-manifest.sh \
            player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg \
            Tapedeck-<version>-windows-x86_64.zip \
-           Tapedeck-<version>-linux-x86_64.tar.gz
+           Tapedeck-<version>-linux-x86_64.tar.gz \
+           Tapedeck-Setup-<version>-windows-x86_64.exe
 
    It checks each package's metadata, signs each file with minisign, verifies every signature with
    `tapedeck-update.pub`, and writes `latest.json` and `<asset>.minisig`. Top-level fields stay macOS-compatible
    while `platforms.windows-x86_64` and `platforms.linux-x86_64` serve Windows and Linux. Set
    `TAPEDECK_RELEASE_BASE_URL` if the tag differs from `v<version>` (must stay under `releases/download/`).
+   The installer is only checked (same version, a Windows program): the updater installs the zip, so the installer
+   needs no entry in `latest.json`. Plain-text notes for the app's update window live in
+   `player/packaging/release-notes/<version>.md`; pass them with
+   `TAPEDECK_RELEASE_NOTES=player/packaging/release-notes/<version>.md` (`release-manifest.sh` reads it once the
+   update window from PR #47 is in; until then the window links to the release page).
 4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg`, `Tapedeck-<version>-windows-x86_64.zip`,
-   `Tapedeck-<version>-linux-x86_64.tar.gz`, and `latest.json`. They must be on the release marked Latest, because
-   the app reads `releases/latest/download/latest.json`. If the README or the website links unversioned names
-   (`Tapedeck.dmg`, `Tapedeck-windows-x86_64.zip`, `Tapedeck-linux-x86_64.tar.gz`), upload those copies too.
+   `Tapedeck-<version>-linux-x86_64.tar.gz`, `Tapedeck-Setup-<version>-windows-x86_64.exe`, and `latest.json`. They
+   must be on the release marked Latest, because the app reads `releases/latest/download/latest.json`. The website
+   (`site/_redirects`) links unversioned names, so upload these copies too: `Tapedeck.dmg`,
+   `Tapedeck-Setup-windows-x86_64.exe` (what `/download/windows` opens), `Tapedeck-windows-x86_64.zip`, and
+   `Tapedeck-linux-x86_64.tar.gz`. The workflow uploads the installer under both names.
 5. Check it: `curl -sL https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json` shows the
    new version. On a Mac with the previous version, Tapedeck › Check for Updates… shows the banner.
 
@@ -83,3 +91,15 @@ throwaway keys under `player/target/` (git-ignored). It checks that a good updat
 that a tampered DMG, a DMG signed with another key, and an app in a folder it can't write all leave the installed
 app as it was. `SHOT=1` also captures the banner to `player/target/shots/update-banner.png`. It builds the debug
 binary with `TAPEDECK_TEST_UPDATE_PUBKEY`; `build-dmg.sh` refuses that variable.
+
+## The Windows installer
+
+`packaging/windows/Tapedeck.iss` (Inno Setup 6) installs the zip's `Tapedeck` folder for the current user only, in
+`%LOCALAPPDATA%\Programs\Tapedeck`, with no admin rights. It adds a Start menu shortcut, an optional desktop
+shortcut, a "Launch Tapedeck" box at the end, and an entry in Apps & Features. Uninstalling runs
+`tapedeck-player.exe --remove-server --quiet` (the Scheduled Task and `%LOCALAPPDATA%\Tapedeck` go to the Recycle Bin)
+and keeps the music folder, the library database and the sign-in tokens. The folder layout is the zip's, so the app
+updates itself there the same way. The installer is not code-signed (there is no certificate), so Windows
+SmartScreen shows "Windows protected your PC" for each downloaded copy; More info, then Run anyway. On Windows 11
+with Smart App Control turned on, Windows blocks it with no Run anyway. The `desktop` workflow builds it,
+installs it silently, launches it, uninstalls it and checks what is left (`packaging/windows/installer-check.ps1`).

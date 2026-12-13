@@ -1,6 +1,7 @@
 """Deck: everything the API, the web UI, MCP tools and the CLI can do, in one place, with the privacy filter
 applied inside every read (see privacy.py). Routes and tools stay thin and can't skip it."""
 import collections
+import copy
 import errno
 import logging
 import math
@@ -96,8 +97,8 @@ def _spare_lock(key: str) -> threading.Lock:
     with _feed_locks_guard:
         return _spare_locks.setdefault(key, threading.Lock())
 _streams: dict[str, tuple[str, float]] = {}
+_streams_inflight: dict[str, list] = {}  # video_id -> [Event, url | None, Exception | None]
 _streams_lock = threading.Lock()
-_streams_inflight: dict[str, "_StreamFlight"] = {}
 _streams_gen: dict[str, int] = {}
 _jobs: "queue.Queue[tuple[int | None, list[dict] | None]]" = queue.Queue()
 _worker: threading.Thread | None = None
@@ -108,17 +109,6 @@ _vpn_switching = False
 PREFETCH_MAX = 32
 _prefetching: set[str] = set()
 _prefetch_lock = threading.Lock()
-
-
-class _StreamFlight:
-    __slots__ = ("error", "event", "gen", "ok", "url")
-
-    def __init__(self, gen: int):
-        self.event = threading.Event()
-        self.gen = gen
-        self.ok = False
-        self.url = ""
-        self.error: BaseException | None = None
 
 
 class _BoundedLifoQueue:
@@ -478,64 +468,77 @@ def _prefetch_feed(shelves: list[dict]) -> None:
         prefetch(chunk)
 
 
+def _own_copy(exc: Exception) -> Exception:
+    """The error for another waiting thread to raise: a copy with no traceback, so two threads don't rewrite one
+    traceback while it may still be logged. copy.copy rebuilds it with its own constructor, which keeps the type,
+    message and attributes of requests, OSError and yt-dlp errors. A class that can't be rebuilt that way (its
+    constructor takes other arguments, as stream.Blocked and a few yt-dlp errors do) is shared as it is: the
+    waiter still gets the right error, and only its traceback is shared."""
+    try:
+        return copy.copy(exc).with_traceback(None)
+    except Exception:  # noqa: BLE001 - any failure to rebuild means: share the original
+        return exc
+
+
 def resolve_stream(video_id: str, fresh: bool = False) -> str:
+    slot: list | None = None
+    wait_slot: list | None = None
     with _streams_lock:
         if not fresh:
             hit = _streams.get(video_id)
             if hit and time.time() < hit[1]:
                 return hit[0]
-            flight = _streams_inflight.get(video_id)
-            if flight is not None:
-                owner = False
-            else:
-                flight = _StreamFlight(_streams_gen.get(video_id, 0))
-                _streams_inflight[video_id] = flight
-                owner = True
+            wait_slot = _streams_inflight.get(video_id)
+            if wait_slot is None:
+                my_gen = _streams_gen.get(video_id, 0)
+                slot = [threading.Event(), None, None]
+                _streams_inflight[video_id] = slot
         else:
-            gen = _streams_gen.get(video_id, 0) + 1
-            _streams_gen[video_id] = gen
+            my_gen = _streams_gen.get(video_id, 0) + 1
+            _streams_gen[video_id] = my_gen
             _streams.pop(video_id, None)
-            flight = _StreamFlight(gen)
-            _streams_inflight[video_id] = flight
-            owner = True
-    if not owner:
-        flight.event.wait()
-        if flight.ok:
-            return flight.url
-        assert flight.error is not None
-        raise flight.error
+            slot = [threading.Event(), None, None]
+            _streams_inflight[video_id] = slot
+    if wait_slot is not None and wait_slot[0].wait(timeout=30):
+        if wait_slot[2] is not None:
+            # Each waiter raises its own copy: raising one object in several threads rewrites its traceback
+            # while the first thread may still be logging it.
+            raise _own_copy(wait_slot[2])
+        if wait_slot[1] is not None:
+            return wait_slot[1]
+    if slot is None:
+        my_gen = _streams_gen.get(video_id, 0)
     try:
         if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
             stream.reset_fast()
         url = stream.resolve(video_id)
-    except BaseException as e:
+        exp_raw = parse_qs(urlparse(url).query).get("expire", [None])[0]
+        try:
+            exp_ts = float(exp_raw) if exp_raw is not None else None
+        except (TypeError, ValueError):
+            exp_ts = None
+        if exp_ts is None or not math.isfinite(exp_ts):
+            exp_ts = time.time() + 3 * 3600
+        expires_at = exp_ts - 600
         with _streams_lock:
-            flight.error = e
-            flight.ok = False
-            if _streams_inflight.get(video_id) is flight:
-                _streams_inflight.pop(video_id, None)
-            flight.event.set()
+            if _streams_gen.get(video_id, 0) == my_gen:
+                _streams[video_id] = (url, expires_at)
+                if len(_streams) > 500:
+                    for k in sorted(_streams, key=lambda k: _streams[k][1])[:100]:
+                        _streams.pop(k, None)
+        if slot is not None:
+            slot[1] = url
+        return url
+    except Exception as exc:  # KeyboardInterrupt and SystemExit stay with this thread; finally still frees the slot
+        if slot is not None:
+            slot[2] = exc
         raise
-    exp_raw = parse_qs(urlparse(url).query).get("expire", [None])[0]
-    try:
-        exp_ts = float(exp_raw) if exp_raw is not None else None
-    except (TypeError, ValueError):
-        exp_ts = None
-    if exp_ts is None or not math.isfinite(exp_ts):
-        exp_ts = time.time() + 3 * 3600
-    expires_at = exp_ts - 600
-    with _streams_lock:
-        if _streams_gen.get(video_id, 0) == flight.gen:
-            _streams[video_id] = (url, expires_at)
-            if len(_streams) > 500:
-                for k in sorted(_streams, key=lambda k: _streams[k][1])[:100]:
-                    _streams.pop(k, None)
-        flight.url = url
-        flight.ok = True
-        if _streams_inflight.get(video_id) is flight:
-            _streams_inflight.pop(video_id, None)
-        flight.event.set()
-    return url
+    finally:
+        if slot is not None:
+            with _streams_lock:
+                if _streams_inflight.get(video_id) is slot:
+                    _streams_inflight.pop(video_id, None)
+            slot[0].set()
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------

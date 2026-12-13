@@ -1858,8 +1858,9 @@ pub fn healthy(port: u16) -> bool {
 }
 
 /// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.
+/// The token goes only to a listener that passes `token_target_ok`, like every other owner-token request.
 pub fn listening_devices(port: u16, token: &str) -> Option<u32> {
-    devices_at(loopback(port), token)
+    token_target_ok(port).then(|| devices_at(loopback(port), token)).flatten()
 }
 
 fn devices_at(addr: SocketAddr, token: &str) -> Option<u32> {

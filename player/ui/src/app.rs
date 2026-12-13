@@ -1344,6 +1344,9 @@ impl App {
             self.position = seconds;
             self.audio.seek(seconds);
         }
+        if paused {
+            self.queue.on_pause();
+        }
         if self.audio.is_playing() == paused {
             if paused { self.audio.pause(); } else { self.audio.play(); }
         }

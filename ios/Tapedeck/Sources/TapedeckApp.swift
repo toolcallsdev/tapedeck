@@ -10,7 +10,7 @@ struct TapedeckApp: App {
         WindowGroup {
             Group {
                 if session.signedIn {
-                    RootView()
+                    RootView().modifier(OnboardingGate())
                 } else {
                     LoginView()
                 }
@@ -33,7 +33,12 @@ struct RootView: View {
             Th.window().ignoresSafeArea()
             VStack(spacing: 0) {
                 ShellHeader()
+                #if DEBUG
+                // `-TapedeckOpen System`: that page in place of Discover, for a look before the bottom bar exists.
+                if DebugLaunch.value("-TapedeckOpen") == "System" { SystemPage() } else { DiscoverView() }
+                #else
                 DiscoverView()
+                #endif
             }
             // The floating capsule (370 × 60, `Th.capsuleSide390` from each side, `Th.capsuleBottom390` above the
             // bottom) goes here, on top of the page. Pages already end their scroll with `Th.capsuleClearance390`.
@@ -44,6 +49,7 @@ struct RootView: View {
 /// The header of the 390 px frame: logo and wordmark on the left, the account button on the right.
 struct ShellHeader: View {
     @Environment(Session.self) private var session
+    @State private var system = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -56,6 +62,8 @@ struct ShellHeader: View {
             // The Mac app's account menu: who is signed in, and Sign out.
             Menu {
                 Section(session.account ?? "Account") {
+                    Button("System") { system = true }
+                        .accessibilityIdentifier("open-system")
                     Button("Sign out") { Task { await session.signOut() } }
                         .accessibilityIdentifier("sign-out")
                 }
@@ -66,6 +74,10 @@ struct ShellHeader: View {
             }
             .accessibilityLabel("Account")
             .accessibilityIdentifier("account-menu")
+            // Until the bottom bar's pages exist, System opens over the page that is showing.
+            .sheet(isPresented: $system) {
+                SystemPage().background(Th.window().ignoresSafeArea()).presentationDragIndicator(.visible)
+            }
         }
         .frame(minHeight: Th.header390)
         .padding(.leading, Th.headerPadL390)

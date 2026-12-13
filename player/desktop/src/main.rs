@@ -62,7 +62,7 @@
 use iced::{Element, Size, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
-use tapedeck_core::AudioBackend;
+use tapedeck_core::{AudioBackend, Repeat};
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
@@ -119,6 +119,21 @@ impl SessionStore for Keychain {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(f, format!("{v}"));
+        }
+    }
+    fn repeat(&self) -> Repeat {
+        support_file("repeat").and_then(|f| std::fs::read_to_string(f).ok()).map_or(Repeat::Off, |s| Repeat::parse(&s))
+    }
+    fn save_repeat(&self, r: Repeat) {
+        // Dev-harness runs never change the owner's saved repeat mode.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("repeat") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, r.as_str());
         }
     }
     fn output_device(&self) -> Option<String> {

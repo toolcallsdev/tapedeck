@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, fs};
+use tapedeck_core::Repeat;
 use tapedeck_ui::{Session, SessionStore};
 
 pub const LABEL: &str = "com.tapedeck.app.server";
@@ -1904,6 +1905,12 @@ impl SessionStore for DesktopStore {
     }
     fn save_volume(&self, v: f32) {
         self.inner.save_volume(v)
+    }
+    fn repeat(&self) -> Repeat {
+        self.inner.repeat()
+    }
+    fn save_repeat(&self, r: Repeat) {
+        self.inner.save_repeat(r)
     }
     fn output_device(&self) -> Option<String> {
         self.inner.output_device()

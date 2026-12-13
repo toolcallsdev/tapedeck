@@ -14,3 +14,7 @@ library -TapedeckDemo -TapedeckOpen Library
 likes -TapedeckDemo -TapedeckOpen Likes
 activity -TapedeckDemo -TapedeckOpen Activity
 downloads -TapedeckDemo -TapedeckOpen Downloads
+system -TapedeckDemo -TapedeckOpen System
+system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
+onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
+onboarding-done -TapedeckDemo -TapedeckOnboard Done

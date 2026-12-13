@@ -22,7 +22,7 @@ struct TapedeckApp: App {
         WindowGroup {
             Group {
                 if session.signedIn {
-                    RootView()
+                    RootView().modifier(OnboardingGate())
                 } else {
                     LoginView()
                 }
@@ -63,6 +63,7 @@ struct RootView: View {
         case "Likes": LikesPage()
         case "Activity": ActivityPage()
         case "Downloads": DownloadsPage()
+        case "System": SystemPage()
         default: DiscoverView()
         }
         #else
@@ -75,6 +76,7 @@ struct RootView: View {
 struct ShellHeader: View {
     @Environment(Session.self) private var session
     @State private var showDownloads = false
+    @State private var system = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -89,6 +91,8 @@ struct ShellHeader: View {
                 Section(session.account ?? "Account") {
                     Button("Downloads") { showDownloads = true }
                         .accessibilityIdentifier("open-downloads")
+                    Button("System") { system = true }
+                        .accessibilityIdentifier("open-system")
                     Button("Sign out") { Task { await session.signOut() } }
                         .accessibilityIdentifier("sign-out")
                 }
@@ -100,6 +104,10 @@ struct ShellHeader: View {
             .accessibilityLabel("Account")
             .accessibilityIdentifier("account-menu")
             .downloadsSheet(isPresented: $showDownloads)
+            // Until the bottom bar's pages exist, System opens over the page that is showing.
+            .sheet(isPresented: $system) {
+                SystemPage().background(Th.window().ignoresSafeArea()).presentationDragIndicator(.visible)
+            }
         }
         .frame(minHeight: Th.header390)
         .padding(.leading, Th.headerPadL390)

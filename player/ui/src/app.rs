@@ -4809,6 +4809,66 @@ mod tests {
         assert_eq!(app.queue.tracks().len(), 2, "the pick is still queued");
     }
 
+    #[test]
+    fn handoff_pause_cancels_pending_autoplay_play() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Next);
+        let loads = calls.borrow().loads;
+        let _ = app.handoff(None, None, true);
+        assert!(calls.borrow().paused);
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c")])));
+        assert_eq!(calls.borrow().loads, loads, "handoff pause must stop Autoplay pick from starting");
+        assert!(calls.borrow().paused);
+    }
+
+    #[test]
+    fn privacy_keeps_ready_state_on_transient_error_and_drops_stale_session() {
+        let (mut app, _) = test_app();
+        let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
+        let rule = PrivateRule { id: 1, kind: "song".into(), key: "k1".into(), r#ref: None, label: Some("secret".into()), created: None };
+        let _ = app.update(Message::PermissionsLoaded(Ok(perms.clone())));
+        let _ = app.update(Message::RulesLoaded(Ok(vec![rule.clone()])));
+        let _ = app.update(Message::PermissionsLoaded(Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::RulesLoaded(Err("502 Bad Gateway".into())));
+        assert!(matches!(app.permissions, Load::Ready(_)), "a failed refresh must not blank permissions");
+        assert!(matches!(app.rules, Load::Ready(_)), "a failed refresh must not blank privacy rules");
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::PermissionsLoaded(Ok(perms)));
+        let _ = app.update(Message::RulesLoaded(Ok(vec![rule])));
+        assert!(matches!(app.permissions, Load::Idle), "old account's permissions must be dropped");
+        assert!(matches!(app.rules, Load::Idle), "old account's privacy rules must be dropped");
+    }
+
+    #[test]
+    fn sign_out_invalidates_search_radio_links_playlists_and_autoplay() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("tame".into()));
+        let search_seq = app.search_seq;
+        let _ = app.update(Message::PlayList(vec![song("a1", "c")], 0));
+        let old_gen = app.queue.generation();
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::SearchDone(search_seq, Ok(SearchAll { songs: vec![song("s1", "c")], ..Default::default() })));
+        assert!(matches!(app.search, Load::Idle), "search from before SignOut must be dropped");
+        let _ = app.update(Message::RadioLoaded(Ok(vec![song("r1", "c")])));
+        assert!(app.queue.current().is_none(), "radio from before SignOut must not start playing");
+        let _ = app.update(Message::LinkTrack(Ok(song("l1", "c"))));
+        assert!(app.queue.current().is_none(), "link track from before SignOut must not start playing");
+        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        assert_eq!(app.route, Route::Login, "new playlist from before SignOut must not leave Login");
+        let _ = app.update(Message::Imported(LINK.into(), None, Ok(started("td-1", 5, false))));
+        assert_eq!(app.route, Route::Login, "import from before SignOut must not leave Login");
+        assert!(app.imports.is_empty(), "import from before SignOut must not stay cached");
+        // Another account signs in and plays a song: Queue::default() restarted generation at 0 -> 1.
+        let s = Session { base: "http://127.0.0.1:4540".into(), token: "acct-b".into() };
+        let _ = app.update(Message::LoginDone(Ok(s)));
+        let _ = app.update(Message::PlayList(vec![song("b1", "c")], 0));
+        assert_eq!(app.queue.generation(), old_gen, "queue generation collided across sessions");
+        let _ = app.update(Message::AutoplayLoaded(old_gen, Ok(vec![song("a_pick", "c")])));
+        assert_eq!(app.queue.tracks().len(), 1, "previous session's Autoplay pick must not enter the new queue");
+    }
+
     /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
     #[test]
     fn seeking_back_after_a_sleep_hold_resumes_the_song() {

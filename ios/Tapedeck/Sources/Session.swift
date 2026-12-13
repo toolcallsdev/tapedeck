@@ -69,17 +69,32 @@ final class Session {
         let c = try Client(address: address)
         _ = try await c.health()
         let login = try await c.login(username: username, password: password)
+        begin(login, at: c, address: address, account: login.account ?? username)
+    }
+
+    /// Scanned sign-in: the Mac's "Pair a phone" code, read by this app's own camera. Check the server the code names,
+    /// claim the code there, then sign in exactly as a typed sign-in does.
+    func signIn(pairing link: PairLink) async throws {
+        let c = try Client(address: link.server)
+        _ = try await c.health()
+        let login = try await c.claimPairCode(link.code)
+        begin(login, at: c, address: link.server, account: login.account ?? login.username ?? "")
+    }
+
+    /// Keep a new session and start using it. Both sign-in paths end here.
+    private func begin(_ login: Login, at c: Client, address: String, account name: String) {
         // Downloads belong to one account on one server. A 401 keeps them for the same person signing back in, so a
-        // different account or server clears them here, before anything of the new account is stored.
+        // different account or server clears them here, before anything of the new account is stored. The server is
+        // compared as an address, so "192.168.1.20:4540" typed and "http://192.168.1.20:4540" scanned are one server.
         let d = UserDefaults.standard
-        if d.string(forKey: Self.accountKey) != (login.account ?? username) || d.string(forKey: Self.addressKey) != address {
+        if d.string(forKey: Self.accountKey) != name || !Client.names(d.string(forKey: Self.addressKey), c.base) {
             DownloadStore.shared.removeAll()
         }
         Keychain.write(login.token)
-        UserDefaults.standard.set(address, forKey: Self.addressKey)
-        UserDefaults.standard.set(login.account ?? username, forKey: Self.accountKey)
+        d.set(address, forKey: Self.addressKey)
+        d.set(name, forKey: Self.accountKey)
         client = c.with(token: login.token)
-        account = login.account ?? username
+        account = name
         startOutbox()
     }
 

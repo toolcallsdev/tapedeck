@@ -27,6 +27,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Tapedeck scans the code your Mac shows under Pair a phone, to sign you in.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Tapedeck connects to the music server you run at home.</string>
 	<key>UIAppFonts</key>

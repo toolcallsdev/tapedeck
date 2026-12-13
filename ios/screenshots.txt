@@ -1,5 +1,6 @@
 # One screenshot per line for CI: <name> <launch arguments>. Debug builds only.
 login -TapedeckSignedOut
+scan-error -TapedeckSignedOut -TapedeckScan https://example.com/menu
 discover -TapedeckDemo
 search -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame
 search-songs -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Songs

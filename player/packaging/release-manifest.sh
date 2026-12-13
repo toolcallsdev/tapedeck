@@ -33,6 +33,9 @@ NAME="$(basename "$DMG")"
 VERSION="${BASH_REMATCH[1]}"
 BUILD="${BASH_REMATCH[3]}"
 command -v minisign >/dev/null || die "minisign is not installed (brew install minisign)"
+# Checked before anything asks for the key's passphrase.
+NOTES_FILE="${TAPEDECK_RELEASE_NOTES:-}"
+[ -z "$NOTES_FILE" ] || [ -f "$NOTES_FILE" ] || die "TAPEDECK_RELEASE_NOTES=$NOTES_FILE is not a file"
 SIZE="$(stat -f %z "$DMG")"
 [ "$SIZE" -le 1073741824 ] || die "$NAME is $SIZE bytes; the app refuses updates over 1 GiB (MAX_DMG in update.rs)"
 
@@ -83,8 +86,6 @@ SHA256="$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 URL="${TAPEDECK_RELEASE_URL:-$BASE_URL/$NAME}"
 NOTES="${TAPEDECK_NOTES_URL:-https://github.com/toolcallsdev/tapedeck/releases/tag/v$VERSION}"
 OUT="$(dirname "$DMG")/latest.json"
-NOTES_FILE="${TAPEDECK_RELEASE_NOTES:-}"
-[ -z "$NOTES_FILE" ] || [ -f "$NOTES_FILE" ] || die "TAPEDECK_RELEASE_NOTES=$NOTES_FILE is not a file"
 
 # Optional Windows zip and Linux tar.gz packages: verify contents, sign with platform-bound trusted comment, and record.
 EXTRA_ENTRIES=()
@@ -169,6 +170,8 @@ with open(out, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 ' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$NOTES_FILE" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
+# The app reads at most 64 KiB of latest.json (MAX_MANIFEST in update.rs): a longer file would break every update.
+[ "$(stat -f %z "$OUT")" -le 65536 ] || die "$OUT is over 64 KiB (the app reads at most that); shorten the release notes"
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
 echo "upload to release v$VERSION: $NAME ${UPLOADS[*]+${UPLOADS[*]} }and latest.json"

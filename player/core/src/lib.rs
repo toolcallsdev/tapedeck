@@ -10,5 +10,5 @@ pub mod types;
 
 pub use audio::AudioBackend;
 pub use client::{Client, Error, PLAYLIST_END, permission_body, playlist_item_body, rejected};
-pub use queue::{Effect, Queue};
+pub use queue::{Effect, Queue, Repeat};
 pub use types::*;

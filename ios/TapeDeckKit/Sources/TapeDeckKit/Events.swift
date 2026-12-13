@@ -44,11 +44,17 @@ extension Client: EventSender {
     }
 }
 
-/// One event waiting to be sent.
+/// One event waiting to be sent, and the account it belongs to.
 public struct PendingEvent: Codable, Equatable, Sendable {
     public var id: UUID
     public var track: Track
     public var event: PlayEvent
+    /// Who listened. Files written before this field existed decode it as nil; those events can't be attributed and are dropped.
+    public var account: String?
+
+    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?) {
+        self.id = id; self.track = track; self.event = event; self.account = account
+    }
 }
 
 /// Where the outbox keeps events that have not been sent yet.
@@ -70,73 +76,122 @@ public final class MemoryOutboxStore: OutboxStore, @unchecked Sendable {
 public struct FileOutboxStore: OutboxStore {
     public let url: URL
     public init(url: URL) { self.url = url }
+
+    /// A file that can't be read as events is moved aside (`events.json.bad-<date>` in the same folder), not overwritten by
+    /// the next save, so nothing in it is lost without a trace.
     public func load() -> [PendingEvent] {
         guard let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([PendingEvent].self, from: d)) ?? []
+        if let events = try? JSONDecoder().decode([PendingEvent].self, from: d) { return events }
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let aside = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).bad-\(stamp)-\(UUID().uuidString.prefix(8))")
+        try? FileManager.default.moveItem(at: url, to: aside)
+        return []
     }
+
     public func save(_ events: [PendingEvent]) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(events).write(to: url, options: .atomic)
     }
 }
 
-/// Sends play events in the order they happened, each once. An event that can't be sent now (offline, server
-/// down) stays at the front and waits for the next `flush`; one the server rejects (400) is dropped so it can't
-/// block the rest; a 401 stops sending until the user signs in again.
-public actor Outbox {
+/// Sends play events in the order they happened, each once, each under the account that made it.
+///
+/// `append` is synchronous, so events appended from one thread keep their order; `flush` sends. Only the current account's
+/// events are sent; another account's wait, in order, until that account signs in again. An event that can't be sent now
+/// (offline, a 5xx, 408 or 429) stays at the front and waits for the next `flush`; one the server refuses for good (any other
+/// 4xx) is dropped so it can't block the rest; a 401 stops sending until the user signs in again.
+public final class Outbox: @unchecked Sendable {
     public enum Stop: Equatable, Sendable {
-        /// Everything was sent.
+        /// Everything for the current account was sent.
         case empty
         /// Can't reach the server, or it failed: try again later.
         case offline(ClientError)
-        /// Signed out: nothing more is sent until `flush` after a new sign-in.
+        /// Signed out (a 401, or no sender): nothing more is sent until a new sign-in.
         case unauthorized
         /// Another flush was already sending.
         case busy
     }
 
+    // Everything below is guarded by `lock`, which is never held across an `await`.
+    private let lock = NSLock()
     private let store: OutboxStore
-    private var sender: EventSender
     private var queue: [PendingEvent]
+    private var account: String?
+    private var sender: EventSender?
     private var flushing = false
 
-    public init(store: OutboxStore, sender: EventSender) {
+    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil) {
         self.store = store
+        self.account = account
         self.sender = sender
-        self.queue = store.load()
+        let loaded = store.load()
+        queue = loaded.filter { $0.account != nil }
+        if queue.count != loaded.count { store.save(queue) }
     }
 
-    public var pending: [PendingEvent] { queue }
+    public var pending: [PendingEvent] { lock.withLock { queue } }
 
-    /// After a new sign-in, send with the new token.
-    public func setSender(_ s: EventSender) { sender = s }
+    /// Who is signed in, and how to reach the server as them. nil sender: signed out (events are still kept).
+    public func setAccount(_ account: String?, sender: EventSender?) {
+        lock.withLock { self.account = account; self.sender = sender }
+    }
 
-    /// Keep the event, then try to send everything waiting.
-    @discardableResult
-    public func add(_ track: Track, _ event: PlayEvent) async -> Stop {
-        queue.append(PendingEvent(id: UUID(), track: track, event: event))
-        store.save(queue)
-        return await flush()
+    /// Keep the event under the current account. Nothing is kept when no one is signed in.
+    public func append(_ track: Track, _ event: PlayEvent) {
+        lock.withLock {
+            guard let account else { return }
+            queue.append(PendingEvent(track: track, event: event, account: account))
+            store.save(queue)
+        }
+    }
+
+    /// Whether an event that failed this way may be accepted on a later try. Any other 4xx never will.
+    static func retries(_ e: ClientError) -> Bool {
+        switch e {
+        case .network, .badAddress: true
+        case .status(let s): !(400...499).contains(s) || s == 408 || s == 429
+        case .unauthorized, .notFound, .rejected, .decode: false
+        }
     }
 
     @discardableResult
     public func flush() async -> Stop {
-        if flushing { return .busy }
-        flushing = true
-        defer { flushing = false }
-        while let head = queue.first {
+        let started: Bool = lock.withLock {
+            if flushing { return false }
+            flushing = true
+            return true
+        }
+        guard started else { return .busy }
+        enum Step { case send(PendingEvent, EventSender), done, signedOut }
+        while true {
+            // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
+            let step: Step = lock.withLock {
+                guard let sender, let account else { flushing = false; return .signedOut }
+                guard let head = queue.first(where: { $0.account == account }) else { flushing = false; return .done }
+                return .send(head, sender)
+            }
+            let head: PendingEvent, sender: EventSender
+            switch step {
+            case .done: return .empty
+            case .signedOut: return .unauthorized
+            case .send(let h, let s): head = h; sender = s
+            }
             do {
                 try await sender.event(head.track, head.event)
             } catch .unauthorized {
+                lock.withLock { flushing = false }
                 return .unauthorized
-            } catch .rejected, .decode {
-                // Rejected: it will never be accepted. Decode: the server took it but answered oddly. Either way, done.
             } catch {
-                return .offline(error)
+                if Self.retries(error) {
+                    lock.withLock { flushing = false }
+                    return .offline(error)
+                }
+                // Refused for good (or taken with an odd answer): done with it.
             }
-            queue.removeAll { $0.id == head.id }
-            store.save(queue)
+            lock.withLock {
+                queue.removeAll { $0.id == head.id }
+                store.save(queue)
+            }
         }
-        return .empty
     }
 }

@@ -63,7 +63,11 @@ struct TransitionRecord: Equatable, Sendable {
 @MainActor
 final class QueueDeck: MusicDeck {
     private let player = AVQueuePlayer()
-    private struct Entry { let item: AVPlayerItem; let id: String; let end: Double?; let status: NSKeyValueObservation }
+    private struct Entry {
+        let item: AVPlayerItem; let id: String; let end: Double?; let status: NSKeyValueObservation
+        /// Reported to `onFailed` already: an item can fail through its status and through the failed-to-end notification.
+        var failed = false
+    }
     private var entries: [ObjectIdentifier: Entry] = [:]
     /// The item whose end the engine is hearing about right now. The player may or may not have moved past it yet, so the
     /// deck reports its queue without it: the same view an already-advanced AVQueuePlayer gives.
@@ -99,8 +103,8 @@ final class QueueDeck: MusicDeck {
         failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             let failed = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
-                guard let self, let failed, let entry = self.entries[failed] else { return }
-                self.onFailed?(entry.id)
+                guard let self, let failed else { return }
+                self.reportFailure(failed)
             }
         }
     }
@@ -144,13 +148,17 @@ final class QueueDeck: MusicDeck {
         let status = item.observe(\.status, options: [.new]) { [weak self, weak item] _, _ in
             guard let item, item.status == .failed else { return }
             let key = ObjectIdentifier(item)
-            Task { @MainActor in
-                guard let self, let entry = self.entries[key] else { return }
-                self.onFailed?(entry.id)
-            }
+            Task { @MainActor in self?.reportFailure(key) }
         }
         entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, status: status)
         return item
+    }
+
+    /// Tells `onFailed` about an item once, however many ways it failed.
+    private func reportFailure(_ key: ObjectIdentifier) {
+        guard let entry = entries[key], !entry.failed else { return }
+        entries[key]?.failed = true
+        onFailed?(entry.id)
     }
 
     /// Entries of items that left the queue (played or removed) are dropped.

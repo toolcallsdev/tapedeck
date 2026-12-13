@@ -122,4 +122,17 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(ids(q), ["a", "b"])
         XCTAssertEqual(q.currentIndex, 1)
     }
+
+    func testClearDropsALateAutoplayAnswerFromTheOldList() {
+        var q = Queue()
+        let gen = fetchGen(q.playList([song("a")], start: 0, position: 0))
+        XCTAssertNotNil(gen)
+        q.clear()
+        XCTAssertNil(q.current)
+        XCTAssertEqual(ids(q), [])
+        _ = q.playList([song("b")], start: 0, position: 0)
+        // Answered for "a"'s list after sign-out and a new list: it must not join "b"'s queue.
+        _ = q.autoplayArrived(generation: gen!, tracks: [song("x"), song("y")])
+        XCTAssertEqual(ids(q), ["b"])
+    }
 }

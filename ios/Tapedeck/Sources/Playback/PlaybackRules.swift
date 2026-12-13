@@ -3,7 +3,7 @@ import Foundation
 // Pure playback rules, ported from an earlier iPhone player's MusicPlaybackRules.swift and AudioPlayer.swift. Nothing here touches
 // AVFoundation. Shuffle, repeat, loudness and the sleep timer are left out: the queue lane owns the order of songs.
 
-/// Settings keys and their defaults. There is no settings screen yet; the defaults are gapless, no crossfade, a 1 GB cache.
+/// Settings keys and their defaults. There is no settings screen yet; the defaults are gapless, no crossfade, no cache.
 enum PlaybackSettings {
     static let gapless = "playbackGapless"
     static let crossfadeSeconds = "playbackCrossfadeSeconds"
@@ -97,7 +97,8 @@ struct CacheEntry: Codable, Equatable, Sendable {
 }
 
 enum CacheRules {
-    static let defaultLimitMB = 1024
+    /// Off until a settings screen lets the listener turn it on: kept songs outlive a sign-out otherwise.
+    static let defaultLimitMB = 0
     static let minPlayedSeconds = 10.0
 
     /// From the response MIME type, parameters stripped. Only formats the player can play from a file; anything else is not cached.

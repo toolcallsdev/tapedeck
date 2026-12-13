@@ -63,18 +63,30 @@ extension Player {
         }
     }
 
+    /// Runs `work` on the main thread: at once when MediaPlayer already called on it, else on the next turn of the main queue.
+    /// `MainActor.assumeIsolated` alone would trap when a handler arrives on another thread.
+    nonisolated static func onMain(_ player: Player?, _ work: @escaping @MainActor @Sendable (Player) -> Void) {
+        guard let player else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work(player) }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { work(player) } }
+        }
+    }
+
     /// Registered once. The lock screen shows any command that has a handler, and track buttons win over skip buttons, so
     /// only track buttons get handlers; seconds-skips, speed, shuffle, repeat and the heart are off.
     func setupRemoteCommands() {
         let c = MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.resume() }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.pause() }; return .success }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.toggle() }; return .success }
-        c.nextTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.next() }; return .success }
-        c.previousTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.previous() }; return .success }
+        c.playCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.resume() }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.pause() }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.toggle() }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.next() }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.previous() }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
             guard let e = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            MainActor.assumeIsolated { self?.seek(to: e.positionTime) }
+            let position = e.positionTime
+            Player.onMain(self) { $0.seek(to: position) }
             return .success
         }
         for command in [c.skipForwardCommand, c.skipBackwardCommand, c.seekForwardCommand, c.seekBackwardCommand,

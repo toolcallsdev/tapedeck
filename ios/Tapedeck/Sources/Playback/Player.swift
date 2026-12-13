@@ -38,8 +38,10 @@ final class Player {
     @ObservationIgnored private var lastTick: Double?
     @ObservationIgnored private var songListened = 0.0
     @ObservationIgnored private var cacheRequested = false
-    /// Where the item is seeking to, until the seek lands. The time observer can fire once more at the old position first.
-    @ObservationIgnored private var seekTarget: Double?
+    /// Where the item is seeking to, and when the seek began, until the seek lands. The time observer can fire once more at
+    /// the old position first; a seek that lands further than 1.5 s away is believed after `seekPatience`.
+    @ObservationIgnored private var seekTarget: (to: Double, at: ContinuousClock.Instant)?
+    private static let seekPatience: Duration = .seconds(2)
     @ObservationIgnored private var skipsInARow = 0
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
@@ -49,7 +51,7 @@ final class Player {
     @ObservationIgnored var artwork: (id: String, art: MPMediaItemArtwork)?
 
     init(queue: PlayQueue? = nil, music: MusicEngine? = nil, cache: StreamCache? = nil, defaults: UserDefaults = .standard) {
-        self.queue = queue ?? ShelfQueue()
+        self.queue = queue ?? QueueController()
         self.music = music ?? MusicEngine()
         self.cache = cache ?? .shared
         self.defaults = defaults
@@ -69,20 +71,36 @@ final class Player {
             }
         })
         setupRemoteCommands()
+        self.queue.player = self
+        self.queue.onMoved = { [weak self] play in self?.queueMoved(play: play) }
+        self.queue.onUpcoming = { [weak self] in self?.upcomingChanged() }
     }
 
     // MARK: Starting playback
 
     /// Plays `tracks[index]` at once, with the songs after it queued. Songs that can't stream are left out.
     func play(_ tracks: [Track], at index: Int, client: Client) {
-        guard tracks.indices.contains(index), ShelfQueue.playable(tracks[index]) else { return }
+        guard tracks.indices.contains(index), QueueController.playable(tracks[index]) else { return }
         self.client = client
-        let start = tracks[..<index].filter(ShelfQueue.playable).count
-        queue.replace(with: tracks.filter(ShelfQueue.playable), startAt: start)
+        let start = tracks[..<index].filter(QueueController.playable).count
+        queue.replace(with: tracks.filter(QueueController.playable), startAt: start, client: client)
         skipsInARow = 0   // a song you picked gets its own three tries
         activateAudioSession()
         loadCurrent()
         resume()
+    }
+
+    /// The queue moved on by itself (an Autoplay answer at the end of the queue).
+    private func queueMoved(play: Bool) {
+        loadCurrent()
+        if play { resume() } else if isPlaying { pause() }
+    }
+
+    /// Autoplay added songs behind the current one: hand the new next song to the engine.
+    private func upcomingChanged() {
+        hasNext = queue.next != nil
+        prepareNext()
+        updateNowPlaying()
     }
 
     private func activateAudioSession() {
@@ -196,14 +214,17 @@ final class Player {
 
     private func tick(_ seconds: Double) {
         guard let track = current, seconds.isFinite else { return }
-        if let target = seekTarget {
-            guard abs(seconds - target) <= 1.5 else { return }   // a stale tick from before the seek landed
+        if let seek = seekTarget {
+            // A stale tick from before the seek landed, unless the seek has had its time and simply landed elsewhere.
+            if abs(seconds - seek.to) > 1.5, seek.at.duration(to: .now) < Self.seekPatience { return }
             seekTarget = nil
         }
         if isPlaying, let last = lastTick, seconds > last, seconds - last < 5 { songListened += seconds - last }
         if isPlaying, seconds > 0.5 { startCheck?.cancel() }
         lastTick = seconds
         time = seconds
+        if isPlaying, seconds > 0 { queue.playing() }
+        queue.progress(position: seconds, duration: duration)
         // Safety net: the item's end time should have ended the song; if the stream runs on past it, end it here.
         if isPlaying, StreamEndRules.ranPastEnd(serverDuration: track.duration, at: seconds) {
             songEnded()
@@ -261,18 +282,19 @@ final class Player {
     func seek(to position: Double) {
         guard current != nil else { return }
         let target = min(max(0, position), max(duration, 0))
-        seekTarget = target
+        seekTarget = (target, .now)
         music.seek(to: target)
         time = target
         lastTick = nil
         updateNowPlaying()
     }
 
-    /// Stops and forgets the queue (signing out).
+    /// Stops and forgets the queue (signing out). The kept songs go too, so the next account can't play this one's.
     func stop() {
         startCheck?.cancel()
         music.stop()
         queue.clear()
+        cache.clear(protected: [])
         current = nil
         isPlaying = false
         time = 0
@@ -295,7 +317,7 @@ final class Player {
 
     // MARK: Failures
 
-    private func showNotice(_ text: String, seconds: Double = 6) {
+    func showNotice(_ text: String, seconds: Double = 6) {
         notice = text
         noticeTask?.cancel()
         noticeTask = Task { [weak self] in

@@ -12,6 +12,7 @@
 //            q.move(from:, to:) / q.playNext(from:)     reorder; the playing song keeps playing
 //            q.remove(at:, playing:, position:)         remove a row
 //            q.clearUpcoming()                          empty Next up
+//            q.clear()                                  empty everything (sign-out); late Autoplay answers are dropped
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:)
@@ -94,6 +95,19 @@ public struct Queue: Sendable {
         leaveCurrent(position, &out)
         load(k, play: true, &out)
         return out
+    }
+
+    /// Empty the whole queue. `generation` moves on (a fresh `Queue()` would start it again at 0), so an Autoplay answer
+    /// still in flight can't land in whatever list is played next.
+    public mutating func clear() {
+        tracks.removeAll()
+        currentIndex = nil
+        auto.removeAll()
+        generation += 1
+        isFetching = false
+        playWhenFetched = false
+        sentPlay = false
+        sentFinish = false
     }
 
     /// Empty "Next up": everything after the playing track goes.

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Security
 import TapeDeckKit
+import UIKit
 
 /// Who is signed in to which server. The address lives in UserDefaults; the token lives in the keychain.
 @MainActor @Observable
@@ -19,6 +20,10 @@ final class Session {
     private var demoWho: WhoAmI?
 
     init() {
+        // Play reports made offline go out when the app comes back to the foreground.
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            Task { await Outbox.app.flush() }
+        }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TapedeckDemo") {
             let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -39,7 +44,16 @@ final class Session {
         if let address = d.string(forKey: Self.addressKey), let token = Keychain.read(), let c = try? Client(address: address, token: token) {
             client = c
             account = d.string(forKey: Self.accountKey)
+            startOutbox()
         }
+    }
+
+    /// Play reports go out as this account, and only this account's reports go out. The server address is part of the key,
+    /// so the same name on another server is another account.
+    private func startOutbox() {
+        guard let client else { return }
+        Outbox.app.setAccount("\(client.base.absoluteString) \(account ?? "")", sender: client)
+        Task { await Outbox.app.flush() }
     }
 
     var signedIn: Bool { client?.token != nil }
@@ -60,11 +74,17 @@ final class Session {
         UserDefaults.standard.set(login.account ?? username, forKey: Self.accountKey)
         client = c.with(token: login.token)
         account = login.account ?? username
+        startOutbox()
     }
 
     func signOut() async {
-        if let client { try? await client.logout() }
+        if let client {
+            await Outbox.app.flush()   // what this account played, while its token still works
+            try? await client.logout()
+        }
+        Outbox.app.setAccount(nil, sender: nil)
         Keychain.delete()
+        DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil
@@ -74,6 +94,7 @@ final class Session {
     func signedOut() {
         Keychain.delete()
         client = nil
+        Outbox.app.setAccount(nil, sender: nil)
     }
 
     var lastAddress: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }

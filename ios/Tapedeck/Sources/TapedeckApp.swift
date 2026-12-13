@@ -15,6 +15,7 @@ struct TapedeckApp: App {
                     LoginView()
                 }
             }
+            .backroomsLinks()
             .environment(session)
             .environment(player)
             .onChange(of: session.signedIn) { _, signedIn in if !signedIn { player.stop() } }
@@ -33,11 +34,25 @@ struct RootView: View {
             Th.window().ignoresSafeArea()
             VStack(spacing: 0) {
                 ShellHeader()
-                DiscoverView()
+                page
             }
             // The floating capsule (370 × 60, `Th.capsuleSide390` from each side, `Th.capsuleBottom390` above the
             // bottom) goes here, on top of the page. Pages already end their scroll with `Th.capsuleClearance390`.
         }
+    }
+
+    /// Debug builds: `-TapedeckOpen <Name>` shows that page in place of Discover, until the bottom bar exists.
+    @ViewBuilder private var page: some View {
+        #if DEBUG
+        switch ProfileDemo.argument("-TapedeckOpen") {
+        case "Profile": ProfilePage()
+        case "History": HistoryPage()
+        case "Privacy": PrivacyPage()
+        default: DiscoverView()
+        }
+        #else
+        DiscoverView()
+        #endif
     }
 }
 

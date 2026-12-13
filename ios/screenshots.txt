@@ -1,3 +1,10 @@
 # One screenshot per line for CI: <name> <launch arguments>. Debug builds only.
 login -TapedeckSignedOut
 discover -TapedeckDemo
+profile -TapedeckDemo -TapedeckOpen Profile
+profile-lists -TapedeckDemo -TapedeckOpen Profile -TapedeckScrollTo playlists
+profile-pair -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms unpaired
+profile-listening -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms listening
+history -TapedeckDemo -TapedeckOpen History
+privacy -TapedeckDemo -TapedeckOpen Privacy
+privacy-rules -TapedeckDemo -TapedeckOpen Privacy -TapedeckScrollTo rules

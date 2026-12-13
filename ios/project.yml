@@ -48,6 +48,10 @@ targets:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: Tapedeck connects to the music server you run at home.
         UIBackgroundModes: [audio]
+        # Links from Backrooms and shared songs: tapedeck://pair, tapedeck://listen-along, tapedeck://play/<id>.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.tapedeck.link
+            CFBundleURLSchemes: [tapedeck]
     settings:
       base:
         PRODUCT_NAME: Tapedeck

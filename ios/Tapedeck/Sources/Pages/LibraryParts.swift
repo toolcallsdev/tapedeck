@@ -127,7 +127,8 @@ struct LibrarySongRow<Trailing: View>: View {
                     Cover(url: track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(track.title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
-                        Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                        // A song with no artist keeps its title in the middle of the row.
+                        if !track.artists.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
                     }
                     Spacer(minLength: 0)
                 }

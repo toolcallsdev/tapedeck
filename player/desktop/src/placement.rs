@@ -268,10 +268,12 @@ mod mac {
         let (Some(a), Some(b)) = (c_path(from), c_path(to)) else { return Err(io::ErrorKind::InvalidInput.into()) };
         match excl(&a, &b) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)) || e.kind() == io::ErrorKind::Unsupported => {
-                if fs::symlink_metadata(to).is_ok() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
+                // Only "nothing there" goes ahead; anything else (it exists, or it can't be checked) stops here.
+                match fs::symlink_metadata(to) {
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+                    Err(e) => Err(e),
                 }
-                fs::rename(from, to)
             }
             r => r,
         }
@@ -801,6 +803,12 @@ mod tests {
             let (c, e) = (d.join("c"), d.join("e"));
             assert_eq!(rename_excl_with(&c, &b, unsupported).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
             assert!(c.is_dir() && b.is_dir(), "both stay");
+            // A destination that can't be checked (its folder is a file) is an error, not a go-ahead.
+            let file = d.join("a-file");
+            fs::write(&file, b"x").unwrap();
+            let err = rename_excl_with(&c, &file.join("x"), unsupported).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+            assert!(c.is_dir());
             rename_excl_with(&c, &e, unsupported).unwrap();
             assert!(!c.exists() && e.is_dir(), "the fallback renames");
             let other = |_: &std::ffi::CStr, _: &std::ffi::CStr| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::EACCES)) };

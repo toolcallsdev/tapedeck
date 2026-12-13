@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Used only when TAPEDECK_CARPLAY = YES (project.yml). Apple grants this entitlement to a developer team on request;
+     see ios/docs/CARPLAY.md. A build signed with a free Apple ID can't carry it. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.carplay-audio</key>
+	<true/>
+</dict>
+</plist>

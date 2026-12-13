@@ -57,7 +57,9 @@ extension Th {
     /// The bottom row's icons, and the round glass behind the open one.
     static let npBarIcon: CGFloat = 24
     /// The bottom row's icons at rest: bright enough not to read as switched off.
-    static let npBarInk = text.opacity(0.72)
+    static let npBarInk = text.opacity(0.8)
+    /// The times under the seek rail.
+    static let npTimeInk = text.opacity(0.8)
     /// The seek rail, thicker than the Library's.
     static let npSeekH: CGFloat = 4
     /// The seek rail's unplayed part, brighter than the Library's rail so it reads on a dark tint.
@@ -67,7 +69,7 @@ extension Th {
     /// Shuffle and Autoplay, small, in the Up next heading's row.
     static let npPillH: CGFloat = 32
     /// The queue's drag handle, brighter than other tertiary ink so it reads as something to hold.
-    static let npHandleInk = text.opacity(0.55)
+    static let npHandleInk = text.opacity(0.62)
     /// How much of the cover's tint still shows at the bottom of the player.
     static let npWashFloor = 0.3
     /// The skip buttons, in Phosphor's fill weight beside the solid play button.
@@ -77,6 +79,9 @@ extension Th {
     static let npHeaderTitle = TypeStyle(size: 17, line: 22, cut: .semibold)
     /// Lyric lines before and after the sung one, while the lyrics fill the page.
     static let npLyricRest = text.opacity(0.4)
+    /// Lines away from the sung one go soft, as in Apple Music, and stand further apart.
+    static let npLyricBlur: CGFloat = 1.5
+    static let npLyricBigGap: CGFloat = 20
     /// The volume row's height.
     static let npVolumeH: CGFloat = 34
     static let npSection = TypeStyle(size: 20, line: 24, cut: .semibold)

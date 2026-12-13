@@ -204,7 +204,8 @@ struct NowPlayingPage: View {
         switch lyricsLoad(now) {
         case .ready(.some(let lyrics)) where lyrics.synced:
             LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
-                       count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest)
+                       count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest,
+                       blur: Th.npLyricBlur, gap: Th.npLyricBigGap)
                 .padding(.top, Th.s8)
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
@@ -298,10 +299,10 @@ struct NowPlayingPage: View {
 
     private func times(_ now: Now) -> some View {
         HStack(spacing: 0) {
-            Text(Self.clock(seekDrag ?? now.time)).monospacedDigit().style(Th.npTime, Th.text2)
+            Text(Self.clock(seekDrag ?? now.time)).monospacedDigit().style(Th.npTime, Th.npTimeInk)
             Spacer(minLength: 0)
             Text(now.track == nil ? "" : "-" + Self.clock(max(0, now.duration - (seekDrag ?? now.time))))
-                .monospacedDigit().style(Th.npTime, Th.text2)
+                .monospacedDigit().style(Th.npTime, Th.npTimeInk)
         }
         .accessibilityHidden(true)   // the seek rail says both
     }
@@ -365,7 +366,7 @@ struct NowPlayingPage: View {
 
     private func bottomButton(_ icon: Icon, _ label: String, on: Bool, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Glyph(icon: icon, size: Th.npBarIcon, color: on ? Th.accent : Th.npBarInk)
+            Glyph(icon: icon, size: Th.npBarIcon, fill: true, color: on ? Th.accent : Th.npBarInk)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .modifier(OnGlass(on: on))
                 .contentShape(Rectangle())
@@ -391,7 +392,7 @@ struct NowPlayingPage: View {
             }
         } label: {
             // Accent while a timer runs, as the Mac tints its speaker button.
-            Glyph(icon: .moon, size: Th.npBarIcon, color: model.sleep == nil ? Th.npBarInk : Th.accent)
+            Glyph(icon: .moon, size: Th.npBarIcon, fill: true, color: model.sleep == nil ? Th.npBarInk : Th.accent)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .contentShape(Rectangle())
         }
@@ -440,8 +441,8 @@ private struct QueueChip: View {
             .padding(.horizontal, Th.s12)
             .frame(height: Th.npPillH)
             .frame(minHeight: Th.minTap)
-            .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.12)) }
-            .overlay { if on { Capsule().strokeBorder(Th.accent, lineWidth: Th.lineW) } }
+            .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.10)) }
+            .overlay { Capsule().strokeBorder(on ? Th.accent : Color.white.opacity(0.18), lineWidth: Th.lineW) }
             .glass(Capsule(), interactive: true)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : Th.disabled)
@@ -513,6 +514,8 @@ private struct LyricLines: View {
     var count = Th.npLyricLines390
     var style = Th.lyric390
     var rest = Th.lyricFar
+    var blur: CGFloat = 0
+    var gap = Th.npLyricGap390
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tickedAt = Date()
@@ -528,9 +531,10 @@ private struct LyricLines: View {
             let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
             let first = current ?? 0
             let last = min(first + count, lyrics.lines.count)
-            VStack(alignment: .leading, spacing: Th.npLyricGap390) {
+            VStack(alignment: .leading, spacing: gap) {
                 ForEach(first..<last, id: \.self) { index in
                     Text(Self.words(lyrics.lines[index])).style(style, index == first ? Th.text : rest)
+                        .blur(radius: index == first ? 0 : blur)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .transition(.opacity)
                 }

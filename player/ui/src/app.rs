@@ -266,9 +266,9 @@ pub enum Message {
     DownloadMany(Vec<DownloadItem>, String),
     Downloaded(Result<tapedeck_core::Job, String>),
     Radio(String),
-    RadioLoaded(Result<Vec<Track>, String>),
+    RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
-    AutoplayLoaded(u64, Result<Vec<Track>, String>),
+    AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
     Tick(Instant),
     Frame(Instant),
     // Chrome
@@ -297,7 +297,7 @@ pub enum Message {
     Pasted(Option<String>),
     SpotifyLoaded(String, Result<SpotifyImport, String>),
     /// The song behind a pasted YouTube Music link.
-    LinkTrack(Result<Track, String>),
+    LinkTrack(u64, Result<Track, String>),
     Key(keyboard::Event, bool),
     ToastExpired(u64),
     /// The × on an error toast.
@@ -369,9 +369,9 @@ pub enum Message {
     PlaylistPoll(Instant),
     /// Make "New playlist" (with this song in it), then open it with its name selected.
     NewPlaylist(Option<Track>),
-    PlaylistCreated(Option<Track>, Result<NewPlaylist, String>),
-    /// Open the new playlist; `.1` is why its song could not be added.
-    OpenNewPlaylist(String, Option<String>),
+    PlaylistCreated(u64, Option<Track>, Result<NewPlaylist, String>),
+    /// Open the new playlist; `.2` is why its song could not be added.
+    OpenNewPlaylist(u64, String, Option<String>),
     RenameStart,
     RenameInput(String),
     RenameSubmit,
@@ -383,8 +383,8 @@ pub enum Message {
     ToggleMissed,
     /// Import a pasted link as a playlist; `.1` is a failed playlist the new one replaces (Retry).
     ImportLink(String, Option<String>),
-    /// The link, the failed playlist it replaces, and the answer.
-    Imported(String, Option<String>, Result<ImportStarted, String>),
+    /// The session, link, the failed playlist it replaces, and the answer.
+    Imported(u64, String, Option<String>, Result<ImportStarted, String>),
     /// Retry's old failed playlist is gone (or not): then the list reloads.
     OldDeleted(String, Result<(), String>),
     /// The sidebar's "Import from a link": the command pane with the clipboard in it.
@@ -1721,10 +1721,11 @@ impl App {
                     tasks.push(Task::perform(async move { c.prefetch(&ids).await.ok() }, |_| Message::Ignore));
                 }
                 Effect::FetchAutoplay { after, exclude, generation } => {
+                    let session = self.session_gen;
                     let c = self.client.clone();
                     tasks.push(Task::perform(
                         async move { c.autoplay(&after, &exclude, 10).await.map_err(err) },
-                        move |r| Message::AutoplayLoaded(generation, r),
+                        move |r| Message::AutoplayLoaded(session, generation, r),
                     ));
                 }
                 Effect::Pause => self.audio.pause(),
@@ -2015,8 +2016,9 @@ impl App {
             Action::PlayLink => match self.palette.link.clone() {
                 Some(YtLink::Song(id)) => {
                     self.close_palette();
+                    let session = self.session_gen;
                     let c = self.client.clone();
-                    Task::perform(async move { c.track(&id).await.map_err(err) }, Message::LinkTrack)
+                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(session, r))
                 }
                 _ => Task::none(),
             },
@@ -2212,6 +2214,7 @@ impl App {
                 self.lan = None;
                 self.import_session += 1;
                 self.session_gen += 1;
+                self.search_seq += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();
@@ -2372,7 +2375,8 @@ impl App {
                     }
                 }
             }
-            Message::LinkTrack(r) => match r {
+            Message::LinkTrack(session, _) if session != self.session_gen => Task::none(),
+            Message::LinkTrack(_, r) => match r {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
@@ -3031,10 +3035,12 @@ impl App {
                 Err(e) => self.toast(format!("Download failed: {e}")),
             },
             Message::Radio(v) => {
+                let session = self.session_gen;
                 let c = self.client.clone();
-                Task::perform(async move { c.radio(&v).await.map_err(err) }, Message::RadioLoaded)
+                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(session, r))
             }
-            Message::RadioLoaded(r) => match r {
+            Message::RadioLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RadioLoaded(_, r) => match r {
                 Ok(list) if !list.is_empty() => {
                     let fx = self.queue.play_list(&list, 0, self.position);
                     self.run(fx)
@@ -3059,7 +3065,8 @@ impl App {
                     ),
                 ])
             }
-            Message::AutoplayLoaded(g, r) => {
+            Message::AutoplayLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::AutoplayLoaded(_, g, r) => {
                 let fx = match r {
                     Ok(more) => {
                         let t = self.want_covers(more.iter(), PX_SMALL, false);
@@ -3387,27 +3394,30 @@ impl App {
             }
             Message::NewPlaylist(track) => {
                 self.menu = None;
+                let session = self.session_gen;
                 let c = self.client.clone();
                 let t2 = track.clone();
                 Task::perform(async move { c.create_playlist(NEW_PLAYLIST).await.map_err(err) }, move |r| {
-                    Message::PlaylistCreated(t2.clone(), r)
+                    Message::PlaylistCreated(session, t2.clone(), r)
                 })
             }
-            Message::PlaylistCreated(track, r) => match r {
+            Message::PlaylistCreated(session, _, _) if session != self.session_gen => Task::none(),
+            Message::PlaylistCreated(session, track, r) => match r {
                 Ok(p) => match track {
                     // The song goes in first, so the page opens with it.
                     Some(t) => {
                         let c = self.client.clone();
                         let id = p.id.clone();
                         Task::perform(async move { c.add_to_playlist(&p.id, &t).await.map(|_| ()).map_err(err) }, move |r| {
-                            Message::OpenNewPlaylist(id.clone(), r.err())
+                            Message::OpenNewPlaylist(session, id.clone(), r.err())
                         })
                     }
-                    None => self.update(Message::OpenNewPlaylist(p.id, None)),
+                    None => self.update(Message::OpenNewPlaylist(session, p.id, None)),
                 },
                 Err(e) => self.toast(format!("Couldn't make a playlist: {e}")),
             },
-            Message::OpenNewPlaylist(id, add_failed) => {
+            Message::OpenNewPlaylist(session, _, _) if session != self.session_gen => Task::none(),
+            Message::OpenNewPlaylist(_, id, add_failed) => {
                 let t = self.go(Route::MyPlaylist(id));
                 self.pl_edit = Some(NEW_PLAYLIST.to_owned());
                 self.pl_focus = true;
@@ -3492,17 +3502,19 @@ impl App {
                 }
                 self.pl_busy.insert(link.clone());
                 self.pl_busy.extend(replaces.clone());
+                let session = self.session_gen;
                 let c = self.client.clone();
                 let t = self.toast("Reading the link…".into());
                 let l2 = link.clone();
                 Task::batch([
                     t,
                     Task::perform(async move { c.import_playlist(&l2).await.map_err(err) }, move |r| {
-                        Message::Imported(link.clone(), replaces.clone(), r)
+                        Message::Imported(session, link.clone(), replaces.clone(), r)
                     }),
                 ])
             }
-            Message::Imported(link, replaces, r) => {
+            Message::Imported(session, _, _, _) if session != self.session_gen => Task::none(),
+            Message::Imported(_, link, replaces, r) => {
                 self.pl_busy.remove(&link);
                 match r {
                     Ok(s) => {
@@ -4776,7 +4788,7 @@ mod tests {
         // Autoplay's answer (to the prefetch made when the song started) lands while asleep: it must only
         // queue its songs, not start one.
         let g = app.queue.generation();
-        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
         assert_eq!(calls.borrow().loads, loads, "a song started while asleep");
         assert!(calls.borrow().paused);
         // Play goes on to the next song.
@@ -4824,7 +4836,7 @@ mod tests {
         let _ = app.update(Message::TogglePlay);
         assert!(calls.borrow().paused);
         let g = app.queue.generation();
-        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
         assert_eq!(calls.borrow().loads, loads, "a song started after Pause");
         assert!(calls.borrow().paused);
         assert_eq!(app.queue.tracks().len(), 2, "the pick is still queued");
@@ -4839,7 +4851,7 @@ mod tests {
         let _ = app.handoff(None, None, true);
         assert!(calls.borrow().paused);
         let g = app.queue.generation();
-        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
         assert_eq!(calls.borrow().loads, loads, "handoff pause must stop Autoplay pick from starting");
         assert!(calls.borrow().paused);
     }
@@ -4872,13 +4884,13 @@ mod tests {
         let _ = app.update(Message::SignOut);
         let _ = app.update(Message::SearchDone(search_seq, Ok(SearchAll { songs: vec![song("s1", "c")], ..Default::default() })));
         assert!(matches!(app.search, Load::Idle), "search from before SignOut must be dropped");
-        let _ = app.update(Message::RadioLoaded(Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c")])));
         assert!(app.queue.current().is_none(), "radio from before SignOut must not start playing");
-        let _ = app.update(Message::LinkTrack(Ok(song("l1", "c"))));
+        let _ = app.update(Message::LinkTrack(0, Ok(song("l1", "c"))));
         assert!(app.queue.current().is_none(), "link track from before SignOut must not start playing");
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert_eq!(app.route, Route::Login, "new playlist from before SignOut must not leave Login");
-        let _ = app.update(Message::Imported(LINK.into(), None, Ok(started("td-1", 5, false))));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 5, false))));
         assert_eq!(app.route, Route::Login, "import from before SignOut must not leave Login");
         assert!(app.imports.is_empty(), "import from before SignOut must not stay cached");
         // Another account signs in and plays a song: Queue::default() restarted generation at 0 -> 1.
@@ -4886,7 +4898,7 @@ mod tests {
         let _ = app.update(Message::LoginDone(Ok(s)));
         let _ = app.update(Message::PlayList(vec![song("b1", "c")], 0));
         assert_eq!(app.queue.generation(), old_gen, "queue generation collided across sessions");
-        let _ = app.update(Message::AutoplayLoaded(old_gen, Ok(vec![song("a_pick", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, old_gen, Ok(vec![song("a_pick", "c")])));
         assert_eq!(app.queue.tracks().len(), 1, "previous session's Autoplay pick must not enter the new queue");
     }
 
@@ -5960,13 +5972,13 @@ mod tests {
     #[test]
     fn an_import_opens_its_playlist_and_a_bad_link_says_why() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::Imported(LINK.into(), None, Ok(started("td-1", 50, true))));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 50, true))));
         assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
         assert!(matches!(app.my_playlist, Load::Loading));
         let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 0, 0))));
         assert_eq!(app.playlist_notes(), [Note::Importing(0, Some(50)), Note::Truncated]);
         let _ = app.view();
-        let _ = app.update(Message::Imported(LINK.into(), None, Err("Paste a YouTube Music, Spotify or Apple Music playlist link".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Err("Paste a YouTube Music, Spotify or Apple Music playlist link".into())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Can't import that link: Paste a YouTube Music, Spotify or Apple Music playlist link"));
         assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
     }
@@ -6009,7 +6021,7 @@ mod tests {
         let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
         assert_eq!(app.playlist_notes(), [Note::Failed]);
         let _ = app.view();
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
         assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
         // Back skips the deleted playlist.
         let _ = app.update(Message::Back);
@@ -6032,8 +6044,8 @@ mod tests {
         let _ = app.update(Message::AddedToPlaylist("td-1".into(), "Road trip".into(), Ok(())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Added to Road trip"));
         // "New playlist" makes one with the song, opens it and selects the name for typing.
-        let _ = app.update(Message::PlaylistCreated(Some(song("r1", "c")), Ok(NewPlaylist { id: "td-9".into(), name: NEW_PLAYLIST.into() })));
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::PlaylistCreated(0, Some(song("r1", "c")), Ok(NewPlaylist { id: "td-9".into(), name: NEW_PLAYLIST.into() })));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
         assert_eq!(app.pl_edit.as_deref(), Some(NEW_PLAYLIST));
         assert!(app.pl_focus);
@@ -6152,7 +6164,7 @@ mod tests {
         // The same link from anywhere else waits for the first answer.
         assert_eq!(app.update(Message::ImportLink(LINK.into(), None)).units(), 0);
         assert_eq!(app.toast_seq, seq);
-        let _ = app.update(Message::Imported(LINK.into(), None, Err("server said 500".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Err("server said 500".into())));
         assert!(app.pl_busy.is_empty());
         assert!(app.update(Message::ImportLink(LINK.into(), None)).units() > 0);
     }
@@ -6170,7 +6182,7 @@ mod tests {
         let _ = app.view();
         assert_eq!(app.update(Message::ImportLink(LINK.into(), Some("td-old".into()))).units(), 0);
         let list = app.pl_sync.list.0;
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
         assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
         assert_eq!(app.pl_sync.list.0, list, "the list waits until the old playlist is deleted");
         let _ = app.update(Message::OldDeleted("td-old".into(), Err("server said 500".into())));
@@ -6179,7 +6191,7 @@ mod tests {
         assert!(app.pl_busy.is_empty());
         // A Retry whose import is refused frees the button.
         let _ = app.update(Message::ImportLink(LINK.into(), Some("td-x".into())));
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-x".into()), Err("server said 400".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-x".into()), Err("server said 400".into())));
         assert!(app.pl_busy.is_empty());
     }
 
@@ -6304,7 +6316,7 @@ mod tests {
     #[test]
     fn playlist_failures_are_reported_and_undone() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), Some("server said 500".into())));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), Some("server said 500".into())));
         assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
         assert!(toast_is(&app, "Made the playlist, but the song wasn't added: server said 500"));
         // A rename or remove that fails after the user moved on: the list reloads, the page shown stays.
@@ -6382,11 +6394,11 @@ mod tests {
         assert!(!app.pl_confirm);
 
         // A new playlist's name takes focus only on its own page, and not after signing out.
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert!(app.pl_focus);
         let _ = app.update(Message::Go(Route::Library));
         assert!(!app.pl_focus);
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         let _ = app.update(Message::SignOut);
         assert!(!app.pl_focus);
 

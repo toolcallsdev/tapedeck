@@ -293,8 +293,11 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
 enum Scope {
     /// This computer's own server: loopback, on the app's own port, run by this user (`local::token_target_ok`).
     Own,
-    /// Another server over HTTPS, or a loopback one this check can't vouch for: ask the user first.
+    /// Another server over HTTPS: ask the user first. The answer is kept.
     Ask(String),
+    /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
+    /// Who holds a local port can change, so no answer is kept for it.
+    AskEachTime(String),
     /// Plain HTTP to another machine: anyone on the network could read the token. Never sent.
     Refuse,
 }
@@ -308,7 +311,9 @@ fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Sc
     };
     if loopback && server.scheme() == "http" && server.port_or_known_default() == Some(own_port) && owner_ok(own_port) {
         Scope::Own
-    } else if loopback || server.scheme() == "https" {
+    } else if loopback {
+        Scope::AskEachTime(server.origin().ascii_serialization())
+    } else if server.scheme() == "https" {
         Scope::Ask(server.origin().ascii_serialization())
     } else {
         Scope::Refuse
@@ -510,25 +515,26 @@ impl Bridge {
             writer.checked = None;
         }
         let shared = match self.share.take() {
-            Some((_server, c)) => share(app.client(), Some(c)),
+            Some((server, c)) if self.cleared(&server, &c) => share(&server, Some(c)),
             _ => Task::none(),
         };
         Task::batch([shared, self.open_link(app, ready)])
     }
 
-    /// May `server` keep a copy of the link? Its own server, yes. Another one asks once per music account; the answer
-    /// is kept with the connection.
+    /// May `server` keep a copy of the link? Its own server, yes. Another HTTPS server asks once per music account;
+    /// the answer is kept with the connection. A loopback server that fails the own-server check asks every time.
     fn cleared(&mut self, server: &Client, c: &Connection) -> bool {
-        let host = match scope(&server.url("", &[]), (self.gate.own_port)(), self.gate.owner_ok) {
+        let (host, keep) = match scope(&server.url("", &[]), (self.gate.own_port)(), self.gate.owner_ok) {
             Scope::Own => return true,
             Scope::Refuse => return false,
-            Scope::Ask(host) => host,
+            Scope::Ask(host) => (host, true),
+            Scope::AskEachTime(host) => (host, false),
         };
-        if let Some(answer) = c.server_share {
+        if keep && let Some(answer) = c.server_share {
             return answer;
         }
         let answer = (self.gate.ask)(&host);
-        if let Some(writer) = self.writer.as_mut().filter(|w| w.local.url("", &[]) == server.url("", &[])) {
+        if keep && let Some(writer) = self.writer.as_mut().filter(|w| w.local.url("", &[]) == server.url("", &[])) {
             writer.connection.server_share = Some(answer);
             if self.persist {
                 session::save_connection(server, Some(&writer.connection));
@@ -738,8 +744,9 @@ mod tests {
         assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, ours), Scope::Own);
         assert_eq!(scope(&url("http://localhost:4540/"), 4540, ours), Scope::Own);
         // Loopback, but another account's process holds the port, or it is not the app's own port: ask.
-        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, |_| false), Scope::Ask("http://127.0.0.1:4540".into()));
-        assert_eq!(scope(&url("http://127.0.0.1:4541/"), 4540, |_| true), Scope::Ask("http://127.0.0.1:4541".into()));
+        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, |_| false), Scope::AskEachTime("http://127.0.0.1:4540".into()));
+        assert_eq!(scope(&url("http://127.0.0.1:4541/"), 4540, |_| true), Scope::AskEachTime("http://127.0.0.1:4541".into()));
+        assert_eq!(scope(&url("https://localhost:4540/"), 4540, ours), Scope::AskEachTime("https://localhost:4540".into()));
         assert_eq!(scope(&url("https://friend.example/"), 4540, ours), Scope::Ask("https://friend.example".into()));
         // Plain HTTP off this computer: never, and no question.
         assert_eq!(scope(&url("http://192.168.1.20:4540/"), 4540, ours), Scope::Refuse);

@@ -5076,7 +5076,7 @@ mod tests {
         let g = app.queue.generation();
         let _ = app.update(Message::CycleRepeat);
         assert_eq!(app.queue.repeat(), Repeat::All);
-        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
         assert_eq!(app.queue.tracks().len(), 2, "the late picks were dropped");
         assert!(!app.queue.is_fetching());
     }

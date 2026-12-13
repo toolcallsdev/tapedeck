@@ -36,6 +36,7 @@ def run(js: str):
 def test_pause_while_autoplay_is_fetching_keeps_the_next_song_from_starting():
     # Next on the last song asks Autoplay and plays its first pick when it lands. Pause before it lands must win.
     got = run(fn("topUp") + const("togglePlay") + """
+    const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const audio = { paused: false, pause() { this.paused = true; }, play() { this.paused = false; } };
     const P = { queue: [{ video_id: "aaaaaaaaaaa" }], i: 0, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
@@ -218,6 +219,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
 
 def test_sleep_timer_during_autoplay_fetch_keeps_the_pick_from_starting():
     got = run(fn("topUp") + fn("sleepNow") + """
+    const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const endSleep = () => {};
     const audio = { paused: false, pause() { this.paused = true; }, play() { this.paused = false; } };
@@ -272,6 +274,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
 
 def test_prev_and_load_clear_pending_autoplay_play():
     got = run(fn("prev") + fn("load") + """
+    const REPEAT = "off";
     const handoff = { detach() {} };
     const leaveCurrent = () => {}, renderNow = () => {}, reportNow = () => {}, setPlayIcon = () => {}, topUp = () => {};
     const streamUrl = (v) => `/api/stream/${v}`;

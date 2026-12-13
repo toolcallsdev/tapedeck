@@ -267,6 +267,22 @@ const handoff = createHandoff({
 });
 $("#follow-leave").addEventListener("click", handoff.detach);
 window.addEventListener("pagehide", handoff.detach);
+// Backrooms forgets this song when the page goes (closed, or put away while paused): nothing plays here any more.
+// `keepalive` lets the request finish while the page is closing. Coming back reports again.
+function clearNow() {
+  if (!TOKEN) return;
+  fetch("/api/backrooms/now", {
+    method: "POST", keepalive: true,
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ now: null }),
+  }).catch(() => {});
+}
+window.addEventListener("pagehide", clearNow);
+window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") { if (audio.paused) clearNow(); }
+  else reportNow();
+});
 
 function leaveCurrent() {
   handoff.detach();

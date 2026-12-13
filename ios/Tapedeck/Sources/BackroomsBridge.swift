@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import UIKit
 import TapeDeckKit
 
 /// The account's Backrooms link, song links and Listen Along: the Mac app's `player/desktop/src/backrooms.rs` on the
@@ -116,6 +117,28 @@ final class BackroomsLink {
                 waiting = nil
                 consider(link)
             }
+        }
+    }
+
+    /// The app went to the background. Paused, it plays nothing any more as far as friends can tell, and it may be
+    /// quit from here without a word: Backrooms forgets the song now rather than showing it paused until it expires.
+    /// Playing on (background audio) keeps it. Coming back runs `refresh`, which reports the song again.
+    func wentAway() {
+        guard started, !demo, active, !(player?.isPlaying ?? false) else { return }
+        active = false
+        publisher = ActivityPublisher()
+        // iOS gives a backgrounded app a few seconds; ask for them so the clear reaches the server first.
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(withName: "backrooms-clear") { end() }
+        enqueue(nil)
+        Task {
+            try? await Task.sleep(for: .seconds(5))   // a cancelled wait ends the task early, which is what's wanted
+            end()
         }
     }
 
@@ -511,6 +534,7 @@ private struct BackroomsLinks: ViewModifier {
             .onChange(of: session.signedIn) { _, _ in link.sessionChanged() }
             .onChange(of: phase) { _, now in
                 if now == .active { Task { await link.refresh() } }
+                if now == .background { link.wentAway() }
             }
             .alert(Self.askTitle(link.ask), isPresented: Binding(get: { link.ask != nil }, set: { _ in }), presenting: link.ask) { _ in
                 Button("Yes") { link.answerLink(yes: true) }

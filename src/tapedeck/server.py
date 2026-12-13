@@ -789,7 +789,8 @@ def r_stream(request):
     # but serves `bytes=0-` at full speed (4.2 MB in 4 s). So always ask for a range; a whole-file request from
     # the client still gets a plain 200 back.
     whole = not request.headers.get("range")
-    headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-"}
+    # identity: requests would otherwise offer gzip, and a compressed answer's byte ranges and lengths aren't the audio's.
+    headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-", "Accept-Encoding": "identity"}
     up = None
     for attempt in (0, 1):
         up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
@@ -803,7 +804,13 @@ def r_stream(request):
         service.note_stream(False, f"audio fetch answered {up.status_code}")
         return ok({"error": f"YouTube refused the audio ({up.status_code}); the server's network may be blocked"}, 502)
     service.note_stream(True)
-    out = {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
+    # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
+    # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
+    encoded = up.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity")
+    if encoded and not whole:
+        up.close()
+        return ok({"error": "YouTube sent compressed audio for a part of the song; try again"}, 502)
+    out = {} if encoded else {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
     out["Accept-Ranges"] = "bytes"
     status = up.status_code
     if whole and status == 206:  # the client asked for the whole file: answer as such
@@ -812,20 +819,21 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from _stream_chunks(up)
+            yield from _stream_chunks(up, decode=encoded)
         finally:
             up.close()
 
     return StreamingResponse(chunks(), status_code=status, media_type="audio/mp4", headers=out)
 
 
-def _stream_chunks(up, size: int = 64 * 1024):
+def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
     """Forward upstream audio as soon as bytes arrive. requests' iter_content(N) calls urllib3's read(N),
     which blocks until a full N bytes accumulate; read1(N) yields the first TCP read right away so MP4
-    headers (~3 KB) reach the player immediately instead of waiting for a full chunk."""
+    headers (~3 KB) reach the player immediately instead of waiting for a full chunk. read1 hands over the
+    wire's bytes as they are, so a compressed answer (`decode`) goes through iter_content, which decodes it."""
     raw = getattr(up, "raw", None)
     read1 = getattr(raw, "read1", None)
-    if callable(read1):
+    if callable(read1) and not decode:
         while chunk := read1(size):
             yield chunk
         return

@@ -1,5 +1,6 @@
 """Deck: everything the API, the web UI, MCP tools and the CLI can do, in one place, with the privacy filter
 applied inside every read (see privacy.py). Routes and tools stay thin and can't skip it."""
+import copy
 import logging
 import os
 import queue
@@ -316,6 +317,16 @@ def _prefetch_feed(shelves: list[dict]) -> None:
         prefetch(ids[start:start + 10])
 
 
+def _own_copy(exc: Exception) -> Exception:
+    """A fresh exception like `exc`, with no traceback, for another thread to raise."""
+    if isinstance(exc, stream.Blocked):  # takes no arguments
+        return stream.Blocked()
+    try:
+        return copy.copy(exc).with_traceback(None)
+    except TypeError:  # a constructor that doesn't take back its own args
+        return type(exc)(*exc.args)
+
+
 def resolve_stream(video_id: str, fresh: bool = False) -> str:
     slot = None
     wait_slot = None
@@ -330,7 +341,9 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
                 _streams_inflight[video_id] = slot
     if wait_slot is not None and wait_slot[0].wait(timeout=30):
         if wait_slot[2] is not None:
-            raise wait_slot[2]
+            # Each waiter raises its own copy: raising one object in several threads rewrites its traceback
+            # while the first thread may still be logging it.
+            raise _own_copy(wait_slot[2])
         if wait_slot[1] is not None:
             return wait_slot[1]
     try:
@@ -346,7 +359,7 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
         if slot is not None:
             slot[1] = url
         return url
-    except BaseException as exc:
+    except Exception as exc:  # KeyboardInterrupt and SystemExit stay with this thread; finally still frees the slot
         if slot is not None:
             slot[2] = exc
         raise

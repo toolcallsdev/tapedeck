@@ -1,12 +1,42 @@
 """Stream latency and in-flight resolve deduplication tests."""
 import asyncio
+import gzip
 import socket
 import threading
 import time
 
+from starlette.testclient import TestClient
+
 from tapedeck import server, service, stream
 
 OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
+
+
+class _CountingEvent(threading.Event):
+    """The in-flight slot's event, counting the threads that wait on it, so a test can release the lookup only
+    once every waiter is really waiting (a fixed sleep loses that race on a slow machine)."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiters = 0
+        self._seen = threading.Condition()
+
+    def wait(self, timeout=None):
+        with self._seen:
+            self.waiters += 1
+            self._seen.notify_all()
+        return super().wait(timeout)
+
+    def until_waiting(self, n: int, timeout: float = 5.0) -> bool:
+        with self._seen:
+            return self._seen.wait_for(lambda: self.waiters >= n, timeout)
+
+
+def _count_waiters(video_id: str) -> _CountingEvent:
+    """Swap the leader's in-flight event for a counting one (the leader reads it again when it finishes)."""
+    ev = _CountingEvent()
+    service._streams_inflight[video_id][0] = ev
+    return ev
 
 
 def _slow_tail_server(first_chunk: bytes, hold: float, rest: bytes) -> tuple[str, threading.Event, socket.socket]:
@@ -106,6 +136,7 @@ def test_concurrent_resolve_stream_deduplicates_in_flight_lookup(monkeypatch):
     """When prefetch and a play request (or two range requests) ask for the same song at once,
     YouTube is only queried once."""
     monkeypatch.setattr(service, "_streams", {})
+    monkeypatch.setattr(service, "_streams_inflight", {})
     calls = 0
     calls_lock = threading.Lock()
     entered = threading.Event()
@@ -129,10 +160,11 @@ def test_concurrent_resolve_stream_deduplicates_in_flight_lookup(monkeypatch):
     t1 = threading.Thread(target=worker)
     t1.start()
     assert entered.wait(2.0)
+    ev = _count_waiters("aaaaaaaaaaa")
     others = [threading.Thread(target=worker) for _ in range(3)]
     for t in others:
         t.start()
-    time.sleep(0.05)
+    assert ev.until_waiting(3), "the other requests should wait for the lookup under way"
     release.set()
     t1.join(timeout=3.0)
     for t in others:
@@ -146,6 +178,7 @@ def test_concurrent_resolve_stream_deduplicates_in_flight_lookup(monkeypatch):
 def test_concurrent_resolve_stream_propagates_error_and_clears_inflight(monkeypatch):
     """If an in-flight resolve fails, waiters get the error without piling on, and a later call can retry."""
     monkeypatch.setattr(service, "_streams", {})
+    monkeypatch.setattr(service, "_streams_inflight", {})
     calls = 0
     entered = threading.Event()
     release = threading.Event()
@@ -172,15 +205,80 @@ def test_concurrent_resolve_stream_propagates_error_and_clears_inflight(monkeypa
     t1 = threading.Thread(target=worker)
     t1.start()
     assert entered.wait(2.0)
+    ev = _count_waiters("bbbbbbbbbbb")
     t2 = threading.Thread(target=worker)
     t2.start()
-    time.sleep(0.05)
+    assert ev.until_waiting(1)
     release.set()
     t1.join(timeout=3.0)
     t2.join(timeout=3.0)
 
     assert calls == 1
     assert len(errors) == 2 and all(isinstance(e, stream.Gone) for e in errors)
+    # Each thread raises its own exception object: one object raised in two threads has its traceback rewritten.
+    assert errors[0] is not errors[1]
     # In-flight slot is cleared so a subsequent attempt retries and succeeds.
     assert service.resolve_stream("bbbbbbbbbbb").startswith("https://upstream.invalid/bbbbbbbbbbb")
     assert calls == 2
+
+
+def test_waiters_get_their_own_copy_of_a_blocked_error():
+    """stream.Blocked takes no arguments, so a plain copy would fail; the waiter still gets a Blocked."""
+    e = service._own_copy(stream.Blocked())
+    assert isinstance(e, stream.Blocked) and e.__traceback__ is None
+    g = stream.Gone("gone")
+    try:
+        raise g
+    except stream.Gone:
+        pass
+    c = service._own_copy(g)
+    assert isinstance(c, stream.Gone) and c is not g and c.__traceback__ is None and c.args == ("gone",)
+
+
+def _gzip_server(audio: bytes) -> tuple[str, list, socket.socket]:
+    """Local HTTP server that compresses its answer whatever it is asked; records each request's headers."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(4)
+    port = sock.getsockname()[1]
+    seen: list = []
+    body = gzip.compress(audio)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with conn:
+                req = conn.recv(65536).decode("latin-1").lower()
+                seen.append(req)
+                head = (
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Encoding: gzip\r\n"
+                    f"Content-Length: {len(body)}\r\nContent-Range: bytes 0-{len(body) - 1}/{len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                conn.sendall(head.encode() + body)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{port}/audio", seen, sock
+
+
+def test_stream_asks_for_uncompressed_audio_and_never_forwards_compressed_bytes(deck_env, monkeypatch):
+    """The player must get playable audio: never gzip bytes labelled audio/mp4 with the compressed length."""
+    audio = bytes(range(256)) * 32
+    url, seen, sock = _gzip_server(audio)
+    monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: url)
+    app = server.create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)
+    auth = {"Authorization": f"Bearer {OWNER}"}
+    try:
+        with TestClient(app) as c:
+            whole = c.get("/api/stream/aaaaaaaaaaa", headers=auth)
+            part = c.get("/api/stream/aaaaaaaaaaa", headers={**auth, "Range": "bytes=100-"})
+    finally:
+        sock.close()
+    assert seen and all("accept-encoding: identity" in r for r in seen), seen
+    assert whole.status_code == 200
+    assert whole.content == audio, "a compressed whole file must reach the player decoded"
+    assert part.status_code == 502, "a compressed part can't be decoded on its own"

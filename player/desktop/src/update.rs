@@ -2283,7 +2283,7 @@ mod tests {
         let _ = u.update(Msg::Checked { manual: false, result: Err("the update server answered 503".into()) });
         assert!(matches!(u.banner, Banner::None) && !u.checking);
         assert!(last_check(&u.cache).is_none());
-        assert!(due(last_check(&u.cache), SystemTime::now()));
+        assert!(due(last_check(&u.cache), SystemTime::now(), CHECK_EVERY));
     }
 
     /// A failed install says so in one sentence, keeps the release for Try Again, and a failed restore doesn't

@@ -324,7 +324,7 @@ pub const VOLUME_LOW: f32 = 0.5;
 /// Width of the volume slider in the bottom capsule.
 pub const VOLUME_W: f32 = 64.0;
 /// The capsule shows its volume slider only from this width; narrower, the seek bar keeps the room.
-pub const CAPSULE_VOLUME_MIN_W: f32 = 800.0;
+pub const CAPSULE_VOLUME_MIN_W: f32 = 890.0;
 /// Account menu: width and row height.
 pub const MENU_W: f32 = 220.0;
 pub const MENU_ROW: f32 = 34.0;
@@ -446,7 +446,7 @@ pub const COLUMN_TOP: f32 = S14
     + S2
     + PLAY_COLUMN
     + S6
-    + ICON_SM;
+    + ICON_BUTTON;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;
@@ -486,7 +486,13 @@ pub const COVER_NOTE: f32 = 0.25;
 /// Below this window width the column hides and the capsule shows.
 pub const COLLAPSE_BELOW: f32 = 1100.0;
 pub const CAPSULE_W: f32 = 900.0;
-pub const CAPSULE_MIN_W: f32 = 640.0;
+/// The capsule never gets narrower than this: the fixed parts (see `capsule_fixed_w`, with the speaker button)
+/// plus a seek bar you can still grab. The top bar switches to the phone layout when the panel is under about 790 pt,
+/// so the capsule is hardly ever this narrow.
+pub const CAPSULE_MIN_W: f32 = 790.0;
+/// Room the capsule's seek row needs at least: two time labels (about 29 pt each for "3:45"), the gaps around
+/// them and a bar of about 32 pt you can still grab.
+pub const CAPSULE_SEEK_MIN: f32 = 110.0;
 pub const CAPSULE_H: f32 = 64.0;
 pub const CAPSULE_BOTTOM: f32 = 14.0;
 /// Extra bottom padding for lists while the capsule shows.
@@ -523,6 +529,8 @@ pub const COVER_CAPSULE: f32 = 44.0;
 pub const COVER_DETAIL: f32 = 92.0;
 pub const COVER_SHELF: f32 = 160.0;
 pub const COVER_FULL: f32 = 416.0;
+/// Width of each side group of the full-screen transport: three 32-pt buttons and the gaps between them.
+pub const TRANSPORT_SIDE_W: f32 = 3.0 * ICON_BUTTON + 2.0 * S2;
 pub const COVER_HERO: f32 = 208.0;
 pub const COVER_ARTIST: f32 = 176.0;
 /// Hero art radius (`.hero>img`).
@@ -822,6 +830,8 @@ pub mod icon {
     pub const EXPORT: char = '\u{eaf0}';
     pub const PLAYLIST: char = '\u{e6aa}';
     pub const SHUFFLE: char = '\u{e422}';
+    pub const REPEAT: char = '\u{e3f6}';
+    pub const REPEAT_ONCE: char = '\u{e3f8}';
     pub const PENCIL: char = '\u{e3b4}';
 }
 

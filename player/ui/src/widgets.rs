@@ -193,6 +193,28 @@ pub fn ico_fill<'a>(cp: char, size: f32, color: Color) -> text::Text<'a> {
     ico(cp, size, color).font(th::ICONS_FILL)
 }
 
+/// True on macOS, where the primary command modifier is `⌘` instead of `Ctrl`.
+pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
+
+/// Label for the `Cap::Cmd` keycap (`"⌘"` on macOS, `"Ctrl"` on Windows/Linux).
+pub(crate) const fn cmd_label(macos: bool) -> &'static str {
+    if macos { "⌘" } else { "Ctrl" }
+}
+
+/// Pick the macOS (`⌘`) or Windows/Linux (`Ctrl+`) variant of a UI string.
+pub(crate) const fn platform_str<'a>(macos: bool, mac: &'a str, other: &'a str) -> &'a str {
+    if macos { mac } else { other }
+}
+
+/// Inner content of a [`Cap::Cmd`] keycap: Phosphor `COMMAND` glyph on macOS, `"Ctrl"` elsewhere.
+fn cmd_keycap<'a>(macos: bool, ink: Color) -> Element<'a, Message> {
+    if macos {
+        ico(icon::COMMAND, th::KEYCAP_T.size, ink).into()
+    } else {
+        t(cmd_label(false), th::KEYCAP_T, ink).into()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Cap {
     Cmd,
@@ -206,7 +228,7 @@ pub enum Cap {
 
 fn keycap<'a>(c: Cap, fill: Color, ink: Color) -> Element<'a, Message> {
     let inner: Element<'a, Message> = match c {
-        Cap::Cmd => ico(icon::COMMAND, th::KEYCAP_T.size, ink).into(),
+        Cap::Cmd => cmd_keycap(IS_MACOS, ink),
         Cap::Shift => ico(icon::SHIFT, th::KEYCAP_T.size, ink).into(),
         Cap::Ret => ico(icon::RETURN, th::KEYCAP_T.size, ink).into(),
         Cap::Up => ico(icon::UP, th::KEYCAP_T.size, ink).into(),
@@ -862,5 +884,33 @@ mod tests {
         assert_eq!(fmt_time(-3.0), "0:00");
         assert_eq!(fmt_total(19 * 60 + 10), "19 min");
         assert_eq!(fmt_total(3600 + 4 * 60), "1 hr 4 min");
+    }
+
+    #[test]
+    fn command_keycap_and_copy_adapt_to_platform() {
+        assert_eq!(cmd_label(true), "⌘");
+        assert_eq!(cmd_label(false), "Ctrl");
+        let _ = cmd_keycap(true, th::TEXT_2);
+        let _ = cmd_keycap(false, th::TEXT_2);
+        assert_eq!(platform_str(true, "⌘K", "Ctrl+K"), "⌘K");
+        assert_eq!(platform_str(false, "⌘K", "Ctrl+K"), "Ctrl+K");
+
+        // All five user-facing shortcut strings use ⌘ on macOS and Ctrl+ on Windows/Linux.
+        let cases = [
+            (crate::app::shortcuts_tip(true), crate::app::shortcuts_tip(false)),
+            (crate::view::idle_hint(true), crate::view::idle_hint(false)),
+            (crate::view::empty_likes_hint(true), crate::view::empty_likes_hint(false)),
+            (crate::view::empty_playlists_hint(true), crate::view::empty_playlists_hint(false)),
+            (crate::view::tour::stops(true)[0].2, crate::view::tour::stops(false)[0].2),
+        ];
+        for (mac, other) in cases {
+            assert!(mac.contains('⌘') && !mac.contains("Ctrl+"), "mac copy: {mac}");
+            assert!(!other.contains('⌘') && other.contains("Ctrl+"), "non-mac copy: {other}");
+        }
+        for (_, _, body) in crate::view::tour::stops(false) {
+            assert!(!body.contains('⌘'), "non-mac tour stop leaked ⌘: {body}");
+        }
+        assert!(crate::view::empty_playlists_hint(true).starts_with("No playlists yet."));
+        assert!(crate::view::empty_playlists_hint(false).starts_with("No playlists yet."));
     }
 }

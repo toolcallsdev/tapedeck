@@ -1,12 +1,15 @@
 # Releasing the desktop apps
 
-Tapedeck updates itself on macOS, Windows, and Linux (`player/desktop/src/update.rs`). Once a day (and from
-Tapedeck › Check for Updates… on macOS and Windows), it reads `latest.json` from the newest GitHub release:
+Tapedeck updates itself on macOS, Windows, and Linux (`player/desktop/src/update.rs`). A few seconds after it opens
+(when the last check is at least an hour old), every 6 hours while it stays open, and from Tapedeck › Check for
+Updates… on macOS and Windows, it reads `latest.json` from the newest GitHub release:
 
     https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json
 
-When that file names a newer version and build for this platform, the app shows "Tapedeck <version> is ready to
-install". Install downloads the platform package (DMG on macOS, `.zip` on Windows, `.tar.gz` on Linux) and checks
+When that file names a newer version and build for this platform, the app opens its update window: "A new version
+of Tapedeck is available!", the release notes (`notes` in `latest.json`, or a link to the release page), and Skip
+This Version, Remind Me Later (a day) and Install Update. A skipped release doesn't open the window on its own again;
+Check for Updates… still shows it. Install Update downloads the platform package (DMG on macOS, `.zip` on Windows, `.tar.gz` on Linux) and checks
 its size, its SHA-256, and a minisign signature against the public key compiled into the app (`tapedeck-update.pub`).
 The signature's trusted comment must read `tapedeck <version> <build>` on macOS, or
 `tapedeck <version> <build> <platform>` (`windows-x86_64` / `linux-x86_64`) on Windows and Linux. On macOS the app
@@ -18,7 +21,7 @@ No Apple Developer account is involved. The minisign key is the only thing that 
 
 `latest.json` itself is not signed, so the app limits what it may point at: the DMG address must be an https
 `github.com/toolcallsdev/tapedeck/releases/download/…` asset (downloads may redirect only to GitHub's asset hosts),
-and the page the banner opens must be under `github.com/toolcallsdev/tapedeck/releases/`. Any other download
+and the page the update window opens must be under `github.com/toolcallsdev/tapedeck/releases/`. Any other download
 address refuses the update; any other page address falls back to the latest release page. If the repo moves again,
 change `DMG_PATH` and `NOTES_PATH` in `update.rs` in a release before the move.
 
@@ -54,25 +57,33 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
 
 1. Raise `version` in `player/Cargo.toml` (the app compares version, then the build id).
 2. Build: `player/packaging/build-dmg.sh` writes `player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg`.
-3. Sign and write the manifest (pass the Windows zip and Linux tar.gz from the `desktop` workflow alongside the DMG
-   so all three platforms get signed entries in `latest.json`):
+3. Sign and write the manifest (pass the Windows zip, the Linux tar.gz and the Windows installer from the `desktop`
+   workflow alongside the DMG, so all three platforms get signed entries in `latest.json`):
 
        TAPEDECK_MINISIGN_KEYCHAIN=tapedeck-minisign \
          player/packaging/release-manifest.sh \
            player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg \
            Tapedeck-<version>-windows-x86_64.zip \
-           Tapedeck-<version>-linux-x86_64.tar.gz
+           Tapedeck-<version>-linux-x86_64.tar.gz \
+           Tapedeck-Setup-<version>-windows-x86_64.exe
 
    It checks each package's metadata, signs each file with minisign, verifies every signature with
    `tapedeck-update.pub`, and writes `latest.json` and `<asset>.minisig`. Top-level fields stay macOS-compatible
    while `platforms.windows-x86_64` and `platforms.linux-x86_64` serve Windows and Linux. Set
    `TAPEDECK_RELEASE_BASE_URL` if the tag differs from `v<version>` (must stay under `releases/download/`).
+   The installer is only checked (same version, a Windows program): the updater installs the zip, so the installer
+   needs no entry in `latest.json`. Plain-text notes for the app's update window live in
+   `player/packaging/release-notes/<version>.md`; pass them with
+   `TAPEDECK_RELEASE_NOTES=player/packaging/release-notes/<version>.md` and `release-manifest.sh` puts them in
+   `latest.json` as `notes` (without it, the window links to the release page).
 4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg`, `Tapedeck-<version>-windows-x86_64.zip`,
-   `Tapedeck-<version>-linux-x86_64.tar.gz`, and `latest.json`. They must be on the release marked Latest, because
-   the app reads `releases/latest/download/latest.json`. If the README or the website links unversioned names
-   (`Tapedeck.dmg`, `Tapedeck-windows-x86_64.zip`, `Tapedeck-linux-x86_64.tar.gz`), upload those copies too.
+   `Tapedeck-<version>-linux-x86_64.tar.gz`, `Tapedeck-Setup-<version>-windows-x86_64.exe`, and `latest.json`. They
+   must be on the release marked Latest, because the app reads `releases/latest/download/latest.json`. The website
+   (`site/_redirects`) links unversioned names, so upload these copies too: `Tapedeck.dmg`,
+   `Tapedeck-Setup-windows-x86_64.exe` (what `/download/windows` opens), `Tapedeck-windows-x86_64.zip`, and
+   `Tapedeck-linux-x86_64.tar.gz`. The workflow uploads the installer under both names.
 5. Check it: `curl -sL https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json` shows the
-   new version. On a Mac with the previous version, Tapedeck › Check for Updates… shows the banner.
+   new version. On a Mac with the previous version, Tapedeck › Check for Updates… shows the update window.
 
 Releases before the updater (v0.1.0) have no `latest.json`. The app treats that 404 as "no update information yet".
 
@@ -81,5 +92,17 @@ Releases before the updater (v0.1.0) have no `latest.json`. The app treats that 
 `player/packaging/update-e2e.sh` runs the real app binary against a local server with a fake app, a real DMG and
 throwaway keys under `player/target/` (git-ignored). It checks that a good update swaps and relaunches the app, and
 that a tampered DMG, a DMG signed with another key, and an app in a folder it can't write all leave the installed
-app as it was. `SHOT=1` also captures the banner to `player/target/shots/update-banner.png`. It builds the debug
+app as it was. `SHOT=1` also captures the update window to `player/target/shots/update-banner.png`. It builds the debug
 binary with `TAPEDECK_TEST_UPDATE_PUBKEY`; `build-dmg.sh` refuses that variable.
+
+## The Windows installer
+
+`packaging/windows/Tapedeck.iss` (Inno Setup 6) installs the zip's `Tapedeck` folder for the current user only, in
+`%LOCALAPPDATA%\Programs\Tapedeck`, with no admin rights. It adds a Start menu shortcut, an optional desktop
+shortcut, a "Launch Tapedeck" box at the end, and an entry in Apps & Features. Uninstalling runs
+`tapedeck-player.exe --remove-server --quiet` (the Scheduled Task and `%LOCALAPPDATA%\Tapedeck` go to the Recycle Bin)
+and keeps the music folder, the library database and the sign-in tokens. The folder layout is the zip's, so the app
+updates itself there the same way. The installer is not code-signed (there is no certificate), so Windows
+SmartScreen shows "Windows protected your PC" for each downloaded copy; More info, then Run anyway. On Windows 11
+with Smart App Control turned on, Windows blocks it with no Run anyway. The `desktop` workflow builds it,
+installs it silently, launches it, uninstalls it and checks what is left (`packaging/windows/installer-check.ps1`).

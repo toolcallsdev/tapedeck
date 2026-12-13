@@ -423,12 +423,28 @@ impl App {
         .into()
     }
 
-    /// A failure that blocks the whole page: the empty-state layout with the server's words and Retry.
+    /// A failure that blocks the whole page: the empty-state layout with the server's words and Retry. Whole pages
+    /// only: like `empty`, it fills its parent, and in one column of a row inside a scrolling page that column lays
+    /// out to nothing. A section uses `failure_line`.
     pub(crate) fn failure<'a>(&'a self, e: &'a str, retry: Message) -> El<'a> {
         if e.contains("403") {
             return empty(icon::EYE_SLASH, "Only the owner can see this", "This account signed in with a token that can't open this page.", None);
         }
         empty(icon::WARNING, "Couldn't load this page", e, Some(w::pill(Some(icon::REFRESH), "Retry", &[], Pill::Secondary, false, Some(retry))))
+    }
+
+    /// A section's failure, as tall as its words: the server's words and Retry on one line.
+    pub(crate) fn failure_line<'a>(&'a self, e: &'a str, retry: Message) -> El<'a> {
+        if e.contains("403") {
+            return w::t("Only the owner can see this.", th::SECONDARY, th::TEXT_2).into();
+        }
+        row![
+            w::t(format!("Couldn't load this: {e}"), th::SECONDARY, th::TEXT_2).width(Length::Fill),
+            w::pill(Some(icon::REFRESH), "Retry", &[], Pill::Secondary, false, Some(retry)),
+        ]
+        .spacing(th::S12)
+        .align_y(iced::Center)
+        .into()
     }
 }
 
@@ -438,6 +454,7 @@ pub(crate) fn mix_button<'a>() -> El<'a> {
 }
 
 /// `.empty`: icon, title, one sentence, and an optional button, centred.
+/// Whole pages only: it fills its parent (see `failure`); a section inside a two-column page uses a line of text.
 pub(crate) fn empty<'a>(glyph: char, title: impl IntoFragment<'a>, line: impl IntoFragment<'a>, action: Option<El<'a>>) -> El<'a> {
     let mut c = column![
         w::ico(glyph, th::ICON_EMPTY, th::TEXT_3),

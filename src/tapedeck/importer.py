@@ -4,6 +4,7 @@ YouTube Music songs go in as they are. Spotify and Apple songs are matched to Yo
 one-week cache autoplay uses), several at a time, and appended in source order in small batches, so a long playlist
 fills in while the user watches instead of after a minute of nothing.
 """
+import json
 import logging
 import re
 import threading
@@ -46,7 +47,23 @@ SPOTIFY_LIKED = ("Liked Songs can't be read from a link. In Spotify, select Crea
 
 
 DEFAULT_NAMES = {"youtube": "YouTube Music playlist", "spotify": "Spotify playlist", "apple": "Apple Music playlist"}
-DOWN = {"spotify": spotify.DOWN, "apple": "Apple Music didn't answer. Try again in a moment."}
+DOWN = {
+    "youtube": "YouTube Music didn't answer. Try again in a moment.",
+    "spotify": spotify.DOWN,
+    "apple": "Apple Music didn't answer. Try again in a moment.",
+}
+_YT_MISSING_HTTP = re.compile(r"\bHTTP\s+(?:400|403|404)\b")
+_YT_OUTAGE_HTTP = re.compile(r"\b(?:HTTP\s+)?(?:429|5\d\d)\b")
+
+
+def _is_yt_outage(e: Exception) -> bool:
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    msg = str(e)
+    if _YT_MISSING_HTTP.search(msg):
+        return False
+    return bool(_YT_OUTAGE_HTTP.search(msg))
 
 
 def _name(raw, source: str) -> str:
@@ -68,12 +85,19 @@ def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
             raise ValueError(YT_LIKED)
         from ytmusicapi.exceptions import (
             YTMusicError,  # here, not at import: the server loads ytmusicapi lazily
+            YTMusicServerError,
         )
         try:
             meta, tracks = ytm.playlist_tracks(ref, limit=IMPORT_LIMIT)
+        except (requests.RequestException, TimeoutError, json.JSONDecodeError) as e:
+            raise Unreachable(DOWN["youtube"]) from e
+        except YTMusicServerError as e:
+            if _is_yt_outage(e):
+                raise Unreachable(DOWN["youtube"]) from e
+            raise ValueError(YT_NOT_SHARED) from e
         except (KeyError, IndexError, TypeError, YTMusicError) as e:
             # ytmusicapi can't find the page's contents, or YouTube Music refused the request: it shows nothing for a
-            # private or missing list. YTMusicError covers YTMusicServerError too.
+            # private or missing list.
             raise ValueError(YT_NOT_SHARED) from e
         count = meta.get("trackCount")
         truncated = len(tracks) > IMPORT_LIMIT or (isinstance(count, int) and count > IMPORT_LIMIT)
@@ -124,9 +148,23 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
             return None
 
     store = None
+    fallback = None
     missed: list[str] = []
     try:
         store = open_store()
+        if all(t.video_id for t in wanted):
+            if not store.playlist_meta(pid):
+                logger.info("playlist %s was deleted during its import; stopping", pid)
+                return missed
+            if wanted:
+                found = [{**t.to_dict(), "kind": "song"} for t in wanted]
+                try:
+                    store.add_playlist_items(pid, found)
+                except LookupError:
+                    logger.info("playlist %s was deleted during its import; stopping", pid)
+                    return missed
+            store.set_playlist_state(pid, "ready", missed)
+            return missed
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="import") as ex:
             for i in range(0, len(wanted), BATCH):
                 if not store.playlist_meta(pid):
@@ -150,11 +188,18 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     except Exception:  # runs on a background thread: log it and show "failed" on the playlist instead of raising
         logger.exception("importing into playlist %s failed", pid)
         try:
-            (store or open_store()).set_playlist_state(pid, "failed", missed)
+            target = store
+            if target is None:
+                fallback = open_store()
+                target = fallback
+            target.set_playlist_state(pid, "failed", missed)
         except Exception:  # the database itself is unusable; the startup sweep marks it failed on the next start
             logger.exception("couldn't mark playlist %s failed", pid)
     finally:
-        for s in [store, *opened]:
+        for s in [store, fallback, *opened]:
             if s is not None:
-                s.close()
+                try:
+                    s.close()
+                except Exception:
+                    logger.exception("couldn't close store for playlist %s", pid)
     return missed

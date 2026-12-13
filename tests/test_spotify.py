@@ -74,11 +74,39 @@ def test_partial_data_does_not_crash():
     assert [t.title for t in tracks] == ["ok"]
 
 
-@pytest.mark.parametrize("entity", [None, [], {"type": "track", "name": "x", "artists": [None]},
-                                    {"type": "playlist", "name": "p", "trackList": [None]},
-                                    {"type": "playlist", "name": "p", "trackList": [{"title": "t", "duration": "abc"}]}])
+@pytest.mark.parametrize("entity", [
+    None,
+    [],
+    {"type": "playlist", "name": "p", "trackList": [{"title": "t", "duration": "abc"}]},
+])
 def test_malformed_pages_raise_valueerror(entity):
-    try:
+    with pytest.raises(ValueError) as exc_info:
         parse_embed(page(entity))
-    except ValueError:
-        pass
+    msg = str(exc_info.value)
+    assert "TypeError" not in msg and "KeyError" not in msg and "AttributeError" not in msg
+
+
+def test_malformed_rows_are_skipped_cleanly():
+    name, tracks, truncated = parse_embed(page({"type": "track", "name": "x", "artists": [None]}))
+    assert (name, truncated) == ("x", False)
+    assert len(tracks) == 1 and tracks[0].artists == []
+
+    name2, tracks2, truncated2 = parse_embed(page({"type": "playlist", "name": "p", "trackList": [None]}))
+    assert (name2, tracks2, truncated2) == ("p", [], False)
+
+
+def test_http_404_or_403_says_playlist_is_private_not_down(monkeypatch):
+    from tapedeck import spotify
+
+    class FakeResp:
+        def __init__(self, code):
+            self.status_code = code
+            self.text = ""
+
+        def raise_for_status(self):
+            raise spotify.requests.HTTPError(f"{self.status_code} Client Error")
+
+    for code in (403, 404):
+        monkeypatch.setattr(spotify.requests, "get", lambda *a, _c=code, **kw: FakeResp(_c))
+        with pytest.raises(ValueError, match="private or it was deleted"):
+            spotify.fetch("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")

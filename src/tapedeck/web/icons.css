@@ -45,6 +45,8 @@
 .ph.ph-link:before{content:"\e2e2"}
 .ph.ph-export:before{content:"\eaf0"}
 .ph.ph-timer:before{content:"\e492"}
+.ph.ph-repeat:before{content:"\e3f6"}
+.ph.ph-repeat-once:before{content:"\e3f8"}
 .ph.ph-copy:before{content:"\e1ca"}
 .ph.ph-calendar-blank:before{content:"\e10a"}
 .ph.ph-image:before{content:"\e2ca"}

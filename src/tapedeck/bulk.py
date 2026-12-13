@@ -6,11 +6,13 @@ that fails (network, rate limit) leaves the song pending and is retried after a 
 has no such song" counts as a miss.
 """
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
+from .match import song_key
 from .models import Track
 from .privacy import key
 
@@ -42,17 +44,17 @@ def _transient(e: BaseException | None) -> bool:
         return False
     if isinstance(e, YTMusicServerError):
         return not any(f"HTTP {code}" in str(e) for code in (400, 404))
-    if isinstance(e, (requests.RequestException, OSError, TimeoutError, json.JSONDecodeError)):
+    if isinstance(e, (requests.RequestException, OSError, TimeoutError, json.JSONDecodeError, sqlite3.OperationalError)):
         return True
     return _transient(e.__cause__) if isinstance(e, LookupError) else False
 
 
-def _video(ytm, store, want: dict) -> dict | None:
-    """A Takeout row is only a video id: fetch its title and artist once (cached a week)."""
+def _video_lookup(ytm, store, want: dict) -> tuple[dict | None, bool]:
+    """A Takeout row is only a video id: fetch its title and artist once (cached a week). Returns (hit, fresh)."""
     k = f"vid:{want['video_id']}"
     known, hit = store.xmatch_get(k)
     if known:
-        return hit
+        return hit, False
     try:
         t = ytm.song(want["video_id"])
     except LookupError as e:  # ytm.song wraps every failure; only a real "no such video" is a miss
@@ -61,17 +63,21 @@ def _video(ytm, store, want: dict) -> dict | None:
         raise NotThere(want["video_id"]) from e
     hit = t.to_dict() if t and t.title else None
     store.xmatch_put(k, hit)  # an answer YouTube Music gave, so it can be cached
-    return hit
+    return hit, True
 
 
-def _artist(ytm, store, want: dict) -> dict | None:
-    """An artist you followed -> {name, artist_id} on YouTube Music. By channel id when the export has one
-    (Takeout subscriptions), else an artist search whose top result must have the same name."""
+def _video(ytm, store, want: dict) -> dict | None:
+    return _video_lookup(ytm, store, want)[0]
+
+
+def _artist_lookup(ytm, store, want: dict) -> tuple[dict | None, bool]:
+    """An artist you followed -> ({name, artist_id} | None, fresh) on YouTube Music. By channel id when the export
+    has one (Takeout subscriptions), else an artist search whose top result must have the same name."""
     cid = want.get("artist_id")
     k = f"channel:{cid}" if cid else f"artist:{key(want['name'])}"
     known, hit = store.xmatch_get(k)
     if known:
-        return hit
+        return hit, False
     hit = None
     if cid:
         try:
@@ -88,35 +94,76 @@ def _artist(ytm, store, want: dict) -> dict | None:
                 hit = {"name": a.title, "artist_id": a.artist_id}
                 break
     store.xmatch_put(k, hit)
-    return hit
+    return hit, True
+
+
+def _artist(ytm, store, want: dict) -> dict | None:
+    return _artist_lookup(ytm, store, want)[0]
+
+
+def _lookup_key(item: dict) -> tuple[str, str] | None:
+    """In-batch deduplication key for an import item, or None when no external lookup is needed."""
+    want = item["want"]
+    if item["what"] == "artist":
+        cid = want.get("artist_id")
+        return ("artist", f"channel:{cid}" if cid else f"artist:{key(want['name'])}")
+    if want.get("video_id") and not want.get("title"):
+        return ("vid", f"vid:{want['video_id']}")
+    if want.get("video_id"):
+        return None
+    sid = want.get("spotify_id")
+    return ("song", f"spotify:{sid}") if sid else ("song", f"song:{song_key(want)}")
 
 
 def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
-        stop: threading.Event | None = None, sleep=time.sleep, cached: Callable | None = None) -> str:
+        stop: threading.Event | None = None, sleep=time.sleep, cached: Callable | None = None,
+        match_fresh: Callable | None = None) -> str:
     """Settle every pending item of import `iid`, then close it. Returns the final state. `cached(store, want)` says
     whether match_song would answer from its cache (such an answer proves nothing about YouTube Music right now)."""
     local = threading.local()
+    opened: list = []
+    opened_lock = threading.Lock()
+
+    def _open():
+        st = open_store(account)
+        with opened_lock:
+            opened.append(st)
+        return st
 
     def thread_store():
-        if not hasattr(local, "store"):
-            local.store = open_store(account)
-        return local.store
+        st = getattr(local, "store", None)
+        if st is None:
+            st = _open()
+            local.store = st
+        return st
+
+    def _pause(delay: float) -> None:
+        if stop is not None:
+            if stop.is_set():
+                return
+            if sleep is time.sleep:
+                stop.wait(delay)
+                return
+        sleep(delay)
 
     def resolve(item: dict) -> tuple[str, dict | None, bool]:
         """(kind, hit, fresh): kind "ok" | "outage" | "broken"; fresh means YouTube Music itself just answered."""
         want = item["want"]
         try:
             if item["what"] == "artist":
-                k = f"channel:{want['artist_id']}" if want.get("artist_id") else f"artist:{key(want['name'])}"
-                fresh = not thread_store().xmatch_get(k)[0]
-                return "ok", _artist(ytm, thread_store(), want), fresh
+                hit, fresh = _artist_lookup(ytm, thread_store(), want)
+                return "ok", hit, fresh
             if want.get("video_id") and not want.get("title"):
-                fresh = not thread_store().xmatch_get(f"vid:{want['video_id']}")[0]
-                return "ok", _video(ytm, thread_store(), want), fresh
+                hit, fresh = _video_lookup(ytm, thread_store(), want)
+                return "ok", hit, fresh
             if want.get("video_id"):  # already a YouTube Music song
                 return "ok", Track.from_dict(want).to_dict(), False
-            fresh = not (cached and cached(thread_store(), want))
-            return "ok", match_song(ytm, thread_store(), want), fresh
+            st = thread_store()
+            if match_fresh is not None:
+                hit, fresh = match_fresh(ytm, st, want)
+                return "ok", hit, fresh
+            fresh = not (cached and cached(st, want))
+            return "ok", match_song(ytm, st, want), fresh
         except NotThere:
             return "ok", None, True
         except Exception as e:
@@ -124,54 +171,81 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             logger.warning("lookup for import %s item %s failed (%s); will retry", iid, item["seq"], kind, exc_info=True)
             return kind, None, False
 
-    fresh_ok = 0                # lookups YouTube Music really answered, this run: proof it works right now
-    stalled = 0                 # batches in a row that settled nothing
-    streak = 0                  # batches in a row that paused, for the pause length
-    tries: dict[int, int] = {}  # "broken" tries per item, counted only while other lookups keep working
-    since: dict[int, int] = {}  # fresh_ok when the item first broke
+    fresh_ok = 0                        # lookups YouTube Music really answered, this run: proof it works right now
+    stalled = 0                         # batches in a row that settled nothing
+    streak = 0                          # batches in a row that paused, for the pause length
+    broken_tries: dict[int, int] = {}   # non-transient failures per item
+    outage_tries: dict[int, int] = {}   # transient/outage failures per item
+    since: dict[int, int] = {}          # fresh_ok when the item first failed
     try:
-        store = open_store(account)
+        store = _open()
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix=f"bulk-{iid}") as ex:
             while not (stop and stop.is_set()):
                 items = store.pending_items(iid, BATCH)
                 if not items:
                     break
-                results = list(ex.map(resolve, items))
+                leader_idx: dict[tuple[str, str], int] = {}
+                work: list[dict] = []
+                map_back: list[tuple[int, bool]] = []
+                for item in items:
+                    dk = _lookup_key(item)
+                    if dk is not None and dk in leader_idx:
+                        map_back.append((leader_idx[dk], False))
+                    else:
+                        idx = len(work)
+                        if dk is not None:
+                            leader_idx[dk] = idx
+                        work.append(item)
+                        map_back.append((idx, True))
+                work_results = list(ex.map(resolve, work))
+                results = [
+                    work_results[idx] if is_leader else (work_results[idx][0], work_results[idx][1], False)
+                    for idx, is_leader in map_back
+                ]
                 broken = [item for item, (kind, _, _) in zip(items, results, strict=True) if kind == "broken"]
                 outage = [item for item, (kind, _, _) in zip(items, results, strict=True) if kind == "outage"]
                 for item in broken + outage:  # marked before this batch's answers count, which may be the proof
                     since.setdefault(item["seq"], fresh_ok)
                 fresh_ok += sum(1 for kind, _, fresh in results if kind == "ok" and fresh)
                 settled = [(item, hit) for item, (kind, hit, _) in zip(items, results, strict=True) if kind == "ok"]
-                # A song that keeps breaking while YouTube Music answers other lookups is the problem itself. When
-                # every lookup breaks, it's YouTube Music (or Tapedeck) and no song is blamed.
-                stubborn = [item for item in broken if fresh_ok > since[item["seq"]]]
+                broken_work = sum(1 for kind, _, _ in work_results if kind == "broken")
+                outage_work = sum(1 for kind, _, _ in work_results if kind == "outage")
+                # A song that keeps breaking while YouTube Music answers other lookups (or in a tail batch after YTM
+                # already proved healthy in this run) is the problem itself. When every lookup breaks, no song is blamed.
+                tail_broken_ok = fresh_ok > 0 and broken_work < BATCH
+                stubborn = [item for item in broken if fresh_ok > since[item["seq"]] or tail_broken_ok]
                 for item in stubborn:
-                    tries[item["seq"]] = tries.get(item["seq"], 0) + 1
-                    if tries[item["seq"]] >= ITEM_TRIES:
+                    seq = item["seq"]
+                    broken_tries[seq] = broken_tries.get(seq, 0) + 1
+                    if broken_tries[seq] >= ITEM_TRIES:
                         settled.append((item, None))
-                # Outage errors on one song while YouTube Music answers others (one video that always gives a 5xx):
-                # after OUTAGE_TRIES it is set aside as "unchecked", never a miss and never cached, so importing
-                # again retries it, and one song can't keep the whole import waiting or fail it.
-                stuck = [item for item in outage if fresh_ok > since[item["seq"]]]
+                # Outage errors on one song while YouTube Music answers others (or a lone failing tail item after YTM
+                # already answered earlier in this run): after OUTAGE_TRIES it is set aside as "unchecked", never a miss
+                # and never cached, so importing again retries it.
+                tail_outage_only = fresh_ok > 0 and outage_work == 1 and broken_work == 0
+                stuck = [item for item in outage if fresh_ok > since[item["seq"]] or tail_outage_only]
+                unproven_tail_outage = False
                 for item in stuck:
-                    tries[item["seq"]] = tries.get(item["seq"], 0) + 1
-                    if tries[item["seq"]] >= OUTAGE_TRIES:
+                    seq = item["seq"]
+                    outage_tries[seq] = outage_tries.get(seq, 0) + 1
+                    if outage_tries[seq] >= OUTAGE_TRIES:
                         settled.append(({**item, "unchecked": True}, None))
-                stubborn += stuck
+                    elif fresh_ok <= since[seq]:
+                        unproven_tail_outage = True
+                attributed = stubborn + stuck
                 if settled:
                     store.settle_items(iid, settled)
-                failed = sum(1 for kind, _, _ in results if kind != "ok") - len(stubborn)
-                stalled = 0 if settled or stubborn else stalled + 1
+                failed = sum(1 for kind, _, _ in results if kind != "ok") - len(attributed)
+                stalled = 0 if settled or attributed else stalled + 1
                 if stalled >= GIVE_UP_AFTER:
                     why = ("YouTube Music stopped answering." if any(kind == "outage" for kind, _, _ in results)
                            else "Tapedeck couldn't read YouTube Music's answers.")
                     store.finish_import(iid, "failed", f"{why} Import again to finish.")
                     return "failed"
-                # Pause when most of a batch failed (an outage or a rate limit), not for one stubborn song.
-                if failed and (not settled or failed * 3 >= len(items)):
+                # Pause when most of a batch failed (an outage or a rate limit), or on an unproven tail-item outage.
+                if (failed and (not settled or failed * 3 >= len(items))) or (unproven_tail_outage and not settled):
                     streak += 1
-                    sleep(BACKOFF[min(streak - 1, len(BACKOFF) - 1)])
+                    _pause(BACKOFF[min(streak - 1, len(BACKOFF) - 1)])
                 else:
                     streak = 0
         if stop and stop.is_set():
@@ -181,7 +255,15 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
     except Exception as e:
         logger.exception("import %s failed", iid)
         try:
-            open_store(account).finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")
+            _open().finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")
         except Exception:  # the database itself is the problem; the next start resumes the import
             logger.exception("couldn't mark import %s failed", iid)
         return "failed"
+    finally:
+        with opened_lock:
+            to_close = list(opened)
+        for s in to_close:
+            try:
+                s.close()
+            except Exception:
+                logger.exception("couldn't close store for import %s", iid)

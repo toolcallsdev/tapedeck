@@ -4,13 +4,22 @@
 
 use super::El;
 use super::detail::songs_and_time;
+use super::playlists::PlaylistsAt;
 use super::parts::{Act, Cols, Mark, empty, list_header, mix_button, page, page_head};
 use crate::app::{App, Load, Message, library_filter_id};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap, Pill};
-use iced::widget::{column, container, row, text_input};
-use iced::Padding;
+use iced::widget::{Space, column, container, row, text_input};
+use iced::{Length, Padding};
+use std::time::Instant;
 use tapedeck_core::DownloadItem;
+
+/// Content panel width from which the Library header has room for its subtitle (a 1280 window with the column).
+const SUBTITLE_MIN_W: f32 = 930.0;
+
+pub(crate) const fn empty_likes_hint(macos: bool) -> &'static str {
+    w::platform_str(macos, "Press ⌘L while a song plays.", "Press Ctrl+L while a song plays.")
+}
 
 const LIBRARY_COLS: Cols =
     Cols { num: false, state: Some(Mark::Owned), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Queue, Act::More] };
@@ -47,7 +56,9 @@ impl App {
         ]
             .spacing(th::S8)
             .align_y(iced::Center);
-        let head = page_head("Library", "Downloaded to Navidrome, newest first", tools.into());
+        // In a narrower panel the header has no room for the subtitle beside the tools; the button would wrap.
+        let sub = if self.panel_width() >= SUBTITLE_MIN_W { "Downloaded to Navidrome, newest first" } else { "" };
+        let head = page_head("Library", sub, tools.into());
         let body = match &self.library {
             Load::Ready(all) if all.is_empty() => empty(
                 icon::MUSIC_NOTES,
@@ -63,6 +74,14 @@ impl App {
             }),
             Load::Failed(e) => self.failure(e, Message::Go(crate::app::Route::Library)),
             _ => column![list_header(LIBRARY_COLS, None), self.skeleton_rows(th::SKEL_ROWS)].into(),
+        };
+        // The Now Playing column holds the playlists when it shows; without it they sit here.
+        let body = match self.playlists_at() {
+            PlaylistsAt::Library => match self.library_playlists() {
+                Some(strip) => column![strip, Space::new().height(th::S12), body].height(Length::Fill).into(),
+                None => body,
+            },
+            _ => body,
         };
         page(head, body)
     }
@@ -84,9 +103,9 @@ impl App {
         .spacing(th::S8)
         .align_y(iced::Center);
         let head = page_head("Likes", songs_and_time(rows), tools.into());
-        let now = self.now;
+        let now = self.now.max(Instant::now());
         let body = match &self.likes {
-            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", "Press ⌘L while a song plays.", Some(mix_button())),
+            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", empty_likes_hint(w::IS_MACOS), Some(mix_button())),
             Load::Ready(_) => self.vlist(list_header(LIKES_COLS, None), th::LIST_HEAD, rows.len(), th::ROW, |i| {
                 let t = &rows[i];
                 // An unliked row fades out over 120 ms before it leaves.

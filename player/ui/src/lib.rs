@@ -14,4 +14,4 @@ mod view;
 mod when;
 mod widgets;
 
-pub use app::{App, Bench, Message, Route, Session, SessionStore};
+pub use app::{App, Bench, DesktopAction, DesktopMenu, Message, Route, Session, SessionStore};

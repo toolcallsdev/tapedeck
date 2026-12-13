@@ -21,8 +21,9 @@ from difflib import SequenceMatcher
 
 from .models import Track
 
-CREDIT = (r"feat|ft|featuring|with|prod|produced by|remaster(?:ed)?|digitally remastered|bonus track|single version|"
-          r"album version|radio edit|edit|mono|stereo|official(?: audio| video| music video)?|audio|lyrics?|video|from|"
+CREDIT = (r"feat|ft|featuring|prod|produced by|remaster(?:ed)?|digitally remastered|bonus track|single version|"
+          r"album version|radio edit|edit|mono|stereo|official(?: audio| video| music video)?|audio|lyrics?|video|"
+          r'from\s+["\'“‘]|from\s+the\s+(?:original|motion picture|soundtrack|film|movie|series|show|musical|album|ep|ost)\b|'
           r"soundtrack(?: version)?|original motion picture|motion picture|deluxe(?: edition| version)?|"
           r"anniversary(?: edition)?|studio version|original version|visualizer|explicit")
 VARIANT = (r"vocals? only|voice only|vocals?|acapella|a cappella|acappella|no music|without music|with music|"
@@ -36,12 +37,24 @@ VARIANT_RE = re.compile(rf"\b(?:{VARIANT})\b", re.IGNORECASE)
 WHOLE_GROUP = re.compile(r"\s*(?:clean|clean version|explicit|hd|version)\s*", re.IGNORECASE)  # only as an entire bracket
 BRACKETED = re.compile(r"[\(\[]([^\)\]]*)[\)\]]")
 DASH = re.compile(r"\s+[-–—]\s+")
-SPLIT_ARTISTS = re.compile(r"\s*(?:,|&|\band\b|\bfeat\.?|\bft\.?)\s*", re.IGNORECASE)
+# Comma splits multi-artist strings ("A, B") without breaking single names like "Tyler, The Creator" or "Earth, Wind & Fire".
+SPLIT_ARTISTS = re.compile(r"\s*(?:,(?!\s+the\b)(?!\s+[^,]+&\s*)|\bfeat\.?|\bft\.?)\s*", re.IGNORECASE)
+# Full split used only for exact multi-artist set equality (e.g. "A & B" vs ["A", "B"] or "Drake, The Weeknd" vs ["The Weeknd", "Drake"]).
+SPLIT_ALL_ARTISTS = re.compile(r"\s*(?:,|&|\band\b|\bfeat\.?|\bft\.?)\s*", re.IGNORECASE)
+_WITH_CREDIT = re.compile(r"^\s*with\s+(.+?)\s*$", re.IGNORECASE)
+_VIDEO_WORDS = re.compile(
+    r"\s*[\(\[]\s*(official[^\)\]]*|(music |lyric |lyrics |hd |4k )?video|visuali[sz]er|lyrics?|audio|"
+    r"official audio|explicit video|mv|m/v)\s*[\)\]]|\s+[-|–]\s+(official|lyrics?|visuali[sz]er)\b.*$", re.IGNORECASE)
 LETTERS = str.maketrans({"ı": "i", "ی": "ي", "ى": "ي", "ے": "ي", "ک": "ك", "ة": "ه", "ہ": "ه", "ۀ": "ه",
                          "ـ": "", "ﷺ": "", "&": " and "})
 THRESHOLD = 0.8
 ARTIST_GATE = 0.7
 MAX_DRIFT = 10  # seconds
+
+
+def clean_title(title: str) -> str:
+    """"goosebumps (Official Video)" → "goosebumps". Only whole video tags go; "(Audio Bullys Remix)" stays."""
+    return _VIDEO_WORDS.sub("", title or "").strip() or (title or "")
 
 
 def _ignorable(part: str) -> bool:
@@ -108,6 +121,20 @@ def norm(s: str) -> str:
     return " ".join(s.split())
 
 
+def song_key(track: Track | dict) -> str:
+    """Canonical track identity preserving version markers (Vocals Only, With Music, Live, Acoustic, Remix...)."""
+    if isinstance(track, Track):
+        title, artists, album = track.title, track.artists, track.album
+    else:
+        title = track.get("title") or ""
+        artists = track.get("artists") or []
+        album = track.get("album")
+    lead = norm(artists[0]) if artists else ""
+    base = norm(clean_title(title))
+    vers = sorted(variants(title, album if isinstance(album, str) else None))
+    return f"{base}|{lead}|{'+'.join(vers)}" if vers else f"{base}|{lead}"
+
+
 def _key(name: str) -> str:
     name = re.sub(r"\s*-\s*topic$|vevo$", "", (name or "").strip(), flags=re.IGNORECASE)
     k = norm(name) or name.casefold()  # "!!!" stays "!!!"
@@ -118,18 +145,45 @@ def _names(artists: list[str]) -> list[str]:
     return [k for a in artists for k in (_key(x) for x in SPLIT_ARTISTS.split(a)) if k]
 
 
+def _all_names(artists: list[str]) -> list[str]:
+    return [k for a in artists for k in (_key(x) for x in SPLIT_ALL_ARTISTS.split(a)) if k]
+
+
+def _strip_credited_with(title: str, credited: set[str]) -> str:
+    """Strip '(with <Artist>)' brackets only when every named collaborator is in the track's credits."""
+    if not credited or not title:
+        return title
+
+    def repl(m):
+        wm = _WITH_CREDIT.match(m.group(1))
+        if not wm:
+            return m.group(0)
+        parts = _all_names([wm.group(1)])
+        return " " if parts and all(p in credited for p in parts) else m.group(0)
+
+    return BRACKETED.sub(repl, title)
+
+
 def _artist(want: Track, cand: Track) -> float:
+    w_intact = [_key(a) for a in want.artists if _key(a)]
+    c_intact = [_key(a) for a in cand.artists if _key(a)]
     w, c = _names(want.artists), _names(cand.artists)
-    if not w:
-        return 0.5  # nothing to compare against
-    if not c:
+    if not w or not c:
         return 0.0
+    if w_intact[0] in c_intact or "".join(w_intact).replace(" ", "") == "".join(c_intact).replace(" ", ""):
+        return 1.0
     if w[0] in c or "".join(w).replace(" ", "") == "".join(c).replace(" ", ""):
+        return 1.0
+    w_all, c_all = set(_all_names(want.artists)), set(_all_names(cand.artists))
+    if len(w_all) >= 2 and w_all == c_all:
         return 1.0
     return SequenceMatcher(None, " ".join(w), " ".join(c)).ratio() ** 2
 
 
-def _title(want: str, cand: str) -> float:
+def _title(want: str, cand: str, credited: set[str] | None = None) -> float:
+    if credited:
+        want = _strip_credited_with(want, credited)
+        cand = _strip_credited_with(cand, credited)
     w, c = norm(want), norm(cand)
     if not w or not c or re.findall(r"\d+", w) != re.findall(r"\d+", c):
         return 0.0
@@ -145,9 +199,10 @@ def _title(want: str, cand: str) -> float:
 def score(want: Track, cand: Track) -> float:
     if variants(want.title, want.album) != variants(cand.title, cand.album):
         return 0.0
-    title = _title(want.title, cand.title)
+    credited = set(_all_names(want.artists)) | set(_all_names(cand.artists))
+    title = _title(want.title, cand.title, credited)
     artist = _artist(want, cand)
-    if not title or (want.artists and artist < ARTIST_GATE):
+    if not title or artist < ARTIST_GATE:
         return 0.0
     if want.duration and cand.duration:
         drift = abs(want.duration - cand.duration)

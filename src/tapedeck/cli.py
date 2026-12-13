@@ -1,20 +1,29 @@
 """tapedeck: ad-free, account-free music from YouTube Music and Spotify's catalog, filed into Navidrome."""
+from __future__ import annotations
+
 import argparse
-import json
 import os
 import re
-import secrets
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import config, service, spotify, stream
-from .library import Log
-from .models import Track
-from .store import Store
-from .ytm import YTM
+from . import config
 
-VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+if TYPE_CHECKING:
+    from .models import Track
+
+YTM = None  # lazily imported by _make_ytm(); exposed for test monkeypatching
+
+VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 YTM_WATCH = re.compile(r"[?&]v=([A-Za-z0-9_-]{11})")
+
+
+def _make_ytm():
+    if YTM is not None:
+        return YTM()
+    from .ytm import YTM as _YTM
+    return _YTM()
 
 
 def _last_path():
@@ -22,10 +31,14 @@ def _last_path():
 
 
 def save_last(tracks: list[Track]) -> None:
+    import json
     _last_path().write_text(json.dumps([t.to_dict() for t in tracks]))
 
 
 def load_last() -> list[Track]:
+    import json
+
+    from .models import Track
     p = _last_path()
     return [Track.from_dict(d) for d in json.loads(p.read_text())] if p.exists() else []
 
@@ -50,7 +63,8 @@ def show(tracks: list[Track]) -> None:
             print(f"{i:>3}. {t.title} — {t.artist}  ({t.album or 'single'}, {fmt_dur(t.duration)})")
 
 
-def from_spotify(link: str, ytm: YTM) -> list[Track]:
+def from_spotify(link: str, ytm) -> list[Track]:
+    from . import spotify
     name, wanted, truncated = spotify.fetch(link)
     print(f"Spotify: {name} — {len(wanted)} track(s)", file=sys.stderr)
     if truncated:
@@ -66,8 +80,9 @@ def from_spotify(link: str, ytm: YTM) -> list[Track]:
     return found
 
 
-def resolve(refs: list[str], ytm: YTM) -> list[Track]:
+def resolve(refs: list[str], ytm) -> list[Track]:
     """Numbers (from the last search), YTM video ids/URLs, Spotify links, album results → playable tracks."""
+    from . import spotify
     last, out = None, []
     for ref in refs:
         if ref.isascii() and ref.isdigit():
@@ -87,7 +102,7 @@ def resolve(refs: list[str], ytm: YTM) -> list[Track]:
 
 
 def cmd_search(a) -> None:
-    ytm = YTM()
+    ytm = _make_ytm()
     if a.spotify:
         tracks = from_spotify(a.spotify, ytm)
     elif a.albums:
@@ -99,7 +114,8 @@ def cmd_search(a) -> None:
 
 
 def cmd_play(a) -> None:
-    ytm = YTM()
+    from . import stream
+    ytm = _make_ytm()
     for t in resolve(a.ref, ytm):
         url = stream.resolve(t.video_id)
         if a.url:
@@ -111,18 +127,34 @@ def cmd_play(a) -> None:
 
 
 def cmd_get(a) -> None:
-    ytm, log = YTM(), Log()
-    tracks = resolve(a.ref, ytm)
-    say = lambda m: print(m, file=sys.stderr if m.startswith(("✗", "navidrome")) else sys.stdout)
-    job, done, failed = service.run_job(tracks, log, ytm, say=say, actor=scope(), show_paths=scope() == "owner")
+    from . import service
+    deck = service.Deck(scope(), ytm=_make_ytm())
+    deck._allowed("download", "downloading")
+    tracks = resolve(a.ref, deck.ytm)
+    scanned = False
+
+    def say(m: str) -> None:
+        nonlocal scanned
+        if m.startswith("navidrome:"):
+            scanned = True
+        print(m, file=sys.stderr if m.startswith(("✗", "navidrome")) else sys.stdout)
+
+    job, done, failed = service.run_job(
+        tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner,
+    )
     if job:
-        log.update_job(job, status="failed" if failed and not done else "done", total=len(tracks), failed=len(failed))
+        deck.log.update_job(
+            job, status="failed" if failed and not done else "done", total=len(tracks), failed=len(failed),
+        )
+    if a.scan and not scanned:
+        service._scan(say)
     print(f"job {job or '-'}: {done} downloaded, {len(failed)} failed", file=sys.stderr)
     if failed:
         sys.exit(1)
 
 
 def cmd_status(a) -> None:
+    from . import service
     deck = service.Deck(scope())
     rows = deck.library(a.n)
     print(f"{deck.log.count() if deck.filter.owner else len(rows)} file(s) downloaded")
@@ -134,6 +166,8 @@ def cmd_status(a) -> None:
 def cmd_undo(a) -> None:
     if scope() != "owner":
         raise SystemExit("undo is owner-only")
+    from . import service
+    from .library import Log
     try:
         service.undo_job(a.job, Log(), say=print)
     except LookupError as e:
@@ -142,6 +176,7 @@ def cmd_undo(a) -> None:
 
 def cmd_check_stream(a) -> None:
     """Exit 0 if YouTube audio plays through this machine's network right now (used by the VPN auto-switch)."""
+    from . import service
     ok, detail = service.check_stream()
     print(f"{'ok' if ok else 'BLOCKED'}: {detail}")
     sys.exit(0 if ok else 1)
@@ -149,16 +184,33 @@ def cmd_check_stream(a) -> None:
 
 def cmd_serve(a) -> None:
     from .server import serve
-    print(f"tapedeck {a.host}:{a.port}", file=sys.stderr)
-    serve(a.host, a.port)
+    port = a.port if a.port is not None else config.port()
+    print(f"tapedeck {a.host}:{port}", file=sys.stderr)
+    serve(a.host, port)
 
 
 def _env_path() -> Path:
-    return Path.home() / ".config/tapedeck/env"
+    return config.env_path()
+
+
+def _write_env_atomic(path: Path, content: str) -> None:
+    import secrets
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def cmd_token(a) -> None:
     """--init writes two random tokens into the env file (never printed). --show prints one, for wiring an app."""
+    import secrets
     path = _env_path()
     if a.init:
         if scope() != "owner":
@@ -166,12 +218,13 @@ def cmd_token(a) -> None:
         text = path.read_text() if path.exists() else ""
         added = []
         for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
-            if not re.search(rf"^{name}=\S", text, re.MULTILINE):
+            if not re.search(rf"^(?:export\s+)?{name}=\S", text, re.MULTILINE):
                 text = text.rstrip("\n") + f"\n{name}={secrets.token_urlsafe(24)}\n"
                 added.append(name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.lstrip("\n"))
-        path.chmod(0o600)
+        if added or not path.exists():
+            _write_env_atomic(path, text.lstrip("\n"))
+        else:
+            os.chmod(path, 0o600)
         print(f"{', '.join(added) or 'tokens already set'} in {path}")
     elif a.show:
         if a.show == "owner" and scope() != "owner":
@@ -183,6 +236,7 @@ def cmd_token(a) -> None:
 
 
 def cmd_hide(a) -> None:
+    from . import service
     deck = service.Deck(scope())
     ref = " ".join(a.ref)
     if a.kind == "artist":
@@ -191,8 +245,19 @@ def cmd_hide(a) -> None:
         t = resolve([ref], deck.ytm)[0] if not service.VIDEO_ID.match(ref) else deck.ytm.song(ref)
         rule = deck.add_rule("song", t.video_id, label=f"{t.title} — {t.artist}")
     else:
-        t = load_last()[int(ref) - 1] if ref.isdigit() else None
+        if ref.isdigit():
+            if not ref.isascii():
+                raise SystemExit(f"No result #{ref}; use an ASCII result number or album id.")
+            last = load_last()
+            idx = int(ref)
+            if not 1 <= idx <= len(last):
+                raise SystemExit(f"No result #{ref}; run `tapedeck search` first.")
+            t = last[idx - 1]
+        else:
+            t = None
         album_id = t.album_id if t else ref
+        if not album_id:
+            raise SystemExit(f"Result #{ref} has no album id.")
         title = (t.album or t.title) if t else deck.ytm.album(album_id).get("title")
         from .privacy import key
         rule = deck.add_rule("album", album_id, ref=key(title), label=title)
@@ -200,12 +265,14 @@ def cmd_hide(a) -> None:
 
 
 def cmd_unhide(a) -> None:
+    from . import service
     if not service.Deck(scope()).remove_rule(a.id):
         raise SystemExit(f"no rule #{a.id}")
     print(f"rule #{a.id} removed")
 
 
 def cmd_private(a) -> None:
+    from . import service
     for r in service.Deck(scope()).rules():
         print(f"  #{r['id']}  {r['kind']:<6} {r['label'] or r['key']}")
 
@@ -225,6 +292,7 @@ def cmd_account(a) -> None:
     """People with their own feed. Each signs in with a username and password, like Sonarr/Radarr."""
     if scope() != "owner":
         raise SystemExit("accounts are owner-only")
+    from .store import Store
     store = Store()
     if a.action == "add":
         if not a.name:
@@ -284,7 +352,7 @@ def main(argv: list[str] | None = None) -> None:
 
     sv = sub.add_parser("serve", help="run the HTTP API, web UI and MCP endpoint")
     sv.add_argument("--host", default="0.0.0.0")
-    sv.add_argument("--port", type=int, default=int(os.environ.get("TAPEDECK_PORT", "4540")))
+    sv.add_argument("--port", type=int, default=None)
     sv.set_defaults(fn=cmd_serve)
 
     cs = sub.add_parser("check-stream", help="exit 0 if YouTube audio is reachable from this network")

@@ -10,19 +10,21 @@ use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
 use iced::{Background, Color, Length, Padding};
+use std::time::Instant;
 
 impl App {
     /// Opacity of the pane: 0 → 1 over 140 ms when it opens, → 0 over 100 ms when it closes.
-    fn pane_alpha(&self) -> Option<f32> {
+    pub(crate) fn pane_alpha(&self) -> Option<f32> {
         let p = &self.palette;
+        let now = self.now.max(Instant::now());
         if p.open {
             if self.now < p.opened {
                 return Some(1.0);
             }
-            Some(motion::out(motion::progress(p.opened, self.now, motion::PANE_OPEN)))
+            Some(motion::out(motion::progress(p.opened, now, motion::PANE_OPEN)))
         } else {
             let c = p.closed?;
-            let t = motion::progress(c, self.now.max(c), motion::PANE_CLOSE);
+            let t = motion::progress(c, now.max(c), motion::PANE_CLOSE);
             (t < 1.0).then(|| 1.0 - motion::out(t))
         }
     }

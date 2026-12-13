@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
-    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, Permission, Permissions, Playlist, PrivateRule, Queue, SearchAll,
-    PairLoginCode, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
+    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivateRule, Queue,
+    Repeat, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
 /// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
@@ -61,6 +61,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// The repeat mode the user last picked (Off the first time).
+    fn repeat(&self) -> Repeat {
+        Repeat::Off
+    }
+    fn save_repeat(&self, _: Repeat) {}
     /// The speaker the user picked last (`None`: the system default).
     fn output_device(&self) -> Option<String> {
         None
@@ -202,6 +207,8 @@ pub enum Message {
     ConnectBackrooms,
     PauseSharing,
     DisconnectBackrooms,
+    /// The answer to "share your Backrooms link with this server?" on the Profile page.
+    ShareWithServer(bool),
     LeaveFollow,
     // Session
     LoginField(LoginField, String),
@@ -214,6 +221,10 @@ pub enum Message {
     SignOut,
     /// Open or close the account menu (top-bar button).
     AccountMenu(bool),
+    /// Open or close the in-app desktop menu (Windows top-bar button).
+    DesktopMenu(bool),
+    /// An action chosen from the in-app desktop menu; `tapedeck-desktop` handles it.
+    DesktopAction(DesktopAction),
     /// The first-run tour: start at the first stop, go to the next one, or end (Skip / Done).
     TourStart,
     TourNext,
@@ -231,8 +242,8 @@ pub enum Message {
     AlbumLoaded(u64, Result<Album, String>),
     ArtistLoaded(u64, Result<Artist, String>),
     PlaylistLoaded(u64, Result<Playlist, String>),
-    LibraryLoaded(Result<Vec<Track>, String>),
-    LikesLoaded(Result<Vec<Track>, String>),
+    LibraryLoaded(u64, Result<Vec<Track>, String>),
+    LikesLoaded(u64, Result<Vec<Track>, String>),
     LyricsLoaded(String, Result<Option<Lyrics>, String>),
     /// The wait before asking once more for a song's untimed or missing lyrics is over.
     LyricsRetry(String),
@@ -270,6 +281,10 @@ pub enum Message {
     PickSpeaker(Option<String>),
     /// Start a sleep timer, or turn it off.
     SleepTimer(Option<Sleep>),
+    /// Open or close the sleep timer menu beside the repeat button.
+    SleepMenu(bool),
+    /// The repeat button: Off, then All, then One, then Off again. The choice is saved.
+    CycleRepeat,
     /// Copy the song's (album's, playlist's) link and title.
     CopyLink(Track),
     /// Save the volume if no change came after change number `.0`.
@@ -281,9 +296,9 @@ pub enum Message {
     DownloadMany(Vec<DownloadItem>, String),
     Downloaded(Result<tapedeck_core::Job, String>),
     Radio(String),
-    RadioLoaded(Result<Vec<Track>, String>),
+    RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
-    AutoplayLoaded(u64, Result<Vec<Track>, String>),
+    AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
     Tick(Instant),
     Frame(Instant),
     // Chrome
@@ -312,7 +327,7 @@ pub enum Message {
     Pasted(Option<String>),
     SpotifyLoaded(String, Result<SpotifyImport, String>),
     /// The song behind a pasted YouTube Music link.
-    LinkTrack(Result<Track, String>),
+    LinkTrack(u64, Result<Track, String>),
     Key(keyboard::Event, bool),
     ToastExpired(u64),
     /// The × on an error toast.
@@ -337,7 +352,7 @@ pub enum Message {
     /// The Library filter field changed.
     LibraryFilter(String),
     // History
-    HistoryLoaded(Result<Vec<HistoryEntry>, String>),
+    HistoryLoaded(u64, Result<Vec<HistoryEntry>, String>),
     /// Play history entry `.0`.
     PlayHistory(usize),
     /// Remove one history entry (`DELETE /api/history/{id}`).
@@ -350,8 +365,8 @@ pub enum Message {
     /// Reload the jobs (every 2 s while one is queued or running).
     JobsPoll(Instant),
     // Privacy
-    PermissionsLoaded(Result<Permissions, String>),
-    RulesLoaded(Result<Vec<PrivateRule>, String>),
+    PermissionsLoaded(u64, Result<Permissions, String>),
+    RulesLoaded(u64, Result<Vec<PrivateRule>, String>),
     /// Turn one agent permission on or off (`PUT /api/permissions` with that key only).
     SetPermission(Permission, bool),
     /// Which jobs an agent may undo: "off", "own" or "all".
@@ -376,7 +391,7 @@ pub enum Message {
     /// The onboarding (steps 3 to 6, and a replay from Profile).
     Onboard(crate::onboard::Msg),
     // Profile
-    ProfileLoaded(Result<tapedeck_core::Profile, String>),
+    ProfileLoaded(u64, Result<tapedeck_core::Profile, String>),
     /// Edit profile: `Some` starts or types the display name, `None` cancels.
     EditName(Option<String>),
     SaveName,
@@ -389,9 +404,9 @@ pub enum Message {
     PlaylistPoll(Instant),
     /// Make "New playlist" (with this song in it), then open it with its name selected.
     NewPlaylist(Option<Track>),
-    PlaylistCreated(Option<Track>, Result<NewPlaylist, String>),
-    /// Open the new playlist; `.1` is why its song could not be added.
-    OpenNewPlaylist(String, Option<String>),
+    PlaylistCreated(u64, Option<Track>, Result<NewPlaylist, String>),
+    /// Open the new playlist; `.2` is why its song could not be added.
+    OpenNewPlaylist(u64, String, Option<String>),
     RenameStart,
     RenameInput(String),
     RenameSubmit,
@@ -403,8 +418,8 @@ pub enum Message {
     ToggleMissed,
     /// Import a pasted link as a playlist; `.1` is a failed playlist the new one replaces (Retry).
     ImportLink(String, Option<String>),
-    /// The link, the failed playlist it replaces, and the answer.
-    Imported(String, Option<String>, Result<ImportStarted, String>),
+    /// The session, link, the failed playlist it replaces, and the answer.
+    Imported(u64, String, Option<String>, Result<ImportStarted, String>),
     /// Retry's old failed playlist is gone (or not): then the list reloads.
     OldDeleted(String, Result<(), String>),
     /// The sidebar's "Import from a link": the command pane with the clipboard in it.
@@ -476,8 +491,46 @@ pub(crate) fn mix_shelf(feed: &Feed) -> Option<(usize, usize)> {
     })
 }
 
+/// Action chosen from the in-app desktop menu (Windows); `tapedeck-desktop` handles each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAction {
+    CheckUpdates,
+    ShowLog,
+    RestartServer,
+    RemoveServer,
+    About,
+}
+
+/// In-app desktop menu button and popover state (enabled on Windows instead of a native Win32 menu bar).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopMenu {
+    pub local: bool,
+    pub lan: Option<String>,
+    pub open: bool,
+}
+
+impl DesktopMenu {
+    /// Subtitle under "Tapedeck" describing where phones on this Wi-Fi can reach the server.
+    pub fn lan_line(&self) -> String {
+        match (self.local, self.lan.as_deref()) {
+            (true, Some(addr)) => format!("Phones on this Wi-Fi: {addr}"),
+            (true, None) => "Phones on this Wi-Fi: not connected".to_owned(),
+            (false, _) => "Using your other server".to_owned(),
+        }
+    }
+}
+
 /// Said once, on the first song the app plays.
-pub(crate) const SHORTCUTS_TIP: &str = "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.";
+pub(crate) const fn shortcuts_tip(macos: bool) -> &'static str {
+    crate::widgets::platform_str(
+        macos,
+        "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.",
+        "Tip: Space plays or pauses, Ctrl+→ skips, Ctrl+K searches.",
+    )
+}
+
+/// Said once, on the first song the app plays.
+pub(crate) const SHORTCUTS_TIP: &str = shortcuts_tip(crate::widgets::IS_MACOS);
 
 /// What a failed song's row and toast say, from the audio error.
 pub(crate) fn play_error(e: &str) -> &'static str {
@@ -646,6 +699,8 @@ pub struct BackroomsProfile {
     pub paused: bool,
     pub pairing: bool,
     pub code: String,
+    /// The question a server that is not this computer's own waits on before it may keep the link.
+    pub asking: Option<String>,
 }
 
 #[derive(Clone)]
@@ -663,6 +718,8 @@ pub struct App {
     pub speaker_picker: bool,
     /// The speaker menu is open with these speakers.
     pub(crate) speakers: Option<Vec<String>>,
+    /// The sleep timer menu (the timer button in the player controls) is open.
+    pub(crate) sleep_menu: bool,
     /// A running sleep timer, and the share of the volume it plays at now.
     pub(crate) sleep: Option<Timer>,
     sleep_gain: f32,
@@ -755,6 +812,8 @@ pub struct App {
     pub(crate) offline: Option<Offline>,
     /// The account menu, open while `Some`: who is signed in.
     pub(crate) account: Option<Load<WhoAmI>>,
+    /// In-app desktop menu button + popover (enabled on Windows; `None` on macOS/web).
+    pub desktop_menu: Option<DesktopMenu>,
     /// Signed-in account and scope (`/api/whoami`), loaded once after sign-in.
     pub(crate) whoami: Option<WhoAmI>,
     /// Open row menu.
@@ -972,6 +1031,8 @@ impl App {
             .expect("default server address is valid");
         let signed_in = session.is_some();
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
+        let mut queue = Queue::default();
+        queue.set_repeat(store.repeat());
         let mut audio = audio;
         audio.set_volume(volume);
         if let Some(speaker) = store.output_device() {
@@ -985,13 +1046,14 @@ impl App {
             playback_intent: 0,
             speaker_picker: false,
             speakers: None,
+            sleep_menu: false,
             sleep: None,
             sleep_gain: 1.0,
             held_at_end: false,
             client,
             store,
             audio,
-            queue: Queue::default(),
+            queue,
             route: if signed_in { Route::Discover } else { Route::Login },
             history: Vec::new(),
             forward: Vec::new(),
@@ -1058,6 +1120,7 @@ impl App {
                 import: None,
             },
             account: None,
+            desktop_menu: None,
             whoami: None,
             menu: None,
             playing_from: None,
@@ -1229,10 +1292,26 @@ impl App {
         th::HERO_BLOCK + self.playlist_notes().iter().map(|n| n.height()).sum::<f32>()
     }
 
-    /// Most the sidebar's Playlists section may take: half the column under the player (at least two rows).
+    /// Most the sidebar's Playlists section may take: what Up next's queued songs leave of the column under the
+    /// player, at least half of it, and never less than the label line, one playlist and the pinned New playlist
+    /// and Import rows.
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
-        (free / 2.0).max(th::SIDE_HEAD + 2.0 * th::SIDE_ROW + th::S8 + th::S12)
+        // Up next keeps its label line and a row for each queued song; the playlists may use the rest, and never
+        // less than half. With nothing queued, Up next is only its label, so the playlists get that room.
+        let start = self.queue.current_index().map_or(0, |i| i + 1);
+        let queued = self.queue.tracks().len().saturating_sub(start).min(th::COLUMN_UPNEXT_ROWS);
+        let upnext = th::S14 + th::KEYCAP_SIZE + th::S6 + queued as f32 * th::ROW;
+        (free / 2.0).max(free - upnext).max(th::SIDE_HEAD + 3.0 * th::SIDE_ROW + th::S8 + th::S12)
+    }
+
+    /// Most the scrolling list of playlists may take inside that box: what is left after the label line, the two
+    /// pinned rows and the padding, and never less than one row. Without this cap the list (which shrinks to its
+    /// content) took all the height and pushed New playlist and Import out of the box.
+    pub(crate) fn column_scroll_max(&self) -> f32 {
+        let room = self.column_lists_max() - th::SIDE_HEAD - 2.0 * th::SIDE_ROW - th::S8 - th::S12;
+        // Whole rows only: a playlist cut through its name looks broken (1440x900 showed one and a half).
+        ((room / th::SIDE_ROW).floor() * th::SIDE_ROW).max(th::SIDE_ROW)
     }
 
     /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
@@ -1354,6 +1433,9 @@ impl App {
             self.position = seconds;
             self.audio.seek(seconds);
         }
+        if paused {
+            self.queue.on_pause();
+        }
         if self.audio.is_playing() == paused {
             if paused { self.audio.pause(); } else { self.audio.play(); }
         }
@@ -1457,15 +1539,15 @@ impl App {
             Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
             Route::Library => {
                 let c = self.client.clone();
-                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let c = self.client.clone();
-                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
             Route::History => {
                 let c = self.client.clone();
-                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
             Route::Activity => self.load_jobs(),
             Route::System => Task::batch([self.load_status(), self.load_jobs()]),
@@ -1473,13 +1555,13 @@ impl App {
                 let c = self.client.clone();
                 let c2 = c.clone();
                 Task::batch([
-                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
-                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                    Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                 ])
             }
             Route::Profile => {
                 let c = self.client.clone();
-                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
             }
             Route::Import => self.load_import(),
             Route::Login | Route::Search | Route::Queue | Route::NowPlaying => Task::none(),
@@ -1594,6 +1676,7 @@ impl App {
             tabs + th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil()
         });
         let search = if compact_search { th::SEARCH_H } else { th::SEARCH_W };
+        let desktop = if self.desktop_menu.is_some() { th::SEARCH_H + th::S4 } else { 0.0 };
         2.0 * th::S14
             + 2.0 * th::ICON_BUTTON
             + th::S6
@@ -1603,6 +1686,7 @@ impl App {
             + search
             + th::S8
             + th::SEARCH_H
+            + desktop
             + 13.0 * th::S4
     }
 
@@ -1728,10 +1812,11 @@ impl App {
                     tasks.push(Task::perform(async move { c.prefetch(&ids).await.ok() }, |_| Message::Ignore));
                 }
                 Effect::FetchAutoplay { after, exclude, generation } => {
+                    let session = self.session_gen;
                     let c = self.client.clone();
                     tasks.push(Task::perform(
                         async move { c.autoplay(&after, &exclude, 10).await.map_err(err) },
-                        move |r| Message::AutoplayLoaded(generation, r),
+                        move |r| Message::AutoplayLoaded(session, generation, r),
                     ));
                 }
                 Effect::Pause => self.audio.pause(),
@@ -1805,6 +1890,12 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        if let Some(m) = &mut self.desktop_menu {
+            m.open = false;
+        }
+        // The sleep and speaker menus close with the page they were opened on.
+        self.sleep_menu = false;
+        self.speakers = None;
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
         self.list_view.0 = 0.0;
@@ -1860,17 +1951,19 @@ impl App {
                 self.load_my_playlist(id)
             }
             Route::Library => {
+                let session = self.session_gen;
                 if !matches!(self.library, Load::Ready(_)) {
                     self.library = Load::Loading;
                 }
-                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
+                let session = self.session_gen;
                 self.unliked.clear();
                 if !matches!(self.likes, Load::Ready(_)) {
                     self.likes = Load::Loading;
                 }
-                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
             Route::NowPlaying => self.load_lyrics(),
             // Opening the login page checks the address in the form at once.
@@ -1883,6 +1976,7 @@ impl App {
                 Task::batch([self.load_status(), self.load_jobs()])
             }
             Route::Privacy => {
+                let session = self.session_gen;
                 if !matches!(self.permissions, Load::Ready(_)) {
                     self.permissions = Load::Loading;
                 }
@@ -1891,8 +1985,8 @@ impl App {
                 }
                 let c2 = c.clone();
                 Task::batch([
-                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
-                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                    Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                 ])
             }
             Route::Activity => {
@@ -1911,23 +2005,25 @@ impl App {
                 self.load_import()
             }
             Route::History => {
+                let session = self.session_gen;
                 self.history_focus = None;
                 self.history_confirm = false;
                 if !matches!(self.history_list, Load::Ready(_)) {
                     self.history_list = Load::Loading;
                 }
-                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
             Route::Queue => {
                 let t: Vec<Track> = self.queue.tracks().to_vec();
                 self.want_covers(t.iter(), PX_SMALL, true)
             }
             Route::Profile => {
+                let session = self.session_gen;
                 self.name_edit = None;
                 if !matches!(self.profile, Load::Ready(_)) {
                     self.profile = Load::Loading;
                 }
-                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
             }
             _ => Task::none(),
         };
@@ -1938,6 +2034,16 @@ impl App {
         if self.palette.open {
             self.palette.open = false;
             self.palette.closed = Some(Instant::now());
+        } else {
+            self.palette.closed = None;
+        }
+    }
+
+    fn expire_palette_close(&mut self) {
+        if let Some(c) = self.palette.closed
+            && self.now.saturating_duration_since(c) >= motion::PANE_CLOSE
+        {
+            self.palette.closed = None;
         }
     }
 
@@ -1945,6 +2051,9 @@ impl App {
         self.take_control();
         if self.offline.is_some() {
             return Task::none();
+        }
+        if let Some(m) = &mut self.desktop_menu {
+            m.open = false;
         }
         let p = &mut self.palette;
         if !p.open {
@@ -2014,8 +2123,9 @@ impl App {
             Action::PlayLink => match self.palette.link.clone() {
                 Some(YtLink::Song(id)) => {
                     self.close_palette();
+                    let session = self.session_gen;
                     let c = self.client.clone();
-                    Task::perform(async move { c.track(&id).await.map_err(err) }, Message::LinkTrack)
+                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(session, r))
                 }
                 _ => Task::none(),
             },
@@ -2134,7 +2244,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::LeaveFollow | Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms => Task::none(),
+            Message::LeaveFollow
+            | Message::ConnectBackrooms
+            | Message::PauseSharing
+            | Message::DisconnectBackrooms
+            | Message::ShareWithServer(_) => Task::none(),
             Message::LoginField(f, v) => {
                 match f {
                     LoginField::Base => {
@@ -2170,7 +2284,9 @@ impl App {
                 Task::none()
             }
             Message::LoginSubmit => {
-                let (base, user, pass) = (self.login.0.trim().to_owned(), self.login.1.clone(), self.login.2.clone());
+                // Saved with its scheme: Backrooms and the session file build URLs from this string.
+                let (base, user, pass) =
+                    (tapedeck_core::with_scheme(&self.login.0), self.login.1.clone(), self.login.2.clone());
                 self.login.3 = None;
                 Task::perform(
                     async move {
@@ -2188,6 +2304,7 @@ impl App {
             Message::LoginDone(Ok(s)) => {
                 self.session_gen += 1;
                 self.store.save(&s);
+                self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
                 self.route = Route::Discover;
@@ -2208,6 +2325,7 @@ impl App {
                 self.lan = None;
                 self.import_session += 1;
                 self.session_gen += 1;
+                self.search_seq += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();
@@ -2221,9 +2339,16 @@ impl App {
                 self.sleep_gain = 1.0;
                 self.held_at_end = false;
                 self.speakers = None;
+                self.sleep_menu = false;
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
+                // The repeat choice is the person's, not the account's: it stays.
+                let repeat = self.queue.repeat();
                 self.queue = Queue::default();
+                self.queue.set_repeat(repeat);
                 self.position = 0.0;
                 self.history.clear();
                 self.forward.clear();
@@ -2264,6 +2389,7 @@ impl App {
                 self.strip_page.clear();
                 self.covers = Covers::default();
                 self.palette.open = false;
+                self.palette.closed = None;
                 self.palette.spotify = None;
                 self.palette.import = None;
                 self.my_playlists = Load::Idle;
@@ -2364,12 +2490,14 @@ impl App {
                     }
                 }
             }
-            Message::LinkTrack(r) => match r {
+            Message::LinkTrack(session, _) if session != self.session_gen => Task::none(),
+            Message::LinkTrack(_, r) => match r {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
             Message::Onboard(m) => self.onboard(m),
-            Message::ProfileLoaded(Ok(p)) => {
+            Message::ProfileLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::ProfileLoaded(_, Ok(p)) => {
                 let covers: Vec<Track> = p
                     .top_artists
                     .iter()
@@ -2380,7 +2508,11 @@ impl App {
                 self.profile = Load::Ready(p);
                 Task::batch([self.want_covers(covers.iter(), PX_SHELF, true), self.want_covers(rows.iter(), PX_SMALL, true)])
             }
-            Message::ProfileLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.profile = Load::Failed(e)),
+            Message::ProfileLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                if !matches!(a.profile, Load::Ready(_)) {
+                    a.profile = Load::Failed(e);
+                }
+            }),
             Message::EditName(v) => {
                 let starting = self.name_edit.is_none() && v.is_some();
                 self.name_edit = v;
@@ -2423,9 +2555,31 @@ impl App {
                     self.account = None;
                     return Task::none();
                 }
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 self.account = Some(Load::Loading);
                 let c = self.client.clone();
                 Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+            }
+            Message::DesktopMenu(open) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = open;
+                    if open {
+                        self.account = None;
+                        self.menu = None;
+                        self.speakers = None;
+                        self.sleep_menu = false;
+                        self.close_palette();
+                    }
+                }
+                Task::none()
+            }
+            Message::DesktopAction(_) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
+                Task::none()
             }
             Message::WhoAmILoaded(r) => {
                 if let Ok(w) = &r {
@@ -2457,7 +2611,11 @@ impl App {
                     self.album = Load::Ready(a);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.album = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.album, Load::Ready(_)) {
+                        a.album = Load::Failed(e);
+                    }
+                }),
             },
             Message::ArtistLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::ArtistLoaded(_, r) => match r {
@@ -2480,7 +2638,11 @@ impl App {
                     self.strip_page.retain(|k, _| !k.starts_with("artist-"));
                     Task::batch([photo, self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelves.iter(), PX_SHELF, true)])
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.artist = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.artist, Load::Ready(_)) {
+                        a.artist = Load::Failed(e);
+                    }
+                }),
             },
             Message::PlaylistLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::PlaylistLoaded(_, r) => match r {
@@ -2497,9 +2659,14 @@ impl App {
                     self.playlist = Load::Ready(p);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.playlist = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.playlist, Load::Ready(_)) {
+                        a.playlist = Load::Failed(e);
+                    }
+                }),
             },
-            Message::LibraryLoaded(r) => match r {
+            Message::LibraryLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::LibraryLoaded(_, r) => match r {
                 Ok(l) => {
                     self.library_shown = filter_rows(&l, &self.library_filter);
                     let shown: Vec<Track> = self.library_shown.iter().take(40).cloned().collect();
@@ -2507,15 +2674,24 @@ impl App {
                     self.library = Load::Ready(l);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.library = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.library, Load::Ready(_)) {
+                        a.library = Load::Failed(e);
+                    }
+                }),
             },
-            Message::LikesLoaded(r) => match r {
+            Message::LikesLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::LikesLoaded(_, r) => match r {
                 Ok(l) => {
                     let t = self.want_covers(l.iter().take(40), PX_SMALL, true);
                     self.likes = Load::Ready(l);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.likes = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.likes, Load::Ready(_)) {
+                        a.likes = Load::Failed(e);
+                    }
+                }),
             },
             Message::LyricsLoaded(id, r) => {
                 // An answer for a song whose lyrics are no longer shown is dropped.
@@ -2648,6 +2824,7 @@ impl App {
             Message::TogglePlay => {
                 if self.audio.is_playing() {
                     self.audio.pause();
+                    self.queue.on_pause();
                 } else if self.queue.current().is_some() {
                     self.audio.play();
                 }
@@ -2670,6 +2847,7 @@ impl App {
                 None => Task::none(),
             },
             Message::SpeakerMenu(open) => {
+                self.sleep_menu = false;
                 self.speakers = open.then(|| self.audio.output_devices());
                 Task::none()
             }
@@ -2682,8 +2860,23 @@ impl App {
                     None => "Playing on the Mac's current speaker".into(),
                 })
             }
+            Message::SleepMenu(open) => {
+                self.sleep_menu = open;
+                self.speakers = None;
+                Task::none()
+            }
+            Message::CycleRepeat => {
+                let mode = self.queue.repeat().cycle();
+                self.queue.set_repeat(mode);
+                self.store.save_repeat(mode);
+                Task::none()
+            }
             Message::SleepTimer(choice) => {
                 self.speakers = None;
+                self.sleep_menu = false;
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 // The timer runs on the playback tick, which only runs while something is queued.
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
@@ -2764,14 +2957,30 @@ impl App {
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.jobs = Load::Failed(e)),
             },
             Message::JobsPoll(_) => self.load_jobs(),
-            Message::PermissionsLoaded(r) => {
-                self.permissions = r.map_or_else(Load::Failed, Load::Ready);
-                Task::none()
-            }
-            Message::RulesLoaded(r) => {
-                self.rules = r.map_or_else(Load::Failed, Load::Ready);
-                Task::none()
-            }
+            Message::PermissionsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::PermissionsLoaded(_, r) => match r {
+                Ok(p) => {
+                    self.permissions = Load::Ready(p);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.permissions, Load::Ready(_)) {
+                        a.permissions = Load::Failed(e);
+                    }
+                }),
+            },
+            Message::RulesLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RulesLoaded(_, r) => match r {
+                Ok(list) => {
+                    self.rules = Load::Ready(list);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.rules, Load::Ready(_)) {
+                        a.rules = Load::Failed(e);
+                    }
+                }),
+            },
             Message::SetPermission(p, on) => {
                 let Load::Ready(perms) = &mut self.permissions else { return Task::none() };
                 set_permission(perms, p, on);
@@ -2914,10 +3123,12 @@ impl App {
                 if self.route != Route::Privacy {
                     return Task::none();
                 }
+                let session = self.session_gen;
                 let c = self.client.clone();
-                Task::perform(async move { c.private_rules().await.map_err(err) }, Message::RulesLoaded)
+                Task::perform(async move { c.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r))
             }
-            Message::HistoryLoaded(r) => match r {
+            Message::HistoryLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::HistoryLoaded(_, r) => match r {
                 Ok(list) => {
                     let covers: Vec<String> = list.iter().filter_map(|e| e.cover.clone()).collect();
                     self.history_list = Load::Ready(list);
@@ -2925,7 +3136,11 @@ impl App {
                     self.covers.want(covers.into_iter().map(|c| (c, PX_SMALL)), true);
                     self.pump_covers()
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.history_list = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.history_list, Load::Ready(_)) {
+                        a.history_list = Load::Failed(e);
+                    }
+                }),
             },
             Message::PlayHistory(k) => match self.history_list.ready().and_then(|l| l.get(k)) {
                 Some(e) => {
@@ -2989,10 +3204,12 @@ impl App {
                 Err(e) => self.toast(format!("Download failed: {e}")),
             },
             Message::Radio(v) => {
+                let session = self.session_gen;
                 let c = self.client.clone();
-                Task::perform(async move { c.radio(&v).await.map_err(err) }, Message::RadioLoaded)
+                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(session, r))
             }
-            Message::RadioLoaded(r) => match r {
+            Message::RadioLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RadioLoaded(_, r) => match r {
                 Ok(list) if !list.is_empty() => {
                     let fx = self.queue.play_list(&list, 0, self.position);
                     self.run(fx)
@@ -3017,7 +3234,8 @@ impl App {
                     ),
                 ])
             }
-            Message::AutoplayLoaded(g, r) => {
+            Message::AutoplayLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::AutoplayLoaded(_, g, r) => {
                 let fx = match r {
                     Ok(more) => {
                         let t = self.want_covers(more.iter(), PX_SMALL, false);
@@ -3030,6 +3248,7 @@ impl App {
             }
             Message::Tick(now) => {
                 self.now = now;
+                self.expire_palette_close();
                 self.tick()
             }
             Message::Frame(now) => self.frame(now),
@@ -3345,27 +3564,30 @@ impl App {
             }
             Message::NewPlaylist(track) => {
                 self.menu = None;
+                let session = self.session_gen;
                 let c = self.client.clone();
                 let t2 = track.clone();
                 Task::perform(async move { c.create_playlist(NEW_PLAYLIST).await.map_err(err) }, move |r| {
-                    Message::PlaylistCreated(t2.clone(), r)
+                    Message::PlaylistCreated(session, t2.clone(), r)
                 })
             }
-            Message::PlaylistCreated(track, r) => match r {
+            Message::PlaylistCreated(session, _, _) if session != self.session_gen => Task::none(),
+            Message::PlaylistCreated(session, track, r) => match r {
                 Ok(p) => match track {
                     // The song goes in first, so the page opens with it.
                     Some(t) => {
                         let c = self.client.clone();
                         let id = p.id.clone();
                         Task::perform(async move { c.add_to_playlist(&p.id, &t).await.map(|_| ()).map_err(err) }, move |r| {
-                            Message::OpenNewPlaylist(id.clone(), r.err())
+                            Message::OpenNewPlaylist(session, id.clone(), r.err())
                         })
                     }
-                    None => self.update(Message::OpenNewPlaylist(p.id, None)),
+                    None => self.update(Message::OpenNewPlaylist(session, p.id, None)),
                 },
                 Err(e) => self.toast(format!("Couldn't make a playlist: {e}")),
             },
-            Message::OpenNewPlaylist(id, add_failed) => {
+            Message::OpenNewPlaylist(session, _, _) if session != self.session_gen => Task::none(),
+            Message::OpenNewPlaylist(_, id, add_failed) => {
                 let t = self.go(Route::MyPlaylist(id));
                 self.pl_edit = Some(NEW_PLAYLIST.to_owned());
                 self.pl_focus = true;
@@ -3450,17 +3672,19 @@ impl App {
                 }
                 self.pl_busy.insert(link.clone());
                 self.pl_busy.extend(replaces.clone());
+                let session = self.session_gen;
                 let c = self.client.clone();
                 let t = self.toast("Reading the link…".into());
                 let l2 = link.clone();
                 Task::batch([
                     t,
                     Task::perform(async move { c.import_playlist(&l2).await.map_err(err) }, move |r| {
-                        Message::Imported(link.clone(), replaces.clone(), r)
+                        Message::Imported(session, link.clone(), replaces.clone(), r)
                     }),
                 ])
             }
-            Message::Imported(link, replaces, r) => {
+            Message::Imported(session, _, _, _) if session != self.session_gen => Task::none(),
+            Message::Imported(_, link, replaces, r) => {
                 self.pl_busy.remove(&link);
                 match r {
                     Ok(s) => {
@@ -3799,6 +4023,7 @@ impl App {
             self.sleep = None;
             self.sleep_gain = 1.0;
             self.audio.pause();
+            self.queue.on_pause();
             self.audio.set_volume(self.volume);
             self.held_at_end |= finished;
             return self.run(fx);
@@ -3839,6 +4064,7 @@ impl App {
     /// One display frame while something animates (or the scroll benchmark runs).
     fn frame(&mut self, now: Instant) -> Task<Message> {
         self.now = now;
+        self.expire_palette_close();
         if let Some(p) = &mut self.pane_perf {
             match p.frame {
                 None => p.frame = Some(now),
@@ -3886,7 +4112,7 @@ impl App {
 
     /// Something is moving: tint, pane, toast, track change, lyric line.
     fn animating(&self) -> bool {
-        let now = Instant::now();
+        let now = self.now;
         let within = |start: Instant, d: Duration| now.saturating_duration_since(start) < d;
         within(self.tint.start, motion::TINT)
             || (self.palette.open && within(self.palette.opened, motion::PANE_OPEN))
@@ -3927,6 +4153,9 @@ impl App {
         }
         if self.palette.open {
             return self.palette_key(key, m, captured);
+        }
+        if key == K::Named(Named::Escape) && self.palette.closed.is_some() {
+            self.palette.closed = None;
         }
         // Esc in the playlist name field (the field takes the key) leaves the old name.
         if self.pl_edit.is_some() && key == K::Named(Named::Escape) {
@@ -3993,15 +4222,26 @@ impl App {
             K::Named(Named::ArrowDown) if cmd => self.update(Message::Volume(self.volume - 0.05)),
             K::Named(Named::ArrowRight) if cmd => self.update(Message::Next),
             K::Named(Named::ArrowLeft) if cmd => self.update(Message::Prev),
-            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
+            K::Named(Named::Escape) if self.desktop_menu.as_ref().is_some_and(|m| m.open) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
+                Task::none()
+            }
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
+                Task::none()
+            }
+            K::Named(Named::Escape) if self.sleep_menu => {
+                self.sleep_menu = false;
                 Task::none()
             }
             K::Named(Named::Escape) if self.speakers.is_some() => {
                 self.speakers = None;
                 Task::none()
             }
+            // An open menu closes first; only then does Escape leave the full-screen player.
+            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) => {
                 self.focus = None;
                 self.queue_focus = None;
@@ -4412,6 +4652,7 @@ async fn sleep(d: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::playlists::PlaylistsAt;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -4489,6 +4730,9 @@ mod tests {
         saved: Rc<RefCell<Vec<f32>>>,
         speaker: Rc<RefCell<Option<String>>>,
         tip_shown: Rc<RefCell<bool>>,
+        /// The repeat mode saved before this run, and every mode saved during it.
+        repeat: Repeat,
+        repeat_saved: Rc<RefCell<Vec<Repeat>>>,
     }
 
     impl SessionStore for Store {
@@ -4503,6 +4747,12 @@ mod tests {
         }
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
+        }
+        fn repeat(&self) -> Repeat {
+            self.repeat
+        }
+        fn save_repeat(&self, r: Repeat) {
+            self.repeat_saved.borrow_mut().push(r);
         }
         fn output_device(&self) -> Option<String> {
             self.speaker.borrow().clone()
@@ -4721,7 +4971,7 @@ mod tests {
         // Autoplay's answer (to the prefetch made when the song started) lands while asleep: it must only
         // queue its songs, not start one.
         let g = app.queue.generation();
-        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
         assert_eq!(calls.borrow().loads, loads, "a song started while asleep");
         assert!(calls.borrow().paused);
         // Play goes on to the next song.
@@ -4729,6 +4979,110 @@ mod tests {
         let _ = app.update(Message::TogglePlay);
         assert_eq!(calls.borrow().loads, loads + 1);
         assert!(!calls.borrow().paused);
+    }
+
+    /// A Library, Likes, History or Profile answer asked for before Sign Out lands after it: it belongs to the
+    /// account that left and must not show (or be cached) for whoever signs in next.
+    #[test]
+    fn answers_from_before_sign_out_are_dropped() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("old1", "c")])));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![song("old2", "c")])));
+        let _ = app.update(Message::HistoryLoaded(0, Ok(Vec::new())));
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
+        assert!(matches!(app.library, Load::Idle), "the last account's library");
+        assert!(matches!(app.likes, Load::Idle), "the last account's likes");
+        assert!(matches!(app.history_list, Load::Idle), "the last account's history");
+        assert!(matches!(app.profile, Load::Idle), "the last account's profile");
+    }
+
+    /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.
+    /// Signing out must leave that address in the login form, not the address the app opened with.
+    #[test]
+    fn sign_out_keeps_the_address_the_session_used() {
+        let (mut app, _) = test_app();
+        let s = Session { base: "http://127.0.0.1:4541".into(), token: "owner".into() };
+        let _ = app.update(Message::LoginDone(Ok(s)));
+        let _ = app.update(Message::SignOut);
+        assert_eq!(app.login.0, "http://127.0.0.1:4541");
+        assert_eq!(app.client.url("api/health", &[]).port(), Some(4541));
+    }
+
+    /// Next on the last song asks Autoplay and plays its first pick when it lands. Pause before then wins.
+    #[test]
+    fn pause_while_autoplay_is_fetching_keeps_the_pick_from_starting() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Next);
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert!(calls.borrow().paused);
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
+        assert_eq!(calls.borrow().loads, loads, "a song started after Pause");
+        assert!(calls.borrow().paused);
+        assert_eq!(app.queue.tracks().len(), 2, "the pick is still queued");
+    }
+
+    #[test]
+    fn handoff_pause_cancels_pending_autoplay_play() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Next);
+        let loads = calls.borrow().loads;
+        let _ = app.handoff(None, None, true);
+        assert!(calls.borrow().paused);
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
+        assert_eq!(calls.borrow().loads, loads, "handoff pause must stop Autoplay pick from starting");
+        assert!(calls.borrow().paused);
+    }
+
+    #[test]
+    fn privacy_keeps_ready_state_on_transient_error_and_drops_stale_session() {
+        let (mut app, _) = test_app();
+        let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
+        let rule = PrivateRule { id: 1, kind: "song".into(), key: "k1".into(), r#ref: None, label: Some("secret".into()), created: None };
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms.clone())));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule.clone()])));
+        let _ = app.update(Message::PermissionsLoaded(0, Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::RulesLoaded(0, Err("502 Bad Gateway".into())));
+        assert!(matches!(app.permissions, Load::Ready(_)), "a failed refresh must not blank permissions");
+        assert!(matches!(app.rules, Load::Ready(_)), "a failed refresh must not blank privacy rules");
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms)));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule])));
+        assert!(matches!(app.permissions, Load::Idle), "old account's permissions must be dropped");
+        assert!(matches!(app.rules, Load::Idle), "old account's privacy rules must be dropped");
+    }
+
+    #[test]
+    fn sign_out_invalidates_search_radio_links_playlists_and_autoplay() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("tame".into()));
+        let search_seq = app.search_seq;
+        let _ = app.update(Message::PlayList(vec![song("a1", "c")], 0));
+        let old_gen = app.queue.generation();
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::SearchDone(search_seq, Ok(SearchAll { songs: vec![song("s1", "c")], ..Default::default() })));
+        assert!(matches!(app.search, Load::Idle), "search from before SignOut must be dropped");
+        let _ = app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c")])));
+        assert!(app.queue.current().is_none(), "radio from before SignOut must not start playing");
+        let _ = app.update(Message::LinkTrack(0, Ok(song("l1", "c"))));
+        assert!(app.queue.current().is_none(), "link track from before SignOut must not start playing");
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
+        assert_eq!(app.route, Route::Login, "new playlist from before SignOut must not leave Login");
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 5, false))));
+        assert_eq!(app.route, Route::Login, "import from before SignOut must not leave Login");
+        assert!(app.imports.is_empty(), "import from before SignOut must not stay cached");
+        // Another account signs in and plays a song: Queue::default() restarted generation at 0 -> 1.
+        let s = Session { base: "http://127.0.0.1:4540".into(), token: "acct-b".into() };
+        let _ = app.update(Message::LoginDone(Ok(s)));
+        let _ = app.update(Message::PlayList(vec![song("b1", "c")], 0));
+        assert_eq!(app.queue.generation(), old_gen, "queue generation collided across sessions");
+        let _ = app.update(Message::AutoplayLoaded(0, old_gen, Ok(vec![song("a_pick", "c")])));
+        assert_eq!(app.queue.tracks().len(), 1, "previous session's Autoplay pick must not enter the new queue");
     }
 
     /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
@@ -4760,6 +5114,220 @@ mod tests {
         assert!(app.sleep.is_some());
         let _ = app.update(Message::SignOut);
         assert!(app.sleep.is_none() && app.speakers.is_none());
+    }
+
+    #[test]
+    fn the_repeat_button_cycles_and_the_choice_is_saved_and_restored() {
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let (mut app, _) = test_app_with(Store { repeat_saved: saved.clone(), ..Default::default() });
+        assert_eq!(app.queue.repeat(), Repeat::Off, "the first launch repeats nothing");
+        for want in [Repeat::All, Repeat::One, Repeat::Off] {
+            let _ = app.update(Message::CycleRepeat);
+            assert_eq!(app.queue.repeat(), want);
+        }
+        assert_eq!(*saved.borrow(), [Repeat::All, Repeat::One, Repeat::Off]);
+        // The next launch starts where the last one ended; signing out does not forget it.
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        assert_eq!(app.queue.repeat(), Repeat::One);
+        let _ = app.update(Message::SignOut);
+        assert_eq!(app.queue.repeat(), Repeat::One);
+    }
+
+    #[test]
+    fn the_three_repeat_modes_look_different() {
+        let looks = [Repeat::Off, Repeat::All, Repeat::One].map(crate::view::repeat_look);
+        assert_ne!(looks[0], looks[1], "off and all differ");
+        assert_ne!(looks[1], looks[2], "all and one differ");
+        assert_ne!(looks[0], looks[2], "off and one differ");
+    }
+
+    #[test]
+    fn a_song_that_ends_repeats_the_song_or_the_queue_as_asked() {
+        let ended = |app: &mut App, calls: &Rc<RefCell<Calls>>| {
+            calls.borrow_mut().finished = true;
+            let _ = app.update(Message::Tick(Instant::now()));
+            calls.borrow_mut().finished = false;
+        };
+        let songs = || vec![song("v1", "c"), song("v2", "c"), song("v3", "c")];
+        // Off: the next song plays.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(songs(), 1));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(2), loads + 1));
+        // One: the same song loads again.
+        let (mut app, calls) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        let _ = app.update(Message::PlayList(songs(), 1));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(1), loads + 1));
+        // All: the last song is followed by the first, and Autoplay is never asked.
+        let (mut app, calls) = test_app_with(Store { repeat: Repeat::All, ..Default::default() });
+        let _ = app.update(Message::PlayList(songs(), 2));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(0), loads + 1));
+        assert!(!app.queue.is_fetching());
+    }
+
+    #[test]
+    fn the_sleep_timer_has_its_own_button_with_the_same_menu() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepMenu(true));
+        assert!(app.sleep_menu && app.speakers.is_none());
+        let _ = app.view();
+        // The speaker menu and the sleep menu never stand open together.
+        let _ = app.update(Message::SpeakerMenu(true));
+        assert!(!app.sleep_menu && app.speakers.is_some());
+        let _ = app.update(Message::SleepMenu(true));
+        assert!(app.sleep_menu && app.speakers.is_none());
+        // A choice starts the timer through the existing message and closes the menu.
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some() && !app.sleep_menu);
+        // With a timer running the menu offers to turn it off; Escape closes it.
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.view();
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.sleep_menu);
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::SleepTimer(None));
+        assert!(app.sleep.is_none() && !app.sleep_menu);
+    }
+
+    /// On the full-screen player, Escape closes an open sleep menu first and only then leaves the page; leaving
+    /// some other way never leaves the menu open on the page behind.
+    #[test]
+    fn escape_closes_the_sleep_menu_before_leaving_the_player_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.sleep_menu, "the first Escape closes the menu");
+        assert_eq!(app.route, Route::NowPlaying, "and stays on the player page");
+        let _ = app.update(named_key(Named::Escape, false));
+        assert_eq!(app.route, Route::Library, "the second Escape goes back");
+        // The speaker menu is the same.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SpeakerMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.speakers.is_none() && app.route == Route::NowPlaying);
+        // Leaving by a click or shortcut closes a menu left open.
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::Go(Route::Discover));
+        assert!(!app.sleep_menu && app.speakers.is_none());
+    }
+
+    /// The sleep timer set for the end of the song wins over Repeat One and Repeat All: the song ends, nothing
+    /// replays or wraps, and Play carries on from the held end.
+    #[test]
+    fn end_of_song_sleep_beats_repeat_one_and_all() {
+        for mode in [Repeat::One, Repeat::All, Repeat::Off] {
+            let (mut app, calls) = test_app_with(Store { repeat: mode, ..Default::default() });
+            let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+            let loads = calls.borrow().loads;
+            let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+            calls.borrow_mut().finished = true;
+            for _ in 0..3 {
+                let _ = app.update(Message::Tick(Instant::now()));
+            }
+            assert!(calls.borrow().paused && app.sleep.is_none(), "{mode:?}: the music stopped and the timer is spent");
+            assert_eq!(calls.borrow().loads, loads, "{mode:?}: nothing replayed or wrapped while asleep");
+            assert_eq!(app.queue.current_index(), Some(1), "{mode:?}");
+        }
+    }
+
+    /// Removing the song that plays last, under Repeat All, goes to the first song and never asks Autoplay.
+    #[test]
+    fn removing_the_last_playing_song_under_repeat_all_goes_to_the_first() {
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::All, ..Default::default() });
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c"), song("v3", "c")], 2));
+        let _ = app.update(Message::QueueRemove(2));
+        assert_eq!(app.queue.current_index(), Some(0));
+        assert!(!app.queue.is_fetching());
+        assert_eq!(app.queue.tracks().len(), 2);
+    }
+
+    /// Autoplay asked while Repeat was Off, then Repeat All switched on before it answered: the answer adds nothing.
+    #[test]
+    fn a_late_autoplay_answer_adds_nothing_once_repeat_all_is_on() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+        assert!(app.queue.is_fetching(), "the last song asked Autoplay");
+        let g = app.queue.generation();
+        let _ = app.update(Message::CycleRepeat);
+        assert_eq!(app.queue.repeat(), Repeat::All);
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        assert_eq!(app.queue.tracks().len(), 2, "the late picks were dropped");
+        assert!(!app.queue.is_fetching());
+    }
+
+    #[test]
+    fn repeat_and_sleep_buttons_draw_in_every_player() {
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        // The column (1440), the capsule with and without room for the sleep button (900, 700), the player page, the phone.
+        for (w, route) in [(1440.0, Route::Discover), (900.0, Route::Discover), (700.0, Route::Discover), (900.0, Route::NowPlaying), (390.0, Route::NowPlaying)] {
+            let _ = app.update(Message::Resized(Size::new(w, 900.0)));
+            let _ = app.update(Message::Go(route.clone()));
+            let _ = app.view();
+            let _ = app.update(Message::SleepMenu(true));
+            let _ = app.view();
+            assert!(app.sleep_menu, "{w} {route:?}: the sleep menu stays open while the page draws");
+            let _ = app.update(Message::SleepMenu(false));
+            // Repeat acts from every layout, and the page draws in each of its three looks.
+            let before = app.queue.repeat();
+            for _ in 0..3 {
+                let _ = app.update(Message::CycleRepeat);
+                let _ = app.view();
+            }
+            assert_eq!(app.queue.repeat(), before, "{w} {route:?}: three presses come back round");
+        }
+    }
+
+    #[test]
+    fn playlists_are_reachable_at_every_width() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "Focus", "importing", 0)])));
+        // Every 50 pt, and every 5 pt through the 1100 to 1160 stretch where the column is on but the top bar may not fit.
+        let widths = (600..=1600).step_by(50).chain((1100..=1160).step_by(5));
+        for w in widths {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            match app.playlists_at() {
+                PlaylistsAt::Column => assert!(app.column_shown() && !app.narrow() && app.column_playlists().is_some(), "width {w}"),
+                PlaylistsAt::Library => {
+                    assert!(!app.column_shown() || app.narrow(), "width {w}");
+                    let _ = app.update(Message::Go(Route::Library));
+                    assert!(app.library_playlists().is_some(), "width {w}: the Library page lists the playlists");
+                    let _ = app.view();
+                }
+                PlaylistsAt::Nowhere => panic!("width {w}: playlists are listed nowhere"),
+            }
+        }
+        // At 900 the column is gone: New playlist, Import and each playlist are on the Library page.
+        let _ = app.update(Message::Resized(Size::new(900.0, 900.0)));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Library);
+        let chips = app.library_playlist_chips();
+        assert!(chips.iter().any(|(_, label, on, _)| label == "New playlist" && matches!(on, Message::NewPlaylist(None))));
+        assert!(chips.iter().any(|(_, _, on, _)| matches!(on, Message::ImportPrompt)));
+        for id in ["td-1", "td-2"] {
+            assert!(chips.iter().any(|(_, _, on, _)| matches!(on, Message::Go(Route::MyPlaylist(p)) if p == id)), "{id} opens from the Library page");
+        }
+        assert!(chips.iter().any(|(_, label, _, _)| label == "Road trip \u{b7} 4"));
+        // Opening one goes to its page.
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
+        // The Library tab itself is in both layouts: the top bar and the phone's pills (`narrow::PAGES`).
+        assert!(crate::view::narrow::PAGES.iter().any(|(_, r)| *r == Route::Library));
+        // The wide window keeps them in the column and nowhere else; an agent token (403) has none.
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Column);
+        let _ = app.update(lists(&app, Err("server said 403".into())));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Nowhere);
+        assert!(app.library_playlist_chips().is_empty());
     }
 
     #[test]
@@ -4877,7 +5445,7 @@ mod tests {
     fn row_menus_act_on_their_row() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..5).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..5).map(|i| song(&format!("r{i}"), "c")).collect())));
         let _ = app.update(Message::PlayRow(0));
         let _ = app.update(Message::OpenMenu(Some(Menu::Row(3))));
         let _ = app.view();
@@ -4937,6 +5505,30 @@ mod tests {
                 .map(|i| Track { duration: Some(180), artist_id: Some("UCd".into()), owned: i == 1, ..song(&format!("a{i}"), "c") })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_page_already_shown() {
+        let (mut app, _) = test_app();
+        // Album: opened again from the cache, then its refresh fails (⌘R or the re-ask on entering).
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        assert!(matches!(app.album, Load::Ready(_)), "the cached album shows at once");
+        let _ = app.update(Message::AlbumLoaded(0, Err("502 Bad Gateway: upstream".into())));
+        assert!(matches!(app.album, Load::Ready(_)), "a failed refresh must not blank the album");
+        // Library and Likes keep their rows the same way.
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::LibraryLoaded(0, Err("502 Bad Gateway".into())));
+        assert!(matches!(app.library, Load::Ready(_)));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![song("l1", "c")])));
+        let _ = app.update(Message::LikesLoaded(0, Err("502 Bad Gateway".into())));
+        assert!(matches!(app.likes, Load::Ready(_)));
+        // A first load that fails still shows the error.
+        let _ = app.update(Message::Go(Route::Album("MPREother".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Err("404 Not Found".into())));
+        assert!(matches!(app.album, Load::Failed(_)));
     }
 
     #[test]
@@ -5018,7 +5610,7 @@ mod tests {
         // The Library page plays from the filtered rows.
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok(rows.clone())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(rows.clone())));
         let _ = app.update(Message::LibraryFilter("skins".into()));
         let _ = app.view();
         let _ = app.update(Message::PlayRow(0));
@@ -5032,7 +5624,7 @@ mod tests {
         let (mut app, _) = test_app();
         let liked = |id: &str| Track { liked: true, ..song(id, "c") };
         let _ = app.update(Message::Go(Route::Likes));
-        let _ = app.update(Message::LikesLoaded(Ok(vec![liked("l1"), liked("l2")])));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![liked("l1"), liked("l2")])));
         let _ = app.update(Message::Like(liked("l1")));
         assert!(app.unliked.contains_key("l1"));
         let _ = app.view();
@@ -5064,7 +5656,7 @@ mod tests {
         let now = crate::when::now_secs();
         let _ = app.update(Message::Go(Route::History));
         let _ = app.view();
-        let _ = app.update(Message::HistoryLoaded(Ok(vec![entry(3, now), entry(2, now - 1.0), entry(1, now - 3.0 * 86_400.0)])));
+        let _ = app.update(Message::HistoryLoaded(0, Ok(vec![entry(3, now), entry(2, now - 1.0), entry(1, now - 3.0 * 86_400.0)])));
         assert_eq!(app.history_rows.len(), 5);
         assert_eq!(app.history_rows[0], HRow::Day("Today".into()));
         assert!(matches!(&app.history_rows[3], HRow::Day(d) if d != "Today" && d != "Yesterday"));
@@ -5137,9 +5729,9 @@ mod tests {
         let _ = app.update(Message::Go(Route::Privacy));
         let _ = app.view();
         let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
-        let _ = app.update(Message::PermissionsLoaded(Ok(perms)));
+        let _ = app.update(Message::PermissionsLoaded(0, Ok(perms)));
         let rule = |id: i64, kind: &str| PrivateRule { id, kind: kind.into(), key: format!("k{id}"), r#ref: None, label: Some(format!("rule {id}")), created: None };
-        let _ = app.update(Message::RulesLoaded(Ok(vec![rule(1, "song"), rule(2, "artist"), rule(3, "album")])));
+        let _ = app.update(Message::RulesLoaded(0, Ok(vec![rule(1, "song"), rule(2, "artist"), rule(3, "album")])));
         let _ = app.view();
         let _ = app.update(Message::SetPermission(Permission::Feed, true));
         let _ = app.update(Message::SetUndo("all"));
@@ -5148,7 +5740,7 @@ mod tests {
         let _ = app.update(Message::RemoveRule(2));
         assert_eq!(app.rules.ready().unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
         // An agent token gets 403 for the rules: the page still draws, read-only.
-        let _ = app.update(Message::RulesLoaded(Err("server said 403".into())));
+        let _ = app.update(Message::RulesLoaded(0, Err("server said 403".into())));
         let _ = app.view();
     }
 
@@ -5356,7 +5948,7 @@ mod tests {
     fn a_failed_song_marks_its_row_and_retries() {
         let (mut app, calls) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("bad", "c"), song("ok", "c")])));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("bad", "c"), song("ok", "c")])));
         let _ = app.update(Message::PlayRow(0));
         app.row_errors.insert("bad".into(), play_error("server said 502").to_owned());
         assert_eq!(app.row_errors.get("bad").map(String::as_str), Some("YouTube refused the audio for this song"));
@@ -5459,7 +6051,7 @@ mod tests {
     fn scroll_bench_runs_on_a_500_row_library() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..500).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..500).map(|i| song(&format!("r{i}"), "c")).collect())));
         let (_, span) = app.bench_target();
         // 34 px list header + 500 rows of 48, less the 900 px viewport.
         assert_eq!(span, th::LIST_HEAD + 500.0 * th::ROW - 900.0);
@@ -5592,13 +6184,13 @@ mod tests {
     #[test]
     fn an_import_opens_its_playlist_and_a_bad_link_says_why() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::Imported(LINK.into(), None, Ok(started("td-1", 50, true))));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 50, true))));
         assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
         assert!(matches!(app.my_playlist, Load::Loading));
         let _ = app.update(page(&app, "td-1", Ok(my_list("td-1", "importing", 0, 0))));
         assert_eq!(app.playlist_notes(), [Note::Importing(0, Some(50)), Note::Truncated]);
         let _ = app.view();
-        let _ = app.update(Message::Imported(LINK.into(), None, Err("Paste a YouTube Music, Spotify or Apple Music playlist link".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Err("Paste a YouTube Music, Spotify or Apple Music playlist link".into())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Can't import that link: Paste a YouTube Music, Spotify or Apple Music playlist link"));
         assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
     }
@@ -5641,7 +6233,7 @@ mod tests {
         let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
         assert_eq!(app.playlist_notes(), [Note::Failed]);
         let _ = app.view();
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
         assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
         // Back skips the deleted playlist.
         let _ = app.update(Message::Back);
@@ -5653,7 +6245,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
         let _ = app.update(Message::OpenMenu(Some(Menu::Row(1))));
         let _ = app.view();
         let _ = app.update(Message::RowAction(1, RowAct::AddTo));
@@ -5664,8 +6256,8 @@ mod tests {
         let _ = app.update(Message::AddedToPlaylist("td-1".into(), "Road trip".into(), Ok(())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Added to Road trip"));
         // "New playlist" makes one with the song, opens it and selects the name for typing.
-        let _ = app.update(Message::PlaylistCreated(Some(song("r1", "c")), Ok(NewPlaylist { id: "td-9".into(), name: NEW_PLAYLIST.into() })));
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::PlaylistCreated(0, Some(song("r1", "c")), Ok(NewPlaylist { id: "td-9".into(), name: NEW_PLAYLIST.into() })));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
         assert_eq!(app.pl_edit.as_deref(), Some(NEW_PLAYLIST));
         assert!(app.pl_focus);
@@ -5738,9 +6330,14 @@ mod tests {
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "importing", 3), my_row("td-2", "Mine", "failed", 0)])));
         assert!(app.column_playlists().is_some());
         let _ = app.view();
-        for size in [Size::new(1440.0, 900.0), Size::new(1280.0, 720.0)] {
+        for size in [Size::new(1440.0, 900.0), Size::new(1180.0, 800.0), Size::new(1280.0, 720.0)] {
             let _ = app.update(Message::Resized(size));
-            assert!(app.column_lists_max() >= th::SIDE_HEAD + 2.0 * th::SIDE_ROW, "{size:?}");
+            // Room for the label line, one playlist and the pinned New playlist and Import rows, even when short.
+            assert!(app.column_lists_max() >= th::SIDE_HEAD + 3.0 * th::SIDE_ROW, "{size:?}");
+            // The scrolling list leaves the pinned rows their room: label line + list + pinned rows + padding fit.
+            let used = th::SIDE_HEAD + app.column_scroll_max() + 2.0 * th::SIDE_ROW + th::S8 + th::S12;
+            assert!(used <= app.column_lists_max() + 0.01, "{size:?}: {used} of {}", app.column_lists_max());
+            assert!(app.column_scroll_max() >= th::SIDE_ROW, "{size:?}: at least one playlist shows");
             let _ = app.view();
         }
         // Typing a playlist's name in the pane offers it.
@@ -5779,7 +6376,7 @@ mod tests {
         // The same link from anywhere else waits for the first answer.
         assert_eq!(app.update(Message::ImportLink(LINK.into(), None)).units(), 0);
         assert_eq!(app.toast_seq, seq);
-        let _ = app.update(Message::Imported(LINK.into(), None, Err("server said 500".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), None, Err("server said 500".into())));
         assert!(app.pl_busy.is_empty());
         assert!(app.update(Message::ImportLink(LINK.into(), None)).units() > 0);
     }
@@ -5797,7 +6394,7 @@ mod tests {
         let _ = app.view();
         assert_eq!(app.update(Message::ImportLink(LINK.into(), Some("td-old".into()))).units(), 0);
         let list = app.pl_sync.list.0;
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
         assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
         assert_eq!(app.pl_sync.list.0, list, "the list waits until the old playlist is deleted");
         let _ = app.update(Message::OldDeleted("td-old".into(), Err("server said 500".into())));
@@ -5806,7 +6403,7 @@ mod tests {
         assert!(app.pl_busy.is_empty());
         // A Retry whose import is refused frees the button.
         let _ = app.update(Message::ImportLink(LINK.into(), Some("td-x".into())));
-        let _ = app.update(Message::Imported(LINK.into(), Some("td-x".into()), Err("server said 400".into())));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-x".into()), Err("server said 400".into())));
         assert!(app.pl_busy.is_empty());
     }
 
@@ -5931,7 +6528,7 @@ mod tests {
     #[test]
     fn playlist_failures_are_reported_and_undone() {
         let (mut app, _) = test_app();
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), Some("server said 500".into())));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), Some("server said 500".into())));
         assert_eq!(app.route, Route::MyPlaylist("td-9".into()));
         assert!(toast_is(&app, "Made the playlist, but the song wasn't added: server said 500"));
         // A rename or remove that fails after the user moved on: the list reloads, the page shown stays.
@@ -5948,7 +6545,7 @@ mod tests {
                 let _ = app.update(Message::RenameSubmit);
             }
             let _ = app.update(Message::Go(Route::Library));
-            let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r0", "c")])));
+            let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("r0", "c")])));
             let list = app.pl_sync.list.0;
             app.list_view.0 = 120.0;
             let r = Err("server said 500".into());
@@ -6009,11 +6606,11 @@ mod tests {
         assert!(!app.pl_confirm);
 
         // A new playlist's name takes focus only on its own page, and not after signing out.
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert!(app.pl_focus);
         let _ = app.update(Message::Go(Route::Library));
         assert!(!app.pl_focus);
-        let _ = app.update(Message::OpenNewPlaylist("td-9".into(), None));
+        let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         let _ = app.update(Message::SignOut);
         assert!(!app.pl_focus);
 
@@ -6230,7 +6827,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Profile));
         assert!(matches!(app.profile, Load::Loading));
-        let _ = app.update(Message::ProfileLoaded(Ok(profile())));
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
         let _ = app.view();
         let _ = app.update(Message::Resized(Size::new(1280.0, 720.0)));
         let _ = app.view();
@@ -6447,6 +7044,19 @@ mod tests {
     }
 
     #[test]
+    fn column_playlists_show_whole_rows_and_use_the_room_an_empty_queue_leaves() {
+        let (mut app, _) = test_app();
+        app.my_playlists = Load::Ready(vec![my_row("a", "Late night", "ready", 0), my_row("b", "Road trip", "ready", 0)]);
+        for h in [800.0, 900.0, 1000.0] {
+            let _ = app.update(Message::Resized(Size::new(1440.0, h)));
+            let s = app.column_scroll_max();
+            assert_eq!(s % th::SIDE_ROW, 0.0, "{h}px: {s} cuts a playlist row");
+            assert!(s >= 2.0 * th::SIDE_ROW, "{h}px: nothing queued, both playlists should show, got {s}");
+            assert!(app.column_upnext_fit() >= 1, "{h}px");
+        }
+    }
+
+    #[test]
     fn column_upnext_fit_never_clips_at_900px() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
@@ -6471,5 +7081,173 @@ mod tests {
         calls.borrow_mut().pos = 12.0;
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().preloads.len(), 1);
+    }
+
+    #[test]
+    fn closing_palette_never_freezes_ghosted_after_a_frame_stall() {
+        let (mut app, _) = test_app();
+        // Settle startup animations and initial feed loading so only the palette drives `animating()`.
+        let old = Instant::now() - Duration::from_secs(10);
+        app.tint.start = old;
+        app.track_start = old;
+        app.lyric_line.1 = old;
+        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new() });
+        app.now = old + Duration::from_secs(5);
+        assert!(!app.animating(), "settled app must be idle before opening palette");
+
+        // Open palette, then close it (as Enter on an Artist result does).
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(!app.palette.open);
+        assert!(app.palette.closed.is_some());
+
+        // Exact frozen-Windows state: palette closed 200 ms ago (past PANE_CLOSE = 100 ms),
+        // while `app.now` stalled at +40 ms after close.
+        let t0 = Instant::now() - Duration::from_millis(200);
+        app.palette.closed = Some(t0);
+        app.now = t0 + Duration::from_millis(40);
+
+        // 1. `animating()` must stay true until `Message::Frame` advances `app.now` past PANE_CLOSE.
+        assert!(app.animating(), "window::frames() must stay subscribed while app.now lags behind PANE_CLOSE");
+        // 2. `pane_alpha()` and `palette_overlay()` must not draw a ghosted overlay once PANE_CLOSE elapsed.
+        assert!(app.pane_alpha().is_none(), "elapsed close animation must not draw a ghosted pane");
+        assert!(app.palette_overlay().is_none(), "elapsed close animation must not trap clicks with a scrim");
+
+        // 3. Once a frame arrives at/after t0 + PANE_CLOSE, `palette.closed` clears and `animating()` stops.
+        let _ = app.update(Message::Frame(t0 + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none(), "Frame past PANE_CLOSE must clear palette.closed");
+        assert!(!app.animating(), "animating() must stop once palette close finishes");
+        assert!(app.pane_alpha().is_none());
+
+        // 4. `Message::Tick` advancing past PANE_CLOSE also clears `palette.closed`.
+        app.palette.closed = Some(t0);
+        app.now = t0 + Duration::from_millis(40);
+        let _ = app.update(Message::Tick(t0 + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none(), "Tick past PANE_CLOSE must clear palette.closed");
+        assert!(!app.animating());
+
+        // 5. Clicking the scrim (`CommandPalette(false)`) or pressing Escape while closing dismisses immediately.
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(!app.palette.open && app.palette.closed.is_some());
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_none(), "CommandPalette(false) while closing must dismiss immediately");
+        assert!(app.pane_alpha().is_none());
+        assert!(app.palette_overlay().is_none());
+
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_some());
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.palette.closed.is_none(), "Escape while closing must dismiss immediately");
+
+        // 6. Normal (unstalled) mid-fade animation still animates smoothly and clears at PANE_CLOSE.
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_some());
+        let future = Instant::now() + Duration::from_secs(1);
+        app.palette.closed = Some(future);
+        app.now = future + Duration::from_millis(40);
+        let alpha = app.pane_alpha().expect("mid-fade alpha during PANE_CLOSE");
+        assert!(alpha > 0.0 && alpha < 1.0, "expected partial fade alpha, got {alpha}");
+        assert!(app.animating());
+        let _ = app.update(Message::Frame(future + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none());
+        assert!(app.pane_alpha().is_none());
+        assert!(!app.animating());
+    }
+
+    #[test]
+    fn desktop_menu_toggles_closes_on_escape_action_and_formats_lan_line() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        // Disabled by default (macOS / web): toggling is a no-op and no overlay renders.
+        assert!(app.desktop_menu.is_none());
+        let _ = app.update(Message::DesktopMenu(true));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // LAN subtitle formatting covers local+addr, local+offline, and remote.
+        let local_lan = DesktopMenu { local: true, lan: Some("http://192.168.1.4:4540".into()), open: false };
+        assert_eq!(local_lan.lan_line(), "Phones on this Wi-Fi: http://192.168.1.4:4540");
+        assert_eq!(
+            DesktopMenu { local: true, lan: None, open: false }.lan_line(),
+            "Phones on this Wi-Fi: not connected"
+        );
+        assert_eq!(
+            DesktopMenu { local: false, lan: Some("http://192.168.1.4:4540".into()), open: false }.lan_line(),
+            "Using your other server"
+        );
+
+        // Enable Windows desktop menu and verify toggle + mutual exclusion with other popovers.
+        app.desktop_menu = Some(local_lan);
+        let _ = app.update(Message::AccountMenu(true));
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::DesktopMenu(true));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| m.open));
+        assert!(app.desktop_menu_overlay().is_some());
+        assert!(app.account.is_none(), "opening desktop menu closes account menu");
+        assert!(!app.sleep_menu, "opening desktop menu closes sleep menu");
+        assert!(!app.palette.open, "opening desktop menu closes command palette");
+        let _ = app.view();
+
+        // Narrow (390) layout also draws cleanly with desktop menu open.
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        let _ = app.view();
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+
+        // Scrim click closes the popover.
+        let _ = app.update(Message::DesktopMenu(false));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // Escape closes the open desktop menu first without navigating back from NowPlaying.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::DesktopMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert_eq!(app.route, Route::NowPlaying, "Escape closed the desktop menu before leaving NowPlaying");
+        let _ = app.update(Message::Go(Route::Discover));
+
+        // Choosing a desktop action closes the popover.
+        let _ = app.update(Message::DesktopMenu(true));
+        let _ = app.update(Message::DesktopAction(DesktopAction::CheckUpdates));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // Opening AccountMenu, CommandPalette, or SignOut closes an open desktop menu while keeping it enabled.
+        for msg in [Message::AccountMenu(true), Message::CommandPalette(true), Message::SignOut] {
+            let _ = app.update(Message::DesktopMenu(true));
+            assert!(app.desktop_menu.as_ref().is_some_and(|m| m.open));
+            let _ = app.update(msg);
+            assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        }
+
+        // Top bar width accounting keeps the extra menu button on screen at every non-narrow width.
+        for w in (600..=1600).step_by(50) {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            if !app.narrow() {
+                let compact = app.search_is_compact();
+                assert!(
+                    app.top_bar_need(compact) <= app.panel_width(),
+                    "width {w} with desktop menu: top bar needs {} > panel {}",
+                    app.top_bar_need(compact),
+                    app.panel_width()
+                );
+            }
+        }
+
+        // Every desktop menu row label fits inside `w::menu_box`'s inner `th::MENU_W` column without truncation.
+        let label_room = th::MENU_W - 2.0 * th::ROW_PAD_X - th::ICON_SM - th::PANE_ROW_GAP;
+        for label in [
+            "Check for Updates…",
+            "Show Server Log",
+            "Restart Server",
+            "Remove Tapedeck Server…",
+            "About Tapedeck",
+        ] {
+            let w = crate::widgets::text_width(label, th::BODY_SM);
+            assert!(w <= label_room, "desktop menu label {label:?} is {w:.1} px > {label_room:.1} px room");
+        }
     }
 }

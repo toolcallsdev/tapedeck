@@ -28,7 +28,27 @@ pub(crate) fn matching_line(n: usize, total: Option<u32>) -> String {
     }
 }
 
+/// Where the person's playlists are listed: in the Now Playing column when it shows, on the Library page when
+/// it doesn't (a window under 1100 pt, the column hidden, or the phone layout), nowhere for a token that can't have playlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaylistsAt {
+    Column,
+    Library,
+    Nowhere,
+}
+
 impl App {
+    pub(crate) fn playlists_at(&self) -> PlaylistsAt {
+        if self.playlists_forbidden() {
+            PlaylistsAt::Nowhere
+        } else if self.column_shown() && !self.narrow() {
+            // The phone layout has no sidebar, even in a window that is 1100 pt wide but too narrow for the top bar.
+            PlaylistsAt::Column
+        } else {
+            PlaylistsAt::Library
+        }
+    }
+
     pub(crate) fn my_playlist_view(&self) -> El<'_> {
         let Route::MyPlaylist(id) = &self.route else { return Space::new().into() };
         if let Some(s) = self.detail_state(&self.my_playlist, Message::Go(Route::MyPlaylist(id.clone()))) {
@@ -127,6 +147,51 @@ impl App {
         container(body).center_y(n.height()).padding(Padding { left: th::S8, ..Padding::ZERO }).into()
     }
 
+    /// What the Library page's Playlists strip holds, in order: New playlist, Import from a link, then one chip
+    /// per playlist. Empty for a token that can't have playlists.
+    pub(crate) fn library_playlist_chips(&self) -> Vec<(char, String, Message, Pill)> {
+        if self.playlists_forbidden() {
+            return Vec::new();
+        }
+        let mut chips = vec![
+            (icon::PLUS, "New playlist".to_owned(), Message::NewPlaylist(None), Pill::Primary),
+            (icon::LINK, "Import from a link".to_owned(), Message::ImportPrompt, Pill::Ghost),
+        ];
+        let rows: &[tapedeck_core::MyPlaylistRow] = self.my_playlists.ready().map_or(&[], |v| v.as_slice());
+        for p in rows {
+            let label = match p.state.as_str() {
+                "importing" => format!("{} \u{b7} importing", p.name),
+                "failed" => format!("{} \u{b7} stopped", p.name),
+                _ => format!("{} \u{b7} {}", p.name, p.count),
+            };
+            chips.push((icon::PLAYLIST, label, Message::Go(Route::MyPlaylist(p.id.clone())), Pill::Secondary));
+        }
+        chips
+    }
+
+    /// The Playlists strip of the Library page, for windows too narrow for the Now Playing column: the chips in
+    /// a row that scrolls sideways.
+    pub(crate) fn library_playlists(&self) -> Option<El<'_>> {
+        let chips = self.library_playlist_chips();
+        if chips.is_empty() {
+            return None;
+        }
+        let chips = row(chips.into_iter().map(|(glyph, label, on, kind)| w::pill(Some(glyph), label, &[], kind, true, Some(on))))
+            .spacing(th::S8)
+            .align_y(iced::Center);
+        let strip = scrollable(container(chips).padding(Padding { right: th::PANEL_INSET_R, ..Padding::ZERO }))
+            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()))
+            .width(Length::Fill);
+        Some(
+            row![w::t("Playlists", th::LABEL, th::TEXT_2), strip]
+                .spacing(th::S12)
+                .align_y(iced::Center)
+                .padding(Padding { left: th::S8, ..Padding::ZERO })
+                .height(th::BUTTON_SM_H)
+                .into(),
+        )
+    }
+
     /// The Playlists section of the Now Playing column: each playlist, "New playlist" and "Import from a link".
     /// `None` for a token that can't have playlists (agents get 403); a list that failed for another reason
     /// shows New and Import until it reloads.
@@ -172,13 +237,17 @@ impl App {
             let selected = self.route == route;
             list = list.push(item(icon::PLAYLIST, p.name.clone(), th::TEXT, end, Message::Go(route), selected));
         }
+        // Only the playlists scroll: New and Import stay pinned below them, so a short window never hides them.
         let none = || -> El<'static> { Space::new().into() };
-        list = list
-            .push(item(icon::PLUS, "New playlist".to_owned(), th::TEXT_2, none(), Message::NewPlaylist(None), false))
-            .push(item(icon::LINK, "Import from a link".to_owned(), th::TEXT_2, none(), Message::ImportPrompt, false));
+        let pinned = column![
+            item(icon::PLUS, "New playlist".to_owned(), th::TEXT_2, none(), Message::NewPlaylist(None), false),
+            item(icon::LINK, "Import from a link".to_owned(), th::TEXT_2, none(), Message::ImportPrompt, false),
+        ];
         let scroll = scrollable(list).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()));
+        // Capped, so the pinned rows below it always stay inside the box.
+        let scroll = container(scroll).max_height(self.column_scroll_max());
         Some(
-            container(column![head, scroll])
+            container(column![head, scroll, pinned])
                 .padding(Padding { top: th::S8, right: th::S12, bottom: th::S12, left: th::S12 })
                 .max_height(self.column_lists_max())
                 .into(),

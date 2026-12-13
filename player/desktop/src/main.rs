@@ -1,8 +1,9 @@
 //! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
 //! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
 //!
-//! `tapedeck-player --remove-server [--delete-data]` removes the local server without opening a window (what the
-//! "Remove Tapedeck Server…" menu item does; Linux has no menu bar).
+//! `tapedeck-player --remove-server [--delete-data] [--quiet]` removes the local server without opening a window
+//! (what the "Remove Tapedeck Server…" menu item does; Linux has no menu bar). `--quiet` only prints the result, for
+//! the Windows uninstaller.
 //!
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
@@ -51,6 +52,7 @@
 //!   TAPEDECK_UPDATE_URL=<url>       macOS: read the update manifest here (allows loopback, checks on every launch)
 //!   TAPEDECK_UPDATE_APP=<path.app>  macOS: update this bundle instead of the running one (update.rs)
 //!   TAPEDECK_UPDATE_AUTO=1          macOS: press Install as soon as an update shows, quit after the outcome
+//!   TAPEDECK_PLACE=dmg|translocated show the Move to Applications prompt for a made-up place (placement.rs)
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -62,7 +64,7 @@
 use iced::{Element, Size, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
-use tapedeck_core::AudioBackend;
+use tapedeck_core::{AudioBackend, Repeat};
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
@@ -121,6 +123,21 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, format!("{v}"));
         }
     }
+    fn repeat(&self) -> Repeat {
+        support_file("repeat").and_then(|f| std::fs::read_to_string(f).ok()).map_or(Repeat::Off, |s| Repeat::parse(&s))
+    }
+    fn save_repeat(&self, r: Repeat) {
+        // Dev-harness runs never change the owner's saved repeat mode.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("repeat") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, r.as_str());
+        }
+    }
     fn output_device(&self) -> Option<String> {
         let name = std::fs::read_to_string(support_file("output")?).ok()?;
         Some(name.trim().to_owned()).filter(|n| !n.is_empty())
@@ -174,14 +191,15 @@ fn support_file(name: &str) -> Option<std::path::PathBuf> {
     Some(local::paths(&local::home()).support.join(name))
 }
 
-/// `--remove-server [--delete-data]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
+/// `--remove-server [--delete-data] [--quiet]`: the menu's "Remove Tapedeck Server…" without a window. Also removes a
 /// service left behind without its mode file (an earlier removal that the running app undid). The result is printed,
-/// and on Windows shown in a dialog too (a release build there has no console).
-fn remove_server(delete_data: bool) -> ! {
+/// and on Windows shown in a dialog too (a release build there has no console), unless `quiet` (the uninstaller,
+/// which may run silently).
+fn remove_server(delete_data: bool, quiet: bool) -> ! {
     let p = local::paths(&local::home());
     let say = |ok: bool, text: &str| {
         if ok { println!("{text}") } else { eprintln!("{text}") }
-        if cfg!(windows) {
+        if cfg!(windows) && !quiet {
             if ok { menu::info(text) } else { menu::warn(text) }
         }
     };
@@ -242,9 +260,13 @@ mod anywhere;
 mod awake;
 mod backrooms;
 mod deeplink;
+/// The modal card the update window and the Move to Applications prompt share.
+mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+/// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
+mod placement;
 mod session;
 mod setup;
 /// Self-updater across macOS (DMG + .app), Windows (zip), and Linux (tar.gz).
@@ -255,6 +277,7 @@ struct Desktop {
     app: App,
     setup: setup::Setup,
     updater: update::Updater,
+    mover: placement::Mover,
     shot: Option<String>,
     play_shelf: Option<(String, usize)>,
     queue_shelf: Option<(String, usize)>,
@@ -285,6 +308,7 @@ enum Msg {
     StepBack,
     Setup(setup::Msg),
     Update(update::Msg),
+    Place(placement::Msg),
     Capture,
     Captured(window::Screenshot),
     StartBench,
@@ -355,16 +379,19 @@ fn power_from_env(v: &str) -> Option<awake::Power> {
 fn boot() -> (Desktop, Task<Msg>) {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let base = env("TAPEDECK_URL").unwrap_or_else(|| "http://localhost:4540".into());
+    perf_mark("window open, boot starts");
     let audio: Box<dyn AudioBackend> = match NativePlayer::new() {
         Ok(p) => Box::new(p),
         Err(e) => Box::new(NoAudio(format!("no audio output: {e}"))),
     };
+    perf_mark("audio output open");
     let store: Box<dyn SessionStore> = match env("TAPEDECK_TOKEN") {
         Some(token) => Box::new(EnvSession(Session { base: base.clone(), token })),
         None => Box::new(local::DesktopStore::new(Box::new(Keychain))),
     };
     let picker = audio.error().is_none();
     let (mut app, first) = App::new(&base, store, audio);
+    perf_mark("session loaded");
     app.speaker_picker = picker;
     let mut tasks = vec![first.map(Msg::App)];
     app.perf = env("TAPEDECK_PERF").is_some();
@@ -467,6 +494,15 @@ fn boot() -> (Desktop, Task<Msg>) {
     let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
     let dev = env("TAPEDECK_TOKEN").is_some();
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
+    perf_mark("setup checked");
+    #[cfg(target_os = "windows")]
+    {
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu {
+            local: setup.is_local(),
+            lan: setup.lan_address().map(str::to_owned),
+            open: false,
+        });
+    }
     tasks.push(setup_task.map(Msg::Setup));
     let dev_server = env("TAPEDECK_KEEP_ON").filter(|v| v != "0").and_then(|_| Some((port_of(&base)?, env("TAPEDECK_TOKEN")?)));
     let power = env("TAPEDECK_POWER").and_then(|v| power_from_env(&v));
@@ -506,7 +542,10 @@ fn boot() -> (Desktop, Task<Msg>) {
         }
     }
     let (updater, update_task) = update::Updater::boot(quiet_mode());
+    perf_mark("updater checked");
     tasks.push(update_task.map(Msg::Update));
+    let (mover, place_task) = placement::Mover::boot();
+    tasks.push(place_task.map(Msg::Place));
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     let onboard_window = starts_onboarding();
@@ -517,6 +556,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         app,
         setup,
         updater,
+        mover,
         shot,
         play_shelf,
         queue_shelf,
@@ -548,6 +588,14 @@ fn starts_onboarding() -> bool {
     local::read_mode(&local::paths(&local::home())).is_none() && Keychain.load().is_none()
 }
 
+/// Mirror setup's local-server mode and LAN address into the in-app desktop menu (Windows only; no-op elsewhere).
+fn sync_desktop_menu(app: &mut App, setup: &setup::Setup) {
+    if let Some(dm) = &mut app.desktop_menu {
+        dm.local = setup.is_local();
+        dm.lan = setup.lan_address().map(str::to_owned);
+    }
+}
+
 /// Give the window the onboarding's shape while an onboarding screen shows, and the player's back after.
 fn sync_window(d: &mut Desktop) -> Task<Msg> {
     let want = d.setup.covers_window() || d.app.onboarding_step().is_some();
@@ -575,7 +623,11 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
         )
     );
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
-    let t = update_inner(d, m);
+    let card_was_up = card_up(d);
+    let mut t = update_inner(d, m);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     if ui_only {
         return t;
     }
@@ -614,7 +666,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             window::latest().and_then(|id| window::minimize(id, false).chain(window::gain_focus(id)))
         }
         Msg::Backrooms(event) => d.backrooms.update(&mut d.app, event),
-        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms)) => {
+        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms | Message::ShareWithServer(_))) => {
             d.backrooms.controls(&mut d.app, m)
         }
         Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
@@ -638,8 +690,18 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             }
             Task::none()
         }
-        Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::Setup(m) => {
+            let t = d.setup.update(m, &mut d.app).map(Msg::Setup);
+            sync_desktop_menu(&mut d.app, &d.setup);
+            t
+        }
+        Msg::App(Message::DesktopAction(action)) => {
+            let close = d.app.update(Message::DesktopAction(action)).map(Msg::App);
+            let run = d.setup.desktop_action(action).map(Msg::Setup);
+            Task::batch([close, run])
+        }
         Msg::Update(m) => d.updater.update(m).map(Msg::Update),
+        Msg::Place(m) => d.mover.update(m).map(Msg::Place),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
@@ -651,6 +713,14 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             match p {
                 Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
                 None => Task::none(),
+            }
+        }
+        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
+            match dialog::card_key(&e) {
+                dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
+                _ => Task::none(),
             }
         }
         Msg::App(Message::OpenLink(url)) => {
@@ -798,12 +868,16 @@ fn window_size() -> (f32, f32) {
         .unwrap_or((1440.0, 900.0))
 }
 
+/// A card shows over the player (the same test `view` uses).
+fn card_up(d: &Desktop) -> bool {
+    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
+}
+
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    match d.updater.view().filter(|_| !d.setup.busy()) {
-        Some(banner) => iced::widget::stack![frame, banner.map(Msg::Update)].into(),
-        None => frame,
-    }
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
+    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    dialog::over(frame, card.filter(|_| !d.setup.busy()))
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
@@ -949,19 +1023,50 @@ mod quiet {
     pub fn step_back(_: Option<i32>) {}
 }
 
-fn removal_mode(args: &[String]) -> Option<bool> {
-    match args {
-        [remove] if remove == "--remove-server" => Some(false),
-        [remove, delete] if remove == "--remove-server" && delete == "--delete-data" => Some(true),
+/// `--remove-server [--delete-data] [--quiet]`, in that order and nothing else: (delete data, quiet).
+fn removal_mode(args: &[String]) -> Option<(bool, bool)> {
+    let (first, rest) = args.split_first()?;
+    if first != "--remove-server" {
+        return None;
+    }
+    match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Some((false, false)),
+        ["--delete-data"] => Some((true, false)),
+        ["--quiet"] => Some((false, true)),
+        ["--delete-data", "--quiet"] => Some((true, true)),
         _ => None,
+    }
+}
+
+/// Windows: a named mutex held while the player runs. The installer and uninstaller (`AppMutex` in
+/// `packaging/windows/Tapedeck.iss`) look for it and ask to close the app first, so no file they replace or remove
+/// is in use. Released by Windows when the process ends.
+#[cfg_attr(not(windows), allow(dead_code))]
+const APP_MUTEX: &str = "TapedeckPlayer";
+
+#[cfg(windows)]
+fn hold_app_mutex() {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = APP_MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; null attributes mean the defaults.
+    // The handle is kept open (never closed) for the life of the process on purpose.
+    let _ = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+/// `TAPEDECK_PERF`: when a step before the first frame finished, so a slow start can be traced to its step.
+fn perf_mark(step: &str) {
+    if std::env::var_os("TAPEDECK_PERF").is_some_and(|v| !v.is_empty() && v != "0")
+        && let Some(t0) = STARTED.get()
+    {
+        eprintln!("perf: {step} at {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
 }
 
 fn main() -> iced::Result {
     let _ = STARTED.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(delete_data) = removal_mode(&args) {
-        remove_server(delete_data);
+    if let Some((delete_data, quiet)) = removal_mode(&args) {
+        remove_server(delete_data, quiet);
     }
     if args.first().is_some_and(|arg| arg == "--url")
         && !(args.len() == 2 && args[1].starts_with("tapedeck://"))
@@ -982,8 +1087,12 @@ fn main() -> iced::Result {
             }
         }
     }
+    #[cfg(windows)]
+    hold_app_mutex();
+    perf_mark("single-instance check");
     let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
     let onboarding = starts_onboarding();
+    perf_mark("window shape chosen");
     let size = if onboarding { (theme::ONBOARD_W, theme::ONBOARD_H) } else { window_size() };
     let mut a = iced::application(boot, update, view)
         .title(|d: &Desktop| d.app.title())
@@ -1019,8 +1128,25 @@ mod tests {
         assert_eq!(mode(&["--remove-server", "tapedeck://x"]), None);
         assert_eq!(mode(&["--url", "--remove-server", "--delete-data"]), None);
         assert_eq!(mode(&["--remove-server", "--delete-data", "extra"]), None);
-        assert_eq!(mode(&["--remove-server"]), Some(false));
-        assert_eq!(mode(&["--remove-server", "--delete-data"]), Some(true));
+        assert_eq!(mode(&["--remove-server"]), Some((false, false)));
+        assert_eq!(mode(&["--remove-server", "--delete-data"]), Some((true, false)));
+        // The Windows uninstaller's call (Tapedeck.iss): keeps the data, shows no dialog.
+        assert_eq!(mode(&["--remove-server", "--quiet"]), Some((false, true)));
+        assert_eq!(mode(&["--remove-server", "--delete-data", "--quiet"]), Some((true, true)));
+        assert_eq!(mode(&["--remove-server", "--quiet", "--delete-data"]), None);
+        assert_eq!(mode(&["--quiet", "--remove-server"]), None);
+    }
+
+    /// The installer and the app agree: its uninstaller removes the server with the data kept and no dialog, and it
+    /// waits for the mutex the running app holds.
+    #[test]
+    fn the_windows_uninstaller_removes_the_server_quietly_and_keeps_the_data() {
+        let iss = include_str!("../../packaging/windows/Tapedeck.iss").replace("\r\n", "\n");
+        let line = iss.lines().find(|l| l.starts_with("Filename:") && l.contains("--remove-server")).expect("[UninstallRun] calls --remove-server");
+        let params = line.split("Parameters: \"").nth(1).and_then(|r| r.split('"').next()).expect("Parameters");
+        let args: Vec<String> = params.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(super::removal_mode(&args), Some((false, true)), "{line}");
+        assert!(iss.lines().any(|l| l == format!("AppMutex={}", super::APP_MUTEX)), "AppMutex matches the app's mutex");
     }
 
     use super::*;
@@ -1076,5 +1202,23 @@ mod tests {
             let err = open_browser(bad).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
+    }
+
+    #[test]
+    fn sync_desktop_menu_mirrors_setup_local_and_lan_without_enabling_on_macos() {
+        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        let (mut app, _) = App::new("http://127.0.0.1:9", Box::new(EnvSession(session)), Box::new(NoAudio("test".into())));
+        let (setup, _) = setup::Setup::boot(true, true);
+        // Remains None when disabled (macOS/Linux).
+        sync_desktop_menu(&mut app, &setup);
+        assert!(app.desktop_menu.is_none());
+
+        // Updates local + lan while preserving open when enabled (Windows).
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu { local: true, lan: Some("old".into()), open: true });
+        sync_desktop_menu(&mut app, &setup);
+        assert_eq!(
+            app.desktop_menu,
+            Some(tapedeck_ui::DesktopMenu { local: setup.is_local(), lan: setup.lan_address().map(str::to_owned), open: true })
+        );
     }
 }

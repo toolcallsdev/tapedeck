@@ -159,7 +159,7 @@ impl App {
     fn import_status(&self) -> El<'_> {
         let job = match &self.import {
             Load::Ready(Some(j)) => j,
-            Load::Failed(e) => return sect("Last import", None, self.failure(e, Message::Go(Route::Import))),
+            Load::Failed(e) => return sect("Last import", None, self.failure_line(e, Message::Go(Route::Import))),
             _ => return Space::new().into(),
         };
         if job.running() {

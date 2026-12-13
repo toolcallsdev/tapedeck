@@ -167,3 +167,22 @@ def test_a_failed_second_search_keeps_what_the_first_found(monkeypatch):
     got = lyrics.find(FakeYTM(), "ExmpleVid01")
     assert got and got["synced"] is False and got["lines"][0]["text"] == "word 0"
     assert "ExmpleVid01" not in lyrics._cache  # partly down: not remembered
+
+
+def test_bad_json_or_non_list_from_lrclib_falls_back_to_youtube(monkeypatch):
+    class FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
+
+    for payload in (ValueError("not json"), {"error": "maintenance"}):
+        lyrics._cache.clear()
+        monkeypatch.setattr(lyrics.requests, "get", lambda *a, _p=payload, **kw: FakeResp(_p))
+        got = lyrics.find(FakeYTM(plain="line 1\nline 2"), "ExmpleVid01")
+        assert got and got["source"] == "YouTube Music"
+        assert "ExmpleVid01" not in lyrics._cache

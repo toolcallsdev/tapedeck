@@ -52,7 +52,15 @@ def _lrclib_search(params: dict) -> list[dict]:
         raise SourceDown(f"LRCLIB {type(e).__name__}") from e
     if r.status_code != 200:
         raise SourceDown(f"LRCLIB {r.status_code}")
-    return r.json() or []
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise SourceDown("LRCLIB invalid JSON") from e
+    if data is None:
+        return []
+    if not isinstance(data, list):
+        raise SourceDown("LRCLIB unexpected response")
+    return [h for h in data if isinstance(h, dict)]
 
 
 MIN_LINES = 4  # fewer non-empty lines than this is a stub or a test upload, not a song's lyrics

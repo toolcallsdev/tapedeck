@@ -30,7 +30,7 @@ def parse_embed(html: str) -> tuple[str, list[Track], bool]:
     try:
         return _parse(html)
     except (AttributeError, KeyError, TypeError) as e:
-        raise ValueError(f"Spotify embed page has an unexpected shape ({type(e).__name__}: {e})") from e
+        raise ValueError("Spotify embed page has an unexpected shape; the page format may have changed") from e
 
 
 NOT_SHARED = ("Spotify won't show this playlist: it's private or it was deleted. In Spotify, open the playlist, "
@@ -76,5 +76,7 @@ def fetch(link: str) -> tuple[str, list[Track], bool]:
     kind, sid = parsed
     r = requests.get(f"https://open.spotify.com/embed/{kind}/{sid}", headers={"User-Agent": config.UA},
                      proxies=config.proxies(), timeout=20)
+    if r.status_code in (403, 404):
+        raise ValueError(NOT_SHARED)
     r.raise_for_status()
     return parse_embed(r.text)

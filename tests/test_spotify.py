@@ -80,5 +80,22 @@ def test_partial_data_does_not_crash():
 def test_malformed_pages_raise_valueerror(entity):
     try:
         parse_embed(page(entity))
-    except ValueError:
-        pass
+    except ValueError as e:
+        assert "TypeError" not in str(e) and "KeyError" not in str(e) and "AttributeError" not in str(e)
+
+
+def test_http_404_or_403_says_playlist_is_private_not_down(monkeypatch):
+    from tapedeck import spotify
+
+    class FakeResp:
+        def __init__(self, code):
+            self.status_code = code
+            self.text = ""
+
+        def raise_for_status(self):
+            raise spotify.requests.HTTPError(f"{self.status_code} Client Error")
+
+    for code in (403, 404):
+        monkeypatch.setattr(spotify.requests, "get", lambda *a, _c=code, **kw: FakeResp(_c))
+        with pytest.raises(ValueError, match="private or it was deleted"):
+            spotify.fetch("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")

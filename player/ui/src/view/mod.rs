@@ -759,6 +759,27 @@ pub(crate) fn bare_field(_: &iced::Theme, _: text_input::Status) -> text_input::
     }
 }
 
+/// Width of the capsule's parts that never shrink (everything but the seek bar), as `capsule` lays them out:
+/// padding, cover, title block, transport, the buttons at the end and the gaps between the five groups. Keep in
+/// step with `capsule`; a test checks they leave the seek bar room at the narrowest capsule and where the
+/// volume slider and sleep button join.
+#[cfg(test)]
+fn capsule_fixed_w(with_volume: bool, speaker_picker: bool) -> f32 {
+    let pad = th::CAPSULE_PAD_L + th::S12;
+    // Previous, Next and Repeat are 32 wide, Play is its own size, with S8 between the four.
+    let transport = 3.0 * th::ICON_BUTTON + th::PLAY_CAPSULE + 3.0 * th::S8;
+    // Heart, lyrics, queue and the volume button (plus the speaker button when there is one); then the sleep
+    // button and the slider when there is room; then a small spacer and the sidebar button; S2 between them all.
+    let volume_btn = th::ICON_BUTTON + if speaker_picker { th::S2 + th::ICON_BUTTON } else { 0.0 };
+    let mut items = vec![th::ICON_BUTTON, th::ICON_BUTTON, th::ICON_BUTTON, volume_btn];
+    if with_volume {
+        items.extend([th::ICON_BUTTON, th::VOLUME_W]);
+    }
+    items.extend([th::S2, th::ICON_BUTTON]);
+    let end = items.iter().sum::<f32>() + (items.len() - 1) as f32 * th::S2;
+    pad + th::COVER_CAPSULE + th::CAPSULE_INFO_W + transport + end + 4.0 * th::S14
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +793,21 @@ mod tests {
             album_id: album_id.map(Into::into),
             ..Default::default()
         }
+    }
+
+    /// The capsule's fixed parts leave the seek bar its minimum room at the
+    /// narrowest capsule, and again where the sleep button and volume slider join (with and without a speaker button).
+    #[test]
+    fn the_capsule_leaves_the_seek_bar_room() {
+        let need = th::CAPSULE_SEEK_MIN;
+        for picker in [false, true] {
+            let room = th::CAPSULE_MIN_W - capsule_fixed_w(false, picker);
+            assert!(room >= need, "narrowest capsule, speaker button {picker}: {room} left, {need} needed");
+            let room = th::CAPSULE_VOLUME_MIN_W - capsule_fixed_w(true, picker);
+            assert!(room >= need, "where the volume slider joins, speaker button {picker}: {room} left, {need} needed");
+        }
+        // The sleep button and slider join at a width that is itself a real capsule width.
+        assert!(th::CAPSULE_VOLUME_MIN_W <= th::CAPSULE_W && th::CAPSULE_MIN_W < th::CAPSULE_VOLUME_MIN_W);
     }
 
     /// "Don Toliver · NITROUS" under the title: the artist opens the artist page, the album the album page.

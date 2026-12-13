@@ -789,6 +789,20 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_yes_never_stands_in_for_the_own_server_check_on_loopback() {
+        // Yes was saved once; now a process this check can't vouch for holds the port.
+        let base = "http://127.0.0.1:4540";
+        let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
+        let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = Gate { own_port: || 4540, owner_ok: |_| false, ask: |_| false };
+        bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
+        let (server, queued) = bridge.share.take().unwrap();
+        assert!(!bridge.cleared(&server, &queued));
+        assert_eq!(bridge.writer.as_ref().unwrap().connection.server_share, Some(true));
+    }
+
+    #[test]
     fn the_own_server_gets_the_link_and_plain_http_elsewhere_never_does() {
         for (base, expected) in [("http://127.0.0.1:4540", true), ("http://192.168.1.20:4540", false)] {
             let session = Session { base: base.into(), token: "fixture".into() };

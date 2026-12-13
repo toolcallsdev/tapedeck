@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Tokens the System page, the agent permissions and the onboarding need, copied from `player/ui/src/theme.rs`
-/// with the same names and values.
+/// with the same values. Names match the Rust constants; the `motion` module's durations are `motion…` in seconds,
+/// and `SHADOW_TOAST` is its three parts.
 extension Th {
     // Settings: sections (`.sect`), boxes of rows (`.set`), the switch (`.tog`) and the segmented control (`.seg`).
     static let settingsRow: CGFloat = 56, settingsPadY: CGFloat = 9, settingsPadX: CGFloat = 16, settingsIconW: CGFloat = 20
@@ -23,8 +24,10 @@ extension Th {
     static let buttonLgH: CGFloat = 40, pillPadLg: CGFloat = 18
     static let dot: CGFloat = 10, dotCurrentW: CGFloat = 28, dotGap: CGFloat = 8, dotsPadY: CGFloat = 20
     static let navPill: CGFloat = 32, navPillPad: CGFloat = 13
-    /// How strong the close glyph on a pick's chip is.
+    /// Opacity of Autoplay rows on the Queue page; the Mac's onboarding uses it for the close glyph of a pick's chip.
     static let autoplayRow = 0.6
+    /// A control changing state (the switch), and the onboarding or its grid changing.
+    static let motionHover = 0.1, motionPaneOpen = 0.14
     static let iconSearch: CGFloat = 15, searchGap: CGFloat = 9, iconPager: CGFloat = 13
     /// The artist grid: a 104 pt tile with an 84 pt photo; a picked photo has a 2 pt accent ring inside a 5 pt halo
     /// and a 22 pt check. Photos that aren't picked dim once something is.

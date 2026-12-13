@@ -90,20 +90,23 @@ struct AgentPermissions: View {
 
     private func set(_ which: Permission, _ on: Bool) {
         guard owner, var p = perms, p.get(which) != on else { return }
+        let before = p
         p.set(which, on)
         perms = p
-        save { try await $0.setPermission(which, on) }
+        save(before) { try await $0.setPermission(which, on) }
     }
 
     private func setUndo(_ scope: UndoScope) {
         guard owner, var p = perms, p.undo != scope.rawValue else { return }
+        let before = p
         p.undo = scope.rawValue
         perms = p
-        save { try await $0.setUndo(scope) }
+        save(before) { try await $0.setUndo(scope) }
     }
 
-    /// Send one change. The switch has moved already; the server's answer is what stays.
-    private func save(_ change: @escaping (Client) async throws -> Permissions) {
+    /// Send one change. The switch has moved already; the server's answer is what stays. When the change fails,
+    /// the switch goes back to `before`, then to what the server has.
+    private func save(_ before: Permissions, _ change: @escaping (Client) async throws -> Permissions) {
         guard demo == nil, let client = session.client else { return }
         saves += 1
         let mine = saves
@@ -114,77 +117,12 @@ struct AgentPermissions: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                // Show what the server has, and why the change did not stick.
                 notify("Not changed: \(errorWords(error))")
-                if mine == saves { await load() }
+                if mine == saves {
+                    perms = before
+                    await load()
+                }
             }
         }
-    }
-}
-
-/// A button that draws its label and nothing else.
-struct BareButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label }
-}
-
-/// 36 × 22 switch (`.tog`): accent track and white knob when on, `fill-3` when off, 40% when it is read-only.
-/// The tap target is 44 pt; the layout keeps the 36 × 22.
-struct Tog: ToggleStyle {
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        let padX = (Th.minTap - Th.toggleW) / 2, padY = (Th.minTap - Th.toggleH) / 2
-        return Button {
-            configuration.isOn.toggle()
-        } label: {
-            Capsule().fill(configuration.isOn ? Th.accent : Th.fill3)
-                .frame(width: Th.toggleW, height: Th.toggleH)
-                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle().fill(configuration.isOn ? Th.knobOn : Th.text)
-                        .frame(width: Th.toggleKnob, height: Th.toggleKnob)
-                        .padding((Th.toggleH - Th.toggleKnob) / 2)
-                }
-                .opacity(enabled ? 1 : Th.disabled)
-                .padding(.horizontal, padX).padding(.vertical, padY)
-                .contentShape(Rectangle())
-                .padding(.horizontal, -padX).padding(.vertical, -padY)
-        }
-        .buttonStyle(BareButton())
-        .animation(.easeOut(duration: Th.motionToastOut), value: configuration.isOn)
-        .accessibilityRepresentation {
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-        }
-    }
-}
-
-/// Segmented control (`.seg`): a `fill-1` box with the chosen option on `fill-3`. Each option's tap target is 44 pt
-/// high; the layout keeps the box's own height.
-struct Seg: View {
-    let labels: [String]
-    let chosen: Int
-    let pick: (Int) -> Void
-
-    var body: some View {
-        let reach = (Th.minTap - Th.buttonSmH) / 2
-        return HStack(spacing: 0) {
-            ForEach(Array(labels.enumerated()), id: \.offset) { i, label in
-                Button {
-                    pick(i)
-                } label: {
-                    Text(label).style(Th.buttonSm, i == chosen ? Th.text : Th.text2).lineLimit(1)
-                        .padding(.vertical, Th.segmentPadY)
-                        .padding(.horizontal, Th.s12)
-                        .background(i == chosen ? Th.fill3 : Color.clear, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                        .padding(.vertical, reach)
-                        .contentShape(Rectangle())
-                        .padding(.vertical, -reach)
-                }
-                .buttonStyle(BareButton())
-                .accessibilityAddTraits(i == chosen ? .isSelected : [])
-            }
-        }
-        .padding(Th.s2)
-        .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rIconButton))
-        .overlay(RoundedRectangle(cornerRadius: Th.rIconButton).strokeBorder(Th.line, lineWidth: Th.lineW))
     }
 }

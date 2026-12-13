@@ -12,6 +12,7 @@ struct DoneStep: View {
             VStack(spacing: 0) {
                 title
                     .multilineTextAlignment(.center)
+                    .lineLimit(3)
                     .minimumScaleFactor(0.7)
                     .padding(.horizontal, Th.pageInset390)
                 Text("Your first Discover shelf is ready. It changes as you play.")
@@ -31,9 +32,10 @@ struct DoneStep: View {
         }
     }
 
+    /// "all set" stays on one line where the title wraps.
     private var title: AccentTitle {
         let end = model.username.map { ", \($0)." } ?? "."
-        return AccentTitle([("You're ", false), ("all set", true), (end, false)], Th.hero)
+        return AccentTitle([("You're ", false), ("all\u{00A0}set", true), (end, false)], Th.hero)
     }
 
     /// The first shelf, or why there isn't one yet.

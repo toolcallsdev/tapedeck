@@ -47,8 +47,7 @@ struct TasteStep: View {
 
     /// The picks as white pills; a tap takes one out.
     private var chips: some View {
-        let reach = (Th.minTap - Th.navPill) / 2
-        return WrapRows(spacing: Th.s8) {
+        WrapRows(spacing: Th.s8) {
             ForEach(model.taste.picks, id: \.artistId) { p in
                 Button {
                     model.taste.unpick(p.artistId)
@@ -60,9 +59,7 @@ struct TasteStep: View {
                     .padding(.horizontal, Th.navPillPad)
                     .frame(minHeight: Th.navPill)
                     .background(Th.text, in: Capsule())
-                    .padding(.vertical, reach)
-                    .contentShape(Rectangle())
-                    .padding(.vertical, -reach)
+                    .tapReach(y: (Th.minTap - Th.navPill) / 2)
                 }
                 .buttonStyle(BareButton())
                 .accessibilityLabel("Remove \(p.name)")
@@ -130,7 +127,7 @@ struct TasteStep: View {
                 }
             }
         }
-        .animation(.easeOut(duration: Th.motionSkeleton), value: cards.map(\.id))
+        .animation(.easeOut(duration: Th.motionPaneOpen), value: cards.map(\.id))
     }
 }
 

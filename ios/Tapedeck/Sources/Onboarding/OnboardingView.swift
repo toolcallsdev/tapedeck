@@ -23,7 +23,7 @@ struct OnboardingGate: ViewModifier {
                         .transition(.opacity)
                 }
             }
-            .animation(.easeOut(duration: Th.motionSkeleton), value: model == nil)
+            .animation(.easeOut(duration: Th.motionPaneOpen), value: model == nil)
             .task(id: session.account) { await check() }
     }
 

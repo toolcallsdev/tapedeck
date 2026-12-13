@@ -211,8 +211,9 @@ struct SystemPage: View {
             if status == nil { self.error = errorWords(error) } else { toast.show(errorWords(error)) }
             return
         }
-        who = try? await client.whoami()
-        counts = try? await client.queueCounts()
+        // A reload that fails keeps the last answer: the owner's switches don't go read-only.
+        if let answer = try? await client.whoami() { who = answer }
+        if let answer = try? await client.queueCounts() { counts = answer }
     }
 
     private func check() {
@@ -252,7 +253,7 @@ struct SystemPage: View {
                 session.signedOut()
                 return
             } catch {
-                toast.show("Refresh failed: \(errorWords(error))")
+                toast.show(errorWords(error))
                 return
             }
             if let s = try? await client.status() {
@@ -266,172 +267,6 @@ struct SystemPage: View {
 /// An error in words a person can read.
 func errorWords(_ error: any Error) -> String {
     (error as? ClientError)?.errorDescription ?? error.localizedDescription
-}
-
-// MARK: settings parts (`player/ui/src/view/settings.rs`)
-
-/// `.sect`: section title (17 / 600), an optional line under it, then the body 12 pt below.
-struct SettingsSection<Content: View>: View {
-    let title: String
-    var line: String? = nil
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(title).style(Th.section).accessibilityAddTraits(.isHeader)
-            if let line {
-                Text(line).style(Th.secondary, Th.text3).padding(.top, Th.sectLineGap)
-            }
-            content().padding(.top, Th.s12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, Th.sectionGap)
-    }
-}
-
-/// `.box`: `fill-1` with a `line` border. Put a `SettingsRule` between its rows.
-struct SettingsBox<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) { content() }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rBox))
-            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line, lineWidth: Th.lineW))
-    }
-}
-
-/// The 1 pt rule between the rows of a box.
-struct SettingsRule: View {
-    var body: some View {
-        Th.line.frame(height: Th.lineW).frame(maxWidth: .infinity)
-    }
-}
-
-/// `.set`: 56 pt minimum, the icon (18, in a 20 pt column), the title and an optional line, the control on the
-/// right. On a phone the control goes under the words when the title and the control don't fit side by side.
-struct SettingsRow<Control: View>: View {
-    let glyph: Character
-    let title: String
-    var line: String? = nil
-    @ViewBuilder let control: () -> Control
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: Th.s14) {
-                icon
-                words(beside: true)
-                control().fixedSize()
-            }
-            VStack(alignment: .leading, spacing: Th.s6) {
-                HStack(alignment: .center, spacing: Th.s14) {
-                    icon
-                    words(beside: false)
-                }
-                control().padding(.leading, Th.settingsIconW + Th.s14)
-            }
-        }
-        .padding(.vertical, Th.settingsPadY)
-        .padding(.horizontal, Th.settingsPadX)
-        .frame(maxWidth: .infinity, minHeight: Th.settingsRow, alignment: .leading)
-    }
-
-    private var icon: some View {
-        CodeGlyph(code: glyph, size: Th.icon, color: Th.text2).frame(width: Th.settingsIconW)
-    }
-
-    /// The title and its line. Beside a control the title stays on one line and decides whether the row fits; the
-    /// line wraps in the room that is left (its own width doesn't count).
-    @ViewBuilder private func words(beside: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if beside {
-                Text(title).style(Th.title).lineLimit(1).fixedSize()
-                if let line {
-                    Text(line).style(Th.secondary, Th.text3).lineLimit(4)
-                        .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                Text(title).style(Th.title)
-                if let line {
-                    Text(line).style(Th.secondary, Th.text3).lineLimit(4)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-extension SettingsRow where Control == EmptyView {
-    /// A row with nothing on the right.
-    init(glyph: Character, title: String, line: String? = nil) {
-        self.init(glyph: glyph, title: title, line: line) { EmptyView() }
-    }
-}
-
-/// A value on the right of a settings row (13.5, `text-2`).
-struct SettingsValue: View {
-    let text: String
-
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text).style(Th.bodySm, Th.text2).lineLimit(1)
-    }
-}
-
-/// The small pill button (`.btn.sm`): 28 pt high on `fill-2`, or no fill with a `line-2` border (ghost). `fill-3`
-/// while pressed, 40% when it can't be pressed. The tap target is 44 pt high; the layout keeps the 28.
-struct SmallPill: ButtonStyle {
-    enum Kind { case secondary, ghost }
-    var kind = Kind.secondary
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, Th.pillPadSm)
-            .frame(minHeight: Th.buttonSmH)
-            .background(fill(configuration.isPressed), in: Capsule())
-            .overlay(Capsule().strokeBorder(kind == .ghost ? Th.line2 : Color.clear, lineWidth: Th.lineW))
-            .opacity(enabled ? 1 : Th.disabled)
-            .padding(.vertical, (Th.minTap - Th.buttonSmH) / 2)
-            .contentShape(Rectangle())
-            .padding(.vertical, -(Th.minTap - Th.buttonSmH) / 2)
-    }
-
-    private func fill(_ pressed: Bool) -> Color {
-        if pressed { return Th.fill3 }
-        return kind == .secondary ? Th.fill2 : Color.clear
-    }
-}
-
-/// Loading: rows of blocks that pulse 1 → 0.6 → 1 (the Mac's `skeleton_rows`).
-struct SettingsSkeleton: View {
-    let rows: Int
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var low = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<rows, id: \.self) { k in
-                HStack(spacing: Th.s12) {
-                    Skel(w: Th.coverRow390, h: Th.coverRow390, r: Th.rCoverSm)
-                    VStack(alignment: .leading, spacing: Th.s6) {
-                        Skel(w: Th.skelLine1 - CGFloat(k % 3) * Th.skelLineStep, h: Th.skelLine1H)
-                        Skel(w: Th.skelLine2, h: Th.skelLine2H)
-                    }
-                }
-                .frame(height: Th.quickRow390)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(low ? Th.skeletonLow : 1)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: Th.motionSkeleton).repeatForever(autoreverses: true)) { low = true }
-        }
-        .accessibilityElement()
-        .accessibilityLabel("Loading")
-    }
 }
 
 // MARK: toast

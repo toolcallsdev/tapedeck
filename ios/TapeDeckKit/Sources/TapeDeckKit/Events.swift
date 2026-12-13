@@ -166,7 +166,8 @@ public final class Outbox: @unchecked Sendable {
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
             let step: Step = lock.withLock {
-                guard let sender, let account else { flushing = false; return .signedOut }
+                // `self.`: a local `sender` is declared below in this scope, and older compilers bind the name to it.
+                guard let sender = self.sender, let account = self.account else { flushing = false; return .signedOut }
                 guard let head = queue.first(where: { $0.account == account }) else { flushing = false; return .done }
                 return .send(head, sender)
             }

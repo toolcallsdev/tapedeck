@@ -1123,9 +1123,11 @@ async function vLibrary() {
 
 let activityTimer = null;
 async function vActivity() {
+  const live = fresh();
   clearTimeout(activityTimer);
   try {
     const jobs = await api("/api/jobs?limit=50");
+    if (!live()) return;
     const table = jobs.length ? h("table", { class: "table" },
       h("thead", {}, h("tr", {}, ["#", "Download", "Started by", "Progress", "Status", "When", ""].map((c) => h("th", { text: c })))),
       h("tbody", {}, jobs.map((j) => h("tr", {},
@@ -1136,9 +1138,9 @@ async function vActivity() {
         h("td", { class: "muted", text: (j.created || "").slice(0, 16).replace("T", " ") }),
         h("td", {}, j.done && j.status !== "undone" ? h("button", { class: "btn danger", onclick: () => undo(j) }, icon("arrow-counter-clockwise"), "Undo") : null)))))
       : emptyFill("list-checks", "Downloads you or an agent start show up here.", "search");
-    if (location.hash.startsWith("#/activity")) view.replaceChildren(page("Activity", h("button", { class: "btn", onclick: vActivity }, icon("arrow-clockwise"), "Refresh")), table);
-    if (jobs.some((j) => j.status === "queued" || j.status === "running")) activityTimer = setTimeout(() => location.hash.startsWith("#/activity") && vActivity(), 3000);
-  } catch (err) { view.replaceChildren(page("Activity"), failed(err, vActivity)); }
+    view.replaceChildren(page("Activity", h("button", { class: "btn", onclick: vActivity }, icon("arrow-clockwise"), "Refresh")), table);
+    if (jobs.some((j) => j.status === "queued" || j.status === "running")) activityTimer = setTimeout(() => live() && vActivity(), 3000);
+  } catch (err) { if (live()) view.replaceChildren(page("Activity"), failed(err, vActivity)); }
 }
 async function undo(j) {
   if (!confirm(`Delete the ${j.done} file(s) download #${j.id} added to your library?`)) return;

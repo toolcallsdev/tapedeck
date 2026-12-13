@@ -185,3 +185,30 @@ def test_stale_desktop_view_answers_do_not_overwrite_the_current_page():
     Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ albumDrew: draws.slice(0, libDrawsBefore - 1), libDrewAfterNav: draws.slice(libDrawsBefore) })));
     """)
     assert got == {"albumDrew": [], "libDrewAfterNav": []}
+
+
+def test_stale_activity_answers_do_not_draw_or_arm_timer():
+    # Signed out (hash still #/activity) or navigated away: late success must not render/arm timer, late error must not overwrite.
+    got = run("let activityTimer = null;\n" + fn("vActivity") + """
+    let viewSeq = 0;
+    const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
+    globalThis.location = { hash: "#/activity" };
+    let timers = 0;
+    globalThis.setTimeout = (fn, ms) => { timers++; return timers; };
+    globalThis.clearTimeout = () => {};
+    const draws = [];
+    const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
+    const h = (tag, attrs = {}) => attrs.text || tag;
+    const icon = () => "ic", page = (t) => t, failed = () => "failed", emptyFill = () => "empty";
+    let resolveJobs, rejectJobs;
+    let call = 0;
+    const api = () => (++call === 1 ? new Promise((r) => { resolveJobs = r; }) : new Promise((_, rej) => { rejectJobs = rej; }));
+    const p1 = vActivity();
+    fresh();  // signed out while location.hash is still #/activity
+    resolveJobs([{ id: 1, status: "running", label: "old" }]);
+    const p2 = vActivity();
+    fresh();  // navigated away before /api/jobs failed
+    rejectJobs(new Error("502"));
+    Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ draws, timers })));
+    """)
+    assert got == {"draws": [], "timers": 0}

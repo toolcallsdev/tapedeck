@@ -52,6 +52,7 @@
 //!   TAPEDECK_UPDATE_URL=<url>       macOS: read the update manifest here (allows loopback, checks on every launch)
 //!   TAPEDECK_UPDATE_APP=<path.app>  macOS: update this bundle instead of the running one (update.rs)
 //!   TAPEDECK_UPDATE_AUTO=1          macOS: press Install as soon as an update shows, quit after the outcome
+//!   TAPEDECK_PLACE=dmg|translocated show the Move to Applications prompt for a made-up place (placement.rs)
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -63,7 +64,7 @@
 use iced::{Element, Size, Subscription, Task, window};
 use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
-use tapedeck_core::AudioBackend;
+use tapedeck_core::{AudioBackend, Repeat};
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
@@ -120,6 +121,21 @@ impl SessionStore for Keychain {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(f, format!("{v}"));
+        }
+    }
+    fn repeat(&self) -> Repeat {
+        support_file("repeat").and_then(|f| std::fs::read_to_string(f).ok()).map_or(Repeat::Off, |s| Repeat::parse(&s))
+    }
+    fn save_repeat(&self, r: Repeat) {
+        // Dev-harness runs never change the owner's saved repeat mode.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("repeat") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, r.as_str());
         }
     }
     fn output_device(&self) -> Option<String> {
@@ -244,9 +260,13 @@ mod anywhere;
 mod awake;
 mod backrooms;
 mod deeplink;
+/// The modal card the update window and the Move to Applications prompt share.
+mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+/// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
+mod placement;
 mod session;
 mod setup;
 /// Self-updater across macOS (DMG + .app), Windows (zip), and Linux (tar.gz).
@@ -257,6 +277,7 @@ struct Desktop {
     app: App,
     setup: setup::Setup,
     updater: update::Updater,
+    mover: placement::Mover,
     shot: Option<String>,
     play_shelf: Option<(String, usize)>,
     queue_shelf: Option<(String, usize)>,
@@ -287,6 +308,7 @@ enum Msg {
     StepBack,
     Setup(setup::Msg),
     Update(update::Msg),
+    Place(placement::Msg),
     Capture,
     Captured(window::Screenshot),
     StartBench,
@@ -473,6 +495,14 @@ fn boot() -> (Desktop, Task<Msg>) {
     let dev = env("TAPEDECK_TOKEN").is_some();
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
     perf_mark("setup checked");
+    #[cfg(target_os = "windows")]
+    {
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu {
+            local: setup.is_local(),
+            lan: setup.lan_address().map(str::to_owned),
+            open: false,
+        });
+    }
     tasks.push(setup_task.map(Msg::Setup));
     let dev_server = env("TAPEDECK_KEEP_ON").filter(|v| v != "0").and_then(|_| Some((port_of(&base)?, env("TAPEDECK_TOKEN")?)));
     let power = env("TAPEDECK_POWER").and_then(|v| power_from_env(&v));
@@ -514,6 +544,8 @@ fn boot() -> (Desktop, Task<Msg>) {
     let (updater, update_task) = update::Updater::boot(quiet_mode());
     perf_mark("updater checked");
     tasks.push(update_task.map(Msg::Update));
+    let (mover, place_task) = placement::Mover::boot();
+    tasks.push(place_task.map(Msg::Place));
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     let onboard_window = starts_onboarding();
@@ -524,6 +556,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         app,
         setup,
         updater,
+        mover,
         shot,
         play_shelf,
         queue_shelf,
@@ -555,6 +588,14 @@ fn starts_onboarding() -> bool {
     local::read_mode(&local::paths(&local::home())).is_none() && Keychain.load().is_none()
 }
 
+/// Mirror setup's local-server mode and LAN address into the in-app desktop menu (Windows only; no-op elsewhere).
+fn sync_desktop_menu(app: &mut App, setup: &setup::Setup) {
+    if let Some(dm) = &mut app.desktop_menu {
+        dm.local = setup.is_local();
+        dm.lan = setup.lan_address().map(str::to_owned);
+    }
+}
+
 /// Give the window the onboarding's shape while an onboarding screen shows, and the player's back after.
 fn sync_window(d: &mut Desktop) -> Task<Msg> {
     let want = d.setup.covers_window() || d.app.onboarding_step().is_some();
@@ -582,7 +623,11 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
         )
     );
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
-    let t = update_inner(d, m);
+    let card_was_up = card_up(d);
+    let mut t = update_inner(d, m);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     if ui_only {
         return t;
     }
@@ -621,7 +666,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             window::latest().and_then(|id| window::minimize(id, false).chain(window::gain_focus(id)))
         }
         Msg::Backrooms(event) => d.backrooms.update(&mut d.app, event),
-        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms)) => {
+        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms | Message::ShareWithServer(_))) => {
             d.backrooms.controls(&mut d.app, m)
         }
         Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
@@ -645,8 +690,18 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             }
             Task::none()
         }
-        Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::Setup(m) => {
+            let t = d.setup.update(m, &mut d.app).map(Msg::Setup);
+            sync_desktop_menu(&mut d.app, &d.setup);
+            t
+        }
+        Msg::App(Message::DesktopAction(action)) => {
+            let close = d.app.update(Message::DesktopAction(action)).map(Msg::App);
+            let run = d.setup.desktop_action(action).map(Msg::Setup);
+            Task::batch([close, run])
+        }
         Msg::Update(m) => d.updater.update(m).map(Msg::Update),
+        Msg::Place(m) => d.mover.update(m).map(Msg::Place),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
@@ -658,6 +713,14 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             match p {
                 Some(p) => d.app.update(Message::ImportPath(p)).map(Msg::App),
                 None => Task::none(),
+            }
+        }
+        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
+            match dialog::card_key(&e) {
+                dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
+                _ => Task::none(),
             }
         }
         Msg::App(Message::OpenLink(url)) => {
@@ -805,12 +868,16 @@ fn window_size() -> (f32, f32) {
         .unwrap_or((1440.0, 900.0))
 }
 
+/// A card shows over the player (the same test `view` uses).
+fn card_up(d: &Desktop) -> bool {
+    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
+}
+
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    match d.updater.view().filter(|_| !d.setup.busy()) {
-        Some(banner) => iced::widget::stack![frame, banner.map(Msg::Update)].into(),
-        None => frame,
-    }
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
+    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    dialog::over(frame, card.filter(|_| !d.setup.busy()))
 }
 
 fn subscription(d: &Desktop) -> Subscription<Msg> {
@@ -1135,5 +1202,23 @@ mod tests {
             let err = open_browser(bad).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
+    }
+
+    #[test]
+    fn sync_desktop_menu_mirrors_setup_local_and_lan_without_enabling_on_macos() {
+        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        let (mut app, _) = App::new("http://127.0.0.1:9", Box::new(EnvSession(session)), Box::new(NoAudio("test".into())));
+        let (setup, _) = setup::Setup::boot(true, true);
+        // Remains None when disabled (macOS/Linux).
+        sync_desktop_menu(&mut app, &setup);
+        assert!(app.desktop_menu.is_none());
+
+        // Updates local + lan while preserving open when enabled (Windows).
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu { local: true, lan: Some("old".into()), open: true });
+        sync_desktop_menu(&mut app, &setup);
+        assert_eq!(
+            app.desktop_menu,
+            Some(tapedeck_ui::DesktopMenu { local: setup.is_local(), lan: setup.lan_address().map(str::to_owned), open: true })
+        );
     }
 }

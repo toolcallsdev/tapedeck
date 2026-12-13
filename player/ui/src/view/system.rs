@@ -1,15 +1,15 @@
 //! System (`system.png`): two columns of boxes. Server (address, version, the signed-in
-//! account with Sign out), Library (songs, Navidrome, rules), YouTube audio (reachable
+//! account with Sign out), Phone (Pair a phone: a one-time QR code the phone app scans), Library (songs, Navidrome, rules), YouTube audio (reachable
 //! chip with Check now, yt-dlp, the download queue) and Genius (feed age with Refresh,
 //! listening events).
 
 use super::El;
 use super::parts::{page, page_head};
 use super::settings::{boxed, sect, set_row, two_columns};
-use crate::app::{App, Load, Message, Route};
+use crate::app::{App, Load, Message, Pairing, Route};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill, Tone};
-use iced::widget::{Space, row};
+use iced::widget::{Space, column, container, qr_code, row};
 use tapedeck_core::Status;
 
 /// A value on the right of a settings row (13.5, `text-2`).
@@ -62,7 +62,24 @@ impl App {
             set_row(icon::DISC, "Navidrome", Some("Rescans after each download and undo".to_owned()), navidrome),
             set_row(icon::SHIELD_CHECK, "Private rules", None, value(count(s.private_rules.map(u64::from)))),
         ]);
-        vec![sect("Server", None, server), sect("Library", None, library)]
+        let pair_label = if self.pairing_busy {
+            "Making a code…"
+        } else if self.pairing.is_some() {
+            "New code"
+        } else {
+            "Pair a phone"
+        };
+        let pair = boxed(vec![set_row(
+            icon::DEVICE_MOBILE,
+            "Pair a phone",
+            Some("Sign in on the phone app by scanning a code".to_owned()),
+            w::pill(None, pair_label, &[], Pill::Secondary, true, (!self.pairing_busy).then_some(Message::PairPhone)),
+        )]);
+        let phone: El<'a> = match &self.pairing {
+            Some(p) => column![pair, Space::new().height(th::S18), pairing_card(p)].into(),
+            None => pair,
+        };
+        vec![sect("Server", None, server), sect("Phone", None, phone), sect("Library", None, library)]
     }
 
     fn system_right<'a>(&'a self, s: &'a Status) -> Vec<El<'a>> {
@@ -106,6 +123,28 @@ impl App {
         )]);
         vec![sect("YouTube audio", None, youtube), sect("Genius", None, genius), sect("Move to Tapedeck", None, import)]
     }
+}
+
+/// The pairing QR code, drawn like the onboarding's phone step, with the code as text and its countdown under it.
+fn pairing_card(p: &Pairing) -> El<'_> {
+    let code = qr_code(&p.qr).total_size(th::QR_CODE).style(|_| qr_code::Style { cell: th::BASE, background: th::TEXT });
+    let left = p.left(crate::when::now_secs());
+    column![
+        w::shadow_one(
+            container(code).center(th::QR_BOX).style(|_| container::Style { background: Some(th::TEXT.into()), border: th::radius(th::R_HERO), ..Default::default() }),
+            th::R_HERO,
+            th::SHADOW_COVER[0]
+        ),
+        Space::new().height(th::S18),
+        w::t(p.shown(), th::MONO_FIELD, th::TEXT),
+        Space::new().height(th::S6),
+        row![w::ico(icon::TIMER, th::ICON_SEARCH, th::TEXT_2), w::t(format!("Works once. Expires in {}:{:02}", left / 60, left % 60), th::SECONDARY, th::TEXT_2)]
+            .spacing(th::S6)
+            .align_y(iced::Center),
+    ]
+    .align_x(iced::Center)
+    .width(iced::Length::Fill)
+    .into()
 }
 
 #[cfg(test)]

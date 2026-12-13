@@ -41,6 +41,19 @@ def test_listeners_counts_devices_that_played_in_the_last_ten_minutes(client):
     assert client.get("/api/listeners", headers=h(OWNER)).json() == {"devices": 2}
 
 
+def test_listeners_counts_phones_behind_tailscale_serve(client, monkeypatch):
+    """Listen Anywhere proxies through 127.0.0.1 with Tailscale headers: that phone is another device."""
+    monkeypatch.setenv("TAPEDECK_BEHIND_TAILSCALE_SERVE", "1")
+    with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False), client=("127.0.0.1", 50000)) as local:
+        # The Mac itself on 127.0.0.1 without Tailscale headers still does not count.
+        assert local.post("/api/events", headers=h(OWNER), json={"track": T, "event": "play"}).status_code == 200
+        assert local.get("/api/listeners", headers=h(OWNER)).json() == {"devices": 0}
+        # A phone arriving over Tailscale Serve does count.
+        ts = {**h(OWNER), "Tailscale-User-Login": "owner@example.com", "X-Forwarded-For": "100.64.1.5"}
+        assert local.post("/api/events", headers=ts, json={"track": T, "event": "play"}).status_code == 200
+        assert local.get("/api/listeners", headers=h(OWNER)).json() == {"devices": 1}
+
+
 def test_listeners_is_for_the_owner_only(client):
     assert client.get("/api/listeners").status_code == 401
     assert client.get("/api/listeners", headers=h(AGENT)).status_code == 403

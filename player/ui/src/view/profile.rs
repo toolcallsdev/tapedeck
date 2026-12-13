@@ -1,7 +1,6 @@
 //! Profile (`mockups-2026-12-07/direction-1/07-profile.png`): who you are, this week's numbers, this month's top
 //! artists and songs, your playlists and what you played last, with "Replay welcome tour" and "Edit profile".
 use super::El;
-use super::parts::empty;
 use crate::app::{App, Load, Message, Route};
 use crate::covers::{PX_SHELF, PX_SMALL, Slot};
 use crate::onboard::{self as ob, Step};
@@ -15,6 +14,14 @@ use tapedeck_core::{PlayedTrack, PlaylistCard, Profile, TopArtist, Track};
 /// The person's initial, as the account button and the Profile page show it.
 pub(crate) fn initial(name: &str) -> Option<String> {
     name.trim().chars().next().map(|c| c.to_uppercase().to_string())
+}
+
+pub(crate) const fn empty_playlists_hint(macos: bool) -> &'static str {
+    w::platform_str(
+        macos,
+        "No playlists yet. Paste a playlist link in ⌘K, or import one from the welcome tour.",
+        "No playlists yet. Paste a playlist link in Ctrl+K, or import one from the welcome tour.",
+    )
 }
 
 /// How many cards of `item` width fit `width` with at least `gap` between them (at most `max`).
@@ -64,7 +71,13 @@ impl App {
         };
         let mut body = column![self.profile_head(p), Space::new().height(th::S24)];
         if let Some(status) = &self.backrooms {
-            let (caption, controls) = if let Some(name) = &status.username {
+            let (caption, controls) = if let (Some(_), Some(question)) = (&status.username, &status.asking) {
+                // Mouse only, and the safe choice first: Enter or Space can't hand the token over.
+                (question.clone(), row![
+                    w::pill(None, "Don't share", &[], Pill::Primary, true, Some(Message::ShareWithServer(false))),
+                    w::pill(None, "Share", &[], Pill::Ghost, true, Some(Message::ShareWithServer(true)))
+                ])
+            } else if let Some(name) = &status.username {
                 let (label, suffix) = if status.paused { ("Resume sharing", " · Sharing paused") } else { ("Pause sharing", "") };
                 (format!("Connected as @{name}{suffix}"), row![
                     w::pill(None, label, &[], Pill::Ghost, true, Some(Message::PauseSharing)),
@@ -143,9 +156,12 @@ impl App {
 
     fn top_artists<'a>(&'a self, artists: &'a [TopArtist], width: f32) -> El<'a> {
         if artists.is_empty() {
-            return empty(icon::MUSIC_NOTES, "No plays this month yet", "Artists you play most show here.", None);
+            // A line, like the song lists: `empty` fills the page, and inside this scrolling page it drew nothing,
+            // not even the section's title.
+            return w::t("No plays this month yet. Artists you play most show here.", th::SECONDARY, th::TEXT_2).into();
         }
         let n = fit(width, th::PROFILE_ARTIST, th::S8, artists.len());
+        let slots = fit(width, th::PROFILE_ARTIST, th::S8, usize::MAX);
         let cards = artists.iter().take(n).map(|a| {
             let t = Track { title: a.name.clone(), cover: a.cover.clone(), ..Default::default() };
             let card = column![
@@ -161,14 +177,15 @@ impl App {
                 .on_press_maybe(a.artist_id.clone().map(|id| Message::Go(Route::Artist(id))))
                 .into()
         });
-        spread(cards.collect())
+        spread(cards.collect(), slots, th::PROFILE_ARTIST)
     }
 
     fn playlist_cards<'a>(&'a self, lists: &'a [PlaylistCard], width: f32) -> El<'a> {
         if lists.is_empty() {
-            return empty(icon::LIST_CHECKS, "No playlists yet", "Paste a playlist link in ⌘K, or import one from the welcome tour.", None);
+            return w::t(empty_playlists_hint(w::IS_MACOS), th::SECONDARY, th::TEXT_2).into();
         }
         let n = fit(width, th::PROFILE_PLAYLIST, th::S8, lists.len());
+        let slots = fit(width, th::PROFILE_PLAYLIST, th::S8, usize::MAX);
         let cards = lists.iter().take(n).map(|p| -> El<'a> {
             column![
                 self.mosaic(&p.covers, th::PROFILE_PLAYLIST),
@@ -179,7 +196,7 @@ impl App {
             .width(th::PROFILE_PLAYLIST)
             .into()
         });
-        spread(cards.collect())
+        spread(cards.collect(), slots, th::PROFILE_PLAYLIST)
     }
 
     /// One cover, or four in a square when the playlist has them.
@@ -258,17 +275,25 @@ fn section<'a>(title: &'a str, sub: &str) -> El<'a> {
     .into()
 }
 
-/// Cards spread across the column (`justify-content: space-between`).
-fn spread<'a>(cards: Vec<El<'a>>) -> El<'a> {
-    let n = cards.len();
+/// Cards spread across the column (`justify-content: space-between`) over `slots` places of `item` width: fewer
+/// cards than places keep the full row's spacing from the left, instead of two cards pushed to opposite edges.
+fn spread<'a>(cards: Vec<El<'a>>, slots: usize, item: f32) -> El<'a> {
+    let blanks = placeholders(cards.len(), slots);
+    let all: Vec<El<'a>> = cards.into_iter().chain((0..blanks).map(|_| Space::new().width(item).into())).collect();
+    let n = all.len();
     let mut r = row![].align_y(iced::Alignment::Start);
-    for (i, c) in cards.into_iter().enumerate() {
+    for (i, c) in all.into_iter().enumerate() {
         r = r.push(c);
         if i + 1 < n {
             r = r.push(Space::new().width(Length::Fill));
         }
     }
     r.into()
+}
+
+/// Empty places that keep the spacing of a full row.
+fn placeholders(cards: usize, slots: usize) -> usize {
+    slots.saturating_sub(cards)
 }
 
 /// Four numbers in one box, split by hairlines.
@@ -303,6 +328,17 @@ fn stats<'a>(p: &Profile) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two playlists in a column that fits four keep the four-card spacing (the 0.5.0 capture had them at opposite
+    /// edges with the middle empty).
+    #[test]
+    fn a_short_row_keeps_the_full_rows_spacing() {
+        let slots = fit(520.0, th::PROFILE_PLAYLIST, th::S8, usize::MAX);
+        assert!(slots >= 3, "{slots}");
+        assert_eq!(placeholders(2, slots), slots - 2);
+        assert_eq!(placeholders(slots, slots), 0);
+        assert_eq!(placeholders(slots + 3, slots), 0);
+    }
 
     #[test]
     fn cards_fit_the_column() {

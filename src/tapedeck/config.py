@@ -1,11 +1,27 @@
 """Settings come from environment variables only; nothing here identifies the owner."""
+import math
 import os
-import random
+import re
 import shutil
 import time
 from pathlib import Path
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+
+def env_path() -> Path:
+    return Path.home() / ".config/tapedeck/env"
+
+
+def port(default: int = 4540) -> int:
+    raw = (os.environ.get("TAPEDECK_PORT") or "").strip()
+    if not raw:
+        return default
+    try:
+        n = int(raw)
+    except ValueError:
+        return default
+    return n if 1 <= n <= 65535 else default
 
 
 def proxy() -> str | None:
@@ -18,7 +34,8 @@ def proxies() -> dict | None:
 
 
 def data_dir() -> Path:
-    d = Path(os.environ.get("TAPEDECK_DATA", Path.home() / ".local/share/tapedeck")).expanduser()
+    raw = (os.environ.get("TAPEDECK_DATA") or "").strip()
+    d = Path(raw or (Path.home() / ".local/share/tapedeck")).expanduser()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -32,22 +49,43 @@ def library() -> Path:
 
 def pause() -> None:
     """Sleep between downloads so YouTube doesn't start answering 403. TAPEDECK_SLEEP='3-8' (seconds)."""
-    lo, _, hi = os.environ.get("TAPEDECK_SLEEP", "3-8").partition("-")
-    lo_f, hi_f = float(lo), float(hi or lo)
+    raw = (os.environ.get("TAPEDECK_SLEEP") or "").strip() or "3-8"
+    lo, _, hi = raw.partition("-")
+    try:
+        lo_f, hi_f = float(lo), float(hi or lo)
+        if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
+            lo_f, hi_f = 3.0, 8.0
+    except ValueError:
+        lo_f, hi_f = 3.0, 8.0
     if hi_f > 0:
-        time.sleep(random.uniform(lo_f, hi_f))
+        import random
+        lo_f = max(0.0, lo_f)
+        time.sleep(random.uniform(min(lo_f, hi_f), max(lo_f, hi_f)))
+
+
+def _unquote(value: str) -> str:
+    val = value.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
 
 
 def load_env_file(path: Path | None = None) -> None:
     """KEY=VALUE lines from ~/.config/tapedeck/env; real environment variables win."""
-    path = path or Path.home() / ".config/tapedeck/env"
+    path = path or env_path()
     if not path.exists():
         return
     for line in path.read_text().splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
         key, sep, value = line.partition("=")
-        if sep and not line.lstrip().startswith("#"):
-            key = key.strip().removeprefix("export ").strip()
-            os.environ.setdefault(key, value.strip().strip("'\""))
+        if not sep:
+            continue
+        key = re.sub(r"^export\s+", "", key.lstrip()).strip()
+        if not key:
+            continue
+        os.environ.setdefault(key, _unquote(value))
 
 
 def js_runtimes() -> dict:

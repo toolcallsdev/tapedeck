@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, fs};
+use tapedeck_core::Repeat;
 use tapedeck_ui::{Session, SessionStore};
 
 pub const LABEL: &str = "com.tapedeck.app.server";
@@ -567,7 +568,7 @@ fn has_quarantine(path: &Path) -> bool {
     n >= 0
 }
 
-fn quarantined_anywhere(path: &Path) -> bool {
+pub fn quarantined_anywhere(path: &Path) -> bool {
     if has_quarantine(path) {
         return true;
     }
@@ -1800,6 +1801,34 @@ pub fn token_target_ok(port: u16) -> bool {
     listener_is_ours(&host::listeners(port), host::job_pid())
 }
 
+/// The app's own managed server holds `port`: Local mode, the saved port, and every listener is the service's process.
+/// Stricter than `token_target_ok`, which also trusts any process of this user's while no managed job runs (an
+/// `ssh -L` tunnel, a server started by hand). Blocking, like `token_target_ok`.
+pub fn own_server(port: u16) -> bool {
+    let p = paths(&home());
+    read_mode(&p) == Some(Mode::Local) && port == self::port(&p) && managed_listener(port)
+}
+
+/// launchd and systemd name the job's PID: every listener must be that process, run by this user.
+#[cfg(not(windows))]
+fn managed_listener(port: u16) -> bool {
+    job_owns(&host::listeners(port), host::job_pid())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn job_owns(found: &[Listener], job: Option<i32>) -> bool {
+    job.is_some() && listener_is_ours(found, job)
+}
+
+/// Task Scheduler names no PID: every listener must be our runtime's pythonw, run by this user.
+#[cfg(windows)]
+fn managed_listener(port: u16) -> bool {
+    let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
+    let pids = win::listening_pids(port);
+    !pids.is_empty()
+        && pids.iter().all(|&pid| win::process(pid).is_some_and(|(user, exe)| listener_mine(user, &exe, &ours, || true)))
+}
+
 /// True when the server on `port` accepts this token (`/api/whoami` → 200). The token is sent only when the
 /// listener passes `token_target_ok`.
 pub fn token_works(port: u16, token: &str) -> bool {
@@ -1829,8 +1858,14 @@ pub fn healthy(port: u16) -> bool {
 }
 
 /// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.
-pub fn listening_devices(port: u16, token: &str) -> Option<u32> {
-    devices_at(loopback(port), token)
+/// Like `owner_get`: the token goes only to a listener that passes `token_target_ok`, unless `trusted` (the dev
+/// harness, which was handed its own server and token).
+pub fn listening_devices(port: u16, token: &str, trusted: bool) -> Option<u32> {
+    devices_if(port, token, |p| trusted || token_target_ok(p))
+}
+
+fn devices_if(port: u16, token: &str, owner_ok: impl Fn(u16) -> bool) -> Option<u32> {
+    owner_ok(port).then(|| devices_at(loopback(port), token)).flatten()
 }
 
 fn devices_at(addr: SocketAddr, token: &str) -> Option<u32> {
@@ -2122,6 +2157,12 @@ impl SessionStore for DesktopStore {
     }
     fn save_volume(&self, v: f32) {
         self.inner.save_volume(v)
+    }
+    fn repeat(&self) -> Repeat {
+        self.inner.repeat()
+    }
+    fn save_repeat(&self, r: Repeat) {
+        self.inner.save_repeat(r)
     }
     fn output_device(&self) -> Option<String> {
         self.inner.output_device()
@@ -2703,6 +2744,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_named_job_is_the_own_server() {
+        let mine = |pid| Listener { pid, mine: true };
+        // No managed job (an ssh tunnel or a hand-started server of this user's): not the own server.
+        assert!(!job_owns(&[mine(40)], None));
+        assert!(job_owns(&[mine(40)], Some(40)));
+        assert!(!job_owns(&[mine(40), mine(41)], Some(40)));
+        assert!(!job_owns(&[], Some(40)));
+    }
+
+    #[test]
     fn lsof_and_launchctl_output_parse() {
         let out = "p575\nu501\nf15\nf16\np579\nu0\nf12\n";
         assert_eq!(parse_lsof(out, 501), vec![Listener { pid: 575, mine: true }, Listener { pid: 579, mine: false }]);
@@ -2720,6 +2771,17 @@ mod tests {
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
         let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: true }], None);
         assert!(token_works_if(port, "owner-token-secret", same_user));
+        assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
+    }
+
+    #[test]
+    fn device_count_is_not_asked_of_another_users_listener() {
+        let (port, seen) = serve("{\"devices\": 3}");
+        let other_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: false }], None);
+        assert_eq!(devices_if(port, "owner-token-secret", other_user), None);
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
+        let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: true }], None);
+        assert_eq!(devices_if(port, "owner-token-secret", same_user), Some(3));
         assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
     }
 

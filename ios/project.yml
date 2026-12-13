@@ -77,6 +77,9 @@ targets:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: Tapedeck connects to the music server you run at home.
+        # Signing in by scanning the Mac's "Pair a phone" code. The app registers no URL scheme: the code comes only
+        # from this camera, so another app can't claim tapedeck:// links and take it.
+        NSCameraUsageDescription: Tapedeck scans the code your Mac shows under Pair a phone, to sign you in.
         UIBackgroundModes: [audio]
     settings:
       base:

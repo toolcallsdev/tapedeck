@@ -1,4 +1,5 @@
-//! Backrooms requests never carry the Tapedeck token, and vice versa.
+//! Backrooms requests never carry the Tapedeck token. The Backrooms token goes to a Tapedeck server in one place
+//! only, `share_request`, and only after `scope` allows that server.
 //! A single writer orders activity updates and the final clear on shutdown.
 use crate::nowplaying::Now;
 use iced::{Task, futures::SinkExt};
@@ -253,7 +254,7 @@ async fn pair(origin: String, code: String) -> Option<Connection> {
     if !token.starts_with("br_app_") || username.is_empty() {
         return None;
     }
-    Some(Connection { credentials: Session { base: origin, token }, username, paused: false })
+    Some(Connection { credentials: Session { base: origin, token }, username, paused: false, server_share: None })
 }
 
 fn revoke(connection: Connection) -> Task<Msg> {
@@ -286,6 +287,134 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
     Some(request.bearer_auth(local_token).send().await.ok()?.status().as_u16())
 }
 
+/// Where the Backrooms link may go. Whoever runs the signed-in server can read the copy it keeps, and act as you
+/// on Backrooms with it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    /// This computer's own server: http://127.0.0.1 on the app's own port, held by the managed server (`local::own_server`).
+    Own,
+    /// Another server over HTTPS: ask the user first. The answer is kept.
+    Ask(String),
+    /// Plain HTTP to a home-network IP address (private IPv4, Tailscale's 100.64/10, IPv6 ULA): ask first, and say the
+    /// connection isn't encrypted. The answer is kept, like HTTPS (owner decision, PR #48). Holds the address.
+    AskPlain(String),
+    /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
+    /// Who holds a local port can change, so no answer is kept for it.
+    AskEachTime(String),
+    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), or any other
+    /// scheme. Never sent.
+    Refuse,
+}
+
+/// A home-network address: private IPv4, Tailscale and other CGNAT (100.64/10), IPv6 unique local (fc00::/7), and
+/// those written as IPv4-mapped IPv6.
+fn home_network(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00 || v6.to_ipv4_mapped().is_some_and(|v4| home_network(v4.into())),
+    }
+}
+
+fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Scope {
+    use std::net::{IpAddr, Ipv4Addr};
+    let here = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
+    // Every name for this computer. Only the exact address the app's own server is reached at can be `Own`: the server
+    // binds IPv4, and lsof can't see another account's listener on [::1] or 127.0.0.2.
+    let local = match server.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => here(ip.into()),
+        Some(url::Host::Ipv6(ip)) => here(ip.into()) || ip.to_ipv4_mapped().is_some_and(|v4| here(v4.into())),
+        None => false,
+    };
+    let origin = || server.origin().ascii_serialization();
+    match server.scheme() {
+        "http"
+            if server.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                && server.port_or_known_default() == Some(own_port)
+                && owner_ok(own_port) =>
+        {
+            Scope::Own
+        }
+        "http" | "https" if local => Scope::AskEachTime(origin()),
+        "https" => Scope::Ask(origin()),
+        "http" => match server.host() {
+            Some(url::Host::Ipv4(ip)) if home_network(ip.into()) => Scope::AskPlain(server.host_str().unwrap_or_default().into()),
+            Some(url::Host::Ipv6(ip)) if home_network(ip.into()) => Scope::AskPlain(server.host_str().unwrap_or_default().into()),
+            _ => Scope::Refuse,
+        },
+        _ => Scope::Refuse,
+    }
+}
+
+/// What a queued link does once `scope` has an answer.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Put,
+    /// Take the server's copy down. A DELETE carries no Backrooms token.
+    Delete,
+    Nothing,
+    /// The Profile page asks `question`. `keep`: the answer is saved for this music account.
+    Ask { question: String, keep: bool },
+}
+
+fn question(server: &str, plain: bool) -> String {
+    let unencrypted = if plain { " This connection isn't encrypted, so share only on a network you trust." } else { "" };
+    format!("Share your Backrooms link with {server}?{unencrypted} Its owner could see what you play and act as you on Backrooms.")
+}
+
+fn step(scope: Scope, c: &Connection) -> Step {
+    match scope {
+        Scope::Own => Step::Put,
+        // Pausing anywhere else takes the copy down rather than handing the token over again; that includes a server the
+        // link is never sent to now, which may still hold a copy an older app version sent.
+        _ if c.paused => Step::Delete,
+        Scope::Refuse => Step::Nothing,
+        Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(true) => Step::Put,
+        Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(false) => Step::Nothing,
+        Scope::Ask(origin) => Step::Ask { question: question(&origin, false), keep: true },
+        Scope::AskPlain(address) => Step::Ask { question: question(&address, true), keep: true },
+        Scope::AskEachTime(origin) => Step::Ask { question: question(&origin, false), keep: false },
+    }
+}
+
+/// What `scope` uses; tests swap in their own.
+#[derive(Clone, Copy)]
+struct Gate {
+    own_port: fn() -> u16,
+    owner_ok: fn(u16) -> bool,
+}
+
+impl Default for Gate {
+    #[cfg(not(test))]
+    fn default() -> Self {
+        use crate::local;
+        Self { own_port: || local::port(&local::paths(&local::home())), owner_ok: local::own_server }
+    }
+    // Tests never run lsof: nothing is this computer's own server.
+    #[cfg(test)]
+    fn default() -> Self {
+        Self { own_port: || 0, owner_ok: |_| false }
+    }
+}
+
+/// `scope` reads the port file and runs lsof (or reads /proc, or the TCP table): off the UI thread.
+async fn scope_off_thread(server: url::Url, gate: Gate) -> Scope {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(scope(&server, (gate.own_port)(), gate.owner_ok));
+    });
+    rx.await.unwrap_or(Scope::Refuse)
+}
+
+/// The same music account: the same server and the same token. A token alone can match on two servers.
+fn same_account(a: &Client, b: &Client) -> bool {
+    a.url("", &[]) == b.url("", &[]) && a.token() == b.token()
+}
+
 fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
     let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
     Task::future(share_request(local.url("api/backrooms", &[]), token, connection)).discard()
@@ -297,6 +426,8 @@ pub enum Event {
     Revoked(bool),
     Follow(u64, FollowEvent, Instant),
     Loaded(u64, String, Option<Track>),
+    /// Where the queued link `.0` may go.
+    Scoped(u64, Scope),
 }
 
 fn follow_stream(origin: String, host: String, token: String, generation: u64) -> impl iced::futures::Stream<Item = Event> {
@@ -346,8 +477,15 @@ pub struct Bridge {
     loading: Option<String>,
     play_at: u32,
     pair_seq: u64,
-    /// The link to hand the server on the next sync (attach and Pause sharing happen outside a Task).
-    share: Option<Connection>,
+    /// The link to hand the server on the next sync (attach and Pause sharing happen outside a Task), with the
+    /// server it was queued for: a sign-in change before the sync must not send it somewhere else.
+    share: Option<(Client, Connection)>,
+    gate: Gate,
+    /// The queued link while `scope` runs, numbered so a newer one (or a disconnect) makes its answer stale.
+    checking: Option<(u64, Client, Connection)>,
+    check_seq: u64,
+    /// The link waiting for the Profile page's answer, and whether that answer is kept.
+    asking: Option<(Client, bool)>,
 }
 
 impl Bridge {
@@ -369,7 +507,8 @@ impl Bridge {
 
     fn attach(&mut self, app: &mut App, c: Connection) {
         app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
-        self.share = Some(c.clone());
+        self.share = Some((app.client().clone(), c.clone()));
+        self.asking = None;
         self.writer = Some(Writer::new(c, app.client().clone()));
     }
 
@@ -404,13 +543,31 @@ impl Bridge {
                     let c = &mut writer.connection;
                     c.paused = !c.paused;
                     profile.paused = c.paused;
-                    self.share = Some(c.clone());
-                    if self.persist && !session::save_connection(app.client(), Some(c)) {
+                    profile.asking = None;
+                    self.asking = None;
+                    self.share = Some((writer.local.clone(), c.clone()));
+                    if self.persist && !session::save_connection(&writer.local, Some(c)) {
                         return self.disconnect(app);
                     }
                 }
             }
             Message::DisconnectBackrooms => return self.disconnect(app),
+            Message::ShareWithServer(answer) => {
+                profile.asking = None;
+                let Some((server, keep)) = self.asking.take() else { return Task::none() };
+                let Some(writer) = self.writer.as_mut().filter(|w| same_account(&w.local, &server)) else {
+                    return Task::none();
+                };
+                if keep {
+                    writer.connection.server_share = Some(answer);
+                    if self.persist {
+                        session::save_connection(&writer.local, Some(&writer.connection));
+                    }
+                }
+                if answer {
+                    return share(&server, Some(writer.connection.clone()));
+                }
+            }
             _ => (),
         }
         Task::none()
@@ -421,6 +578,8 @@ impl Bridge {
         self.pair_seq += 1;
         app.backrooms = Some(BackroomsProfile::default());
         self.share = None;
+        self.checking = None;
+        self.asking = None;
         if let Some(writer) = self.writer.take() {
             if self.persist {
                 session::save_connection(app.client(), None);
@@ -435,7 +594,7 @@ impl Bridge {
         if self.intent != app.playback_intent || (self.stream.is_some() && app.following.is_none()) {
             self.detach(app);
         }
-        if self.writer.as_ref().is_some_and(|w| w.local.token() != app.client().token()) {
+        if self.writer.as_ref().is_some_and(|w| !same_account(&w.local, app.client())) {
             return self.disconnect(app);
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
@@ -445,8 +604,39 @@ impl Bridge {
         if rules_changed && let Some(writer) = &mut self.writer {
             writer.checked = None;
         }
-        let shared = self.share.take().map_or_else(Task::none, |c| share(app.client(), Some(c)));
-        Task::batch([shared, self.open_link(app, ready)])
+        let check = self.share.take().map_or_else(Task::none, |(server, c)| self.check(server, c));
+        Task::batch([check, self.open_link(app, ready)])
+    }
+
+    /// Find out off the UI thread where the queued link may go; `Event::Scoped` acts on it.
+    fn check(&mut self, server: Client, c: Connection) -> Task<Msg> {
+        self.check_seq += 1;
+        let seq = self.check_seq;
+        let url = server.url("", &[]);
+        self.checking = Some((seq, server, c));
+        Task::perform(scope_off_thread(url, self.gate), move |scope| Msg::Backrooms(Event::Scoped(seq, scope)))
+    }
+
+    fn scoped(&mut self, app: &mut App, seq: u64, scope: Scope) -> Task<Msg> {
+        if !self.checking.as_ref().is_some_and(|(at, ..)| *at == seq) {
+            return Task::none();
+        }
+        let Some((_, server, c)) = self.checking.take() else { return Task::none() };
+        if !self.writer.as_ref().is_some_and(|w| same_account(&w.local, &server)) {
+            return Task::none();
+        }
+        match step(scope, &c) {
+            Step::Put => share(&server, Some(c)),
+            Step::Delete => share(&server, None),
+            Step::Nothing => Task::none(),
+            Step::Ask { question, keep } => {
+                self.asking = Some((server, keep));
+                if let Some(profile) = &mut app.backrooms {
+                    profile.asking = Some(question);
+                }
+                notice(app, "Backrooms: choose on your Profile page whether this server may keep your link.")
+            }
+        }
     }
 
     fn open_link(&mut self, app: &mut App, ready: bool) -> Task<Msg> {
@@ -532,6 +722,7 @@ impl Bridge {
                 self.attach(app, c);
                 Task::batch([previous.unwrap_or_else(Task::none), notice(app, "Connected to Backrooms.")])
             }
+            Event::Scoped(seq, scope) => self.scoped(app, seq, scope),
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
                 let FollowEvent::Activity(frame) = event else {
@@ -610,6 +801,7 @@ mod tests {
             credentials: Session { base: "https://thebackrooms.app".into(), token: "br_app_fixture".into() },
             username: "alice".into(),
             paused: true,
+            server_share: None,
         };
         let url = url::Url::parse(&format!("{origin}/api/backrooms")).unwrap();
         let runtime = iced::executor::Default::new().unwrap();
@@ -631,15 +823,246 @@ mod tests {
         let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
         let mut bridge = Bridge::new(&mut app, false);
         let connection =
-            Connection { credentials: Session { base: base.into(), token: "fixture".into() }, username: "alice".into(), paused: false };
+            Connection { credentials: Session { base: base.into(), token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
         bridge.attach(&mut app, connection);
-        assert!(bridge.share.as_ref().is_some_and(|c| !c.paused));
+        assert!(bridge.share.as_ref().is_some_and(|(_, c)| !c.paused));
         let _ = bridge.sync(&mut app, false, false);
         assert!(bridge.share.is_none());
         let _ = bridge.controls(&mut app, Message::PauseSharing);
-        assert!(bridge.share.as_ref().is_some_and(|c| c.paused));
+        assert!(bridge.share.as_ref().is_some_and(|(_, c)| c.paused));
         let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
         assert!(bridge.share.is_none() && bridge.writer.is_none());
+    }
+
+    #[test]
+    fn only_this_computers_own_server_gets_the_link_without_asking() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let ours = |port: u16| port == 4540;
+        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, ours), Scope::Own);
+        // Another account's process holds the port, or it is not the app's own port, or https: ask every time.
+        let each = |s: &str| Scope::AskEachTime(s.into());
+        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, |_| false), each("http://127.0.0.1:4540"));
+        assert_eq!(scope(&url("http://127.0.0.1:4541/"), 4540, |_| true), each("http://127.0.0.1:4541"));
+        assert_eq!(scope(&url("https://127.0.0.1:4540/"), 4540, ours), each("https://127.0.0.1:4540"));
+        // Other names for this computer never count as its own server, whoever holds the port.
+        for (raw, origin) in [
+            ("http://localhost:4540/", "http://localhost:4540"),
+            ("http://LOCALHOST:4540/", "http://localhost:4540"),
+            ("http://localhost.:4540/", "http://localhost.:4540"),
+            ("http://tapedeck.localhost:4540/", "http://tapedeck.localhost:4540"),
+            ("https://localhost:4540/", "https://localhost:4540"),
+            ("http://127.0.0.2:4540/", "http://127.0.0.2:4540"),
+            ("http://0.0.0.0:4540/", "http://0.0.0.0:4540"),
+            ("http://[::1]:4540/", "http://[::1]:4540"),
+            ("http://[::]:4540/", "http://[::]:4540"),
+            ("http://[::ffff:127.0.0.1]:4540/", "http://[::ffff:7f00:1]:4540"),
+            ("http://[::ffff:0.0.0.0]:4540/", "http://[::ffff:0:0]:4540"),
+        ] {
+            assert_eq!(scope(&url(raw), 4540, |_| true), each(origin), "{raw}");
+        }
+        assert_eq!(scope(&url("https://friend.example/"), 4540, ours), Scope::Ask("https://friend.example".into()));
+        // Plain HTTP to a home-network address: asked, and the answer kept (owner decision, PR #48).
+        for (raw, address) in [
+            ("http://10.1.2.3:4540/", "10.1.2.3"),
+            ("http://172.16.0.1:4540/", "172.16.0.1"),
+            ("http://172.31.255.254:4540/", "172.31.255.254"),
+            ("http://192.168.1.210:4540/", "192.168.1.210"),
+            ("http://100.64.0.1:4540/", "100.64.0.1"),
+            ("http://100.127.255.254:4540/", "100.127.255.254"),
+            ("http://[fd00::1]:4540/", "[fd00::1]"),
+            ("http://[fc00::1]:4540/", "[fc00::1]"),
+            ("http://[::ffff:192.168.1.2]:4540/", "[::ffff:c0a8:102]"),
+            ("http://[::ffff:100.64.0.1]:4540/", "[::ffff:6440:1]"),
+        ] {
+            assert_eq!(scope(&url(raw), 4540, ours), Scope::AskPlain(address.into()), "{raw}");
+        }
+        // Plain HTTP anywhere else (public addresses and every hostname), look-alikes, and other schemes: never.
+        for raw in [
+            "http://172.32.0.1:4540/",
+            "http://172.15.255.255:4540/",
+            "http://100.128.0.1:4540/",
+            "http://100.63.255.255:4540/",
+            "http://11.0.0.1:4540/",
+            "http://8.8.8.8:4540/",
+            "http://[2001:db8::1]:4540/",
+            "http://[fe80::1]:4540/",
+            "http://[::ffff:8.8.8.8]:4540/",
+            "http://mini.local:4540/",
+            "http://192.168.1.210.nip.io:4540/",
+            "http://mini.tail1234.ts.net:4540/",
+            "http://localhost@evil.com:4540/",
+            "http://localhost.evil.com:4540/",
+            "http://127.0.0.1.evil.com:4540/",
+            "ftp://127.0.0.1:4540/",
+            "ws://127.0.0.1:4540/",
+        ] {
+            assert_eq!(scope(&url(raw), 4540, ours), Scope::Refuse, "{raw}");
+        }
+    }
+
+    fn fixture_link() -> Connection {
+        Connection {
+            // Port 9 refuses at once: a test's writer never reaches a real Backrooms.
+            credentials: Session { base: "http://127.0.0.1:9".into(), token: "br_app_fixture".into() },
+            username: "alice".into(),
+            paused: false,
+            server_share: None,
+        }
+    }
+
+    /// Run a Task to the end, as the app would, and keep the Backrooms events it produces.
+    fn run(task: Task<Msg>) -> Vec<Event> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else { return Vec::new() };
+        let runtime = iced::executor::Default::new().unwrap();
+        let actions = runtime.block_on(stream.collect::<Vec<_>>());
+        actions
+            .into_iter()
+            .filter_map(|a| match a {
+                iced_runtime::Action::Output(Msg::Backrooms(e)) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next sync's check, run, then acted on.
+    fn settle(bridge: &mut Bridge, app: &mut App) {
+        for event in run(bridge.sync(app, false, false)) {
+            let _ = run(bridge.update(app, event));
+        }
+    }
+
+    fn signed_in(base: &str) -> App {
+        let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
+        App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new()))).0
+    }
+
+    #[test]
+    fn another_server_with_the_same_token_is_another_account() {
+        let mut app = signed_in("https://friend.example");
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, fixture_link());
+        // Signing in to another server before the next sync: the link was this account's, so it goes nowhere.
+        let own = Session { base: "http://127.0.0.1:4540".into(), token: "fixture".into() };
+        let _ = app.update(Message::LoginDone(Ok(own)));
+        let _ = bridge.sync(&mut app, false, false);
+        assert!(bridge.writer.is_none() && bridge.share.is_none() && bridge.checking.is_none());
+    }
+
+    #[test]
+    fn what_a_queued_link_does_once_the_server_is_known() {
+        let link = |paused, server_share| Connection { paused, server_share, ..fixture_link() };
+        let ask = |keep| Step::Ask { question: question("https://friend.example", false), keep };
+        let https = || Scope::Ask("https://friend.example".into());
+        let local = || Scope::AskEachTime("https://friend.example".into());
+        assert_eq!(step(Scope::Own, &link(false, None)), Step::Put);
+        assert_eq!(step(Scope::Own, &link(true, None)), Step::Put);
+        assert_eq!(step(Scope::Refuse, &link(false, Some(true))), Step::Nothing);
+        assert_eq!(step(Scope::Refuse, &link(true, Some(true))), Step::Delete);
+        assert_eq!(step(https(), &link(false, None)), ask(true));
+        assert_eq!(step(https(), &link(false, Some(true))), Step::Put);
+        assert_eq!(step(https(), &link(false, Some(false))), Step::Nothing);
+        // A saved yes never stands in for the own-server check on a local port.
+        assert_eq!(step(local(), &link(false, Some(true))), ask(false));
+        // A home-network address over plain HTTP: asked once, saying so; then the kept answer decides.
+        let plain = || Scope::AskPlain("192.168.1.210".into());
+        let asked = step(plain(), &link(false, None));
+        assert_eq!(asked, Step::Ask { question: question("192.168.1.210", true), keep: true });
+        assert!(matches!(&asked, Step::Ask { question, .. } if question.contains("isn't encrypted")));
+        assert_eq!(step(plain(), &link(false, Some(true))), Step::Put);
+        assert_eq!(step(plain(), &link(false, Some(false))), Step::Nothing);
+        // Pausing never hands the token over again, and never asks: the copy is taken down.
+        for scope in [https(), local(), plain(), Scope::Refuse] {
+            for saved in [None, Some(true), Some(false)] {
+                assert_eq!(step(scope.clone(), &link(true, saved)), Step::Delete);
+            }
+        }
+    }
+
+    #[test]
+    fn the_wire_sees_the_link_only_after_a_yes_or_from_the_own_server() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU16},
+        };
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static OWN: AtomicBool = AtomicBool::new(false);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        PORT.store(server.local_addr().unwrap().port(), Ordering::SeqCst);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let length = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
+                log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            }
+        });
+        let requests = || std::mem::take(&mut *seen.lock().unwrap());
+        let mut app = signed_in(&format!("http://127.0.0.1:{}", PORT.load(Ordering::SeqCst)));
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| OWN.load(Ordering::SeqCst) };
+
+        // Not vouched for: nothing goes out until the Profile page's answer, and No sends nothing.
+        bridge.attach(&mut app, fixture_link());
+        settle(&mut bridge, &mut app);
+        assert!(requests().is_empty());
+        let origin = format!("http://127.0.0.1:{}", PORT.load(Ordering::SeqCst));
+        assert!(app.backrooms.as_ref().unwrap().asking.as_ref().is_some_and(|q| q.contains(&origin)));
+        let _ = run(bridge.controls(&mut app, Message::ShareWithServer(false)));
+        assert!(requests().is_empty() && app.backrooms.as_ref().unwrap().asking.is_none());
+        // A local port's answer is not kept: the next queue asks again, and Share sends it once.
+        bridge.share = Some((app.client().clone(), bridge.writer.as_ref().unwrap().connection.clone()));
+        settle(&mut bridge, &mut app);
+        assert!(requests().is_empty());
+        let _ = run(bridge.controls(&mut app, Message::ShareWithServer(true)));
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains("br_app_fixture"), "{sent:?}");
+        assert_eq!(bridge.writer.as_ref().unwrap().connection.server_share, None);
+
+        // Pausing takes the copy down without the token, and without a question.
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        settle(&mut bridge, &mut app);
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("DELETE /api/backrooms ") && !sent[0].contains("br_app_"), "{sent:?}");
+        assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+
+        // The own server gets it straight away, paused state and all.
+        OWN.store(true, Ordering::SeqCst);
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        settle(&mut bridge, &mut app);
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains(r#""paused":false"#), "{sent:?}");
+    }
+
+    #[test]
+    fn a_stale_check_or_a_disconnect_sends_nothing() {
+        let mut app = signed_in("https://friend.example");
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
+        let first = run(bridge.sync(&mut app, false, false));
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        let _second = bridge.sync(&mut app, false, false);
+        // The first answer arrives after a newer link was queued: it does nothing.
+        for event in first {
+            assert!(run(bridge.update(&mut app, event)).is_empty());
+        }
+        assert!(bridge.checking.is_some());
+        let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
+        assert!(bridge.checking.is_none() && bridge.asking.is_none());
     }
 
     #[test]
@@ -679,12 +1102,15 @@ mod tests {
         let _ = app.update(Message::SignOut);
         assert!(app.client().token().is_none());
         let mut bridge = Bridge::new(&mut app, true);
+        // Restore is handed in below; nothing may write the real saved connection.
+        bridge.persist = false;
         bridge.restore = Some(|client| {
             assert_eq!(client.token(), Some("fixture"));
             Some(Connection {
                 credentials: Session { base: "http://127.0.0.1:9".into(), token: "fixture".into() },
                 username: "alice".into(),
                 paused: true,
+                server_share: None,
             })
         });
         let _ = bridge.sync(&mut app, false, false);
@@ -695,7 +1121,6 @@ mod tests {
         assert_eq!(profile.username.as_deref(), Some("alice"));
         assert!(profile.paused);
         assert!(bridge.writer.is_some());
-        bridge.persist = false;
         let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
         let _ = bridge.sync(&mut app, true, false);
         assert!(bridge.writer.is_none());
@@ -738,7 +1163,7 @@ mod tests {
         });
         let client = Client::new(&origin, Some("local-only".into())).unwrap();
         let connection =
-            Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false };
+            Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
         let mut writer = Writer::new(connection, client);
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
         let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true };

@@ -15,6 +15,8 @@ struct LoginView: View {
     /// Fields left empty when Sign in was tapped. Each shows its line in its own slot until something is typed in it.
     @State private var empty: Set<Field> = []
     @State private var busy = false
+    /// The camera is open on the Mac's "Pair a phone" code.
+    @State private var scanning = false
     @FocusState private var focus: Field?
     /// The height of the wordmark and the card with no line under any field, and of the room the screen gives them
     /// with the keyboard down. The form's distance from the top comes from these two only, so an error line, the
@@ -92,7 +94,14 @@ struct LoginView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { roomH = $0 }
             }
         }
-        .onAppear { if address.isEmpty { address = session.lastAddress } }
+        .onAppear {
+            if address.isEmpty { address = session.lastAddress }
+            #if DEBUG
+            // `-TapedeckScan <link>`: open the scanner, which reads that link in place of the camera (PairScanner).
+            if ProcessInfo.processInfo.arguments.contains("-TapedeckScan") { scanning = true }
+            #endif
+        }
+        .fullScreenCover(isPresented: $scanning) { PairScanner().environment(session) }
     }
 
     /// The Mac centres the wordmark and card (`login.rs`: `center(Length::Fill)`). On a phone the empty form sits a
@@ -188,6 +197,15 @@ struct LoginView: View {
             .padding(.top, Th.loginButtonGap)
             .padding(.bottom, Th.s12)
             .id(Self.signInEdge)
+
+            // The Mac's System page: "Pair a phone", "Sign in on the phone app by scanning a code".
+            Button { focus = nil; scanning = true } label: {
+                Text("Scan a code").style(Th.button, Th.text)
+            }
+            .buttonStyle(PillButton())
+            .frame(maxWidth: .infinity)
+            .disabled(busy)
+            .accessibilityIdentifier("login-scan")
 
             // The command has a line of its own, so it never breaks in the middle and is easy to read out or copy.
             Text("Forgot the password? On the server, run").style(Th.secondarySm, Th.text3).padding(.top, Th.loginHintGap - Th.s12)

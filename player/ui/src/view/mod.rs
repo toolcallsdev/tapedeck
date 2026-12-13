@@ -8,21 +8,21 @@ mod history;
 mod import;
 mod library;
 mod login;
-mod narrow;
+pub(crate) mod narrow;
 mod now_playing;
 mod onboarding;
 mod palette;
 mod activity;
 mod parts;
 mod profile;
-mod playlists;
+pub(crate) mod playlists;
 mod queue;
 mod search;
 mod settings;
 mod system;
 pub(crate) mod tour;
 
-use crate::app::{App, Hover, Load, Message, Route};
+use crate::app::{App, DesktopAction, Hover, Load, Message, Route};
 use crate::sleep::Sleep;
 use crate::coach::Side;
 use tour::Stop;
@@ -33,10 +33,27 @@ use iced::widget::{Space, button, column, container, mouse_area, opaque, row, st
 use iced::widget::text::Wrapping;
 use iced::{Background, Color, Element, Length, Padding};
 use std::time::Instant;
-use tapedeck_core::Track;
+use tapedeck_core::{Repeat, Track};
 
 pub(crate) type El<'a> = Element<'a, Message>;
+#[cfg(test)]
+pub(crate) use library::empty_likes_hint;
+#[cfg(test)]
+pub(crate) use profile::empty_playlists_hint;
 pub(crate) use profile::name_field_id as profile_name_field;
+
+pub(crate) const fn idle_hint(macos: bool) -> &'static str {
+    w::platform_str(macos, "Pick a song in Discover or press ⌘K", "Pick a song in Discover or press Ctrl+K")
+}
+
+/// The repeat button's glyph and colour for each mode: three looks that differ.
+pub(crate) fn repeat_look(mode: Repeat) -> (char, Color) {
+    match mode {
+        Repeat::Off => (icon::REPEAT, th::TEXT_2),
+        Repeat::All => (icon::REPEAT, th::ACCENT),
+        Repeat::One => (icon::REPEAT_ONCE, th::ACCENT),
+    }
+}
 
 impl App {
     pub fn view(&self) -> El<'_> {
@@ -82,10 +99,11 @@ impl App {
 
     /// Opacity of the column / capsule track info while a new track fades in.
     pub(crate) fn track_fade(&self) -> f32 {
-        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now, motion::TRACK_IN)).max(
-            // Before the first frame after a change `now` lags; never draw fully blank.
-            if self.now < self.track_start { 1.0 } else { 0.0 },
-        )
+        // Before the first frame after a change `now` lags; never draw fully blank.
+        if self.now < self.track_start {
+            return 1.0;
+        }
+        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now.max(Instant::now()), motion::TRACK_IN))
     }
 
     fn shell(&self) -> El<'_> {
@@ -122,6 +140,9 @@ impl App {
         };
         let mut layers = stack![shell];
         if let Some(m) = self.account_menu() {
+            layers = layers.push(m);
+        }
+        if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }
         if let Some(p) = self.palette_overlay() {
@@ -222,6 +243,36 @@ impl App {
         Some(stack![opaque(scrim), placed].into())
     }
 
+    /// In-app Tapedeck menu under the top-bar button (Windows): server controls, updates and About.
+    pub(crate) fn desktop_menu_overlay(&self) -> Option<El<'_>> {
+        let dm = self.desktop_menu.as_ref().filter(|m| m.open)?;
+        let head: El<'_> = container(
+            column![w::one("Tapedeck", th::TITLE, th::TEXT), w::t(dm.lan_line(), th::SECONDARY, th::TEXT_3)].spacing(th::LINE_GAP),
+        )
+        .padding([th::S8, th::ROW_PAD_X])
+        .into();
+        let mut rows = vec![
+            head,
+            w::menu_divider(),
+            w::menu_row(icon::REFRESH, "Check for Updates…", th::TEXT, Message::DesktopAction(DesktopAction::CheckUpdates)),
+        ];
+        if dm.local {
+            rows.push(w::menu_row(icon::HARD_DRIVES, "Show Server Log", th::TEXT, Message::DesktopAction(DesktopAction::ShowLog)));
+            rows.push(w::menu_row(icon::REFRESH, "Restart Server", th::TEXT, Message::DesktopAction(DesktopAction::RestartServer)));
+        }
+        rows.push(w::menu_divider());
+        rows.push(w::menu_row(icon::TRASH, "Remove Tapedeck Server…", th::DANGER, Message::DesktopAction(DesktopAction::RemoveServer)));
+        rows.push(w::menu_row(icon::VINYL, "About Tapedeck", th::TEXT, Message::DesktopAction(DesktopAction::About)));
+        let card = w::menu_box(rows);
+        let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::DesktopMenu(false));
+        let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
+            top: th::WINDOW_INSET + th::TOP_BAR - th::S6,
+            right: th::WINDOW_INSET + th::S14,
+            ..Padding::ZERO
+        });
+        Some(stack![opaque(scrim), placed].into())
+    }
+
     // ------------------------------------------------------------ Now Playing column
 
     fn now_column(&self) -> El<'_> {
@@ -246,7 +297,7 @@ impl App {
 
         let (title, sub): (String, El<'_>) = match cur {
             Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true, 2)),
-            None => ("Nothing playing".to_owned(), w::one("Pick a song in Discover or press ⌘K", th::BODY, th::fade(th::TEXT_2, fade)).into()),
+            None => ("Nothing playing".to_owned(), w::one(idle_hint(w::IS_MACOS), th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => self.heart_button(t, th::ICON),
@@ -288,6 +339,8 @@ impl App {
         ]
         .align_y(iced::Center);
         let volume = row![
+            self.repeat_button(th::ICON, th::ICON_BUTTON),
+            self.sleep_button(th::ICON, th::ICON_BUTTON),
             w::ico(icon::SPEAKER_LOW, th::ICON_SM, th::TEXT_3),
             w::volume(self.volume).width(Length::Fill),
             w::ico(icon::SPEAKER, th::ICON_SM, th::TEXT_3),
@@ -393,19 +446,40 @@ impl App {
                 rows.push(w::menu_row(icon::WARNING, format!("{p} (not connected)"), th::TEXT_3, Message::PickSpeaker(Some(p.clone()))));
             }
             rows.push(w::menu_divider());
-            let now = Instant::now();
-            if let Some(t) = self.sleep {
-                rows.push(w::menu_row(icon::TIMER, t.label(now), th::ACCENT, Message::SpeakerMenu(false)));
-                rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
-            } else {
-                for m in [15, 30, 45, 60] {
-                    rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
-                }
-                rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
-            }
+            rows.extend(self.sleep_rows(Message::SpeakerMenu(false)));
             w::menu_box(rows)
         });
         w::popup(anchor, menu, Message::SpeakerMenu(false)).into()
+    }
+
+    /// The sleep timer's rows: how long is left and Turn off while one runs, else the choices. `close` is what
+    /// the "time left" row sends (it only closes the menu it is in).
+    fn sleep_rows(&self, close: Message) -> Vec<El<'_>> {
+        let mut rows = Vec::new();
+        if let Some(t) = self.sleep {
+            rows.push(w::menu_row(icon::TIMER, t.label(Instant::now()), th::ACCENT, close));
+            rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
+        } else {
+            for m in [15, 30, 45, 60] {
+                rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
+            }
+            rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
+        }
+        rows
+    }
+
+    /// The sleep timer button of the player controls: it opens the sleep menu, and is accent while a timer runs.
+    pub(crate) fn sleep_button(&self, size: f32, hit: f32) -> El<'_> {
+        let tint = if self.sleep.is_some() { th::ACCENT } else { th::TEXT_2 };
+        let anchor = w::icon_button_sized(w::ico(icon::TIMER, size, tint), hit, Some(Message::SleepMenu(!self.sleep_menu)));
+        let menu = self.sleep_menu.then(|| w::menu_box(self.sleep_rows(Message::SleepMenu(false))));
+        w::popup(anchor, menu, Message::SleepMenu(false)).into()
+    }
+
+    /// The repeat button: grey when off, accent for the whole queue, accent with the "1" glyph for one song.
+    pub(crate) fn repeat_button(&self, size: f32, hit: f32) -> El<'_> {
+        let (glyph, tint) = repeat_look(self.queue.repeat());
+        w::icon_button_sized(w::ico(glyph, size, tint), hit, Some(Message::CycleRepeat))
     }
 
     // ------------------------------------------------------------ top bar
@@ -515,7 +589,7 @@ impl App {
                 ..Default::default()
             })
             .on_press(Message::AccountMenu(self.account.is_none()));
-        row![
+        let mut bar = row![
             hist,
             Space::new().width(th::S6),
             self.tour_at(Stop::Discover, Side::Below, nav("Discover", Some(Route::Discover))),
@@ -534,8 +608,22 @@ impl App {
         .spacing(th::S4)
         .align_y(iced::Center)
         .padding([0.0, th::S14])
-        .height(th::TOP_BAR)
-        .into()
+        .height(th::TOP_BAR);
+        if let Some(dm) = &self.desktop_menu {
+            let open = dm.open;
+            let more = button(container(w::ico(icon::MORE, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+                .padding(0)
+                .width(th::SEARCH_H)
+                .height(th::SEARCH_H)
+                .style(move |_, status| button::Style {
+                    background: Some(if open || matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 }.into()),
+                    border: th::border(th::LINE, th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Message::DesktopMenu(!open));
+            bar = bar.push(more);
+        }
+        bar.into()
     }
 
     // ------------------------------------------------------------ capsule
@@ -562,6 +650,7 @@ impl App {
             w::icon_button(icon::SKIP_BACK, th::ICON, th::TEXT, Some(Message::Prev)),
             w::play_button(self.audio.is_playing(), th::PLAY_CAPSULE, th::ICON_PLAY_SMALL),
             w::icon_button(icon::SKIP_FORWARD, th::ICON, th::TEXT, Some(Message::Next)),
+            self.repeat_button(th::ICON, th::ICON_BUTTON),
         ]
         .spacing(th::S8)
         .align_y(iced::Center);
@@ -585,7 +674,12 @@ impl App {
         ]
         .spacing(th::S2)
         .align_y(iced::Center);
-        let end = if width >= th::CAPSULE_VOLUME_MIN_W { end.push(w::volume(self.volume).width(th::VOLUME_W)) } else { end };
+        // The sleep timer button needs the room the volume slider needs; narrower, it is on the player page.
+        let end = if width >= th::CAPSULE_VOLUME_MIN_W {
+            end.push(self.sleep_button(th::ICON, th::ICON_BUTTON)).push(w::volume(self.volume).width(th::VOLUME_W))
+        } else {
+            end
+        };
         let end = end
             .push(Space::new().width(th::S2))
             .push(w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)));
@@ -618,8 +712,11 @@ impl App {
 
     fn toast_view(&self) -> Option<El<'_>> {
         let (_, text, start) = self.toast.as_ref()?;
-        let e = motion::out(motion::progress(*start, self.now.max(*start), motion::TOAST_IN));
-        let a = if self.now < *start { 1.0 } else { e };
+        let a = if self.now < *start {
+            1.0
+        } else {
+            motion::out(motion::progress(*start, self.now.max(Instant::now()), motion::TOAST_IN))
+        };
         let content: El<'_> = match &self.toast_retry {
             // Error toast: warning glyph, the message, Retry and close.
             Some(retry) => row![
@@ -721,6 +818,27 @@ pub(crate) fn bare_field(_: &iced::Theme, _: text_input::Status) -> text_input::
     }
 }
 
+/// Width of the capsule's parts that never shrink (everything but the seek bar), as `capsule` lays them out:
+/// padding, cover, title block, transport, the buttons at the end and the gaps between the five groups. Keep in
+/// step with `capsule`; a test checks they leave the seek bar room at the narrowest capsule and where the
+/// volume slider and sleep button join.
+#[cfg(test)]
+fn capsule_fixed_w(with_volume: bool, speaker_picker: bool) -> f32 {
+    let pad = th::CAPSULE_PAD_L + th::S12;
+    // Previous, Next and Repeat are 32 wide, Play is its own size, with S8 between the four.
+    let transport = 3.0 * th::ICON_BUTTON + th::PLAY_CAPSULE + 3.0 * th::S8;
+    // Heart, lyrics, queue and the volume button (plus the speaker button when there is one); then the sleep
+    // button and the slider when there is room; then a small spacer and the sidebar button; S2 between them all.
+    let volume_btn = th::ICON_BUTTON + if speaker_picker { th::S2 + th::ICON_BUTTON } else { 0.0 };
+    let mut items = vec![th::ICON_BUTTON, th::ICON_BUTTON, th::ICON_BUTTON, volume_btn];
+    if with_volume {
+        items.extend([th::ICON_BUTTON, th::VOLUME_W]);
+    }
+    items.extend([th::S2, th::ICON_BUTTON]);
+    let end = items.iter().sum::<f32>() + (items.len() - 1) as f32 * th::S2;
+    pad + th::COVER_CAPSULE + th::CAPSULE_INFO_W + transport + end + 4.0 * th::S14
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,6 +852,21 @@ mod tests {
             album_id: album_id.map(Into::into),
             ..Default::default()
         }
+    }
+
+    /// The capsule's fixed parts leave the seek bar its minimum room at the
+    /// narrowest capsule, and again where the sleep button and volume slider join (with and without a speaker button).
+    #[test]
+    fn the_capsule_leaves_the_seek_bar_room() {
+        let need = th::CAPSULE_SEEK_MIN;
+        for picker in [false, true] {
+            let room = th::CAPSULE_MIN_W - capsule_fixed_w(false, picker);
+            assert!(room >= need, "narrowest capsule, speaker button {picker}: {room} left, {need} needed");
+            let room = th::CAPSULE_VOLUME_MIN_W - capsule_fixed_w(true, picker);
+            assert!(room >= need, "where the volume slider joins, speaker button {picker}: {room} left, {need} needed");
+        }
+        // The sleep button and slider join at a width that is itself a real capsule width.
+        assert!(th::CAPSULE_VOLUME_MIN_W <= th::CAPSULE_W && th::CAPSULE_MIN_W < th::CAPSULE_VOLUME_MIN_W);
     }
 
     /// "Don Toliver · NITROUS" under the title: the artist opens the artist page, the album the album page.

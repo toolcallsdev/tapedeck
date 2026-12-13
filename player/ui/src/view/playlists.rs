@@ -243,6 +243,8 @@ impl App {
             item(icon::LINK, "Import from a link".to_owned(), th::TEXT_2, none(), Message::ImportPrompt, false),
         ];
         let scroll = scrollable(list).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()));
+        // Capped, so the pinned rows below it always stay inside the box.
+        let scroll = container(scroll).max_height(self.column_scroll_max());
         Some(
             container(column![head, scroll, pinned])
                 .padding(Padding { top: th::S8, right: th::S12, bottom: th::S12, left: th::S12 })

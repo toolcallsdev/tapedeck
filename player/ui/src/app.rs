@@ -1214,6 +1214,13 @@ impl App {
         (free / 2.0).max(th::SIDE_HEAD + 3.0 * th::SIDE_ROW + th::S8 + th::S12)
     }
 
+    /// Most the scrolling list of playlists may take inside that box: what is left after the label line, the two
+    /// pinned rows and the padding, and never less than one row. Without this cap the list (which shrinks to its
+    /// content) took all the height and pushed New playlist and Import out of the box.
+    pub(crate) fn column_scroll_max(&self) -> f32 {
+        (self.column_lists_max() - th::SIDE_HEAD - 2.0 * th::SIDE_ROW - th::S8 - th::S12).max(th::SIDE_ROW)
+    }
+
     /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
     pub(crate) fn column_upnext_fit(&self) -> usize {
         let playlists_h = if self.playlists_forbidden() {
@@ -5824,6 +5831,10 @@ mod tests {
             let _ = app.update(Message::Resized(size));
             // Room for the label line, one playlist and the pinned New playlist and Import rows, even when short.
             assert!(app.column_lists_max() >= th::SIDE_HEAD + 3.0 * th::SIDE_ROW, "{size:?}");
+            // The scrolling list leaves the pinned rows their room: label line + list + pinned rows + padding fit.
+            let used = th::SIDE_HEAD + app.column_scroll_max() + 2.0 * th::SIDE_ROW + th::S8 + th::S12;
+            assert!(used <= app.column_lists_max() + 0.01, "{size:?}: {used} of {}", app.column_lists_max());
+            assert!(app.column_scroll_max() >= th::SIDE_ROW, "{size:?}: at least one playlist shows");
             let _ = app.view();
         }
         // Typing a playlist's name in the pane offers it.

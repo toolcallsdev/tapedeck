@@ -33,7 +33,12 @@ struct RootView: View {
             Th.window().ignoresSafeArea()
             VStack(spacing: 0) {
                 ShellHeader()
+                #if DEBUG
+                // `-TapedeckOpen Playlists` shows the Playlists page in place of Discover until the bottom bar exists.
+                if PlaylistsPage.opensAtLaunch { PlaylistsPage() } else { DiscoverView() }
+                #else
                 DiscoverView()
+                #endif
             }
             // The floating capsule (370 × 60, `Th.capsuleSide390` from each side, `Th.capsuleBottom390` above the
             // bottom) goes here, on top of the page. Pages already end their scroll with `Th.capsuleClearance390`.

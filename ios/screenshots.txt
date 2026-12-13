@@ -1,3 +1,9 @@
 # One screenshot per line for CI: <name> <launch arguments>. Debug builds only.
 login -TapedeckSignedOut
 discover -TapedeckDemo
+playlists -TapedeckDemo -TapedeckOpen Playlists
+playlist -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists playlist
+playlist-importing -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists importing
+import -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import
+import-running -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-running
+import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done

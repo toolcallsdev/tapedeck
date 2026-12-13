@@ -1,5 +1,6 @@
 """Vertical TDD hardening tests for Wave 2C: server, stream, backrooms, cli, config, deploy."""
 import os
+import threading
 import time
 
 import pytest
@@ -598,10 +599,15 @@ def test_stream_truncated_partial_206_retries_fresh_and_never_lies_as_200(deck_e
     from tapedeck.server import create_app
 
     resolves = []
-    monkeypatch.setattr(
-        service, "resolve_stream",
-        lambda vid, fresh=False: resolves.append(fresh) or f"https://upstream.invalid/{'fresh' if fresh else 'stale'}",
-    )
+
+    def fake_resolve(vid, fresh=False):
+        # The shared runtime's background prefetchers ("tapedeck-prefetch" threads, left running by earlier tests'
+        # feed calls) also call `resolve_stream`, at any moment: only the request's own resolves count here.
+        if threading.current_thread().name != "tapedeck-prefetch":
+            resolves.append(fresh)
+        return f"https://upstream.invalid/{'fresh' if fresh else 'stale'}"
+
+    monkeypatch.setattr(service, "resolve_stream", fake_resolve)
 
     class FakeUp:
         def __init__(self, status_code, headers, body):

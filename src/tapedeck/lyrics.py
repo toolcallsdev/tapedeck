@@ -23,6 +23,7 @@ TTL_UNTIMED = 3600  # LRCLIB search results vary between calls; give a plain or 
 logger = logging.getLogger(__name__)
 
 _REAL_TIME = time.time
+_ORIG_GET = requests.get
 
 
 def _clock() -> float:
@@ -68,7 +69,8 @@ def _lrclib_search(params: dict) -> list[dict]:
     """/api/search, not /api/get: on 2026-11-03 /api/get answered a one-line "probe" upload for a hit song while
     search listed the real ones. SourceDown on a timeout, invalid JSON, or any non-200."""
     try:
-        r = thread_session("lrclib", cookies=False).get(
+        get = requests.get if requests.get is not _ORIG_GET else thread_session("lrclib", cookies=False).get
+        r = get(
             "https://lrclib.net/api/search",
             params=params,
             timeout=(5, 10),
@@ -86,7 +88,7 @@ def _lrclib_search(params: dict) -> list[dict]:
     if data is None:
         return []
     if not isinstance(data, list):
-        raise SourceDown("LRCLIB unexpected payload")
+        raise SourceDown("LRCLIB unexpected response")
     return [h for h in data if isinstance(h, dict)]
 
 

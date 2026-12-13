@@ -167,6 +167,7 @@ impl Queue {
     fn load(&mut self, index: usize, play: bool, out: &mut Vec<Effect>) {
         let Some(id) = self.tracks.get(index).and_then(vid).map(str::to_owned) else { return };
         self.current = Some(index);
+        self.play_when_fetched = false;
         self.sent_play = false;
         self.sent_finish = false;
         out.push(Effect::Load { index, video_id: id, play });
@@ -295,6 +296,11 @@ impl Queue {
         vec![Effect::Pause]
     }
 
+    /// The user paused: an Autoplay fetch still in flight still queues its picks, but does not start playing.
+    pub fn on_pause(&mut self) {
+        self.play_when_fetched = false;
+    }
+
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     pub fn enqueue(&mut self, t: &Track, next: bool, position: f64) -> Vec<Effect> {
         let Some(id) = vid(t) else { return Vec::new() };
@@ -400,6 +406,7 @@ impl Queue {
 
     /// Returns `None` when the song should just restart from 0 (played > 4 s).
     pub fn prev(&mut self, position: f64) -> Option<Vec<Effect>> {
+        self.play_when_fetched = false;
         if position > RESTART_AFTER_SECS {
             return None;
         }
@@ -704,5 +711,24 @@ mod tests {
         let fx = q.on_ended();
         assert!(fetch_gen(&fx).is_some(), "the end of the queue asks Autoplay: {fx:?}");
         assert_eq!(q.current_index(), Some(1));
+    }
+
+    #[test]
+    fn prev_restart_and_load_cancel_pending_autoplay_play() {
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        assert!(q.next(10.0).is_empty());
+        assert!(q.prev(10.0).is_none()); // >4s restarts current song
+        let fx = q.autoplay_arrived(g, vec![song("c")]);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Load { .. })), "restart via prev must cancel pending autoplay play");
+        assert_eq!(ids(&q), ["a", "b", "c"]);
+
+        let mut q2 = Queue::default();
+        let g2 = fetch_gen(&q2.play_list(&[song("a")], 0, 0.0)).unwrap();
+        assert!(q2.next(0.0).is_empty());
+        assert!(q2.prev(0.0).is_some()); // calls load(0, true)
+        let fx2 = q2.autoplay_arrived(g2, vec![song("b")]);
+        assert!(!fx2.iter().any(|e| matches!(e, Effect::Load { .. })), "load must cancel pending autoplay play");
+        assert_eq!(ids(&q2), ["a", "b"]);
     }
 }

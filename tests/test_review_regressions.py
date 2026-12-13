@@ -1,5 +1,6 @@
 """Guards for the 2026-11-03 adversarial review (findings F1-F15). Each test asserts the CORRECT behaviour."""
 import os
+import shlex
 import time
 
 import pytest
@@ -215,7 +216,7 @@ def test_cli_never_prints_paths_to_an_agent(deck_env, tmp_path, monkeypatch, cap
 
 def test_stream_refusal_marks_youtube_unhealthy_and_requests_one_vpn_switch(client, monkeypatch, tmp_path):
     marker = tmp_path / "switched"
-    monkeypatch.setenv("TAPEDECK_ON_STREAM_BLOCKED", f"touch {marker}")
+    monkeypatch.setenv("TAPEDECK_ON_STREAM_BLOCKED", f"touch {shlex.quote(str(marker))}")
     monkeypatch.setitem(service._health, "switch_requested", None)
     monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: "https://upstream.invalid/x")
 

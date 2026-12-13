@@ -22,9 +22,9 @@
 //! running its executable directly so LaunchServices never registers it), `TAPEDECK_UPDATE_AUTO=1` presses Install
 //! as soon as an update shows and quits after the outcome. Compile time only: `TAPEDECK_TEST_UPDATE_PUBKEY` (base64)
 //! replaces the committed public key; build-dmg.sh refuses to build with it set.
-use crate::{local, menu};
-use iced::widget::{button, container, row, text};
-use iced::{Background, Element, Length, Padding, Subscription, Task};
+use crate::{dialog, local, menu};
+use iced::widget::{column, container, progress_bar, scrollable};
+use iced::{Element, Length, Subscription, Task};
 use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as Cmp;
@@ -35,13 +35,23 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tapedeck_ui::theme::{self as th, Type};
+use tapedeck_ui::theme as th;
 
 pub const MANIFEST_URL: &str = "https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json";
 pub const RELEASES_PAGE: &str = "https://github.com/toolcallsdev/tapedeck/releases/latest";
 /// The release public key (minisign, Ed25519). A placeholder until the owner runs the setup in RELEASING.md.
 const PUBKEY_FILE: &str = include_str!("../../packaging/tapedeck-update.pub");
-const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A launch checks when the last check is at least this old; an open app checks this often (hourly tick).
+const LAUNCH_GAP: Duration = Duration::from_secs(60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// "Remind Me Later" keeps the update window away this long (automatic checks only).
+const REMIND_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// The launch check waits this long, so it never competes with the first frame or the server starting.
+const LAUNCH_CHECK_DELAY: f64 = 5.0;
+/// Release notes longer than this are cut (latest.json is unsigned; the notes are plain text, shown as is).
+const MAX_NOTES: usize = 6000;
+/// Height of the scrolling release-notes box.
+const NOTES_H: f32 = 150.0;
 const MAX_MANIFEST: u64 = 64 * 1024;
 /// Far above a real DMG/zip/tar.gz (100–160 MB); stops a bad manifest or archive bomb from filling the disk.
 const MAX_DMG: u64 = 1 << 30;
@@ -68,10 +78,14 @@ const NOTES_PATH: &str = "/toolcallsdev/tapedeck/releases/";
 /// it to release-assets.githubusercontent.com; objects.githubusercontent.com is GitHub's older asset host).
 const DOWNLOAD_HOSTS: [&str; 3] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
 
-const READY: &str = "is ready to install.";
-const INSTALL: &str = "Install";
-const LATER: &str = "Later";
-const GET_IT: &str = "Open Release Page";
+const AVAILABLE: &str = "A new version of Tapedeck is available!";
+const INSTALL: &str = "Install Update";
+const LATER: &str = "Remind Me Later";
+const SKIP: &str = "Skip This Version";
+const GET_IT: &str = "Download Page";
+const NOTES: &str = "Release Notes";
+const VIEW_NOTES: &str = "View release notes";
+const FAILED: &str = "Tapedeck couldn't update";
 const UP_TO_DATE: &str = "Tapedeck is up to date.";
 const NO_MANIFEST: &str = "no update information is published yet";
 
@@ -86,6 +100,8 @@ pub struct Manifest {
     pub notes_url: String,
     /// The whole `.minisig` file for the DMG.
     pub signature: String,
+    /// Plain-text release notes (optional `notes` in latest.json; manifests before 0.5 have none).
+    pub notes: Option<String>,
 }
 
 fn version_parts(v: &str) -> Option<Vec<u64>> {
@@ -156,6 +172,7 @@ pub fn parse_manifest_for(text: &str, platform: Option<&str>, test: bool) -> Res
     let url = release_url(&s(src, "url")?, DMG_PATH, test).ok_or("the update's download address is not in Tapedeck's GitHub releases")?;
     // Only ever opened in the browser: a bad one falls back to the releases page instead of refusing the update.
     let notes = src["notes_url"].as_str().or_else(|| v["notes_url"].as_str()).and_then(|n| release_url(n, NOTES_PATH, test));
+    let text = src["notes"].as_str().or_else(|| v["notes"].as_str()).and_then(clean_notes);
     let m = Manifest {
         version,
         build: s(src, "build")?,
@@ -164,6 +181,7 @@ pub fn parse_manifest_for(text: &str, platform: Option<&str>, test: bool) -> Res
         size: src["size"].as_u64().filter(|&n| n > 0).ok_or("the update information has no size")?,
         notes_url: notes.map_or_else(|| RELEASES_PAGE.to_owned(), |u| u.to_string()),
         signature: s(src, "signature")?,
+        notes: text,
     };
     if version_parts(&m.version).is_none() {
         return Err(format!("the update information has a bad version ({})", m.version));
@@ -179,6 +197,24 @@ pub fn parse_manifest_for(text: &str, platform: Option<&str>, test: bool) -> Res
         return Err("the update is larger than Tapedeck accepts".into());
     }
     Ok(m)
+}
+
+/// Release notes as shown: line breaks kept, tabs as spaces, other control characters dropped, at most `MAX_NOTES`
+/// characters (cut at a character boundary, with "…"). Blank notes are none.
+fn clean_notes(raw: &str) -> Option<String> {
+    let mut out: String = raw
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if let Some((cut, _)) = out.char_indices().nth(MAX_NOTES) {
+        out.truncate(cut);
+        out.push('…');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The trusted comment release-manifest.sh signs: `tapedeck <version> <build>` on macOS,
@@ -363,7 +399,7 @@ pub fn writable(app: &Path) -> Result<(), String> {
     }
 }
 
-fn sibling(app: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(app: &Path, suffix: &str) -> PathBuf {
     let fallback = if cfg!(target_os = "macos") { APP_NAME } else { "Tapedeck" };
     let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.into());
     app.with_file_name(format!("{name}{suffix}"))
@@ -489,7 +525,7 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Runs a tool with no input and a deadline; `Err` names the step and the tool's last error line.
 #[cfg(target_os = "macos")]
-fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
+pub(crate) fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
     run_within(cmd, what, TOOL_DEADLINE)
 }
 
@@ -1010,7 +1046,12 @@ pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
 
 fn last_check(cache: &Path) -> Option<SystemTime> {
     let secs: u64 = fs::read_to_string(cache.join("last-check")).ok()?.trim().parse().ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(secs))
+    unix_secs(secs)
+}
+
+/// A time saved as unix seconds; `None` for a value too large to be a time (a damaged file must not crash launch).
+fn unix_secs(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn save_last_check(cache: &Path) {
@@ -1018,8 +1059,52 @@ fn save_last_check(cache: &Path) {
     let _ = fs::create_dir_all(cache).and_then(|()| fs::write(cache.join("last-check"), format!("{now}\n")));
 }
 
-pub fn due(last: Option<SystemTime>, now: SystemTime) -> bool {
-    last.is_none_or(|t| now.duration_since(t).map_or(true, |d| d >= CHECK_EVERY))
+/// The last check is at least `every` old (or there was none, or the clock went back).
+pub fn due(last: Option<SystemTime>, now: SystemTime, every: Duration) -> bool {
+    last.is_none_or(|t| now.duration_since(t).map_or(true, |d| d >= every))
+}
+
+/// What the person chose in earlier update windows, kept in the update cache folder: the release they skipped
+/// (`skipped-version`: "<version> <build>") and when "Remind Me Later" runs out (`remind-after`: unix seconds).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choices {
+    pub skipped: Option<(String, String)>,
+    pub remind_after: Option<SystemTime>,
+}
+
+fn load_choices(cache: &Path) -> Choices {
+    let skipped = fs::read_to_string(cache.join("skipped-version"))
+        .ok()
+        .and_then(|s| s.trim().split_once(' ').map(|(v, b)| (v.to_owned(), b.to_owned())));
+    let remind_after = fs::read_to_string(cache.join("remind-after"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .and_then(unix_secs);
+    Choices { skipped, remind_after }
+}
+
+fn save_choice(cache: &Path, name: &str, value: String) {
+    if let Err(e) = fs::create_dir_all(cache).and_then(|()| fs::write(cache.join(name), format!("{value}\n"))) {
+        eprintln!("update: couldn't save {name}: {e}");
+    }
+}
+
+/// Show the update window for `m` now? A check from the menu always shows it. An automatic check doesn't for a
+/// skipped release, or until "Remind Me Later" runs out. A remind time more than `REMIND_AFTER` ahead means the
+/// clock went back since it was saved: it counts as run out, so the window isn't held back for days.
+pub fn prompt_now(m: &Manifest, manual: bool, c: &Choices, now: SystemTime) -> bool {
+    if manual {
+        return true;
+    }
+    let skipped = c.skipped.as_ref().is_some_and(|(v, b)| (v.as_str(), b.as_str()) == (m.version.as_str(), m.build.as_str()));
+    let waiting = c.remind_after.is_some_and(|t| t > now && t.duration_since(now).is_ok_and(|ahead| ahead <= REMIND_AFTER));
+    !skipped && !waiting
+}
+
+/// "34 of 160 MB" (decimal megabytes, as Finder counts).
+fn progress_line(bytes: u64, size: u64) -> String {
+    let mb = |n: u64| (n + 500_000) / 1_000_000;
+    format!("{} of {} MB", mb(bytes.min(size)), mb(size))
 }
 
 /// `url` comes from `release_url` (https github.com, or loopback in tests) or is `RELEASES_PAGE`.
@@ -1040,17 +1125,25 @@ fn open_url(url: &str) {
     }
 }
 
-// ---------------------------------------------------------------- the banner
+// ---------------------------------------------------------------- the update window
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    /// Hourly: check if the last check is a day old.
+    /// Hourly: check if the last check is `CHECK_EVERY` old.
     Tick,
     Check { manual: bool },
     Checked { manual: bool, result: Result<Manifest, String> },
     Install,
+    /// "Remind Me Later": hide it, and keep automatic checks quiet for `REMIND_AFTER`.
     Later,
+    /// "Skip This Version": hide it, and never show this release after an automatic check again.
+    Skip,
+    /// Close a failure without doing anything else.
+    Close,
+    /// "Download Page": open the release page and hide the window.
     OpenPage,
+    /// "View release notes" (a manifest without notes): open the release page, keep the window.
+    OpenNotes,
     /// Repaint the download progress.
     Progress,
     Installed(Result<(), String>),
@@ -1061,6 +1154,7 @@ pub enum Msg {
     Found(Option<Installed>),
 }
 
+/// What the update window shows (one centred card over the dimmed player).
 #[derive(Debug, Clone)]
 enum Banner {
     None,
@@ -1079,7 +1173,7 @@ pub struct Updater {
     test_manifest: bool,
     test_app: bool,
     auto: bool,
-    /// The dev harness is driving this run: no daily check.
+    /// The dev harness is driving this run: no automatic checks.
     quiet: bool,
     cache: PathBuf,
     /// Filled by `Msg::Found` shortly after launch.
@@ -1141,15 +1235,18 @@ impl Updater {
                 if self.current.is_some() {
                     tasks.push(delay(10.0, Msg::Cleanup));
                 }
-                // A bundled app checks once a day; a dev or harness run only when pointed at a test manifest.
-                let daily = !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now());
-                if self.test_manifest || daily {
+                // A bundled app checks shortly after every launch unless it checked in the last hour; a dev or
+                // harness run only when pointed at a test manifest (at once, for the e2e run).
+                let launch = !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now(), LAUNCH_GAP);
+                if self.test_manifest {
                     tasks.push(self.update(Msg::Check { manual: false }));
+                } else if launch {
+                    tasks.push(delay(LAUNCH_CHECK_DELAY, Msg::Check { manual: false }));
                 }
                 Task::batch(tasks)
             }
             Msg::Tick => {
-                if !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now()) {
+                if !self.quiet && self.current.is_some() && due(last_check(&self.cache), SystemTime::now(), CHECK_EVERY) {
                     return self.update(Msg::Check { manual: false });
                 }
                 Task::none()
@@ -1205,6 +1302,11 @@ impl Updater {
                     return self.auto_exit();
                 }
                 eprintln!("update: Tapedeck {} ({}) is available", m.version, m.build);
+                // The e2e run (`TAPEDECK_UPDATE_AUTO`) installs whatever the person chose in the real cache.
+                if !prompt_now(&m, manual || self.auto, &load_choices(&self.cache), SystemTime::now()) {
+                    eprintln!("update: not showing it (skipped, or Remind Me Later)");
+                    return self.auto_exit();
+                }
                 self.banner = match self.installable() {
                     Ok(_) => Banner::Ready(m),
                     Err(why) => Banner::Elsewhere(m, why),
@@ -1262,16 +1364,41 @@ impl Updater {
                 Task::none()
             }
             Msg::Later => {
-                self.banner = Banner::None;
+                if let Banner::Ready(m) | Banner::Elsewhere(m, _) = &self.banner {
+                    // Skipped once, then shown from the menu and put off: remind about it after all.
+                    if load_choices(&self.cache).skipped == Some((m.version.clone(), m.build.clone())) {
+                        let _ = fs::remove_file(self.cache.join("skipped-version"));
+                    }
+                    let until = SystemTime::now() + REMIND_AFTER;
+                    save_choice(&self.cache, "remind-after", until.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string());
+                    self.banner = Banner::None;
+                }
                 Task::none()
             }
-            Msg::OpenPage => {
+            Msg::Skip => {
+                if let Banner::Ready(m) | Banner::Elsewhere(m, _) = &self.banner {
+                    save_choice(&self.cache, "skipped-version", format!("{} {}", m.version, m.build));
+                    self.banner = Banner::None;
+                }
+                Task::none()
+            }
+            Msg::Close => {
+                if matches!(self.banner, Banner::Failed(..)) {
+                    self.banner = Banner::None;
+                }
+                Task::none()
+            }
+            Msg::OpenPage | Msg::OpenNotes => {
                 let page = match &self.banner {
                     Banner::Elsewhere(m, _) | Banner::Ready(m) => m.notes_url.clone(),
+                    Banner::Failed(_, Some(m)) => m.notes_url.clone(),
+                    Banner::Working(_) => return Task::none(),
                     _ => RELEASES_PAGE.to_owned(),
                 };
                 open_url(&page);
-                self.banner = Banner::None;
+                if matches!(m, Msg::OpenPage) {
+                    self.banner = Banner::None;
+                }
                 Task::none()
             }
             Msg::Progress => Task::none(),
@@ -1284,6 +1411,20 @@ impl Updater {
                 }
                 Task::none()
             }
+        }
+    }
+
+    /// The update window is up.
+    pub fn showing(&self) -> bool {
+        !matches!(self.banner, Banner::None)
+    }
+
+    /// Escape: Remind Me Later on an offer, Close on a failure, nothing while an install runs.
+    pub fn escape(&mut self) -> Task<Msg> {
+        match self.banner {
+            Banner::Ready(_) | Banner::Elsewhere(..) => self.update(Msg::Later),
+            Banner::Failed(..) => self.update(Msg::Close),
+            Banner::Working(_) | Banner::None => Task::none(),
         }
     }
 
@@ -1321,87 +1462,92 @@ impl Updater {
         tick
     }
 
-    fn working_line(&self, m: &Manifest) -> String {
+    fn you_have(&self) -> String {
+        self.current.as_ref().map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), |c| c.version.clone())
+    }
+
+    /// Title, the line under the bar, and how full the bar is, for an install under way.
+    fn working(&self, m: &Manifest) -> (&'static str, String, f32) {
         match self.job.phase.load(Ordering::Relaxed) {
             DOWNLOADING => {
-                let pct = self.job.bytes.load(Ordering::Relaxed).saturating_mul(100) / m.size.max(1);
-                format!("Downloading Tapedeck {}… {}%", m.version, pct.min(100))
+                let bytes = self.job.bytes.load(Ordering::Relaxed);
+                ("Downloading update…", progress_line(bytes, m.size), (bytes as f64 / m.size.max(1) as f64).min(1.0) as f32)
             }
-            VERIFYING => format!("Checking Tapedeck {}…", m.version),
-            _ => format!("Installing Tapedeck {}…", m.version),
+            VERIFYING => ("Checking update…", format!("Tapedeck {} reopens when it's done.", m.version), 1.0),
+            _ => ("Installing…", format!("Tapedeck {} reopens when it's done.", m.version), 1.0),
         }
     }
 
-    /// The banner over the player, or nothing.
+    /// "Release Notes" and the notes in a scrolling box, or a link to the release page when the manifest has none.
+    fn notes<'a>(m: &'a Manifest) -> Element<'a, Msg> {
+        match &m.notes {
+            Some(n) => {
+                let body = scrollable(container(dialog::t(n.as_str(), th::SECONDARY, th::TEXT)).padding([10.0, 12.0]).width(Length::Fill))
+                    .height(NOTES_H)
+                    .width(Length::Fill);
+                let boxed = container(body).width(Length::Fill).style(|_| container::Style {
+                    background: Some(th::FILL_1.into()),
+                    border: th::border(th::LINE, th::R_BOX),
+                    ..Default::default()
+                });
+                column![dialog::t(NOTES, th::LABEL, th::TEXT_2), boxed].spacing(th::S6).into()
+            }
+            None => dialog::link(VIEW_NOTES, Msg::OpenNotes),
+        }
+    }
+
+    /// The update window over the dimmed player, or nothing.
     pub fn view(&self) -> Option<Element<'_, Msg>> {
-        let (glyph, color, line, buttons): (char, _, String, Vec<Element<'_, Msg>>) = match &self.banner {
+        let offer = |m: &Manifest| format!("Tapedeck {} is now available — you have {}.", m.version, self.you_have());
+        let (body, actions): (Element<'_, Msg>, Option<Element<'_, Msg>>) = match &self.banner {
             Banner::None => return None,
             Banner::Ready(m) => (
-                th::icon::DOWNLOAD,
-                th::ACCENT,
-                format!("Tapedeck {} {READY}", m.version),
-                vec![pill(LATER, false, Msg::Later), pill(INSTALL, true, Msg::Install)],
+                column![dialog::heading(AVAILABLE, format!("{} Would you like to install it now?", offer(m))), Self::notes(m)].spacing(th::S14).into(),
+                Some(dialog::buttons(
+                    vec![dialog::button_(SKIP, false, Some(Msg::Skip))],
+                    vec![dialog::button_(LATER, false, Some(Msg::Later)), dialog::button_(INSTALL, true, Some(Msg::Install))],
+                )),
             ),
             Banner::Elsewhere(m, why) => (
-                th::icon::DOWNLOAD,
-                th::ACCENT,
-                format!("Tapedeck {} is out. {why}", m.version),
-                vec![pill(LATER, false, Msg::Later), pill(GET_IT, true, Msg::OpenPage)],
+                column![dialog::heading(AVAILABLE, offer(m)).push(dialog::t(why.as_str(), th::BODY_SM, th::TEXT)), Self::notes(m)]
+                    .spacing(th::S14)
+                    .into(),
+                Some(dialog::buttons(
+                    vec![dialog::button_(SKIP, false, Some(Msg::Skip))],
+                    vec![dialog::button_(LATER, false, Some(Msg::Later)), dialog::button_(GET_IT, true, Some(Msg::OpenPage))],
+                )),
             ),
-            Banner::Working(m) => (th::icon::REFRESH, th::ACCENT, self.working_line(m), vec![]),
+            Banner::Working(m) => {
+                let (title, line, done) = self.working(m);
+                let bar = progress_bar(0.0..=1.0, done).girth(6).style(|_| progress_bar::Style {
+                    background: th::FILL_2.into(),
+                    bar: th::ACCENT.into(),
+                    border: th::radius(th::R_PILL),
+                });
+                (
+                    column![dialog::t(title, th::SECTION, th::TEXT), bar, dialog::t(line, th::SECONDARY, th::TEXT_2)].spacing(th::S12).into(),
+                    // No buttons: an install can't be stopped half way, and the app reopens itself when it's done.
+                    None,
+                )
+            }
             Banner::Failed(text, retry) => {
-                let mut b = vec![pill(GET_IT, false, Msg::OpenPage)];
+                let mut right = vec![];
                 if retry.is_some() {
-                    b.push(pill("Try Again", false, Msg::Retry));
+                    right.push(dialog::button_("Try Again", false, Some(Msg::Retry)));
                 }
-                b.push(pill("OK", true, Msg::Later));
-                (th::icon::WARNING, th::WARN, text.clone(), b)
+                right.push(dialog::button_("Close", true, Some(Msg::Close)));
+                (
+                    column![dialog::t(FAILED, th::SECTION, th::TEXT), dialog::t(text.as_str(), th::BODY_SM, th::TEXT_2)].spacing(th::S6).into(),
+                    Some(dialog::buttons(vec![dialog::button_(GET_IT, false, Some(Msg::OpenPage))], right)),
+                )
             }
         };
-        let body = row![ico(glyph, 18.0, color), t(line, th::BODY_SM, th::TEXT).width(Length::Fill), row(buttons).spacing(th::S8)]
-            .spacing(th::S12)
-            .align_y(iced::Center);
-        let card = container(body).padding(Padding { top: 10.0, bottom: 10.0, left: 16.0, right: 10.0 }).width(560).style(|_| {
-            container::Style {
-                background: Some(th::SOLID_2.into()),
-                border: th::border(th::LINE_2, th::R_BOX),
-                shadow: th::SHADOW_TOAST,
-                ..Default::default()
-            }
-        });
-        // Bottom centre, above the player capsule (where setup's "ready" card sits), so it never covers the page's
-        // own top banners (offline, server unreachable).
-        Some(container(card).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: 96.0, ..Padding::ZERO }).into())
+        Some(dialog::modal(body, actions))
     }
 }
 
 fn delay(secs: f64, m: Msg) -> Task<Msg> {
     crate::setup::blocking(move || std::thread::sleep(Duration::from_secs_f64(secs))).map(move |_| m.clone())
-}
-
-fn t<'a>(s: impl text::IntoFragment<'a>, ty: Type, color: iced::Color) -> text::Text<'a> {
-    text(s).size(ty.size).line_height(text::LineHeight::Absolute(ty.line.into())).font(ty.font).color(color)
-}
-
-fn ico<'a>(cp: char, size: f32, color: iced::Color) -> text::Text<'a> {
-    text(cp.to_string()).font(th::ICONS).size(size).color(color).center().width(size).height(size)
-}
-
-fn pill<'a>(label: &'a str, primary: bool, on: Msg) -> Element<'a, Msg> {
-    let ink = if primary { th::INVERSE } else { th::TEXT };
-    button(container(t(label, th::BUTTON_SM, ink)).center_y(th::BUTTON_SM_H))
-        .padding([0.0, 14.0])
-        .height(th::BUTTON_SM_H)
-        .style(move |_, status| {
-            let bg = match (primary, status) {
-                (true, _) => th::TEXT,
-                (false, button::Status::Hovered | button::Status::Pressed) => th::FILL_3,
-                (false, _) => th::FILL_2,
-            };
-            button::Style { background: Some(Background::Color(bg)), text_color: ink, border: th::radius(th::R_PILL), ..Default::default() }
-        })
-        .on_press(on)
-        .into()
 }
 
 #[cfg(test)]
@@ -1443,6 +1589,7 @@ mod tests {
             size: PAYLOAD.len() as u64,
             notes_url: format!("https://github.com{NOTES_PATH}tag/v0.2.0"),
             signature: SIG.into(),
+            notes: None,
         }
     }
 
@@ -2162,7 +2309,7 @@ mod tests {
         let _ = u.update(Msg::Checked { manual: false, result: Err("the update server answered 503".into()) });
         assert!(matches!(u.banner, Banner::None) && !u.checking);
         assert!(last_check(&u.cache).is_none());
-        assert!(due(last_check(&u.cache), SystemTime::now()));
+        assert!(due(last_check(&u.cache), SystemTime::now(), CHECK_EVERY));
     }
 
     /// A failed install says so in one sentence, keeps the release for Try Again, and a failed restore doesn't
@@ -2252,12 +2399,146 @@ mod tests {
         eprintln!("updater: {} is version {} ({}) and replaceable", app.display(), found.version, found.build);
     }
 
+    /// A launch checks if the last check is an hour old; an open app every six hours; a clock that went back
+    /// still checks.
     #[test]
-    fn checks_run_once_a_day() {
+    fn launch_checks_hourly_and_an_open_app_every_six_hours() {
         let now = SystemTime::now();
-        assert!(due(None, now));
-        assert!(!due(Some(now - Duration::from_secs(3600)), now));
-        assert!(due(Some(now - CHECK_EVERY), now));
-        assert!(due(Some(now + Duration::from_secs(60)), now), "a clock that went back still checks");
+        let ago = |mins: u64| Some(now - Duration::from_secs(mins * 60));
+        assert!(due(None, now, LAUNCH_GAP));
+        assert!(!due(ago(30), now, LAUNCH_GAP), "checked half an hour ago: the launch doesn't check");
+        assert!(due(ago(61), now, LAUNCH_GAP), "an hour ago: the launch checks");
+        assert!(!due(ago(5 * 60), now, CHECK_EVERY), "an open app waits six hours");
+        assert!(due(ago(6 * 60), now, CHECK_EVERY));
+        assert!(due(Some(now + Duration::from_secs(60)), now, CHECK_EVERY), "a clock that went back still checks");
+    }
+
+    /// Skip This Version keeps that release away from automatic checks for good; Remind Me Later for a day; a check
+    /// from the menu always shows it; a newer release shows again.
+    #[test]
+    fn skip_and_remind_hold_back_only_automatic_prompts() {
+        let (m, now) = (fixture_manifest(), SystemTime::now());
+        let none = Choices::default();
+        assert!(prompt_now(&m, false, &none, now));
+        let skipped = Choices { skipped: Some((m.version.clone(), m.build.clone())), ..Default::default() };
+        assert!(!prompt_now(&m, false, &skipped, now));
+        assert!(!prompt_now(&m, false, &skipped, now + Duration::from_secs(365 * 24 * 3600)), "skipped for good");
+        assert!(prompt_now(&m, true, &skipped, now), "the menu's check still shows it");
+        let newer = Manifest { version: "0.2.1".into(), ..fixture_manifest() };
+        assert!(prompt_now(&newer, false, &skipped, now), "a newer release shows again");
+        let later = Choices { remind_after: Some(now + REMIND_AFTER), ..Default::default() };
+        assert!(!prompt_now(&m, false, &later, now + Duration::from_secs(23 * 3600)));
+        assert!(prompt_now(&m, false, &later, now + REMIND_AFTER), "a day later it shows again");
+        assert!(prompt_now(&m, true, &later, now));
+    }
+
+    /// The buttons save the choice in the cache folder, and the next automatic check honours it.
+    #[test]
+    fn the_buttons_save_skip_and_remind() {
+        let mut u = updater("skip", Banner::Ready(fixture_manifest()));
+        let _ = u.update(Msg::Skip);
+        assert!(matches!(u.banner, Banner::None));
+        let saved = load_choices(&u.cache);
+        assert_eq!(saved.skipped, Some(("0.2.0".to_owned(), "20261207000000".to_owned())));
+        let _ = u.update(Msg::Checked { manual: false, result: Ok(fixture_manifest()) });
+        assert!(matches!(u.banner, Banner::None), "an automatic check doesn't show the skipped release");
+        let _ = u.update(Msg::Checked { manual: true, result: Ok(fixture_manifest()) });
+        assert!(matches!(u.banner, Banner::Elsewhere(..)), "Check for Updates… does: {:?}", u.banner);
+
+        let mut u = updater("remind", Banner::Ready(fixture_manifest()));
+        let before = SystemTime::now();
+        let _ = u.update(Msg::Later);
+        assert!(matches!(u.banner, Banner::None));
+        let until = load_choices(&u.cache).remind_after.expect("Remind Me Later is saved");
+        assert!(until >= before + REMIND_AFTER - Duration::from_secs(1) && until <= SystemTime::now() + REMIND_AFTER);
+        let _ = u.update(Msg::Checked { manual: false, result: Ok(fixture_manifest()) });
+        assert!(matches!(u.banner, Banner::None), "an automatic check stays quiet for a day");
+
+        // Skipped, then shown from the menu and put off with Remind Me Later: the skip goes, the reminder counts.
+        let mut u = updater("skip-then-later", Banner::Ready(fixture_manifest()));
+        let _ = u.update(Msg::Skip);
+        let _ = u.update(Msg::Checked { manual: true, result: Ok(fixture_manifest()) });
+        let _ = u.update(Msg::Later);
+        let c = load_choices(&u.cache);
+        assert_eq!(c.skipped, None, "Remind Me Later replaces the skip for that release");
+        assert!(prompt_now(&fixture_manifest(), false, &c, SystemTime::now() + REMIND_AFTER), "a day later it reminds");
+
+        // Close only closes a failure; Skip and Remind do nothing while an install runs.
+        let mut u = updater("close", Banner::Working(fixture_manifest()));
+        let _ = u.update(Msg::Skip);
+        let _ = u.update(Msg::Later);
+        let _ = u.update(Msg::Close);
+        assert!(matches!(u.banner, Banner::Working(_)));
+        assert_eq!(load_choices(&u.cache), Choices::default());
+        let mut u = updater("close-failed", Banner::Failed("x".into(), None));
+        let _ = u.update(Msg::Close);
+        assert!(matches!(u.banner, Banner::None));
+    }
+
+    /// `notes` in latest.json is optional plain text: old manifests still parse, control characters go, long notes
+    /// are cut, and Windows/Linux read their own notes or the top-level ones.
+    #[test]
+    fn release_notes_are_optional_plain_text() {
+        let base = r#""version":"0.2.0","build":"1","url":"https://github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/T.dmg","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":5,"signature":"s""#;
+        let m = parse_manifest_for(&format!("{{{base}}}"), Some("macos"), false).unwrap();
+        assert_eq!(m.notes, None, "a manifest without notes still works");
+        let m = parse_manifest_for(&format!("{{{base},\"notes\":\"Faster start.\\r\\n- Fix\\tone\\u001b[31m\"}}"), Some("macos"), false).unwrap();
+        assert_eq!(m.notes.as_deref(), Some("Faster start.\n- Fix one[31m"));
+        let m = parse_manifest_for(&format!("{{{base},\"notes\":\"  \"}}"), Some("macos"), false).unwrap();
+        assert_eq!(m.notes, None, "blank notes are none");
+        let long = "é".repeat(MAX_NOTES + 50);
+        let m = parse_manifest_for(&format!("{{{base},\"notes\":\"{long}\"}}"), Some("macos"), false).unwrap();
+        let n = m.notes.unwrap();
+        assert_eq!(n.chars().count(), MAX_NOTES + 1);
+        assert!(n.ends_with('…'));
+        // Blank lines around the notes don't count towards the limit.
+        let exact = "a".repeat(MAX_NOTES);
+        let m = parse_manifest_for(&format!("{{{base},\"notes\":\"\\n\\n   {exact}  \\n\"}}"), Some("macos"), false).unwrap();
+        assert_eq!(m.notes.as_deref(), Some(exact.as_str()), "trimmed first, so nothing is cut");
+        let plat = r#""build":"2","url":"https://github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/T.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":5,"signature":"s""#;
+        let both = format!("{{{base},\"notes\":\"top\",\"platforms\":{{\"windows-x86_64\":{{{plat}}},\"linux-x86_64\":{{{plat},\"notes\":\"linux\"}}}}}}");
+        assert_eq!(parse_manifest_for(&both, Some("windows-x86_64"), false).unwrap().notes.as_deref(), Some("top"));
+        assert_eq!(parse_manifest_for(&both, Some("linux-x86_64"), false).unwrap().notes.as_deref(), Some("linux"));
+    }
+
+    /// Escape is Remind Me Later on an offer and Close on a failure; it can't stop an install.
+    #[test]
+    fn escape_puts_the_window_off_safely() {
+        let mut u = updater("esc-offer", Banner::Ready(fixture_manifest()));
+        assert!(u.showing());
+        let _ = u.escape();
+        assert!(!u.showing());
+        assert!(load_choices(&u.cache).remind_after.is_some(), "Escape is Remind Me Later");
+        let mut u = updater("esc-working", Banner::Working(fixture_manifest()));
+        let _ = u.escape();
+        assert!(matches!(u.banner, Banner::Working(_)), "an install keeps its window");
+        let mut u = updater("esc-failed", Banner::Failed("x".into(), None));
+        let _ = u.escape();
+        assert!(!u.showing());
+    }
+
+    /// A damaged cache file (a number too large to be a time) reads as no value instead of crashing the launch, and
+    /// a remind time far in the future (the clock went back) doesn't hold the window back.
+    #[test]
+    fn damaged_times_and_a_clock_that_went_back_are_harmless() {
+        let d = tmp("damaged");
+        let huge = format!("{}\n", u64::MAX);
+        fs::write(d.join("last-check"), &huge).unwrap();
+        fs::write(d.join("remind-after"), &huge).unwrap();
+        assert_eq!(last_check(&d), None);
+        assert_eq!(load_choices(&d).remind_after, None);
+        assert!(due(last_check(&d), SystemTime::now(), LAUNCH_GAP), "an unreadable last check means check now");
+        let (m, now) = (fixture_manifest(), SystemTime::now());
+        let far = Choices { remind_after: Some(now + REMIND_AFTER * 30), ..Default::default() };
+        assert!(prompt_now(&m, false, &far, now), "a month ahead: the clock went back, the reminder has run out");
+        let day = Choices { remind_after: Some(now + REMIND_AFTER), ..Default::default() };
+        assert!(!prompt_now(&m, false, &day, now), "exactly a day ahead is a real Remind Me Later");
+    }
+
+    #[test]
+    fn download_progress_reads_in_megabytes() {
+        assert_eq!(progress_line(34_000_000, 160_000_000), "34 of 160 MB");
+        assert_eq!(progress_line(0, 160_400_000), "0 of 160 MB");
+        assert_eq!(progress_line(999_999_999, 160_000_000), "160 of 160 MB", "never more than the whole");
     }
 }

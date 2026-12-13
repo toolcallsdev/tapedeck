@@ -568,7 +568,7 @@ fn has_quarantine(path: &Path) -> bool {
     n >= 0
 }
 
-fn quarantined_anywhere(path: &Path) -> bool {
+pub fn quarantined_anywhere(path: &Path) -> bool {
     if has_quarantine(path) {
         return true;
     }
@@ -1858,8 +1858,14 @@ pub fn healthy(port: u16) -> bool {
 }
 
 /// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.
-pub fn listening_devices(port: u16, token: &str) -> Option<u32> {
-    devices_at(loopback(port), token)
+/// Like `owner_get`: the token goes only to a listener that passes `token_target_ok`, unless `trusted` (the dev
+/// harness, which was handed its own server and token).
+pub fn listening_devices(port: u16, token: &str, trusted: bool) -> Option<u32> {
+    devices_if(port, token, |p| trusted || token_target_ok(p))
+}
+
+fn devices_if(port: u16, token: &str, owner_ok: impl Fn(u16) -> bool) -> Option<u32> {
+    owner_ok(port).then(|| devices_at(loopback(port), token)).flatten()
 }
 
 fn devices_at(addr: SocketAddr, token: &str) -> Option<u32> {
@@ -2765,6 +2771,17 @@ mod tests {
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
         let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: true }], None);
         assert!(token_works_if(port, "owner-token-secret", same_user));
+        assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
+    }
+
+    #[test]
+    fn device_count_is_not_asked_of_another_users_listener() {
+        let (port, seen) = serve("{\"devices\": 3}");
+        let other_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: false }], None);
+        assert_eq!(devices_if(port, "owner-token-secret", other_user), None);
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
+        let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, mine: true }], None);
+        assert_eq!(devices_if(port, "owner-token-secret", same_user), Some(3));
         assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
     }
 

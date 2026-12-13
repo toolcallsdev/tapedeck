@@ -1133,7 +1133,7 @@ impl Setup {
                     let healthy = watch.then(|| local::healthy(port));
                     let disabled = !dev && healthy == Some(false) && local::is_disabled();
                     let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
-                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t));
+                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t, dev));
                     Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
                 .map(|m| {

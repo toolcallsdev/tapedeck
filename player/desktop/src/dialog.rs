@@ -14,6 +14,8 @@ pub const CARD_W: f32 = 540.0;
 const ICON_SIZE: f32 = 64.0;
 const R_ICON: f32 = 14.0;
 const CARD_PAD: f32 = 24.0;
+/// Space kept between the card and the window's edges in a narrow window.
+const WINDOW_MARGIN: f32 = 16.0;
 
 pub fn t<'a>(s: impl text::IntoFragment<'a>, ty: Type, color: iced::Color) -> text::Text<'a> {
     text(s).size(ty.size).line_height(text::LineHeight::Absolute(ty.line.into())).font(ty.font).color(color)
@@ -62,7 +64,9 @@ pub fn modal<'a, M: 'a>(body: Element<'a, M>, actions: Option<Element<'a, M>>) -
     let under = actions.map(|a| container(a).padding(Padding { left: ICON_SIZE + th::S20, ..Padding::ZERO }));
     let card = container(column![top].push(under).spacing(th::S20))
         .padding(CARD_PAD)
-        .width(CARD_W)
+        // 540 wide, or the window's width less a margin when the window is narrower.
+        .width(Length::Fill)
+        .max_width(CARD_W)
         .style(|_| container::Style {
             background: Some(th::SOLID.into()),
             border: th::border(th::LINE_2, th::R_PANEL),
@@ -71,7 +75,7 @@ pub fn modal<'a, M: 'a>(body: Element<'a, M>, actions: Option<Element<'a, M>>) -
         });
     let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
         .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
-    stack![opaque(scrim), container(opaque(card)).center(Length::Fill)].into()
+    stack![opaque(scrim), container(opaque(card)).center(Length::Fill).padding(WINDOW_MARGIN)].into()
 }
 
 /// Title and sentence, the top of every card.

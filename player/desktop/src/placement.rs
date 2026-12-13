@@ -41,7 +41,8 @@ impl Place {
     }
 }
 
-/// What `here()` reads about the bundle, for `classify`.
+/// What `here()` reads about the bundle, for `classify`. For a translocated app, `mount`, `read_only` and `image`
+/// describe where the original is (macOS also translocates an app opened straight from a quarantined disk image).
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Facts {
@@ -59,6 +60,13 @@ pub struct Facts {
 pub fn classify(app: &Path, f: Facts) -> Place {
     let app = app.to_path_buf();
     if app.to_string_lossy().contains("/AppTranslocation/") {
+        // Opened from the disk image: it is the disk-image case (that sentence, and the image ejects after a move).
+        if let Some(o) = &f.original
+            && f.read_only
+            && f.mount.parent() == Some(Path::new("/Volumes"))
+        {
+            return Place::Volume { app: o.clone(), mount: f.mount, image: f.image };
+        }
         return Place::Translocated { app, original: f.original };
     }
     if f.read_only && f.mount.parent() == Some(Path::new("/Volumes")) {
@@ -132,16 +140,13 @@ mod mac {
 
     pub fn here() -> Place {
         let Some(app) = own_bundle() else { return Place::Unbundled };
-        let (mount, read_only) = mount_of(&app).unwrap_or_default();
         let translocated = app.to_string_lossy().contains("/AppTranslocation/");
-        let image = !translocated && read_only && attached_images().contains(&mount);
-        let facts = Facts {
-            writable: update::writable(&app).is_ok(),
-            image,
-            original: if translocated { translocate::original(&app) } else { None },
-            mount,
-            read_only,
-        };
+        let original = if translocated { translocate::original(&app) } else { None };
+        // A translocated app is judged by where its original is (a disk image, Downloads…).
+        let at = original.clone().unwrap_or_else(|| app.clone());
+        let (mount, read_only) = mount_of(&at).unwrap_or_default();
+        let image = read_only && attached_images().contains(&mount);
+        let facts = Facts { writable: update::writable(&app).is_ok(), image, original, mount, read_only };
         classify(&app, facts)
     }
 
@@ -509,6 +514,13 @@ mod tests {
         let p = classify(tr, Facts { original: orig.clone(), ..facts("/private/var/folders/x/T/AppTranslocation/ABC-1", true, false) });
         assert_eq!(p, Place::Translocated { app: tr.into(), original: orig });
         assert!(p.offers_move());
+        // Opened from the quarantined disk image, macOS translocates too: that is still the disk-image case, so the
+        // copy comes from the image, the image ejects, and the prompt says "disk image".
+        let from_dmg = Facts { original: Some(dmg.into()), ..facts("/Volumes/Tapedeck", true, false) };
+        assert_eq!(classify(tr, from_dmg), Place::Volume { app: dmg.into(), mount: "/Volumes/Tapedeck".into(), image: true });
+        // macOS couldn't name the original: plain translocation.
+        let unknown = classify(tr, facts("/Volumes/Tapedeck", true, false));
+        assert_eq!(unknown, Place::Translocated { app: tr.into(), original: None });
         assert!(!Place::Unbundled.offers_move() && !Place::Installed(app.into()).offers_move());
     }
 

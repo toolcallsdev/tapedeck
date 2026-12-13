@@ -1363,7 +1363,11 @@ impl Updater {
                 Task::none()
             }
             Msg::Later => {
-                if matches!(self.banner, Banner::Ready(_) | Banner::Elsewhere(..)) {
+                if let Banner::Ready(m) | Banner::Elsewhere(m, _) = &self.banner {
+                    // Skipped once, then shown from the menu and put off: remind about it after all.
+                    if load_choices(&self.cache).skipped == Some((m.version.clone(), m.build.clone())) {
+                        let _ = fs::remove_file(self.cache.join("skipped-version"));
+                    }
                     let until = SystemTime::now() + REMIND_AFTER;
                     save_choice(&self.cache, "remind-after", until.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string());
                     self.banner = Banner::None;
@@ -2434,6 +2438,15 @@ mod tests {
         assert!(until >= before + REMIND_AFTER - Duration::from_secs(1) && until <= SystemTime::now() + REMIND_AFTER);
         let _ = u.update(Msg::Checked { manual: false, result: Ok(fixture_manifest()) });
         assert!(matches!(u.banner, Banner::None), "an automatic check stays quiet for a day");
+
+        // Skipped, then shown from the menu and put off with Remind Me Later: the skip goes, the reminder counts.
+        let mut u = updater("skip-then-later", Banner::Ready(fixture_manifest()));
+        let _ = u.update(Msg::Skip);
+        let _ = u.update(Msg::Checked { manual: true, result: Ok(fixture_manifest()) });
+        let _ = u.update(Msg::Later);
+        let c = load_choices(&u.cache);
+        assert_eq!(c.skipped, None, "Remind Me Later replaces the skip for that release");
+        assert!(prompt_now(&fixture_manifest(), false, &c, SystemTime::now() + REMIND_AFTER), "a day later it reminds");
 
         // Close only closes a failure; Skip and Remind do nothing while an install runs.
         let mut u = updater("close", Banner::Working(fixture_manifest()));

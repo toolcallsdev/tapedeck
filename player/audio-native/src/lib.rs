@@ -87,11 +87,34 @@ struct Shared {
     base: AtomicU64,
     duration: AtomicU64, // f64 bits; NaN = unknown
     eof: AtomicBool,
-    finished: AtomicBool,
+    /// "The song is over" is the end epoch the callback saw the end in (`NOT_FINISHED` before that). Every
+    /// load, stop, seek and rate switch opens a new epoch (`cancel_end`), so an end recorded under an older one
+    /// never counts. One shared flag that other threads cleared after the fact raced the callback (a new song
+    /// could read as finished and be skipped).
+    end_epoch: AtomicU64,
+    finished_at: AtomicU64,
     error: Mutex<Option<String>>,
 }
 
+const NOT_FINISHED: u64 = u64::MAX;
+
 impl Shared {
+    /// Not at the end any more: clear eof, then open a new end epoch. The bump is a release and the callback
+    /// reads the epoch (acquire) before eof, so a callback that sees the new epoch also sees eof cleared.
+    fn cancel_end(&self) {
+        self.eof.store(false, Ordering::Relaxed);
+        self.end_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finished(&self) -> bool {
+        self.finished_at.load(Ordering::Acquire) == self.end_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_finished(&self) {
+        self.finished_at.store(self.end_epoch.load(Ordering::Acquire), Ordering::Release);
+    }
+
     fn new(out_rate: u32) -> Self {
         Self {
             out_rate: AtomicU32::new(out_rate),
@@ -106,7 +129,8 @@ impl Shared {
             base: AtomicU64::new(0f64.to_bits()),
             duration: AtomicU64::new(f64::NAN.to_bits()),
             eof: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
+            end_epoch: AtomicU64::new(0),
+            finished_at: AtomicU64::new(NOT_FINISHED),
             error: Mutex::new(None),
         }
     }
@@ -283,8 +307,7 @@ fn switch_to(
         let target_pos = if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { 0.0 };
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
         // over yet, and the re-seek decodes the ending again.
-        shared.eof.store(false, Ordering::Relaxed);
-        shared.finished.store(false, Ordering::Relaxed);
+        shared.cancel_end();
         shared.out_rate.store(rate, Ordering::Relaxed);
         // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
         // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
@@ -372,9 +395,6 @@ impl CallbackState {
         if s.flush.load(Ordering::Acquire) {
             cons.clear();
             s.played.store(0, Ordering::Relaxed);
-            // A callback that ran across `load`/`stop` may have marked the old track finished after they cleared
-            // it: the flush starts something new, so nothing is finished now (else the app skips the new song).
-            s.finished.store(false, Ordering::Relaxed);
             // Set buffering atomically after clearing the old ring so an earlier callback can never
             // prematurely clear `buffering` against the previous track's buffered audio.
             let rate = s.out_rate.load(Ordering::Relaxed);
@@ -437,13 +457,11 @@ impl CallbackState {
             }
         }
         s.played.fetch_add(played, Ordering::Relaxed);
-        if !s.flush.load(Ordering::Acquire) && s.eof.load(Ordering::Acquire) && cons.is_empty() {
-            s.finished.store(true, Ordering::Relaxed);
-            // `load`/`stop` clear eof, then request the flush: if either landed after the check above, this
-            // "finished" belongs to the old track. Take it back now rather than at the next callback.
-            if s.flush.load(Ordering::Acquire) || !s.eof.load(Ordering::Acquire) {
-                s.finished.store(false, Ordering::Relaxed);
-            }
+        // The epoch first, then eof (see `Shared::cancel_end`): an end seen here is recorded under the epoch it
+        // belongs to, even if a load or seek lands in between.
+        let epoch = s.end_epoch.load(Ordering::Acquire);
+        if s.eof.load(Ordering::Acquire) && cons.is_empty() {
+            s.finished_at.store(epoch, Ordering::Release);
         }
     }
 }
@@ -562,14 +580,19 @@ fn decode_track(
     let stale = || cancel.load(Ordering::Relaxed) || shared.track_gen.load(Ordering::Acquire) != generation;
     // Under the producer lock, like `push_for_gen`: `load`/`stop` bump the generation and clear eof under it,
     // so a decoder that is replaced can't set eof (or an error) again after they cleared it.
+    // The end of the stream is not the end when a seek came in after this pass's seek check: `seek` asks for it
+    // under the same lock, so either this sees it (and the loop goes to it) or the seek clears this eof after.
     let mark_end = |msg: Option<String>| {
         let _prod = producer.lock().unwrap();
-        if !stale() {
-            if let Some(msg) = msg {
-                *shared.error.lock().unwrap() = Some(msg);
-            }
-            shared.eof.store(true, Ordering::Release);
+        if stale() {
+            return;
         }
+        match msg {
+            Some(msg) => *shared.error.lock().unwrap() = Some(msg),
+            None if seek.lock().unwrap().is_some() => return,
+            None => {}
+        }
+        shared.eof.store(true, Ordering::Release);
     };
     let fail = |msg: String| mark_end(Some(msg));
     // `load` asked for the flush; nothing of this track is pushed until the callback did it.
@@ -635,8 +658,7 @@ fn decode_track(
             }
             decoder.reset();
             resampler.reset();
-            shared.eof.store(false, Ordering::Relaxed);
-            shared.finished.store(false, Ordering::Relaxed);
+            shared.cancel_end();
             flush_and_wait(&shared, landed.unwrap_or(to), &cancel);
         }
         let packet = match format.next_packet() {
@@ -777,8 +799,7 @@ impl AudioBackend for NativePlayer {
             let _prod = self.producer.lock().unwrap();
             let g = s.track_gen.fetch_add(1, Ordering::AcqRel) + 1;
             *s.error.lock().unwrap() = None;
-            s.eof.store(false, Ordering::Relaxed);
-            s.finished.store(false, Ordering::Relaxed);
+            s.cancel_end();
             store_f64(&s.duration, f64::NAN);
             request_flush(s, 0.0);
             g
@@ -828,22 +849,21 @@ impl AudioBackend for NativePlayer {
         }
         let _prod = self.producer.lock().unwrap();
         self.shared.track_gen.fetch_add(1, Ordering::AcqRel);
-        // Nothing plays after a stop, so nothing is ending: like `load`, clear "decoder at the end" and
-        // "finished", or the next callback (empty ring, eof still set) would report the stopped player finished.
+        // Nothing plays after a stop, so nothing is ending or failed: like `load`.
         *self.shared.error.lock().unwrap() = None;
-        self.shared.eof.store(false, Ordering::Relaxed);
-        self.shared.finished.store(false, Ordering::Relaxed);
+        self.shared.cancel_end();
         request_flush(&self.shared, 0.0);
     }
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
+            // Under the producer lock, against the decoder's "no seek pending, so this is the end" (`mark_end`).
+            let _prod = self.producer.lock().unwrap();
             *t.seek.lock().unwrap() = Some(seconds);
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
             // song) in the moment before the decoder gets to the seek. Not after a failed load, though: no
             // decoder is left to finish it again, so playback would stick silent.
             if self.shared.error.lock().unwrap().is_none() {
-                self.shared.finished.store(false, Ordering::Relaxed);
-                self.shared.eof.store(false, Ordering::Relaxed);
+                self.shared.cancel_end();
             }
         }
     }
@@ -864,7 +884,7 @@ impl AudioBackend for NativePlayer {
         self.shared.eof.load(Ordering::Acquire)
     }
     fn is_finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Relaxed)
+        self.shared.finished()
     }
     fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
@@ -936,7 +956,7 @@ mod tests {
         // so a seek must not clear it. (The decoder here is
         // still retrying the dead address for many seconds, so it doesn't touch these meanwhile.)
         *p.shared.error.lock().unwrap() = Some("can't read the stream".into());
-        p.shared.finished.store(true, Ordering::Relaxed);
+        p.shared.set_finished();
         p.seek(30.0);
         assert!(p.is_finished(), "a seek after a failed load would leave playback stuck");
         // A song that plays: a seek back clears it at once.
@@ -970,8 +990,9 @@ mod tests {
         assert!(!p.is_draining());
         // A stop at the end of a song: neither draining nor finished afterwards.
         p.shared.eof.store(true, Ordering::Release);
-        p.shared.finished.store(true, Ordering::Release);
+        p.shared.set_finished();
         assert!(p.is_draining());
+        assert!(p.is_finished());
         p.stop();
         assert!(!p.is_draining());
         assert!(!p.is_finished());
@@ -1083,21 +1104,23 @@ mod tests {
         assert!(max_diff < 1e-5, "packet boundary discontinuity: max_diff={max_diff}");
     }
 
-    /// A callback that ran across `load`/`stop` left "finished" set after they cleared it: the flush that follows
-    /// must clear it, or the app reads the new song as finished and skips it.
+    /// The race the end epoch closes: a callback reads the epoch, `load` clears eof and opens a new epoch, and
+    /// only then does the callback record "finished" (under the old epoch). The new song must not read as
+    /// finished; its own end, seen by a later callback, must.
     #[test]
-    fn flush_clears_a_finished_left_by_a_callback_racing_load() {
-        let rb = HeapRb::<f32>::new(2048);
-        let (_prod, mut cons) = rb.split();
+    fn a_finished_recorded_under_an_old_epoch_never_counts() {
         let s = Shared::new(48_000);
-        s.playing.store(true, Ordering::Relaxed);
+        s.eof.store(true, Ordering::Release);
+        let seen_by_callback = s.end_epoch.load(Ordering::Acquire);
+        s.cancel_end();
+        s.finished_at.store(seen_by_callback, Ordering::Release);
+        assert!(!s.finished(), "an end from before the load counted for the new song");
+        s.eof.store(true, Ordering::Release);
+        let (_prod, mut cons) = HeapRb::<f32>::new(64).split();
         let mut cb = CallbackState::new();
-        let mut out = vec![0.0f32; 128];
-        // The racing callback's store landed after `load` cleared the flags and asked for the flush.
-        s.finished.store(true, Ordering::Relaxed);
-        s.flush.store(true, Ordering::Release);
+        let mut out = vec![0.0f32; 64];
         cb.render(&mut out, 2, &mut cons, &s);
-        assert!(!s.finished.load(Ordering::Relaxed), "the flush must clear a stale finished");
+        assert!(s.finished(), "the new song's own end must count");
     }
 
     #[test]

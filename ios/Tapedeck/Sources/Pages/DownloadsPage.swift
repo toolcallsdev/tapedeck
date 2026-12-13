@@ -161,7 +161,9 @@ struct DownloadRow: View {
             Cover(url: entry.track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
             VStack(alignment: .leading, spacing: 0) {
                 Text(entry.track.title).style(Th.title).lineLimit(1)
-                Text(entry.track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                if !entry.track.artistLine.isEmpty {
+                    Text(entry.track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                }
             }
             Spacer(minLength: Th.s8)
             switch entry.state {

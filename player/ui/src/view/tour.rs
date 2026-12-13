@@ -18,13 +18,26 @@ pub(crate) enum Stop {
 }
 
 /// In order: the control, its title, and one or two sentences about it.
-pub(crate) const STOPS: [(Stop, &str, &str); 5] = [
-    (Stop::Search, "Search", "Find any song, album or artist, or paste a song link. Press ⌘K from anywhere."),
-    (Stop::Discover, "Discover", "Your home page: shelves of music picked from what you play."),
-    (Stop::Library, "Library", "Everything you download, newest first."),
-    (Stop::Account, "Your account", "See who's signed in, or sign out. Your phone uses the same username and password."),
-    (Stop::Lyrics, "Lyrics", "Sing along: the microphone shows the words of the song that's playing."),
-];
+pub(crate) const fn stops(macos: bool) -> [(Stop, &'static str, &'static str); 5] {
+    [
+        (
+            Stop::Search,
+            "Search",
+            w::platform_str(
+                macos,
+                "Find any song, album or artist, or paste a song link. Press ⌘K from anywhere.",
+                "Find any song, album or artist, or paste a song link. Press Ctrl+K from anywhere.",
+            ),
+        ),
+        (Stop::Discover, "Discover", "Your home page: shelves of music picked from what you play."),
+        (Stop::Library, "Library", "Everything you download, newest first."),
+        (Stop::Account, "Your account", "See who's signed in, or sign out. Your phone uses the same username and password."),
+        (Stop::Lyrics, "Lyrics", "Sing along: the microphone shows the words of the song that's playing."),
+    ]
+}
+
+/// In order: the control, its title, and one or two sentences about it.
+pub(crate) const STOPS: [(Stop, &str, &str); 5] = stops(w::IS_MACOS);
 
 const BUBBLE_W: f32 = 300.0;
 const GAP: f32 = 10.0;

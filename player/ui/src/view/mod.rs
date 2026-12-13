@@ -36,7 +36,12 @@ use std::time::Instant;
 use tapedeck_core::Track;
 
 pub(crate) type El<'a> = Element<'a, Message>;
-pub(crate) use profile::name_field_id as profile_name_field;
+pub(crate) use library::empty_likes_hint;
+pub(crate) use profile::{empty_playlists_hint, name_field_id as profile_name_field};
+
+pub(crate) const fn idle_hint(macos: bool) -> &'static str {
+    w::platform_str(macos, "Pick a song in Discover or press ⌘K", "Pick a song in Discover or press Ctrl+K")
+}
 
 impl App {
     pub fn view(&self) -> El<'_> {
@@ -82,10 +87,11 @@ impl App {
 
     /// Opacity of the column / capsule track info while a new track fades in.
     pub(crate) fn track_fade(&self) -> f32 {
-        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now, motion::TRACK_IN)).max(
-            // Before the first frame after a change `now` lags; never draw fully blank.
-            if self.now < self.track_start { 1.0 } else { 0.0 },
-        )
+        // Before the first frame after a change `now` lags; never draw fully blank.
+        if self.now < self.track_start {
+            return 1.0;
+        }
+        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now.max(Instant::now()), motion::TRACK_IN))
     }
 
     fn shell(&self) -> El<'_> {
@@ -246,7 +252,7 @@ impl App {
 
         let (title, sub): (String, El<'_>) = match cur {
             Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true, 2)),
-            None => ("Nothing playing".to_owned(), w::one("Pick a song in Discover or press ⌘K", th::BODY, th::fade(th::TEXT_2, fade)).into()),
+            None => ("Nothing playing".to_owned(), w::one(idle_hint(w::IS_MACOS), th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => self.heart_button(t, th::ICON),
@@ -618,8 +624,11 @@ impl App {
 
     fn toast_view(&self) -> Option<El<'_>> {
         let (_, text, start) = self.toast.as_ref()?;
-        let e = motion::out(motion::progress(*start, self.now.max(*start), motion::TOAST_IN));
-        let a = if self.now < *start { 1.0 } else { e };
+        let a = if self.now < *start {
+            1.0
+        } else {
+            motion::out(motion::progress(*start, self.now.max(Instant::now()), motion::TOAST_IN))
+        };
         let content: El<'_> = match &self.toast_retry {
             // Error toast: warning glyph, the message, Retry and close.
             Some(retry) => row![

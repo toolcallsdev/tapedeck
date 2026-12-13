@@ -212,17 +212,31 @@ def test_release_manifest_supports_windows_and_linux(tmp_path):
     sig.write_text("sig-body\n", encoding="utf-8")
     out_mac = tmp_path / "mac.json"
     r = subprocess.run(
-        [py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_mac)],
+        [py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", "", str(sig), str(out_mac)],
         capture_output=True, text=True, check=False,
     )
     assert r.returncode == 0, r.stderr
     mac_data = json.loads(out_mac.read_text(encoding="utf-8"))
     assert "platforms" not in mac_data
+    assert "notes" not in mac_data, "no notes file: older apps and the update window's link fallback expect none"
+
+    # Release notes (TAPEDECK_RELEASE_NOTES) land in `notes` exactly, whatever characters they hold.
+    notes_text = 'Tapedeck 0.5: "Install" asks once.\nA back\\slash, tabs\tand naïve café ünïcode.'
+    notes_file = tmp_path / "notes.txt"
+    notes_file.write_text("\n" + notes_text + "\n\n", encoding="utf-8")
+    out_notes = tmp_path / "notes.json"
+    r = subprocess.run(
+        [py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n",
+         str(notes_file), str(sig), str(out_notes)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out_notes.read_text(encoding="utf-8"))["notes"] == notes_text
 
     out_multi = tmp_path / "multi.json"
     r = subprocess.run(
         [
-            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_multi),
+            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", "", str(sig), str(out_multi),
             "windows-x86_64", "0.3.1", "20261211175500", "https://u/w.zip", "1" * 64, "200", str(sig),
             "linux-x86_64", "0.3.1", "20261211175512", "https://u/l.tar.gz", "2" * 64, "300", str(sig),
         ],
@@ -235,7 +249,7 @@ def test_release_manifest_supports_windows_and_linux(tmp_path):
     out_dup = tmp_path / "dup.json"
     r = subprocess.run(
         [
-            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", str(sig), str(out_dup),
+            py, "-I", "-c", write_py, "0.3.1", "20261211180000", "https://u/mac.dmg", "0" * 64, "100", "https://n", "", str(sig), str(out_dup),
             "windows-x86_64", "0.3.1", "1", "https://u/w1.zip", "1" * 64, "200", str(sig),
             "windows-x86_64", "0.3.1", "2", "https://u/w2.zip", "1" * 64, "200", str(sig),
         ],

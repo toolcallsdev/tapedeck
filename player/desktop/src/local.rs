@@ -568,7 +568,7 @@ fn has_quarantine(path: &Path) -> bool {
     n >= 0
 }
 
-fn quarantined_anywhere(path: &Path) -> bool {
+pub fn quarantined_anywhere(path: &Path) -> bool {
     if has_quarantine(path) {
         return true;
     }

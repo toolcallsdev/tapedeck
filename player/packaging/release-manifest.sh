@@ -14,6 +14,8 @@
 #   TAPEDECK_RELEASE_BASE_URL=<url>  base download URL for all assets (default https://github.com/toolcallsdev/tapedeck/releases/download/v<version>)
 #   TAPEDECK_RELEASE_URL=<url>       override download URL for the DMG (default <base>/<dmg name>)
 #   TAPEDECK_NOTES_URL=<url>         the release page (default .../releases/tag/v<version>)
+#   TAPEDECK_RELEASE_NOTES=<file>    plain-text release notes for the app's update window (`notes` in latest.json;
+#                                    without it the window links to the release page)
 #   TAPEDECK_UPDATE_PUBKEY=<file>    the public key to check signatures with (default: tapedeck-update.pub here).
 #                                    Only the update e2e test changes it.
 # Writes, next to the DMG: <asset>.minisig for each signed file and latest.json. Upload the packages and latest.json
@@ -31,6 +33,9 @@ NAME="$(basename "$DMG")"
 VERSION="${BASH_REMATCH[1]}"
 BUILD="${BASH_REMATCH[3]}"
 command -v minisign >/dev/null || die "minisign is not installed (brew install minisign)"
+# Checked before anything asks for the key's passphrase.
+NOTES_FILE="${TAPEDECK_RELEASE_NOTES:-}"
+[ -z "$NOTES_FILE" ] || [ -f "$NOTES_FILE" ] || die "TAPEDECK_RELEASE_NOTES=$NOTES_FILE is not a file"
 SIZE="$(stat -f %z "$DMG")"
 [ "$SIZE" -le 1073741824 ] || die "$NAME is $SIZE bytes; the app refuses updates over 1 GiB (MAX_DMG in update.rs)"
 
@@ -144,9 +149,13 @@ done
 
 /usr/bin/python3 -I -c '
 import json, sys
-version, build, url, sha256, size, notes, sig_path, out, *rest = sys.argv[1:]
+version, build, url, sha256, size, notes, notes_file, sig_path, out, *rest = sys.argv[1:]
 manifest = {"version": version, "build": build, "url": url, "sha256": sha256, "size": int(size),
             "notes_url": notes, "signature": open(sig_path).read()}
+if notes_file:
+    text = open(notes_file, encoding="utf-8").read().strip()
+    if text:
+        manifest["notes"] = text
 if rest:
     platforms = {}
     for i in range(0, len(rest), 7):
@@ -160,7 +169,13 @@ if rest:
 with open(out, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
-' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
+' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$NOTES_FILE" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
+# The app reads at most 64 KiB of latest.json (MAX_MANIFEST in update.rs): a longer file would break every update.
+# Deleted before stopping, so an oversized file can't be uploaded by mistake.
+if [ "$(stat -f %z "$OUT")" -gt 65536 ]; then
+  rm -f "$OUT"
+  die "latest.json came out over 64 KiB (the app reads at most that), so it was deleted; shorten the release notes"
+fi
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
 echo "upload to release v$VERSION: $NAME ${UPLOADS[*]+${UPLOADS[*]} }and latest.json"

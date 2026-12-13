@@ -126,21 +126,9 @@ struct PlaylistDetailView: View {
 
     private func buttons(_ tracks: [Track]) -> some View {
         let first = tracks.firstIndex(where: { ShelfQueue.playable($0) })
-        return HStack(spacing: Th.heroButtonGap390) {
-            Button { if let first { play(tracks, at: first) } } label: {
-                PlaylistPillLabel(glyph: Icon.play.rawValue, text: "Play", kind: .primary)
-            }
-            .buttonStyle(PlaylistPill(kind: .primary, wide: true))
-            .accessibilityIdentifier("playlist-play")
-            Button { play(tracks.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) } label: {
-                PlaylistPillLabel(glyph: PlaylistIcon.shuffle, text: "Shuffle")
-            }
-            .buttonStyle(PlaylistPill(kind: .secondary, wide: true))
-            .accessibilityIdentifier("playlist-shuffle")
-        }
-        .disabled(first == nil)
-        .padding(.top, Th.s16)
-        .padding(.horizontal, Th.s20)
+        return PlayShufflePair(enabled: first != nil,
+                               play: { if let first { play(tracks, at: first) } },
+                               shuffle: { play(tracks.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) })
     }
 
     private func play(_ tracks: [Track], at i: Int) {

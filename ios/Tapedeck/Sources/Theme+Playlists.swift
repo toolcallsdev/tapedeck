@@ -12,8 +12,9 @@ extension Th {
     static let noteH: CGFloat = 28, noteLine: CGFloat = 20
 
     // MARK: rows
-    /// A row of the phone's lists (`.p-li`: 52 high, 14 between the icon and the label, the icon in a 24 column).
-    static let listRow390: CGFloat = 52, listIconW390: CGFloat = 24
+    /// A row of the phone's lists (`.p-li`: 14 between the icon and the label, the icon in a 24 column). Its height
+    /// is the Library rows' (`quickRow390`).
+    static let listIconW390: CGFloat = 24
     /// The gap between the two wide buttons under a hero (`.p-btns`: 10 apart, 16 above).
     static let heroButtonGap390: CGFloat = 10
 
@@ -54,7 +55,8 @@ struct PhGlyph: View {
     }
 }
 
-/// The pill buttons of the Mac app (`widgets::pill`), sized for a thumb: at least 44 pt high.
+/// The pill buttons of the Mac app (`widgets::pill`), sized for a thumb: at least 44 pt high. One that can't be
+/// pressed sits on `fill-2` (a ghost keeps its outline) with its label in `text-3`, so the label stays readable.
 struct PlaylistPill: ButtonStyle {
     enum Kind { case primary, secondary, ghost }
     var kind: Kind = .secondary
@@ -72,7 +74,7 @@ struct PlaylistPill: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let fill: Color = switch kind {
-        case .primary: Th.text
+        case .primary: enabled ? Th.text : Th.fill2
         case .secondary: configuration.isPressed ? Th.fill3 : Th.fill2
         case .ghost: configuration.isPressed ? Th.fill3 : .clear
         }
@@ -84,20 +86,21 @@ struct PlaylistPill: ButtonStyle {
             .overlay(Th.base.opacity(kind == .primary && configuration.isPressed ? Th.pressedMix : 0), in: Capsule())
             .frame(minHeight: Th.minTap)
             .contentShape(Rectangle())
-            .opacity(enabled ? 1 : Th.disabled)
     }
 }
 
-/// The inside of a pill: an icon, then its label, in the pill's ink.
+/// The inside of a pill: an icon, then its label, in the pill's ink, or in `text-3` while the pill can't be pressed.
 struct PlaylistPillLabel: View {
     var glyph: Character?
     let text: String
     var kind: PlaylistPill.Kind = .secondary
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
+        let ink = enabled ? PlaylistPill.ink(kind) : Th.text3
         HStack(spacing: Th.hintGap) {
-            if let glyph { PhGlyph(glyph, size: Th.iconXs, color: PlaylistPill.ink(kind)) }
-            Text(text).style(Th.button, PlaylistPill.ink(kind)).lineLimit(1)
+            if let glyph { PhGlyph(glyph, size: Th.iconXs, color: ink) }
+            Text(text).style(Th.button, ink).lineLimit(1)
         }
     }
 }

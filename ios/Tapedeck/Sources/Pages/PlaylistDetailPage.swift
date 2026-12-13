@@ -2,7 +2,7 @@ import SwiftUI
 import TapeDeckKit
 
 /// A YouTube Music playlist (the Mac app's `playlist_view`): the hero (cover, "Playlist", title, songs and time,
-/// Play), then the songs with their covers, artists and times.
+/// Play and Shuffle), then the songs with their covers, artists and times.
 struct PlaylistDetailPage: View {
     let id: String
 
@@ -19,11 +19,9 @@ private struct PlaylistBody: View {
 
     var body: some View {
         let first = playlist.tracks.firstIndex(where: ShelfQueue.playable)
-        BrowseHero(cover: playlist.cover, label: "Playlist", title: playlist.title, meta: BrowseText.songsAndTime(playlist.tracks)) {
-            BrowsePill(icon: .play, label: "Play", primary: true, enabled: first != nil) {
-                if let first { play(first) }
-            }
-        }
+        BrowseHero(cover: playlist.cover, label: "Playlist", title: playlist.title, meta: BrowseText.songsAndTime(playlist.tracks))
+        PlayShufflePair(enabled: first != nil, play: { if let first { play(first) } }, shuffle: shuffle)
+            .padding(.bottom, Th.s16)
         ForEach(Array(playlist.tracks.enumerated()), id: \.offset) { i, t in
             BrowseSongRow(track: t, sub: t.artistLine, showsTime: true) { play(i) }
         }
@@ -31,5 +29,9 @@ private struct PlaylistBody: View {
 
     private func play(_ i: Int) {
         actions.play(playlist.tracks, at: i, session: session, player: player)
+    }
+
+    private func shuffle() {
+        actions.play(playlist.tracks.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player)
     }
 }

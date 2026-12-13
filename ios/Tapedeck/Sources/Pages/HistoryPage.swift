@@ -2,8 +2,10 @@ import SwiftUI
 import TapeDeckKit
 
 /// History: what this account played, by day. A copy of the Mac app's `player/ui/src/view/history.rs`: day labels,
-/// then rows with the cover, the title and artist, the event as a chip and the local time. The Mac removes an entry
-/// with a button that shows under the pointer; here a row is swiped away.
+/// then rows with the cover, the title, the event and the local time. The Mac shows the event as a chip beside the
+/// time; at phone width that cut the titles short, so the event leads the line under the title, in the chip's
+/// colour, before the artist. The Mac removes an entry with a button that shows under the pointer; here a row is
+/// swiped away.
 struct HistoryPage: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -92,17 +94,37 @@ struct HistoryPage: View {
     }
 
     private func entryRow(_ e: HistoryEntry) -> some View {
-        Button { play(e) } label: {
-            ProfileUI.PlayedRow(cover: e.cover, title: e.title, artist: e.artist ?? "",
-                                playing: e.videoId != nil && player.current?.videoId == e.videoId) {
-                ProfileUI.ToneChip(label: e.chip.label, tone: e.chip.tone)
+        let playing = e.videoId != nil && player.current?.videoId == e.videoId
+        let artist = e.artist ?? ""
+        let event = Text(e.chip.label).foregroundStyle(Self.ink(e.chip.tone))
+        let by = Text(artist.isEmpty ? "" : " \u{b7} \(artist)").foregroundStyle(Th.text2)
+        return Button { play(e) } label: {
+            HStack(spacing: Th.s12) {
+                Cover(url: e.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(e.title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
+                    Text("\(event)\(by)").font(Th.font(Th.secondary)).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(PlayedWhen.clock(e.ts, offset: PlayedWhen.utcOffset(e.ts))).style(Th.num, Th.text3)
             }
+            .frame(minHeight: Th.quickRow390)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) { remove(e) } label: { Text("Remove") }
+        }
+    }
+
+    /// The colour the Mac's chip gives an event (`event_chip`).
+    private static func ink(_ tone: HistoryEntry.Tone) -> Color {
+        switch tone {
+        case .plain: Th.text2
+        case .ok: Th.accent
+        case .bad: Th.danger
+        case .warn: Th.warn
         }
     }
 

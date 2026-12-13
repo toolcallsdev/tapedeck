@@ -47,6 +47,8 @@ final class Router {
 struct AppShell: View {
     @State private var router = Router()
     @State private var dockHeight: CGFloat = 0
+    /// The keyboard is up: the dock is hidden, so it never rides up over the page.
+    @State private var keyboardUp = false
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     @Environment(BackroomsLink.self) private var link
@@ -66,10 +68,16 @@ struct AppShell: View {
                     pages
                 }
                 // Every page scrolls, and centres what it centres, clear of the bar and the capsule.
-                .safeAreaPadding(.bottom, max(0, dockHeight - Th.pDockTop + Th.s8))
-                Dock(under: under)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
+                .safeAreaPadding(.bottom, keyboardUp ? 0 : max(0, dockHeight - Th.pDockTop + Th.s8))
+                // With the keyboard up the safe area ends at the keyboard, so the dock would sit on top of it, over
+                // the page. It leaves until the keyboard is down again.
+                if !keyboardUp {
+                    Dock(under: under, fadesOut: router.account != nil)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
+                        .transition(.opacity)
+                }
             }
+            .animation(.easeOut(duration: 0.12), value: keyboardUp)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .ignoresSafeArea(.container, edges: .bottom)
         }
@@ -78,6 +86,9 @@ struct AppShell: View {
         }
         .background(Th.window().ignoresSafeArea())
         .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        // Back once the keyboard is fully down: the safe area is the screen's own again by then.
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in keyboardUp = false }
         // Backrooms' questions are asked from the app's root, under this cover: close it so they show.
         .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
             if asking { router.nowPlayingOpen = false }
@@ -156,8 +167,9 @@ struct ShellHeader: View {
 /// The Library tab's pages in one sideways row (the Mac frame's page pills: 36 pt high, the current one white).
 struct SectionPills: View {
     @Environment(Router.self) private var router
-    /// The right edge of the last pill, where the row shows it, and the width the row shows.
-    @State private var pillsEnd: CGFloat = 0
+    /// Where the row shows its pills (the first one's left edge to the last one's right edge), and the width the
+    /// row shows.
+    @State private var pills: CGRect = .zero
     @State private var rowW: CGFloat = 0
 
     var body: some View {
@@ -166,21 +178,14 @@ struct SectionPills: View {
                 HStack(spacing: Th.s4) {
                     ForEach(Router.Section.allCases) { s in
                         let on = s == router.section
-                        Button { router.section = s } label: {
-                            Text(s.rawValue).style(Th.button, on ? Th.inverse : Th.text2).lineLimit(1)
-                                .padding(.horizontal, Th.navPillPad)
-                                .frame(minHeight: Th.navPill390)
-                                .background(on ? Th.text : .clear, in: Capsule())
-                                .frame(minHeight: Th.minTap)
-                                .contentShape(Rectangle())
-                        }
+                        Button { router.section = s } label: { ChoicePill(label: s.rawValue, on: on) }
                         .buttonStyle(PressFade())
                         .accessibilityAddTraits(on ? .isSelected : [])
                         .accessibilityIdentifier("section-\(s.rawValue.lowercased())")
                         .id(s)
                     }
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).maxX } action: { pillsEnd = $0 }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { pills = $0 }
             }
             // The first pill starts at the 16 pt page margin, as the page's text does, and the row keeps 16 pt of
             // slack after the last pill, so scrolled to its end the last pill stops 16 pt from the edge.
@@ -189,8 +194,12 @@ struct SectionPills: View {
             // While the row (its pills and the 16 pt after the last one) is wider than the screen, its last 28 pt
             // fade out, so the row reads as more to scroll to. 28 reaches into the last pill's label; 16 would fade
             // only the empty margin. Scrolled to its end, or with every pill and its margin on screen, no fade.
+            // Scrolled away from its start, the first 16 pt fade the same way, so a pill cut by the left edge reads
+            // as more to scroll back to.
             .mask {
                 HStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(clippedLeft ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: Th.s16)
                     Color.black
                     LinearGradient(colors: [.black, .black.opacity(overflows ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
                         .frame(width: Th.s28)
@@ -202,9 +211,27 @@ struct SectionPills: View {
     }
 
     /// The row runs past the right edge of the screen: the last pill or the margin after it is off screen.
-    private var overflows: Bool { rowW > 0 && pillsEnd + Th.pageInset390 > rowW + Self.slop }
+    private var overflows: Bool { rowW > 0 && pills.maxX + Th.pageInset390 > rowW + Self.slop }
+    /// The first pill has scrolled past the left edge of the screen.
+    private var clippedLeft: Bool { rowW > 0 && pills.minX < -Self.slop }
     /// Layout rounding, so a row that fits exactly doesn't flicker the fade on.
     private static let slop: CGFloat = 0.5
+}
+
+/// One pill of a row of choices (the Mac frame's page pills): 36 pt high in a 44 pt tap target, the chosen one
+/// white. The Library tab's pages and the Search kinds are rows of these.
+struct ChoicePill: View {
+    let label: String
+    let on: Bool
+
+    var body: some View {
+        Text(label).style(Th.button, on ? Th.inverse : Th.text2).lineLimit(1)
+            .padding(.horizontal, Th.navPillPad)
+            .frame(minHeight: Th.navPill390)
+            .background(on ? Th.text : .clear, in: Capsule())
+            .frame(minHeight: Th.minTap)
+            .contentShape(Rectangle())
+    }
 }
 
 /// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
@@ -240,6 +267,9 @@ struct Dock: View {
     @Environment(Router.self) private var router
     /// The space under the bar.
     let under: CGFloat
+    /// The page is gone by the time it reaches the bar: it fades out over the 24 pt above the bar and nothing of it
+    /// shows behind or under the bar. The pages of the account menu ask for this.
+    var fadesOut = false
 
     var body: some View {
         let shown = player.current != nil
@@ -270,8 +300,20 @@ struct Dock: View {
         .padding(.top, Th.pDockTop)
         .padding(.bottom, under)
         .background {
-            LinearGradient(stops: Th.pDockFade.map { Gradient.Stop(color: Th.base.opacity($0.a), location: $0.at) }, startPoint: .top, endPoint: .bottom)
+            if fadesOut {
+                // The bar (or the capsule over it) starts `pDockTop` under the dock's top edge: the fade ends there.
+                GeometryReader { geo in
+                    let h = max(geo.size.height, Th.pDockTop)
+                    LinearGradient(stops: [.init(color: Th.base.opacity(0), location: (Th.pDockTop - Th.s24) / h),
+                                           .init(color: Th.base, location: Th.pDockTop / h),
+                                           .init(color: Th.base, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
                 .allowsHitTesting(false)
+            } else {
+                LinearGradient(stops: Th.pDockFade.map { Gradient.Stop(color: Th.base.opacity($0.a), location: $0.at) }, startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+            }
         }
         .animation(.easeOut(duration: 0.22), value: shown)
         // The bar keeps its 56 pt at every text size, as a tab bar does.

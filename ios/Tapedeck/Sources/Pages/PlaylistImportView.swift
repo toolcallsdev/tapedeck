@@ -38,7 +38,8 @@ struct PlaylistImportView: View {
                         // While an import is matching there is nothing to choose: its progress takes this place,
                         // as on the web player's phone page.
                         if !model.importRunning { exportSection }
-                        VStack(spacing: 0) { status }.id(Self.statusID)
+                        // Scrolled to, the result's title stops 16 pt under the back button, not against it.
+                        VStack(spacing: 0) { status }.padding(.top, Th.s8).id(Self.statusID).padding(.top, -Th.s8)
                         VStack(spacing: 0) {
                             ForEach(Self.guides, id: \.name) { g in guide(g) }
                         }

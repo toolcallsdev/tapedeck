@@ -369,9 +369,10 @@ fn question(server: &str, plain: bool) -> String {
 fn step(scope: Scope, c: &Connection) -> Step {
     match scope {
         Scope::Own => Step::Put,
-        Scope::Refuse => Step::Nothing,
-        // Pausing anywhere else takes the copy down rather than handing the token over again.
+        // Pausing anywhere else takes the copy down rather than handing the token over again; that includes a server the
+        // link is never sent to now, which may still hold a copy an older app version sent.
         _ if c.paused => Step::Delete,
+        Scope::Refuse => Step::Nothing,
         Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(true) => Step::Put,
         Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(false) => Step::Nothing,
         Scope::Ask(origin) => Step::Ask { question: question(&origin, false), keep: true },
@@ -957,7 +958,7 @@ mod tests {
         assert_eq!(step(Scope::Own, &link(false, None)), Step::Put);
         assert_eq!(step(Scope::Own, &link(true, None)), Step::Put);
         assert_eq!(step(Scope::Refuse, &link(false, Some(true))), Step::Nothing);
-        assert_eq!(step(Scope::Refuse, &link(true, Some(true))), Step::Nothing);
+        assert_eq!(step(Scope::Refuse, &link(true, Some(true))), Step::Delete);
         assert_eq!(step(https(), &link(false, None)), ask(true));
         assert_eq!(step(https(), &link(false, Some(true))), Step::Put);
         assert_eq!(step(https(), &link(false, Some(false))), Step::Nothing);
@@ -971,7 +972,7 @@ mod tests {
         assert_eq!(step(plain(), &link(false, Some(true))), Step::Put);
         assert_eq!(step(plain(), &link(false, Some(false))), Step::Nothing);
         // Pausing never hands the token over again, and never asks: the copy is taken down.
-        for scope in [https(), local(), plain()] {
+        for scope in [https(), local(), plain(), Scope::Refuse] {
             for saved in [None, Some(true), Some(false)] {
                 assert_eq!(step(scope.clone(), &link(true, saved)), Step::Delete);
             }

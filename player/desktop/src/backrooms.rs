@@ -291,32 +291,43 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
 /// on Backrooms with it.
 #[derive(Debug, PartialEq)]
 enum Scope {
-    /// This computer's own server: loopback, on the app's own port, run by this user (`local::token_target_ok`).
+    /// This computer's own server: http://127.0.0.1 on the app's own port, run by this user (`local::token_target_ok`).
     Own,
     /// Another server over HTTPS: ask the user first. The answer is kept.
     Ask(String),
     /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
     /// Who holds a local port can change, so no answer is kept for it.
     AskEachTime(String),
-    /// Plain HTTP to another machine: anyone on the network could read the token. Never sent.
+    /// Plain HTTP to another machine (anyone on the network could read the token), or any other scheme. Never sent.
     Refuse,
 }
 
 fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Scope {
-    let loopback = match server.host() {
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    use std::net::{IpAddr, Ipv4Addr};
+    let here = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
+    // Every name for this computer. Only the exact address the app's own server is reached at can be `Own`: the server
+    // binds IPv4, and lsof can't see another account's listener on [::1] or 127.0.0.2.
+    let local = match server.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => here(ip.into()),
+        Some(url::Host::Ipv6(ip)) => here(ip.into()) || ip.to_ipv4_mapped().is_some_and(|v4| here(v4.into())),
         None => false,
     };
-    if loopback && server.scheme() == "http" && server.port_or_known_default() == Some(own_port) && owner_ok(own_port) {
-        Scope::Own
-    } else if loopback {
-        Scope::AskEachTime(server.origin().ascii_serialization())
-    } else if server.scheme() == "https" {
-        Scope::Ask(server.origin().ascii_serialization())
-    } else {
-        Scope::Refuse
+    let origin = || server.origin().ascii_serialization();
+    match server.scheme() {
+        "http"
+            if server.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+                && server.port_or_known_default() == Some(own_port)
+                && owner_ok(own_port) =>
+        {
+            Scope::Own
+        }
+        "http" | "https" if local => Scope::AskEachTime(origin()),
+        "https" => Scope::Ask(origin()),
+        _ => Scope::Refuse,
     }
 }
 
@@ -742,15 +753,40 @@ mod tests {
         let url = |s: &str| url::Url::parse(s).unwrap();
         let ours = |port: u16| port == 4540;
         assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, ours), Scope::Own);
-        assert_eq!(scope(&url("http://localhost:4540/"), 4540, ours), Scope::Own);
-        // Loopback, but another account's process holds the port, or it is not the app's own port: ask.
-        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, |_| false), Scope::AskEachTime("http://127.0.0.1:4540".into()));
-        assert_eq!(scope(&url("http://127.0.0.1:4541/"), 4540, |_| true), Scope::AskEachTime("http://127.0.0.1:4541".into()));
-        assert_eq!(scope(&url("https://localhost:4540/"), 4540, ours), Scope::AskEachTime("https://localhost:4540".into()));
+        // Another account's process holds the port, or it is not the app's own port, or https: ask every time.
+        let each = |s: &str| Scope::AskEachTime(s.into());
+        assert_eq!(scope(&url("http://127.0.0.1:4540/"), 4540, |_| false), each("http://127.0.0.1:4540"));
+        assert_eq!(scope(&url("http://127.0.0.1:4541/"), 4540, |_| true), each("http://127.0.0.1:4541"));
+        assert_eq!(scope(&url("https://127.0.0.1:4540/"), 4540, ours), each("https://127.0.0.1:4540"));
+        // Other names for this computer never count as its own server, whoever holds the port.
+        for (raw, origin) in [
+            ("http://localhost:4540/", "http://localhost:4540"),
+            ("http://LOCALHOST:4540/", "http://localhost:4540"),
+            ("http://localhost.:4540/", "http://localhost.:4540"),
+            ("http://tapedeck.localhost:4540/", "http://tapedeck.localhost:4540"),
+            ("https://localhost:4540/", "https://localhost:4540"),
+            ("http://127.0.0.2:4540/", "http://127.0.0.2:4540"),
+            ("http://0.0.0.0:4540/", "http://0.0.0.0:4540"),
+            ("http://[::1]:4540/", "http://[::1]:4540"),
+            ("http://[::]:4540/", "http://[::]:4540"),
+            ("http://[::ffff:127.0.0.1]:4540/", "http://[::ffff:7f00:1]:4540"),
+            ("http://[::ffff:0.0.0.0]:4540/", "http://[::ffff:0:0]:4540"),
+        ] {
+            assert_eq!(scope(&url(raw), 4540, |_| true), each(origin), "{raw}");
+        }
         assert_eq!(scope(&url("https://friend.example/"), 4540, ours), Scope::Ask("https://friend.example".into()));
-        // Plain HTTP off this computer: never, and no question.
-        assert_eq!(scope(&url("http://192.168.1.20:4540/"), 4540, ours), Scope::Refuse);
-        assert_eq!(scope(&url("http://mini.tail1234.ts.net:4540/"), 4540, ours), Scope::Refuse);
+        // Plain HTTP off this computer, look-alikes, and other schemes: never, and no question.
+        for raw in [
+            "http://192.168.1.20:4540/",
+            "http://mini.tail1234.ts.net:4540/",
+            "http://localhost@evil.com:4540/",
+            "http://localhost.evil.com:4540/",
+            "http://127.0.0.1.evil.com:4540/",
+            "ftp://127.0.0.1:4540/",
+            "ws://127.0.0.1:4540/",
+        ] {
+            assert_eq!(scope(&url(raw), 4540, ours), Scope::Refuse, "{raw}");
+        }
     }
 
     thread_local! {

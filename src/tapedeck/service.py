@@ -1,5 +1,6 @@
 """Deck: everything the API, the web UI, MCP tools and the CLI can do, in one place, with the privacy filter
 applied inside every read (see privacy.py). Routes and tools stay thin and can't skip it."""
+import copy
 import logging
 import os
 import queue
@@ -317,16 +318,15 @@ def _prefetch_feed(shelves: list[dict]) -> None:
 
 
 def _own_copy(exc: Exception) -> Exception:
-    """A fresh exception like `exc`, with no traceback, for another thread to raise. Built without calling the
-    constructor: copy.copy calls `type(exc)(*exc.args)`, which fails for classes whose constructor takes other
-    arguments (stream.Blocked takes none; several yt-dlp errors take more)."""
+    """The error for another waiting thread to raise: a copy with no traceback, so two threads don't rewrite one
+    traceback while it may still be logged. copy.copy rebuilds it with its own constructor, which keeps the type,
+    message and attributes of requests, OSError and yt-dlp errors. A class that can't be rebuilt that way (its
+    constructor takes other arguments, as stream.Blocked and a few yt-dlp errors do) is shared as it is: the
+    waiter still gets the right error, and only its traceback is shared."""
     try:
-        clone = BaseException.__new__(type(exc))
-        clone.args = exc.args
-        clone.__dict__.update(getattr(exc, "__dict__", {}))
-        return clone
-    except TypeError:
-        return RuntimeError(f"{type(exc).__name__}: {exc}")
+        return copy.copy(exc).with_traceback(None)
+    except Exception:  # noqa: BLE001 - any failure to rebuild means: share the original
+        return exc
 
 
 def resolve_stream(video_id: str, fresh: bool = False) -> str:

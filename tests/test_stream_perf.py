@@ -230,21 +230,32 @@ class _TwoPartError(Exception):
         self.url = url
 
 
-def test_waiters_get_their_own_copy_of_a_blocked_error():
-    """stream.Blocked takes no arguments, and some errors take more than they keep, so a plain copy (which calls
-    the constructor with the stored args) fails; every waiter still gets an error of the same kind."""
-    e = service._own_copy(stream.Blocked())
-    assert isinstance(e, stream.Blocked) and e.__traceback__ is None and str(e) == str(stream.Blocked())
-    odd = _TwoPartError("https://x", "refused")
-    c = service._own_copy(odd)
-    assert isinstance(c, _TwoPartError) and c is not odd and str(c) == str(odd) and c.url == "https://x"
-    g = stream.Gone("gone")
-    try:
-        raise g
-    except stream.Gone:
-        pass
-    c = service._own_copy(g)
-    assert isinstance(c, stream.Gone) and c is not g and c.__traceback__ is None and c.args == ("gone",)
+def test_waiters_get_the_same_kind_of_error_with_its_message():
+    """Every waiter gets an error of the original's type with the same message and attributes: a fresh copy where
+    the class can be rebuilt (requests and OSError errors included), else the original itself."""
+    import requests
+
+    for orig in (
+        stream.Gone("gone"),
+        requests.ConnectionError("connection refused"),
+        requests.HTTPError("503 Server Error"),
+        OSError(54, "Connection reset by peer"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        stream.Blocked(),
+        _TwoPartError("https://x", "refused"),
+    ):
+        try:
+            raise orig
+        except Exception as raised:  # noqa: BLE001 - give it a traceback, as a real failure has
+            assert raised is orig
+        c = service._own_copy(orig)
+        assert type(c) is type(orig), type(orig)
+        assert str(c) == str(orig), type(orig)
+        assert c.__dict__ == orig.__dict__ or c is orig, type(orig)
+        if c is not orig:
+            assert c.__traceback__ is None, type(orig)
+    assert service._own_copy(stream.Gone("x")) is not None
+    assert service._own_copy(requests.ConnectionError("x")).__class__ is requests.ConnectionError
 
 
 def _gzip_server(audio: bytes) -> tuple[str, list, socket.socket]:

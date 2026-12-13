@@ -57,6 +57,13 @@ pub const PLAYLIST_END: f64 = 1e9;
 pub const POLL_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
 
+/// A server address as typed: `nas.local:4540` or `192.168.1.5:4540` gets `http://` in front. Without it the
+/// URL parser reads `nas.local` as the scheme, and joining API paths onto that address fails.
+pub fn with_scheme(base: &str) -> String {
+    let base = base.trim();
+    if base.contains("://") { base.to_owned() } else { format!("http://{base}") }
+}
+
 /// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
 #[derive(Clone)]
 pub struct Client {
@@ -67,7 +74,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str, token: Option<String>) -> Result<Self, Error> {
-        let mut base = Url::parse(base).map_err(|e| Error::Url(e.to_string()))?;
+        let mut base = Url::parse(&with_scheme(base)).map_err(|e| Error::Url(e.to_string()))?;
+        // `url()` joins API paths onto this base, which only works on an http(s) address with a host.
+        if !matches!(base.scheme(), "http" | "https") || base.cannot_be_a_base() || base.host_str().is_none() {
+            return Err(Error::Url(format!("not a web address: {base}")));
+        }
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
@@ -484,5 +495,21 @@ mod tests {
         assert!(matches!(one, Err(Error::Network(_))), "{one:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
         hold.join().unwrap();
+    }
+
+    /// Typed without `http://`, an address used to parse as a scheme-only URL and the first API call panicked.
+    #[test]
+    fn addresses_without_a_scheme_get_http() {
+        for typed in ["localhost:4540", "nas.local:4540", "192.168.1.5:4540", " tapedeck.example.com "] {
+            let c = Client::new(typed, None).unwrap_or_else(|e| panic!("{typed}: {e:?}"));
+            let u = c.url("api/health", &[]);
+            assert_eq!(u.scheme(), "http", "{typed}");
+            assert_eq!(u.path(), "/api/health", "{typed}");
+        }
+        assert_eq!(with_scheme("https://nas:4540"), "https://nas:4540");
+        assert_eq!(with_scheme(" nas:4540 "), "http://nas:4540");
+        for bad in ["file:///etc/passwd", "ftp://nas/", "http://"] {
+            assert!(matches!(Client::new(bad, None), Err(Error::Url(_))), "{bad}");
+        }
     }
 }

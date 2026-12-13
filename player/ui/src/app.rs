@@ -2177,7 +2177,9 @@ impl App {
                 Task::none()
             }
             Message::LoginSubmit => {
-                let (base, user, pass) = (self.login.0.trim().to_owned(), self.login.1.clone(), self.login.2.clone());
+                // Saved with its scheme: Backrooms and the session file build URLs from this string.
+                let (base, user, pass) =
+                    (tapedeck_core::with_scheme(&self.login.0), self.login.1.clone(), self.login.2.clone());
                 self.login.3 = None;
                 Task::perform(
                     async move {

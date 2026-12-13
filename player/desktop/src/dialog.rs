@@ -265,8 +265,21 @@ mod tests {
         assert_eq!(card_key(&keyboard::Event::ModifiersChanged(Modifiers::COMMAND)), CardKey::Pass);
     }
 
-    /// The card's layer marks key presses, releases and input-method text as captured, which is what stops a
-    /// `stack` from passing them to the layers underneath (a text field that had focus); modifiers and the mouse pass.
+    /// What the card's layer keeps from the layers underneath: key presses, releases and input-method text;
+    /// modifier changes and the mouse pass.
+    #[test]
+    fn the_card_layer_traps_keys_and_typed_text() {
+        assert!(trapped(&iced::Event::Keyboard(press(Key::Character("a".into()), false))));
+        assert!(trapped(&iced::Event::Keyboard(press(Key::Named(Named::Enter), false))));
+        assert!(trapped(&iced::Event::InputMethod(iced::advanced::input_method::Event::Commit("あ".into()))));
+        assert!(!trapped(&iced::Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::SHIFT))));
+        assert!(!trapped(&iced::Event::Mouse(iced::advanced::mouse::Event::CursorLeft)));
+    }
+
+    /// The card's layer marks those events as captured, which is what stops a `stack` from passing them to the
+    /// layers underneath (a text field that had focus). Runs the widget itself with iced's null renderer, which this
+    /// build has on macOS only.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_card_keeps_typing_from_the_layers_underneath() {
         use iced::advanced::widget::Tree;

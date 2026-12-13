@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
-    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, Permission, Permissions, Playlist, PrivateRule, Queue, Repeat, SearchAll,
-    SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
+    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivateRule, Queue,
+    Repeat, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
 /// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
@@ -24,6 +24,32 @@ use tapedeck_core::{
 pub struct Session {
     pub base: String,
     pub token: String,
+}
+
+/// A pairing code on System: the link its QR code holds (`tapedeck://pair-login?server=…&code=…`, never a token), the
+/// code as text for typing, and when it runs out (Unix seconds).
+pub(crate) struct Pairing {
+    pub(crate) code: String,
+    pub(crate) qr: iced::widget::qr_code::Data,
+    pub(crate) ends: f64,
+}
+
+impl Pairing {
+    pub(crate) fn new(server: &str, p: PairLoginCode, now: f64) -> Option<Self> {
+        let link = tapedeck_core::backrooms::pair_login_link(server, &p.code);
+        let qr = iced::widget::qr_code::Data::new(link.as_bytes()).ok()?;
+        Some(Self { code: p.code, qr, ends: now + p.expires_in as f64 })
+    }
+
+    /// Whole seconds left, 0 once it has run out.
+    pub(crate) fn left(&self, now: f64) -> u64 {
+        (self.ends - now).max(0.0).ceil() as u64
+    }
+
+    /// "ABCD-EFGH-JKMN": easier to read and type than 12 letters in a row.
+    pub(crate) fn shown(&self) -> String {
+        self.code.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
+    }
 }
 
 pub trait SessionStore {
@@ -355,6 +381,11 @@ pub enum Message {
     /// "Check now": ask the server to try YouTube's audio again (`POST /api/check-stream`).
     CheckStream,
     StreamChecked(Result<YoutubeReach, String>),
+    /// "Pair a phone": ask the server for a one-time code (`POST /api/pair`) and show it as a QR code.
+    PairPhone,
+    PairMade(u64, Result<PairLoginCode, String>),
+    /// Once a second while a pairing code shows: its countdown, and dropping it when it runs out.
+    PairTick,
     /// Drop Likes rows whose fade-out has finished.
     LikesPrune,
     /// The onboarding (steps 3 to 6, and a replay from Profile).
@@ -763,6 +794,9 @@ pub struct App {
     import_session: u64,
     /// "Check now" is waiting for the server.
     pub(crate) checking: bool,
+    /// System's "Pair a phone": the code on screen (None until asked, and after it expires), and a request in flight.
+    pub(crate) pairing: Option<Pairing>,
+    pub(crate) pairing_busy: bool,
     pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
     /// Songs whose lyrics were asked for a second time (at most once per song).
     pub(crate) lyrics_retried: HashSet<String>,
@@ -1066,6 +1100,8 @@ impl App {
             import_skipped: Vec::new(),
             import_session: 0,
             checking: false,
+            pairing: None,
+            pairing_busy: false,
             lyrics: None,
             lyrics_retried: HashSet::new(),
             lyric_line: (None, now),
@@ -2282,6 +2318,8 @@ impl App {
                 // End the session on the server too, then forget everything this account loaded.
                 self.account = None;
                 self.onboarding = None;
+                self.pairing = None;
+                self.pairing_busy = false;
                 self.profile = Load::Idle;
                 self.name_edit = None;
                 self.lan = None;
@@ -3051,6 +3089,35 @@ impl App {
                     }
                     Err(e) => self.toast(format!("Check failed: {e}")),
                 }
+            }
+            Message::PairPhone => {
+                if self.pairing_busy {
+                    return Task::none();
+                }
+                if self.phone_address().is_none() {
+                    return self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned());
+                }
+                self.pairing_busy = true;
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(async move { c.pair_code().await.map_err(err) }, move |r| Message::PairMade(session, r))
+            }
+            Message::PairMade(session, _) if session != self.session_gen => Task::none(),
+            Message::PairMade(_, r) => {
+                self.pairing_busy = false;
+                match (r, self.phone_address()) {
+                    (Ok(p), Some(server)) => {
+                        self.pairing = Pairing::new(&server, p, crate::when::now_secs());
+                        Task::none()
+                    }
+                    (Ok(_), None) => self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned()),
+                    (Err(e), _) => self.toast(format!("Couldn't make a pairing code: {e}")),
+                }
+            }
+            Message::PairTick => {
+                if self.pairing.as_ref().is_some_and(|p| p.left(crate::when::now_secs()) == 0) {
+                    self.pairing = None;
+                }
+                Task::none()
             }
             Message::RulesReload => {
                 if self.route != Route::Privacy {
@@ -4426,6 +4493,9 @@ impl App {
         if self.offline.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(Message::OfflineTick));
         }
+        if self.pairing.is_some() && self.route == Route::System {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PairTick));
+        }
         // The onboarding's playlist import: re-read it until every song is matched.
         if self.onboarding.as_ref().is_some_and(|o| o.importing()) {
             subs.push(
@@ -5706,6 +5776,35 @@ mod tests {
         assert_eq!(app.youtube_blocked().as_deref(), Some("HTTP Error 403: Forbidden"));
         let _ = app.view();
         let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn pair_a_phone_shows_a_qr_code_with_a_countdown_until_it_runs_out() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::System));
+        let _ = app.update(Message::StatusLoaded(Ok(status(true))));
+        // The test app's server is 127.0.0.1: no address a phone can reach, so no code is asked for.
+        let _ = app.update(Message::PairPhone);
+        assert!(!app.pairing_busy && app.pairing.is_none());
+        app.set_lan_address(Some("http://192.168.1.20:4540".into()));
+        let _ = app.update(Message::PairPhone);
+        assert!(app.pairing_busy);
+        let code = || Ok(PairLoginCode { code: "ABCD2345EFGH".into(), expires_in: 300 });
+        // An answer from before a sign-out is dropped.
+        let _ = app.update(Message::PairMade(app.session_gen + 1, code()));
+        assert!(app.pairing.is_none());
+        let _ = app.update(Message::PairMade(app.session_gen, code()));
+        assert!(!app.pairing_busy);
+        let p = app.pairing.as_ref().expect("the code shows");
+        assert_eq!(p.shown(), "ABCD-2345-EFGH");
+        assert!((299..=300).contains(&p.left(crate::when::now_secs())));
+        let _ = app.view();
+        let _ = app.update(Message::PairTick);
+        assert!(app.pairing.is_some(), "still running");
+        app.pairing.as_mut().unwrap().ends = crate::when::now_secs() - 1.0;
+        let _ = app.update(Message::PairTick);
+        assert!(app.pairing.is_none(), "an expired code leaves the screen");
         let _ = app.view();
     }
 

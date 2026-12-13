@@ -28,6 +28,13 @@ pub fn trusted_origin(raw: &str) -> Option<String> {
     ((raw == origin || raw == format!("{origin}/")) && (origin == "https://thebackrooms.app" || local)).then_some(origin)
 }
 
+/// The link a "Pair a phone" QR code holds: `tapedeck://pair-login?server=<address>&code=<code>`. The phone opens
+/// it and claims the code at `server`; it never carries a session token or a password. The Mac ignores it.
+pub fn pair_login_link(server: &str, code: &str) -> String {
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    format!("tapedeck://pair-login?server={}&code={}", enc(server.trim_end_matches('/')), enc(code))
+}
+
 impl DeepLink {
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.len() > 4096 || raw.bytes().any(|c| c.is_ascii_control()) {
@@ -204,6 +211,19 @@ impl FollowStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_login_link_holds_the_server_and_code_only_and_the_mac_ignores_it() {
+        let link = pair_login_link("http://192.168.1.20:4540/", "ABCD2345EFGH");
+        assert_eq!(link, "tapedeck://pair-login?server=http%3A%2F%2F192.168.1.20%3A4540&code=ABCD2345EFGH");
+        let u = Url::parse(&link).unwrap();
+        let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+        assert_eq!((u.host_str(), q.len()), (Some("pair-login"), 2));
+        assert_eq!(q["server"], "http://192.168.1.20:4540");
+        assert!(DeepLink::parse(&link).is_none(), "the phone handles pair-login, the Mac doesn't");
+        let odd = pair_login_link("https://mac.tail1234.ts.net", "A&B=C D");
+        assert!(odd.ends_with("&code=A%26B%3DC+D"), "{odd}");
+    }
 
     #[test]
     fn publish_only_transitions_and_playing_heartbeats_and_clear_on_unknown_privacy() {

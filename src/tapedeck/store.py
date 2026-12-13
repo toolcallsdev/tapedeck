@@ -354,6 +354,7 @@ class Store:
                 " pw TEXT NOT NULL, created REAL)"
             ),
             "CREATE TABLE IF NOT EXISTS sessions (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, created REAL)",
+            "CREATE TABLE IF NOT EXISTS pair_codes (code_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL, expires REAL NOT NULL)",
             (
                 "CREATE TABLE IF NOT EXISTS playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,"
                 " playlist_id TEXT NOT NULL, slot REAL NOT NULL, video_id TEXT NOT NULL, track TEXT NOT NULL, added REAL)"
@@ -535,6 +536,7 @@ class Store:
                 return False
             db.execute("DELETE FROM logins WHERE account=?", (name,))
             db.execute("DELETE FROM sessions WHERE account=?", (name,))
+            db.execute("DELETE FROM pair_codes WHERE account=?", (name,))
             db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{name}",))
             return True
 
@@ -563,6 +565,7 @@ class Store:
             except sqlite3.IntegrityError as e:
                 raise ValueError(f"username {username!r} is taken") from e
             db.execute("DELETE FROM sessions WHERE account=?", (account,))
+            db.execute("DELETE FROM pair_codes WHERE account=?", (account,))  # nor may a waiting QR code
 
     def has_username(self, username: str) -> bool:
         return self.db.execute("SELECT 1 FROM logins WHERE username=?",
@@ -589,6 +592,26 @@ class Store:
         cur = self.db.execute("DELETE FROM sessions WHERE token_sha256=?", (_hash(token),))
         self.db.commit()
         return cur.rowcount > 0
+
+    # ---- QR pairing: a signed-in device lets a phone sign in to the same account -------------
+    def new_pair_code(self, account: str, code: str, expires: float, now: float | None = None) -> None:
+        """Keep only the code's hash. One live code per account: a new one replaces the last, and expired codes go.
+        `now` is the clock expiry is judged by (the server passes its own, so tests that move it move this too)."""
+        now = time.time() if now is None else now
+        with self._write_tx() as db:
+            db.execute("DELETE FROM pair_codes WHERE account=? OR expires<=?", (account, now))
+            db.execute("INSERT INTO pair_codes VALUES (?,?,?)", (_hash(code), account, expires))
+
+    def claim_pair_code(self, code: str, now: float) -> str | None:
+        """The account behind a live code, used up on the spot; None for a wrong, used or expired code.
+        The DELETE decides: of two claims racing for one code, only the one that removed the row wins."""
+        h = _hash(code)
+        with self._write_tx() as db:
+            row = db.execute("SELECT account, expires FROM pair_codes WHERE code_sha256=?", (h,)).fetchone()
+            if not row:
+                return None
+            cur = db.execute("DELETE FROM pair_codes WHERE code_sha256=?", (h,))
+        return row[0] if cur.rowcount == 1 and now < row[1] else None
 
     # ---- streamed songs inside Navidrome playlists -------------------------------------------
     # A Navidrome playlist stays the source of truth; its streamed (not downloaded) songs live here with the position

@@ -250,6 +250,11 @@ impl Client {
         self.send_json(reqwest::Method::POST, "api/prefetch", json!({ "video_ids": video_ids })).await
     }
 
+    /// A one-time code for "Pair a phone" (`POST /api/pair`); the phone claims it for its own session.
+    pub async fn pair_code(&self) -> Result<PairLoginCode, Error> {
+        self.send_json(reqwest::Method::POST, "api/pair", json!({})).await
+    }
+
     /// End this device's session on the server.
     pub async fn logout(&self) -> Result<serde_json::Value, Error> {
         self.send_json(reqwest::Method::POST, "api/logout", json!({})).await

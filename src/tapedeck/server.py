@@ -172,7 +172,7 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     return _env_who(given, toks) or _db_who(given)
 
 
-OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
+OPEN_PATHS = ("/api/health", "/api/login", "/api/setup", "/api/pair/claim")
 LOOPBACK = ("127.0.0.1", "::1")
 
 
@@ -663,6 +663,50 @@ async def r_login(request):
                 table.get(key, []).remove(slot)
     token = await _thread(lambda: Store().new_session(name))
     return ok({"token": token, "account": name, "username": username.strip().lower()})
+
+
+# QR pairing: a signed-in Mac app or web player shows a one-time code; a phone claims it for its own session on the
+# same account. The code is 12 characters from _CODE_ALPHABET (~60 bits), lives 5 minutes, works once, and only its
+# hash is stored. It signs in only to the account that made it, with the rights a password sign-in gives.
+PAIR_TTL = 300.0
+
+
+def _now() -> float:
+    return time.time()  # tests move the clock here
+
+
+def r_pair(request):
+    """A pairing code for the signed-in account. Agents can't make one: that would turn an agent into a person."""
+    if request.state.scope != "owner":
+        raise PermissionError("only a signed-in person can pair a phone")
+    code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
+    expires = _now() + PAIR_TTL
+    Store().new_pair_code(request.state.account, code, expires, _now())
+    return ok({"code": code, "expires_in": int(PAIR_TTL), "expires_at": expires})
+
+
+async def r_pair_claim(request):
+    """Pairing code -> a new session token for the account that made it, like /api/login. 401 for a wrong, used or
+    expired code; wrong codes count against the same per-address limit as wrong passwords (429)."""
+    data = await body(request)
+    given = _norm_code(data["code"][:64]) if isinstance(data.get("code"), str) else ""
+    if not given:
+        return JSONResponse({"error": "code is required"}, 400)
+    ip = client_ip(request)
+    with _login_lock:
+        fails = _recent_fails(ip, time.time())
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong codes; try again in a few minutes"}, 429)
+        slot = time.time()
+        fails.append(slot)
+    store = Store()
+    account = store.claim_pair_code(given, _now())
+    if not account:
+        return JSONResponse({"error": "this pairing code is wrong, used or expired. Show a new code on the device "
+                                      "that is signed in, and scan it again"}, 401)
+    with _login_lock, contextlib.suppress(ValueError):
+        _login_fails.get(ip, []).remove(slot)
+    return ok({"token": store.new_session(account), "account": account, "username": store.login_for(account)})
 
 
 def r_remote(request):
@@ -1361,6 +1405,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/setup", r_setup_needed, methods=get),
         Route("/api/setup", r_setup, methods=["POST"]),
         Route("/api/logout", r_logout, methods=["POST"]),
+        Route("/api/pair", r_pair, methods=["POST"]),
+        Route("/api/pair/claim", r_pair_claim, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
         Route("/api/listeners", r_listeners, methods=get),

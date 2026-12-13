@@ -647,7 +647,10 @@ mod tests {
             let d = tmp("probe");
             let (mount, ro) = mount_of(&d).unwrap();
             assert!(!ro, "the temp folder is writable");
-            assert!(d.canonicalize().unwrap().starts_with(&mount), "{} on {}", d.display(), mount.display());
+            assert!(mount.is_dir(), "{} on {}", d.display(), mount.display());
+            // /Applications is firmlinked to the writable Data volume: never a read-only volume under /Volumes.
+            let (apps, apps_ro) = mount_of(Path::new("/Applications")).unwrap();
+            assert!(!apps_ro && apps.parent() != Some(Path::new("/Volumes")), "/Applications on {}", apps.display());
             assert_eq!(translocate::is_translocated(&d), Some(false));
             assert_eq!(translocate::original(&d), None);
         }

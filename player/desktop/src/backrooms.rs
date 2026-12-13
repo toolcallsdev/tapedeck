@@ -291,7 +291,7 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
 /// on Backrooms with it.
 #[derive(Debug, PartialEq)]
 enum Scope {
-    /// This computer's own server: http://127.0.0.1 on the app's own port, run by this user (`local::token_target_ok`).
+    /// This computer's own server: http://127.0.0.1 on the app's own port, held by the managed server (`local::own_server`).
     Own,
     /// Another server over HTTPS: ask the user first. The answer is kept.
     Ask(String),
@@ -355,7 +355,7 @@ impl Default for Gate {
     #[cfg(not(test))]
     fn default() -> Self {
         use crate::local;
-        Self { own_port: || local::port(&local::paths(&local::home())), owner_ok: local::token_target_ok, ask: ask_server }
+        Self { own_port: || local::port(&local::paths(&local::home())), owner_ok: local::own_server, ask: ask_server }
     }
     // Tests never run lsof or open a dialog: nothing is this computer's own server and every question gets No.
     #[cfg(test)]

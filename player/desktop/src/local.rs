@@ -1800,6 +1800,34 @@ pub fn token_target_ok(port: u16) -> bool {
     listener_is_ours(&host::listeners(port), host::job_pid())
 }
 
+/// The app's own managed server holds `port`: Local mode, the saved port, and every listener is the service's process.
+/// Stricter than `token_target_ok`, which also trusts any process of this user's while no managed job runs (an
+/// `ssh -L` tunnel, a server started by hand). Blocking, like `token_target_ok`.
+pub fn own_server(port: u16) -> bool {
+    let p = paths(&home());
+    read_mode(&p) == Some(Mode::Local) && port == self::port(&p) && managed_listener(port)
+}
+
+/// launchd and systemd name the job's PID: every listener must be that process, run by this user.
+#[cfg(not(windows))]
+fn managed_listener(port: u16) -> bool {
+    job_owns(&host::listeners(port), host::job_pid())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn job_owns(found: &[Listener], job: Option<i32>) -> bool {
+    job.is_some() && listener_is_ours(found, job)
+}
+
+/// Task Scheduler names no PID: every listener must be our runtime's pythonw, run by this user.
+#[cfg(windows)]
+fn managed_listener(port: u16) -> bool {
+    let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
+    let pids = win::listening_pids(port);
+    !pids.is_empty()
+        && pids.iter().all(|&pid| win::process(pid).is_some_and(|(user, exe)| listener_mine(user, &exe, &ours, || true)))
+}
+
 /// True when the server on `port` accepts this token (`/api/whoami` → 200). The token is sent only when the
 /// listener passes `token_target_ok`.
 pub fn token_works(port: u16, token: &str) -> bool {
@@ -2700,6 +2728,16 @@ mod tests {
         assert!(!listener_is_ours(&[mine(40), Listener { pid: 41, mine: false }], None));
         assert!(!listener_is_ours(&[mine(40)], Some(39)));
         assert!(!listener_is_ours(&[], None));
+    }
+
+    #[test]
+    fn only_the_named_job_is_the_own_server() {
+        let mine = |pid| Listener { pid, mine: true };
+        // No managed job (an ssh tunnel or a hand-started server of this user's): not the own server.
+        assert!(!job_owns(&[mine(40)], None));
+        assert!(job_owns(&[mine(40)], Some(40)));
+        assert!(!job_owns(&[mine(40), mine(41)], Some(40)));
+        assert!(!job_owns(&[], Some(40)));
     }
 
     #[test]

@@ -172,8 +172,9 @@ mod mac {
         // A translocated app is judged by where its original is (a disk image, Downloads…).
         let at = original.clone().unwrap_or_else(|| app.clone());
         let (mount, read_only) = mount_of(&at).unwrap_or_default();
-        // Any error reading the volume (the list or one item) leaves it unverified: never ejected.
-        let top: Option<Vec<Entry>> = fs::read_dir(&mount).ok().and_then(|rd| {
+        // Any error reading the volume (the list or one item) leaves it unverified: never ejected. Only a read-only
+        // volume can be a disk image, so a normal launch from /Applications never lists the Data volume.
+        let top: Option<Vec<Entry>> = read_only.then(|| fs::read_dir(&mount).ok()).flatten().and_then(|rd| {
             rd.map(|e| {
                 let e = e.ok()?;
                 let t = e.file_type().ok()?;

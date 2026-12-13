@@ -319,9 +319,19 @@ final class Player {
         }
     }
 
+    /// Debug builds launched with `-TapedeckDemo` have no server, so every stream fails. The demo keeps the song as
+    /// playing instead of stopping it, so the capsule and Now Playing can be looked at in their playing state.
+    private static let demo: Bool = {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("-TapedeckDemo")
+        #else
+        return false
+        #endif
+    }()
+
     /// Asks the stream why it failed: the server's own words, or "can't reach the server".
     private func explainFailure(_ track: Track) {
-        guard let id = track.videoId, let client else { return }
+        guard !Self.demo, let id = track.videoId, let client else { return }
         let url = client.streamURL(id)
         Task {
             let problem = await Self.streamProblem(url) ?? "Can't reach the server."
@@ -333,7 +343,7 @@ final class Player {
     /// A stream that hasn't produced half a second of audio 20 s after it started is checked once.
     private func watchStart(_ track: Track) {
         startCheck?.cancel()
-        guard let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
+        guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
         let url = client.streamURL(id)
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))

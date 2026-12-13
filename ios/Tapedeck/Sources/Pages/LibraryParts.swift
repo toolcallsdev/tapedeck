@@ -42,19 +42,19 @@ struct LibraryScroll<Content: View>: View {
     }
 }
 
-/// The page header (`.hd`): the title, with its line under it at phone width.
+/// The page header (`.hd`) under the Library tab's pills: the current pill already names the page, so only the
+/// head's line is shown. The title stays for VoiceOver, read with the line as the page's heading.
 struct LibraryTitle: View {
     let title: String
     var sub: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Th.s4) {
-            Text(title).style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-            if let sub { Text(sub).style(Th.secondary, Th.text3) }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, Th.titleTop390)
-        .padding(.horizontal, Th.pageInset390)
+        Text(sub ?? " ").style(Th.secondary, Th.text3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, Th.s8)
+            .padding(.horizontal, Th.pageInset390)
+            .accessibilityLabel([title, sub].compactMap { $0 }.joined(separator: ". "))
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

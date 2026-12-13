@@ -159,7 +159,9 @@ struct QuickShelf: View {
                         SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t)
                         if t.songLink != nil {
                             Button { more = Picked(track: t) } label: {
-                                Glyph(icon: .more, size: Th.iconSm, color: Th.text2)
+                                // `ICON` (18), not `ICON_SM`: at 16 the outline cut's dots are so small that `text-2`
+                                // reads fainter than it is.
+                                Glyph(icon: .more, size: Th.icon, color: Th.text2)
                                     .frame(width: Th.minTap, height: Th.minTap)
                                     .contentShape(Rectangle())
                             }
@@ -293,7 +295,10 @@ struct SongRow: View {
             Cover(url: track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
             VStack(alignment: .leading, spacing: 0) {
                 Text(track.title).style(Th.title, player.isCurrent(track) ? Th.accent : Th.text).lineLimit(1)
-                if !track.artistLine.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
+                // The artists' line is always there, blank when a song has none, so every row has one height and
+                // every title sits on one line across the shelf.
+                Text(track.artistLine.isEmpty ? " " : track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                    .accessibilityHidden(track.artistLine.isEmpty)
             }
             Spacer(minLength: 0)
         }

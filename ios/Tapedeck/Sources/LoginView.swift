@@ -12,10 +12,14 @@ struct LoginView: View {
     @State private var health = Health.idle
     /// Under the password: a wrong password or too many tries, nothing else.
     @State private var error: String?
+    /// Fields left empty when Sign in was tapped. Each shows its line in its own slot until something is typed in it.
+    @State private var empty: Set<Field> = []
     @State private var busy = false
     @FocusState private var focus: Field?
 
     private enum Field { case address, username, password }
+    /// The space between a field and the line about it that is wrong.
+    private static let errorTop = Th.captionGap
     /// The lower edge of the Sign in button: what must stay above the keyboard.
     private static let signInEdge = "sign-in-edge"
     /// What /api/health said about the typed address.
@@ -65,13 +69,14 @@ struct LoginView: View {
             label("Server address")
             box(.address) {
                 HStack(spacing: Th.s8) {
-                    TextField("", text: $address, prompt: Text("http://192.168.1.20:4540").foregroundStyle(Th.text3))
+                    TextField("", text: $address)
                         .font(Th.font(Th.monoInput))
+                        .background(alignment: .leading) { placeholder("http://192.168.1.20:4540", shown: address.isEmpty, Th.monoInput) }
                         .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.next)
                         .focused($focus, equals: .address)
                         .onSubmit { focus = .username }
-                        .onChange(of: address) { check() }
+                        .onChange(of: address) { empty.remove(.address); check() }
                         .accessibilityLabel("Server address")
                     switch health {
                     case .ok(let version):
@@ -82,9 +87,10 @@ struct LoginView: View {
                     }
                 }
             }
-            if health == .failed {
-                Text("No tapedeck server at this address").style(Th.secondary, Th.danger).padding(.top, Th.s6)
-                    .accessibilityIdentifier("login-address-error")
+            if empty.contains(.address) {
+                fieldError("Enter the server address", "login-address-error")
+            } else if health == .failed {
+                fieldError("No tapedeck server at this address", "login-address-error")
             }
             if (try? Client(address: address))?.sendsPasswordInClear == true {
                 Text("This address isn't encrypted and isn't on your home network. Your password would cross the internet in plain text. Use https or your Tailscale address.")
@@ -93,36 +99,42 @@ struct LoginView: View {
 
             label("Username")
             box(.username) {
-                TextField("", text: $username, prompt: Text("owner").foregroundStyle(Th.text3))
+                TextField("", text: $username)
                     .font(Th.font(Th.input))
+                    .background(alignment: .leading) { placeholder("owner", shown: username.isEmpty, Th.input) }
                     .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.next)
                     .focused($focus, equals: .username)
                     .onSubmit { focus = .password }
-                    .onChange(of: username) { error = nil }
+                    .onChange(of: username) { error = nil; empty.remove(.username) }
                     .accessibilityLabel("Username")
             }
+            if empty.contains(.username) { fieldError("Enter your username", "login-username-error") }
 
             label("Password")
             box(.password) {
-                SecureField("", text: $password, prompt: Text("Password").foregroundStyle(Th.text3))
+                SecureField("", text: $password)
                     .font(Th.font(Th.input))
+                    .background(alignment: .leading) { placeholder("Password", shown: password.isEmpty, Th.input) }
                     .textContentType(.password)
                     .submitLabel(.go)
                     .focused($focus, equals: .password)
                     .onSubmit(submit)
-                    .onChange(of: password) { error = nil }
+                    .onChange(of: password) { error = nil; empty.remove(.password) }
                     .accessibilityLabel("Password")
             }
-            if let error {
-                Text(error).style(Th.secondary, Th.danger).padding(.top, Th.s6).accessibilityIdentifier("login-error")
+            if empty.contains(.password) {
+                fieldError("Enter your password", "login-password-error")
+            } else if let error {
+                fieldError(error, "login-error")
             }
 
             Button(action: submit) {
                 Text(busy ? "Signing in…" : "Sign in").style(Th.button, Th.inverse)
             }
             .buttonStyle(PrimaryButton())
-            .disabled(busy || address.isEmpty || username.isEmpty || password.isEmpty)
+            // Always tappable, as on the Mac: with a field empty, the tap says which one instead of signing in.
+            .disabled(busy)
             .accessibilityIdentifier("login-submit")
             .padding(.top, Th.loginButtonGap)
             .padding(.bottom, Th.s12)
@@ -143,16 +155,40 @@ struct LoginView: View {
         Text(s).style(Th.label, Th.text2).padding(.top, Th.labelTop).padding(.bottom, Th.labelGap).accessibilityHidden(true)
     }
 
-    /// A field: `fill-1`, a `line-2` border that turns `text` with the keyboard in it. A tap anywhere in it types.
+    /// A field: `fill-1`, a `line-2` border that turns `text` with the keyboard in it, and `danger` while the line
+    /// under it says what is wrong. A tap anywhere in it types.
     private func box(_ field: Field, @ViewBuilder _ content: () -> some View) -> some View {
-        content()
+        let border = wrong(field) ? Th.danger : focus == field ? Th.text : Th.line2
+        return content()
             .foregroundStyle(Th.text)
             .padding(.horizontal, Th.s12)
             .frame(minHeight: Th.field390)
             .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-            .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(focus == field ? Th.text : Th.line2, lineWidth: Th.lineW))
+            .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(border, lineWidth: Th.lineW))
             .contentShape(Rectangle())
             .onTapGesture { focus = field }
+    }
+
+    /// The field has a line under it saying what is wrong.
+    private func wrong(_ field: Field) -> Bool {
+        switch field {
+        case .address: empty.contains(.address) || health == .failed
+        case .username: empty.contains(.username)
+        case .password: empty.contains(.password) || error != nil
+        }
+    }
+
+    /// The line under a field that says what is wrong: `secondary` in `danger`, 10 pt under the field.
+    private func fieldError(_ s: String, _ id: String) -> some View {
+        Text(s).style(Th.secondary, Th.danger).padding(.top, Self.errorTop).accessibilityIdentifier(id)
+    }
+
+    /// A field's placeholder, the Mac's words in `text-3`, so it doesn't read as something typed.
+    private func placeholder(_ s: String, shown: Bool, _ t: Th.TypeStyle) -> some View {
+        Text(s).font(Th.font(t)).foregroundStyle(Th.text3).lineLimit(1)
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private func check() {
@@ -170,6 +206,17 @@ struct LoginView: View {
 
     private func submit() {
         guard !busy else { return }
+        // A field left empty: say so under it and stay here.
+        var missing: Set<Field> = []
+        if address.trimmingCharacters(in: .whitespaces).isEmpty { missing.insert(.address) }
+        if username.isEmpty { missing.insert(.username) }
+        if password.isEmpty { missing.insert(.password) }
+        guard missing.isEmpty else {
+            empty = missing
+            error = nil
+            focus = nil
+            return
+        }
         busy = true
         error = nil
         // Put the keyboard away, so the answer under the password is on screen.

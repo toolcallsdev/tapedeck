@@ -4,7 +4,7 @@ import SwiftUI
 /// the title is about its keyboard and its welcome tour, so it is left out here.
 struct PlaylistsPage: View {
     var body: some View {
-        PageFrame(title: "Playlists") {
+        PageFrame(title: "Playlists", titled: false) {
             EmptyState(icon: .listChecks, title: "No playlists yet")
         }
     }

@@ -109,13 +109,12 @@ struct AppShell: View {
     }
 }
 
-/// The header of the 390 px frame: logo and wordmark on the left, Search and the account button on the right.
+/// The header of the 390 px frame: logo and wordmark on the left, the account button on the right. Search is the
+/// round button in the bottom bar, so the header has no second way in.
 struct ShellHeader: View {
     @Environment(Router.self) private var router
 
     var body: some View {
-        // The Mac draws each button in a 40 pt box, the last one 12 pt from the edge. The boxes here are 44 pt tap
-        // targets that overlap by 4, which keeps both icons where the Mac has them.
         HStack(spacing: 0) {
             HStack(spacing: Th.brandGap) {
                 Glyph(icon: .vinyl, size: Th.iconLogo)
@@ -123,25 +122,24 @@ struct ShellHeader: View {
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: Th.s12)
-            HStack(spacing: -(Th.minTap - Th.touch)) {
-                button(.search, "Search", "header-search") { router.open(.search) }
-                button(.user, "Account", "account-menu") { router.menuOpen.toggle() }
+            // The web player's `.p-avatar`: a 36 pt circle on `fill-2` with a `line-2` ring and an 18 pt icon, in a
+            // 44 pt tap target. The circle's edge sits 12 pt from the screen edge, where the Mac puts its button.
+            Button { router.menuOpen.toggle() } label: {
+                Glyph(icon: .user, size: Th.icon, color: router.menuOpen ? Th.text : Th.text2)
+                    .frame(width: Th.pRoundButton, height: Th.pRoundButton)
+                    .background(router.menuOpen ? Th.fill3 : Th.fill2, in: Circle())
+                    .overlay(Circle().strokeBorder(Th.line2, lineWidth: Th.lineW))
+                    .frame(width: Th.minTap, height: Th.minTap)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(PressFade())
+            .accessibilityLabel("Account")
+            .accessibilityAddTraits(router.menuOpen ? .isSelected : [])
+            .accessibilityIdentifier("account-menu")
         }
         .frame(minHeight: Th.header390)
         .padding(.leading, Th.headerPadL390)
-        .padding(.trailing, Th.headerPadR390 - (Th.minTap - Th.touch) / 2)
-    }
-
-    private func button(_ icon: Icon, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Glyph(icon: icon, size: Th.icon390, color: Th.text2)
-                .frame(width: Th.minTap, height: Th.minTap)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PressFade())
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(id)
+        .padding(.trailing, Th.headerPadR390 - (Th.minTap - Th.pRoundButton) / 2)
     }
 }
 
@@ -169,7 +167,15 @@ struct SectionPills: View {
                         .id(s)
                     }
                 }
-                .padding(.horizontal, Th.s12)
+                // The first pill starts at the 16 pt page margin, as the page's text does.
+                .padding(.horizontal, Th.pageInset390)
+            }
+            // The row runs past the screen: its last 16 pt fade out, so a cut pill reads as more to scroll to.
+            .mask {
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: Th.pageInset390)
+                }
             }
             .onChange(of: router.section) { _, s in withAnimation { proxy.scrollTo(s, anchor: .center) } }
             .onAppear { proxy.scrollTo(router.section, anchor: .center) }
@@ -301,12 +307,15 @@ struct MiniCapsule: View {
         .padding(.trailing, Th.pCapsulePadR)
         .frame(height: Th.pCapsuleH)
         .overlay(alignment: .bottom) {
-            // `.p-prog`: the rail is white at 10%, the played part is `text`.
+            // `.p-prog`: the rail is white at 10%, the played part is `text`, 20 pt in from each end. It sits 4 pt above
+            // the capsule's lower edge, inside the border, so the border and the line don't run together.
             Th.fill2.frame(height: Th.capsuleLine390)
                 .overlay(alignment: .leading) {
-                    GeometryReader { g in Th.text.frame(width: g.size.width * part).clipShape(Capsule()) }
+                    GeometryReader { g in Th.text.frame(width: g.size.width * part) }
                 }
+                .clipShape(Capsule())
                 .padding(.horizontal, Th.pProgInset)
+                .padding(.bottom, Th.s4)
                 .accessibilityHidden(true)
         }
         .clipShape(shape)
@@ -333,33 +342,31 @@ struct MiniCapsule: View {
 
 // MARK: the account menu
 
-/// The Mac's account menu (`account_menu`): who is signed in, then Profile, Privacy, System and Sign out. A tap
-/// outside it closes it.
+/// The Mac's account menu (`account_menu`): who is signed in, then Profile, Privacy, Downloads, System and, under a
+/// line, Sign out in `danger`. It hangs under the account button over a `scrim`; a tap on the scrim closes it.
 struct AccountMenu: View {
     @Environment(Session.self) private var session
     @Environment(Router.self) private var router
     @State private var who: WhoAmI?
-    @State private var checked = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            Color.clear.ignoresSafeArea().contentShape(Rectangle())
+            Th.scrim.ignoresSafeArea().contentShape(Rectangle())
                 .onTapGesture { router.menuOpen = false }
                 .accessibilityLabel("Close menu")
                 .accessibilityAddTraits(.isButton)
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: Th.lineGap) {
-                    Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
-                    if let line { Text(line).style(Th.secondary, Th.text3).lineLimit(1) }
-                }
-                .padding(.vertical, Th.s8).padding(.horizontal, Th.rowPadX)
-                .accessibilityElement(children: .combine)
-                Th.line.frame(height: Th.lineW).padding(.vertical, Th.s4)
+                Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
+                    .padding(.horizontal, Th.rowPadX)
+                    .frame(minHeight: Th.minTap)
+                    .accessibilityAddTraits(.isHeader)
+                divider
                 row(.userCircle, "Profile") { open(.profile) }
                 row(.shieldCheck, "Privacy") { open(.privacy) }
                 row(.download, "Downloads") { open(.downloads) }
                 row(.hardDrives, "System") { open(.system) }
-                row(.signOut, "Sign out") {
+                divider
+                row(.signOut, "Sign out", ink: Th.danger) {
                     router.menuOpen = false
                     Task { await session.signOut() }
                 }
@@ -369,21 +376,18 @@ struct AccountMenu: View {
             .background(Th.solid, in: RoundedRectangle(cornerRadius: Th.rBox))
             .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
             .shadow(color: .black.opacity(Th.shadowToast.a), radius: Th.shadowToast.blur / 2, y: Th.shadowToast.y)
-            .padding(.top, Th.header390)
+            // Under the account button: its right edge lines up with the circle's, its top 4 pt below the circle.
+            .padding(.top, (Th.header390 + Th.pRoundButton) / 2 + Th.s4)
             .padding(.trailing, Th.headerPadR390)
             .accessibilityAddTraits(.isModal)
         }
         .transition(.opacity)
-        .task {
-            who = await session.whoami()
-            checked = true
-        }
+        .task { who = await session.whoami() }
     }
 
-    /// Under the name, as the Mac writes it: "Checking…" until the server answers, then the kind of sign-in.
-    private var line: String? {
-        if let who { return "Signed in, \(who.scope) scope" }
-        return checked ? nil : "Checking…"
+    /// `line`, 1 pt, with 4 pt above and below.
+    private var divider: some View {
+        Th.line.frame(height: Th.lineW).padding(.vertical, Th.s4)
     }
 
     private func open(_ page: Router.Account) {
@@ -392,11 +396,11 @@ struct AccountMenu: View {
     }
 
     /// `menu_row`: a 16 pt icon and the label. 34 pt on the Mac; 44 here, for a finger.
-    private func row(_ icon: Icon, _ label: String, _ action: @escaping () -> Void) -> some View {
+    private func row(_ icon: Icon, _ label: String, ink: Color? = nil, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: Th.paneRowGap) {
-                Glyph(icon: icon, size: Th.iconSm, color: Th.text2)
-                Text(label).style(Th.bodySm).lineLimit(1)
+                Glyph(icon: icon, size: Th.iconSm, color: ink ?? Th.text2)
+                Text(label).style(Th.bodySm, ink ?? Th.text).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, Th.rowPadX)

@@ -1,21 +1,31 @@
 import SwiftUI
 
 /// A page under the header: the title where Discover has its own (`PAGE_TITLE_390`, 18 above and 16 below), the Mac
-/// page head's one line under it, then the body.
+/// page head's one line under it, then the body. Under the Library tab the current pill names the page, so `titled`
+/// is false there: only the line shows, 8 below the pills, and VoiceOver reads the title with it.
 struct PageFrame<Content: View>: View {
     let title: String
+    var titled = true
     var line: String?
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Th.sectLineGap) {
-                Text(title).style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-                if let line { Text(line).style(Th.bodySm, Th.text3) }
+            if titled {
+                VStack(alignment: .leading, spacing: Th.sectLineGap) {
+                    Text(title).style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
+                    if let line { Text(line).style(Th.bodySm, Th.text3) }
+                }
+                .padding(.top, Th.titleTop390)
+                .padding(.bottom, Th.titleGap390)
+                .padding(.horizontal, Th.pageInset390)
+            } else if let line {
+                Text(line).style(Th.bodySm, Th.text3)
+                    .padding(.top, Th.s8)
+                    .padding(.horizontal, Th.pageInset390)
+                    .accessibilityLabel("\(title). \(line)")
+                    .accessibilityAddTraits(.isHeader)
             }
-            .padding(.top, Th.titleTop390)
-            .padding(.bottom, Th.titleGap390)
-            .padding(.horizontal, Th.pageInset390)
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

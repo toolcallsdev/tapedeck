@@ -1245,11 +1245,11 @@ class _LazyMCP:
         self._shutdown = None
         self._lock = None
 
-    async def _run_lifespan(self, mcp_app, ready, err_box) -> None:
+    async def _run_lifespan(self, mcp_app, shutdown, ready, err_box) -> None:
         try:
             async with mcp_app.router.lifespan_context(mcp_app):
                 ready.set()
-                await self._shutdown.wait()
+                await shutdown.wait()
         except Exception as exc:  # noqa: BLE001 — isolate MCP startup failure from root ASGI lifespan
             err_box.append(exc)
             ready.set()
@@ -1266,27 +1266,35 @@ class _LazyMCP:
         )
 
     async def __call__(self, scope, receive, send) -> None:
-        if self._mcp_app is not None:
-            await self._mcp_app(scope, receive, send)
+        app = self._mcp_app
+        if app is not None:
+            await app(scope, receive, send)
             return
         import anyio
-        if self._tg is None or self._lock is None:
+        tg, shutdown, lock = self._tg, self._shutdown, self._lock
+        if tg is None or shutdown is None or lock is None:
             # Invoked without lifespan (e.g. direct ASGI transport): enter stateless lifespan for this call.
             mcp_app = await anyio.to_thread.run_sync(self._build_app)
             async with mcp_app.router.lifespan_context(mcp_app):
                 await mcp_app(scope, receive, send)
             return
-        async with self._lock:
-            if self._mcp_app is None:
+        async with lock:
+            app = self._mcp_app
+            if app is None:
                 mcp_app = await anyio.to_thread.run_sync(self._build_app)
+                if self._tg is not tg or shutdown.is_set():
+                    async with mcp_app.router.lifespan_context(mcp_app):
+                        await mcp_app(scope, receive, send)
+                    return
                 ready = anyio.Event()
                 err_box: list[BaseException] = []
-                self._tg.start_soon(self._run_lifespan, mcp_app, ready, err_box)
+                tg.start_soon(self._run_lifespan, mcp_app, shutdown, ready, err_box)
                 await ready.wait()
                 if err_box:
                     raise err_box[0]
                 self._mcp_app = mcp_app
-        await self._mcp_app(scope, receive, send)
+                app = mcp_app
+        await app(scope, receive, send)
 
 
 def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth:

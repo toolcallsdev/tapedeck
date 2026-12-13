@@ -31,6 +31,7 @@ FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top art
 
 _THREAD_LOCAL = threading.local()
 _POOLS_LOCK = threading.Lock()
+_WAL_LOCK = threading.Lock()
 _ALL_POOLS: list[
     tuple[
         weakref.ref[threading.Thread],
@@ -38,6 +39,22 @@ _ALL_POOLS: list[
         threading.Lock,
     ]
 ] = []
+
+
+def _reap_dead_pools() -> None:
+    """Pop entries whose owning thread has exited and close any leftover pooled connections."""
+    dead: list[tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path]], threading.Lock]] = []
+    alive = []
+    with _POOLS_LOCK:
+        for entry in _ALL_POOLS:
+            t = entry[0]()
+            if t is None or not t.is_alive():
+                dead.append((entry[1], entry[2]))
+            else:
+                alive.append(entry)
+        _ALL_POOLS[:] = alive
+    for conns, lock in dead:
+        _close_pool_entries(conns, lock)
 
 
 def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path]], threading.Lock]:
@@ -49,20 +66,18 @@ def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path
         _THREAD_LOCAL.pool = pool
         tref = weakref.ref(threading.current_thread())
         with _POOLS_LOCK:
-            _ALL_POOLS[:] = [
-                entry for entry in _ALL_POOLS
-                if (entry[0]() is not None and entry[0]().is_alive()) or entry[1]
-            ]
             _ALL_POOLS.append((tref, conns, lock))
+        _reap_dead_pools()
     return pool
 
 
 def _open_conn(path: Path) -> sqlite3.Connection:
     existed = path.exists()
-    db = sqlite3.connect(path, timeout=10, check_same_thread=False)
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
     db.row_factory = sqlite3.Row
     if not existed:
-        db.execute("PRAGMA journal_mode=WAL")
+        with _WAL_LOCK:
+            db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA temp_store=MEMORY")
     db.execute("PRAGMA cache_size=-16000")
@@ -156,11 +171,7 @@ def close_all_thread_conns() -> None:
         pools = list(_ALL_POOLS)
     for _, conns, lock in pools:
         _close_pool_entries(conns, lock)
-    with _POOLS_LOCK:
-        _ALL_POOLS[:] = [
-            entry for entry in _ALL_POOLS
-            if (entry[0]() is not None and entry[0]().is_alive()) or entry[1]
-        ]
+    _reap_dead_pools()
 
 
 _STORE_INITED: set[tuple[Path, int, int]] = set()
@@ -416,6 +427,7 @@ class Store:
         if db is not None:
             self._closed_db = db
             db.close()
+        _reap_dead_pools()
 
     def __enter__(self) -> Self:
         return self

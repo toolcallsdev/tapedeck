@@ -386,3 +386,140 @@ def test_docker_entrypoint_skips_token_init_when_env_file_has_tokens(tmp_path):
         check=True,
     )
     assert log.read_text(encoding="utf-8").splitlines() == ["serve"]
+
+
+# ---- Verifier follow-up regressions (from verify-fixes #39) ----
+def test_exited_worker_thread_sqlite_conns_are_reaped_on_close_and_new_threads(tmp_path):
+    from tapedeck import store as store_mod
+
+    db_path = tmp_path / "reap.db"
+    opened: list[sqlite3.Connection] = []
+    stores: list[Store] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            s = Store(db_path)
+            opened.append(s.db)
+            stores.append(s)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+
+    assert errors == [], f"worker threads failed: {errors}"
+    assert len(opened) == 4
+
+    # Closing worker Stores from the calling thread (the bulk.py pattern) must reap dead pools
+    for s in stores:
+        s.close()
+
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+    with store_mod._POOLS_LOCK:
+        dead_left = [e for e in store_mod._ALL_POOLS if (t := e[0]()) is None or not t.is_alive()]
+    assert dead_left == []
+
+
+def test_deck_event_handles_non_list_artists_and_does_not_clobber_fetched_artists(tmp_path, monkeypatch):
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path))
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "music"))
+    (tmp_path / "music").mkdir()
+
+    reported: list[str] = []
+    monkeypatch.setattr(service, "report_play", reported.append)
+
+    class LookupYTM:
+        def song_row(self, vid):
+            return {
+                "videoId": vid,
+                "title": "Real Song",
+                "artists": [{"name": "Real Artist", "id": "UCreal"}],
+            }
+
+        def song(self, vid):
+            return Track(title="Real Song", artists=["Real Artist"], video_id=vid, artist_id="UCreal")
+
+    st = Store()
+    st.add_rule("artist", "Hidden", ref="UChidden")
+    deck = service.Deck("owner", ytm=LookupYTM())
+
+    # (a) Malformed non-list artists=123 with artist_id present must NOT raise TypeError (500)
+    deck.event({"video_id": "badType0001", "title": "Bad", "artists": 123, "artist_id": "UCreal"}, "play")
+    # (b) Truthy blank artists=["  "] must NOT overwrite fetched full["artists"] with blank
+    deck.event({"video_id": "blankArt002", "title": "Blank", "artists": ["  "]}, "play")
+    hist = {h["video_id"]: h["artist"] for h in st.history(10)}
+    assert hist["blankArt002"] == "Real Artist"
+    assert hist["badType0001"] == "Real Artist"
+    # (c) Even when lookup fails, non-list artists=123 fails closed cleanly (no TypeError, no report_play)
+    reported.clear()
+
+    class FailingYTM:
+        def song_row(self, vid):
+            raise LookupError(vid)
+
+        def song(self, vid):
+            raise LookupError(vid)
+
+    service.Deck("owner", ytm=FailingYTM()).event(
+        {"video_id": "badType0002", "title": "Bad", "artists": 123},
+        "play",
+    )
+    assert reported == []
+
+
+def test_lazy_mcp_survives_detach_during_off_thread_build(monkeypatch):
+    import anyio
+
+    lazy = server._LazyMCP()
+    entered_build = threading.Event()
+    allow_build_return = threading.Event()
+    called = []
+
+    def slow_build():
+        entered_build.set()
+        allow_build_return.wait(5)
+
+        async def _app(scope, receive, send):
+            called.append(scope["path"])
+
+        class _Router:
+            def lifespan_context(self, app):
+                import contextlib
+
+                @contextlib.asynccontextmanager
+                async def _cm():
+                    yield
+
+                return _cm()
+
+        _app.router = _Router()
+        return _app
+
+    monkeypatch.setattr(server._LazyMCP, "_build_app", staticmethod(slow_build))
+
+    async def scenario():
+        shutdown = anyio.Event()
+        async with anyio.create_task_group() as outer:
+            async def call_mcp():
+                await lazy({"type": "http", "path": "/mcp"}, None, None)
+
+            async with anyio.create_task_group() as tg:
+                lazy.attach(tg, shutdown, anyio.Lock())
+                outer.start_soon(call_mcp)
+                while not entered_build.is_set():
+                    await anyio.sleep(0.01)
+                # Lifespan exits while _build_app() is still running in the worker thread
+                shutdown.set()
+            lazy.detach()
+            allow_build_return.set()
+
+    anyio.run(scenario)
+    assert called == ["/mcp"]
+

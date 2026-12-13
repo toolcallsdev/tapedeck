@@ -1654,7 +1654,10 @@ class Deck:
             agent_filter and (
                 (agent_filter.album_ids and not track.get("album_id"))
                 or (agent_filter.album_keys and not track.get("album"))
-                or (agent_filter.artist_ids and (not track.get("artist_id") or len(raw_artists or []) > 1))
+                or (
+                    agent_filter.artist_ids
+                    and (not track.get("artist_id") or (isinstance(raw_artists, list) and len(raw_artists) > 1))
+                )
             )
         )
         credit_names: list[str] | None = None
@@ -1669,7 +1672,7 @@ class Deck:
                     credit_ids = [a.get("id") if isinstance(a, dict) else None for a in credits]
                 else:
                     full = self.ytm.song(track["video_id"]).to_dict()
-                track = {**full, **{k: v for k, v in track.items() if v}}
+                track = {**full, **{k: v for k, v in track.items() if v and (k != "artists" or artists_valid)}}
             except Exception as e:
                 if not (isinstance(e, (LookupError, OSError, requests.RequestException))
                         or type(e).__module__.startswith("ytmusicapi")):

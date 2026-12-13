@@ -132,7 +132,7 @@ class Filter:
         Returns True if the metadata matches any rule or lacks fields required to rule out a match."""
         if video_id and video_id in self.songs:
             return True
-        if not artists or not all(isinstance(a, str) and a.strip() for a in artists):
+        if not isinstance(artists, (list, tuple)) or not artists or not all(isinstance(a, str) and a.strip() for a in artists):
             return True
         if self.artist_ids:
             ids = list(artist_ids) if artist_ids is not None else []

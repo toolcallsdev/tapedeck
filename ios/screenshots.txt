@@ -21,3 +21,10 @@ onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
 onboarding-done -TapedeckDemo -TapedeckOnboard Done
 nowplaying -TapedeckDemo -TapedeckOpen NowPlaying
 nowplaying-upnext -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckUpNext
+playlists -TapedeckDemo -TapedeckOpen Playlists
+playlists-open -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists playlist
+playlists-importing -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists importing
+import -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import
+import-running -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-running
+import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done -TapedeckBottom
+import-guides -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import -TapedeckBottom

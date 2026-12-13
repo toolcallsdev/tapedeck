@@ -46,6 +46,8 @@ impl Place {
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Facts {
+    /// macOS runs the bundle through App Translocation.
+    pub translocated: bool,
     /// Mount point of the volume holding the bundle.
     pub mount: PathBuf,
     pub read_only: bool,
@@ -59,7 +61,7 @@ pub struct Facts {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn classify(app: &Path, f: Facts) -> Place {
     let app = app.to_path_buf();
-    if app.to_string_lossy().contains("/AppTranslocation/") {
+    if f.translocated {
         // Opened from the disk image: it is the disk-image case (that sentence, and the image ejects after a move).
         if let Some(o) = &f.original
             && f.read_only
@@ -150,7 +152,8 @@ mod mac {
 
     pub fn here() -> Place {
         let Some(app) = own_bundle() else { return Place::Unbundled };
-        let translocated = app.to_string_lossy().contains("/AppTranslocation/");
+        // macOS's own answer; the folder name when it can't give one.
+        let translocated = translocate::is_translocated(&app).unwrap_or_else(|| app.to_string_lossy().contains("/AppTranslocation/"));
         let original = if translocated { translocate::original(&app) } else { None };
         // A translocated app is judged by where its original is (a disk image, Downloads…).
         let at = original.clone().unwrap_or_else(|| app.clone());
@@ -162,7 +165,7 @@ mod mac {
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_symlink())))
             .collect();
         let image = read_only && ours(&at, &mount, &top) && attached_images().contains(&mount);
-        let facts = Facts { writable: update::writable(&app).is_ok(), image, original, mount, read_only };
+        let facts = Facts { translocated, writable: update::writable(&app).is_ok(), image, original, mount, read_only };
         classify(&app, facts)
     }
 
@@ -287,16 +290,24 @@ mod mac {
             fn CFRelease(cf: *const c_void);
         }
         /// `Boolean SecTranslocateIsTranslocatedURL(CFURLRef path, bool *isTranslocated, CFErrorRef *error)`
-        type IsTranslocated = unsafe extern "C" fn(CfUrl, *mut bool, *mut *const c_void) -> u8;
+        /// C `bool` is one byte; it is read as a `u8` so no value macOS writes can be an invalid Rust `bool`.
+        type IsTranslocated = unsafe extern "C" fn(CfUrl, *mut u8, *mut *const c_void) -> u8;
         /// `CFURLRef SecTranslocateCreateOriginalPathForURL(CFURLRef translocatedPath, CFErrorRef *error)`
         type OriginalPath = unsafe extern "C" fn(CfUrl, *mut *const c_void) -> CfUrl;
 
+        /// Security.framework, opened once (the handle is kept as an address: a raw pointer isn't `Sync`).
+        static SECURITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
         fn sym(name: &CStr) -> *mut c_void {
-            // SAFETY: dlopen/dlsym with NUL-terminated strings; the framework stays loaded (it already is).
-            unsafe {
-                let h = libc::dlopen(c"/System/Library/Frameworks/Security.framework/Security".as_ptr(), libc::RTLD_LAZY);
-                if h.is_null() { null_mut() } else { libc::dlsym(h, name.as_ptr()) }
+            let h = *SECURITY.get_or_init(|| {
+                // SAFETY: dlopen with a NUL-terminated path; the handle is never closed (the framework stays loaded).
+                unsafe { libc::dlopen(c"/System/Library/Frameworks/Security.framework/Security".as_ptr(), libc::RTLD_LAZY) as usize }
+            });
+            if h == 0 {
+                return null_mut();
             }
+            // SAFETY: a live handle and a NUL-terminated symbol name.
+            unsafe { libc::dlsym(h as *mut c_void, name.as_ptr()) }
         }
 
         fn with_url<T>(p: &Path, f: impl FnOnce(CfUrl) -> Option<T>) -> Option<T> {
@@ -321,9 +332,9 @@ mod mac {
             // SAFETY: the exported function has this signature (see the module comment).
             let f: IsTranslocated = unsafe { std::mem::transmute(f) };
             with_url(p, |url| {
-                let mut yes = false;
+                let mut yes: u8 = 0;
                 // SAFETY: a live URL, a valid out-pointer, and no error out-parameter.
-                (unsafe { f(url, &mut yes, null_mut()) } != 0).then_some(yes)
+                (unsafe { f(url, &mut yes, null_mut()) } != 0).then_some(yes != 0)
             })
         }
 
@@ -525,7 +536,7 @@ mod tests {
     use super::*;
 
     fn facts(mount: &str, read_only: bool, writable: bool) -> Facts {
-        Facts { mount: mount.into(), read_only, writable, image: true, original: None }
+        Facts { translocated: false, mount: mount.into(), read_only, writable, image: true, original: None }
     }
 
     #[test]
@@ -544,15 +555,15 @@ mod tests {
         assert!(!classify(Path::new("/Tapedeck.app"), facts("/", true, false)).offers_move());
         let tr = Path::new("/private/var/folders/x/T/AppTranslocation/ABC-1/d/Tapedeck.app");
         let orig = Some(PathBuf::from("/Users/jane/Downloads/Tapedeck.app"));
-        let p = classify(tr, Facts { original: orig.clone(), ..facts("/private/var/folders/x/T/AppTranslocation/ABC-1", true, false) });
+        let p = classify(tr, Facts { translocated: true, original: orig.clone(), ..facts("/private/var/folders/x/T/AppTranslocation/ABC-1", true, false) });
         assert_eq!(p, Place::Translocated { app: tr.into(), original: orig });
         assert!(p.offers_move());
         // Opened from the quarantined disk image, macOS translocates too: that is still the disk-image case, so the
         // copy comes from the image, the image ejects, and the prompt says "disk image".
-        let from_dmg = Facts { original: Some(dmg.into()), ..facts("/Volumes/Tapedeck", true, false) };
+        let from_dmg = Facts { translocated: true, original: Some(dmg.into()), ..facts("/Volumes/Tapedeck", true, false) };
         assert_eq!(classify(tr, from_dmg), Place::Volume { app: dmg.into(), mount: "/Volumes/Tapedeck".into(), image: true });
         // macOS couldn't name the original: plain translocation.
-        let unknown = classify(tr, facts("/Volumes/Tapedeck", true, false));
+        let unknown = classify(tr, Facts { translocated: true, ..facts("/Volumes/Tapedeck", true, false) });
         assert_eq!(unknown, Place::Translocated { app: tr.into(), original: None });
         assert!(!Place::Unbundled.offers_move() && !Place::Installed(app.into()).offers_move());
     }

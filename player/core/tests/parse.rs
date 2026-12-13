@@ -179,3 +179,13 @@ fn share_links_open_without_tapedeck() {
     let nothing = t(serde_json::json!({ "title": "Local file" }));
     assert_eq!(nothing.share_text(), None);
 }
+
+#[test]
+fn pairing_code_and_its_claim_parse() {
+    let p: PairLoginCode = fixture("pair_public.json");
+    assert_eq!(p.code.len(), 12);
+    assert!(p.expires_in > 0);
+    assert!(!format!("{p:?}").contains(&p.code), "Debug never prints the code");
+    let l: Login = fixture("pair_claim_public.json");
+    assert_eq!((l.account.as_deref(), l.username.as_deref()), (Some("owner"), Some("boss")));
+}

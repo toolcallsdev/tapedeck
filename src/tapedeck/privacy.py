@@ -13,6 +13,8 @@ Two more rules close probing tricks: a song an agent itself asked to download is
 (it already knows it, and hiding it would reveal the privacy rule), and what agents may do at all is set by the
 owner's permissions (PERMISSIONS below), enforced in service.Deck.
 """
+import re
+
 from .match import norm
 
 SCOPES = ("owner", "agent")
@@ -35,11 +37,45 @@ def key(name: str | None) -> str:
     return k or (name or "").strip().lower()
 
 
+_PLAYLIST_SPLIT = re.compile(r",|&|\s+and\s+|•", re.IGNORECASE)
+
+
 def split_artists(names) -> list[str]:
     """Library rows and events store "A, B" as one string; rules match each credited artist."""
     if isinstance(names, str):
         names = [names]
     return [a.strip() for n in names or [] for a in str(n).split(",") if a.strip()]
+
+
+def _artist_candidates(raw_artists, raw_artist=None, *, playlist: bool = False) -> list[str]:
+    """Candidate artist names to check against rules: intact names FIRST (so "Tyler, The Creator" matches),
+    joined multi-element list (for legacy pre-split rows), then split multi-artist credits."""
+    items: list[str] = []
+    if isinstance(raw_artists, str):
+        items.append(raw_artists)
+    elif raw_artists:
+        items.extend(str(a) for a in raw_artists if a)
+    if isinstance(raw_artist, str) and raw_artist:
+        items.append(raw_artist)
+    elif raw_artist:
+        items.extend(str(a) for a in raw_artist if a)
+
+    out: list[str] = []
+    for item in items:
+        s = item.strip()
+        if s:
+            out.append(s)
+    if isinstance(raw_artists, (list, tuple)) and len(raw_artists) > 1:
+        joined = ", ".join(str(a).strip() for a in raw_artists if str(a).strip())
+        if joined:
+            out.append(joined)
+    for item in items:
+        parts = _PLAYLIST_SPLIT.split(item) if playlist else item.split(",")
+        for part in parts:
+            p = part.strip()
+            if p:
+                out.append(p)
+    return out
 
 
 class Filter:
@@ -53,10 +89,18 @@ class Filter:
         self.artist_ids = {r["ref"] for r in rules if r["kind"] == "artist" and r.get("ref")}
         self.album_ids = {r["key"] for r in rules if r["kind"] == "album"}
         self.album_keys = {r["ref"] for r in rules if r["kind"] == "album" and r.get("ref")}
+        self._rule_tuples = tuple(sorted((r["kind"], r["key"], r.get("ref") or "") for r in rules))
 
     @property
     def owner(self) -> bool:
         return self.scope == "owner"
+
+    @property
+    def signature(self) -> str:
+        """Stable cache-key signature covering rules (including ref) and exemptions; empty for owner."""
+        if self.owner:
+            return ""
+        return repr((self._rule_tuples, tuple(sorted(self.exempt))))
 
     def hidden(self, t: dict) -> bool:
         """t is a Track dict (song/album/artist/playlist card) or a library row."""
@@ -64,7 +108,7 @@ class Filter:
             return False
         if t.get("video_id") and t["video_id"] in self.songs:
             return True
-        names = split_artists(t.get("artists")) + split_artists(t.get("artist"))
+        names = _artist_candidates(t.get("artists"), t.get("artist"), playlist=t.get("kind") == "playlist")
         if t.get("kind") == "artist":
             names.append(t.get("title") or "")
         if any(key(n) in self.artist_keys for n in names if n):
@@ -74,6 +118,32 @@ class Filter:
         if t.get("album_id") and t["album_id"] in self.album_ids:
             return True
         album = t.get("album") or (t.get("title") if t.get("kind") == "album" else None)
+        return bool(album and key(album) in self.album_keys)
+
+    def is_private_meta(
+        self,
+        video_id: str | None,
+        artists,
+        artist_ids=None,
+        album: str | None = None,
+        album_id: str | None = None,
+    ) -> bool:
+        """Fail-closed check against privacy rules (ignores owner scope and agent exemptions).
+        Returns True if the metadata matches any rule or lacks fields required to rule out a match."""
+        if video_id and video_id in self.songs:
+            return True
+        if not isinstance(artists, (list, tuple)) or not artists or not all(isinstance(a, str) and a.strip() for a in artists):
+            return True
+        if self.artist_ids:
+            ids = list(artist_ids) if artist_ids is not None else []
+            if len(ids) < len(artists) or any(not aid or aid in self.artist_ids for aid in ids):
+                return True
+        if (self.album_ids and not album_id) or (self.album_keys and not album):
+            return True
+        if any(key(n) in self.artist_keys for n in _artist_candidates(artists)):
+            return True
+        if album_id and album_id in self.album_ids:
+            return True
         return bool(album and key(album) in self.album_keys)
 
     def track(self, t: dict) -> dict:

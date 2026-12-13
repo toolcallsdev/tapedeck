@@ -39,7 +39,7 @@ from starlette.staticfiles import StaticFiles
 from . import __version__, backrooms, config, exports, service, spotify, stream
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
-from .store import OWNER, Store
+from .store import OWNER, Store, close_all_thread_conns
 
 logger = logging.getLogger("tapedeck")
 
@@ -131,7 +131,7 @@ class _SelectiveGZip:
 
     def __init__(self, app):
         self.app = app
-        self.gzip = GZipMiddleware(app, minimum_size=500)
+        self.gzip = GZipMiddleware(app, minimum_size=500, compresslevel=6)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
@@ -147,21 +147,46 @@ def tokens() -> dict[str, str]:
     return t
 
 
-def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str, str] | None:
-    """(scope, account) for a request's token: the env owner/agent tokens, or a person's account token."""
+def _extract_token(headers: Headers, query: QueryParams) -> str:
     auth = headers.get("authorization", "")
-    given = auth[7:].strip() if auth.lower().startswith("bearer ") else query.get("t", "")
-    if not given:
-        return None
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else query.get("t", "")
+
+
+def _env_who(given: str, toks: dict[str, str]) -> tuple[str, str] | None:
     for scope in ("owner", "agent"):
         if hmac.compare_digest(given.encode(), toks[scope].encode()):
             return scope, OWNER
+    return None
+
+
+def _db_who(given: str) -> tuple[str, str] | None:
     name = Store().account_for_token(given)
     return ("owner", name) if name else None
 
 
-OPEN_PATHS = ("/api/health", "/api/login", "/api/setup")
+def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str, str] | None:
+    """(scope, account) for a request's token: the env owner/agent tokens, or a person's account token."""
+    given = _extract_token(headers, query)
+    if not given:
+        return None
+    return _env_who(given, toks) or _db_who(given)
+
+
+OPEN_PATHS = ("/api/health", "/api/login", "/api/setup", "/api/pair/claim")
 LOOPBACK = ("127.0.0.1", "::1")
+
+
+def _unwrap_ip(host: str) -> str:
+    """Unwrap IPv4-mapped IPv6 addresses (e.g. '::ffff:127.0.0.1' -> '127.0.0.1') for dual-stack sockets."""
+    if not host:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else str(ip)
+
 
 # The last request that reached us through Tailscale (Serve or Funnel), for the Mac app's "your phone is
 # connected" moment. In memory only: it answers "has a phone got through since the server started?".
@@ -188,7 +213,7 @@ def _note_remote(scope) -> None:
     isn't loopback, so a LAN client can't fake a visit. Called only for signed-in /api/ requests."""
     global _remote
     client = scope.get("client") or ("", 0)
-    if client[0] not in LOOPBACK or scope["path"] == "/api/health":
+    if not _is_loopback(client[0]) or scope["path"] == "/api/health":
         return
     hd = Headers(scope=scope)
     via = "tailnet" if hd.get("tailscale-user-login") else "internet" if hd.get("tailscale-funnel-request") else None
@@ -201,15 +226,17 @@ def client_ip(request: Request) -> str:
     X-Forwarded-For to the caller (ipn/ipnlocal/serve.go). The header is trusted only from loopback, and only on a
     server set up behind Serve (TAPEDECK_BEHIND_TAILSCALE_SERVE=1, which the Mac app writes): anywhere else any
     local process or same-host proxy could send those headers with a fresh address and never reach the limit."""
-    peer = request.client.host if request.client else "?"
+    raw_peer = request.client.host if request.client else "?"
+    peer = _unwrap_ip(raw_peer) if raw_peer != "?" else "?"
     hd = request.headers
     # Only a request Tailscale proxied (it sets and strips these markers) gets its forwarded address used, and
     # then the rightmost entry: the one the proxy added. Serve replaces the header, so there is just one.
     via_tailscale = hd.get("tailscale-user-login") or hd.get("tailscale-funnel-request")
     fwd = hd.get("x-forwarded-for", "").split(",")[-1].strip()[:64]
     behind_serve = os.environ.get("TAPEDECK_BEHIND_TAILSCALE_SERVE", "").strip().lower() in ("1", "true", "yes")
-    if not (behind_serve and peer in LOOPBACK and via_tailscale and fwd):
+    if not (behind_serve and _is_loopback(peer) and via_tailscale and fwd):
         return peer
+    fwd = _unwrap_ip(fwd)
     # One IPv6 customer gets a whole /64; counting each address apart would let them rotate past the limit.
     with contextlib.suppress(ValueError):
         if ipaddress.ip_address(fwd).version == 6:
@@ -218,7 +245,7 @@ def client_ip(request: Request) -> str:
 
 
 class Auth:
-    """Every /api/* (except /api/health) and /mcp request needs a token; /mcp is always agent scope."""
+    """Every /api/* (except /api/health) and /mcp request needs a token; /mcp is owner-account only in agent scope."""
 
     def __init__(self, app, toks: dict[str, str]):
         self.app, self.toks = app, toks
@@ -226,15 +253,25 @@ class Auth:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
-            if (path.startswith("/api/") and path not in OPEN_PATHS) or path.startswith("/mcp"):
-                w = who(Headers(scope=scope), QueryParams(scope.get("query_string", b"")), self.toks)
+            is_mcp = path == "/mcp" or path.startswith("/mcp/")
+            if (path.startswith("/api/") and path not in OPEN_PATHS) or is_mcp:
+                given = _extract_token(Headers(scope=scope), QueryParams(scope.get("query_string", b"")))
+                if not given:
+                    w = None
+                else:
+                    w = _env_who(given, self.toks)
+                    if w is None:
+                        w = await _thread(lambda: _db_who(given))
                 if not w:
                     await JSONResponse({"error": "missing or wrong token"}, 401,
                                        headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
                     return
+                if is_mcp and w[1] != OWNER:
+                    await JSONResponse({"error": "MCP is available to the owner account only"}, 403)(scope, receive, send)
+                    return
                 state = scope.setdefault("state", {})
-                state["scope"] = "agent" if path.startswith("/mcp") else w[0]
-                state["account"] = OWNER if path.startswith("/mcp") else w[1]
+                state["scope"] = "agent" if is_mcp else w[0]
+                state["account"] = OWNER if is_mcp else w[1]
                 if path.startswith("/api/"):
                     _note_remote(scope)  # signed in: a scanner on a public address doesn't count as your phone
         await self.app(scope, receive, send)
@@ -355,12 +392,14 @@ IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes
 IMPORT_FILES_MAX = 200 * 1024 ** 2
 
 
-def _json_export(raw: bytes) -> "exports.Export":
+def _json_export(raw: bytes | bytearray) -> "exports.Export":
     """The JSON a browser or the Mac app sends for an unpacked folder, as an Export. Runs on a worker thread."""
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise ValueError("body must be JSON") from e
+    if isinstance(raw, bytearray):
+        raw.clear()
     if not isinstance(data, dict):
         raise BadRequest("body must be a JSON object")
     files, binary, zips = data.get("files") or {}, data.get("raw") or {}, data.get("zips") or {}
@@ -381,9 +420,9 @@ async def r_my_import(request):
     "raw": {path: base64} for files whose bytes matter (a UTF-16 text export), "zips": {path: base64}}."""
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).library_import()))
-    d = deck(request)
-    d._owner_only("library imports")  # before reading a large body
-    d.check_import_free()
+    if request.state.scope != "owner":
+        raise PermissionError("library imports is owner-only")
+    await _thread(lambda: deck(request).check_import_free())
     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if ctype == "application/json":
         raw = bytearray()
@@ -391,22 +430,24 @@ async def r_my_import(request):
             raw += chunk
             if len(raw) > IMPORT_FILES_MAX:
                 raise ValueError("Those files are too large to be a music library")
-        # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with the import.
-        return ok(await _thread(lambda: d.import_library(_json_export(bytes(raw)))), 201)
+        # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with zero extra copy.
+        return ok(await _thread(lambda: deck(request).import_library(_json_export(raw))), 201)
     tmp = config.data_dir() / "import-upload"
     tmp.mkdir(parents=True, exist_ok=True)
     path = tmp / f"{secrets.token_hex(8)}.zip"
     try:
+        import anyio
         size = 0
         with path.open("wb") as f:
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > IMPORT_MAX:
                     raise ValueError("That file is larger than 4 GB. In Google Takeout, leave out videos.")
-                f.write(chunk)
+                if chunk:
+                    await anyio.to_thread.run_sync(f.write, chunk)
         if not size:
             raise ValueError("Choose the zip file your music service sent you")
-        return ok(await _thread(lambda: d.import_library(exports.Export.from_path(path))), 201)
+        return ok(await _thread(lambda: deck(request).import_library(exports.Export.from_path(path))), 201)
     finally:
         path.unlink(missing_ok=True)  # everything needed is in the database once the import has started
 
@@ -484,6 +525,9 @@ async def r_backrooms(request):
         return ok(await _thread(lambda: backrooms.status(account)))
     if request.method == "DELETE":
         return ok(await _thread(lambda: backrooms.forget(account)))
+    # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
+    if account != OWNER:
+        raise PermissionError("only the owner account can link Backrooms on this server")
     data = await body(request)
     return ok(await _thread(lambda: backrooms.adopt(account, data)))
 
@@ -596,9 +640,9 @@ async def r_login(request):
         return JSONResponse({"error": "username and password are required"}, 400)
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
-    store = Store()
+    has_user = await _thread(lambda: Store().has_username(username))
     account = username.strip().lower()[:64]
-    names = _account_fails if store.has_username(username) else _unknown_fails
+    names = _account_fails if has_user else _unknown_fails
     with _login_lock:
         now = time.time()
         fails = _recent_fails(ip, now)
@@ -610,14 +654,59 @@ async def r_login(request):
         slot = now
         fails.append(slot)
         tries.append(slot)
-    name = await run_in_threadpool(store.check_login, username, password)  # scrypt: off the event loop
+    name = await _thread(lambda: Store().check_login(username, password))  # scrypt: off the event loop
     if not name:
         return JSONResponse({"error": "wrong username or password"}, 401)
     with _login_lock:
         for table, key in ((_login_fails, ip), (names, account)):
             with contextlib.suppress(ValueError):
                 table.get(key, []).remove(slot)
-    return ok({"token": store.new_session(name), "account": name, "username": username.strip().lower()})
+    token = await _thread(lambda: Store().new_session(name))
+    return ok({"token": token, "account": name, "username": username.strip().lower()})
+
+
+# QR pairing: a signed-in Mac app or web player shows a one-time code; a phone claims it for its own session on the
+# same account. The code is 12 characters from _CODE_ALPHABET (~60 bits), lives 5 minutes, works once, and only its
+# hash is stored. It signs in only to the account that made it, with the rights a password sign-in gives.
+PAIR_TTL = 300.0
+
+
+def _now() -> float:
+    return time.time()  # tests move the clock here
+
+
+def r_pair(request):
+    """A pairing code for the signed-in account. Agents can't make one: that would turn an agent into a person."""
+    if request.state.scope != "owner":
+        raise PermissionError("only a signed-in person can pair a phone")
+    code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
+    expires = _now() + PAIR_TTL
+    Store().new_pair_code(request.state.account, code, expires, _now())
+    return ok({"code": code, "expires_in": int(PAIR_TTL), "expires_at": expires})
+
+
+async def r_pair_claim(request):
+    """Pairing code -> a new session token for the account that made it, like /api/login. 401 for a wrong, used or
+    expired code; wrong codes count against the same per-address limit as wrong passwords (429)."""
+    data = await body(request)
+    given = _norm_code(data["code"][:64]) if isinstance(data.get("code"), str) else ""
+    if not given:
+        return JSONResponse({"error": "code is required"}, 400)
+    ip = client_ip(request)
+    with _login_lock:
+        fails = _recent_fails(ip, time.time())
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return JSONResponse({"error": "too many wrong codes; try again in a few minutes"}, 429)
+        slot = time.time()
+        fails.append(slot)
+    store = Store()
+    account = store.claim_pair_code(given, _now())
+    if not account:
+        return JSONResponse({"error": "this pairing code is wrong, used or expired. Show a new code on the device "
+                                      "that is signed in, and scan it again"}, 401)
+    with _login_lock, contextlib.suppress(ValueError):
+        _login_fails.get(ip, []).remove(slot)
+    return ok({"token": store.new_session(account), "account": account, "username": store.login_for(account)})
 
 
 def r_remote(request):
@@ -641,8 +730,9 @@ def _from_home_network(request: Request) -> bool:
     # they are not on the home network, whatever their address looks like.
     if request.headers.get("tailscale-funnel-request"):
         return False
+    host = _unwrap_ip(request.client.host if request.client else "")
     try:
-        ip = ipaddress.ip_address(request.client.host if request.client else "")
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
     return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _TAILNET)
@@ -712,27 +802,34 @@ async def r_setup(request):
     # the owner out. The code has ~60 random bits and a wrong one costs no scrypt, so guessing it online is hopeless.
     given = _norm_code(data["code"]) if isinstance(data.get("code"), str) else ""
 
-    def code_ok() -> bool:
-        try:
-            expected = _norm_code(_code_path().read_text())
-        except OSError:
-            expected = ""
-        return bool(expected and given and hmac.compare_digest(given.encode(), expected.encode()))
-
     def claim():
         if os.environ.get("TAPEDECK_SETUP") != "open":
             return "closed"
-        if not code_ok():  # checked first: a flood of wrong codes opens no database and never waits on the lock
+        path = _code_path()
+        try:
+            expected = _norm_code(path.read_text())
+            code_file_exists = True
+        except OSError:
+            expected = ""
+            code_file_exists = False
+        if not (expected and given and hmac.compare_digest(given.encode(), expected.encode())):
+            # Checked first: during active setup (code file present), a flood of wrong codes opens zero databases.
+            if code_file_exists:
+                return "bad code"
             return "bad code" if Store().login_for(OWNER) is None else "closed"
         store = Store()
         with _setup_lock:  # check and set together, so two first visitors can't both win
             if not _setup_needed(store):
                 return "closed"
-            if not code_ok():  # the first claim may have used it a moment ago
+            try:
+                recheck = _norm_code(path.read_text())
+            except OSError:
+                recheck = ""
+            if not (recheck and given and hmac.compare_digest(given.encode(), recheck.encode())):
                 return "bad code"
             store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
             with contextlib.suppress(OSError):  # one use only; a file that won't go is removed at the next start
-                _code_path().unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
         return store.new_session(OWNER)
 
     result = await run_in_threadpool(claim)  # scrypt: off the event loop
@@ -746,9 +843,7 @@ async def r_setup(request):
 
 def r_logout(request):
     """Ends the session the request was made with (env tokens can't be ended this way)."""
-    auth = request.headers.get("authorization", "")
-    given = auth[7:].strip() if auth.lower().startswith("bearer ") else request.query_params.get("t", "")
-    return ok({"ended": Store().end_session(given)})
+    return ok({"ended": Store().end_session(_extract_token(request.headers, request.query_params))})
 
 
 def r_health(request):
@@ -766,16 +861,16 @@ _listening_lock = threading.Lock()
 
 
 def _is_loopback(host: str) -> bool:
+    host = _unwrap_ip(host)
     try:
-        ip = ipaddress.ip_address(host)
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host == "localhost"
-    mapped = getattr(ip, "ipv4_mapped", None)  # ::ffff:127.0.0.1
-    return ip.is_loopback or bool(mapped and mapped.is_loopback)
 
 
 def note_listener(host: str, now: float) -> None:
-    if not host or _is_loopback(host):
+    host = _unwrap_ip(host)
+    if not host or host == "?" or _is_loopback(host):
         return
     with _listening_lock:
         _listening[host] = now
@@ -784,7 +879,7 @@ def note_listener(host: str, now: float) -> None:
 
 
 def _note(request) -> None:
-    note_listener(request.client.host if request.client else "", time.time())
+    note_listener(client_ip(request) if request.client else "", time.time())
 
 
 def r_listeners(request):
@@ -797,20 +892,63 @@ def r_listeners(request):
 
 
 # ---- media proxies ---------------------------------------------------------------------------
+_CONTENT_RANGE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)\Z", re.IGNORECASE)
+
+
+def _header(hdrs, name: str) -> str | None:
+    if name in hdrs:
+        return hdrs[name]
+    low = name.lower()
+    for k, v in hdrs.items():
+        if str(k).lower() == low:
+            return v
+    return None
+
+
+def _is_full_range(content_range: str | None) -> bool:
+    if not content_range:
+        return False
+    m = _CONTENT_RANGE.match(content_range.strip())
+    if not m:
+        return False
+    start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return start == 0 and total > 0 and end == total - 1
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """Guarantees `on_close()` runs synchronously when the ASGI response ends or disconnects (even on Uvicorn
+    ASGI 2.3 pre-first-chunk disconnects where Starlette cancels without entering the body iterator)."""
+
+    def __init__(self, content, on_close, **kwargs):
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 def r_stream(request):
     vid = request.path_params["id"]
     _note(request)
     kind, src = deck(request).stream_source(vid)
     if kind == "file":
-        r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
-                         stat_result=os.stat(src))  # stat now, so the headers below exist to be removed
-        for h in ("last-modified", "etag"):  # the file's mtime is its download time; nothing needs it
-            if h in r.headers:
-                del r.headers[h]
-        return r
+        try:
+            st = os.stat(src)
+        except FileNotFoundError:
+            kind, src = "url", service.resolve_stream(vid)
+        else:
+            r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
+                             stat_result=st)  # stat now, so the headers below exist to be removed
+            for h in ("last-modified", "etag"):  # the file's mtime is its download time; nothing needs it
+                if h in r.headers:
+                    del r.headers[h]
+            return r
     # YouTube throttles a request with no Range header to playback speed (2.7 MB in 300 s, measured on a home server)
     # but serves `bytes=0-` at full speed (4.2 MB in 4 s). So always ask for a range; a whole-file request from
-    # the client still gets a plain 200 back.
+    # the client still gets a plain 200 back when upstream returns the complete range.
     whole = not request.headers.get("range")
     # identity: requests would otherwise offer gzip, and a compressed answer's byte ranges and lengths aren't the audio's.
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-", "Accept-Encoding": "identity"}
@@ -821,7 +959,19 @@ def r_stream(request):
             up.close()
             src = service.resolve_stream(vid, fresh=True)
             continue
+        if whole and up.status_code == 206 and not _is_full_range(_header(up.headers, "Content-Range")) and attempt == 0:
+            # YouTube returned a truncated partial window (e.g. first ~1 MB): retry once with a fresh resolve.
+            up.close()
+            src = service.resolve_stream(vid, fresh=True)
+            continue
         break
+    if up.status_code == 416:
+        cr = _header(up.headers, "Content-Range")
+        up.close()
+        out_416 = {"Accept-Ranges": "bytes"}
+        if cr:
+            out_416["Content-Range"] = cr
+        return Response(status_code=416, headers=out_416)
     if up.status_code >= 400:
         up.close()
         service.note_stream(False, f"audio fetch answered {up.status_code}")
@@ -829,24 +979,44 @@ def r_stream(request):
     service.note_stream(True)
     # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
     # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
-    encoded = up.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity")
+    encoded = (_header(up.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity")
     if encoded and not whole:
         up.close()
         return ok({"error": "YouTube sent compressed audio for a part of the song; try again"}, 502)
-    out = {} if encoded else {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
+    out = {}
+    if not encoded:
+        for k in ("Content-Length", "Content-Range"):
+            v = _header(up.headers, k)
+            if v is not None:
+                out[k] = v
     out["Accept-Ranges"] = "none" if encoded else "bytes"
     status = up.status_code
-    if whole and status == 206:  # the client asked for the whole file: answer as such
+    if whole and status == 206 and (encoded or _is_full_range(out.get("Content-Range"))):  # full file covered: answer as 200
         out.pop("Content-Range", None)
         status = 200
+    if request.method == "HEAD":
+        up.close()
+        return Response(status_code=status, headers=out, media_type="audio/mp4")
+
+    close_lock = threading.Lock()
+    closed = False
+
+    def close_up() -> None:
+        nonlocal closed
+        with close_lock:
+            if closed:
+                return
+            closed = True
+        with contextlib.suppress(Exception):
+            up.close()
 
     def chunks():
         try:
             yield from _stream_chunks(up, decode=encoded)
         finally:
-            up.close()
+            close_up()
 
-    return StreamingResponse(chunks(), status_code=status, media_type="audio/mp4", headers=out)
+    return _ClosingStreamingResponse(chunks(), close_up, status_code=status, media_type="audio/mp4", headers=out)
 
 
 def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
@@ -886,39 +1056,51 @@ def _cover_disk_read(u: str) -> tuple[bytes, str, str] | None:
         ctype = "image/png"
     else:
         return None
+    with contextlib.suppress(OSError):
+        if time.time() - p.stat().st_mtime > 3600:
+            os.utime(p, None)
     etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
     return raw, ctype, etag
 
 
 def _cover_disk_write(u: str, data: bytes) -> None:
+    p = _cover_disk_path(u)
+    tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
     try:
-        p = _cover_disk_path(u)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.replace(p)
     except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         return
     global _cover_disk_writes
-    _cover_disk_writes += 1
-    if _cover_disk_writes % 50 == 0:
+    with _covers_lock:
+        _cover_disk_writes += 1
+        should_prune = (_cover_disk_writes % 50 == 0)
+    if should_prune:
         _cover_disk_prune(p.parent)
 
 
 COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
 _cover_disk_writes = 0
+_COVER_TMP_STALE_SECS = 300
 
 
 def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
-    """Keep the newest `keep` covers; the oldest go first. Returns how many were removed."""
+    """Keep the newest `keep` covers; the oldest go first. Also removes stale `.tmp` files (>5 min). Returns how many covers were removed."""
     try:
         entries = list(d.iterdir())
     except OSError:
         return 0
+    now = time.time()
     stamped = []
     for f in entries:
         if f.suffix == ".tmp":
-            continue  # another worker is still writing it
+            with contextlib.suppress(OSError):
+                if now - f.stat().st_mtime > _COVER_TMP_STALE_SECS:
+                    f.unlink(missing_ok=True)
+            continue  # another worker may still be writing fresh .tmp files
         with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
             stamped.append((f.stat().st_mtime, f))
     files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
@@ -1010,11 +1192,18 @@ def r_cover(request):
     return Response(data, media_type=ctype, headers=headers)
 
 
-def warm_covers(feed: dict, size: int = CARD_PX) -> int:
-    """Fetch a feed's card covers into the cache before a browser asks. A browser opens at most 6 connections to
-    the server, and a first Discover asks for ~70 covers; while those are fetched upstream the song you tap waits
-    behind them (measured 2026-12-08, fresh server: first sound 2.7-3.9 s, 0.87 s with covers blocked).
-    Returns how many were fetched now."""
+_cover_pool: ThreadPoolExecutor | None = None
+
+
+def _get_cover_pool() -> ThreadPoolExecutor:
+    global _cover_pool
+    with _covers_lock:
+        if _cover_pool is None:
+            _cover_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tapedeck-covers")
+        return _cover_pool
+
+
+def _claim_uncached_covers(feed: dict, size: int) -> list[str]:
     urls = []
     for s in feed.get("shelves") or []:
         for t in s.get("items") or []:
@@ -1027,33 +1216,49 @@ def warm_covers(feed: dict, size: int = CARD_PX) -> int:
                         continue  # cached, being fetched, or failed lately (asked again after COVER_RETRY)
                     _warming.add(u)
                 urls.append(u)
+    return urls
 
-    def one(u):
-        try:
-            ok_ = not isinstance(_cover(u), str)
-        except requests.RequestException:
-            ok_ = False
-        try:
-            with _covers_lock:
-                if ok_:
-                    _cover_failed.pop(u, None)
-                else:
-                    _cover_failed[u] = time.monotonic()
-                    if len(_cover_failed) > 2000:  # bounded: forget the oldest half
-                        for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
-                            _cover_failed.pop(k, None)
-            return ok_
-        finally:
-            with _covers_lock:
-                _warming.discard(u)
+
+def _warm_one_cover(u: str) -> bool:
+    try:
+        ok_ = not isinstance(_cover(u), str)
+    except requests.RequestException:
+        ok_ = False
+    try:
+        with _covers_lock:
+            if ok_:
+                _cover_failed.pop(u, None)
+            else:
+                _cover_failed[u] = time.monotonic()
+                if len(_cover_failed) > 2000:  # bounded: forget the oldest half
+                    for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
+                        _cover_failed.pop(k, None)
+        return ok_
+    finally:
+        with _covers_lock:
+            _warming.discard(u)
+
+
+def warm_covers(feed: dict, size: int = CARD_PX) -> int:
+    """Fetch a feed's card covers into the cache before a browser asks. A browser opens at most 6 connections to
+    the server, and a first Discover asks for ~70 covers; while those are fetched upstream the song you tap waits
+    behind them (measured 2026-12-08, fresh server: first sound 2.7-3.9 s, 0.87 s with covers blocked).
+    Returns how many were fetched now."""
+    urls = _claim_uncached_covers(feed, size)
     if not urls:
         return 0
-    with ThreadPoolExecutor(4, thread_name_prefix="tapedeck-covers") as pool:
-        return sum(pool.map(one, urls))
+    pool = _get_cover_pool()
+    futs = [pool.submit(_warm_one_cover, u) for u in urls]
+    return sum(f.result() for f in futs)
 
 
 def _warm_later(feed: dict) -> None:
-    threading.Thread(target=lambda: _quiet(lambda: warm_covers(feed)), name="tapedeck-covers", daemon=True).start()
+    urls = _claim_uncached_covers(feed, CARD_PX)
+    if not urls:
+        return
+    pool = _get_cover_pool()
+    for u in urls:
+        pool.submit(_quiet, lambda u=u: _warm_one_cover(u))
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -1086,30 +1291,112 @@ def _internal(request, exc):
     return JSONResponse({"error": "internal error"}, 500)
 
 
-def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth:
-    from .agent import build_mcp
+class _LazyMCP:
+    """Mounts `agent.build_mcp()` lazily on the first `/mcp` request so normal server boot never imports MCP/pydantic.
 
+    When attached to the outer ASGI lifespan's task group, the MCP sub-app's lifespan is entered and exited in one
+    dedicated task inside that group so AnyIO cancel scopes always exit in the same task that entered them."""
+
+    def __init__(self):
+        self._mcp_app = None
+        self._tg = None
+        self._shutdown = None
+        self._lock = None
+
+    def attach(self, tg, shutdown, lock) -> None:
+        self._tg = tg
+        self._shutdown = shutdown
+        self._lock = lock
+
+    def detach(self) -> None:
+        self._mcp_app = None
+        self._tg = None
+        self._shutdown = None
+        self._lock = None
+
+    async def _run_lifespan(self, mcp_app, shutdown, ready, err_box) -> None:
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                ready.set()
+                await shutdown.wait()
+        except Exception as exc:  # noqa: BLE001 — isolate MCP startup failure from root ASGI lifespan
+            err_box.append(exc)
+            ready.set()
+        except BaseException as exc:
+            err_box.append(exc)
+            ready.set()
+            raise
+
+    @staticmethod
+    def _build_app():
+        from .agent import build_mcp
+        return build_mcp().streamable_http_app(
+            streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
+        )
+
+    async def __call__(self, scope, receive, send) -> None:
+        app = self._mcp_app
+        if app is not None:
+            await app(scope, receive, send)
+            return
+        import anyio
+        tg, shutdown, lock = self._tg, self._shutdown, self._lock
+        if tg is None or shutdown is None or lock is None:
+            # Invoked without lifespan (e.g. direct ASGI transport): enter stateless lifespan for this call.
+            mcp_app = await anyio.to_thread.run_sync(self._build_app)
+            async with mcp_app.router.lifespan_context(mcp_app):
+                await mcp_app(scope, receive, send)
+            return
+        async with lock:
+            app = self._mcp_app
+            if app is None:
+                mcp_app = await anyio.to_thread.run_sync(self._build_app)
+                if self._tg is not tg or shutdown.is_set():
+                    async with mcp_app.router.lifespan_context(mcp_app):
+                        await mcp_app(scope, receive, send)
+                    return
+                ready = anyio.Event()
+                err_box: list[BaseException] = []
+                tg.start_soon(self._run_lifespan, mcp_app, shutdown, ready, err_box)
+                await ready.wait()
+                if err_box:
+                    raise err_box[0]
+                self._mcp_app = mcp_app
+                app = mcp_app
+        await app(scope, receive, send)
+
+
+def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth:
     toks = toks or tokens()
-    mcp_app = build_mcp().streamable_http_app(streamable_http_path="/mcp", host="0.0.0.0",
-                                              stateless_http=True, json_response=True)
+    lazy_mcp = _LazyMCP()
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports()  # a library import the last run left half done carries on
+        Store().prune_xmatch()
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
+        backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
         backrooms.start_keepalive(stop)  # a phone's page can sleep while its song plays on
+        mcp_shutdown = anyio.Event()
         try:
-            async with mcp_app.router.lifespan_context(mcp_app):
-                yield
+            async with anyio.create_task_group() as tg:
+                lazy_mcp.attach(tg, mcp_shutdown, anyio.Lock())
+                try:
+                    yield
+                finally:
+                    mcp_shutdown.set()
         finally:
+            lazy_mcp.detach()
             stop.set()
+            close_all_thread_conns()
 
     get = ["GET"]
     routes = [
@@ -1118,6 +1405,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/setup", r_setup_needed, methods=get),
         Route("/api/setup", r_setup, methods=["POST"]),
         Route("/api/logout", r_logout, methods=["POST"]),
+        Route("/api/pair", r_pair, methods=["POST"]),
+        Route("/api/pair/claim", r_pair_claim, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
         Route("/api/status", r_status, methods=get),
         Route("/api/listeners", r_listeners, methods=get),
@@ -1162,7 +1451,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/jobs/{id:int}/undo", r_undo, methods=["POST"]),
         Route("/api/stream/{id}", r_stream, methods=get),
         Route("/api/cover", r_cover, methods=get),
-        *mcp_app.routes,
+        Route("/mcp", lazy_mcp),
     ]
     app = Starlette(routes=routes, lifespan=lifespan,
                     middleware=[Middleware(_YtDlpErrorMiddleware)],
@@ -1186,4 +1475,8 @@ def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning", timeout_keep_alive=65)
+    # SIGTERM (systemd, launchd) waits at most this long for open streams; without it a playing song kept the
+    # server up until the service manager killed it. Keep-alive outlasts a paused song so the next request reuses
+    # the connection.
+    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning",
+                timeout_keep_alive=65, timeout_graceful_shutdown=5)

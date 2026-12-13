@@ -12,8 +12,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <!-- yt-dlp needs node (YouTube's JS challenge); launchd's default PATH doesn't include /usr/local/bin -->
-    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- yt-dlp prefers deno (~/.deno/bin) and falls back to node; launchd's default PATH omits both -->
+    <key>PATH</key><string>/Users/user/.deno/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

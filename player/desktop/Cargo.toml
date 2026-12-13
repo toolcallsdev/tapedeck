@@ -29,6 +29,10 @@ tar = "0.4"
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
+[dev-dependencies]
+# Tests run the app's Tasks for real (`task::into_stream`): iced re-exports Task but not that.
+iced_runtime = "0.14"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -43,14 +47,7 @@ features = ["windows-native"]
 version = "3"
 features = ["sync-secret-service", "crypto-rust"]
 
-# The app menu: the macOS menu bar, the window's menu on Windows. muda needs a GTK window on Linux, and iced's
-# window is not one, so Linux has no menu (the same actions are command-line flags there).
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-muda = { version = "0.22", default-features = false }
-
-# The window handle muda attaches the Windows menu to (the version iced 0.14 uses).
 [target.'cfg(target_os = "windows")'.dependencies]
-raw-window-handle = "0.6"
 # Win32 calls the app makes at start (who listens on the server's port, the tapedeck:// handler) instead of starting
 # powershell and reg.exe; the version already in Cargo.lock through other crates.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"] }
@@ -59,8 +56,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
-# Dev-harness quiet mode: run as a background accessory (same objc2 versions winit 0.30 uses).
+# Dev-harness quiet mode, native macOS menu bar, and Now Playing.
 [target.'cfg(target_os = "macos")'.dependencies]
+# The native app menu bar on macOS (Windows uses an in-app top-bar menu button; Linux uses CLI flags).
+muda = { version = "0.22", default-features = false }
 # NSView / NSWindow: the onboarding's hidden titlebar (content under the traffic lights), switched at run time.
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }

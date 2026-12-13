@@ -29,18 +29,28 @@ function Check([bool]$ok, [string]$what) {
 }
 
 # Runs the installed app with TAPEDECK_PERF until it captures its window (TAPEDECK_SHOT quits after the capture).
+# A crash, a hang, no capture or no first-frame line fails the check. TAPEDECK_PERF runs the app quietly, which
+# skips deeplink::start (the single-instance check and the tapedeck:// registration), so these times leave that
+# out; the url_registration_timing test times the registration.
 function Time-Launch([string]$name) {
   $err = Join-Path $Out "$name.stderr.txt"
+  $shot = Join-Path $Out "$name.png"
   $env:TAPEDECK_PERF = '1'
-  $env:TAPEDECK_SHOT = Join-Path $Out "$name.png"
+  $env:TAPEDECK_SHOT = $shot
   $env:TAPEDECK_SHOT_AFTER = '4'
   try {
     $p = Start-Process -FilePath $exe -WorkingDirectory $app -PassThru -RedirectStandardError $err -RedirectStandardOutput (Join-Path $Out "$name.stdout.txt")
-    if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Host "$name launch did not quit within 120 s" }
+    $null = $p.Handle # keeps the exit code readable after the process ends
+    $quit = $p.WaitForExit(120000)
+    if (-not $quit) { $p.Kill() }
   } finally {
     Remove-Item Env:TAPEDECK_PERF, Env:TAPEDECK_SHOT, Env:TAPEDECK_SHOT_AFTER -ErrorAction SilentlyContinue
   }
   Get-Content $err -ErrorAction SilentlyContinue | Where-Object { $_ -match '^(perf|setup):' } | ForEach-Object { Write-Host "$name launch: $_" }
+  Check $quit "$name launch quit after its capture (120 s limit)"
+  Check ($p.ExitCode -eq 0) "$name launch exited with $($p.ExitCode)"
+  Check (Test-Path $shot) "$name launch captured its window"
+  Check ((Get-Content $err -Raw -ErrorAction SilentlyContinue) -match 'perf: first frame') "$name launch printed its first-frame time"
 }
 
 # Removes the app's support folder (runtime, task file), first stopping a Python the app started from it.

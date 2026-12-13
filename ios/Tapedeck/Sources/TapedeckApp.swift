@@ -10,7 +10,11 @@ struct TapedeckApp: App {
         WindowGroup {
             Group {
                 if session.signedIn {
+                    #if DEBUG
+                    if NowPlayingPage.openedByLaunchArgument { NowPlayingPage() } else { RootView() }
+                    #else
                     RootView()
+                    #endif
                 } else {
                     LoginView()
                 }

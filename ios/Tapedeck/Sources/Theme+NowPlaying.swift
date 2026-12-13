@@ -1,0 +1,44 @@
+import SwiftUI
+
+/// The tokens of the Mac app's 390 px player that `Theme.swift` doesn't carry yet, copied from
+/// `player/ui/src/theme.rs` with the same names.
+extension Th {
+    // MARK: type
+    static let npTitle390 = TypeStyle(size: 22, line: 26, cut: .semibold)
+    static let lyric390 = TypeStyle(size: 20, line: 25, cut: .semibold)
+    static let npSub390 = TypeStyle(size: 15, line: 21, cut: .regular)
+
+    // MARK: the seek rail
+    static let seekH: CGFloat = 4
+    /// Hit height of the seek rail on the Mac (the rail is centred in it). The page lays the rail out at this height.
+    static let seekHit: CGFloat = 12
+
+    // MARK: sizes
+    static let npHeader390: CGFloat = 56
+    static let touchNp: CGFloat = 44, touchTransport: CGFloat = 56, play390: CGFloat = 68
+    static let iconCapsule390: CGFloat = 22, iconNp390: CGFloat = 24, iconTransport390: CGFloat = 30, iconPlay390: CGFloat = 28
+    static let rCapsule390: CGFloat = 18, rNpCover390: CGFloat = 18
+    static let segmentPadY: CGFloat = 5, rSegment: CGFloat = 7
+
+    /// Cover top margin, meta top margin, seek top margin, the bottom panel's top margin, how far the panel reaches
+    /// past the side inset, and its padding.
+    static let npCoverTop390: CGFloat = 6, npMetaTop390: CGFloat = 24, npSeekTop390: CGFloat = 18
+    static let npPanelTop390: CGFloat = 22, npPanelOut390: CGFloat = 12
+    static let npPanelPadTop390: CGFloat = 16, npPanelPadX390: CGFloat = 20
+    /// Side inset, lyric lines shown in the bottom panel, their gap.
+    static let npInset390: CGFloat = 24
+    static let npLyricLines390 = 3
+    static let npLyricGap390: CGFloat = 10
+
+    /// The 342 px cover's shadow (`SHADOW_NP_COVER_390`): offset down, CSS blur, black at this opacity.
+    static let shadowNpCover390 = (y: CGFloat(28), blur: CGFloat(60), opacity: 0.50)
+
+    // MARK: motion, in seconds
+    static let motionTrackIn = 0.12
+    static let motionTint = 0.2
+    static let motionLyric = 0.18
+
+    /// iPhone only: the least height the bottom panel keeps inside the safe area. The cover gives way before the
+    /// panel does, so a short phone still shows the switch and the first lyric lines.
+    static let npPanelMin390: CGFloat = 140
+}

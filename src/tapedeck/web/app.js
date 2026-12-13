@@ -146,9 +146,21 @@ function toast(msg, isError = false, action = null) {
 // ---------- auth ----------
 function signOut() {
   handoff.detach();
-  if (TOKEN) fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } }).catch(() => {});
+  const tok = TOKEN;
+  if (tok) {
+    // Clear Backrooms "Listening to…" while the token is still valid, then end the session on the server.
+    fetch("/api/backrooms/now", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ now: null }),
+    }).catch(() => {}).finally(() => {
+      fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
+    });
+  }
   closeFs();
   closeQueue();
+  closeMenu();
+  endSleep();
   if (PHONE()) pCloseAll();
   localStorage.removeItem("tapedeck.token");
   localStorage.removeItem("tapedeck.swr.feed");
@@ -157,6 +169,14 @@ function signOut() {
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   P.resumeAt = null;  // nothing of this session's playback comes back after sign-out
+  // The music stops too: the next person at this browser must not hear (or be able to resume) this account's queue.
+  P.playWhenFetched = false;
+  P.queue = [];
+  P.i = -1;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  renderNow();
   $("#app").hidden = true;
   $("#login").hidden = false;
   checkSetup();
@@ -214,6 +234,7 @@ function event(track, kind) {
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
 function reportNow() {
+  if (!TOKEN) return;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {
@@ -368,6 +389,7 @@ function removeFromQueue(k) {
 }
 function load(i, autoplay = true) {
   if (i < 0 || i >= P.queue.length) return;
+  P.playWhenFetched = false;
   // A new load replaces any pending resume of the song that stopped when the server went away.
   P.resumeAt = null;
   if (P.seekOnLoad) { audio.removeEventListener("loadedmetadata", P.seekOnLoad); P.seekOnLoad = null; }
@@ -447,6 +469,7 @@ function next() {
 }
 function prev() {
   handoff.detach();
+  P.playWhenFetched = false;
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
   leaveCurrent();
   load(P.i === 0 && REPEAT === "all" ? P.queue.length - 1 : Math.max(0, P.i - 1));  // looping: before the first is the last
@@ -562,7 +585,8 @@ for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
-const togglePlay = () => { handoff.detach(); if (!audio.paused) return audio.pause(); if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
+// Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
+const togglePlay = () => { handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -609,13 +633,21 @@ if ("mediaSession" in navigator) {
   set("pause", () => { if (!audio.paused) togglePlay(); });
   set("seekto", (d) => { handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { handoff.detach(); audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
-document.addEventListener("keydown", (e) => {
-  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.code === "Space") { e.preventDefault(); $("#toggle").click(); }
+// Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
+// A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
+function shortcutKey(e) {
+  const el = document.activeElement;
+  if (/INPUT|SELECT|TEXTAREA/.test(el.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === "Space") {
+    if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && el.matches(":focus-visible")) return;
+    e.preventDefault();
+    $("#toggle").click();
+  }
   else if (e.key === "/" && slashToSearch()) e.preventDefault();
-});
+}
+document.addEventListener("keydown", shortcutKey);
 // "/" opens Search with its field focused; already on Search (no hashchange to re-render), it only focuses the field.
 // Signed out there is no Search to open.
 function slashToSearch() {
@@ -645,8 +677,20 @@ function renderQueue() {
   if (PHONE()) pRenderQueue();
   if (queuePanel.hidden) return;
   $("#queue-count").textContent = P.queue.length ? `${P.queue.length - P.i - 1 < 0 ? 0 : P.queue.length - P.i - 1} up next` : "";
-  if (!P.queue.length) { queueList.replaceChildren(h("li", { class: "q-empty muted", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." })); return; }
+  // The redraw replaces the button that was pressed (Remove, Play next): focus moves to the same button on the
+  // row now in its place (or the row above), so the keyboard never drops back to the top of the page.
+  const was = queueList.contains(document.activeElement) ? document.activeElement : null;
+  const at = was ? [...queueList.children].indexOf(was.closest("li")) : -1;
+  if (!P.queue.length) {
+    queueList.replaceChildren(h("li", { class: "q-empty muted", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." }));
+    if (was) $("#queue-close").focus();
+    return;
+  }
   queueList.replaceChildren(...P.queue.map((t, k) => queueRow(t, k)));
+  if (at < 0) return;
+  const row = queueList.children[Math.min(at, queueList.children.length - 1)];
+  const same = [...row.querySelectorAll("button")].find((b) => b.title === was.title && !b.disabled);
+  (same || row.querySelector("button")).focus();
 }
 function queueRow(t, k) {
   const grip = h("button", { class: "icon q-grip", title: "Drag to reorder (or Up and Down arrow keys)", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));
@@ -731,12 +775,19 @@ function closeFs() {
 $("#expand").addEventListener("click", openFs);
 $("#np-open").addEventListener("click", openFs);
 $("#fs-close").addEventListener("click", closeFs);
-document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
+// Escape closes the top layer only: an open menu, then the queue (also when it is open over the full-screen
+// player), then the full-screen player. Focus goes back to the button that opened the queue.
+function onEscape() {
+  if (!$("#menu").hidden) return closeMenu();
   if (PHONE() && pEscape()) return;
-  if (fsOpen()) closeFs();  // the full-screen player owns Escape while it is open
-  else closeQueue();
-});
+  if (!queuePanel.hidden) {
+    closeQueue();
+    $(fsOpen() ? "#fs-queue" : "#queue-btn").focus();
+    return;
+  }
+  if (fsOpen()) closeFs();
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") onEscape(); });
 
 function toggleLike(t) {
   if (!t) return;
@@ -862,7 +913,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; audio.pause(); endSleep(); }
+function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; audio.pause(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -894,15 +945,16 @@ function openSleepMenu(anchor) {
 // A click on something that is no longer on the page (a menu item that swapped the menu for another, like
 // "Sleep timer") is not a click outside the menu.
 document.addEventListener("click", (e) => { if (e.target.isConnected && !e.target.closest("#menu") && !e.target.closest("[data-menu]")) closeMenu(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
 async function startRadio(t) {
   handoff.detach();
+  const asked = TOKEN;
   try {
     const tracks = await api(`/api/radio/${t.video_id}`);
+    if (!TOKEN || TOKEN !== asked) return;
     playList(tracks, 0);
     toast(`Radio from ${t.title}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
 }
 
 // ---------- building blocks ----------
@@ -947,12 +999,14 @@ const COLD_START = "Genius learns from what you play. Until it knows you, Discov
 // An empty page says what goes there and offers one button that fills it.
 async function playMix() {
   handoff.detach();
+  const asked = TOKEN;
   try {
     const feed = await api("/api/feed");
+    if (!TOKEN || TOKEN !== asked) return;
     const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
     if (!s) { toast("Nothing to play yet. Try Search.", true); return; }
     playList(s.items.filter((t) => t.video_id), 0, s.title);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
 }
 const FILL = {
   mix: ["play", "Play a mix", playMix],
@@ -1041,9 +1095,11 @@ function vSearch() {
 }
 
 async function vDetail(kind, id) {
+  const live = fresh();
   view.replaceChildren(...loadingShelves());
   try {
     const d = await api(`/api/${kind}/${encodeURIComponent(id)}`);
+    if (!live()) return;
     const tracks = d.tracks || d.songs || [];
     const title = d.title || d.name;
     const actions = h("div", { class: "actions" },
@@ -1067,26 +1123,30 @@ async function vDetail(kind, id) {
     }
     view.replaceChildren(...parts.filter(Boolean));
     markPlaying();
-  } catch (err) { view.replaceChildren(failed(err, () => vDetail(kind, id))); }
+  } catch (err) { if (live()) view.replaceChildren(failed(err, () => vDetail(kind, id))); }
 }
 
 async function vLibrary() {
+  const live = fresh();
   view.replaceChildren(page("Library"), h("p", { class: "muted", text: "Loading…" }));
   try {
     const rows = await api("/api/library?limit=500");
+    if (!live()) return;
     const tracks = rows.map((r) => ({ ...r, owned: true, duration: null }));
     view.replaceChildren(page("Library", h("span", { class: "muted", text: `${rows.length} downloaded by tapedeck` }),
       h("a", { class: "btn", href: "#/import" }, icon("arrow-circle-down"), "Bring your library")),
       rows.length ? trackTable(tracks) : emptyFill("music-notes", "Songs you download show up here. Paste a Spotify or YouTube Music playlist link to bring a whole list.", "link"));
     markPlaying();
-  } catch (err) { view.replaceChildren(page("Library"), failed(err, vLibrary)); }
+  } catch (err) { if (live()) view.replaceChildren(page("Library"), failed(err, vLibrary)); }
 }
 
 let activityTimer = null;
 async function vActivity() {
+  const live = fresh();
   clearTimeout(activityTimer);
   try {
     const jobs = await api("/api/jobs?limit=50");
+    if (!live()) return;
     const table = jobs.length ? h("table", { class: "table" },
       h("thead", {}, h("tr", {}, ["#", "Download", "Started by", "Progress", "Status", "When", ""].map((c) => h("th", { text: c })))),
       h("tbody", {}, jobs.map((j) => h("tr", {},
@@ -1097,9 +1157,9 @@ async function vActivity() {
         h("td", { class: "muted", text: (j.created || "").slice(0, 16).replace("T", " ") }),
         h("td", {}, j.done && j.status !== "undone" ? h("button", { class: "btn danger", onclick: () => undo(j) }, icon("arrow-counter-clockwise"), "Undo") : null)))))
       : emptyFill("list-checks", "Downloads you or an agent start show up here.", "search");
-    if (location.hash.startsWith("#/activity")) view.replaceChildren(page("Activity", h("button", { class: "btn", onclick: vActivity }, icon("arrow-clockwise"), "Refresh")), table);
-    if (jobs.some((j) => j.status === "queued" || j.status === "running")) activityTimer = setTimeout(() => location.hash.startsWith("#/activity") && vActivity(), 3000);
-  } catch (err) { view.replaceChildren(page("Activity"), failed(err, vActivity)); }
+    view.replaceChildren(page("Activity", h("button", { class: "btn", onclick: vActivity }, icon("arrow-clockwise"), "Refresh")), table);
+    if (jobs.some((j) => j.status === "queued" || j.status === "running")) activityTimer = setTimeout(() => live() && vActivity(), 3000);
+  } catch (err) { if (live()) view.replaceChildren(page("Activity"), failed(err, vActivity)); }
 }
 async function undo(j) {
   if (!confirm(`Delete the ${j.done} file(s) download #${j.id} added to your library?`)) return;
@@ -1125,6 +1185,7 @@ async function pollBusy(force = false) {
 }
 
 async function vPrivacy() {
+  const live = fresh();
   const kind = h("select", { "aria-label": "Kind" }, ["artist", "song", "album"].map((k) => h("option", { value: k, text: k[0].toUpperCase() + k.slice(1) })));
   const key = h("input", { type: "text", placeholder: "Artist name, or a song/album id", style: "min-width:260px" });
   const add = h("form", { class: "form-row", onsubmit: async (e) => {
@@ -1156,18 +1217,21 @@ async function vPrivacy() {
   }
   try {
     const rules = await api("/api/private");
+    if (!live()) return;
     const list = rules.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, ["Kind", "Hidden", "Since", ""].map((c) => h("th", { text: c })))),
       h("tbody", {}, rules.map((r) => h("tr", {}, h("td", { text: r.kind }), h("td", { text: r.label || r.key }),
         h("td", { class: "muted", text: new Date(r.created * 1000).toLocaleDateString() }),
         h("td", {}, h("button", { class: "btn", onclick: async () => { await api(`/api/private/${r.id}`, { method: "DELETE" }); toast(`Agents can see ${r.label || r.key} again`); vPrivacy(); } }, icon("trash"), "Unhide"))))))
       : empty("shield-check", "Nothing hidden. Agents see your listening, minus file paths and play times.");
     view.replaceChildren(page("Privacy"), perms, explain, list);
-  } catch (err) { view.replaceChildren(page("Privacy"), failed(err, vPrivacy)); }
+  } catch (err) { if (live()) view.replaceChildren(page("Privacy"), failed(err, vPrivacy)); }
 }
 
 async function vSystem() {
+  const live = fresh();
   try {
     const s = await api("/api/status");
+    if (!live()) return;
     const rows = [["tapedeck", s.version], ["yt-dlp", s.yt_dlp], ["Downloads", s.downloads], ["Queue", s.queue], ["Navidrome rescans", s.navidrome ? "on" : "off"],
       ["YouTube audio", s.youtube.youtube == null ? "not checked yet" : `${s.youtube.youtube ? "reachable" : "BLOCKED"} (${s.youtube.detail})`],
       ["Listening events", s.events], ["Privacy rules", s.private_rules], ["Feed age", s.feed_age == null ? "not built yet" : `${Math.round(s.feed_age / 60)} min`], ["Library folder", s.library]];
@@ -1189,7 +1253,7 @@ async function vSystem() {
       h("div", { class: "panel" }, h("h2", {}, icon("robot"), " Connect an agent"),
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Print the token on the server with the command below; never give an agent the owner token." }),
         h("pre", { class: "mono", text: `tapedeck token --show agent\n\nclaude mcp add --transport http tapedeck ${mcp} \\\n  --header "Authorization: Bearer <agent token>"` })));
-  } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
+  } catch (err) { if (live()) view.replaceChildren(page("System"), failed(err, vSystem)); }
 }
 
 // ---------- Listen anywhere (help) ----------
@@ -2409,6 +2473,7 @@ function recapPeriods(now = new Date()) {
 }
 let recapPeriod = "";
 async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
+  const live = fresh();
   recapPeriod = period;
   const show = (...kids) => view.replaceChildren(h("div", { class: "recap" }, ...kids));
   const chips = h("div", { class: "recap-chips" }, recapPeriods().map(([label, p]) =>
@@ -2416,7 +2481,7 @@ async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
   show(page("Recap"), chips, ...loadingShelves());
   try {
     const r = await api(`/api/recap?period=${period}&tz=${new Date().getTimezoneOffset()}`);
-    if (!location.hash.startsWith("#/recap") || recapPeriod !== period) return;
+    if (!live() || !location.hash.startsWith("#/recap") || recapPeriod !== period) return;
     if (!r.plays) return show(page("Recap"), chips, empty("calendar-blank", `No listening in ${r.label} yet.`));
     const stat = (n, label) => h("div", { class: "recap-stat" }, h("b", { text: n.toLocaleString() }), h("span", { class: "muted", text: label }));
     const tracks = r.top_songs.map((t) => ({ ...t, artists: t.artist ? t.artist.split(", ") : [] }));
@@ -2437,7 +2502,7 @@ async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
         h("section", {}, h("h3", { text: "Top songs" }), h("ol", { class: "recap-list" }, tracks.map(songRow))),
         h("section", {}, h("h3", { text: "Top artists" }), h("ol", { class: "recap-list" }, r.top_artists.map(artistRow)),
           busy ? h("p", { class: "muted recap-busy", text: `Busiest day: ${busy}, ${plural(r.busiest_day.plays, "play")}.` }) : null)));
-  } catch (err) { show(page("Recap"), chips, failed(err, () => vRecap(period))); }
+  } catch (err) { if (live()) show(page("Recap"), chips, failed(err, () => vRecap(period))); }
 }
 // A 1080 x 1350 picture (the size Instagram and Messages show whole): covers come through /api/cover, same origin,
 // so the canvas stays readable and can be saved.

@@ -193,6 +193,8 @@ pub enum Msg {
     MenuEvent(muda::MenuId),
     /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
     SleepChanged,
+    /// Answer from the non-blocking "Remove Tapedeck Server…" confirmation dialog.
+    RemoveConfirmed(Option<bool>),
     Removed(Result<(), String>),
     /// "Check for Updates…" was clicked; `main.rs` hands it to the updater.
     CheckUpdates,
@@ -319,6 +321,8 @@ pub struct Setup {
     lan: Option<String>,
     menu: Option<menu::Bar>,
     menu_tried: bool,
+    /// "Remove Tapedeck Server…" confirmation dialog is open.
+    confirming_remove: bool,
     /// "Remove Tapedeck Server…" is running.
     removing: bool,
     /// "Restart Server" is running.
@@ -617,6 +621,7 @@ impl Setup {
             lan: None,
             menu: None,
             menu_tried: false,
+            confirming_remove: false,
             removing: false,
             restarting: false,
             intel_note: None,
@@ -1108,7 +1113,7 @@ impl Setup {
                     let healthy = watch.then(|| local::healthy(port));
                     let disabled = !dev && healthy == Some(false) && local::is_disabled();
                     let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
-                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t));
+                    let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t, dev));
                     Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
                 .map(|m| {
@@ -1216,6 +1221,21 @@ impl Setup {
                     self.menu_action(a)
                 } else {
                     Task::none()
+                }
+            }
+            Msg::RemoveConfirmed(choice) => {
+                self.confirming_remove = false;
+                match choice {
+                    None => Task::none(),
+                    Some(delete_data) => {
+                        if self.removing || self.mode != Some(Mode::Local) {
+                            return Task::none();
+                        }
+                        self.removing = true;
+                        let p = self.p.clone();
+                        blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
+                            .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
+                    }
                 }
             }
             Msg::Removed(Ok(())) => {
@@ -1440,25 +1460,14 @@ impl Setup {
             }
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
-            // One removal at a time: a second click while the first runs does nothing.
-            menu::Action::Remove if local && self.removing => Task::none(),
-            menu::Action::Remove if local => match menu::confirm_remove() {
-                None => Task::none(),
-                Some(delete_data) => {
-                    self.removing = true;
-                    let p = self.p.clone();
-                    blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
-                        .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
-                }
-            },
-            menu::Action::About => {
-                menu::info(&format!("Tapedeck {}", env!("CARGO_PKG_VERSION")));
-                Task::none()
+            // One confirmation / removal at a time: a second click while the dialog or uninstall runs does nothing.
+            menu::Action::Remove if local && (self.removing || self.confirming_remove) => Task::none(),
+            menu::Action::Remove if local => {
+                self.confirming_remove = true;
+                Task::perform(menu::confirm_remove_async(), Msg::RemoveConfirmed)
             }
-            _ => {
-                menu::info(menu::NOTHING_HERE);
-                Task::none()
-            }
+            menu::Action::About => Task::future(menu::info_async(format!("Tapedeck {}", env!("CARGO_PKG_VERSION")))).discard(),
+            _ => Task::future(menu::info_async(menu::NOTHING_HERE.to_owned())).discard(),
         }
     }
 
@@ -2284,7 +2293,6 @@ mod tests {
         assert!(!again.dir.exists());
     }
 
-    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     fn test_app() -> App {
         let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
@@ -2423,5 +2431,29 @@ mod tests {
         assert!(s.is_local());
         assert_eq!(s.lan_address(), Some("http://192.168.1.9:4540"));
         assert!(s.desktop_action(D::CheckUpdates).units() > 0);
+        // About and remote Remove run asynchronously (non-blocking task returned without opening a modal here).
+        assert!(s.desktop_action(D::About).units() > 0);
+
+        // Local Remove confirms asynchronously, guards duplicate clicks, and honors cancel vs confirm.
+        assert!(!s.confirming_remove && !s.removing);
+        assert!(s.desktop_action(D::RemoveServer).units() > 0);
+        assert!(s.confirming_remove && !s.removing);
+        assert_eq!(s.desktop_action(D::RemoveServer).units(), 0, "second click while dialog is open is ignored");
+
+        let mut app = test_app();
+        assert_eq!(s.update(Msg::RemoveConfirmed(None), &mut app).units(), 0, "cancel leaves server alone");
+        assert!(!s.confirming_remove && !s.removing);
+
+        assert!(s.desktop_action(D::RemoveServer).units() > 0);
+        assert!(s.confirming_remove);
+        assert!(s.update(Msg::RemoveConfirmed(Some(false)), &mut app).units() > 0, "confirm starts uninstall task");
+        assert!(!s.confirming_remove && s.removing);
+        assert_eq!(s.desktop_action(D::RemoveServer).units(), 0, "second click while removing is ignored");
+
+        // Remote mode: Remove returns an async info task without setting confirming_remove or removing.
+        s.mode = Some(Mode::Remote);
+        s.removing = false;
+        assert!(s.desktop_action(D::RemoveServer).units() > 0);
+        assert!(!s.confirming_remove && !s.removing);
     }
 }

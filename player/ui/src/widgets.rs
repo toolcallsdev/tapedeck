@@ -910,5 +910,7 @@ mod tests {
         for (_, _, body) in crate::view::tour::stops(false) {
             assert!(!body.contains('⌘'), "non-mac tour stop leaked ⌘: {body}");
         }
+        assert!(crate::view::empty_playlists_hint(true).starts_with("No playlists yet."));
+        assert!(crate::view::empty_playlists_hint(false).starts_with("No playlists yet."));
     }
 }

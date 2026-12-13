@@ -2,7 +2,7 @@
 //! see main.rs's `--remove-server`) and the native dialogs (`rfd`) for the local server.
 #[cfg(target_os = "macos")]
 use muda::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 pub const REMOVE_ITEM: &str = "Remove Tapedeck Server…";
 pub const REMOVE_TEXT: &str = if cfg!(target_os = "macos") {
@@ -225,14 +225,7 @@ impl Bar {
     pub fn set_status(&self, _line: &str) {}
 }
 
-/// `Some(false)`: remove the server, keep data. `Some(true)`: remove data too. `None`: cancelled.
-pub fn confirm_remove() -> Option<bool> {
-    let r = MessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title(REMOVE_ITEM)
-        .set_description(REMOVE_TEXT)
-        .set_buttons(MessageButtons::YesNoCancelCustom(KEEP_DATA.into(), DELETE_DATA.into(), "Cancel".into()))
-        .show();
+fn parse_remove_choice(r: MessageDialogResult) -> Option<bool> {
     match r {
         MessageDialogResult::Custom(s) if s == KEEP_DATA => Some(false),
         MessageDialogResult::Custom(s) if s == DELETE_DATA => Some(true),
@@ -240,6 +233,23 @@ pub fn confirm_remove() -> Option<bool> {
         MessageDialogResult::No => Some(true),
         _ => None,
     }
+}
+
+/// `Some(false)`: remove the server, keep data. `Some(true)`: remove data too. `None`: cancelled.
+/// Non-blocking so iced repaints closed popovers and keeps playback ticks running while the dialog is up.
+pub async fn confirm_remove_async() -> Option<bool> {
+    let r = AsyncMessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title(REMOVE_ITEM)
+        .set_description(REMOVE_TEXT)
+        .set_buttons(MessageButtons::YesNoCancelCustom(KEEP_DATA.into(), DELETE_DATA.into(), "Cancel".into()))
+        .show()
+        .await;
+    parse_remove_choice(r)
+}
+
+pub async fn info_async(text: String) {
+    let _ = AsyncMessageDialog::new().set_level(MessageLevel::Info).set_title("Tapedeck").set_description(text).show().await;
 }
 
 pub fn info(text: &str) {
@@ -265,5 +275,15 @@ mod tests {
         assert_eq!(status_line(Status { serving: Some(false), ..s }), "Server stopped");
         assert_eq!(status_line(Status { serving: None, ..s }), "Starting the server…");
         assert_eq!(status_line(Status { local: false, ..s }), "Playing from your other server");
+    }
+
+    #[test]
+    fn remove_dialog_results_map_to_delete_data_choice() {
+        assert_eq!(parse_remove_choice(MessageDialogResult::Custom(KEEP_DATA.into())), Some(false));
+        assert_eq!(parse_remove_choice(MessageDialogResult::Custom(DELETE_DATA.into())), Some(true));
+        assert_eq!(parse_remove_choice(MessageDialogResult::Yes), Some(false));
+        assert_eq!(parse_remove_choice(MessageDialogResult::No), Some(true));
+        assert_eq!(parse_remove_choice(MessageDialogResult::Cancel), None);
+        assert_eq!(parse_remove_choice(MessageDialogResult::Ok), None);
     }
 }

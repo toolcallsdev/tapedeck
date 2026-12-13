@@ -263,15 +263,7 @@ impl App {
         rows.push(w::menu_divider());
         rows.push(w::menu_row(icon::TRASH, "Remove Tapedeck Server…", th::DANGER, Message::DesktopAction(DesktopAction::RemoveServer)));
         rows.push(w::menu_row(icon::VINYL, "About Tapedeck", th::TEXT, Message::DesktopAction(DesktopAction::About)));
-        let card = container(column(rows))
-            .width(th::MENU_W)
-            .padding(th::S6)
-            .style(|_| container::Style {
-                background: Some(th::SOLID.into()),
-                border: th::border(th::LINE_2, th::R_BOX),
-                shadow: th::SHADOW_TOAST,
-                ..Default::default()
-            });
+        let card = w::menu_box(rows);
         let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::DesktopMenu(false));
         let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
             top: th::WINDOW_INSET + th::TOP_BAR - th::S6,

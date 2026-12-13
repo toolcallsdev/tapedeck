@@ -4950,7 +4950,6 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "objc2-foundation 0.3.2",
  "qrcode 0.14.1",
- "raw-window-handle",
  "reqwest",
  "rfd",
  "serde_json",

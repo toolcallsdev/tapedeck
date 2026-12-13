@@ -16,7 +16,8 @@ struct PairScanner: View {
     /// The server being signed in to, while it is. Codes read meanwhile are ignored.
     @State private var signingIn: String?
     /// The last code read. The camera sees the same code many times a second, and a wrong or expired code sent again
-    /// would only use up the server's 8 tries; it is tried once while the scanner is open.
+    /// would only use up the server's 8 tries: after a 401 or a 429 it is tried once while the scanner is open. After
+    /// any other failure (no network yet, as while iOS asks for local network access) the same code can be tried again.
     @State private var tried: String?
 
     private enum Camera { case starting, live, denied, missing }
@@ -105,6 +106,8 @@ struct PairScanner: View {
         case .authorized: break
         case .notDetermined:
             guard await AVCaptureDevice.requestAccess(for: .video) else { camera = .denied; return }
+            // Closed while iOS asked: don't turn the camera on behind a scanner that is gone.
+            guard !Task.isCancelled else { return }
         default:
             camera = .denied
             return
@@ -131,7 +134,9 @@ struct PairScanner: View {
                 dismiss()
             } catch let e as ClientError {
                 error = PairText.claimFailed(e, server: link.server)
+                if e != .unauthorized && e != .status(429) { tried = nil }
             } catch {
+                tried = nil
                 self.error = PairText.claimFailed(.network(error.localizedDescription), server: link.server)
             }
             signingIn = nil

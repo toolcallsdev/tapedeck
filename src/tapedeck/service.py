@@ -1,6 +1,5 @@
 """Deck: everything the API, the web UI, MCP tools and the CLI can do, in one place, with the privacy filter
 applied inside every read (see privacy.py). Routes and tools stay thin and can't skip it."""
-import copy
 import logging
 import os
 import queue
@@ -318,13 +317,16 @@ def _prefetch_feed(shelves: list[dict]) -> None:
 
 
 def _own_copy(exc: Exception) -> Exception:
-    """A fresh exception like `exc`, with no traceback, for another thread to raise."""
-    if isinstance(exc, stream.Blocked):  # takes no arguments
-        return stream.Blocked()
+    """A fresh exception like `exc`, with no traceback, for another thread to raise. Built without calling the
+    constructor: copy.copy calls `type(exc)(*exc.args)`, which fails for classes whose constructor takes other
+    arguments (stream.Blocked takes none; several yt-dlp errors take more)."""
     try:
-        return copy.copy(exc).with_traceback(None)
-    except TypeError:  # a constructor that doesn't take back its own args
-        return type(exc)(*exc.args)
+        clone = BaseException.__new__(type(exc))
+        clone.args = exc.args
+        clone.__dict__.update(getattr(exc, "__dict__", {}))
+        return clone
+    except TypeError:
+        return RuntimeError(f"{type(exc).__name__}: {exc}")
 
 
 def resolve_stream(video_id: str, fresh: bool = False) -> str:

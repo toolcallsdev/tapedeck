@@ -222,10 +222,22 @@ def test_concurrent_resolve_stream_propagates_error_and_clears_inflight(monkeypa
     assert calls == 2
 
 
+class _TwoPartError(Exception):
+    """Like several yt-dlp errors: the constructor takes other arguments than the ones it stores in args."""
+
+    def __init__(self, url, reason):
+        super().__init__(f"{url}: {reason}")
+        self.url = url
+
+
 def test_waiters_get_their_own_copy_of_a_blocked_error():
-    """stream.Blocked takes no arguments, so a plain copy would fail; the waiter still gets a Blocked."""
+    """stream.Blocked takes no arguments, and some errors take more than they keep, so a plain copy (which calls
+    the constructor with the stored args) fails; every waiter still gets an error of the same kind."""
     e = service._own_copy(stream.Blocked())
-    assert isinstance(e, stream.Blocked) and e.__traceback__ is None
+    assert isinstance(e, stream.Blocked) and e.__traceback__ is None and str(e) == str(stream.Blocked())
+    odd = _TwoPartError("https://x", "refused")
+    c = service._own_copy(odd)
+    assert isinstance(c, _TwoPartError) and c is not odd and str(c) == str(odd) and c.url == "https://x"
     g = stream.Gone("gone")
     try:
         raise g
@@ -279,6 +291,10 @@ def test_stream_asks_for_uncompressed_audio_and_never_forwards_compressed_bytes(
     finally:
         sock.close()
     assert seen and all("accept-encoding: identity" in r for r in seen), seen
+    assert len(seen) == 2
     assert whole.status_code == 200
     assert whole.content == audio, "a compressed whole file must reach the player decoded"
+    for h in ("content-encoding", "content-range"):
+        assert h not in whole.headers, h
+    assert whole.headers.get("accept-ranges") == "none"
     assert part.status_code == 502, "a compressed part can't be decoded on its own"

@@ -811,7 +811,7 @@ def r_stream(request):
         up.close()
         return ok({"error": "YouTube sent compressed audio for a part of the song; try again"}, 502)
     out = {} if encoded else {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
-    out["Accept-Ranges"] = "bytes"
+    out["Accept-Ranges"] = "none" if encoded else "bytes"
     status = up.status_code
     if whole and status == 206:  # the client asked for the whole file: answer as such
         out.pop("Content-Range", None)

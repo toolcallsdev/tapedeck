@@ -358,7 +358,7 @@ private struct BackroomsSection: View {
             if let name = link.status?.username, link.status?.connected == true {
                 connected(name)
             } else {
-                pairing
+                pairing.padding(.top, (Th.minTap - Th.buttonSmH) / 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

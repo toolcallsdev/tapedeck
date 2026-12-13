@@ -84,12 +84,16 @@ struct PrivacyPage: View {
         }
     }
 
-    /// "Undo downloads" with its three-way control.
+    /// "Undo downloads" with its three-way control. On the Mac the control is beside the words; a phone is too
+    /// narrow for both, so it goes under them.
     private func undoRow(_ perms: Permissions) -> some View {
         let chosen = Self.undo.firstIndex { $0.value == perms.undo } ?? 0
-        return ProfileUI.SetRow(icon: .undo, title: "Undo downloads", line: "Which jobs an agent may undo") {
+        return VStack(alignment: .leading, spacing: 0) {
+            ProfileUI.SetRow(icon: .undo, title: "Undo downloads", line: "Which jobs an agent may undo") { EmptyView() }
             ProfileUI.Segmented(options: Self.undo.map(\.label), chosen: chosen, pick: owner ? { setUndo(Self.undo[$0].value) } : nil)
                 .accessibilityIdentifier("permission-undo")
+                .padding(.leading, Th.settingsPadX + Th.settingsIconW + Th.s14)
+                .padding(.bottom, Th.s14)
         }
     }
 

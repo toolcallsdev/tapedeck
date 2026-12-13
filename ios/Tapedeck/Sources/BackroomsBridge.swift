@@ -22,8 +22,8 @@ final class BackroomsLink {
     private(set) var pausedHere = false
     /// The friend this phone is listening along with.
     private(set) var following: String?
-    /// The Mac app's toast.
-    private(set) var notice: String?
+    /// The Mac app's toast. The toast clears it when it leaves.
+    var notice: String?
     /// A fresh link waiting for "Share your public listening activity with …?".
     private(set) var confirm: BackroomsPairing?
 
@@ -33,8 +33,7 @@ final class BackroomsLink {
     @ObservationIgnored private weak var player: Player?
     @ObservationIgnored private let api = BackroomsAPI.shared
     @ObservationIgnored private var started = false
-    @ObservationIgnored private var noticeTask: Task<Void, Never>?
-    /// A link opened while signed out waits for the sign-in.
+    /// A link that opened the app, or came while signed out, waits for the sign-in.
     @ObservationIgnored private var waiting: DeepLink?
     @ObservationIgnored private var pairSeq = 0
 
@@ -126,28 +125,20 @@ final class BackroomsLink {
         } catch {}   // offline: keep what was known
     }
 
-    private func say(_ text: String) {
-        notice = text
-        noticeTask?.cancel()
-        noticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Th.toastStay))
-            guard !Task.isCancelled, self?.notice == text else { return }
-            self?.notice = nil
-        }
-    }
+    private func say(_ text: String) { notice = text }
 
     // MARK: links
 
     /// A `tapedeck://` link from Backrooms or a shared song.
     func open(_ url: URL) {
-        guard started, !demo else { return }
+        guard !demo else { return }
         #if DEBUG
         let local = true
         #else
         let local = false
         #endif
         guard let link = DeepLink.parse(url.absoluteString, allowLocal: local) else { return }
-        guard signedIn else { waiting = link; return }
+        guard started, signedIn else { waiting = link; return }
         handle(link)
     }
 
@@ -426,7 +417,9 @@ final class BackroomsLink {
         } else {
             seek = Double(playAt)
         }
-        if let track {
+        if var track {
+            // The player can seek only inside a length it knows; the friend's stream says it when the server doesn't.
+            if (track.duration ?? 0) <= 0, let ms = frame?.frame.durationMs, ms >= 1000 { track.duration = Int(ms / 1000) }
             put = track.videoId
             expected = track.videoId
             player.play([track], at: 0, client: client)
@@ -451,8 +444,8 @@ final class BackroomsLink {
     }
 }
 
-/// Puts the link on the signed-in frame: the Mac app's "Listening along with @friend" bar above the page, its toast
-/// above the capsule, the "Connect Backrooms" question, and `tapedeck://` links.
+/// Puts the link on the app's frame: the Mac app's "Listening along with @friend" bar above the page, its toast above
+/// the capsule, the "Connect Backrooms" question, and `tapedeck://` links.
 private struct BackroomsLinks: ViewModifier {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -464,10 +457,7 @@ private struct BackroomsLinks: ViewModifier {
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let host = link.following, session.signedIn { followBar(host) }
             }
-            .overlay(alignment: .bottom) {
-                if let notice = link.notice { toast(notice) }
-            }
-            .animation(.easeOut(duration: Th.motionToastIn), value: link.notice)
+            .libraryToast($link.notice)
             .environment(link)
             .onOpenURL { link.open($0) }
             .task { link.start(session: session, player: player) }
@@ -494,20 +484,6 @@ private struct BackroomsLinks: ViewModifier {
         .padding(.vertical, Th.s4 - (Th.minTap - Th.buttonSmH) / 2)
         .padding(.horizontal, Th.s12)
         .accessibilityIdentifier("listen-along-bar")
-    }
-
-    private func toast(_ text: String) -> some View {
-        Text(text).style(Th.bodySm).fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, Th.toastPadL)
-            .padding(.vertical, Th.s8)
-            .frame(minHeight: Th.toastH)
-            .background(Th.solid2, in: RoundedRectangle(cornerRadius: Th.rBox))
-            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
-            .shadow(color: Th.toastShadow, radius: Th.toastShadowBlur / 2, y: Th.toastShadowY)
-            .padding(.horizontal, Th.pageInset390)
-            .padding(.bottom, Th.capsuleH390 + Th.capsuleBottom390 + Th.s12)
-            .transition(.opacity.combined(with: .offset(y: Th.toastRise)))
-            .accessibilityIdentifier("backrooms-notice")
     }
 }
 

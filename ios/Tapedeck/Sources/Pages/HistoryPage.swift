@@ -12,6 +12,7 @@ struct HistoryPage: View {
     @State private var notice: String?
     /// "Clear history" was tapped once; the second tap clears.
     @State private var confirming = false
+    @State private var disarm: Task<Void, Never>?
 
     private struct Row: Identifiable {
         let id: String
@@ -24,6 +25,7 @@ struct HistoryPage: View {
             ProfileUI.PageHead(title: "History", sub: "What you played. Genius learns from it.") {
                 ProfileUI.PillButton(icon: .trash, label: confirming ? "Tap again to clear" : "Clear history", kind: .ghostDanger,
                                      small: true, action: list?.isEmpty == false ? { clear() } : nil)
+                    .padding(.vertical, -(Th.minTap - Th.buttonSmH) / 2)
                     .accessibilityIdentifier("history-clear")
             }
             if let notice {
@@ -144,10 +146,11 @@ struct HistoryPage: View {
     }
 
     private func clear() {
+        disarm?.cancel()
         guard confirming else {
             confirming = true
-            Task {
-                try? await Task.sleep(for: .seconds(5))
+            disarm = Task {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 confirming = false
             }
             return

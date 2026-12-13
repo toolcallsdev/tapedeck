@@ -137,7 +137,7 @@ enum ProfileUI {
             HStack(spacing: Th.s14) {
                 Ico(icon, size: Th.icon, color: Th.text2).frame(width: Th.settingsIconW)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).style(Th.title).lineLimit(2)
+                    Text(title).style(Th.title).lineLimit(1)
                     if let line { Text(line).style(Th.secondary, Th.text3).lineLimit(3) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -171,6 +171,8 @@ enum ProfileUI {
             }
             .buttonStyle(.plain)
             .disabled(action == nil)
+            // The 44 pt tap target reaches past the 36 pt track without moving it.
+            .padding(.horizontal, -(Th.minTap - Th.toggleW) / 2)
             .accessibilityLabel(label)
             .accessibilityValue(on ? "On" : "Off")
             .accessibilityAddTraits(.isToggle)

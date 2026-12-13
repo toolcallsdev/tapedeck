@@ -18,7 +18,6 @@ extension Th {
     // History.
     static let dayLabel: CGFloat = 36
     static let historyLimit = 200
-    static let skelRows = 6
 
     // Privacy: `.sect`, `.box`, `.set`, `.tog`, `.seg`.
     static let settingsRow: CGFloat = 56
@@ -30,19 +29,7 @@ extension Th {
     static let toggleH: CGFloat = 22
     static let toggleKnob: CGFloat = 18
     static let knobOn = Color(.sRGB, white: 1, opacity: 1)
-    static let rSegment: CGFloat = 7
-    static let segmentPadY: CGFloat = 5
-
-    // The toast (`toast_view`).
-    static let toastH: CGFloat = 48
-    static let toastPadL: CGFloat = 14
-    static let toastRise: CGFloat = 8
-    static let toastShadow = Color(.sRGB, white: 0, opacity: 0.55)
-    static let toastShadowY: CGFloat = 18
-    static let toastShadowBlur: CGFloat = 44
-    static let motionToastIn = 0.16
-    /// Seconds a toast stays.
-    static let toastStay = 2.4
+    // rSegment, segmentPadY and skelRows are in Theme+Search.swift; the toast's tokens are in Theme+Library.swift.
 }
 
 /// Phosphor icons these pages use, as in the Mac app's `theme::icon`.

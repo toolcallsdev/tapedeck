@@ -1413,6 +1413,20 @@ impl Updater {
         }
     }
 
+    /// The update window is up.
+    pub fn showing(&self) -> bool {
+        !matches!(self.banner, Banner::None)
+    }
+
+    /// Escape: Remind Me Later on an offer, Close on a failure, nothing while an install runs.
+    pub fn escape(&mut self) -> Task<Msg> {
+        match self.banner {
+            Banner::Ready(_) | Banner::Elsewhere(..) => self.update(Msg::Later),
+            Banner::Failed(..) => self.update(Msg::Close),
+            Banner::Working(_) | Banner::None => Task::none(),
+        }
+    }
+
     /// The bundle or folder to replace, if this copy can update itself.
     fn installable(&self) -> Result<PathBuf, String> {
         let missing = if cfg!(target_os = "macos") {
@@ -2480,6 +2494,22 @@ mod tests {
         let both = format!("{{{base},\"notes\":\"top\",\"platforms\":{{\"windows-x86_64\":{{{plat}}},\"linux-x86_64\":{{{plat},\"notes\":\"linux\"}}}}}}");
         assert_eq!(parse_manifest_for(&both, Some("windows-x86_64"), false).unwrap().notes.as_deref(), Some("top"));
         assert_eq!(parse_manifest_for(&both, Some("linux-x86_64"), false).unwrap().notes.as_deref(), Some("linux"));
+    }
+
+    /// Escape is Remind Me Later on an offer and Close on a failure; it can't stop an install.
+    #[test]
+    fn escape_puts_the_window_off_safely() {
+        let mut u = updater("esc-offer", Banner::Ready(fixture_manifest()));
+        assert!(u.showing());
+        let _ = u.escape();
+        assert!(!u.showing());
+        assert!(load_choices(&u.cache).remind_after.is_some(), "Escape is Remind Me Later");
+        let mut u = updater("esc-working", Banner::Working(fixture_manifest()));
+        let _ = u.escape();
+        assert!(matches!(u.banner, Banner::Working(_)), "an install keeps its window");
+        let mut u = updater("esc-failed", Banner::Failed("x".into(), None));
+        let _ = u.escape();
+        assert!(!u.showing());
     }
 
     /// A damaged cache file (a number too large to be a time) reads as no value instead of crashing the launch, and

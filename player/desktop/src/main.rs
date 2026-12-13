@@ -686,6 +686,14 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 None => Task::none(),
             }
         }
+        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
+            match dialog::card_key(&e) {
+                dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
+                _ => Task::none(),
+            }
+        }
         Msg::App(Message::OpenLink(url)) => {
             if let Err(e) = open_browser(url) {
                 eprintln!("couldn't open {url}: {e}");
@@ -829,6 +837,11 @@ fn window_size() -> (f32, f32) {
             Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
         })
         .unwrap_or((1440.0, 900.0))
+}
+
+/// A card shows over the player (the same test `view` uses).
+fn card_up(d: &Desktop) -> bool {
+    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {

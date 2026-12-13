@@ -415,6 +415,20 @@ impl Mover {
         }
     }
 
+    /// The move card is up.
+    pub fn showing(&self) -> bool {
+        self.card != Card::Hidden
+    }
+
+    /// Escape: Not Now on the question, Close on a failure, nothing while the move runs.
+    pub fn escape(&mut self) -> Task<Msg> {
+        match self.card {
+            Card::Ask => self.update(Msg::NotNow),
+            Card::Failed(_) => self.update(Msg::Close),
+            Card::Moving | Card::Hidden => Task::none(),
+        }
+    }
+
     pub fn view(&self) -> Option<Element<'_, Msg>> {
         let line = match &self.place {
             Place::Volume { .. } => "Tapedeck is running from its disk image.",
@@ -531,6 +545,17 @@ mod tests {
         assert!(e.contains("denied") && e.contains("keeps running from here"), "{e}");
         let _ = m.update(Msg::Close);
         assert_eq!(m.card, Card::Hidden);
+        // Escape: Not Now on the question, nothing while moving, Close on a failure.
+        m.card = Card::Ask;
+        assert!(m.showing());
+        let _ = m.escape();
+        assert_eq!(m.card, Card::Hidden);
+        m.card = Card::Moving;
+        let _ = m.escape();
+        assert_eq!(m.card, Card::Moving, "the move can't be stopped half way");
+        m.card = Card::Failed("x".into());
+        let _ = m.escape();
+        assert!(!m.showing());
     }
 
     #[cfg(target_os = "macos")]

@@ -1,6 +1,7 @@
 //! The app's own modal card: the update window and the Move to Applications prompt. Laid out like the standard
 //! macOS update window (app icon on the left, a bold title, a sentence, then the buttons along the bottom with the
 //! default one on the right), drawn with the player's tokens so it sits calmly over the dimmed window on every OS.
+use iced::keyboard::{self, key::Named};
 use iced::widget::{Space, button, column, container, image, opaque, row, stack, text};
 use iced::{Background, Element, Length, Padding};
 use std::sync::LazyLock;
@@ -76,4 +77,59 @@ pub fn modal<'a, M: 'a>(body: Element<'a, M>, actions: Option<Element<'a, M>>) -
 /// Title and sentence, the top of every card.
 pub fn heading<'a, M: 'a>(title: impl text::IntoFragment<'a>, line: impl text::IntoFragment<'a>) -> iced::widget::Column<'a, M> {
     column![t(title, th::SECTION, th::TEXT), t(line, th::BODY_SM, th::TEXT_2)].spacing(th::S6)
+}
+
+/// What a key does while a card shows. `opaque` only stops the mouse, so the window's keys are checked here before
+/// they reach the dimmed player: Escape is the card's safe way out, other presses go nowhere (Enter included, so a
+/// stray Return can't start an install on a window that just popped up), modifier changes pass so the player
+/// doesn't keep a stale ⌘ or ⇧ after the card closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKey {
+    Escape,
+    Swallow,
+    Pass,
+}
+
+pub fn card_key(e: &keyboard::Event) -> CardKey {
+    match e {
+        keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), repeat: false, .. } => CardKey::Escape,
+        keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. } => CardKey::Swallow,
+        keyboard::Event::ModifiersChanged(_) => CardKey::Pass,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{Key, Location, Modifiers, key::NativeCode, key::Physical};
+
+    fn press(key: Key, repeat: bool) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::default(),
+            text: None,
+            repeat,
+        }
+    }
+
+    #[test]
+    fn a_card_takes_escape_and_holds_back_every_other_key() {
+        assert_eq!(card_key(&press(Key::Named(Named::Escape), false)), CardKey::Escape);
+        assert_eq!(card_key(&press(Key::Named(Named::Escape), true)), CardKey::Swallow, "a held Escape acts once");
+        for k in [Key::Named(Named::Enter), Key::Named(Named::Space), Key::Named(Named::Delete), Key::Character("k".into())] {
+            assert_eq!(card_key(&press(k.clone(), false)), CardKey::Swallow, "{k:?} must not reach the player");
+        }
+        let up = keyboard::Event::KeyReleased {
+            key: Key::Named(Named::Space),
+            modified_key: Key::Named(Named::Space),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(card_key(&up), CardKey::Swallow);
+        assert_eq!(card_key(&keyboard::Event::ModifiersChanged(Modifiers::COMMAND)), CardKey::Pass);
+    }
 }

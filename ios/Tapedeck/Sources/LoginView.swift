@@ -37,6 +37,11 @@ struct LoginView: View {
                             Text("tapedeck").style(Th.loginBrand)
                         }
                         .accessibilityElement(children: .combine)
+                        // With the keyboard up the form scrolls up to show Sign in; the wordmark fades out rather
+                        // than slide under the status bar. It keeps its space, so the card doesn't move.
+                        .opacity(focus == nil ? 1 : 0)
+                        .animation(.easeOut(duration: 0.2), value: focus == nil)
+                        .accessibilityHidden(focus != nil)
                         .padding(.bottom, Th.loginBrandGap)
                         card
                     }
@@ -48,6 +53,16 @@ struct LoginView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     // Pinned to the top: an error line under a field adds height below it, and nothing above moves.
                     .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .top)
+                }
+                // Nothing draws above the top safe area: what scrolls up fades out over the last 12 pt under the
+                // status bar and is cut there.
+                .mask {
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Th.s12)
+                        Color.black
+                    }
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollBounceBehavior(.basedOnSize)
@@ -146,8 +161,9 @@ struct LoginView: View {
                 .textSelection(.enabled).padding(.top, Th.s8)
         }
         .padding(EdgeInsets(top: Th.loginPad, leading: Th.loginPad, bottom: Th.loginPadBottom, trailing: Th.loginPad))
-        .background(Th.panel, in: RoundedRectangle(cornerRadius: Th.rPanel))
-        .overlay(RoundedRectangle(cornerRadius: Th.rPanel).strokeBorder(Th.line, lineWidth: Th.lineW))
+        // The web player's phone panel (`.p-glass`): `solid-2` at 90% over a blur, a `line-2` border and its two
+        // shadows, so the card stands off the window instead of sinking into it.
+        .glass(RoundedRectangle(cornerRadius: Th.rPanel))
     }
 
     /// `label`: 12.5 / 500 `text-2`, 14 above and 6 below.
@@ -183,9 +199,10 @@ struct LoginView: View {
         Text(s).style(Th.secondary, Th.danger).padding(.top, Self.errorTop).accessibilityIdentifier(id)
     }
 
-    /// A field's placeholder, the Mac's words in `text-3`, so it doesn't read as something typed.
+    /// A field's placeholder, the Mac's words in `text-3`, so it doesn't read as something typed. All three share
+    /// this colour and the Regular cut; the address's is the mono Regular because its typed text is mono.
     private func placeholder(_ s: String, shown: Bool, _ t: Th.TypeStyle) -> some View {
-        Text(s).font(Th.font(t)).foregroundStyle(Th.text3).lineLimit(1)
+        Text(s).style(t, Th.text3).lineLimit(1)
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

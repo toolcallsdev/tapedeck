@@ -3,9 +3,8 @@ import SwiftUI
 /// Tokens the Library, Likes and Activity pages need that `Theme.swift` lacks, copied from
 /// `player/ui/src/theme.rs` with the same names.
 extension Th {
-    /// The filter field (the Mac's search pill): height, side padding, the gap after the glyph, the glyph.
-    /// (searchPadL, searchPadR and searchGap live in Theme+Search.swift.)
-    static let searchH: CGFloat = 34
+    /// The filter field (the Mac's search pill): side padding, the gap after the glyph, the glyph. It is as high as
+    /// the "Play all" beside it (`buttonH`). (searchPadL, searchPadR and searchGap live in Theme+Search.swift.)
     static let iconSearch: CGFloat = 15
     /// A row's state slot: the owned check, the liked heart, a job's status glyph.
     static let stateSlot: CGFloat = 20

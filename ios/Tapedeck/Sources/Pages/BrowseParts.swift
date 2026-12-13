@@ -223,10 +223,10 @@ struct BrowseSongRow: View {
             .buttonStyle(BrowseRowStyle())
             BrowseMore(track: track, here: here)
         }
-        // The row's pressed fill starts 8 pt inside the page inset, as the Mac's rows do; the "more" button's drawn
-        // box is 40 pt, 8 pt from the edge.
+        // The row's pressed fill starts 8 pt inside the page inset, as the Mac's rows do; the "more" button's right
+        // dot ends on the 16 pt page edge.
         .padding(.leading, Th.pageInset390 - Th.s8)
-        .padding(.trailing, Th.s8 - (Th.minTap - Th.touch) / 2)
+        .padding(.trailing, LibraryMore.edgePad)
     }
 }
 

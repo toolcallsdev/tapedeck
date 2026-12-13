@@ -58,6 +58,16 @@ struct LibraryTitle: View {
     }
 }
 
+/// "Play all" wherever it appears (Discover's quick picks, Library, Likes): one component at one size, the Mac's
+/// `Pill::Secondary` at `BUTTON_H` (32), the height of the web phone's `.p-pill` too.
+struct PlayAllPill: View {
+    let action: () -> Void
+
+    var body: some View {
+        LibraryPill(icon: .play, title: "Play all", kind: .secondary, small: false, action: action)
+    }
+}
+
 /// A pill button (`.btn`): white, `fill-2`, or an outline; 32 pt high, or 28 when `small`, in a 44 pt tap target.
 struct LibraryPill: View {
     enum Kind { case primary, secondary, ghost }
@@ -141,8 +151,8 @@ struct LibrarySongRow<Trailing: View>: View {
         }
         // The row is 8 pt wider than its content on the left, as the Mac's rows are, so the pressed fill has room.
         .padding(.leading, Th.pageInset390 - Th.s8)
-        // The "…" sits where Discover's does: the Mac's 40 pt button 8 pt from the edge, in a 44 pt tap target.
-        .padding(.trailing, Th.s8 - (Th.minTap - Th.touch) / 2)
+        // The "…" sits where Discover's does: its right dot on the 16 pt page edge.
+        .padding(.trailing, LibraryMore.edgePad)
     }
 
     /// The Mac's hovered row: `fill-1` with the row radius, here while the finger is down.
@@ -154,11 +164,18 @@ struct LibrarySongRow<Trailing: View>: View {
     }
 }
 
-/// The "more" glyph of every song row (Discover, Library, Likes, album and artist pages): `text-2` at full
-/// opacity, `ICON` (18) in a 44 pt tap target. At `ICON_SM` (16) the outline cut's dots read fainter than `text-2`.
+/// The "more" glyph of every song row (Discover, Library, Likes, album and artist pages): Phosphor MORE at the
+/// 390 px layout's icon size (`ICON_390`, 20) in `text-2`, centred in a 44 pt tap target.
 struct LibraryMore: View {
+    /// Phosphor's dots-three draws its ink from 3/16 to 13/16 of the em, so the right dot ends 5/16 of the icon
+    /// size right of the glyph's centre (measured: 3.75 to 16.25 at 20 pt).
+    private static let inkHalf = Th.icon390 * 5 / 16
+    /// The space a row leaves after the button, so the right dot ends on the 16 pt page edge, where "Play all"
+    /// and the account button end.
+    static let edgePad = Th.pageInset390 - (Th.minTap / 2 - inkHalf)
+
     var body: some View {
-        Glyph(icon: .more, size: Th.icon, color: Th.text2)
+        Glyph(icon: .more, size: Th.icon390, color: Th.text2)
             .frame(width: Th.minTap, height: Th.minTap)
             .contentShape(Rectangle())
     }

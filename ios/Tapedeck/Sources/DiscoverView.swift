@@ -139,17 +139,11 @@ struct QuickShelf: View {
             HStack(spacing: Th.s12) {
                 Text(shelf.title).style(Th.section).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
-                Button {
+                PlayAllPill {
                     if let first = shelf.items.firstIndex(where: ShelfQueue.playable) { playShelf(shelf, from: first, session: session, player: player) }
-                } label: {
-                    HStack(spacing: Th.hintGap) {
-                        Glyph(icon: .play, size: Th.iconXs)
-                        Text("Play all").style(Th.buttonSm)
-                    }
                 }
-                .buttonStyle(PillButton(small: true))
-                // The pill is 28 pt in the row, as on the Mac; its 44 pt tap target reaches past the row.
-                .padding(.vertical, -(Th.minTap - Th.buttonSmH) / 2)
+                // The pill is 32 pt in the row, as on Library and Likes; its 44 pt tap target reaches past the row.
+                .padding(.vertical, -(Th.minTap - Th.buttonH) / 2)
                 .accessibilityIdentifier("play-all")
             }
             .padding(.horizontal, Th.pageInset390)
@@ -165,8 +159,8 @@ struct QuickShelf: View {
                         }
                     }
                     .padding(.leading, Th.pageInset390)
-                    // The Mac's 40 pt button is 8 pt from the edge; the 44 pt tap target keeps the icon there.
-                    .padding(.trailing, Th.s8 - (Th.minTap - Th.touch) / 2)
+                    // The "more" button's right dot ends on the 16 pt page edge, under "Play all".
+                    .padding(.trailing, LibraryMore.edgePad)
                 }
             }
             .padding(.top, Th.s12)

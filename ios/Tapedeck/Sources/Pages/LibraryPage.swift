@@ -31,9 +31,14 @@ struct LibraryPage: View {
         .task { await load() }
     }
 
-    /// The filter field (it looks like the Mac's search pill) and Play all.
+    /// Play all, then the filter field (it looks like the Mac's search pill). Play all leads, at the page edge, as it
+    /// does on Likes and on the web player's phone song lists (`.p-btns`); the field fills the rest of the row at the
+    /// pill's height.
     private func tools(_ shown: [Track]) -> some View {
         HStack(spacing: Th.s8) {
+            PlayAllPill { play(shown, at: 0) }
+                .disabled(shown.isEmpty)
+                .accessibilityIdentifier("library-play-all")
             HStack(spacing: Th.searchGap) {
                 Glyph(icon: .search, size: Th.iconSearch, color: Th.text3)
                 TextField("", text: $filter, prompt: Text("Filter").foregroundStyle(Th.text3))
@@ -46,13 +51,10 @@ struct LibraryPage: View {
             }
             .padding(.leading, Th.searchPadL)
             .padding(.trailing, Th.searchPadR)
-            .frame(minHeight: Th.searchH)
+            .frame(maxWidth: .infinity, minHeight: Th.buttonH)
             .background(Th.fill1, in: Capsule())
             .overlay(Capsule().strokeBorder(Th.line, lineWidth: Th.lineW))
             .frame(minHeight: Th.minTap)
-            LibraryPill(icon: .play, title: "Play all") { play(shown, at: 0) }
-                .disabled(shown.isEmpty)
-                .accessibilityIdentifier("library-play-all")
         }
         .padding(.top, Th.s12)
         .padding(.bottom, Th.s8)

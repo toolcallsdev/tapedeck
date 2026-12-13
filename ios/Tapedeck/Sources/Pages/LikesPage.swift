@@ -28,8 +28,8 @@ struct LikesPage: View {
         let songs = rows ?? []
         let items = songs.compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
         return HStack(spacing: Th.s8) {
-            // The same Play all as Library's (`Pill::Secondary` in `library_view`).
-            LibraryPill(icon: .play, title: "Play all") { play(at: 0) }
+            // The same Play all as Library's and Discover's, in the same place: first, at the page edge.
+            PlayAllPill { play(at: 0) }
                 .disabled(songs.isEmpty)
                 .accessibilityIdentifier("likes-play-all")
             LibraryPill(icon: .download, title: "Download all") { download(items, "your likes") }

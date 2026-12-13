@@ -25,6 +25,8 @@ final class Player {
     /// Seconds in the current song: the server's length (the stream's header can say twice that), else the item's.
     var duration: Double {
         if let d = current?.duration, d > 0 { return Double(d) }
+        // Demo mode loads no stream, so a recorded song without a length would have none: it gets a typical one.
+        if Self.demo, current != nil { return Self.demoLength }
         return music.itemDuration ?? 0
     }
 
@@ -213,7 +215,8 @@ final class Player {
     }
 
     private func tick(_ seconds: Double) {
-        guard let track = current, seconds.isFinite else { return }
+        // In demo mode the clock is `runDemoClock`'s; the failed stream's player would put it back to 0.
+        guard !Self.demo, let track = current, seconds.isFinite else { return }
         if let seek = seekTarget {
             // A stale tick from before the seek landed, unless the seek has had its time and simply landed elsewhere.
             if abs(seconds - seek.to) > 1.5, seek.at.duration(to: .now) < Self.seekPatience { return }
@@ -353,7 +356,10 @@ final class Player {
     }()
 
     /// Demo mode streams nothing, so nothing moves the clock: it runs here, a second a second while playing, so the
-    /// capsule's progress line and Now Playing's seek bar can be looked at part way through a song.
+    /// capsule's progress line and Now Playing's seek bar can be looked at part way through a song. It is the only
+    /// thing that moves `time` in demo mode (`tick` ignores the engine there), and `duration` is never 0 while a song
+    /// is loaded, so 30 s after a tap on a song the capsule's line is about a sixth filled.
+    private static let demoLength: Double = 180
     @ObservationIgnored private var demoClock: Task<Void, Never>?
     private func runDemoClock() {
         guard Self.demo, demoClock == nil else { return }

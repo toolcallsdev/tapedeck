@@ -154,9 +154,10 @@ enum Th {
 
     /// iPhone only: a text field and the Sign in button are 48 pt high (the Mac's `FIELD_H` is 40, for a pointer).
     static let field390: CGFloat = 48
-    /// iPhone only: the sign-in wordmark's distance below the safe area. The form hangs from the top (the Mac centres
-    /// its card), so a line that appears under a field never moves the wordmark or the fields above it.
-    static let loginTop390: CGFloat = 96
+    /// iPhone only: the sign-in wordmark's distance below the safe area: centred in the 52 pt band where the signed-in
+    /// header draws the logo, so it lands where the app's own wordmark will be. The form hangs from the top (the Mac
+    /// centres its card), so a line that appears under a field never moves the wordmark or the fields above it.
+    static let loginTop390: CGFloat = (header390 - loginBrand.line) / 2
     /// iPhone only: the smallest tap target. The Mac's `touch` (40) is the drawn box; the hit area is this.
     static let minTap: CGFloat = 44
     /// The font of a row of the type table. It grows with the Dynamic Type setting; at the default setting it is

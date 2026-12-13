@@ -269,10 +269,10 @@ class CoverCache:
 
     def _warm_one(self, u: str, *, get_fn: Callable[[str], tuple[bytes, str, str] | str] | None = None) -> bool:
         try:
-            ok_ = not isinstance((get_fn or self.get)(u), str)
-        except requests.RequestException:
-            ok_ = False
-        try:
+            try:
+                ok_ = not isinstance((get_fn or self.get)(u), str)
+            except requests.RequestException:
+                ok_ = False
             with self._covers_lock:
                 failed = self._failed_map()
                 if ok_:
@@ -293,7 +293,15 @@ class CoverCache:
         if not urls:
             return 0
         pool = self._get_pool()
-        futs = [pool.submit(self._warm_one, u, get_fn=get_fn) for u in urls]
+        futs = []
+        for i, u in enumerate(urls):
+            try:
+                futs.append(pool.submit(self._warm_one, u, get_fn=get_fn))
+            except RuntimeError:
+                with self._covers_lock:
+                    for rem in urls[i:]:
+                        self._warming.discard(rem)
+                break
         return sum(f.result() for f in futs)
 
     def warm_later(self, feed: dict, *, get_fn=None) -> None:
@@ -301,20 +309,27 @@ class CoverCache:
         if not urls:
             return
         pool = self._get_pool()
-        for u in urls:
-            pool.submit(_quiet, lambda u=u: self._warm_one(u, get_fn=get_fn))
+        for i, u in enumerate(urls):
+            try:
+                pool.submit(_quiet, lambda u=u: self._warm_one(u, get_fn=get_fn))
+            except RuntimeError:
+                with self._covers_lock:
+                    for rem in urls[i:]:
+                        self._warming.discard(rem)
+                break
 
     def reset(self) -> None:
         with self._covers_lock:
-            self._covers.clear()
+            self._covers_map().clear()
             self._warming.clear()
-            self._cover_failed.clear()
+            self._failed_map().clear()
             self._cover_disk_writes = 0
 
     def close(self) -> None:
         with self._covers_lock:
             pool = self._cover_pool
             self._cover_pool = None
+            self._warming.clear()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         with self._http_lock:

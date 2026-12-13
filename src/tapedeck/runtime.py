@@ -67,8 +67,9 @@ class Runtime:
         self._visitor_lock = threading.Lock()
         self._visitor_inflight: threading.Event | None = None
         self._report_worker_lock = threading.Lock()
-        self._visitor_q: queue.Queue[str] = queue.Queue()
+        self._visitor_q: queue.Queue[str | None] = queue.Queue()
         self._visitor_worker: threading.Thread | None = None
+        self._closed = False
 
         self._io_executor = io_pool
         self._owns_io_executor = io_pool is None
@@ -159,6 +160,9 @@ class Runtime:
     def _report_loop(self) -> None:
         while True:
             vid = self._visitor_q.get()
+            if vid is None:
+                self._visitor_q.task_done()
+                return
             try:
                 if not self.shared_visitor().report_play(vid):
                     logger.info("YouTube Music gave no play report URL for %s", vid)
@@ -174,11 +178,16 @@ class Runtime:
     def report_play(self, video_id: str) -> None:
         """Tell the anonymous visitor about a public play, off the request thread."""
         with self._report_worker_lock:
+            if self._closed:
+                return
             if self._visitor_worker is None or not self._visitor_worker.is_alive():
-                self._visitor_worker = threading.Thread(
-                    target=self._report_loop, name="tapedeck-visitor", daemon=True
-                )
-                self._visitor_worker.start()
+                t = threading.Thread(target=self._report_loop, name="tapedeck-visitor", daemon=True)
+                try:
+                    t.start()
+                except RuntimeError:
+                    logger.warning("could not start visitor play-report thread")
+                    return
+                self._visitor_worker = t
         self._visitor_q.put(video_id)
 
     def io_pool(self) -> ThreadPoolExecutor:
@@ -197,7 +206,14 @@ class Runtime:
         return self.feeds.wait_for_builds(timeout=timeout)
 
     def close(self) -> None:
+        with self._report_worker_lock:
+            self._closed = True
+            worker = self._visitor_worker
+            self._visitor_worker = None
+            if worker is not None and worker.is_alive():
+                self._visitor_q.put(None)
         self.feeds.reset()
+        self.streams.close()
         self.covers.close()
         with self._io_executor_lock:
             pool = self._io_executor if self._owns_io_executor else None

@@ -275,3 +275,248 @@ def test_two_create_app_instances_with_explicit_runtimes_do_not_bleed(tmp_path, 
     finally:
         rt1.close()
         rt2.close()
+
+
+def test_r_stream_uses_streams_http_get_not_covers_http_get(tmp_path, monkeypatch):
+    from tapedeck.covers import CoverCache
+    from tapedeck.runtime import Runtime
+    from tapedeck.server import create_app
+    from tapedeck.streams import StreamManager
+
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "lib"))
+
+    stream_calls: list[str] = []
+
+    class FakeAudioResp:
+        def __init__(self):
+            self.status_code = 206
+            self.headers = {"Content-Range": "bytes 0-3/4", "Content-Length": "4", "Content-Type": "audio/mp4"}
+            self.raw = None
+
+        def iter_content(self, size: int):
+            yield b"M4A!"
+
+        def close(self):
+            pass
+
+    def audio_get(url: str, **kw):
+        stream_calls.append(url)
+        return FakeAudioResp()
+
+    def cover_only_get(url: str, **kw):
+        raise AssertionError("CoverCache.http_get must not be used for audio streaming")
+
+    rt = Runtime(
+        ytm=FakeYTM(),
+        outside=FakeOutside(),
+        visitor=FakeVisitor(),
+        streams=StreamManager(
+            resolve_fn=lambda vid: f"https://audio.invalid/{vid}?expire={int(time.time()) + 3600}",
+            http_get_fn=audio_get,
+        ),
+        covers=CoverCache(http_get=cover_only_get, data_dir=lambda: tmp_path / "c"),
+    )
+    try:
+        app = create_app({"owner": OWNER, "agent": AGENT}, prewarm=False, runtime=rt)
+        with TestClient(app) as client:
+            r = client.get("/api/stream/aaaaaaaaaaa", headers=H_OWNER)
+            assert r.status_code == 200 and r.content == b"M4A!"
+            assert len(stream_calls) == 1
+    finally:
+        rt.close()
+
+
+def test_feed_cache_reset_bumps_generation_and_blocks_inflight_resurrection(tmp_path, monkeypatch):
+    from tapedeck import service
+    from tapedeck.feeds import FeedCache
+    from tapedeck.runtime import Runtime
+
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "lib"))
+
+    fc = FeedCache(spare_quiet=0)
+    rt = Runtime(ytm=FakeYTM(), outside=FakeOutside(), visitor=FakeVisitor(), feeds=fc)
+    started = threading.Event()
+    release = threading.Event()
+    d = service.Deck("owner", runtime=rt)
+    orig_build = d._build
+
+    def slow_build(shown):
+        started.set()
+        release.wait(3)
+        return orig_build(shown)
+
+    d._build = slow_build
+    try:
+        t = threading.Thread(target=d.feed)
+        t.start()
+        assert started.wait(3)
+        fc.reset()
+        release.set()
+        t.join(3)
+        assert fc.get("owner") is None, "in-flight build must not resurrect feed after FeedCache.reset()"
+    finally:
+        d.close()
+        rt.close()
+
+
+def test_stream_manager_reset_bumps_generation_and_drains_prefetch_queue():
+    from tapedeck.streams import StreamManager
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_resolve(vid: str) -> str:
+        started.set()
+        release.wait(3)
+        return f"https://stale.invalid/{vid}?expire={int(time.time()) + 3600}"
+
+    sm = StreamManager(resolve_fn=slow_resolve, on_ensure_prefetchers=lambda: None)
+    try:
+        assert sm.prefetch(["ddddddddddd", "eeeeeeeeeee"]) == 2
+        assert sm._prefetch_q.qsize() == 2
+
+        t = threading.Thread(target=sm.resolve, args=("fffffffffff",))
+        t.start()
+        assert started.wait(3)
+        sm.reset()
+        release.set()
+        t.join(3)
+
+        assert not sm.cached("fffffffffff"), "in-flight resolve must not cache pre-reset URL"
+        assert sm._prefetch_q.qsize() == 0, "reset() must drain queued prefetch entries"
+        assert len(sm._prefetching) == 0
+    finally:
+        sm.close()
+
+
+def test_runtime_close_stops_visitor_and_prefetch_worker_threads():
+    from tapedeck.runtime import Runtime
+    from tapedeck.streams import StreamManager
+
+    rt = Runtime(
+        ytm=FakeYTM(),
+        outside=FakeOutside(),
+        visitor=FakeVisitor(),
+        streams=StreamManager(resolve_fn=lambda vid: f"https://cdn.invalid/{vid}?expire={int(time.time()) + 3600}"),
+    )
+    rt.report_play("aaaaaaaaaaa")
+    rt._visitor_q.join()
+    assert rt.streams.prefetch(["bbbbbbbbbbb"]) == 1
+    rt.streams._prefetch_q.join()
+
+    vis_worker = rt._visitor_worker
+    pf_workers = list(rt.streams._prefetch_workers)
+    assert vis_worker is not None and vis_worker.is_alive()
+    assert pf_workers and any(w.is_alive() for w in pf_workers)
+
+    rt.close()
+    vis_worker.join(timeout=2.0)
+    for w in pf_workers:
+        w.join(timeout=2.0)
+    assert not vis_worker.is_alive(), "Runtime.close() must stop the visitor worker thread"
+    assert all(not w.is_alive() for w in pf_workers), "Runtime.close() must stop prefetch worker threads"
+
+
+def test_cover_cache_warm_cleans_warming_on_non_request_error_and_close(tmp_path):
+    from tapedeck.covers import CoverCache
+
+    def explode(url: str, **kw):
+        raise RuntimeError("unexpected decode error")
+
+    cc = CoverCache(http_get=explode, data_dir=lambda: tmp_path / "c")
+    feed = {"shelves": [{"items": [{"cover": "https://lh3.googleusercontent.com/boom=w60-h60"}]}]}
+    try:
+        with pytest.raises(RuntimeError, match="unexpected decode error"):
+            cc.warm(feed)
+        assert not cc._warming, "_warming must be discarded even on non-RequestException errors"
+    finally:
+        cc.close()
+    assert not cc._warming
+
+
+def test_thread_start_failure_handled_in_retune_prefetch_and_report_play(tmp_path, monkeypatch):
+    from tapedeck import service
+    from tapedeck.feeds import FeedCache
+    from tapedeck.runtime import Runtime
+    from tapedeck.streams import StreamManager
+
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "lib"))
+
+    fc = FeedCache(spare_quiet=10, rebuild_after=1)
+    sm = StreamManager(resolve_fn=lambda vid: f"https://cdn.invalid/{vid}?expire={int(time.time()) + 3600}")
+    rt = Runtime(ytm=FakeYTM(), outside=FakeOutside(), visitor=FakeVisitor(), feeds=fc, streams=sm)
+    d = service.Deck("owner", runtime=rt)
+    try:
+        fc._feeds["owner"] = {"generated": time.time(), "shelves": [], "events": 0, "sig": ""}
+        monkeypatch.setattr(threading.Timer, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+        d._spare_soon()
+        assert "owner" not in fc._spare_timers, "failed Timer.start() must not leave a dead timer registered"
+
+        monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+        # Foreground prefetch and report_play must not crash on thread exhaustion.
+        assert sm.prefetch(["ggggggggggg"]) >= 0
+        rt.report_play("ggggggggggg")
+    finally:
+        d.close()
+        rt.close()
+
+
+def test_import_library_and_agent_mcp_inherit_explicit_runtime(tmp_path, monkeypatch):
+    from tapedeck import agent, service
+    from tapedeck.feeds import FeedCache
+    from tapedeck.runtime import Runtime
+
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "lib"))
+
+    seen_rt = []
+    orig_bulk = service._bulk_thread
+
+    def spy_bulk(iid, account, ytm=None, runtime=None):
+        seen_rt.append(runtime)
+        return orig_bulk(iid, account, ytm=ytm, runtime=runtime)
+
+    monkeypatch.setattr(service, "_bulk_thread", spy_bulk)
+
+    custom_ytm = FakeYTM()
+    rt = Runtime(ytm=custom_ytm, outside=FakeOutside(), visitor=FakeVisitor(), feeds=FeedCache(spare_quiet=0))
+    try:
+        # 1. Deck.import_library forwards runtime=self.runtime to _bulk_thread.
+        from tapedeck import exports
+
+        class DummyExport(exports.Export):
+            def __init__(self):
+                super().__init__({})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(
+            exports,
+            "read",
+            lambda ex: exports.Library(
+                service="spotify",
+                playlists=[],
+                likes=[exports.Track(title="Song 1", artists=["Artist 1"])],
+                artists=[],
+            ),
+        )
+        d = service.Deck("owner", runtime=rt)
+        try:
+            d.import_library(DummyExport())
+        finally:
+            d.close()
+        service.wait_imports(timeout=5)
+        assert seen_rt == [rt], f"Deck.import_library leaked to default runtime: {seen_rt}"
+
+        # 2. agent.build_mcp(runtime=rt) creates Deck("agent", runtime=rt).
+        mcp = agent.build_mcp(runtime=rt)
+        assert mcp is not None
+    finally:
+        rt.close()

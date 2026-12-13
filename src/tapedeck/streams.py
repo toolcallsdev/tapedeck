@@ -41,7 +41,7 @@ class _BoundedLifoQueue:
         self.maxlen = maxlen
         self._lock = lock if lock is not None else threading.Lock()
         self._inflight = inflight if inflight is not None else set()
-        self._q: collections.deque[str] = collections.deque()
+        self._q: collections.deque[str | None] = collections.deque()
         self._cond = threading.Condition(self._lock)
         self._unfinished = 0
 
@@ -51,7 +51,8 @@ class _BoundedLifoQueue:
                 return False
             if len(self._q) >= self.maxlen:
                 evicted = self._q.popleft()
-                self._inflight.discard(evicted)
+                if evicted is not None:
+                    self._inflight.discard(evicted)
                 self._unfinished = max(0, self._unfinished - 1)
             self._inflight.add(vid)
             self._q.append(vid)
@@ -59,7 +60,7 @@ class _BoundedLifoQueue:
             self._cond.notify()
             return True
 
-    def get(self) -> str:
+    def get(self) -> str | None:
         with self._cond:
             while not self._q:
                 self._cond.wait()
@@ -72,6 +73,19 @@ class _BoundedLifoQueue:
             self._unfinished = max(0, self._unfinished - 1)
             if self._unfinished == 0:
                 self._cond.notify_all()
+
+    def drain(self) -> None:
+        with self._cond:
+            self._q.clear()
+            self._inflight.clear()
+            self._unfinished = 0
+            self._cond.notify_all()
+
+    def stop(self, count: int) -> None:
+        with self._cond:
+            for _ in range(count):
+                self._q.append(None)
+            self._cond.notify_all()
 
     def join(self) -> None:
         with self._cond:
@@ -139,6 +153,8 @@ class StreamManager:
         self._streams_inflight: dict[str, list] = {}  # video_id -> [Event, url | None, Exception | None]
         self._streams_lock = threading.Lock()
         self._streams_gen: dict[str, int] = {}
+        self._reset_epoch: int = 0
+        self._closed: bool = False
 
         self._health: dict = {"youtube": None, "at": None, "detail": "not checked yet", "switch_requested": None}
         self._health_lock = threading.Lock()
@@ -236,6 +252,8 @@ class StreamManager:
     def prefetch(self, video_ids) -> int:
         """Look audio URLs up in the background so the first play starts at once (~3 s cold vs ~0.2 s warm).
         Fire and forget: invalid ids, cached ids and ids already queued are skipped. Returns how many were queued."""
+        if self._closed:
+            return 0
         batch: list[str] = []
         seen: set[str] = set()
         for vid in list(video_ids or [])[:10]:
@@ -254,6 +272,8 @@ class StreamManager:
     def _prefetch_work(self) -> None:
         while True:
             vid = self._prefetch_q.get()
+            if vid is None:
+                return
             try:
                 if not self.cached(vid):
                     if self._on_prefetch_resolve is not None:
@@ -272,10 +292,16 @@ class StreamManager:
 
     def _ensure_prefetchers(self) -> None:
         with self._prefetch_lock:
+            if self._closed:
+                return
             self._prefetch_workers[:] = [t for t in self._prefetch_workers if t.is_alive()]
             while len(self._prefetch_workers) < self._prefetch_workers_limit:
                 t = threading.Thread(target=self._prefetch_work, name="tapedeck-prefetch", daemon=True)
-                t.start()
+                try:
+                    t.start()
+                except RuntimeError:
+                    logger.warning("could not start prefetch worker thread")
+                    break
                 self._prefetch_workers.append(t)
 
     def prefetch_feed(self, shelves: list[dict]) -> None:
@@ -295,6 +321,7 @@ class StreamManager:
         with self._streams_lock:
             streams = self._streams_map()
             inflight = self._inflight_map()
+            my_epoch = self._reset_epoch
             if not fresh:
                 hit = streams.get(video_id)
                 if hit and time.time() < hit[1]:
@@ -318,7 +345,9 @@ class StreamManager:
             if wait_slot[1] is not None:
                 return wait_slot[1]
         if slot is None:
-            my_gen = self._streams_gen.get(video_id, 0)
+            with self._streams_lock:
+                my_epoch = self._reset_epoch
+                my_gen = self._streams_gen.get(video_id, 0)
         try:
             if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
                 (self._reset_fast_fn or stream.reset_fast)()
@@ -333,7 +362,7 @@ class StreamManager:
             expires_at = exp_ts - 600
             with self._streams_lock:
                 streams = self._streams_map()
-                if self._streams_gen.get(video_id, 0) == my_gen:
+                if self._reset_epoch == my_epoch and self._streams_gen.get(video_id, 0) == my_gen:
                     streams[video_id] = (url, expires_at)
                     if len(streams) > 500:
                         for k in sorted(streams, key=lambda k: streams[k][1])[:100]:
@@ -355,10 +384,22 @@ class StreamManager:
 
     def reset(self) -> None:
         with self._streams_lock:
-            self._streams.clear()
-            self._streams_gen.clear()
+            self._reset_epoch += 1
+            streams = self._streams_map()
+            inflight = self._inflight_map()
+            for k in set(streams) | set(inflight) | set(self._streams_gen):
+                self._streams_gen[k] = self._streams_gen.get(k, 0) + 1
+            streams.clear()
         with self._health_lock:
             self._health.update(youtube=None, at=None, detail="not checked yet", switch_requested=None)
             self._vpn_switching = False
+        self._prefetch_q.drain()
+
+    def close(self) -> None:
         with self._prefetch_lock:
-            self._prefetching.clear()
+            self._closed = True
+            alive = sum(1 for t in self._prefetch_workers if t.is_alive())
+            self._prefetch_workers.clear()
+        self.reset()
+        if alive:
+            self._prefetch_q.stop(alive)

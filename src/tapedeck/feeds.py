@@ -66,6 +66,7 @@ class FeedCache:
         self._spare_again: dict[str, tuple[bool, bool]] = {}
         self._spare_timers: dict[str, threading.Timer] = {}
         self._spare_gen: dict[str, int] = {}
+        self._reset_epoch: int = 0
         self._spares_guard = threading.Condition()
 
     def get(self, key: str) -> dict | None:
@@ -101,13 +102,17 @@ class FeedCache:
             timer.cancel()
 
     def reset(self) -> None:
-        """Cancel all timers and clear cached feeds and spares (used for test teardown and clean shutdown)."""
-        self._feeds.clear()
+        """Cancel all timers, bump generation/epoch, and clear cached feeds and spares."""
         with self._spares_guard:
+            self._reset_epoch += 1
+            for k in set(self._feeds) | set(self._spares) | set(self._spare_timers) | set(self._spare_gen):
+                self._spare_gen[k] = self._spare_gen.get(k, 0) + 1
             timers = list(self._spare_timers.values())
             self._spare_timers.clear()
+            self._feeds.clear()
             self._spares.clear()
             self._spare_again.clear()
+            self._spares_guard.notify_all()
         for timer in timers:
             timer.cancel()
 
@@ -176,6 +181,7 @@ class FeedCache:
         scope: str,
         account: str,
         cache_key: str,
+        epoch: int,
         gen: int,
         promote: bool,
         fresh: bool,
@@ -184,7 +190,7 @@ class FeedCache:
         with self._spares_guard:
             if self._spare_timers.get(cache_key) is threading.current_thread():
                 self._spare_timers.pop(cache_key, None)
-            if self._spare_gen.get(cache_key, 0) != gen:
+            if self._reset_epoch != epoch or self._spare_gen.get(cache_key, 0) != gen:
                 return
         self.start_spare(scope, account, cache_key, make_deck=make_deck, promote=promote, fresh=fresh)
 
@@ -209,6 +215,7 @@ class FeedCache:
                 expired = bool(base) and time.time() - base["generated"] > ttl
                 if refresh or must or expired:
                     with self._spares_guard:
+                        epoch = self._reset_epoch
                         gen = self._spare_gen.get(deck.key, 0)
                     shown = impressions(base) if base and not must else {}
                     spare = self.take_spare(deck, sig) if (refresh or expired) and not must else None
@@ -226,7 +233,7 @@ class FeedCache:
                         base["events"] = deck._tuning_count()
                     base["shown"] = shown
                     with self._spares_guard:
-                        cleared = self._spare_gen.get(deck.key, 0) != gen
+                        cleared = self._reset_epoch != epoch or self._spare_gen.get(deck.key, 0) != gen
                         if not cleared:
                             self._feeds[deck.key] = base
                     if not cleared:
@@ -316,6 +323,7 @@ class FeedCache:
         quiet = _val(self._spare_quiet)
         with self._spares_guard:
             ready = list(self._spares.get(deck.key) or [])
+            epoch = self._reset_epoch
             gen = self._spare_gen.get(deck.key, 0)
         count = deck._tuning_count()
         if ready and count - ready[0].get("events", 0) < rebuild_after:
@@ -324,17 +332,23 @@ class FeedCache:
         timer = threading.Timer(
             quiet,
             self._fire_spare_timer,
-            args=(deck.scope, deck.account, deck.key, gen, promote, True, make_deck),
+            args=(deck.scope, deck.account, deck.key, epoch, gen, promote, True, make_deck),
         )
         timer.daemon = True
         with self._spares_guard:
-            if self._spare_gen.get(deck.key, 0) != gen or deck.key not in self._feeds:
+            if self._reset_epoch != epoch or self._spare_gen.get(deck.key, 0) != gen or deck.key not in self._feeds:
                 return
             old = self._spare_timers.pop(deck.key, None)
             self._spare_timers[deck.key] = timer
         if old:
             old.cancel()
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            with self._spares_guard:
+                if self._spare_timers.get(deck.key) is timer:
+                    self._spare_timers.pop(deck.key, None)
+            logger.exception("could not start feed retune timer")
 
     def build_spare(self, deck, key: str, promote: bool = False, fresh: bool = False) -> None:
         """Runs holding spare_lock(key). With `fresh`, replace what is built ahead (from older listening), and
@@ -360,6 +374,7 @@ class FeedCache:
         depth = _val(self._spare_depth)
         events, sig = deck._tuning_count(), deck._sig()
         with self._spares_guard:
+            epoch = self._reset_epoch
             gen = self._spare_gen.get(key, 0)
         current = None
         if promote:
@@ -377,7 +392,7 @@ class FeedCache:
         spare.update(sig=sig, events=events, gen=gen, shown=shown)
         now = self._feeds.get(key)
         with self._spares_guard:
-            cleared = self._spare_gen.get(key, 0) != gen
+            cleared = self._reset_epoch != epoch or self._spare_gen.get(key, 0) != gen
         if now is None or now.get("sig") != sig or cleared:
             return False  # history cleared or rules changed while building: built from the old state
         # Never wait for the feed lock here: a refresh holding it may be waiting for this build (take_spare).
@@ -386,7 +401,7 @@ class FeedCache:
             promoted = False
             try:
                 with self._spares_guard:
-                    if self._feeds.get(key) is base and self._spare_gen.get(key, 0) == gen:
+                    if self._feeds.get(key) is base and self._reset_epoch == epoch and self._spare_gen.get(key, 0) == gen:
                         self._feeds[key] = current
                         promoted = True
                 if promoted and deck.scope == "owner":
@@ -394,7 +409,7 @@ class FeedCache:
             finally:
                 feed_lock.release()
         with self._spares_guard:
-            if self._spare_gen.get(key, 0) != gen:
+            if self._reset_epoch != epoch or self._spare_gen.get(key, 0) != gen:
                 return False
             self._spares[key] = [spare] if fresh else [*(self._spares.get(key) or []), spare][-depth:]
             self._spares_guard.notify_all()

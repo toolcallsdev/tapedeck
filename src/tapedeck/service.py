@@ -578,7 +578,7 @@ def _bulk_thread(iid: int, account: str, ytm: YTM | None = None, runtime: Runtim
     return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
 
 
-def resume_imports() -> int:
+def resume_imports(runtime: Runtime | None = None) -> int:
     """At start: carry on with every library import a stopped server left half done. These are owed, so they don't
     wait for room under IMPORTS_MAX (finished ones are let go when the next import is checked)."""
     try:
@@ -588,7 +588,7 @@ def resume_imports() -> int:
         return 0
     started = 0
     for iid, account in todo:
-        t = _bulk_thread(iid, account)
+        t = _bulk_thread(iid, account, runtime=runtime)
         try:
             t.start()
         except RuntimeError:
@@ -928,7 +928,7 @@ class Deck:
                 iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
             except ImportRunning as e:  # two uploads at once: the second one stops here
                 raise Conflict(str(e)) from e
-            t = _bulk_thread(iid, account, self.ytm)
+            t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime)
             t.start()
             started = True
             with _imports_lock:

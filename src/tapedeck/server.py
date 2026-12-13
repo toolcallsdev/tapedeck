@@ -919,7 +919,7 @@ def r_stream(request):
     whole = not request.headers.get("range")
     # identity: requests would otherwise offer gzip, and a compressed answer's byte ranges and lengths aren't the audio's.
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-", "Accept-Encoding": "identity"}
-    http_get = _http_get if is_default else rt.covers.http_get
+    http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
     up = None
     for attempt in (0, 1):
         up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
@@ -1096,7 +1096,8 @@ class _LazyMCP:
     When attached to the outer ASGI lifespan's task group, the MCP sub-app's lifespan is entered and exited in one
     dedicated task inside that group so AnyIO cancel scopes always exit in the same task that entered them."""
 
-    def __init__(self):
+    def __init__(self, runtime: service.Runtime | None = None):
+        self._runtime = runtime
         self._mcp_app = None
         self._tg = None
         self._shutdown = None
@@ -1127,11 +1128,16 @@ class _LazyMCP:
             raise
 
     @staticmethod
-    def _build_app():
+    def _build_app(runtime: service.Runtime | None = None):
         from .agent import build_mcp
-        return build_mcp().streamable_http_app(
+        return build_mcp(runtime=runtime).streamable_http_app(
             streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
         )
+
+    def _build_for_runtime(self):
+        if self._runtime is None or self._runtime is service.default_runtime():
+            return self._build_app()
+        return self._build_app(self._runtime)
 
     async def __call__(self, scope, receive, send) -> None:
         app = self._mcp_app
@@ -1142,14 +1148,14 @@ class _LazyMCP:
         tg, shutdown, lock = self._tg, self._shutdown, self._lock
         if tg is None or shutdown is None or lock is None:
             # Invoked without lifespan (e.g. direct ASGI transport): enter stateless lifespan for this call.
-            mcp_app = await anyio.to_thread.run_sync(self._build_app)
+            mcp_app = await anyio.to_thread.run_sync(self._build_for_runtime)
             async with mcp_app.router.lifespan_context(mcp_app):
                 await mcp_app(scope, receive, send)
             return
         async with lock:
             app = self._mcp_app
             if app is None:
-                mcp_app = await anyio.to_thread.run_sync(self._build_app)
+                mcp_app = await anyio.to_thread.run_sync(self._build_for_runtime)
                 if self._tg is not tg or shutdown.is_set():
                     async with mcp_app.router.lifespan_context(mcp_app):
                         await mcp_app(scope, receive, send)
@@ -1169,14 +1175,14 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                runtime: service.Runtime | None = None) -> Auth:
     toks = toks or tokens()
     rt = runtime if runtime is not None else service.default_runtime()
-    lazy_mcp = _LazyMCP()
+    lazy_mcp = _LazyMCP(runtime=rt)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
         import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
-        service.resume_imports()  # a library import the last run left half done carries on
+        service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
         Store().prune_xmatch()
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)

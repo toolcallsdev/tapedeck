@@ -232,9 +232,31 @@ mod mac {
     /// Rename `from` to `to` only if nothing is at `to` (`renamex_np` with `RENAME_EXCL`), so a folder made there
     /// meanwhile is never silently replaced.
     pub fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+        rename_excl_with(from, to, |a, b| {
+            // SAFETY: two valid NUL-terminated paths; the call only reads them.
+            if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        })
+    }
+
+    /// `rename_excl` with the exclusive rename passed in (tests inject a volume that can't do it). A volume without
+    /// `RENAME_EXCL` (ExFAT, SMB or NFS home folders) answers ENOTSUP, ENOSYS or EINVAL, as `update::swap`'s
+    /// exchange does: then whatever is at `to` is refused, and a plain rename does the rest (a folder rename can't
+    /// replace a file, a link or a folder with something in it).
+    pub fn rename_excl_with(
+        from: &Path,
+        to: &Path,
+        excl: impl FnOnce(&std::ffi::CStr, &std::ffi::CStr) -> io::Result<()>,
+    ) -> io::Result<()> {
         let (Some(a), Some(b)) = (c_path(from), c_path(to)) else { return Err(io::ErrorKind::InvalidInput.into()) };
-        // SAFETY: two valid NUL-terminated paths; the call only reads them.
-        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        match excl(&a, &b) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)) || e.kind() == io::ErrorKind::Unsupported => {
+                if fs::symlink_metadata(to).is_ok() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                fs::rename(from, to)
+            }
+            r => r,
+        }
     }
 
     /// Move this copy: where it goes, then the copy (see `install_copy`).
@@ -747,6 +769,16 @@ mod tests {
             assert!(a.is_dir() && b.is_dir());
             rename_excl(&a, &d.join("c")).unwrap();
             assert!(!a.exists() && d.join("c").is_dir());
+            // A volume without RENAME_EXCL (ENOTSUP): something already there is still refused, else a plain rename.
+            let unsupported = |_: &std::ffi::CStr, _: &std::ffi::CStr| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)) };
+            let (c, e) = (d.join("c"), d.join("e"));
+            assert_eq!(rename_excl_with(&c, &b, unsupported).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(c.is_dir() && b.is_dir(), "both stay");
+            rename_excl_with(&c, &e, unsupported).unwrap();
+            assert!(!c.exists() && e.is_dir(), "the fallback renames");
+            let other = |_: &std::ffi::CStr, _: &std::ffi::CStr| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::EACCES)) };
+            assert_eq!(rename_excl_with(&e, &d.join("f"), other).unwrap_err().raw_os_error(), Some(libc::EACCES), "other errors pass through");
+            assert!(e.is_dir());
         }
 
         /// An installed copy loses its quarantine at launch (every file, only when there is one).

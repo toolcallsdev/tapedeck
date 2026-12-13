@@ -68,25 +68,19 @@ struct LibraryPage: View {
                 LibraryEmpty(glyph: Icon.search.rawValue, title: "No songs match \(filter.trimmingCharacters(in: .whitespacesAndNewlines))",
                              line: "Filter looks at the title, artist and album.")
             } else {
-                // Rows without a job keep the width of the "more" button when other rows have one, so the checks line up.
-                let menus = rows.contains { $0.job != nil }
                 LazyVStack(spacing: 0) {
                     ForEach(Array(shown.enumerated()), id: \.offset) { i, t in
                         LibrarySongRow(track: t, playing: isPlaying(t)) { play(shown, at: i) } trailing: {
                             LibraryGlyph(code: LibraryIcon.checkCircle, size: Th.iconSm, color: Th.accent)
-                                .frame(width: Th.stateSlot)
-                            if let job = t.job {
-                                Menu {
+                                .frame(width: Th.stateSlot, height: Th.minTap)
+                            // The Mac's row menu (`row_menu`): Copy link, then Undo this download for a job's row.
+                            LibraryRowMenu(track: t, toast: $toast) {
+                                if let job = t.job {
                                     Button("Undo this download", role: .destructive) {
                                         undoJob = job
                                         askUndo = true
                                     }
-                                } label: {
-                                    LibraryMore()
                                 }
-                                .accessibilityLabel("More")
-                            } else {
-                                Color.clear.frame(width: menus ? Th.minTap : Th.s8, height: Th.minTap)
                             }
                         }
                     }

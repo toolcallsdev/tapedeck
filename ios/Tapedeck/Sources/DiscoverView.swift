@@ -158,13 +158,7 @@ struct QuickShelf: View {
                     HStack(spacing: 0) {
                         SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t)
                         if t.songLink != nil {
-                            Button { more = Picked(track: t) } label: {
-                                // `ICON` (18), not `ICON_SM`: at 16 the outline cut's dots are so small that `text-2`
-                                // reads fainter than it is.
-                                Glyph(icon: .more, size: Th.icon, color: Th.text2)
-                                    .frame(width: Th.minTap, height: Th.minTap)
-                                    .contentShape(Rectangle())
-                            }
+                            Button { more = Picked(track: t) } label: { LibraryMore() }
                             .buttonStyle(PressFade())
                             .accessibilityLabel("More for \(t.title)")
                             .accessibilityIdentifier("song-more")
@@ -295,10 +289,8 @@ struct SongRow: View {
             Cover(url: track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
             VStack(alignment: .leading, spacing: 0) {
                 Text(track.title).style(Th.title, player.isCurrent(track) ? Th.accent : Th.text).lineLimit(1)
-                // The artists' line is always there, blank when a song has none, so every row has one height and
-                // every title sits on one line across the shelf.
-                Text(track.artistLine.isEmpty ? " " : track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
-                    .accessibilityHidden(track.artistLine.isEmpty)
+                // A song with no artist keeps its title in the middle of the row, level with the cover and "…".
+                if !track.artistLine.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
             }
             Spacer(minLength: 0)
         }

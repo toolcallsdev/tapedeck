@@ -141,7 +141,8 @@ struct LibrarySongRow<Trailing: View>: View {
         }
         // The row is 8 pt wider than its content on the left, as the Mac's rows are, so the pressed fill has room.
         .padding(.leading, Th.pageInset390 - Th.s8)
-        .padding(.trailing, Th.s8)
+        // The "…" sits where Discover's does: the Mac's 40 pt button 8 pt from the edge, in a 44 pt tap target.
+        .padding(.trailing, Th.s8 - (Th.minTap - Th.touch) / 2)
     }
 
     /// The Mac's hovered row: `fill-1` with the row radius, here while the finger is down.
@@ -153,12 +154,45 @@ struct LibrarySongRow<Trailing: View>: View {
     }
 }
 
-/// The "more" button of a row: the glyph in a 44 pt tap target.
+/// The "more" glyph of every song row (Discover, Library, Likes, album and artist pages): `text-2` at full
+/// opacity, `ICON` (18) in a 44 pt tap target. At `ICON_SM` (16) the outline cut's dots read fainter than `text-2`.
 struct LibraryMore: View {
     var body: some View {
-        Glyph(icon: .more, size: Th.iconSm, color: Th.text2)
+        Glyph(icon: .more, size: Th.icon, color: Th.text2)
             .frame(width: Th.minTap, height: Th.minTap)
             .contentShape(Rectangle())
+    }
+}
+
+/// A row's "…" menu on Library and Likes: the page's own items, then the Mac's Copy link (`row_menu`), which shows
+/// its "Link copied" toast. A row with nothing to offer keeps the button's width, so every state slot lines up.
+struct LibraryRowMenu<Items: View>: View {
+    let track: Track
+    @Binding var toast: String?
+    let items: Items
+
+    init(track: Track, toast: Binding<String?>, @ViewBuilder items: () -> Items) {
+        self.track = track
+        self._toast = toast
+        self.items = items()
+    }
+
+    var body: some View {
+        if let link = track.songLink {
+            Menu {
+                items
+                Button("Copy link") {
+                    UIPasteboard.general.string = link
+                    toast = "Link copied"
+                }
+            } label: {
+                LibraryMore()
+            }
+            .accessibilityLabel("More for \(track.title)")
+            .accessibilityIdentifier("row-more")
+        } else {
+            Color.clear.frame(width: Th.minTap, height: Th.minTap)
+        }
     }
 }
 

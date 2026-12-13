@@ -123,7 +123,7 @@ struct ShellHeader: View {
             .accessibilityElement(children: .combine)
             Spacer(minLength: Th.s12)
             // The web player's `.p-avatar`: a 36 pt circle on `fill-2` with a `line-2` ring and an 18 pt icon, in a
-            // 44 pt tap target. The circle's edge sits 12 pt from the screen edge, where the Mac puts its button.
+            // 44 pt tap target. The ring sits 16 pt from the screen edge, as the logo does on the left.
             Button { router.menuOpen.toggle() } label: {
                 Glyph(icon: .user, size: Th.icon, color: router.menuOpen ? Th.text : Th.text2)
                     .frame(width: Th.pRoundButton, height: Th.pRoundButton)
@@ -139,13 +139,16 @@ struct ShellHeader: View {
         }
         .frame(minHeight: Th.header390)
         .padding(.leading, Th.headerPadL390)
-        .padding(.trailing, Th.headerPadR390 - (Th.minTap - Th.pRoundButton) / 2)
+        .padding(.trailing, Th.headerPadL390 - (Th.minTap - Th.pRoundButton) / 2)
     }
 }
 
 /// The Library tab's pages in one sideways row (the Mac frame's page pills: 36 pt high, the current one white).
 struct SectionPills: View {
     @Environment(Router.self) private var router
+    /// The right edge of the last pill, where the row shows it, and the width the row shows.
+    @State private var pillsEnd: CGFloat = 0
+    @State private var rowW: CGFloat = 0
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -167,20 +170,27 @@ struct SectionPills: View {
                         .id(s)
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).maxX } action: { pillsEnd = $0 }
                 // The first pill starts at the 16 pt page margin, as the page's text does.
                 .padding(.horizontal, Th.pageInset390)
             }
-            // The row runs past the screen: its last 16 pt fade out, so a cut pill reads as more to scroll to.
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowW = $0 }
+            // While a pill runs past the screen's edge the row's last 16 pt fade out, so the cut pill reads as more
+            // to scroll to. When every pill shows (or the row is scrolled to its end) there is no fade.
             .mask {
                 HStack(spacing: 0) {
                     Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: Th.pageInset390)
+                    LinearGradient(colors: [.black, .black.opacity(overflows ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: Th.pageInset390)
                 }
             }
             .onChange(of: router.section) { _, s in withAnimation { proxy.scrollTo(s, anchor: .center) } }
             .onAppear { proxy.scrollTo(router.section, anchor: .center) }
         }
     }
+
+    /// A pill is cut by the right edge of the screen.
+    private var overflows: Bool { rowW > 0 && pillsEnd > rowW + Th.lineW }
 }
 
 /// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
@@ -287,11 +297,12 @@ struct MiniCapsule: View {
             Button { router.nowPlayingOpen = true } label: {
                 HStack(spacing: Th.pCapsuleTextGap) {
                     Cover(url: player.current?.cover, px: 96, size: Th.coverCapsule390, radius: Th.rShelfCover)
+                    // `.p-t`: flex 1, so the title and artists use every point up to the buttons before they cut.
                     VStack(alignment: .leading, spacing: 0) {
                         Text(player.current?.title ?? "").style(Th.title).lineLimit(1)
                         if !artists.isEmpty { Text(artists).style(Th.secondary, Th.text2).lineLimit(1) }
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -307,11 +318,12 @@ struct MiniCapsule: View {
         .padding(.trailing, Th.pCapsulePadR)
         .frame(height: Th.pCapsuleH)
         .overlay(alignment: .bottom) {
-            // `.p-prog`: the rail is white at 10%, the played part is `text`, 20 pt in from each end. It sits 4 pt above
-            // the capsule's lower edge, inside the border, so the border and the line don't run together.
-            Th.fill2.frame(height: Th.capsuleLine390)
+            // `.p-prog`: a 2 pt `rail` with the played part filled in `accent` (`.p-prog i`), 20 pt in from each end.
+            // It sits 4 pt above the capsule's lower edge, inside the border, so the border and the line don't run
+            // together.
+            Th.rail.frame(height: Th.capsuleLine390)
                 .overlay(alignment: .leading) {
-                    GeometryReader { g in Th.text.frame(width: g.size.width * part) }
+                    GeometryReader { g in Th.accent.frame(width: g.size.width * part) }
                 }
                 .clipShape(Capsule())
                 .padding(.horizontal, Th.pProgInset)
@@ -378,7 +390,7 @@ struct AccountMenu: View {
             .shadow(color: .black.opacity(Th.shadowToast.a), radius: Th.shadowToast.blur / 2, y: Th.shadowToast.y)
             // Under the account button: its right edge lines up with the circle's, its top 4 pt below the circle.
             .padding(.top, (Th.header390 + Th.pRoundButton) / 2 + Th.s4)
-            .padding(.trailing, Th.headerPadR390)
+            .padding(.trailing, Th.headerPadL390)
             .accessibilityAddTraits(.isModal)
         }
         .transition(.opacity)

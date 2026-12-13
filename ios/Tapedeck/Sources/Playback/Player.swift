@@ -253,6 +253,7 @@ final class Player {
         activateAudioSession()
         music.play()
         isPlaying = true
+        runDemoClock()
         updateNowPlaying()
     }
 
@@ -350,6 +351,20 @@ final class Player {
         return false
         #endif
     }()
+
+    /// Demo mode streams nothing, so nothing moves the clock: it runs here, a second a second while playing, so the
+    /// capsule's progress line and Now Playing's seek bar can be looked at part way through a song.
+    @ObservationIgnored private var demoClock: Task<Void, Never>?
+    private func runDemoClock() {
+        guard Self.demo, demoClock == nil else { return }
+        demoClock = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return }
+                if self.isPlaying, self.current != nil { self.time = min(self.time + 1, self.duration) }
+            }
+        }
+    }
 
     /// Asks the stream why it failed: the server's own words, or "can't reach the server".
     private func explainFailure(_ track: Track) {

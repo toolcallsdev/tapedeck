@@ -258,9 +258,7 @@ struct BrowseMore: View {
                 if let album { Button("Go to album") { actions.open(album) } }
                 if let artist { Button("Go to artist") { actions.open(artist) } }
             } label: {
-                Glyph(icon: .more, size: Th.iconSm, color: Th.text2)
-                    .frame(width: Th.minTap, height: Th.minTap)
-                    .contentShape(Rectangle())
+                LibraryMore()
             }
             .accessibilityLabel("More for \(track.title)")
         }

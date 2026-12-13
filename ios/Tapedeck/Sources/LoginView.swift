@@ -42,12 +42,12 @@ struct LoginView: View {
                     }
                     .frame(maxWidth: Th.loginW)
                     .padding(.horizontal, Th.pageInset390)
-                    .padding(.vertical, Th.s16)
+                    .padding(.top, Th.loginTop390)
+                    .padding(.bottom, Th.s16)
                     // Its own height, whatever the screen offers: a fixed offer makes the stack cut long lines short.
                     .fixedSize(horizontal: false, vertical: true)
-                    // Centred, as on the Mac. With the keyboard up the space is shorter than the card, so the card
-                    // starts at the top and the three fields stay above the keyboard.
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                    // Pinned to the top: an error line under a field adds height below it, and nothing above moves.
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .top)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollBounceBehavior(.basedOnSize)

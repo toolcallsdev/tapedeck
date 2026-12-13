@@ -28,7 +28,8 @@ struct LikesPage: View {
         let songs = rows ?? []
         let items = songs.compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
         return HStack(spacing: Th.s8) {
-            LibraryPill(icon: .play, title: "Play all", kind: .primary) { play(at: 0) }
+            // The same Play all as Library's (`Pill::Secondary` in `library_view`).
+            LibraryPill(icon: .play, title: "Play all") { play(at: 0) }
                 .disabled(songs.isEmpty)
                 .accessibilityIdentifier("likes-play-all")
             LibraryPill(icon: .download, title: "Download all") { download(items, "your likes") }
@@ -47,27 +48,22 @@ struct LikesPage: View {
                 // The Mac's line names a keyboard shortcut; this one is the web player's phone page.
                 LibraryEmpty(glyph: Icon.heart.rawValue, title: "No likes yet", line: "Tap Like on a song and it shows up here.")
             } else {
-                // Rows already in the library have no menu; they keep its width when other rows have one.
-                let menus = rows.contains { !$0.owned && DownloadItem($0) != nil }
                 LazyVStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { i, t in
                         LibrarySongRow(track: t, playing: isPlaying(t)) { play(at: i) } trailing: {
+                            // The heart is drawn in the 20 pt state slot, where Library draws its check; its 44 pt
+                            // tap target reaches left over the row, not over the "…".
                             Button { unlike(t) } label: {
                                 Glyph(icon: .heart, size: Th.iconSm, fill: true, color: Th.accent)
-                                    .frame(width: Th.minTap, height: Th.minTap)
-                                    .contentShape(Rectangle())
+                                    .frame(width: Th.stateSlot, height: Th.minTap)
+                                    .contentShape(Path(CGRect(x: Th.stateSlot - Th.minTap, y: 0, width: Th.minTap, height: Th.minTap)))
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Unlike \(t.title)")
-                            if !t.owned, let item = DownloadItem(t) {
-                                Menu {
+                            LibraryRowMenu(track: t, toast: $toast) {
+                                if !t.owned, let item = DownloadItem(t) {
                                     Button("Download to library") { download([item], t.title) }
-                                } label: {
-                                    LibraryMore()
                                 }
-                                .accessibilityLabel("More")
-                            } else if menus {
-                                Color.clear.frame(width: Th.minTap, height: Th.minTap)
                             }
                         }
                         .opacity(leaving.contains(t.videoId ?? "") ? 0 : 1)

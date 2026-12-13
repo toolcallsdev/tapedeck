@@ -1430,27 +1430,39 @@ mod host {
 
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
     /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
-    fn powershell(script: &str) -> Option<String> {
-        // UTF-8 out: redirected Windows PowerShell otherwise writes the OEM code page, and a name like "José"
-        // would never match.
-        let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}");
+    /// Every error stops the script, even one PowerShell would step past (a command or module that can't load, a
+    /// script blocked by Constrained Language Mode, AppLocker or WDAC): it exits 1 and this is `None`, as is a
+    /// PowerShell that can't start or doesn't finish in 20 s. Only a script that ran to the end gives its output.
+    pub(super) fn powershell(script: &str) -> Option<String> {
+        // UTF-8 out: redirected Windows PowerShell otherwise writes the OEM code page. Setting it is inside the
+        // `try`, since Constrained Language Mode refuses it.
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; try {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; {script} }} catch {{ exit 1 }}"
+        );
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         no_window(&mut c);
         let o = output_within(c, Duration::from_secs(20)).ok()?;
         if !o.status.success() {
-            eprintln!("powershell failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            eprintln!("powershell failed ({}): {}", o.status, String::from_utf8_lossy(&o.stderr).trim());
+            return None;
         }
         Some(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
+    /// The state script, with `list` as the command that lists every task (a test passes one that doesn't exist).
+    /// It lists them all and picks ours from the root folder: asking for the root folder alone fails on a computer
+    /// whose root folder is empty.
+    pub(super) fn task_script(list: &str) -> String {
+        format!(
+            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{TASK}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\""
+        )
+    }
+
     /// What Task Scheduler says about our task, or `None` when PowerShell gave no answer (it could not start, failed
-    /// or timed out). Listing the folder fails as a whole (`-ErrorAction Stop`, so nothing is printed), and a task
-    /// missing from a list that worked is `TaskState::Missing`.
+    /// at any point, or timed out). A task missing from a list that worked is `TaskState::Missing`.
     fn ask_task() -> Option<TaskState> {
-        parse_task_state(&powershell(&format!(
-            "$t = Get-ScheduledTask -TaskPath '\\' -ErrorAction Stop | Where-Object TaskName -eq '{TASK}'; \"task`t$(if ($t) {{ [string]$t.State }})\""
-        ))?)
+        parse_task_state(&powershell(&task_script("Get-ScheduledTask"))?)
     }
 
     /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered or nobody could tell.
@@ -1875,6 +1887,12 @@ fn to_trash_patiently(path: &Path) -> Result<(), LocalError> {
 #[cfg_attr(not(windows), allow(dead_code))]
 const LIVE_FILES: [&str; 2] = ["player.lock", "player.ipc"];
 
+/// One of `LIVE_FILES`, compared without case as Windows names are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn live_file(name: &std::ffi::OsStr) -> bool {
+    LIVE_FILES.iter().any(|f| name.to_string_lossy().eq_ignore_ascii_case(f))
+}
+
 /// Windows: the support folder's contents go to the Recycle Bin one by one, all but `LIVE_FILES`, because Windows
 /// won't move a folder with a file open in it, and the app that removes its server from its menu holds
 /// `player.lock`. Those two are then deleted, and the folder too once it is empty (the app quits right after).
@@ -1882,7 +1900,7 @@ const LIVE_FILES: [&str; 2] = ["player.lock", "player.ipc"];
 fn trash_support(support: &Path) -> Result<(), LocalError> {
     let Ok(entries) = fs::read_dir(support) else { return Ok(()) };
     for e in entries.flatten() {
-        if !LIVE_FILES.iter().any(|f| e.file_name() == *f) {
+        if !live_file(&e.file_name()) {
             to_trash_patiently(&e.path())?;
         }
     }
@@ -2214,6 +2232,21 @@ mod tests {
         assert!(!d.join("runtime").exists() && !d.join("port").exists(), "the runtime and settings went");
         drop(lock);
         assert!(trash_support(&d.join("missing")).is_ok(), "no folder: nothing to do");
+        assert!(live_file("PLAYER.LOCK".as_ref()) && live_file("player.ipc".as_ref()));
+        assert!(!live_file("player.lock.old".as_ref()) && !live_file("port".as_ref()));
+    }
+
+    /// The real state script on Windows: when its list command can't run (a module that won't load looks the same
+    /// to PowerShell), the answer is "unknown", which the listener check treats as our task running. Before every
+    /// error stopped the script, it printed an empty state here, read as "no task", and trusted the listener.
+    #[cfg(windows)]
+    #[test]
+    fn windows_task_state_fails_closed_when_powershell_cannot_list_tasks() {
+        let broken = host::powershell(&host::task_script("Get-TapedeckNoSuchCommand")).and_then(|o| parse_task_state(&o));
+        assert_eq!(broken, None, "a failed list is no answer");
+        assert!(running_or_unknown(broken), "no answer counts as our task running");
+        let real = host::powershell(&host::task_script("Get-ScheduledTask")).and_then(|o| parse_task_state(&o));
+        assert!(real.is_some(), "the real list answers (Missing or a state)");
     }
 
     #[test]

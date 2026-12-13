@@ -4,14 +4,14 @@ This guide is for technical people who can use Terminal. You do not need to know
 
 For everyone else, use the web player. Open your server's address in Safari on the iPhone and sign in. Tap Share, then **Add to Home Screen**.
 
-This is a first draft. The app is still being built.
+The app is early (version 0.1.0). Some pages from the Mac app are not in it yet.
 
 ## What you need
 
 - A Mac with a current Xcode (16 or newer), from the Mac App Store. Xcode must also support the iOS version on your iPhone.
 - An iPhone with iOS 17 or newer, and a cable.
 - An Apple ID. Apple now calls it an Apple Account. A free one works.
-- A running TapeDeck server that your iPhone can reach. The [Mac app](../README.md#mac-app) includes one. You can also [run your own](../README.md#run-it-as-a-server).
+- A running TapeDeck server that your iPhone can reach, version 0.5.1 or newer (the Mac app 0.5.1, or the `tapedeck` server package 0.2.1). Older servers can't do the QR sign-in. The [Mac app](../README.md#mac-app) includes a server. You can also [run your own](../README.md#run-it-as-a-server).
 
 ## What a free Apple ID allows
 
@@ -39,7 +39,7 @@ Source: [Apple, Developer account overview](https://developer.apple.com/help/acc
    security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject
    ```
 
-   Your Team ID is the 10 characters after `OU=`. It is not the code in brackets after your name. ([Apple explains the `OU` field](https://developer.apple.com/documentation/technotes/tn3161-inside-code-signing-certificates).) If you have more than one Apple ID, check that the output shows the right one.
+   Your Team ID is the 10 characters after `OU=`. It is not the code in brackets after your name. ([Apple explains the `OU` field](https://developer.apple.com/documentation/technotes/tn3161-inside-code-signing-certificates).) If the output shows more than one certificate, or the wrong name, open **Keychain Access**, find **Apple Development: <your name>**, and read its **Organizational Unit**. That is the Team ID.
 
 4. **Make your settings file.**
 
@@ -58,13 +58,15 @@ Source: [Apple, Developer account overview](https://developer.apple.com/help/acc
 
 8. **Trust your developer profile.** The first time, the iPhone may say "Untrusted Developer". Open **Settings > General > VPN & Device Management**. Tap your Apple ID under **Developer App**, then tap **Trust**. The iPhone needs an internet connection for this. Then press Run again.
 
-9. **Sign in.** Type your server address, username and password.
-   - With the Mac app, open **Profile > Replay welcome tour** and go to **Listen on your phone**. It shows the Mac's address.
-   - With your own server, the address is `http://<server IP>:4540`.
+9. **Sign in.** Scan a code from the Mac app, or type your details.
+   - **Scan a code.** On the Mac, open **System > Phone > Pair a phone**. In the iPhone app, tap **Scan a code** and allow the camera. Each code works once and expires after a few minutes. Scan it from inside the app: the iPhone's Camera app can't sign you in.
+   - **Type your details.** Enter the server address, your username and your password. With the Mac app, open **Profile > Replay welcome tour** and go to **Listen on your phone** to see the Mac's address. (That page's QR code opens the web player, not this app.) With your own server, the address is `http://<server IP>:4540`.
    - At home, put the iPhone on the same Wi-Fi. If it asks to find devices on your local network, tap **Allow**.
    - Away from home, use your Tailscale address or an https address.
 
-   Signing in with a QR code is planned but not in the app yet. The QR code in the Mac app today opens the web player, not this app.
+## Backrooms (optional)
+
+To share what you play with Backrooms, open **Profile** in the app and find **Backrooms**. In Backrooms, open **Settings > Privacy > Connected Apps** and get a pairing code. Type it into **Pairing code** and tap **Connect**. A pairing link from Backrooms does not work on the iPhone: the app refuses those links on purpose, because another app could catch the code. Type the code instead.
 
 ## Later
 

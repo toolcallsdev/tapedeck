@@ -295,11 +295,25 @@ pub enum Scope {
     Own,
     /// Another server over HTTPS: ask the user first. The answer is kept.
     Ask(String),
+    /// Plain HTTP to a home-network IP address (private IPv4, Tailscale's 100.64/10, IPv6 ULA): ask first, and say the
+    /// connection isn't encrypted. The answer is kept, like HTTPS (owner decision, PR #48). Holds the address.
+    AskPlain(String),
     /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
     /// Who holds a local port can change, so no answer is kept for it.
     AskEachTime(String),
-    /// Plain HTTP to another machine (anyone on the network could read the token), or any other scheme. Never sent.
+    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), or any other
+    /// scheme. Never sent.
     Refuse,
+}
+
+/// A home-network address: private IPv4, Tailscale and other CGNAT (100.64/10), IPv6 unique local (fc00::/7), and
+/// those written as IPv4-mapped IPv6.
+fn home_network(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00 || v6.to_ipv4_mapped().is_some_and(|v4| home_network(v4.into())),
+    }
 }
 
 fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Scope {
@@ -327,6 +341,11 @@ fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Sc
         }
         "http" | "https" if local => Scope::AskEachTime(origin()),
         "https" => Scope::Ask(origin()),
+        "http" => match server.host() {
+            Some(url::Host::Ipv4(ip)) if home_network(ip.into()) => Scope::AskPlain(server.host_str().unwrap_or_default().into()),
+            Some(url::Host::Ipv6(ip)) if home_network(ip.into()) => Scope::AskPlain(server.host_str().unwrap_or_default().into()),
+            _ => Scope::Refuse,
+        },
         _ => Scope::Refuse,
     }
 }
@@ -338,8 +357,13 @@ enum Step {
     /// Take the server's copy down. A DELETE carries no Backrooms token.
     Delete,
     Nothing,
-    /// The Profile page asks. `keep`: the answer is saved for this music account.
-    Ask { origin: String, keep: bool },
+    /// The Profile page asks `question`. `keep`: the answer is saved for this music account.
+    Ask { question: String, keep: bool },
+}
+
+fn question(server: &str, plain: bool) -> String {
+    let unencrypted = if plain { " This connection isn't encrypted, so share only on a network you trust." } else { "" };
+    format!("Share your Backrooms link with {server}?{unencrypted} Its owner could see what you play and act as you on Backrooms.")
 }
 
 fn step(scope: Scope, c: &Connection) -> Step {
@@ -348,10 +372,11 @@ fn step(scope: Scope, c: &Connection) -> Step {
         Scope::Refuse => Step::Nothing,
         // Pausing anywhere else takes the copy down rather than handing the token over again.
         _ if c.paused => Step::Delete,
-        Scope::Ask(_) if c.server_share == Some(true) => Step::Put,
-        Scope::Ask(_) if c.server_share == Some(false) => Step::Nothing,
-        Scope::Ask(origin) => Step::Ask { origin, keep: true },
-        Scope::AskEachTime(origin) => Step::Ask { origin, keep: false },
+        Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(true) => Step::Put,
+        Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(false) => Step::Nothing,
+        Scope::Ask(origin) => Step::Ask { question: question(&origin, false), keep: true },
+        Scope::AskPlain(address) => Step::Ask { question: question(&address, true), keep: true },
+        Scope::AskEachTime(origin) => Step::Ask { question: question(&origin, false), keep: false },
     }
 }
 
@@ -603,10 +628,10 @@ impl Bridge {
             Step::Put => share(&server, Some(c)),
             Step::Delete => share(&server, None),
             Step::Nothing => Task::none(),
-            Step::Ask { origin, keep } => {
+            Step::Ask { question, keep } => {
                 self.asking = Some((server, keep));
                 if let Some(profile) = &mut app.backrooms {
-                    profile.asking = Some(origin);
+                    profile.asking = Some(question);
                 }
                 notice(app, "Backrooms: choose on your Profile page whether this server may keep your link.")
             }
@@ -835,9 +860,34 @@ mod tests {
             assert_eq!(scope(&url(raw), 4540, |_| true), each(origin), "{raw}");
         }
         assert_eq!(scope(&url("https://friend.example/"), 4540, ours), Scope::Ask("https://friend.example".into()));
-        // Plain HTTP off this computer, look-alikes, and other schemes: never, and no question.
+        // Plain HTTP to a home-network address: asked, and the answer kept (owner decision, PR #48).
+        for (raw, address) in [
+            ("http://10.1.2.3:4540/", "10.1.2.3"),
+            ("http://172.16.0.1:4540/", "172.16.0.1"),
+            ("http://172.31.255.254:4540/", "172.31.255.254"),
+            ("http://192.168.1.210:4540/", "192.168.1.210"),
+            ("http://100.64.0.1:4540/", "100.64.0.1"),
+            ("http://100.127.255.254:4540/", "100.127.255.254"),
+            ("http://[fd00::1]:4540/", "[fd00::1]"),
+            ("http://[fc00::1]:4540/", "[fc00::1]"),
+            ("http://[::ffff:192.168.1.2]:4540/", "[::ffff:c0a8:102]"),
+            ("http://[::ffff:100.64.0.1]:4540/", "[::ffff:6440:1]"),
+        ] {
+            assert_eq!(scope(&url(raw), 4540, ours), Scope::AskPlain(address.into()), "{raw}");
+        }
+        // Plain HTTP anywhere else (public addresses and every hostname), look-alikes, and other schemes: never.
         for raw in [
-            "http://192.168.1.20:4540/",
+            "http://172.32.0.1:4540/",
+            "http://172.15.255.255:4540/",
+            "http://100.128.0.1:4540/",
+            "http://100.63.255.255:4540/",
+            "http://11.0.0.1:4540/",
+            "http://8.8.8.8:4540/",
+            "http://[2001:db8::1]:4540/",
+            "http://[fe80::1]:4540/",
+            "http://[::ffff:8.8.8.8]:4540/",
+            "http://mini.local:4540/",
+            "http://192.168.1.210.nip.io:4540/",
             "http://mini.tail1234.ts.net:4540/",
             "http://localhost@evil.com:4540/",
             "http://localhost.evil.com:4540/",
@@ -901,7 +951,7 @@ mod tests {
     #[test]
     fn what_a_queued_link_does_once_the_server_is_known() {
         let link = |paused, server_share| Connection { paused, server_share, ..fixture_link() };
-        let ask = |keep| Step::Ask { origin: "https://friend.example".into(), keep };
+        let ask = |keep| Step::Ask { question: question("https://friend.example", false), keep };
         let https = || Scope::Ask("https://friend.example".into());
         let local = || Scope::AskEachTime("https://friend.example".into());
         assert_eq!(step(Scope::Own, &link(false, None)), Step::Put);
@@ -913,8 +963,15 @@ mod tests {
         assert_eq!(step(https(), &link(false, Some(false))), Step::Nothing);
         // A saved yes never stands in for the own-server check on a local port.
         assert_eq!(step(local(), &link(false, Some(true))), ask(false));
+        // A home-network address over plain HTTP: asked once, saying so; then the kept answer decides.
+        let plain = || Scope::AskPlain("192.168.1.210".into());
+        let asked = step(plain(), &link(false, None));
+        assert_eq!(asked, Step::Ask { question: question("192.168.1.210", true), keep: true });
+        assert!(matches!(&asked, Step::Ask { question, .. } if question.contains("isn't encrypted")));
+        assert_eq!(step(plain(), &link(false, Some(true))), Step::Put);
+        assert_eq!(step(plain(), &link(false, Some(false))), Step::Nothing);
         // Pausing never hands the token over again, and never asks: the copy is taken down.
-        for scope in [https(), local()] {
+        for scope in [https(), local(), plain()] {
             for saved in [None, Some(true), Some(false)] {
                 assert_eq!(step(scope.clone(), &link(true, saved)), Step::Delete);
             }
@@ -960,7 +1017,7 @@ mod tests {
         settle(&mut bridge, &mut app);
         assert!(requests().is_empty());
         let origin = format!("http://127.0.0.1:{}", PORT.load(Ordering::SeqCst));
-        assert_eq!(app.backrooms.as_ref().unwrap().asking.as_deref(), Some(origin.as_str()));
+        assert!(app.backrooms.as_ref().unwrap().asking.as_ref().is_some_and(|q| q.contains(&origin)));
         let _ = run(bridge.controls(&mut app, Message::ShareWithServer(false)));
         assert!(requests().is_empty() && app.backrooms.as_ref().unwrap().asking.is_none());
         // A local port's answer is not kept: the next queue asks again, and Share sends it once.

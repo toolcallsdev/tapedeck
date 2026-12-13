@@ -617,7 +617,7 @@ pub struct BackroomsProfile {
     pub paused: bool,
     pub pairing: bool,
     pub code: String,
-    /// A server that is not this computer's own waits for an answer before it may keep the link.
+    /// The question a server that is not this computer's own waits on before it may keep the link.
     pub asking: Option<String>,
 }
 

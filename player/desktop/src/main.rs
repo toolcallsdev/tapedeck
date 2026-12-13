@@ -52,6 +52,7 @@
 //!   TAPEDECK_UPDATE_URL=<url>       macOS: read the update manifest here (allows loopback, checks on every launch)
 //!   TAPEDECK_UPDATE_APP=<path.app>  macOS: update this bundle instead of the running one (update.rs)
 //!   TAPEDECK_UPDATE_AUTO=1          macOS: press Install as soon as an update shows, quit after the outcome
+//!   TAPEDECK_PLACE=dmg|translocated show the Move to Applications prompt for a made-up place (placement.rs)
 //!
 //! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER, TAPEDECK_SPEAKER(_MENU) or
 //! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
@@ -259,9 +260,13 @@ mod anywhere;
 mod awake;
 mod backrooms;
 mod deeplink;
+/// The modal card the update window and the Move to Applications prompt share.
+mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+/// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
+mod placement;
 mod session;
 mod setup;
 /// Self-updater across macOS (DMG + .app), Windows (zip), and Linux (tar.gz).
@@ -272,6 +277,7 @@ struct Desktop {
     app: App,
     setup: setup::Setup,
     updater: update::Updater,
+    mover: placement::Mover,
     shot: Option<String>,
     play_shelf: Option<(String, usize)>,
     queue_shelf: Option<(String, usize)>,
@@ -302,6 +308,7 @@ enum Msg {
     StepBack,
     Setup(setup::Msg),
     Update(update::Msg),
+    Place(placement::Msg),
     Capture,
     Captured(window::Screenshot),
     StartBench,
@@ -529,6 +536,8 @@ fn boot() -> (Desktop, Task<Msg>) {
     let (updater, update_task) = update::Updater::boot(quiet_mode());
     perf_mark("updater checked");
     tasks.push(update_task.map(Msg::Update));
+    let (mover, place_task) = placement::Mover::boot();
+    tasks.push(place_task.map(Msg::Place));
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     let onboard_window = starts_onboarding();
@@ -539,6 +548,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         app,
         setup,
         updater,
+        mover,
         shot,
         play_shelf,
         queue_shelf,
@@ -662,6 +672,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         }
         Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
         Msg::Update(m) => d.updater.update(m).map(Msg::Update),
+        Msg::Place(m) => d.mover.update(m).map(Msg::Place),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
         // The Open panel runs off update(): playback ticks and redraws go on while it is open, and a second click
         // while it is open does nothing.
@@ -822,8 +833,10 @@ fn window_size() -> (f32, f32) {
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    match d.updater.view().filter(|_| !d.setup.busy()) {
-        Some(banner) => iced::widget::stack![frame, banner.map(Msg::Update)].into(),
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
+    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    match card.filter(|_| !d.setup.busy()) {
+        Some(card) => iced::widget::stack![frame, card].into(),
         None => frame,
     }
 }

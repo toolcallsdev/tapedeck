@@ -14,6 +14,8 @@
 #   TAPEDECK_RELEASE_BASE_URL=<url>  base download URL for all assets (default https://github.com/toolcallsdev/tapedeck/releases/download/v<version>)
 #   TAPEDECK_RELEASE_URL=<url>       override download URL for the DMG (default <base>/<dmg name>)
 #   TAPEDECK_NOTES_URL=<url>         the release page (default .../releases/tag/v<version>)
+#   TAPEDECK_RELEASE_NOTES=<file>    plain-text release notes for the app's update window (`notes` in latest.json;
+#                                    without it the window links to the release page)
 #   TAPEDECK_UPDATE_PUBKEY=<file>    the public key to check signatures with (default: tapedeck-update.pub here).
 #                                    Only the update e2e test changes it.
 # Writes, next to the DMG: <asset>.minisig for each signed file and latest.json. Upload the packages and latest.json
@@ -81,6 +83,8 @@ SHA256="$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 URL="${TAPEDECK_RELEASE_URL:-$BASE_URL/$NAME}"
 NOTES="${TAPEDECK_NOTES_URL:-https://github.com/toolcallsdev/tapedeck/releases/tag/v$VERSION}"
 OUT="$(dirname "$DMG")/latest.json"
+NOTES_FILE="${TAPEDECK_RELEASE_NOTES:-}"
+[ -z "$NOTES_FILE" ] || [ -f "$NOTES_FILE" ] || die "TAPEDECK_RELEASE_NOTES=$NOTES_FILE is not a file"
 
 # Optional Windows zip and Linux tar.gz packages: verify contents, sign with platform-bound trusted comment, and record.
 EXTRA_ENTRIES=()
@@ -144,9 +148,13 @@ done
 
 /usr/bin/python3 -I -c '
 import json, sys
-version, build, url, sha256, size, notes, sig_path, out, *rest = sys.argv[1:]
+version, build, url, sha256, size, notes, notes_file, sig_path, out, *rest = sys.argv[1:]
 manifest = {"version": version, "build": build, "url": url, "sha256": sha256, "size": int(size),
             "notes_url": notes, "signature": open(sig_path).read()}
+if notes_file:
+    text = open(notes_file, encoding="utf-8").read().strip()
+    if text:
+        manifest["notes"] = text
 if rest:
     platforms = {}
     for i in range(0, len(rest), 7):
@@ -160,7 +168,7 @@ if rest:
 with open(out, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
-' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
+' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$NOTES_FILE" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
 echo "upload to release v$VERSION: $NAME ${UPLOADS[*]+${UPLOADS[*]} }and latest.json"

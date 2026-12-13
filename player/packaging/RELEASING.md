@@ -71,8 +71,8 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
    The installer is only checked (same version, a Windows program): the updater installs the zip, so the installer
    needs no entry in `latest.json`. Plain-text notes for the app's update window live in
    `player/packaging/release-notes/<version>.md`; pass them with
-   `TAPEDECK_RELEASE_NOTES=player/packaging/release-notes/<version>.md` (`release-manifest.sh` reads it once the
-   update window from PR #47 is in; until then the window links to the release page).
+   `TAPEDECK_RELEASE_NOTES=player/packaging/release-notes/<version>.md` and `release-manifest.sh` puts them in
+   `latest.json` as `notes` (without it, the window links to the release page).
 4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg`, `Tapedeck-<version>-windows-x86_64.zip`,
    `Tapedeck-<version>-linux-x86_64.tar.gz`, `Tapedeck-Setup-<version>-windows-x86_64.exe`, and `latest.json`. They
    must be on the release marked Latest, because the app reads `releases/latest/download/latest.json`. The website

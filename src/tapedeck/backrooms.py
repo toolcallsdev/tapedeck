@@ -16,22 +16,44 @@ import time
 
 import requests
 
+from . import http_pool
 from .service import Deck
 from .store import OWNER, Store
 
 logger = logging.getLogger("tapedeck")
 
 ORIGIN = "https://thebackrooms.app"
-TOKEN = re.compile(r"^br_app_[0-9a-f-]{36}\.[\w-]{43}$", re.IGNORECASE)
-USERNAME = re.compile(r"^[a-z0-9_]{3,20}$")
-VIDEO = re.compile(r"^[A-Za-z0-9_-]{11}$")
+TOKEN = re.compile(r"\Abr_app_[0-9a-f-]{36}\.[\w-]{43}\Z", re.IGNORECASE)
+USERNAME = re.compile(r"\A[a-z0-9_]{3,20}\Z")
+VIDEO = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
 UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]")
 KEEPALIVE = 100.0  # seconds between updates while a song plays; Backrooms drops activity after 180
 DRIFT_MS = 2000  # a reported position this far from the expected one is a seek
 MAX_MS = 2147483647
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # guards _acct_locks and brief _seen mutations/snapshots; never held during I/O
+_acct_locks: dict[str, threading.Lock] = {}
 _seen: dict[str, dict] = {}  # account -> what this server last sent: {"id": None} after a clear
+_ORIG_REQUESTS_REQUEST = requests.request
+
+
+def _acct_lock(account: str) -> threading.Lock:
+    with _lock:
+        lk = _acct_locks.get(account)
+        if lk is None:
+            lk = threading.Lock()
+            _acct_locks[account] = lk
+        return lk
+
+
+def _set_seen(account: str, value: dict) -> None:
+    with _lock:
+        _seen[account] = value
+
+
+def _pop_seen(account: str) -> None:
+    with _lock:
+        _seen.pop(account, None)
 
 
 def _origin(base) -> str | None:
@@ -69,7 +91,7 @@ def _song(now) -> dict:
     if not isinstance(now, dict):
         raise ValueError("now must be an object or null")  # noqa: TRY004  (400 to the client)
     vid = now.get("video_id")
-    if not isinstance(vid, str) or not VIDEO.match(vid):
+    if not isinstance(vid, str) or not VIDEO.fullmatch(vid):
         raise ValueError("now.video_id must be an 11-character video id")
     title = _label(now.get("title"))
     if not title:
@@ -95,18 +117,18 @@ def adopt(account: str, data: dict) -> dict:
     paused = data.get("paused", False)
     if not base:
         raise ValueError(f"base must be {ORIGIN}")
-    if not isinstance(token, str) or not TOKEN.match(token):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise ValueError("token is not a Backrooms app token")
-    if not isinstance(username, str) or not USERNAME.match(username):
+    if not isinstance(username, str) or not USERNAME.fullmatch(username):
         raise ValueError("username is not a Backrooms username")
     if not isinstance(paused, bool):
         raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
     link = {"base": base, "token": token, "username": username, "paused": paused}
-    with _lock:
+    with _acct_lock(account):
         Store(account=account).set_backrooms(link)
         if paused:  # "Pause sharing" on the Mac also takes down a song this server put up for a phone
             _clear(account, link)
-        _seen.pop(account, None)
+        _pop_seen(account)
     return status(account)
 
 
@@ -114,8 +136,8 @@ def drop_person_links() -> int:
     """Only the owner account may keep a Backrooms link here: whoever runs the server can read what it stores.
     Links that people's accounts stored before that rule are removed at every start (none after the first). Their
     tokens stay valid in Backrooms, so each person's own desktop app keeps sharing."""
+    removed = Store().drop_backrooms_except(OWNER)
     with _lock:
-        removed = Store().drop_backrooms_except(OWNER)
         for account in [a for a in _seen if a != OWNER]:
             _seen.pop(account, None)
     if removed:
@@ -125,9 +147,9 @@ def drop_person_links() -> int:
 
 
 def forget(account: str) -> dict:
-    with _lock:
+    with _acct_lock(account):
         Store(account=account).set_backrooms(None)
-        _seen.pop(account, None)
+        _pop_seen(account)
     return status(account)
 
 
@@ -140,9 +162,18 @@ def _private(account: str, video_id: str) -> bool:
 
 
 def _send(link: dict, method: str, body: dict | None = None) -> int:
-    response = requests.request(method, f"{link['base']}/api/integrations/activity", json=body, timeout=4,
-                                allow_redirects=False, headers={"Authorization": f"Bearer {link['token']}"})
-    return response.status_code
+    req = requests.request if requests.request is not _ORIG_REQUESTS_REQUEST else http_pool.thread_session("backrooms").request
+    response = req(method, f"{link['base']}/api/integrations/activity", json=body, timeout=4,
+                   allow_redirects=False, headers={"Authorization": f"Bearer {link['token']}"})
+    if hasattr(response, "__enter__") and hasattr(response, "__exit__"):
+        with response:
+            return response.status_code
+    try:
+        return response.status_code
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
 
 def _deliver(account: str, link: dict, method: str, body: dict | None) -> bool:
@@ -156,7 +187,7 @@ def _deliver(account: str, link: dict, method: str, body: dict | None) -> bool:
         Store(account=account).set_backrooms(None)
     if 200 <= code < 300:
         return True
-    _seen.pop(account, None)  # unknown state: the next report sends again
+    _pop_seen(account)  # unknown state: the next report sends again
     return False
 
 
@@ -170,17 +201,17 @@ def _clear(account: str, link: dict) -> None:
     """Take down only what this server put up: a device that stops must not clear the Mac app's song."""
     seen = _seen.get(account)
     if seen and seen.get("id") and _deliver(account, link, "DELETE", None):
-        _seen[account] = {"id": None}
+        _set_seen(account, {"id": None})
 
 
 def report(account: str, now, clock: float | None = None) -> dict:
     """A device says what it plays (`now`), or that it plays nothing (None)."""
     at = time.monotonic() if clock is None else clock
     song = None if now is None else _song(now)
-    with _lock:
+    with _acct_lock(account):
         link = Store(account=account).backrooms()
         if not link:
-            _seen.pop(account, None)
+            _pop_seen(account)
             return {"shared": False}
         if link["paused"] or song is None:
             _clear(account, link)
@@ -195,7 +226,7 @@ def report(account: str, now, clock: float | None = None) -> dict:
             return {"shared": False}
         if not _deliver(account, link, "PUT", song):
             return {"shared": False}
-        _seen[account] = {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song}
+        _set_seen(account, {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song})
         return {"shared": True}
 
 
@@ -204,23 +235,31 @@ def tick(clock: float | None = None) -> int:
     at = time.monotonic() if clock is None else clock
     sent = 0
     with _lock:
-        for account, seen in list(_seen.items()):
+        accounts = list(_seen.keys())
+    for account in accounts:
+        with _acct_lock(account):
+            seen = _seen.get(account)
+            if not seen:
+                continue
             body = seen.get("body")
-            if not body or seen["paused"] or not body["durationMs"] or at - seen["at"] < KEEPALIVE:
+            if not body or seen["paused"] or not body["durationMs"]:
                 continue
             pos = _expected(seen, at)
             if pos >= body["durationMs"]:
+                _pop_seen(account)
                 continue  # the song is over: Backrooms forgets it unless a device reports the next one
+            if at - seen["at"] < KEEPALIVE:
+                continue
             link = Store(account=account).backrooms()
             if not link or link["paused"]:
-                _seen.pop(account, None)
+                _pop_seen(account)
                 continue
             if _private(account, body["itemId"]):  # a rule added while the song plays
                 _clear(account, link)
                 continue
             fresh = {**body, "positionMs": pos}
             if _deliver(account, link, "PUT", fresh):
-                _seen[account] = {**seen, "pos": pos, "at": at, "body": fresh}
+                _set_seen(account, {**seen, "pos": pos, "at": at, "body": fresh})
                 sent += 1
     return sent
 

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 from . import config, spotify
+from .http_pool import TTLCache, thread_session
 from .match import best
 from .models import Track
 
@@ -41,16 +42,27 @@ def _artists(names: str) -> list[str]:
 
 
 class _Http:
-    def __init__(self, session: requests.Session | None = None):
-        self.s = session or requests.Session()
+    def __init__(self, session: requests.Session | None = None, pool_name: str = "outside"):
+        self._session = session
+        self._pool_name = pool_name
+
+    @property
+    def s(self) -> requests.Session:
+        return self._session if self._session is not None else thread_session(self._pool_name, cookies=False)
+
+    @s.setter
+    def s(self, value: requests.Session | None) -> None:
+        self._session = value
 
     def get(self, url: str, **kw) -> requests.Response:
         headers = {"User-Agent": config.UA, **kw.pop("headers", {})}
-        return self.s.get(url, headers=headers, proxies=config.proxies(), timeout=TIMEOUT, **kw)
+        kw.setdefault("timeout", TIMEOUT)
+        return self.s.get(url, headers=headers, proxies=config.proxies(), **kw)
 
     def post(self, url: str, **kw) -> requests.Response:
         headers = {"User-Agent": config.UA, **kw.pop("headers", {})}
-        return self.s.post(url, headers=headers, proxies=config.proxies(), timeout=TIMEOUT, **kw)
+        kw.setdefault("timeout", TIMEOUT)
+        return self.s.post(url, headers=headers, proxies=config.proxies(), **kw)
 
 
 class SpotifyRadio(_Http):
@@ -62,18 +74,20 @@ class SpotifyRadio(_Http):
     RADIO = "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/{}?response-format=json"
 
     def __init__(self, session=None):
-        super().__init__(session)
+        super().__init__(session, pool_name="spotify")
         self._lock = threading.Lock()
+        self._hash_lock = threading.Lock()
         self._token: tuple[str | None, float] = (None, 0.0)
         self._hash: str | None = None
-        self._lead_artist: dict[str, str] = {}  # spotify track id -> its lead artist's uri, from search results
 
     def token(self) -> str:
         with self._lock:
             tok, expires_ms = self._token
             if tok and time.time() * 1000 < expires_ms - 60_000:
                 return tok
-            html = self.get(self.EMBED).text
+            r = self.get(self.EMBED)
+            r.raise_for_status()
+            html = r.text
             m = re.search(r'"accessToken":"([^"]+)"', html)
             e = re.search(r'"accessTokenExpirationTimestampMs":(\d+)', html)
             if not m:
@@ -81,88 +95,122 @@ class SpotifyRadio(_Http):
             self._token = (m.group(1), float(e.group(1)) if e else time.time() * 1000 + 600_000)
             return m.group(1)
 
-    def search_hash(self, fresh: bool = False) -> str:
+    def _invalidate_token(self, bad_token: str) -> None:
+        with self._lock:
+            if self._token[0] == bad_token:
+                self._token = (None, 0.0)
+
+    def search_hash(self, fresh: bool = False, *, prev: str | None = None) -> str:
         """The persisted-query hash of the web player's track search. It changes with web player releases, so it
         is read from the player's own code: main bundle -> chunk name hash -> `xpui-routes-search` chunk."""
         if self._hash and not fresh:
             return self._hash
-        home = self.get(self.HOME).text
-        for js in re.findall(r'https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[0-9a-f]+\.js', home):
-            main = self.get(js).text
-            cid = re.search(r'(\d+):"xpui-routes-search"', main)
-            if not cid:
-                continue
-            for h in re.findall(rf'{cid.group(1)}:"([0-9a-f]{{8}})"', main):  # a JS and a CSS chunk share the id
-                chunk = self.get(f"{self.CDN}xpui-routes-search.{h}.js")
-                m = chunk.ok and re.search(r'"searchTracks","query","([0-9a-f]{64})"', chunk.text)
-                if m:
-                    self._hash = m.group(1)
-                    return self._hash
-        raise ValueError("couldn't find Spotify's track search in the web player code")
+        with self._hash_lock:
+            if self._hash and (not fresh or (prev is not None and self._hash != prev)):
+                return self._hash
+            home_r = self.get(self.HOME)
+            home_r.raise_for_status()
+            home = home_r.text
+            for js in re.findall(r'https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[0-9a-f]+\.js', home):
+                main_r = self.get(js)
+                if not main_r.ok:
+                    continue
+                main = main_r.text
+                cid = re.search(r'(\d+):"xpui-routes-search"', main)
+                if not cid:
+                    continue
+                for h in re.findall(rf'{cid.group(1)}:"([0-9a-f]{{8}})"', main):  # a JS and a CSS chunk share the id
+                    chunk = self.get(f"{self.CDN}xpui-routes-search.{h}.js")
+                    m = chunk.ok and re.search(r'"searchTracks","query","([0-9a-f]{64})"', chunk.text)
+                    if m:
+                        self._hash = m.group(1)
+                        return self._hash
+            raise ValueError("couldn't find Spotify's track search in the web player code")
 
-    def search(self, query: str, limit: int = 5) -> list[Track]:
+    def _search_pairs(self, query: str, limit: int = 5) -> list[tuple[Track, str | None]]:
         body = lambda h: {"operationName": "searchTracks", "variables": {
             "searchTerm": query, "offset": 0, "limit": limit, "numberOfTopResults": limit,
             "includeAudiobooks": False, "includePreReleases": False},
             "extensions": {"persistedQuery": {"version": 1, "sha256Hash": h}}}
-        headers = lambda: {"Authorization": f"Bearer {self.token()}", "app-platform": "WebPlayer"}
-        r = self.post(self.QUERY, json=body(self.search_hash()), headers=headers())
+        tok = self.token()
+        h = self.search_hash()
+        r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         if r.status_code == 401:  # token revoked early
-            self._token = (None, 0.0)
-            r = self.post(self.QUERY, json=body(self.search_hash()), headers=headers())
+            self._invalidate_token(tok)
+            tok = self.token()
+            r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         stale = r.status_code in (400, 412) or (r.ok and "PersistedQueryNotFound" in r.text)
         if stale:  # "Invalid query hash": a new web player release; read it again once
-            r = self.post(self.QUERY, json=body(self.search_hash(fresh=True)), headers=headers())
+            h = self.search_hash(fresh=True, prev=h)
+            r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         r.raise_for_status()
-        data = r.json()
-        if len(self._lead_artist) > 5000:
-            self._lead_artist.clear()
-        for i in (((data.get("data") or {}).get("searchV2") or {}).get("tracksV2") or {}).get("items") or []:
-            d = ((i or {}).get("item") or {}).get("data") or {}
-            lead = next(iter((d.get("artists") or {}).get("items") or []), {}).get("uri") or ""
-            if d.get("uri") and lead.startswith("spotify:artist:"):
-                self._lead_artist[d["uri"].rsplit(":", 1)[-1]] = lead
-        return parse_search(data)
+        return parse_search_with_artists(r.json())
+
+    def search(self, query: str, limit: int = 5) -> list[Track]:
+        return [t for t, _ in self._search_pairs(query, limit)]
 
     def radio(self, seed_uri: str) -> list[Track]:
         """Spotify's radio for a song (`spotify:track:…`) or an artist (`spotify:artist:…`): 50 songs."""
-        r = self.get(self.RADIO.format(seed_uri), headers={"Authorization": f"Bearer {self.token()}"})
+        tok = self.token()
+        r = self.get(self.RADIO.format(seed_uri), headers={"Authorization": f"Bearer {tok}"})
+        if r.status_code == 401:
+            self._invalidate_token(tok)
+            tok = self.token()
+            r = self.get(self.RADIO.format(seed_uri), headers={"Authorization": f"Bearer {tok}"})
         r.raise_for_status()
-        uri = next((i.get("uri") for i in r.json().get("mediaItems") or [] if i.get("uri")), None)
+        uri = next((i.get("uri") for i in (r.json().get("mediaItems") or []) if isinstance(i, dict) and i.get("uri")), None)
         if not uri:
             return []
-        _, tracks, _ = spotify.fetch(f"https://open.spotify.com/playlist/{uri.rsplit(':', 1)[-1]}")
+        pid = uri.rsplit(":", 1)[-1]
+        embed_r = self.get(f"https://open.spotify.com/embed/playlist/{pid}")
+        embed_r.raise_for_status()
+        _, tracks, _ = spotify.parse_embed(embed_r.text)
         for t in tracks:
             t.artists = _artists(t.artists[0]) if t.artists else []
         return [t for t in tracks if f"spotify:track:{t.spotify_id}" != seed_uri]
 
+    def _find_with_artist(self, seed: Track) -> tuple[Track | None, str | None]:
+        pairs = self._search_pairs(f"{seed.artist} {seed.title}")
+        hit = best(seed, [t for t, _ in pairs])
+        if not hit:
+            return None, None
+        return hit, next((artist for t, artist in pairs if t is hit), None)
+
     def _find(self, seed: Track) -> Track | None:
-        return best(seed, self.search(f"{seed.artist} {seed.title}"))
+        return self._find_with_artist(seed)[0]
 
     def similar(self, seed: Track) -> list[Track]:
-        hit = self._find(seed)
+        hit, _ = self._find_with_artist(seed)
         return self.radio(f"spotify:track:{hit.spotify_id}") if hit and hit.spotify_id else []
 
     def artist_similar(self, seed: Track) -> list[Track]:
         """The radio of the seed song's lead artist: that artist with the artists Spotify's listeners pair them with."""
-        hit = self._find(seed)
-        artist = hit and self._lead_artist.get(hit.spotify_id)
+        _, artist = self._find_with_artist(seed)
         return self.radio(artist) if artist else []
 
 
-def parse_search(data: dict) -> list[Track]:
-    out = []
+def parse_search_with_artists(data: dict) -> list[tuple[Track, str | None]]:
+    out: list[tuple[Track, str | None]] = []
     for i in (((data.get("data") or {}).get("searchV2") or {}).get("tracksV2") or {}).get("items") or []:
         d = ((i or {}).get("item") or {}).get("data") or {}
+        if not isinstance(d, dict):
+            continue
         uri, name = d.get("uri") or "", d.get("name")
-        if not name or not uri.startswith("spotify:track:"):
+        if not name or not isinstance(uri, str) or not uri.startswith("spotify:track:"):
             continue
         ms = (d.get("duration") or {}).get("totalMilliseconds")
-        out.append(Track(title=name, spotify_id=uri.rsplit(":", 1)[-1],
-                         artists=[a["profile"]["name"] for a in (d.get("artists") or {}).get("items") or []
-                                  if (a.get("profile") or {}).get("name")],
-                         album=(d.get("albumOfTrack") or {}).get("name"), duration=round(ms / 1000) if ms else None))
+        artist_items = [a for a in ((d.get("artists") or {}).get("items") or []) if isinstance(a, dict)]
+        artists = [(a.get("profile") or {}).get("name") for a in artist_items if (a.get("profile") or {}).get("name")]
+        lead_uri = next((a.get("uri") for a in artist_items
+                         if isinstance(a.get("uri"), str) and a["uri"].startswith("spotify:artist:")), None)
+        out.append((Track(title=name, spotify_id=uri.rsplit(":", 1)[-1], artists=artists,
+                          album=(d.get("albumOfTrack") or {}).get("name"),
+                          duration=round(ms / 1000) if ms else None), lead_uri))
     return out
+
+
+def parse_search(data: dict) -> list[Track]:
+    return [t for t, _ in parse_search_with_artists(data)]
 
 
 class SoundCloudRelated(_Http):
@@ -171,38 +219,45 @@ class SoundCloudRelated(_Http):
     API = "https://api-v2.soundcloud.com"
 
     def __init__(self, session=None):
-        super().__init__(session)
+        super().__init__(session, pool_name="soundcloud")
         self._lock = threading.Lock()
         self._cid: str | None = None
 
-    def client_id(self, fresh: bool = False) -> str:
+    def client_id(self, fresh: bool = False, *, prev: str | None = None) -> str:
         with self._lock:
-            if self._cid and not fresh:
+            if self._cid and (not fresh or (prev is not None and self._cid != prev)):
                 return self._cid
-            home = self.get(self.HOME).text
+            home_r = self.get(self.HOME)
+            home_r.raise_for_status()
+            home = home_r.text
             for js in reversed(re.findall(r'https://a-v2\.sndcdn\.com/assets/[^"]+\.js', home)):  # it's in a late one
-                m = re.search(r'client_id:"([A-Za-z0-9]{20,40})"', self.get(js).text)
+                js_r = self.get(js)
+                if not js_r.ok:
+                    continue
+                m = re.search(r'client_id:"([A-Za-z0-9]{20,40})"', js_r.text)
                 if m:
                     self._cid = m.group(1)
                     return self._cid
             raise ValueError("couldn't find SoundCloud's public client_id")
 
     def _api(self, path: str, **params) -> dict:
-        r = self.get(f"{self.API}{path}", params={**params, "client_id": self.client_id()})
+        cid = self.client_id()
+        r = self.get(f"{self.API}{path}", params={**params, "client_id": cid})
         if r.status_code in (401, 403):  # the public id rotates
-            r = self.get(f"{self.API}{path}", params={**params, "client_id": self.client_id(fresh=True)})
+            cid2 = self.client_id(fresh=True, prev=cid)
+            r = self.get(f"{self.API}{path}", params={**params, "client_id": cid2})
         r.raise_for_status()
         return r.json()
 
     def similar(self, seed: Track) -> list[Track]:
         found = [(parse_sc(t), t.get("id")) for t in self._api("/search/tracks", q=f"{seed.artist} {seed.title}",
-                                                              limit=5).get("collection") or []]
+                                                              limit=5).get("collection") or [] if isinstance(t, dict)]
         hit = best(seed, [t for t, _ in found])
         sid = next((i for t, i in found if t is hit), None)
         if not sid:
             return []
         return [parse_sc(t) for t in self._api(f"/tracks/{sid}/related", limit=30).get("collection") or []
-                if t.get("title")]
+                if isinstance(t, dict) and t.get("title")]
 
 
 def parse_sc(t: dict) -> Track:
@@ -221,9 +276,12 @@ class Sources:
     def __init__(self, sources=None, budget: float = 12.0, ttl: float = CACHE_TTL):
         self.sources = sources if sources is not None else [SpotifyRadio(), SoundCloudRelated()]
         self.budget, self.ttl = budget, ttl
-        self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="outside")
-        self._cache: dict[tuple, tuple[float, dict]] = {}
-        self._lock = threading.Lock()
+        # Per-provider pools isolate slow/stalling providers (e.g. SoundCloud 403 scraping) from fast ones (Spotify).
+        self._pools: dict[str, ThreadPoolExecutor] = {
+            s.name: ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}") for s in self.sources
+        }
+        self._cache = TTLCache(max_size=CACHE_MAX, clock=lambda: time.monotonic())
+        self._lock = self._cache._lock
 
     def similar(self, seed: dict) -> dict[str, list[dict]]:
         """Songs like this song, from every service."""
@@ -238,26 +296,35 @@ class Sources:
         if not want.title or not want.artists:
             return {}
         k = (method, want.title.casefold().strip(), want.artists[0].casefold().strip())
-        with self._lock:
-            hit = self._cache.get(k)
-        if hit and time.monotonic() - hit[0] < self.ttl:
-            return _copy(hit[1])
-        jobs = {s.name: self._pool.submit(getattr(s, method), want) for s in self.sources if hasattr(s, method)}
-        out, deadline, complete = {}, time.monotonic() + self.budget, True
-        for name, job in jobs.items():
-            try:
-                out[name] = [t.to_dict() for t in job.result(timeout=max(0.1, deadline - time.monotonic()))]
-            except Exception as e:  # noqa: BLE001 - one service failing (any error) must not cost the others' answers
-                complete = False
-                job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
-                logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__, e)
-        if complete:  # a service that failed or ran late may answer next time, so a partial answer isn't kept
-            with self._lock:
-                self._cache[k] = (time.monotonic(), _copy(out))
-                if len(self._cache) > CACHE_MAX:  # oldest first
-                    for old, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:CACHE_MAX // 5]:
-                        self._cache.pop(old, None)
-        return out
+
+        def load() -> tuple[bool, dict[str, list[dict]]]:
+            jobs = {}
+            for s in self.sources:
+                if not hasattr(s, method):
+                    continue
+                pool = self._pools.get(s.name)
+                if pool is None:
+                    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}")
+                    self._pools[s.name] = pool
+                jobs[s.name] = pool.submit(getattr(s, method), want)
+            out, deadline, complete = {}, time.monotonic() + self.budget, True
+            for name, job in jobs.items():
+                try:
+                    out[name] = [t.to_dict() for t in job.result(timeout=max(0.1, deadline - time.monotonic()))]
+                except Exception as e:  # noqa: BLE001 - one service failing (any error) must not cost the others' answers
+                    complete = False
+                    job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
+                    logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__, e)
+            return complete, out
+
+        _, result = self._cache.get_or_load(
+            k,
+            self.ttl,
+            load,
+            cache_if=lambda pair: pair[0],
+            copy=lambda pair: (pair[0], _copy(pair[1])),
+        )
+        return result
 
 
 def _copy(votes: dict[str, list[dict]]) -> dict[str, list[dict]]:

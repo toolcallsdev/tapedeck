@@ -36,6 +36,6 @@ WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 4540
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('TAPEDECK_PORT', '4540'), timeout=4)"]
+  CMD ["python", "-c", "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('TAPEDECK_PORT') or 4540), timeout=4); c.request('GET', '/api/health'); sys.exit(0 if c.getresponse().status == 200 else 1)"]
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["serve"]

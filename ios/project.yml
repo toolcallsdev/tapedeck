@@ -18,6 +18,8 @@ targets:
     platform: iOS
     sources:
       - path: Tapedeck/Sources
+      # The app icon: the Mac app's own icon (player/packaging/AppIcon.icns), at 1024 px.
+      - path: Tapedeck/Assets.xcassets
       # The Mac app's own font files (OFL / MIT), used in place, not copied.
       - path: ../player/ui/assets/fonts
         buildPhase: resources
@@ -96,6 +98,7 @@ targets:
       base:
         PRODUCT_NAME: Tapedeck
         MARKETING_VERSION: "0.1.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: false

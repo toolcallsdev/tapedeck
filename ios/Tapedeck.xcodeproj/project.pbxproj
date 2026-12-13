@@ -65,6 +65,7 @@
 		C5F2349E2ABD60381C411B0B /* Player+CarPlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D1088C55108925BE34979B4 /* Player+CarPlay.swift */; };
 		C6F01888D60108853C798005 /* Theme+Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = 046C2A8D6D343C1BC87711F4 /* Theme+Library.swift */; };
 		CBD9E4F9AB9B9F779895F70C /* AlbumPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F13811437131F8DBE03ABBA /* AlbumPage.swift */; };
+		D2FA510321F102504D6F01A3 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2011F56171F6809E6EAC8972 /* Assets.xcassets */; };
 		D6AD928CCF983A94146823AC /* Theme+Profile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B442B7A9E82A0CE53356C2E /* Theme+Profile.swift */; };
 		DFF4F221CDDD2D3800761E66 /* HistoryPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAF0FE290F32B2C966983684 /* HistoryPage.swift */; };
 		E5132505C87EE2D18FD38AF2 /* PageParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B127E156A27B81D5F67D3D4D /* PageParts.swift */; };
@@ -91,6 +92,7 @@
 		18191020F6CE3D308F2A3E5C /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
 		1B89DD89F99656672989B505 /* Tapedeck.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Tapedeck.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1F13811437131F8DBE03ABBA /* AlbumPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumPage.swift; sourceTree = "<group>"; };
+		2011F56171F6809E6EAC8972 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2878F330552BB0D5F70B932F /* PlaylistDetailPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistDetailPage.swift; sourceTree = "<group>"; };
 		2CB0D8FF2F22B6304628D470 /* DownloadsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsPage.swift; sourceTree = "<group>"; };
 		31ADDC5024B58E77C2AE3BC0 /* GeistMono-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Medium.ttf"; sourceTree = "<group>"; };
@@ -318,6 +320,7 @@
 		F88C5F45455E9D0DC0280D62 /* Tapedeck */ = {
 			isa = PBXGroup;
 			children = (
+				2011F56171F6809E6EAC8972 /* Assets.xcassets */,
 				4C6F192B2B007D1328345B57 /* Config */,
 				1461BED82009845814E42182 /* Sources */,
 			);
@@ -390,6 +393,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D2FA510321F102504D6F01A3 /* Assets.xcassets in Resources */,
 				FE9EC7910F718A66B1C691DC /* Geist-Medium.ttf in Resources */,
 				64BBCB4E409BD1927611687B /* Geist-Regular.ttf in Resources */,
 				E69353939064FF4416424FC2 /* Geist-SemiBold.ttf in Resources */,

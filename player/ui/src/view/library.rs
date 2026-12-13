@@ -13,8 +13,8 @@ use iced::widget::{Space, column, container, row, text_input};
 use iced::{Length, Padding};
 use tapedeck_core::DownloadItem;
 
-/// Window width from which the Library header has room for its subtitle.
-const SUBTITLE_MIN_W: f32 = 1280.0;
+/// Content panel width from which the Library header has room for its subtitle (a 1280 window with the column).
+const SUBTITLE_MIN_W: f32 = 930.0;
 
 const LIBRARY_COLS: Cols =
     Cols { num: false, state: Some(Mark::Owned), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Queue, Act::More] };
@@ -51,8 +51,8 @@ impl App {
         ]
             .spacing(th::S8)
             .align_y(iced::Center);
-        // Under about 1280 pt the header has no room for the subtitle beside the tools; the button would wrap.
-        let sub = if self.window.width >= SUBTITLE_MIN_W { "Downloaded to Navidrome, newest first" } else { "" };
+        // In a narrower panel the header has no room for the subtitle beside the tools; the button would wrap.
+        let sub = if self.panel_width() >= SUBTITLE_MIN_W { "Downloaded to Navidrome, newest first" } else { "" };
         let head = page_head("Library", sub, tools.into());
         let body = match &self.library {
             Load::Ready(all) if all.is_empty() => empty(

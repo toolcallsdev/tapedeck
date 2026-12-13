@@ -104,8 +104,17 @@ impl App {
                 w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
             ],
             Space::new().height(th::S6),
+            // Two small groups of the same width on both sides, so Play stays in the middle (the volume group
+            // grows by the speaker button when there is one).
             row![
-                w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::NowPlayingTab(NpTab::UpNext))),
+                container(
+                    row![
+                        w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::NowPlayingTab(NpTab::UpNext))),
+                        self.repeat_button(th::ICON, th::ICON_BUTTON),
+                    ]
+                    .spacing(th::S2),
+                )
+                .width(th::TRANSPORT_SIDE_W),
                 Space::new().width(Length::Fill),
                 w::icon_button(icon::SKIP_BACK, th::ICON_TRANSPORT, th::TEXT, Some(Message::Prev)),
                 Space::new().width(Length::Fill),
@@ -113,10 +122,11 @@ impl App {
                 Space::new().width(Length::Fill),
                 w::icon_button(icon::SKIP_FORWARD, th::ICON_TRANSPORT, th::TEXT, Some(Message::Next)),
                 Space::new().width(Length::Fill),
-                self.repeat_button(th::ICON, th::ICON_BUTTON),
-                self.sleep_button(th::ICON, th::ICON_BUTTON),
-                Space::new().width(Length::Fill),
-                self.volume_button(th::ICON),
+                container(
+                    row![self.sleep_button(th::ICON, th::ICON_BUTTON), self.volume_button(th::ICON)].spacing(th::S2),
+                )
+                .width(th::TRANSPORT_SIDE_W)
+                .align_x(iced::alignment::Horizontal::Right),
             ]
             .align_y(iced::Center),
         ]

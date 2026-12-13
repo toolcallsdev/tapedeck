@@ -529,6 +529,8 @@ pub const COVER_CAPSULE: f32 = 44.0;
 pub const COVER_DETAIL: f32 = 92.0;
 pub const COVER_SHELF: f32 = 160.0;
 pub const COVER_FULL: f32 = 416.0;
+/// Width of each side group of the full-screen transport: three 32-pt buttons and the gaps between them.
+pub const TRANSPORT_SIDE_W: f32 = 3.0 * ICON_BUTTON + 2.0 * S2;
 pub const COVER_HERO: f32 = 208.0;
 pub const COVER_ARTIST: f32 = 176.0;
 /// Hero art radius (`.hero>img`).

@@ -4905,11 +4905,19 @@ mod tests {
         // The column (1440), the capsule with and without room for the sleep button (900, 700), the player page, the phone.
         for (w, route) in [(1440.0, Route::Discover), (900.0, Route::Discover), (700.0, Route::Discover), (900.0, Route::NowPlaying), (390.0, Route::NowPlaying)] {
             let _ = app.update(Message::Resized(Size::new(w, 900.0)));
-            let _ = app.update(Message::Go(route));
+            let _ = app.update(Message::Go(route.clone()));
             let _ = app.view();
             let _ = app.update(Message::SleepMenu(true));
             let _ = app.view();
+            assert!(app.sleep_menu, "{w} {route:?}: the sleep menu stays open while the page draws");
             let _ = app.update(Message::SleepMenu(false));
+            // Repeat acts from every layout, and the page draws in each of its three looks.
+            let before = app.queue.repeat();
+            for _ in 0..3 {
+                let _ = app.update(Message::CycleRepeat);
+                let _ = app.view();
+            }
+            assert_eq!(app.queue.repeat(), before, "{w} {route:?}: three presses come back round");
         }
     }
 

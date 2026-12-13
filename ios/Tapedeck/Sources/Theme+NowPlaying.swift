@@ -9,16 +9,14 @@ extension Th {
     static let npSub390 = TypeStyle(size: 15, line: 21, cut: .regular)
 
     // MARK: the seek rail
-    static let seekH: CGFloat = 4
     /// Hit height of the seek rail on the Mac (the rail is centred in it). The page lays the rail out at this height.
     static let seekHit: CGFloat = 12
 
     // MARK: sizes
     static let npHeader390: CGFloat = 56
     static let touchNp: CGFloat = 44, touchTransport: CGFloat = 56, play390: CGFloat = 68
-    static let iconCapsule390: CGFloat = 22, iconNp390: CGFloat = 24, iconTransport390: CGFloat = 30, iconPlay390: CGFloat = 28
+    static let iconNp390: CGFloat = 24, iconTransport390: CGFloat = 30, iconPlay390: CGFloat = 28
     static let rCapsule390: CGFloat = 18, rNpCover390: CGFloat = 18
-    static let segmentPadY: CGFloat = 5, rSegment: CGFloat = 7
 
     /// Cover top margin, meta top margin, seek top margin, the bottom panel's top margin, how far the panel reaches
     /// past the side inset, and its padding.

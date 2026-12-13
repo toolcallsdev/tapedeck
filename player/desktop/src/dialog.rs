@@ -107,6 +107,25 @@ where
     iced::Element::new(KeyTrap { content: content.into(), trap: false, overlays: false })
 }
 
+/// The window: `base` (the player, or setup's screens) with `card` over it when one shows. Always a stack with `base`
+/// first, and the wrapper forwards its tag, state, children and diff to `base`, so opening or closing a card only adds
+/// or drops the stack's second child: iced keeps every widget's state underneath (scroll positions, a field's text
+/// and focus) instead of rebuilding it, which would jump Library, Discover or the queue back to the top.
+pub fn over<'a, M, Theme, Renderer>(
+    base: iced::Element<'a, M, Theme, Renderer>,
+    card: Option<iced::Element<'a, M, Theme, Renderer>>,
+) -> iced::Element<'a, M, Theme, Renderer>
+where
+    M: 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    match card {
+        Some(card) => stack![without_overlays(base), card].into(),
+        None => stack![base].into(),
+    }
+}
+
 /// A pass-through wrapper: `trap` keeps keys from the layers underneath (`key_trap`), `overlays: false` hides the
 /// content's overlays (`without_overlays`).
 struct KeyTrap<'a, M, Theme, Renderer> {
@@ -296,6 +315,112 @@ mod tests {
         };
         assert_eq!(card_key(&up), CardKey::Swallow);
         assert_eq!(card_key(&keyboard::Event::ModifiersChanged(Modifiers::COMMAND)), CardKey::Pass);
+    }
+
+    /// A stateful stand-in for a player widget (its state is a number), with an overlay like a popup menu's.
+    #[cfg(target_os = "macos")]
+    struct Stateful;
+
+    #[cfg(target_os = "macos")]
+    struct Popup;
+
+    #[cfg(target_os = "macos")]
+    impl iced::advanced::Overlay<(), iced::Theme, ()> for Popup {
+        fn layout(&mut self, _: &(), _: iced::Size) -> iced::advanced::layout::Node {
+            iced::advanced::layout::Node::new(iced::Size::ZERO)
+        }
+        fn draw(
+            &self,
+            _: &mut (),
+            _: &iced::Theme,
+            _: &iced::advanced::renderer::Style,
+            _: iced::advanced::Layout<'_>,
+            _: iced::advanced::mouse::Cursor,
+        ) {
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl iced::advanced::Widget<(), iced::Theme, ()> for Stateful {
+        fn tag(&self) -> iced::advanced::widget::tree::Tag {
+            iced::advanced::widget::tree::Tag::of::<u32>()
+        }
+        fn state(&self) -> iced::advanced::widget::tree::State {
+            iced::advanced::widget::tree::State::new(0u32)
+        }
+        fn size(&self) -> iced::Size<Length> {
+            iced::Size::new(Length::Fill, Length::Fill)
+        }
+        fn layout(
+            &mut self,
+            _: &mut iced::advanced::widget::Tree,
+            _: &(),
+            limits: &iced::advanced::layout::Limits,
+        ) -> iced::advanced::layout::Node {
+            iced::advanced::layout::Node::new(limits.max())
+        }
+        fn draw(
+            &self,
+            _: &iced::advanced::widget::Tree,
+            _: &mut (),
+            _: &iced::Theme,
+            _: &iced::advanced::renderer::Style,
+            _: iced::advanced::Layout<'_>,
+            _: iced::advanced::mouse::Cursor,
+            _: &iced::Rectangle,
+        ) {
+        }
+        fn overlay<'b>(
+            &'b mut self,
+            _: &'b mut iced::advanced::widget::Tree,
+            _: iced::advanced::Layout<'b>,
+            _: &(),
+            _: &iced::Rectangle,
+            _: iced::Vector,
+        ) -> Option<iced::advanced::overlay::Element<'b, (), iced::Theme, ()>> {
+            Some(iced::advanced::overlay::Element::new(Box::new(Popup)))
+        }
+    }
+
+    /// Opening and closing a card keeps the state of every widget underneath (the player's scroll positions):
+    /// the tree under the stack's first child is diffed in place, not rebuilt.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_card_opening_and_closing_keeps_the_players_state() {
+        use iced::advanced::widget::Tree;
+        let view = |card: bool| -> iced::Element<'static, (), iced::Theme, ()> {
+            over(iced::Element::new(Stateful), card.then(|| Space::new().into()))
+        };
+        let player_state = |t: &Tree| *t.children[0].state.downcast_ref::<u32>();
+        let plain = view(false);
+        let mut tree = Tree::new(plain.as_widget());
+        *tree.children[0].state.downcast_mut::<u32>() = 7; // the player scrolled somewhere
+        let with_card = view(true);
+        tree.diff(with_card.as_widget());
+        assert_eq!(tree.children.len(), 2, "the card is the stack's second layer");
+        assert_eq!(player_state(&tree), 7, "a card opening keeps the player's state");
+        let plain = view(false);
+        tree.diff(plain.as_widget());
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(player_state(&tree), 7, "a card closing keeps it too");
+    }
+
+    /// Under a card the player's overlays (tour bubble, popup menu) aren't drawn; `key_trap` keeps them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn under_a_card_the_players_overlays_are_held_back() {
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, layout};
+        let node = layout::Node::new(iced::Size::new(100.0, 100.0));
+        let viewport = iced::Rectangle::with_size(iced::Size::new(100.0, 100.0));
+        let has_overlay = |mut el: iced::Element<'static, (), iced::Theme, ()>| {
+            let mut tree = Tree::new(el.as_widget());
+            let found = el.as_widget_mut().overlay(&mut tree, Layout::new(&node), &(), &viewport, iced::Vector::ZERO).is_some();
+            found
+        };
+        assert!(has_overlay(iced::Element::new(Stateful)), "the stand-in has a popup");
+        assert!(has_overlay(key_trap(Stateful)), "the card's own layer keeps overlays");
+        assert!(!has_overlay(without_overlays(Stateful)), "the player under a card draws none");
     }
 
     /// What the card's layer keeps from the layers underneath: key presses, releases and input-method text;

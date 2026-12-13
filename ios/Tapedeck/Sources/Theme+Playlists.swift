@@ -4,15 +4,8 @@ import SwiftUI
 /// under the same name, or from the web player's phone layout (`src/tapedeck/web/style.css`) where the Mac app has
 /// no phone-sized equal; those say which rule they come from.
 extension Th {
-    // MARK: type
-    /// Album and playlist title on a phone (`FULL_TITLE`; the web's `.p-hero h1`).
-    static let fullTitle = TypeStyle(size: 26, line: 31, cut: .semibold)
-
-    // MARK: hero (`COVER_HERO`, `R_HERO`, `SHADOW_HERO`, `HERO_TOP`, `HERO_TITLE_GAP`)
-    static let coverHero: CGFloat = 208, rHero: CGFloat = 14
-    static let heroTop: CGFloat = 6, heroTitleGap: CGFloat = 8
-    /// `shadow(20, 44, 0.45)`: 20 down, 44 of blur (a SwiftUI radius is half of it), black at 45%.
-    static let shadowHeroY: CGFloat = 20, shadowHeroBlur: CGFloat = 44, shadowHeroAlpha = 0.45
+    // The hero (`FULL_TITLE`, `COVER_HERO`, `R_HERO`, `SHADOW_HERO`, `HERO_TOP`, `HERO_TITLE_GAP`) is in
+    // `Theme+Search.swift`, and the toast (`TOAST_H`, `SHADOW_TOAST`, `motion::TOAST_IN`) in `Theme+Library.swift`.
 
     // MARK: notes under the hero (`NOTE_H`, `NOTE_LINE`, `ICON_PAGER`)
     static let noteH: CGFloat = 28, noteLine: CGFloat = 20, iconPager: CGFloat = 13
@@ -29,12 +22,6 @@ extension Th {
     static let settingsPadX: CGFloat = 16, sectLineGap: CGFloat = 4
     /// The progress bar under "Matching 412 of 2,031 songs" (`bar` in `view/import.rs`: `S6` high).
     static let barH: CGFloat = 6
-
-    // MARK: toast (`TOAST_H`, `TOAST_PAD_L`, `SHADOW_TOAST`, `motion::TOAST_IN`, `TOAST_STAY`)
-    // The Library and System lanes add these under the same names with the same values: keep one copy at merge.
-    static let toastH: CGFloat = 48, toastPadL: CGFloat = 14
-    static let shadowToastY: CGFloat = 18, shadowToastBlur: CGFloat = 44, shadowToastAlpha = 0.55
-    static let motionToastIn = 0.16, motionToastStay = 2.4, toastRise: CGFloat = 8
 
     // MARK: playlists
     /// Playlists the "Add to playlist" menu lists before "New playlist" (`ADD_MENU_ROWS`).

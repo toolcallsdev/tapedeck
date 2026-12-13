@@ -131,15 +131,12 @@ struct PlaylistsPage: View {
     }
 
     #if DEBUG
-    /// The word after a launch argument: `-TapedeckOpen Playlists` gives "Playlists".
+    /// The word after a launch argument: `-TapedeckPlaylists importing` gives "importing".
     private static func launchWord(_ flag: String) -> String? {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: flag), args.indices.contains(i + 1) else { return nil }
         return args[i + 1]
     }
-
-    /// Debug builds launched with `-TapedeckOpen Playlists` show this page in place of Discover.
-    static var opensAtLaunch: Bool { launchWord("-TapedeckOpen") == "Playlists" }
 
     /// Screenshots: `-TapedeckPlaylists <screen>` opens one of the screens behind the list, with demo data.
     private func openForScreenshot() async {

@@ -3,6 +3,7 @@ import TapeDeckKit
 
 @main
 struct TapedeckApp: App {
+    @UIApplicationDelegateAdaptor(TapedeckAppDelegate.self) private var appDelegate   // background downloads
     @State private var session = Session()
     @State private var player = Player()
 
@@ -33,22 +34,37 @@ struct RootView: View {
             Th.window().ignoresSafeArea()
             VStack(spacing: 0) {
                 ShellHeader()
-                #if DEBUG
-                // `-TapedeckOpen Playlists` shows the Playlists page in place of Discover until the bottom bar exists.
-                if PlaylistsPage.opensAtLaunch { PlaylistsPage() } else { DiscoverView() }
-                #else
-                DiscoverView()
-                #endif
+                page
             }
             // The floating capsule (370 × 60, `Th.capsuleSide390` from each side, `Th.capsuleBottom390` above the
             // bottom) goes here, on top of the page. Pages already end their scroll with `Th.capsuleClearance390`.
         }
+    }
+
+    /// Debug builds launched with `-TapedeckOpen <Name>` show that page in place of Discover, until the bar exists.
+    @ViewBuilder private var page: some View {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        let open = args.firstIndex(of: "-TapedeckOpen").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? ""
+        switch open {
+        case "Search": SearchPage()
+        case "Library": LibraryPage()
+        case "Playlists": PlaylistsPage()
+        case "Likes": LikesPage()
+        case "Activity": ActivityPage()
+        case "Downloads": DownloadsPage()
+        default: DiscoverView()
+        }
+        #else
+        DiscoverView()
+        #endif
     }
 }
 
 /// The header of the 390 px frame: logo and wordmark on the left, the account button on the right.
 struct ShellHeader: View {
     @Environment(Session.self) private var session
+    @State private var showDownloads = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -61,6 +77,8 @@ struct ShellHeader: View {
             // The Mac app's account menu: who is signed in, and Sign out.
             Menu {
                 Section(session.account ?? "Account") {
+                    Button("Downloads") { showDownloads = true }
+                        .accessibilityIdentifier("open-downloads")
                     Button("Sign out") { Task { await session.signOut() } }
                         .accessibilityIdentifier("sign-out")
                 }
@@ -71,6 +89,7 @@ struct ShellHeader: View {
             }
             .accessibilityLabel("Account")
             .accessibilityIdentifier("account-menu")
+            .downloadsSheet(isPresented: $showDownloads)
         }
         .frame(minHeight: Th.header390)
         .padding(.leading, Th.headerPadL390)

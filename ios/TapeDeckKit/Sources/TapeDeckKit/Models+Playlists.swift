@@ -125,23 +125,6 @@ public struct NewItem: Decodable, Equatable, Sendable {
     public var id: Int
 }
 
-/// `GET /api/spotify?link=`: Spotify's own data, not yet matched to YouTube Music.
-public struct SpotifyImport: Decodable, Sendable {
-    public var name: String
-    /// Spotify embeds stop at 100 tracks.
-    public var truncated: Bool
-    public var tracks: [Track]
-
-    enum CodingKeys: String, CodingKey { case name, truncated, tracks }
-
-    public init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
-        tracks = try c.decode([Track].self, forKey: .tracks)
-    }
-}
-
 /// One kind of thing in a library import (songs in playlists, liked songs, artists).
 public struct ImportCount: Decodable, Equatable, Sendable {
     public var total: Int
@@ -293,26 +276,6 @@ public enum PlaylistText {
         case "youtube": "Imported from YouTube Music"
         default: "Playlist"
         }
-    }
-
-    /// "3:58".
-    public static func time(_ seconds: Int) -> String {
-        let s = max(0, seconds)
-        return "\(s / 60):" + (s % 60 < 10 ? "0" : "") + "\(s % 60)"
-    }
-
-    /// "1 hr 4 min" / "19 min".
-    public static func total(seconds: Int) -> String {
-        let s = max(0, seconds)
-        let h = s / 3600, m = Int((Double(s % 3600) / 60).rounded())
-        return h > 0 ? "\(h) hr \(m) min" : "\(m) min"
-    }
-
-    /// "20 songs · 1 hr 4 min" from the songs' durations.
-    public static func songsAndTime(_ tracks: [Track]) -> String {
-        let n = tracks.count
-        let secs = tracks.reduce(0) { $0 + ($1.duration ?? 0) }
-        return "\(n) song\(n == 1 ? "" : "s") · \(total(seconds: secs))"
     }
 
     /// What the finished import brought over, one sentence per kind.

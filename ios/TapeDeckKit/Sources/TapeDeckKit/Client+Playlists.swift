@@ -65,11 +65,6 @@ extension Client {
         let _: Done = try await send(request("DELETE", "api/playlists/\(pid)/items/\(item)"))
     }
 
-    /// Spotify's own list for a link, not yet matched to YouTube Music.
-    public func spotify(link: String) async throws(ClientError) -> SpotifyImport {
-        try await send(request("GET", "api/spotify", query: [("link", link)]))
-    }
-
     /// The latest library import (`nil` before the first one).
     public func libraryImport() async throws(ClientError) -> ImportJob? {
         try await send(request("GET", "api/my/import"))

@@ -48,14 +48,6 @@ final class PlaylistParseTests: XCTestCase {
         XCTAssertEqual(s.source, "spotify")
     }
 
-    func testSpotifyListIsNotYetMatched() throws {
-        let s = try fixture("spotify_public.json", as: SpotifyImport.self)
-        XCTAssertEqual(s.name, "Currents")
-        XCTAssertFalse(s.truncated)
-        XCTAssertFalse(s.tracks.isEmpty)
-        XCTAssertTrue(s.tracks.allSatisfy { $0.spotifyId != nil && $0.videoId == nil })
-    }
-
     func testImportJobParsesAndCountsSongsThenArtists() throws {
         var j = try Client.decoder.decode(ImportJob.self, from: Data(matchingJob.utf8))
         XCTAssertEqual(j.id, 7)
@@ -98,18 +90,6 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(PlaylistText.sourceLabel("youtube"), "Imported from YouTube Music")
         XCTAssertEqual(PlaylistText.sourceLabel(nil), "Playlist")
         XCTAssertEqual(PlaylistText.sourceLabel("other"), "Playlist")
-    }
-
-    func testTotalsAndTimes() throws {
-        XCTAssertEqual(PlaylistText.time(67), "1:07")
-        XCTAssertEqual(PlaylistText.time(-3), "0:00")
-        XCTAssertEqual(PlaylistText.time(238), "3:58")
-        XCTAssertEqual(PlaylistText.total(seconds: 19 * 60 + 10), "19 min")
-        XCTAssertEqual(PlaylistText.total(seconds: 3600 + 4 * 60), "1 hr 4 min")
-        let p = try fixture("my_playlist_public.json", as: MyPlaylist.self)
-        XCTAssertEqual(PlaylistText.songsAndTime(p.tracks), "3 songs · 11 min")
-        XCTAssertEqual(PlaylistText.songsAndTime([Track(title: "One", duration: 60)]), "1 song · 1 min")
-        XCTAssertEqual(PlaylistText.songsAndTime([]), "0 songs · 0 min")
     }
 
     func testSummarySaysWhatCameOver() throws {
@@ -262,14 +242,6 @@ final class PlaylistClientTests: XCTestCase {
         do { _ = try await client.importPlaylist(link: "nope"); XCTFail("imported") } catch {
             XCTAssertEqual(error, .rejected("The server said 400."))
         }
-    }
-
-    func testSpotifyAsksWithTheLinkEncoded() async throws {
-        StubProtocol.answer = (200, #"{"name":"Currents","tracks":[{"title":"Let It Happen","spotify_id":"2X485T9Z5Ly0xyaghN73ed"}]}"#)
-        let s = try await client.spotify(link: "https://open.spotify.com/album/79dL7FLiJFOO0EoehUHQBv")
-        XCTAssertEqual(s.tracks.map(\.spotifyId), ["2X485T9Z5Ly0xyaghN73ed"])
-        XCTAssertFalse(s.truncated)
-        XCTAssertEqual(try sent().url?.absoluteString, "http://h:4540/api/spotify?link=https%3A%2F%2Fopen.spotify.com%2Falbum%2F79dL7FLiJFOO0EoehUHQBv")
     }
 
     func testNoImportYetIsNilAndARunningOneParses() async throws {

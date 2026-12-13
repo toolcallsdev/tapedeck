@@ -78,7 +78,7 @@ struct PlaylistDetailView: View {
                 .shadow(color: .black.opacity(Th.shadowHeroAlpha), radius: Th.shadowHeroBlur / 2, y: Th.shadowHeroY)
             Text(PlaylistText.sourceLabel(p.source)).style(Th.label, Th.text2).padding(.top, Th.s16)
             title(p).padding(.top, Th.heroTop)
-            Text(PlaylistText.songsAndTime(tracks)).style(Th.body, Th.text2).lineLimit(1).padding(.top, Th.heroTitleGap)
+            Text(BrowseText.songsAndTime(tracks)).style(Th.body, Th.text2).lineLimit(1).padding(.top, Th.heroTitleGap)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, Th.heroTop)
@@ -234,7 +234,7 @@ struct PlaylistDetailView: View {
                     Text(t.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
                 }
                 Spacer(minLength: Th.s8)
-                if let d = t.duration { Text(PlaylistText.time(d)).style(Th.num, Th.text3) }
+                if let d = t.duration { Text(BrowseText.time(d)).style(Th.num, Th.text3) }
             }
             .frame(minHeight: Th.quickRow390)
             .accessibilityElement(children: .combine)

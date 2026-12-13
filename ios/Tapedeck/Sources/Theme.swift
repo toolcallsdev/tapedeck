@@ -28,7 +28,6 @@ enum Th {
     static let danger = hex(0xF0766E)
     static let warn = hex(0xE8B45A)
     static let rail = white(0.16)
-    static let lyricNear = text.opacity(0.52)
     static let lyricFar = text.opacity(0.34)
     static let coverMissing = white(0.05)
     static let skeleton = [white(0.05), white(0.11), white(0.05)]

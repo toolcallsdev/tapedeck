@@ -46,7 +46,7 @@ extension Th {
     /// The cover in the header row while Lyrics or Up next is open.
     static let npMiniCover: CGFloat = 56
     /// A queue row's cover.
-    static let npQueueCover: CGFloat = 44
+    static let npQueueCover: CGFloat = 48
     /// The round glass buttons beside the title and in the bottom row.
     static let npRound: CGFloat = 34
     /// Lyrics while they fill the page.
@@ -54,4 +54,16 @@ extension Th {
     static let npLyricBigLines = 6
     /// How small the cover gets while paused, as Apple Music does.
     static let npPausedScale: CGFloat = 0.86
+    /// The bottom row's icons, and the round glass behind the open one.
+    static let npBarIcon: CGFloat = 22
+    /// The seek rail, thicker than the Library's.
+    static let npSeekH: CGFloat = 6
+    /// The skip buttons, in Phosphor's fill weight beside the solid play button.
+    static let npSkip: CGFloat = 32
+    static let npTime = TypeStyle(size: 12, line: 16, cut: .medium)
+    static let npSection = TypeStyle(size: 20, line: 24, cut: .semibold)
+    /// A queue row's height comes from its cover and this padding above and below.
+    static let npRowPad: CGFloat = 6
+    /// The fade where the lyrics and the queue run under the header and above the controls.
+    static let npEdgeFade: CGFloat = 32
 }

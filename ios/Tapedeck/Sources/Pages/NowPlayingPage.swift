@@ -111,11 +111,13 @@ struct NowPlayingPage: View {
                 .matchedGeometryEffect(id: "cover", in: art)
             VStack(alignment: .leading, spacing: 2) {
                 Text(now.track?.title ?? "Nothing playing").style(Th.npSub390).lineLimit(1)
-                Text(now.track?.artistLine ?? "").style(Th.secondary, Th.text2).lineLimit(1)
+                if let sub = now.track.map(Self.subLine), !sub.isEmpty {
+                    Text(sub).style(Th.secondary, Th.text2).lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
-            trackButtons(now)
+            HStack(spacing: 0) { trackButtons(now) }
         }
     }
 
@@ -123,13 +125,13 @@ struct NowPlayingPage: View {
         let title = now.track?.title ?? "Nothing playing"
         let sub = now.track.map { Self.subLine($0) } ?? ""
         return HStack(alignment: .center, spacing: Th.s12) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Th.s4) {
                 Text(title).style(Th.npTitle390).lineLimit(1)
-                Text(sub).style(Th.npSub390, Th.text2).lineLimit(1)
+                if !sub.isEmpty { Text(sub).style(Th.npSub390, Th.text2).lineLimit(1) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
-            trackButtons(now)
+            HStack(spacing: 0) { trackButtons(now) }
         }
     }
 
@@ -192,6 +194,7 @@ struct NowPlayingPage: View {
         case .ready(.some(let lyrics)) where lyrics.synced:
             LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
                        count: Th.npLyricBigLines, style: Th.npLyricBig)
+                .padding(.top, Th.s8)
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
         case .ready(.none), .failed:
@@ -216,9 +219,10 @@ struct NowPlayingPage: View {
                 Text("Plain lyrics from \(Self.sourceName(lyrics.source))").style(Th.secondarySm, Th.text2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, Th.s16)
+            .padding(.vertical, Th.s16)
         }
         .scrollIndicators(.hidden)
+        .edgeFades()
     }
 
     /// "lrclib" is written "LRCLIB"; other sources as the server names them.
@@ -241,7 +245,7 @@ struct NowPlayingPage: View {
                 }
             }
             HStack(alignment: .firstTextBaseline) {
-                Text("Up next").style(Th.npSub390)
+                Text("Up next").style(Th.npSection)
                 Spacer(minLength: 0)
                 if !now.upcoming.isEmpty {
                     Text(now.upcoming.count == 1 ? "1 song" : "\(now.upcoming.count) songs").style(Th.secondary, Th.text2)
@@ -261,7 +265,7 @@ struct NowPlayingPage: View {
                             .onTapGesture { q?.jumpUpcoming(k) }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: Th.s4, leading: 0, bottom: Th.s4, trailing: 0))
+                            .listRowInsets(EdgeInsets(top: Th.npRowPad, leading: 0, bottom: Th.npRowPad, trailing: 0))
                             .accessibilityAction(named: "Play now") { q?.jumpUpcoming(k) }
                     }
                     .onMove { from, to in
@@ -273,6 +277,7 @@ struct NowPlayingPage: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .scrollIndicators(.hidden)
+                .edgeFades()
                 .accessibilityIdentifier("queue-list")
             }
         }
@@ -282,9 +287,10 @@ struct NowPlayingPage: View {
 
     private func times(_ now: Now) -> some View {
         HStack(spacing: 0) {
-            Text(Self.clock(seekDrag ?? now.time)).style(Th.num, Th.text2)
+            Text(Self.clock(seekDrag ?? now.time)).monospacedDigit().style(Th.npTime, Th.text2)
             Spacer(minLength: 0)
-            Text(now.track == nil ? "" : "-" + Self.clock(max(0, now.duration - (seekDrag ?? now.time)))).style(Th.num, Th.text2)
+            Text(now.track == nil ? "" : "-" + Self.clock(max(0, now.duration - (seekDrag ?? now.time))))
+                .monospacedDigit().style(Th.npTime, Th.text2)
         }
         .accessibilityHidden(true)   // the seek rail says both
     }
@@ -298,19 +304,19 @@ struct NowPlayingPage: View {
     private func transport(_ now: Now) -> some View {
         HStack(spacing: 0) {
             Spacer(minLength: 0)
-            Button { player.previous() } label: { Glyph(icon: .skipBack, size: Th.iconTransport390) }
+            Button { player.previous() } label: { Glyph(icon: .skipBack, size: Th.npSkip, fill: true) }
                 .buttonStyle(IconButton(box: Th.touchTransport))
                 .accessibilityLabel("Previous")
                 .accessibilityIdentifier("now-playing-previous")
             Spacer(minLength: 0)
             Button { player.toggle() } label: {
-                Glyph(icon: now.isPlaying ? .pause : .play, size: Th.iconPlay390, color: Th.inverse)
+                Glyph(icon: now.isPlaying ? .pause : .play, size: Th.iconPlay390, fill: true, color: Th.inverse)
             }
             .buttonStyle(PlayButton())
             .accessibilityLabel(now.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("now-playing-play")
             Spacer(minLength: 0)
-            Button { player.next() } label: { Glyph(icon: .skipForward, size: Th.iconTransport390) }
+            Button { player.next() } label: { Glyph(icon: .skipForward, size: Th.npSkip, fill: true) }
                 .buttonStyle(IconButton(box: Th.touchTransport))
                 .disabled(now.upcoming.isEmpty)
                 .opacity(now.upcoming.isEmpty ? Th.disabled : 1)
@@ -338,10 +344,9 @@ struct NowPlayingPage: View {
 
     private func bottomButton(_ icon: Icon, _ label: String, on: Bool, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Glyph(icon: icon, size: Th.icon, color: on ? Th.text : Th.text2)
-                .frame(width: Th.npRound, height: Th.npRound)
-                .background { if on { Circle().fill(Th.fill3) } }
+            Glyph(icon: icon, size: Th.npBarIcon, color: on ? Th.accent : Th.text2)
                 .frame(width: Th.minTap, height: Th.minTap)
+                .modifier(OnGlass(on: on))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -365,7 +370,7 @@ struct NowPlayingPage: View {
             }
         } label: {
             // Accent while a timer runs, as the Mac tints its speaker button.
-            Glyph(icon: .timer, size: Th.icon, color: model.sleep == nil ? Th.text2 : Th.accent)
+            Glyph(icon: .timer, size: Th.npBarIcon, color: model.sleep == nil ? Th.text2 : Th.accent)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .contentShape(Rectangle())
         }
@@ -381,10 +386,12 @@ private struct QueueRow: View {
 
     var body: some View {
         HStack(spacing: Th.s12) {
-            Cover(url: track.cover, px: 144, size: Th.npQueueCover, radius: Th.rShelfCover)
+            Cover(url: track.cover, px: 144, size: Th.npQueueCover, radius: Th.s8)
             VStack(alignment: .leading, spacing: 1) {
                 Text(track.title).style(Th.title).lineLimit(1)
-                Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                if !track.artistLine.isEmpty {
+                    Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Glyph(icon: .handle, size: Th.icon, color: Th.text3)
@@ -405,12 +412,12 @@ private struct QueueChip: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Th.s6) {
-                Glyph(icon: icon, size: Th.icon, color: on ? Th.inverse : Th.text)
-                Text(label).style(Th.buttonSm, on ? Th.inverse : Th.text)
+                Glyph(icon: icon, size: Th.icon, color: on ? Th.accent : Th.text)
+                Text(label).style(Th.buttonSm, on ? Th.accent : Th.text)
             }
             .frame(maxWidth: .infinity, minHeight: Th.minTap - Th.s4)
-            .background { if on { Capsule().fill(Th.text) } }
-            .modifier(OffGlass(on: on))
+            .background { if on { Capsule().fill(Th.accent.opacity(0.18)) } }
+            .glass(Capsule(), interactive: true)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : Th.disabled)
         }
@@ -420,15 +427,27 @@ private struct QueueChip: View {
     }
 }
 
-private struct OffGlass: ViewModifier {
+/// The bottom row's open button sits on a round glass.
+private struct OnGlass: ViewModifier {
     let on: Bool
     func body(content: Content) -> some View {
-        if on { content } else { content.glass(Capsule(), interactive: true) }
+        if on { content.glass(Circle()) } else { content }
     }
 }
 
 private extension View {
     /// A round glass button: the glyph in a 34 pt glass circle, in a 44 pt tap target.
+    /// The lyrics and the queue fade out where they run under the header and over the controls.
+    func edgeFades() -> some View {
+        mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Th.npEdgeFade)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: Th.npEdgeFade)
+            }
+        }
+    }
+
     func roundGlass() -> some View {
         frame(width: Th.npRound, height: Th.npRound)
             .glass(Circle(), interactive: true)
@@ -492,7 +511,6 @@ private struct LyricLines: View {
     private static func color(_ linesAfterCurrent: Int) -> Color {
         switch linesAfterCurrent {
         case 0: return Th.text
-        case 1: return Th.lyricNear
         default: return Th.lyricFar
         }
     }
@@ -517,7 +535,7 @@ private struct SeekBar: View {
                     Rectangle().fill(Th.text).frame(width: geo.size.width * CGFloat(shown / length))
                 }
                 .clipShape(Capsule())
-                .frame(height: Th.seekH)
+                .frame(height: Th.npSeekH)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(

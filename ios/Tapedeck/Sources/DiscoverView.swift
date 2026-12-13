@@ -92,6 +92,19 @@ extension Player {
     }
 }
 
+/// A shelf's title (`section`) and, when the server sends one, its subtitle under it (`secondary` in `text-3`, 4 pt
+/// below). Every kind of shelf draws it the same way; nothing is shown for a missing or empty subtitle.
+struct ShelfTitle: View {
+    let shelf: Shelf
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Th.s4) {
+            Text(shelf.title).style(Th.section).lineLimit(1).accessibilityAddTraits(.isHeader)
+            if let sub = shelf.subtitle, !sub.isEmpty { Text(sub).style(Th.secondary, Th.text3).lineLimit(1) }
+        }
+    }
+}
+
 /// A shelf of covers (`shelf_390`): the title with its subtitle under it, then cards that scroll sideways to the
 /// screen edge.
 struct CoverShelf: View {
@@ -101,11 +114,8 @@ struct CoverShelf: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Th.s4) {
-                Text(shelf.title).style(Th.section).accessibilityAddTraits(.isHeader)
-                if let sub = shelf.subtitle, !sub.isEmpty { Text(sub).style(Th.secondary, Th.text3).lineLimit(1) }
-            }
-            .padding(.horizontal, Th.pageInset390)
+            ShelfTitle(shelf: shelf)
+                .padding(.horizontal, Th.pageInset390)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Th.shelfGap390) {
                     ForEach(Array(shelf.items.enumerated()), id: \.offset) { i, t in CoverTile(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t) }
@@ -136,8 +146,10 @@ struct QuickShelf: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Th.s12) {
-                Text(shelf.title).style(Th.section).lineLimit(1).accessibilityAddTraits(.isHeader)
+            // `.p-sec`: with a subtitle the title block and the tool are bottom-aligned, so "Play all" sits beside
+            // the subtitle; with the title alone the pill stays centred on it.
+            HStack(alignment: (shelf.subtitle ?? "").isEmpty ? .center : .bottom, spacing: Th.s12) {
+                ShelfTitle(shelf: shelf)
                 Spacer(minLength: 0)
                 PlayAllPill {
                     if let first = shelf.items.firstIndex(where: ShelfQueue.playable) { playShelf(shelf, from: first, session: session, player: player) }

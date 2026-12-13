@@ -175,13 +175,15 @@ struct SectionPills: View {
                 .padding(.horizontal, Th.pageInset390)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowW = $0 }
-            // While a pill runs past the screen's edge the row's last 16 pt fade out, so the cut pill reads as more
-            // to scroll to. When every pill shows (or the row is scrolled to its end) there is no fade.
+            // While the row (its pills and the 16 pt margin after the last one) is wider than the screen, its last
+            // 28 pt fade out, so the row reads as more to scroll to. 28 reaches into the last pill's label, which ends
+            // about 20 pt from the edge on a 402 pt screen; 16 would fade only empty space. Scrolled to its end, or
+            // with every pill and its margin on screen, there is no fade.
             .mask {
                 HStack(spacing: 0) {
                     Color.black
                     LinearGradient(colors: [.black, .black.opacity(overflows ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: Th.pageInset390)
+                        .frame(width: Th.s28)
                 }
             }
             .onChange(of: router.section) { _, s in withAnimation { proxy.scrollTo(s, anchor: .center) } }
@@ -189,8 +191,8 @@ struct SectionPills: View {
         }
     }
 
-    /// A pill is cut by the right edge of the screen.
-    private var overflows: Bool { rowW > 0 && pillsEnd > rowW + Th.lineW }
+    /// The row runs past the right edge of the screen: the last pill or the margin after it is off screen.
+    private var overflows: Bool { rowW > 0 && pillsEnd + Th.pageInset390 > rowW + Th.lineW }
 }
 
 /// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
@@ -318,16 +320,17 @@ struct MiniCapsule: View {
         .padding(.trailing, Th.pCapsulePadR)
         .frame(height: Th.pCapsuleH)
         .overlay(alignment: .bottom) {
-            // `.p-prog`: a 2 pt `rail` with the played part filled in `accent` (`.p-prog i`), 20 pt in from each end.
-            // It sits 4 pt above the capsule's lower edge, inside the border, so the border and the line don't run
-            // together.
+            // `.p-prog`: a 2 pt `rail` with the played part filled in `accent` (`.p-prog i`). The web places it in the
+            // capsule's padding box (`left: 20px; right: 20px; bottom: 0`), so it is 20 pt in from the inner edge of
+            // the 1 pt border on both sides and rests on the border's inner lower edge. That leaves 5 pt between it
+            // and the 42 pt cover: (58 - 42) / 2 - 1 - 2.
             Th.rail.frame(height: Th.capsuleLine390)
                 .overlay(alignment: .leading) {
                     GeometryReader { g in Th.accent.frame(width: g.size.width * part) }
                 }
                 .clipShape(Capsule())
-                .padding(.horizontal, Th.pProgInset)
-                .padding(.bottom, Th.s4)
+                .padding(.horizontal, Th.lineW + Th.pProgInset)
+                .padding(.bottom, Th.lineW)
                 .accessibilityHidden(true)
         }
         .clipShape(shape)
@@ -368,10 +371,17 @@ struct AccountMenu: View {
                 .accessibilityLabel("Close menu")
                 .accessibilityAddTraits(.isButton)
             VStack(alignment: .leading, spacing: 0) {
-                Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
-                    .padding(.horizontal, Th.rowPadX)
-                    .frame(minHeight: Th.minTap)
-                    .accessibilityAddTraits(.isHeader)
+                // The Mac's head (`account_menu`): the name in `title`, a `secondary` line in `text-3` under it, 3 pt
+                // apart, 8 pt above and below. The line is the server this app is signed in to, cut in the middle so
+                // both the scheme and the port stay readable.
+                VStack(alignment: .leading, spacing: Th.lineGap) {
+                    Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                    if let server { Text(server).style(Th.secondary, Th.text3).lineLimit(1).truncationMode(.middle) }
+                }
+                .padding(.horizontal, Th.rowPadX)
+                .padding(.vertical, Th.s8)
+                .accessibilityElement(children: .combine)
                 divider
                 row(.userCircle, "Profile") { open(.profile) }
                 row(.shieldCheck, "Privacy") { open(.privacy) }
@@ -395,6 +405,12 @@ struct AccountMenu: View {
         }
         .transition(.opacity)
         .task { who = await session.whoami() }
+    }
+
+    /// The address of the server the app is signed in to, without a trailing slash.
+    private var server: String? {
+        guard let s = session.client?.base.absoluteString, !s.isEmpty else { return nil }
+        return s.hasSuffix("/") ? String(s.dropLast()) : s
     }
 
     /// `line`, 1 pt, with 4 pt above and below.

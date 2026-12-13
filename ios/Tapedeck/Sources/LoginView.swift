@@ -16,6 +16,11 @@ struct LoginView: View {
     @State private var empty: Set<Field> = []
     @State private var busy = false
     @FocusState private var focus: Field?
+    /// The height of the wordmark and the card with no line under any field, and of the room the screen gives them
+    /// with the keyboard down. The form's distance from the top comes from these two only, so an error line, the
+    /// address warning or the keyboard never moves it.
+    @State private var formH: CGFloat = 0
+    @State private var roomH: CGFloat = 0
 
     private enum Field { case address, username, password }
     /// The space between a field and the line about it that is wrong.
@@ -46,12 +51,16 @@ struct LoginView: View {
                         card
                     }
                     .frame(maxWidth: Th.loginW)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                        if formH == 0 || plain { formH = h }
+                    }
                     .padding(.horizontal, Th.pageInset390)
-                    .padding(.top, Th.loginTop390)
+                    .padding(.top, top)
                     .padding(.bottom, Th.s16)
                     // Its own height, whatever the screen offers: a fixed offer makes the stack cut long lines short.
                     .fixedSize(horizontal: false, vertical: true)
-                    // Pinned to the top: an error line under a field adds height below it, and nothing above moves.
+                    // Pinned at a fixed distance from the top: an error line under a field adds height below it, and
+                    // nothing above moves.
                     .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .top)
                 }
                 // Nothing draws above the top safe area: what scrolls up fades out over the last 12 pt under the
@@ -72,8 +81,29 @@ struct LoginView: View {
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in reveal(proxy) }
                 }
             }
+            // The room with the keyboard down: this measure reaches under the keyboard, so it doesn't shrink when the
+            // keyboard comes up.
+            .background {
+                Color.clear.ignoresSafeArea(.keyboard, edges: .bottom)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { roomH = $0 }
+            }
         }
         .onAppear { if address.isEmpty { address = session.lastAddress } }
+    }
+
+    /// The Mac centres the wordmark and card (`login.rs`: `center(Length::Fill)`). On a phone the empty form sits a
+    /// little above centre: 40% of the room it leaves is above it and 60% below, which puts the card's middle near the
+    /// screen's optical centre. It never comes closer to the top than the signed-in header's wordmark.
+    private var top: CGFloat {
+        guard formH > 0, roomH > formH else { return Th.loginTop390 }
+        return max(Th.loginTop390, ((roomH - formH - Th.s16) * Self.above).rounded())
+    }
+    /// The share of the free room above the empty form.
+    private static let above: CGFloat = 0.4
+
+    /// The form as it first shows: no line under any field and no address warning. Only this height places the form.
+    private var plain: Bool {
+        empty.isEmpty && error == nil && health != .failed && (try? Client(address: address))?.sendsPasswordInClear != true
     }
 
     private var card: some View {

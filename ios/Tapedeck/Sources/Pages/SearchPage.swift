@@ -50,7 +50,8 @@ struct SearchPage: View {
                 if !query.isEmpty && !isLink {
                     SearchKinds(filter: $filter)
                         .padding(.horizontal, Th.pageInset390)
-                        .padding(.top, Th.s6)
+                        // The pills are 36 pt in a 44 pt tap target: they sit 12 pt under the field.
+                        .padding(.top, Th.s8)
                 }
                 GeometryReader { geo in
                     ScrollView {
@@ -302,34 +303,20 @@ struct SearchPage: View {
     }
 }
 
-/// The kind filter (`seg`): All, Songs, Albums, Artists in one `fill-1` box; the chosen one sits on `fill-3`.
-/// The box is 32 pt high; each kind's tap target is 44 pt.
+/// The kind filter: All, Songs, Albums, Artists as the Library tab's pills (`ChoicePill`), the chosen one white.
 private struct SearchKinds: View {
     @Binding var filter: SearchFilter
-    private static let tapPad = (Th.minTap - Th.buttonH) / 2
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Th.s4) {
             ForEach(SearchFilter.allCases, id: \.self) { kind in
                 let on = kind == filter
-                Button { filter = kind } label: {
-                    Text(kind.label).style(Th.buttonSm, on ? Th.text : Th.text2).lineLimit(1)
-                        .padding(.vertical, Th.segmentPadY)
-                        .frame(maxWidth: .infinity)
-                        .background(on ? Th.fill3 : Color.clear, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                        .padding(.vertical, Th.s2 + Self.tapPad)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(on ? .isSelected : [])
-                .accessibilityIdentifier("search-kind-\(kind.rawValue)")
+                Button { filter = kind } label: { ChoicePill(label: kind.label, on: on) }
+                    .buttonStyle(PressFade())
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .accessibilityIdentifier("search-kind-\(kind.rawValue)")
             }
-        }
-        .padding(.horizontal, Th.s2)
-        .background {
-            RoundedRectangle(cornerRadius: Th.rIconButton).fill(Th.fill1)
-                .overlay(RoundedRectangle(cornerRadius: Th.rIconButton).strokeBorder(Th.line, lineWidth: Th.lineW))
-                .padding(.vertical, Self.tapPad)
+            Spacer(minLength: 0)
         }
     }
 }

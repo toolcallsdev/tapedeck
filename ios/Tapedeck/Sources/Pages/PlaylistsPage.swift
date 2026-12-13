@@ -70,7 +70,7 @@ struct PlaylistsPage: View {
                         .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 } else {
                     // The Library pill names the page, as on Library, Likes and Activity.
-                    rows.padding(.top, Th.s12)
+                    VStack(spacing: 0) { rows }.padding(.top, Th.s12)
                 }
             }
             .refreshable { await model.loadLists() }
@@ -88,7 +88,7 @@ struct PlaylistsPage: View {
         case .ready(let playlists):
             ForEach(playlists) { p in
                 Button { Task { await model.open(p.id) } } label: {
-                    PlaylistListRow(glyph: PlaylistIcon.playlist, label: p.name, end: end(p), endIsCount: p.state == "ready", caret: true)
+                    PlaylistListRow(glyph: PlaylistIcon.playlist, label: p.name, end: end(p), endIsCount: p.state == "ready")
                 }
                 .buttonStyle(PlaylistRowPress())
                 .accessibilityIdentifier("playlist-row")
@@ -108,17 +108,17 @@ struct PlaylistsPage: View {
 
     @ViewBuilder private var actions: some View {
         Button { Task { await model.newPlaylist() } } label: {
-            PlaylistListRow(glyph: Icon.plus.rawValue, label: PlaylistText.newPlaylist, ink: Th.text2)
+            PlaylistListRow(glyph: Icon.plus.rawValue, label: PlaylistText.newPlaylist)
         }
         .buttonStyle(PlaylistRowPress())
         .accessibilityIdentifier("playlist-new")
         Button { linkFirst = true; bringing = true } label: {
-            PlaylistListRow(glyph: Icon.link.rawValue, label: "Import from a link", ink: Th.text2)
+            PlaylistListRow(glyph: Icon.link.rawValue, label: "Import from a link")
         }
         .buttonStyle(PlaylistRowPress())
         .accessibilityIdentifier("playlist-import-link")
         Button { linkFirst = false; bringing = true } label: {
-            PlaylistListRow(glyph: Icon.download.rawValue, label: "Bring your library", ink: Th.text2, caret: true)
+            PlaylistListRow(glyph: Icon.download.rawValue, label: "Bring your library")
         }
         .buttonStyle(PlaylistRowPress())
         .accessibilityIdentifier("playlist-bring")
@@ -157,28 +157,25 @@ struct PlaylistsPage: View {
 
 // MARK: parts the three playlist screens share
 
-/// One row of a phone list (`.p-li`): 52 pt high, an icon in a 24 pt column, the label, then a count or a state and
-/// a caret, with a hairline under it.
+/// One row of a phone list (`.p-li`): as high as the Library's song rows (56 pt) with no line between rows, an icon
+/// in a 24 pt column, the label, then a count or a state, and a caret: every row opens a screen.
 struct PlaylistListRow: View {
     let glyph: Character
     let label: String
-    var ink: Color = Th.text
     var end: String?
     /// The right-hand text is a number (mono) and not a state.
     var endIsCount = false
-    var caret = false
 
     var body: some View {
         HStack(spacing: Th.s14) {
             PhGlyph(glyph, size: Th.icon390, color: Th.text2).frame(width: Th.listIconW390)
-            Text(label).style(Th.title, ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Text(label).style(Th.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             if let end { Text(end).style(endIsCount ? Th.num : Th.secondarySm, Th.text3).lineLimit(1) }
-            if caret { Glyph(icon: .caretRight, size: Th.iconXs, color: Th.text3) }
+            Glyph(icon: .caretRight, size: Th.iconXs, color: Th.text3)
         }
-        .frame(minHeight: Th.listRow390)
+        .frame(minHeight: Th.quickRow390)
         .padding(.horizontal, Th.pageInset390)
         .contentShape(Rectangle())
-        .overlay(alignment: .bottom) { Th.line.frame(height: Th.lineW).padding(.horizontal, Th.pageInset390) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
     }
@@ -193,12 +190,35 @@ struct PlaylistListSkeleton: View {
                     Skel(w: Th.listIconW390, h: Th.listIconW390)
                     Skel(w: Th.skelLine1 - CGFloat(k % 3) * Th.skelLineStep, h: Th.skelLine1H)
                 }
-                .frame(height: Th.listRow390)
+                .frame(height: Th.quickRow390)
             }
         }
         .padding(.horizontal, Th.pageInset390)
         .accessibilityElement()
         .accessibilityLabel("Loading")
+    }
+}
+
+/// Play and Shuffle under a hero (`.p-btns`): two wide pills 10 apart, 16 under the hero and 20 from each side. The
+/// person's own playlists and the album, artist and playlist pages share it.
+struct PlayShufflePair: View {
+    /// Off when there is nothing to play.
+    let enabled: Bool
+    let play: () -> Void
+    let shuffle: () -> Void
+
+    var body: some View {
+        HStack(spacing: Th.heroButtonGap390) {
+            Button(action: play) { PlaylistPillLabel(glyph: Icon.play.rawValue, text: "Play", kind: .primary) }
+                .buttonStyle(PlaylistPill(kind: .primary, wide: true))
+                .accessibilityIdentifier("playlist-play")
+            Button(action: shuffle) { PlaylistPillLabel(glyph: PlaylistIcon.shuffle, text: "Shuffle") }
+                .buttonStyle(PlaylistPill(kind: .secondary, wide: true))
+                .accessibilityIdentifier("playlist-shuffle")
+        }
+        .disabled(!enabled)
+        .padding(.top, Th.s16)
+        .padding(.horizontal, Th.s20)
     }
 }
 

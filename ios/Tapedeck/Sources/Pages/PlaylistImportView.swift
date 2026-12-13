@@ -44,9 +44,11 @@ struct PlaylistImportView: View {
                         }
                         .id(Self.guidesID)
                     }
-                    .padding(.top, Th.s8)
                     .padding(.horizontal, Th.pageInset390)
                 }
+                // 8 pt under the top row, kept as safe area: a section scrolled to (the import's result) stops
+                // 16 pt under the back button, not against it.
+                .safeAreaPadding(.top, Th.s8)
                 .scrollDismissesKeyboard(.interactively)
                 #if DEBUG
                 // Screenshots: `-TapedeckBottom` starts at the import's result, or at the guides when there is none.

@@ -55,38 +55,59 @@ struct BrowseBackground: View {
 }
 
 /// A pushed page (`detail_page`): loads its data, and shows the skeleton, the failure with Retry, or the page.
-/// The system back button and the edge swipe go back.
-struct BrowseDetail<T, Content: View>: View {
+/// Its top row is the playlist page's (`PlaylistNav`): the round back button, and a "more" button when the page has
+/// a menu.
+struct BrowseDetail<T, Content: View, More: View>: View {
     @Environment(Session.self) private var session
+    @Environment(\.dismiss) private var dismiss
     @State private var actions = BrowseActions()
     @State private var state: BrowseLoad<T> = .loading
     /// The size of the hero art the skeleton stands in for, and whether it is round (an artist).
     let art: CGFloat
-    var round = false
+    let round: Bool
     let load: (Browse) async throws -> T
-    @ViewBuilder let content: (T) -> Content
+    /// The rows of the "more" menu, once the page has loaded.
+    let more: (T, BrowseActions) -> More
+    let content: (T) -> Content
+
+    init(art: CGFloat, round: Bool = false, load: @escaping (Browse) async throws -> T,
+         @ViewBuilder more: @escaping (T, BrowseActions) -> More, @ViewBuilder content: @escaping (T) -> Content) {
+        self.art = art
+        self.round = round
+        self.load = load
+        self.more = more
+        self.content = content
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            ScrollView {
-                switch state {
-                case .ready(let value):
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        content(value)
-                        Color.clear.frame(height: Th.s24)
+        VStack(spacing: 0) {
+            PlaylistNav(back: { dismiss() }) {
+                if More.self != EmptyView.self, let value = state.value {
+                    Menu { more(value, actions) } label: { PlaylistRound(glyph: Icon.more.rawValue) }
+                        .accessibilityLabel("More")
+                        .accessibilityIdentifier("detail-more")
+                }
+            }
+            GeometryReader { geo in
+                ScrollView {
+                    switch state {
+                    case .ready(let value):
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            content(value)
+                            Color.clear.frame(height: Th.s24)
+                        }
+                    case .failed(let message):
+                        Failure(message: message) { Task { await run() } }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                    default:
+                        BrowseSkeleton(art: art, round: round)
                     }
-                case .failed(let message):
-                    Failure(message: message) { Task { await run() } }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                default:
-                    BrowseSkeleton(art: art, round: round)
                 }
             }
         }
         .background(BrowseBackground())
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .navigationBar)
         .browseHost(actions)
         .task { if state.value == nil { await run() } }
     }
@@ -103,17 +124,25 @@ struct BrowseDetail<T, Content: View>: View {
     }
 }
 
+extension BrowseDetail where More == EmptyView {
+    /// A page with no "more" menu.
+    init(art: CGFloat, round: Bool = false, load: @escaping (Browse) async throws -> T,
+         @ViewBuilder content: @escaping (T) -> Content) {
+        self.init(art: art, round: round, load: load, more: { _, _ in EmptyView() }, content: content)
+    }
+}
+
 // MARK: hero
 
-/// The hero of a detail page (`hero`): art, label, title, meta line and buttons. The Mac sets the text beside the
-/// art; at phone width the art sits on top and everything is centred, as on the web player's phone pages.
-struct BrowseHero<Buttons: View>: View {
+/// The hero of a detail page (`hero`): art, label, title and meta line. The Mac sets the text beside the art; at
+/// phone width the art sits on top and everything is centred, as on the web player's phone pages. Play and Shuffle
+/// (`PlayShufflePair`) go under it.
+struct BrowseHero: View {
     let cover: String?
     var round = false
     let label: String
     let title: String
     var meta: String? = nil
-    @ViewBuilder let buttons: Buttons
 
     var body: some View {
         let size = round ? Th.coverArtist : Th.coverHero
@@ -127,52 +156,10 @@ struct BrowseHero<Buttons: View>: View {
             if let meta, !meta.isEmpty {
                 Text(meta).style(Th.body, Th.text2).multilineTextAlignment(.center).padding(.top, Th.heroTitleGap)
             }
-            // The pills are 32 pt in a 44 pt tap target; the paddings count from the drawn pill.
-            HStack(spacing: Th.s8) { buttons }
-                .padding(.top, Th.s18 - (Th.minTap - Th.buttonH) / 2)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, Th.s24)
         .padding(.top, Th.heroTop)
-        .padding(.bottom, Th.heroBottom - (Th.minTap - Th.buttonH) / 2)
-    }
-}
-
-/// A hero button (`pill`): a glyph and a label, 32 pt high in a 44 pt tap target. Primary is white with dark ink;
-/// the others sit on `fill-2`. When there is nothing for it to do it is drawn at 40%.
-struct BrowsePill: View {
-    let icon: Icon
-    let label: String
-    var primary = false
-    var enabled = true
-    let action: () -> Void
-
-    var body: some View {
-        let ink = primary ? Th.inverse : Th.text
-        Button(action: action) {
-            HStack(spacing: Th.hintGap) {
-                Glyph(icon: icon, size: Th.iconXs, color: ink)
-                Text(label).style(Th.button, ink).lineLimit(1)
-            }
-        }
-        .buttonStyle(BrowsePillStyle(primary: primary))
-        .disabled(!enabled)
-    }
-}
-
-struct BrowsePillStyle: ButtonStyle {
-    let primary: Bool
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, Th.pillPad)
-            .frame(minHeight: Th.buttonH)
-            .background(primary ? Th.text : (configuration.isPressed ? Th.fill3 : Th.fill2), in: Capsule())
-            .overlay(Th.base.opacity(primary && configuration.isPressed ? Th.pressedMix : 0), in: Capsule())
-            .opacity(enabled ? 1 : Th.disabled)
-            .frame(minHeight: Th.minTap)
-            .contentShape(Rectangle())
     }
 }
 
@@ -407,7 +394,7 @@ struct BrowseEmpty: View {
         VStack(spacing: 0) {
             Glyph(icon: icon, size: Th.iconEmpty, color: Th.text3)
             Text(title).style(Th.emptyTitle).multilineTextAlignment(.center).padding(.top, Th.emptyIconGap)
-            Text(line).style(Th.bodySm, Th.text3).multilineTextAlignment(.center)
+            Text(line).style(Th.bodySm, Th.text2).multilineTextAlignment(.center)
                 .frame(maxWidth: Th.emptyLineW).padding(.top, Th.emptyGap)
         }
         .padding(.horizontal, Th.pageInset390)

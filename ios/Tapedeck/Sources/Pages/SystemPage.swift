@@ -45,22 +45,13 @@ struct SystemPage: View {
         .accessibilityIdentifier("system-page")
     }
 
-    /// `.hd`: the page title with its line beside it, or under it when the two don't fit.
+    /// `.hd`: the page title with its line 4 pt under it, as on Privacy and Downloads.
     private var head: some View {
-        let name = Text("System").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-        let sub = Text("Your tapedeck server").style(Th.bodySm, Th.text3).lineLimit(1)
-        return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: Th.s12) {
-                name.fixedSize()
-                sub.fixedSize()
-                Spacer(minLength: 0)
-            }
-            VStack(alignment: .leading, spacing: Th.s4) {
-                name
-                sub
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: Th.s4) {
+            Text("System").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
+            Text("Your tapedeck server").style(Th.bodySm, Th.text3).fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, Th.titleTop390)
         .padding(.bottom, Th.titleGap390)
         .padding(.horizontal, Th.pageInset390)
@@ -89,13 +80,11 @@ struct SystemPage: View {
             SettingsRow(glyph: SettingsIcon.userCircle, title: "Signed in as", line: who.map { "\(SystemText.capitalize($0.scope)) scope" }) {
                 HStack(spacing: Th.s6) {
                     SettingsValue(who.map { $0.username ?? $0.account } ?? "…")
-                    Button {
-                        Task { await session.signOut() }
-                    } label: {
-                        Text("Sign out").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill(kind: .ghost))
-                    .accessibilityIdentifier("system-sign-out")
+                    // The Profile page's pill ("Edit profile"): 32 pt high in a 44 pt tap target that doesn't make
+                    // the row taller.
+                    ProfileUI.PillButton(label: "Sign out") { Task { await session.signOut() } }
+                        .padding(.vertical, -(Th.minTap - Th.buttonH) / 2)
+                        .accessibilityIdentifier("system-sign-out")
                 }
             }
         }

@@ -1,13 +1,20 @@
 import SwiftUI
 import TapeDeckKit
 
-/// An artist (the Mac app's `artist_view`): the hero (round photo, "Artist", name, Play and Start radio), the top
-/// songs, then shelves of albums, singles and related artists.
+/// An artist (the Mac app's `artist_view`): the hero (round photo, "Artist", name), Play and Shuffle, the top songs,
+/// then shelves of albums, singles and related artists. The Mac hero's "Start radio" is in the top row's "more" menu.
 struct ArtistPage: View {
+    @Environment(Session.self) private var session
+    @Environment(Player.self) private var player
     let id: String
 
     var body: some View {
-        BrowseDetail(art: Th.coverArtist, round: true, load: { try await $0.artist(id) }) { ArtistBody(artist: $0) }
+        BrowseDetail(art: Th.coverArtist, round: true, load: { try await $0.artist(id) }, more: { artist, actions in
+            Button("Start radio") {
+                if let seed = artist.radioSeed { actions.radio(from: seed, session: session, player: player) }
+            }
+            .disabled(artist.radioSeed == nil)
+        }) { ArtistBody(artist: $0) }
     }
 }
 
@@ -19,15 +26,9 @@ private struct ArtistBody: View {
 
     var body: some View {
         let first = artist.songs.firstIndex(where: ShelfQueue.playable)
-        let seed = artist.radioSeed
-        BrowseHero(cover: artist.cover, round: true, label: "Artist", title: artist.name) {
-            BrowsePill(icon: .play, label: "Play", primary: true, enabled: first != nil) {
-                if let first { play(first) }
-            }
-            BrowsePill(icon: .radio, label: "Start radio", enabled: seed != nil) {
-                if let seed { actions.radio(from: seed, session: session, player: player) }
-            }
-        }
+        BrowseHero(cover: artist.cover, round: true, label: "Artist", title: artist.name)
+        PlayShufflePair(enabled: first != nil, play: { if let first { play(first) } }, shuffle: shuffle)
+            .padding(.bottom, Th.heroBottom)
         if !artist.songs.isEmpty {
             BrowseSectionHead(title: "Top songs")
             VStack(spacing: 0) {
@@ -45,5 +46,9 @@ private struct ArtistBody: View {
 
     private func play(_ i: Int) {
         actions.play(artist.songs, at: i, session: session, player: player)
+    }
+
+    private func shuffle() {
+        actions.play(artist.songs.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player)
     }
 }

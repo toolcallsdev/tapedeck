@@ -57,7 +57,15 @@ struct NowPlayingPage: View {
             sleepMenu(now)
         }
         .frame(height: Th.npHeader390)
+        // The chevron's and the dots' ink start at the cover's side edges, 24 pt from the screen's.
+        .padding(.horizontal, -Self.headerReach)
     }
+
+    /// How far a header button's 44 pt box reaches past its glyph's ink: half of what the box has over the glyph,
+    /// and the 3/16 of the glyph Phosphor leaves empty beside the caret and the three dots.
+    private static let headerReach = (Th.touchNp - Th.iconCapsule390) / 2 + Th.iconCapsule390 * 3 / 16
+    /// The same for the heart, whose ink leaves 1/16 of the glyph empty.
+    private static let heartReach = (Th.touchNp - Th.iconNp390) / 2 + Th.iconNp390 / 16
 
     /// The Mac's sleep timer rows: four lengths and "the end of this song", or the running timer and its off switch.
     private func sleepMenu(_ now: Now) -> some View {
@@ -101,24 +109,32 @@ struct NowPlayingPage: View {
     }
 
     private func meta(_ now: Now) -> some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(now.track?.title ?? "Nothing playing").style(Th.npTitle390).lineLimit(1)
+        let title = now.track?.title ?? "Nothing playing"
+        let sub = now.track.map { Self.subLine($0) } ?? ""
+        // The heart is centred on the title's line, and its ink ends at the cover's right edge. Its 44 pt box
+        // reaches past the line above and below without making the line taller.
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: Th.s8) {
+                Text(title).style(Th.npTitle390).lineLimit(1)
                     .frame(minHeight: Th.npTitle390.line)
-                Text(now.track.map { Self.subLine($0) } ?? "").style(Th.npSub390, Th.text2).lineLimit(1)
-                    .frame(minHeight: Th.npSub390.line)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            if let track = now.track {
-                let liked = model.isLiked(track)
-                Button { model.toggleLike(track) } label: {
-                    Glyph(icon: .heart, size: Th.iconNp390, fill: liked, color: liked ? Th.accent : Th.text2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel([title, sub].filter { !$0.isEmpty }.joined(separator: ", "))
+                if let track = now.track {
+                    let liked = model.isLiked(track)
+                    Button { model.toggleLike(track) } label: {
+                        Glyph(icon: .heart, size: Th.iconNp390, fill: liked, color: liked ? Th.accent : Th.text2)
+                    }
+                    .buttonStyle(IconButton(box: Th.touchNp))
+                    .padding(.vertical, -(Th.touchNp - Th.npTitle390.line) / 2)
+                    .padding(.leading, -(Th.touchNp - Th.iconNp390) / 2)
+                    .padding(.trailing, -Self.heartReach)
+                    .accessibilityLabel(liked ? "Remove from Likes" : "Like")
+                    .accessibilityIdentifier("now-playing-like")
                 }
-                .buttonStyle(IconButton(box: Th.touchNp))
-                .accessibilityLabel(liked ? "Remove from Likes" : "Like")
-                .accessibilityIdentifier("now-playing-like")
             }
+            Text(sub).style(Th.npSub390, Th.text2).lineLimit(1)
+                .frame(minHeight: Th.npSub390.line)
+                .accessibilityHidden(true)
         }
     }
 

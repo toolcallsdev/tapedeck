@@ -349,7 +349,7 @@ private struct BackroomsSection: View {
     @FocusState private var codeFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Th.s8 - (Th.minTap - Th.buttonSmH) / 2) {
+        VStack(alignment: .leading, spacing: Th.s8 - (Th.minTap - Th.buttonH) / 2) {
             VStack(alignment: .leading, spacing: Th.s4) {
                 Text("Backrooms").style(Th.title).accessibilityAddTraits(.isHeader)
                 Text(caption).style(Th.secondary, Th.text2).fixedSize(horizontal: false, vertical: true)
@@ -358,7 +358,7 @@ private struct BackroomsSection: View {
             if let name = link.status?.username, link.status?.connected == true {
                 connected(name)
             } else {
-                pairing.padding(.top, (Th.minTap - Th.buttonSmH) / 2)
+                pairing.padding(.top, (Th.minTap - Th.buttonH) / 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -376,10 +376,10 @@ private struct BackroomsSection: View {
     private func connected(_ name: String) -> some View {
         HStack(spacing: Th.s8) {
             if link.status?.paused != true {
-                ProfileUI.PillButton(label: link.pausedHere ? "Resume sharing" : "Pause sharing", small: true) { link.togglePause() }
+                ProfileUI.PillButton(label: link.pausedHere ? "Resume sharing" : "Pause sharing") { link.togglePause() }
                     .accessibilityIdentifier("backrooms-pause")
             }
-            ProfileUI.PillButton(label: "Disconnect", kind: .ghostDanger, small: true, action: link.busy ? nil : { link.disconnect() })
+            ProfileUI.PillButton(label: "Disconnect", kind: .ghostDanger, action: link.busy ? nil : { link.disconnect() })
                 .accessibilityIdentifier("backrooms-disconnect")
         }
     }

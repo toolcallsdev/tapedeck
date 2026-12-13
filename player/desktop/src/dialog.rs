@@ -10,7 +10,9 @@ use tapedeck_ui::theme::{self as th, Type};
 /// The app icon (`packaging/AppIcon.icns`, its 256-px image), loaded once.
 static ICON: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(include_bytes!("../assets/app/icon-256.png").as_slice()));
 
-pub const CARD_W: f32 = 540.0;
+/// Wide enough for the update window's three buttons in one row (Skip This Version, Remind Me Later, Install
+/// Update: about 420 px with their gaps) beside the icon column. At 540 the last one wrapped onto two lines.
+pub const CARD_W: f32 = 600.0;
 const ICON_SIZE: f32 = 64.0;
 const R_ICON: f32 = 14.0;
 const CARD_PAD: f32 = 24.0;
@@ -24,7 +26,9 @@ pub fn t<'a>(s: impl text::IntoFragment<'a>, ty: Type, color: iced::Color) -> te
 /// A dialog button: `primary` is the default action (light fill, dark ink), the rest are quiet fills.
 pub fn button_<'a, M: Clone + 'a>(label: &'a str, primary: bool, on: Option<M>) -> Element<'a, M> {
     let ink = if primary { th::INVERSE } else { th::TEXT };
-    let b = button(container(t(label, th::BUTTON, ink)).center_y(th::BUTTON_H)).padding([0.0, 16.0]).height(th::BUTTON_H).style(
+    // One line always: a label that wraps spills out of the pill.
+    let label = t(label, th::BUTTON, ink).wrapping(text::Wrapping::None);
+    let b = button(container(label).center_y(th::BUTTON_H)).padding([0.0, 16.0]).height(th::BUTTON_H).style(
         move |_, status| {
             let bg = match (primary, status) {
                 (true, button::Status::Disabled) => th::fade(th::TEXT, th::DISABLED),
@@ -64,7 +68,7 @@ pub fn modal<'a, M: 'a>(body: Element<'a, M>, actions: Option<Element<'a, M>>) -
     let under = actions.map(|a| container(a).padding(Padding { left: ICON_SIZE + th::S20, ..Padding::ZERO }));
     let card = container(column![top].push(under).spacing(th::S20))
         .padding(CARD_PAD)
-        // 540 wide, or the window's width less a margin when the window is narrower.
+        // CARD_W wide, or the window's width less a margin when the window is narrower.
         .width(Length::Fill)
         .max_width(CARD_W)
         .style(|_| container::Style {

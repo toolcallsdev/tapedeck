@@ -4939,6 +4939,7 @@ dependencies = [
  "block2 0.6.2",
  "flate2",
  "iced",
+ "iced_runtime",
  "image",
  "keyring",
  "libc",

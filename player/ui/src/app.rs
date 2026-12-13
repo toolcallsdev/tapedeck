@@ -176,6 +176,8 @@ pub enum Message {
     ConnectBackrooms,
     PauseSharing,
     DisconnectBackrooms,
+    /// The answer to "share your Backrooms link with this server?" on the Profile page.
+    ShareWithServer(bool),
     LeaveFollow,
     // Session
     LoginField(LoginField, String),
@@ -615,6 +617,8 @@ pub struct BackroomsProfile {
     pub paused: bool,
     pub pairing: bool,
     pub code: String,
+    /// A server that is not this computer's own waits for an answer before it may keep the link.
+    pub asking: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2098,7 +2102,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::LeaveFollow | Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms => Task::none(),
+            Message::LeaveFollow
+            | Message::ConnectBackrooms
+            | Message::PauseSharing
+            | Message::DisconnectBackrooms
+            | Message::ShareWithServer(_) => Task::none(),
             Message::LoginField(f, v) => {
                 match f {
                     LoginField::Base => {

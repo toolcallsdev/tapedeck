@@ -75,7 +75,6 @@ struct PlaylistsPage: View {
                             .padding(.bottom, Th.titleGap390)
                             .padding(.horizontal, Th.pageInset390)
                         rows
-                        Color.clear.frame(height: Th.capsuleClearance390)
                     }
                 }
             }
@@ -119,7 +118,7 @@ struct PlaylistsPage: View {
         .buttonStyle(PlaylistRowPress())
         .accessibilityIdentifier("playlist-new")
         Button { linkFirst = true; bringing = true } label: {
-            PlaylistListRow(glyph: PlaylistIcon.link, label: "Import from a link", ink: Th.text2)
+            PlaylistListRow(glyph: Icon.link.rawValue, label: "Import from a link", ink: Th.text2)
         }
         .buttonStyle(PlaylistRowPress())
         .accessibilityIdentifier("playlist-import-link")
@@ -208,13 +207,14 @@ struct PlaylistListSkeleton: View {
     }
 }
 
-/// The round button of a pushed screen's top row (`.p-rb`): 36 pt across, in a 44 pt tap target.
+/// The round button of a pushed screen's top row (`.p-rb`, as the shell's `BackRow`): 36 pt across, in a 44 pt tap
+/// target.
 struct PlaylistRound: View {
     let glyph: Character
 
     var body: some View {
-        PhGlyph(glyph, size: Th.iconRound390)
-            .frame(width: Th.roundButton390, height: Th.roundButton390)
+        PhGlyph(glyph, size: Th.pRoundButtonIcon)
+            .frame(width: Th.pRoundButton, height: Th.pRoundButton)
             .background(Th.fill2, in: Circle())
             .overlay(Circle().strokeBorder(Th.line2, lineWidth: Th.lineW))
             .frame(width: Th.minTap, height: Th.minTap)
@@ -235,14 +235,15 @@ struct PlaylistNav<Trailing: View>: View {
     var body: some View {
         HStack(spacing: Th.s8) {
             Button(action: back) { PlaylistRound(glyph: Icon.caretLeft.rawValue) }
+                .buttonStyle(PressFade())
                 .accessibilityLabel("Back")
                 .accessibilityIdentifier("playlist-back")
             Spacer(minLength: 0)
             trailing
         }
-        .frame(height: Th.minTap)
+        .frame(minHeight: Th.pNavH)
         // The drawn button sits at the page inset; its tap target reaches 4 pt past it.
-        .padding(.horizontal, Th.pageInset390 - (Th.minTap - Th.roundButton390) / 2)
+        .padding(.horizontal, Th.pageInset390 - (Th.minTap - Th.pRoundButton) / 2)
     }
 }
 
@@ -262,7 +263,8 @@ private struct PlaylistToast: ViewModifier {
                         .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
                         .shadow(color: .black.opacity(Th.shadowToastAlpha), radius: Th.shadowToastBlur / 2, y: Th.shadowToastY)
                         .padding(.horizontal, Th.pageInset390)
-                        .padding(.bottom, Th.capsuleBottom390 + Th.capsuleH390 + Th.s12)
+                        // The shell keeps the page clear of the dock, so the page's bottom edge is just above it.
+                        .padding(.bottom, Th.s12)
                         .transition(.opacity.combined(with: .offset(y: Th.toastRise)))
                         .accessibilityIdentifier("playlist-toast")
                 }

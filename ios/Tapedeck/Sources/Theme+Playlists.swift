@@ -5,21 +5,19 @@ import SwiftUI
 /// no phone-sized equal; those say which rule they come from.
 extension Th {
     // The hero (`FULL_TITLE`, `COVER_HERO`, `R_HERO`, `SHADOW_HERO`, `HERO_TOP`, `HERO_TITLE_GAP`) is in
-    // `Theme+Search.swift`, and the toast (`TOAST_H`, `SHADOW_TOAST`, `motion::TOAST_IN`) in `Theme+Library.swift`.
+    // `Theme+Search.swift`, the toast (`TOAST_H`, `SHADOW_TOAST`, `motion::TOAST_IN`) in `Theme+Library.swift`, and
+    // the round back button (`.p-rb`), `SETTINGS_PAD_X` and `SECT_LINE_GAP` in `Theme.swift`.
 
-    // MARK: notes under the hero (`NOTE_H`, `NOTE_LINE`, `ICON_PAGER`)
-    static let noteH: CGFloat = 28, noteLine: CGFloat = 20, iconPager: CGFloat = 13
+    // MARK: notes under the hero (`NOTE_H`, `NOTE_LINE`; `ICON_PAGER` is in `Theme+System.swift`)
+    static let noteH: CGFloat = 28, noteLine: CGFloat = 20
 
     // MARK: rows
     /// A row of the phone's lists (`.p-li`: 52 high, 14 between the icon and the label, the icon in a 24 column).
     static let listRow390: CGFloat = 52, listIconW390: CGFloat = 24
-    /// The round button of a pushed page's top row (`.p-rb`: 36 across, the icon at 17; `.p-nav` is 44 high).
-    static let roundButton390: CGFloat = 36, iconRound390: CGFloat = 17
     /// The gap between the two wide buttons under a hero (`.p-btns`: 10 apart, 16 above).
     static let heroButtonGap390: CGFloat = 10
 
-    // MARK: boxes and the import page (`R_BOX`, `SETTINGS_PAD_X`, `SECT_LINE_GAP`, `ICON_EMPTY`)
-    static let settingsPadX: CGFloat = 16, sectLineGap: CGFloat = 4
+    // MARK: the import page
     /// The progress bar under "Matching 412 of 2,031 songs" (`bar` in `view/import.rs`: `S6` high).
     static let barH: CGFloat = 6
 
@@ -33,10 +31,10 @@ extension Th {
     static let motionPush = 0.24
 }
 
-/// Phosphor code points the playlist screens add, as in the Mac app's `theme::icon`.
+/// Phosphor code points the playlist screens add, as in the Mac app's `theme::icon`. The others they use are in
+/// `Icon` and `LibraryIcon`.
 enum PlaylistIcon {
-    static let playlist: Character = "\u{e6aa}", link: Character = "\u{e2e2}", shuffle: Character = "\u{e422}"
-    static let checkCircle: Character = "\u{e184}", spotify: Character = "\u{e66e}", musicNotes: Character = "\u{e340}"
+    static let playlist: Character = "\u{e6aa}", shuffle: Character = "\u{e422}", spotify: Character = "\u{e66e}"
 }
 
 /// A Phosphor icon by its code point, for the icons `Icon` doesn't list yet.

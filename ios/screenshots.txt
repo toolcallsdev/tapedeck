@@ -14,9 +14,14 @@ library -TapedeckDemo -TapedeckOpen Library
 likes -TapedeckDemo -TapedeckOpen Likes
 activity -TapedeckDemo -TapedeckOpen Activity
 downloads -TapedeckDemo -TapedeckOpen Downloads
+system -TapedeckDemo -TapedeckOpen System
+system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
+onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
+onboarding-done -TapedeckDemo -TapedeckOnboard Done
 playlists -TapedeckDemo -TapedeckOpen Playlists
 playlists-open -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists playlist
 playlists-importing -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists importing
 import -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import
 import-running -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-running
-import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done
+import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done -TapedeckBottom
+import-guides -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import -TapedeckBottom

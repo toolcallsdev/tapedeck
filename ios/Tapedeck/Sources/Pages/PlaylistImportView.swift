@@ -27,22 +27,36 @@ struct PlaylistImportView: View {
     var body: some View {
         VStack(spacing: 0) {
             PlaylistNav(back: onBack) { EmptyView() }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Bring your library").style(Th.pageTitle390).accessibilityAddTraits(.isHeader)
-                    Text("Playlists, liked songs and artists from another service").style(Th.secondary, Th.text3)
-                        .padding(.top, Th.sectLineGap)
-                        .padding(.bottom, Th.s24)
-                    linkSection
-                    exportSection
-                    status
-                    ForEach(Self.guides, id: \.name) { g in guide(g) }
-                    Color.clear.frame(height: Th.capsuleClearance390)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Bring your library").style(Th.pageTitle390).accessibilityAddTraits(.isHeader)
+                        Text("Playlists, liked songs and artists from another service").style(Th.secondary, Th.text3)
+                            .padding(.top, Th.sectLineGap)
+                            .padding(.bottom, Th.s24)
+                        linkSection
+                        // While an import is matching there is nothing to choose: its progress takes this place,
+                        // as on the web player's phone page.
+                        if !model.importRunning { exportSection }
+                        VStack(spacing: 0) { status }.id(Self.statusID)
+                        VStack(spacing: 0) {
+                            ForEach(Self.guides, id: \.name) { g in guide(g) }
+                        }
+                        .id(Self.guidesID)
+                    }
+                    .padding(.top, Th.s8)
+                    .padding(.horizontal, Th.pageInset390)
                 }
-                .padding(.top, Th.s8)
-                .padding(.horizontal, Th.pageInset390)
+                .scrollDismissesKeyboard(.interactively)
+                #if DEBUG
+                // Screenshots: `-TapedeckBottom` starts at the import's result, or at the guides when there is none.
+                .task {
+                    guard ProcessInfo.processInfo.arguments.contains("-TapedeckBottom") else { return }
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    proxy.scrollTo(model.importJob == nil ? Self.guidesID : Self.statusID, anchor: .top)
+                }
+                #endif
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.zip, .xml, .json, .commaSeparatedText, .plainText, .folder],
                       allowsMultipleSelection: true) { result in
@@ -54,6 +68,8 @@ struct PlaylistImportView: View {
         .task { await model.loadImport() }
         .onDisappear { model.clearImportError() }
     }
+
+    private static let statusID = "import-status", guidesID = "import-guides"
 
     // MARK: one playlist from a link
 
@@ -75,7 +91,7 @@ struct PlaylistImportView: View {
                     .accessibilityLabel("Playlist link")
                     .accessibilityIdentifier("import-link")
                 if let linkError { problem(linkError) }
-                Button(action: importLink) { PlaylistPillLabel(glyph: PlaylistIcon.link, text: "Import from a link", kind: .primary) }
+                Button(action: importLink) { PlaylistPillLabel(glyph: Icon.link.rawValue, text: "Import", kind: .primary) }
                     .buttonStyle(PlaylistPill(kind: .primary, wide: true))
                     .disabled(linkBusy || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("import-link-go")
@@ -108,8 +124,7 @@ struct PlaylistImportView: View {
     // MARK: the account export
 
     private var exportSection: some View {
-        let busy = model.importRunning || model.importSending
-        return sect("Your export") {
+        sect("Your export") {
             VStack(spacing: 0) {
                 Glyph(icon: .download, size: Th.iconEmpty, color: Th.text2)
                 Text("Choose your export").style(Th.section).padding(.top, Th.s12)
@@ -119,7 +134,7 @@ struct PlaylistImportView: View {
                     .padding(.top, Th.s6)
                 Button { choosing = true } label: { PlaylistPillLabel(glyph: Icon.plus.rawValue, text: "Choose file or folder\u{2026}", kind: .primary) }
                     .buttonStyle(PlaylistPill(kind: .primary, wide: true))
-                    .disabled(busy)
+                    .disabled(model.importSending)
                     .padding(.top, Th.s16)
                     .accessibilityIdentifier("import-choose")
                 exportNote
@@ -181,7 +196,7 @@ struct PlaylistImportView: View {
         return sect(failed ? "Import stopped" : "Last import") {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: Th.s8) {
-                    PhGlyph(failed ? Icon.warning.rawValue : PlaylistIcon.checkCircle, size: Th.icon, color: failed ? Th.danger : Th.accent)
+                    PhGlyph(failed ? Icon.warning.rawValue : LibraryIcon.checkCircle, size: Th.icon, color: failed ? Th.danger : Th.accent)
                     Text(failed ? (job.error ?? "The import stopped.") : "Done. Your library is in Tapedeck.").style(Th.title)
                 }
                 ForEach(PlaylistText.summaryLines(job), id: \.self) { l in line(l).padding(.top, Th.s6) }
@@ -217,7 +232,7 @@ struct PlaylistImportView: View {
                       "Under Download your data, tick Account data and ask for it.",
                       "Spotify emails you a link. It can take up to 5 days.",
                       "Download the zip and choose it here."]),
-        Guide(name: "Apple Music", glyph: PlaylistIcon.musicNotes, link: "https://privacy.apple.com/",
+        Guide(name: "Apple Music", glyph: Icon.musicNotes.rawValue, link: "https://privacy.apple.com/",
               linkLabel: "Open Apple Data and Privacy",
               steps: ["Fastest: in the Music app, choose File > Library > Export Library, then choose Library.xml here.",
                       "Or ask Apple Data and Privacy for a copy of Apple Media Services information.",
@@ -249,7 +264,7 @@ struct PlaylistImportView: View {
             }
             .padding(.top, Th.s12)
             Button { if let url = URL(string: g.link) { openURL(url) } } label: {
-                PlaylistPillLabel(glyph: PlaylistIcon.link, text: g.linkLabel, kind: .ghost)
+                PlaylistPillLabel(glyph: Icon.link.rawValue, text: g.linkLabel, kind: .ghost)
             }
             .buttonStyle(PlaylistPill(kind: .ghost))
             .padding(.top, Th.s14 - (Th.minTap - Th.buttonH) / 2)

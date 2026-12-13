@@ -1,8 +1,8 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Discover: the account's Genius shelves, as the Mac app's 390 px page (`discover_390`). The quick-picks shelf
-/// ("genius-mix") is rows of songs; every other shelf is 148 pt covers that scroll sideways.
+/// Discover: the account's Genius shelves, as the Mac app's 390 px page (`discover_390`). A shelf of songs to play
+/// now (`Shelf.drawsRows`) is rows with "Play all"; every other shelf is 148 pt covers that scroll sideways.
 struct DiscoverView: View {
     @Environment(Session.self) private var session
     @State private var feed: Feed?
@@ -22,7 +22,7 @@ struct DiscoverView: View {
                     .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        title(nil)
+                        title
                         DiscoverSkeleton()
                     }
                 }
@@ -34,38 +34,26 @@ struct DiscoverView: View {
 
     private func page(_ feed: Feed) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
-            title(feed)
+            title
             if let error {
                 // The last feed stays on screen when a refresh fails; the reason sits above it.
                 Banner(message: error).padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s20)
             }
             ForEach(feed.shelves) { shelf in
-                if shelf.isRows { QuickShelf(shelf: shelf) } else { CoverShelf(shelf: shelf) }
+                if shelf.drawsRows { QuickShelf(shelf: shelf) } else { CoverShelf(shelf: shelf) }
             }
-            Color.clear.frame(height: Th.capsuleClearance390)
+            // The shell already keeps the page clear of the bar and the capsule; this is the Mac's 24 after the last shelf.
+            Color.clear.frame(height: Th.s24)
         }
     }
 
-    /// The page title, with when the feed was made on the same line (the Mac's Discover header). At a text size
-    /// where the two don't fit side by side, the time goes under the title.
-    private func title(_ feed: Feed?) -> some View {
-        let name = Text("Discover").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-        let when = feed.map { Text(updated($0.generated)).style(Th.secondary, Th.text3).lineLimit(1) }
-        return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: Th.s8) {
-                name.fixedSize()
-                Spacer(minLength: 0)
-                when.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: Th.s4) {
-                name
-                when
-            }
+    /// The page title (`PAGE_TITLE_390`, 18 above and 16 below).
+    private var title: some View {
+        Text("Discover").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.top, Th.titleTop390)
-        .padding(.bottom, Th.titleGap390)
-        .padding(.horizontal, Th.pageInset390)
+            .padding(.top, Th.titleTop390)
+            .padding(.bottom, Th.titleGap390)
+            .padding(.horizontal, Th.pageInset390)
     }
 
     private func load(refresh: Bool) async {
@@ -80,15 +68,27 @@ struct DiscoverView: View {
             self.error = (error as? ClientError)?.errorDescription ?? error.localizedDescription
         }
     }
+}
 
-    private func updated(_ generated: Double) -> String {
-        let mins = Int(max(0, (Date().timeIntervalSince1970 - generated) / 60).rounded())
-        switch mins {
-        case 0: return "Updated just now"
-        case 1: return "Updated 1 min ago"
-        case ..<120: return "Updated \(mins) min ago"
-        default: return "Updated \(mins / 60) hr ago"
-        }
+extension Shelf {
+    /// Rows of songs with "Play all", as the Mac draws its quick picks (`is_rows_shelf`: "genius-mix"). A shelf whose
+    /// id is "songs" (the first shelf of the recorded feed that demo mode shows) holds only songs and is drawn the same way.
+    var drawsRows: Bool { isRows || id == "songs" }
+}
+
+extension Track {
+    /// The link "Copy link" copies for a song (`share_link` in `player/core/src/types.rs`).
+    var songLink: String? {
+        guard kind == .song, let v = videoId, !v.isEmpty else { return nil }
+        return "https://song.link/y/\(v)"
+    }
+}
+
+extension Player {
+    /// This song is the one playing or paused now: its title is drawn in the accent colour.
+    func isCurrent(_ t: Track) -> Bool {
+        guard let v = t.videoId, !v.isEmpty else { return false }
+        return current?.videoId == v
     }
 }
 
@@ -120,22 +120,108 @@ struct CoverShelf: View {
     }
 }
 
-/// The quick-picks shelf (`quick_390`): the title, then the first four songs as 56 pt rows.
+/// A shelf of songs (`quick_390`): the title with "Play all" at its right, then the first four songs as 56 pt rows,
+/// each with a "more" button.
 struct QuickShelf: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     let shelf: Shelf
+    @State private var more: Picked?
+
+    /// The song whose "more" sheet is open.
+    private struct Picked: Identifiable {
+        let track: Track
+        var id: String { track.videoId ?? track.title }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(shelf.title).style(Th.section).accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, Th.pageInset390)
+            HStack(spacing: Th.s12) {
+                Text(shelf.title).style(Th.section).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button {
+                    if let first = shelf.items.firstIndex(where: ShelfQueue.playable) { playShelf(shelf, from: first, session: session, player: player) }
+                } label: {
+                    HStack(spacing: Th.hintGap) {
+                        Glyph(icon: .play, size: Th.iconXs)
+                        Text("Play all").style(Th.buttonSm)
+                    }
+                }
+                .buttonStyle(PillButton(small: true))
+                // The pill is 28 pt in the row, as on the Mac; its 44 pt tap target reaches past the row.
+                .padding(.vertical, -(Th.minTap - Th.buttonSmH) / 2)
+                .accessibilityIdentifier("play-all")
+            }
+            .padding(.horizontal, Th.pageInset390)
             VStack(spacing: 0) {
-                ForEach(Array(shelf.items.prefix(Th.quickRows390).enumerated()), id: \.offset) { i, t in SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t) }
+                ForEach(Array(shelf.items.prefix(Th.quickRows390).enumerated()), id: \.offset) { i, t in
+                    HStack(spacing: 0) {
+                        SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t)
+                        if t.songLink != nil {
+                            Button { more = Picked(track: t) } label: {
+                                Glyph(icon: .more, size: Th.iconSm, color: Th.text2)
+                                    .frame(width: Th.minTap, height: Th.minTap)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressFade())
+                            .accessibilityLabel("More for \(t.title)")
+                            .accessibilityIdentifier("song-more")
+                        }
+                    }
+                    .padding(.leading, Th.pageInset390)
+                    // The Mac's 40 pt button is 8 pt from the edge; the 44 pt tap target keeps the icon there.
+                    .padding(.trailing, Th.s8 - (Th.minTap - Th.touch) / 2)
+                }
             }
             .padding(.top, Th.s12)
         }
         .padding(.bottom, Th.quickGap390)
+        .sheet(item: $more) { SongSheet(track: $0.track) }
+    }
+}
+
+/// A song's "more" sheet (the `sheet` of `quick_row_390`, laid out as the web player's `.p-mh` sheet): the song, then
+/// what can be done with it. Only "Copy link" works until the queue, radio and album pages are in the app.
+struct SongSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let track: Track
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Th.s12) {
+                Cover(url: track.cover, px: 96, size: Th.sheetCover, radius: Th.rCoverMd)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(track.title).style(Th.emptyTitle).lineLimit(1)
+                    if !track.artistLine.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Th.rowPadX)
+            .accessibilityElement(children: .combine)
+            Th.line.frame(height: Th.lineW).padding(.vertical, Th.s12)
+            Button {
+                UIPasteboard.general.string = track.songLink
+                dismiss()
+            } label: {
+                HStack(spacing: Th.paneRowGap) {
+                    Glyph(icon: .export, size: Th.iconSm, color: Th.text2)
+                    Text("Copy link").style(Th.bodySm)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Th.rowPadX)
+                .frame(minHeight: Th.minTap)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MenuRow())
+            .accessibilityIdentifier("song-copy-link")
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Th.s12)
+        .padding(.top, Th.s28)
+        .presentationDetents([.height(Th.sheetH)])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Th.solid)
+        .presentationCornerRadius(Th.rSheet)
     }
 }
 
@@ -177,37 +263,41 @@ struct Cover: View {
     }
 }
 
-/// A shelf card (`card_390`): a 148 pt cover (round for an artist), the title, then the artists.
+/// A shelf card (`card_390`): a 148 pt cover (a circle for an artist), the title, then the artists ("Artist" under an
+/// artist).
 struct CoverTile: View {
+    @Environment(Player.self) private var player
     let track: Track
 
     var body: some View {
         let round = track.kind == .artist
+        // The second line keeps its place when a song has no artists, so every card in a row has one height.
+        let sub = round ? "Artist" : track.artistLine
         VStack(alignment: .leading, spacing: 0) {
             Cover(url: track.cover, px: 320, size: Th.coverShelf390, radius: round ? Th.coverShelf390 / 2 : Th.rShelfCover)
-            Text(track.title).style(Th.title).lineLimit(1).padding(.top, Th.captionGap)
-            Text(round ? "Artist" : track.artistLine).style(Th.secondary, Th.text2).lineLimit(1).padding(.top, Th.captionLineGap)
+            Text(track.title).style(Th.title, player.isCurrent(track) ? Th.accent : Th.text).lineLimit(1).padding(.top, Th.captionGap)
+            Text(sub.isEmpty ? " " : sub).style(Th.secondary, Th.text2).lineLimit(1).padding(.top, Th.captionLineGap)
         }
         .frame(width: Th.coverShelf390, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 }
 
-/// A quick-picks row (`quick_row_390`): a 44 pt cover, the title, then the artists.
+/// A song row (`quick_row_390`): a 44 pt cover, the title (accent while it plays), then the artists.
 struct SongRow: View {
+    @Environment(Player.self) private var player
     let track: Track
 
     var body: some View {
         HStack(spacing: Th.s12) {
             Cover(url: track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
             VStack(alignment: .leading, spacing: 0) {
-                Text(track.title).style(Th.title).lineLimit(1)
-                Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                Text(track.title).style(Th.title, player.isCurrent(track) ? Th.accent : Th.text).lineLimit(1)
+                if !track.artistLine.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
             }
             Spacer(minLength: 0)
         }
         .frame(minHeight: Th.quickRow390)
-        .padding(.horizontal, Th.pageInset390)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -304,12 +394,15 @@ struct Failure: View {
     }
 }
 
-/// The secondary pill button (`.btn`): 32 pt high on `fill-2`, `fill-3` while pressed, in a 44 pt tap target.
+/// The secondary pill button (`.btn`): 32 pt high (28 when `small`) on `fill-2`, `fill-3` while pressed, in a 44 pt
+/// tap target.
 struct PillButton: ButtonStyle {
+    var small = false
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .padding(.horizontal, Th.pillPad)
-            .frame(minHeight: Th.buttonH)
+            .padding(.horizontal, small ? Th.pillPadSm : Th.pillPad)
+            .frame(minHeight: small ? Th.buttonSmH : Th.buttonH)
             .background(configuration.isPressed ? Th.fill3 : Th.fill2, in: Capsule())
             .frame(minHeight: Th.minTap)
             .contentShape(Rectangle())

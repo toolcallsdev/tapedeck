@@ -15,6 +15,8 @@ final class Session {
     /// Debug builds launched with `-TapedeckDemo`: signed in as "demo", showing the Mac app's recorded feed and
     /// loading covers straight from their source. For designing and screenshots without a server or a password.
     private(set) var demoFeed: Feed?
+    /// Demo mode's answer to "who is signed in": the Mac app's recorded one.
+    private var demoWho: WhoAmI?
 
     init() {
         #if DEBUG
@@ -24,6 +26,8 @@ final class Session {
             let file = repo.appendingPathComponent("player/core/tests/fixtures/feed_public.json")
             if let data = try? Data(contentsOf: file), let feed = try? Client.decoder.decode(Feed.self, from: data) {
                 demoFeed = feed
+                demoWho = (try? Data(contentsOf: file.deletingLastPathComponent().appendingPathComponent("whoami_public.json")))
+                    .flatMap { try? Client.decoder.decode(WhoAmI.self, from: $0) }
                 client = try? Client(address: "http://demo.invalid", token: "demo")
                 account = "demo"
                 return
@@ -39,6 +43,12 @@ final class Session {
     }
 
     var signedIn: Bool { client?.token != nil }
+
+    /// The account and its scope, as the server knows them. nil when the server can't be asked.
+    func whoami() async -> WhoAmI? {
+        if demoFeed != nil { return demoWho }
+        return try? await client?.whoami()
+    }
 
     /// Typed sign-in: check the address, then log in. Throws an error a person can read.
     func signIn(address: String, username: String, password: String) async throws {

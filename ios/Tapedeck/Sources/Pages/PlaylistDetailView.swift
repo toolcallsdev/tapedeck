@@ -66,7 +66,6 @@ struct PlaylistDetailView: View {
             ForEach(Array(p.items.enumerated()), id: \.element.id) { i, item in
                 row(tracks, i, item)
             }
-            Color.clear.frame(height: Th.capsuleClearance390)
         }
     }
 

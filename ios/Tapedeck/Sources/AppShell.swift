@@ -1,0 +1,437 @@
+import SwiftUI
+import TapeDeckKit
+
+/// Where the signed-in app is: which tab, which page of the Library tab, and any page opened from the account menu.
+@MainActor @Observable
+final class Router {
+    enum Tab: String { case discover = "Discover", library = "Library", search = "Search" }
+    /// The pages of the Library tab, in the pill row's order.
+    enum Section: String, CaseIterable, Identifiable {
+        case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity"
+        var id: Self { self }
+    }
+    /// The pages behind the account menu.
+    enum Account: String, CaseIterable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
+
+    var tab = Tab.discover
+    var section = Section.library
+    /// A page opened from the account menu. It covers the tab's page until Back.
+    var account: Account?
+    var menuOpen = false
+    /// Set by a tap on the capsule. The Now Playing screen presents itself from this.
+    var nowPlayingOpen = false
+
+    init() {
+        #if DEBUG
+        // `-TapedeckOpen Likes` (any page's name) starts on that page, for looking at one page in the Simulator.
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-TapedeckOpen"), args.indices.contains(i + 1) {
+            let name = args[i + 1]
+            if let s = Section(rawValue: name) { tab = .library; section = s }
+            else if let a = Account(rawValue: name) { account = a }
+            else if let t = Tab(rawValue: name) { tab = t }
+        }
+        #endif
+    }
+
+    func open(_ tab: Tab) {
+        account = nil
+        menuOpen = false
+        self.tab = tab
+    }
+}
+
+/// Signed in. The header and the pages are the Mac app's 390 px frame (`shell_390`); the bottom of the screen is the
+/// web player's phone dock (`src/tapedeck/web/index.html`, `#dock`): the mini-player capsule over a glass pill of tabs
+/// and a round Search button. The page pills of the Mac frame are the Library tab's own row.
+struct AppShell: View {
+    @State private var router = Router()
+    @State private var dockHeight: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            // `.p-dock`: `max(safe area - 12, 12)` under the bar, so it sits just above the home indicator.
+            let under = max(geo.safeAreaInsets.bottom - Th.pDockLift, Th.pDockLift)
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    ShellHeader()
+                    if router.account != nil {
+                        BackRow()
+                    } else if router.tab == .library {
+                        SectionPills()
+                    }
+                    pages
+                }
+                // Every page scrolls, and centres what it centres, clear of the bar and the capsule.
+                .safeAreaPadding(.bottom, max(0, dockHeight - Th.pDockTop + Th.s8))
+                Dock(under: under)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .ignoresSafeArea(.container, edges: .bottom)
+        }
+        .overlay(alignment: .topTrailing) {
+            if router.menuOpen { AccountMenu() }
+        }
+        .background(Th.window().ignoresSafeArea())
+        .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        .environment(router)
+    }
+
+    /// Discover stays loaded under the other pages, so coming back to it doesn't reload the feed or lose its place.
+    private var pages: some View {
+        let onDiscover = router.account == nil && router.tab == .discover
+        return ZStack {
+            DiscoverView()
+                .opacity(onDiscover ? 1 : 0)
+                .allowsHitTesting(onDiscover)
+                .accessibilityHidden(!onDiscover)
+            if let account = router.account {
+                switch account {
+                case .profile: ProfilePage()
+                case .privacy: PrivacyPage()
+                case .downloads: DownloadsPage()
+                case .system: SystemPage()
+                }
+            } else if router.tab == .library {
+                switch router.section {
+                case .library: LibraryPage()
+                case .likes: LikesPage()
+                case .playlists: PlaylistsPage()
+                case .history: HistoryPage()
+                case .activity: ActivityPage()
+                }
+            } else if router.tab == .search {
+                SearchPage()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The header of the 390 px frame: logo and wordmark on the left, Search and the account button on the right.
+struct ShellHeader: View {
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        // The Mac draws each button in a 40 pt box, the last one 12 pt from the edge. The boxes here are 44 pt tap
+        // targets that overlap by 4, which keeps both icons where the Mac has them.
+        HStack(spacing: 0) {
+            HStack(spacing: Th.brandGap) {
+                Glyph(icon: .vinyl, size: Th.iconLogo)
+                Text("tapedeck").style(Th.brand)
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: Th.s12)
+            HStack(spacing: -(Th.minTap - Th.touch)) {
+                button(.search, "Search", "header-search") { router.open(.search) }
+                button(.user, "Account", "account-menu") { router.menuOpen.toggle() }
+            }
+        }
+        .frame(minHeight: Th.header390)
+        .padding(.leading, Th.headerPadL390)
+        .padding(.trailing, Th.headerPadR390 - (Th.minTap - Th.touch) / 2)
+    }
+
+    private func button(_ icon: Icon, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Glyph(icon: icon, size: Th.icon390, color: Th.text2)
+                .frame(width: Th.minTap, height: Th.minTap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFade())
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// The Library tab's pages in one sideways row (the Mac frame's page pills: 36 pt high, the current one white).
+struct SectionPills: View {
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Th.s4) {
+                    ForEach(Router.Section.allCases) { s in
+                        let on = s == router.section
+                        Button { router.section = s } label: {
+                            Text(s.rawValue).style(Th.button, on ? Th.inverse : Th.text2).lineLimit(1)
+                                .padding(.horizontal, Th.navPillPad)
+                                .frame(minHeight: Th.navPill390)
+                                .background(on ? Th.text : .clear, in: Capsule())
+                                .frame(minHeight: Th.minTap)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressFade())
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                        .accessibilityIdentifier("section-\(s.rawValue.lowercased())")
+                        .id(s)
+                    }
+                }
+                .padding(.horizontal, Th.s12)
+            }
+            .onChange(of: router.section) { _, s in withAnimation { proxy.scrollTo(s, anchor: .center) } }
+            .onAppear { proxy.scrollTo(router.section, anchor: .center) }
+        }
+    }
+}
+
+/// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
+struct BackRow: View {
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button { router.account = nil } label: {
+                Glyph(icon: .caretLeft, size: Th.pRoundButtonIcon)
+                    .frame(width: Th.pRoundButton, height: Th.pRoundButton)
+                    .background(Th.fill2, in: Circle())
+                    .overlay(Circle().strokeBorder(Th.line2, lineWidth: Th.lineW))
+                    .frame(width: Th.minTap, height: Th.minTap)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFade())
+            .accessibilityLabel("Back")
+            .accessibilityIdentifier("page-back")
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: Th.pNavH)
+        .padding(.horizontal, Th.pageInset390 - (Th.minTap - Th.pRoundButton) / 2)
+    }
+}
+
+// MARK: the dock
+
+/// The web player's `#dock`: the capsule while something has played, then the tab pill and Search. Behind them the
+/// page fades into `base`.
+struct Dock: View {
+    @Environment(Player.self) private var player
+    @Environment(Router.self) private var router
+    /// The space under the bar.
+    let under: CGFloat
+
+    var body: some View {
+        let shown = player.current != nil
+        VStack(spacing: Th.pCapsuleGap) {
+            if shown {
+                MiniCapsule().transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(spacing: Th.pBarGap) {
+                HStack(spacing: 0) {
+                    tab(.discover, .sparkle)
+                    tab(.library, .musicNotes)
+                }
+                .padding(Th.pTabsPad)
+                .frame(height: Th.pTabsH)
+                .glass(Capsule())
+                Button { router.open(.search) } label: {
+                    Glyph(icon: .search, size: Th.pRoundIcon)
+                        .frame(width: Th.pRound, height: Th.pRound)
+                        .glass(Circle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Search")
+                .accessibilityAddTraits(onTab(.search) ? .isSelected : [])
+                .accessibilityIdentifier("tab-search")
+            }
+        }
+        .padding(.horizontal, Th.pDockSide)
+        .padding(.top, Th.pDockTop)
+        .padding(.bottom, under)
+        .background {
+            LinearGradient(stops: Th.pDockFade.map { Gradient.Stop(color: Th.base.opacity($0.a), location: $0.at) }, startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+        }
+        .animation(.easeOut(duration: 0.22), value: shown)
+        // The bar keeps its 56 pt at every text size, as a tab bar does.
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+    }
+
+    private func onTab(_ t: Router.Tab) -> Bool { router.account == nil && router.tab == t }
+
+    /// `.p-tabs a`: a 22 pt icon over an 11 pt label; the current tab is `text` on `fill-2` with the filled icon.
+    private func tab(_ t: Router.Tab, _ icon: Icon) -> some View {
+        let on = onTab(t)
+        return Button { router.open(t) } label: {
+            VStack(spacing: Th.pTabGap) {
+                Glyph(icon: icon, size: Th.pTabIcon, fill: on, color: on ? Th.text : Th.text2)
+                Text(t.rawValue).style(Th.pTab, on ? Th.text : Th.text2).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(on ? Th.fill2 : .clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressFade())
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityIdentifier("tab-\(t.rawValue.lowercased())")
+    }
+}
+
+/// The floating mini player (the web's `.p-capsule`, the Mac's `capsule_390`): cover, title and artists, play or
+/// pause, next, and a 2 pt line of how far the song is.
+struct MiniCapsule: View {
+    @Environment(Player.self) private var player
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Th.rCapsule)
+        let artists = player.current?.artistLine ?? ""
+        HStack(spacing: Th.pCapsuleItemGap) {
+            Button { router.nowPlayingOpen = true } label: {
+                HStack(spacing: Th.pCapsuleTextGap) {
+                    Cover(url: player.current?.cover, px: 96, size: Th.coverCapsule390, radius: Th.rShelfCover)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(player.current?.title ?? "").style(Th.title).lineLimit(1)
+                        if !artists.isEmpty { Text(artists).style(Th.secondary, Th.text2).lineLimit(1) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFade())
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens Now Playing")
+            .accessibilityIdentifier("capsule")
+            button(player.isPlaying ? .pause : .play, player.isPlaying ? "Pause" : "Play", "capsule-toggle") { player.toggle() }
+            button(.skipForward, "Next", "capsule-next") { player.next() }
+        }
+        .padding(.leading, Th.pCapsulePadL)
+        .padding(.trailing, Th.pCapsulePadR)
+        .frame(height: Th.pCapsuleH)
+        .overlay(alignment: .bottom) {
+            // `.p-prog`: the rail is white at 10%, the played part is `text`.
+            Th.fill2.frame(height: Th.capsuleLine390)
+                .overlay(alignment: .leading) {
+                    GeometryReader { g in Th.text.frame(width: g.size.width * part).clipShape(Capsule()) }
+                }
+                .padding(.horizontal, Th.pProgInset)
+                .accessibilityHidden(true)
+        }
+        .clipShape(shape)
+        .glass(shape)
+    }
+
+    /// How much of the song has played, 0 to 1.
+    private var part: Double {
+        let d = player.duration
+        return d > 0 ? min(max(player.time / d, 0), 1) : 0
+    }
+
+    private func button(_ icon: Icon, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Glyph(icon: icon, size: Th.pCapsuleIcon, fill: true)
+                .frame(width: Th.minTap, height: Th.minTap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFade())
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
+    }
+}
+
+// MARK: the account menu
+
+/// The Mac's account menu (`account_menu`): who is signed in, then Profile, Privacy, System and Sign out. A tap
+/// outside it closes it.
+struct AccountMenu: View {
+    @Environment(Session.self) private var session
+    @Environment(Router.self) private var router
+    @State private var who: WhoAmI?
+    @State private var checked = false
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.clear.ignoresSafeArea().contentShape(Rectangle())
+                .onTapGesture { router.menuOpen = false }
+                .accessibilityLabel("Close menu")
+                .accessibilityAddTraits(.isButton)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: Th.lineGap) {
+                    Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
+                    if let line { Text(line).style(Th.secondary, Th.text3).lineLimit(1) }
+                }
+                .padding(.vertical, Th.s8).padding(.horizontal, Th.rowPadX)
+                .accessibilityElement(children: .combine)
+                Th.line.frame(height: Th.lineW).padding(.vertical, Th.s4)
+                row(.userCircle, "Profile") { open(.profile) }
+                row(.shieldCheck, "Privacy") { open(.privacy) }
+                row(.download, "Downloads") { open(.downloads) }
+                row(.hardDrives, "System") { open(.system) }
+                row(.signOut, "Sign out") {
+                    router.menuOpen = false
+                    Task { await session.signOut() }
+                }
+            }
+            .padding(Th.s6)
+            .frame(width: Th.menuW)
+            .background(Th.solid, in: RoundedRectangle(cornerRadius: Th.rBox))
+            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
+            .shadow(color: .black.opacity(Th.shadowToast.a), radius: Th.shadowToast.blur / 2, y: Th.shadowToast.y)
+            .padding(.top, Th.header390)
+            .padding(.trailing, Th.headerPadR390)
+            .accessibilityAddTraits(.isModal)
+        }
+        .transition(.opacity)
+        .task {
+            who = await session.whoami()
+            checked = true
+        }
+    }
+
+    /// Under the name, as the Mac writes it: "Checking…" until the server answers, then the kind of sign-in.
+    private var line: String? {
+        if let who { return "Signed in, \(who.scope) scope" }
+        return checked ? nil : "Checking…"
+    }
+
+    private func open(_ page: Router.Account) {
+        router.menuOpen = false
+        router.account = page
+    }
+
+    /// `menu_row`: a 16 pt icon and the label. 34 pt on the Mac; 44 here, for a finger.
+    private func row(_ icon: Icon, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Th.paneRowGap) {
+                Glyph(icon: icon, size: Th.iconSm, color: Th.text2)
+                Text(label).style(Th.bodySm).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Th.rowPadX)
+            .frame(minHeight: Th.minTap)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MenuRow())
+        .accessibilityIdentifier(label.lowercased().replacingOccurrences(of: " ", with: "-"))
+    }
+}
+
+/// A menu row while pressed: `fill-2`, radius 8 (`row_style`).
+struct MenuRow: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(configuration.isPressed ? Th.fill2 : .clear, in: RoundedRectangle(cornerRadius: Th.rCmdRow))
+    }
+}
+
+/// An icon or text button with no surface of its own: it dims while pressed.
+struct PressFade: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? Th.pressed : 1)
+    }
+}
+
+extension View {
+    /// The web player's `.p-glass`: `solid-2` at 90% over a blur, a `line-2` border and two shadows.
+    func glass<S: InsettableShape>(_ shape: S) -> some View {
+        // The shadows hang on the fill, so the icons and text on the glass cast none of their own.
+        background {
+            shape.fill(.ultraThinMaterial)
+            shape.fill(Th.pGlass)
+                .shadow(color: .black.opacity(Th.pGlassShadows[0].a), radius: Th.pGlassShadows[0].blur / 2, y: Th.pGlassShadows[0].y)
+                .shadow(color: .black.opacity(Th.pGlassShadows[1].a), radius: Th.pGlassShadows[1].blur / 2, y: Th.pGlassShadows[1].y)
+        }
+        .overlay(shape.strokeBorder(Th.line2, lineWidth: Th.lineW))
+    }
+}

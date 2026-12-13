@@ -1136,6 +1136,7 @@ async function vSystem() {
       h("div", { class: "panel" }, h("h2", {}, icon("wifi-high"), " Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "btn", href: "#/anywhere" }, "How it works")),
+      pairPanel(false),
       h("div", { class: "panel" }, h("h2", {}, icon("arrow-circle-down"), " Bring your library"),
         h("p", { text: "Move your playlists, liked songs and followed artists from Spotify, Apple Music or YouTube Music." }),
         h("a", { class: "btn", href: "#/import" }, "Bring your library")),
@@ -1143,6 +1144,66 @@ async function vSystem() {
         h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Print the token on the server with the command below; never give an agent the owner token." }),
         h("pre", { class: "mono", text: `tapedeck token --show agent\n\nclaude mcp add --transport http tapedeck ${mcp} \\\n  --header "Authorization: Bearer <agent token>"` })));
   } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
+}
+
+// ---------- Pair a phone ----------
+// A one-time code (works once, for a few minutes) that the Tapedeck phone app scans to sign in to this account. The QR
+// holds tapedeck://pair-login?server=<this address>&code=<code>: never the session token or the password.
+// qrcode.js (qrcode-generator 2.0.4, MIT) loads only when a code is made.
+let qrLib = null;
+function loadQr() {
+  qrLib = qrLib || new Promise((resolve, reject) => document.head.append(h("script", { src: "qrcode.js",
+    onload: () => resolve(window.qrcode), onerror: () => { qrLib = null; reject(new Error("Could not load the QR code")); } })));
+  return qrLib;
+}
+const pairLink = (code) => `tapedeck://pair-login?server=${encodeURIComponent(location.origin)}&code=${encodeURIComponent(code)}`;
+function qrSvg(qrcode, text) {
+  const q = qrcode(0, "M");
+  q.addData(text, "Byte");
+  q.make();
+  const n = q.getModuleCount(), quiet = 4, size = n + quiet * 2, NS = "http://www.w3.org/2000/svg";
+  let d = "";
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${c + quiet} ${r + quiet}h1v1h-1z`;
+  const svg = document.createElementNS(NS, "svg"), bg = document.createElementNS(NS, "rect"), dots = document.createElementNS(NS, "path");
+  for (const [k, v] of [["viewBox", `0 0 ${size} ${size}`], ["class", "pair-qr"], ["role", "img"], ["aria-label", "Pairing code for the Tapedeck phone app"], ["shape-rendering", "crispEdges"]]) svg.setAttribute(k, v);
+  for (const [k, v] of [["width", size], ["height", size], ["fill", "#fff"]]) bg.setAttribute(k, v);
+  dots.setAttribute("d", d);
+  dots.setAttribute("fill", "#000");
+  svg.append(bg, dots);
+  return svg;
+}
+function pairPanel(phone) {
+  const area = h("div", { class: "pair" });
+  let timer = null;
+  const start = h("button", { class: phone ? "p-btn" : "btn", onclick: make }, icon("link"), h("span", { text: "Pair a phone" }));
+  async function make() {
+    start.disabled = true;
+    clearInterval(timer);
+    try {
+      const [made, qrcode] = await Promise.all([api("/api/pair", { method: "POST" }), loadQr()]);
+      const ends = Date.now() + made.expires_in * 1000, left = h("span");
+      area.replaceChildren(qrSvg(qrcode, pairLink(made.code)),
+        h("div", { class: "pair-side" }, h("p", { text: "Or type this code in the phone app:" }),
+          h("p", { class: "mono pair-code", text: made.code.match(/.{1,4}/g).join("-") }),
+          h("p", { class: "pair-left" }, icon("timer"), " ", left)));
+      const tick = () => {
+        const s = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
+        if (!area.isConnected || !s) clearInterval(timer);
+        if (s) left.textContent = `Expires in ${fmt(s)}`;
+        else area.replaceChildren(h("p", { text: "That code expired. Make a new one when the phone is ready." }));
+      };
+      tick();
+      timer = setInterval(tick, 1000);
+      start.lastChild.textContent = "New code";
+    } catch (err) { toast(err.message, true); }
+    finally { start.disabled = false; }
+  }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  return h("div", { class: phone ? "p-box pad" : "panel" },
+    phone ? h("h4", {}, icon("link"), "Pair a phone") : h("h2", {}, icon("link"), " Pair a phone"),
+    h("p", { text: "Sign in on the Tapedeck phone app without a password: scan this code with the app. The code works once, for 5 minutes, and signs the phone in to this account." }),
+    local ? h("p", { text: "This page is open at a local address your phone can't reach. Open it at your server's network address to make a code that points there." }) : null,
+    area, start);
 }
 
 // ---------- Listen anywhere (help) ----------
@@ -2257,6 +2318,7 @@ async function pSystem() {
       h("div", { class: "p-box pad" }, h("h4", {}, icon("wifi-high"), "Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "p-btn", href: "#/anywhere" }, icon("caret-right"), "How it works")),
+      pairPanel(true),
       h("a", { class: "p-box pad imp-row", href: "#/import" }, h("h4", {}, icon("arrow-circle-down"), "Bring your library"),
         h("p", { text: "Move your playlists, liked songs and artists from Spotify, Apple Music or YouTube Music." })),
       h("div", { class: "p-box pad" }, h("h4", {}, icon("robot"), "Connect an agent"),

@@ -277,3 +277,100 @@ def test_private_check_fails_closed_on_uncertain_catalog_data(client, monkeypatc
     assert client.get(url + "a" * 11, headers=h(OWNER)).json() == {"private": False}
     client.post("/api/private", headers=h(OWNER), json={"kind": "album", "key": "MPREhidden"})
     assert client.get(url + "a" * 11, headers=h(OWNER)).json() == {"private": True}
+
+
+# ---- QR pairing: a signed-in device shows a one-time code; a phone claims it for its own session -------------------
+def _signed_in(client, account, username, password="secret123"):
+    from tapedeck.store import Store
+    store = Store()
+    if account != "owner":
+        store.add_account(account)
+    store.set_login(account, username, password)
+    r = client.post("/api/login", json={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def _pair(client, tok):
+    r = client.post("/api/pair", headers=h(tok))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _claim_pair(client, code):
+    return client.post("/api/pair/claim", json={"code": code})
+
+
+def test_pairing_code_signs_a_phone_in_to_the_same_account(client, deck_env, tmp_path):
+    tok = _signed_in(client, "owner", "boss")
+    made = _pair(client, tok)
+    assert set(made) == {"code", "expires_in", "expires_at"} and len(made["code"]) == 12
+    assert 60 <= made["expires_in"] <= 600
+    raw = (tmp_path / "data" / "tapedeck.db").read_bytes()
+    assert made["code"].encode() not in raw  # only the hash is kept
+    r = _claim_pair(client, f"{made['code'][:4].lower()}-{made['code'][4:8]}-{made['code'][8:]}")  # typed by hand
+    assert r.status_code == 200, r.text
+    phone = r.json()
+    assert phone["token"] != tok and (phone["account"], phone["username"]) == ("owner", "boss")
+    who = client.get("/api/whoami", headers=h(phone["token"])).json()
+    assert (who["scope"], who["account"], who["username"]) == ("owner", "owner", "boss")
+    assert client.get("/api/whoami", headers=h(tok)).status_code == 200  # the device that showed the code stays in
+    # the env owner token can show a code too; the phone gets a session of its own, never the env token
+    by_env = _claim_pair(client, _pair(client, OWNER)["code"]).json()
+    assert by_env["token"] != OWNER and client.get("/api/whoami", headers=h(by_env["token"])).json()["account"] == "owner"
+
+
+def test_a_pairing_code_works_only_once(client):
+    code = _pair(client, _signed_in(client, "owner", "boss"))["code"]
+    assert _claim_pair(client, code).status_code == 200
+    second = _claim_pair(client, code)
+    assert second.status_code == 401 and "used or expired" in second.json()["error"]
+
+
+def test_an_expired_pairing_code_fails(client, monkeypatch):
+    from tapedeck import server
+    start = 1_900_000_000.0
+    monkeypatch.setattr(server, "_now", lambda: start)
+    code = _pair(client, _signed_in(client, "owner", "boss"))["code"]
+    monkeypatch.setattr(server, "_now", lambda: start + server.PAIR_TTL + 1)
+    assert _claim_pair(client, code).status_code == 401
+    monkeypatch.setattr(server, "_now", lambda: start)
+    assert _claim_pair(client, code).status_code == 401  # the late try used it up: no second chance
+
+
+def test_a_wrong_pairing_code_fails_and_counts_like_a_wrong_password(client):
+    tok = _signed_in(client, "owner", "boss")
+    code = _pair(client, tok)["code"]
+    wrong = ("Z" if code[0] != "Z" else "Y") + code[1:]
+    assert _claim_pair(client, wrong).status_code == 401
+    assert _claim_pair(client, "").status_code == 400
+    assert client.post("/api/pair/claim", json={}).status_code == 400
+    for _ in range(7):
+        assert _claim_pair(client, wrong).status_code == 401
+    assert _claim_pair(client, code).status_code == 429  # 8 wrong tries from this address: even the right code waits
+    assert client.post("/api/login", json={"username": "boss", "password": "secret123"}).status_code == 429
+
+
+def test_an_agent_cannot_make_a_pairing_code(client):
+    assert client.post("/api/pair", headers=h(AGENT)).status_code == 403
+    assert client.post(f"/api/pair?t={AGENT}").status_code == 403
+    assert client.post("/api/pair").status_code == 401
+
+
+def test_a_pairing_code_signs_in_only_to_the_account_that_made_it(client):
+    ana, bob = _signed_in(client, "ana", "ana"), _signed_in(client, "bob", "bob")
+    ana_code, bob_code = _pair(client, ana)["code"], _pair(client, bob)["code"]
+    for code, name in ((bob_code, "bob"), (ana_code, "ana")):
+        phone = _claim_pair(client, code).json()
+        assert phone["account"] == name
+        assert client.get("/api/whoami", headers=h(phone["token"])).json()["account"] == name
+
+
+def test_a_new_password_or_a_new_code_voids_the_waiting_code(client):
+    from tapedeck.store import Store
+    tok = _signed_in(client, "owner", "boss")
+    old = _pair(client, tok)["code"]
+    new = _pair(client, tok)["code"]
+    assert _claim_pair(client, old).status_code == 401  # one waiting code per account: the last one shown
+    Store().set_login("owner", "boss", "another123")
+    assert _claim_pair(client, new).status_code == 401

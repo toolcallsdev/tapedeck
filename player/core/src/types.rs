@@ -201,6 +201,20 @@ pub struct Job {
     pub finished: Option<String>,
 }
 
+/// `POST /api/pair`: a one-time code a phone scans to sign in to this account. Debug never prints the code.
+#[derive(Clone, Deserialize)]
+pub struct PairLoginCode {
+    pub code: String,
+    /// Seconds the code stays valid.
+    pub expires_in: u64,
+}
+
+impl std::fmt::Debug for PairLoginCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PairLoginCode {{ expires_in: {} }}", self.expires_in)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Login {
     pub token: String,

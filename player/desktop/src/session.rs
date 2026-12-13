@@ -68,6 +68,9 @@ pub struct Connection {
     pub credentials: Session,
     pub username: String,
     pub paused: bool,
+    /// The answer to "share the link with the signed-in server?" when that server is not this computer's own.
+    /// `None` until asked. Kept in the record of the music account (server + token) it was asked for.
+    pub server_share: Option<bool>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -98,13 +101,18 @@ pub fn load_connection(client: &tapedeck_core::Client) -> Option<Connection> {
     if value["owner"].as_str()? != owner { return None; }
     let mut credentials = parse(&raw)?;
     credentials.base = tapedeck_core::backrooms::trusted_origin(&credentials.base)?;
-    Some(Connection { credentials, username: value["username"].as_str()?.into(), paused: value["paused"].as_bool()? })
+    Some(Connection {
+        credentials,
+        username: value["username"].as_str()?.into(),
+        paused: value["paused"].as_bool()?,
+        server_share: value["serverShare"].as_bool(),
+    })
 }
 
 pub fn save_connection(client: &tapedeck_core::Client, connection: Option<&Connection>) -> bool {
     let raw = match connection {
         Some(c) => serde_json::json!({"owner":account(client), "username":c.username, "paused":c.paused,
-            "base":c.credentials.base, "token":c.credentials.token}).to_string(),
+            "serverShare":c.server_share, "base":c.credentials.base, "token":c.credentials.token}).to_string(),
         None => "{}".into(),
     };
     if cfg!(target_os = "macos") {

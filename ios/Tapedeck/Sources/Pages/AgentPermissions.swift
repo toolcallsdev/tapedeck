@@ -29,7 +29,7 @@ struct AgentPermissions: View {
 
     /// The five permission rows: icon, title, line.
     private static let rows = [
-        Row(glyph: SettingsIcon.musicNotes, title: "Read the library", line: "Agents can list downloaded songs", which: .library),
+        Row(glyph: LibraryIcon.musicNotes, title: "Read the library", line: "Agents can list downloaded songs", which: .library),
         Row(glyph: SettingsIcon.sparkle, title: "Read the Genius feed", line: "Agents can see your home shelves", which: .feed),
         Row(glyph: Icon.heart.rawValue, title: "Read likes", line: "Agents can see liked songs and top artists", which: .likes),
         Row(glyph: Icon.download.rawValue, title: "Start downloads", line: "Downloads an agent starts are labelled", which: .download),
@@ -49,7 +49,7 @@ struct AgentPermissions: View {
                         }
                         SettingsRule()
                     }
-                    SettingsRow(glyph: SettingsIcon.undo, title: "Undo downloads", line: "Which jobs an agent may undo") {
+                    SettingsRow(glyph: LibraryIcon.undo, title: "Undo downloads", line: "Which jobs an agent may undo") {
                         Seg(labels: UndoScope.allCases.map(\.label),
                             // A value this app doesn't know shows as Off, as on the Mac.
                             chosen: UndoScope.allCases.firstIndex(where: { $0.rawValue == perms.undo }) ?? 0,
@@ -63,7 +63,8 @@ struct AgentPermissions: View {
                     SettingsRow(glyph: Icon.warning.rawValue, title: "Couldn't load the permissions", line: error)
                 }
             } else {
-                SettingsSkeleton(rows: Self.rows.count + 1)
+                // The skeleton brings the page's inset; this section has it already.
+                LibrarySkeleton().padding(.leading, -Th.pageInset390)
             }
         }
         .task(id: reload) { await load() }

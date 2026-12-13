@@ -43,9 +43,7 @@ enum SystemDemo {
 
     /// The recorded Activity list: one job running, one queued.
     static func counts() -> QueueCounts? {
-        struct Job: Decodable { var status: String }
-        guard let jobs = fixture("jobs_public.json", as: [Job].self) else { return nil }
-        return QueueCounts(running: jobs.filter { $0.status == "running" }.count, queued: jobs.filter { $0.status == "queued" }.count)
+        fixture("jobs_public.json", as: [Job].self).map { QueueCounts(jobs: $0) }
     }
 
     /// Artists to pick from: the recorded artist page's own artist and the artists related to it, two of them

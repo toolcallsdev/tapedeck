@@ -81,16 +81,11 @@ final class SystemParseTests: XCTestCase {
         XCTAssertEqual(SystemText.capitalize("owner"), "Owner")
         XCTAssertEqual(SystemText.capitalize(""), "")
         // The recorded Activity list: one job running, one queued, one failed.
-        let jobs = try fixture("jobs_public.json", as: [JobState].self)
+        let jobs = try fixture("jobs_public.json", as: [Job].self)
         XCTAssertEqual(QueueCounts(jobs: jobs), QueueCounts(running: 1, queued: 1))
     }
 
     func testTimesReadLikeTheMacApp() {
-        XCTAssertEqual(SystemText.ago(59), "just now")
-        XCTAssertEqual(SystemText.ago(240), "4 min ago")
-        XCTAssertEqual(SystemText.ago(2 * 3600 + 5), "2 hr ago")
-        XCTAssertEqual(SystemText.ago(3 * 86400), "3 days ago")
-        XCTAssertEqual(SystemText.ago(-5), "just now")
         XCTAssertEqual(SystemText.feedAge(240), "4 min old")
         XCTAssertEqual(SystemText.feedAge(nil), "—")
         XCTAssertEqual(SystemText.count(nil), "—")

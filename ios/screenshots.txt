@@ -1,6 +1,19 @@
 # One screenshot per line for CI: <name> <launch arguments>. Debug builds only.
 login -TapedeckSignedOut
 discover -TapedeckDemo
+search -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame
+search-songs -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Songs
+search-albums -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Albums
+search-artists -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Artists
+search-empty -TapedeckDemo -TapedeckOpen Search
+search-spotify -TapedeckDemo -TapedeckOpen Search -TapedeckQuery https://open.spotify.com/album/79dL7FLiJFOO0EoehUHQBv
+album -TapedeckDemo -TapedeckOpen Search -TapedeckPush album
+artist -TapedeckDemo -TapedeckOpen Search -TapedeckPush artist
+playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
+library -TapedeckDemo -TapedeckOpen Library
+likes -TapedeckDemo -TapedeckOpen Likes
+activity -TapedeckDemo -TapedeckOpen Activity
+downloads -TapedeckDemo -TapedeckOpen Downloads
 system -TapedeckDemo -TapedeckOpen System
 system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
 onboarding-taste -TapedeckDemo -TapedeckOnboard Taste

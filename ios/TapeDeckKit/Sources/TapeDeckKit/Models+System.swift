@@ -104,11 +104,6 @@ extension Permissions {
     public static func body(undo: UndoScope) -> [String: String] { ["undo": undo.rawValue] }
 }
 
-/// One row of `GET /api/jobs`, as far as the System page reads it.
-struct JobState: Decodable {
-    var status: String
-}
-
 /// The download queue as the System page says it.
 public struct QueueCounts: Equatable, Sendable {
     public var running: Int
@@ -118,7 +113,7 @@ public struct QueueCounts: Equatable, Sendable {
         self.running = running; self.queued = queued
     }
 
-    init(jobs: [JobState]) {
+    public init(jobs: [Job]) {
         running = jobs.filter { $0.status == "running" }.count
         queued = jobs.filter { $0.status == "queued" }.count
     }
@@ -142,17 +137,6 @@ public enum SystemText {
         return first.uppercased() + s.dropFirst()
     }
 
-    /// How long ago: "just now", "4 min ago", "2 hr ago", "3 days ago".
-    public static func ago(_ seconds: Double) -> String {
-        let m = Int((max(0, seconds) / 60).rounded(.down))
-        switch m {
-        case 0: return "just now"
-        case 1...59: return "\(m) min ago"
-        case 60...2879: return "\(m / 60) hr ago"
-        default: return "\(m / 1440) days ago"
-        }
-    }
-
     /// The home feed's age: "4 min old", or a dash when there is no feed yet.
     public static func feedAge(_ seconds: Int?) -> String {
         guard let seconds else { return "—" }
@@ -172,7 +156,7 @@ public enum SystemText {
     public static func reach(_ y: YoutubeReach?, now: Double) -> (state: Reach, line: String?) {
         guard let y else { return (.notChecked, nil) }
         switch y.youtube {
-        case true?: return (.reachable, y.at.map { "Checked \(ago(now - $0))" })
+        case true?: return (.reachable, y.at.map { "Checked \(LibraryText.ago(now - $0))" })
         case false?: return (.blocked, y.detail ?? "YouTube refused the audio")
         case nil: return (.notChecked, y.detail)
         }

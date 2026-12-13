@@ -15,7 +15,8 @@ struct SystemPage: View {
     @State private var refreshing = false
     @State private var loads = 0
     @State private var now = Date().timeIntervalSince1970
-    @State private var toast = ToastState()
+    /// Why a check or a change failed: one line that shows for a moment (the Mac's toast).
+    @State private var toast: String?
 
     var body: some View {
         GeometryReader { geo in
@@ -32,14 +33,14 @@ struct SystemPage: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, minHeight: geo.size.height * 0.7)
                     } else {
-                        SettingsSkeleton(rows: Th.skelRows).padding(.horizontal, Th.pageInset390)
+                        LibrarySkeleton()
                     }
                 }
             }
             .defaultScrollAnchor(startAnchor)
             .refreshable { await load() }
         }
-        .toast($toast)
+        .libraryToast($toast)
         .task { await load() }
         .accessibilityIdentifier("system-page")
     }
@@ -71,7 +72,7 @@ struct SystemPage: View {
             SettingsSection(title: "Library") { library(s) }
             SettingsSection(title: "YouTube audio") { youtube(s) }
             SettingsSection(title: "Genius") { genius(s) }
-            AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast.show($0) }
+            AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
             Color.clear.frame(height: max(0, Th.capsuleClearance390 - Th.sectionGap))
         }
         .padding(.horizontal, Th.pageInset390)
@@ -102,7 +103,7 @@ struct SystemPage: View {
 
     private func library(_ s: Status) -> some View {
         SettingsBox {
-            SettingsRow(glyph: SettingsIcon.musicNotes, title: "Downloaded songs") { SettingsValue(SystemText.count(s.downloads)) }
+            SettingsRow(glyph: LibraryIcon.musicNotes, title: "Downloaded songs") { SettingsValue(SystemText.count(s.downloads)) }
             SettingsRule()
             SettingsRow(glyph: Icon.disc.rawValue, title: "Navidrome", line: "Rescans after each download and undo") {
                 if s.navidrome {
@@ -159,7 +160,7 @@ struct SystemPage: View {
                 }
             }
             SettingsRule()
-            SettingsRow(glyph: SettingsIcon.clockBack, title: "Listening events") { SettingsValue(SystemText.count(s.events)) }
+            SettingsRow(glyph: LibraryIcon.clockBack, title: "Listening events") { SettingsValue(SystemText.count(s.events)) }
         }
     }
 
@@ -208,7 +209,7 @@ struct SystemPage: View {
             return
         } catch {
             // What is on screen stays when a reload fails; the reason shows for a moment.
-            if status == nil { self.error = errorWords(error) } else { toast.show(errorWords(error)) }
+            if status == nil { self.error = errorWords(error) } else { toast = errorWords(error) }
             return
         }
         // A reload that fails keeps the last answer: the owner's switches don't go read-only.
@@ -231,7 +232,7 @@ struct SystemPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                toast.show("Check failed: \(errorWords(error))")
+                toast = "Check failed: \(errorWords(error))"
             }
         }
     }
@@ -253,7 +254,7 @@ struct SystemPage: View {
                 session.signedOut()
                 return
             } catch {
-                toast.show(errorWords(error))
+                toast = errorWords(error)
                 return
             }
             if let s = try? await client.status() {
@@ -267,60 +268,4 @@ struct SystemPage: View {
 /// An error in words a person can read.
 func errorWords(_ error: any Error) -> String {
     (error as? ClientError)?.errorDescription ?? error.localizedDescription
-}
-
-// MARK: toast
-
-/// One line that shows for a moment above the capsule (the Mac's toast): why a change did not stick.
-struct ToastState: Equatable {
-    private(set) var text: String?
-    /// Changes with every toast, so a second one restarts the clock.
-    private(set) var shown = 0
-
-    mutating func show(_ text: String) {
-        self.text = text
-        shown += 1
-    }
-
-    mutating func clear() { text = nil }
-}
-
-private struct ToastHost: ViewModifier {
-    @Binding var state: ToastState
-
-    func body(content: Content) -> some View {
-        content
-            .overlay(alignment: .bottom) {
-                if let text = state.text {
-                    Text(text).style(Th.bodySm)
-                        .padding(.horizontal, Th.toastPadL)
-                        .padding(.vertical, Th.s8)
-                        .frame(minHeight: Th.toastH)
-                        .background(Th.solid2, in: RoundedRectangle(cornerRadius: Th.rBox))
-                        .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
-                        .shadow(color: Th.shadowToast, radius: Th.shadowToastBlur / 2, y: Th.shadowToastY)
-                        .padding(.horizontal, Th.pageInset390)
-                        .padding(.bottom, Th.capsuleBottom390 + Th.capsuleH390 + Th.s12)
-                        .transition(.opacity.combined(with: .offset(y: Th.toastRise)))
-                        .accessibilityIdentifier("toast")
-                }
-            }
-            .animation(.easeOut(duration: Th.motionToastIn), value: state.shown)
-            .onChange(of: state.shown) {
-                if let text = state.text { AccessibilityNotification.Announcement(text).post() }
-            }
-            .task(id: state.shown) {
-                guard state.text != nil else { return }
-                try? await Task.sleep(for: .seconds(Th.motionToastStay))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeIn(duration: Th.motionToastOut)) { state.clear() }
-            }
-    }
-}
-
-extension View {
-    /// Shows `state`'s line at the bottom for 2.4 s.
-    func toast(_ state: Binding<ToastState>) -> some View {
-        modifier(ToastHost(state: state))
-    }
 }

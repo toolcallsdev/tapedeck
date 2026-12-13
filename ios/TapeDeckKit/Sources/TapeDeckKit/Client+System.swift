@@ -29,8 +29,7 @@ extension Client {
 
     /// How many download jobs are running and waiting, from the newest 50 jobs.
     public func queueCounts() async throws(ClientError) -> QueueCounts {
-        let jobs: [JobState] = try await send(request("GET", "api/jobs", query: [("limit", "50")]))
-        return QueueCounts(jobs: jobs)
+        QueueCounts(jobs: try await jobs(limit: 50))
     }
 
     /// Onboarding: artists to pick from, and the picks saved so far.

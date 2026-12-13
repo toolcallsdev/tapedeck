@@ -81,7 +81,7 @@ struct SettingsRow<Control: View>: View {
     }
 
     private var icon: some View {
-        CodeGlyph(code: glyph, size: Th.icon, color: Th.text2).frame(width: Th.settingsIconW)
+        LibraryGlyph(code: glyph, size: Th.icon, color: Th.text2).frame(width: Th.settingsIconW)
     }
 
     /// The title and its line. Beside a control the title stays on one line and decides whether the row fits; the
@@ -143,36 +143,6 @@ struct SmallPill: ButtonStyle {
     private func fill(_ pressed: Bool) -> Color {
         if pressed { return Th.fill3 }
         return kind == .secondary ? Th.fill2 : Color.clear
-    }
-}
-
-/// Loading: rows of blocks that pulse 1 → 0.6 → 1 (the Mac's `skeleton_rows`).
-struct SettingsSkeleton: View {
-    let rows: Int
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var low = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<rows, id: \.self) { k in
-                HStack(spacing: Th.s12) {
-                    Skel(w: Th.coverRow390, h: Th.coverRow390, r: Th.rCoverSm)
-                    VStack(alignment: .leading, spacing: Th.s6) {
-                        Skel(w: Th.skelLine1 - CGFloat(k % 3) * Th.skelLineStep, h: Th.skelLine1H)
-                        Skel(w: Th.skelLine2, h: Th.skelLine2H)
-                    }
-                }
-                .frame(height: Th.quickRow390)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(low ? Th.skeletonLow : 1)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: Th.motionSkeleton).repeatForever(autoreverses: true)) { low = true }
-        }
-        .accessibilityElement()
-        .accessibilityLabel("Loading")
     }
 }
 

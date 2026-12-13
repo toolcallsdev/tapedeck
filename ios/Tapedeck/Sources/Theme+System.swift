@@ -1,23 +1,16 @@
 import SwiftUI
 
 /// Tokens the System page, the agent permissions and the onboarding need, copied from `player/ui/src/theme.rs`
-/// with the same values. Names match the Rust constants; the `motion` module's durations are `motion…` in seconds,
-/// and `SHADOW_TOAST` is its three parts.
+/// with the same values. Names match the Rust constants; the `motion` module's durations are `motion…` in seconds.
+/// Tokens another page needed first are in its file: the segmented control and `skelRows` in `Theme+Search.swift`,
+/// the toast and `iconSearch` in `Theme+Library.swift`.
 extension Th {
     // Settings: sections (`.sect`), boxes of rows (`.set`), the switch (`.tog`) and the segmented control (`.seg`).
     static let settingsRow: CGFloat = 56, settingsPadY: CGFloat = 9, settingsPadX: CGFloat = 16, settingsIconW: CGFloat = 20
     static let sectLineGap: CGFloat = 4
-    static let skelRows = 6
     static let toggleW: CGFloat = 36, toggleH: CGFloat = 22, toggleKnob: CGFloat = 18
     static let knobOn = Color(.sRGB, white: 1, opacity: 1)
-    static let segmentPadY: CGFloat = 5, rSegment: CGFloat = 7
     static let monoBody = TypeStyle(size: 13, line: 18, cut: .mono)
-
-    // Toast: 48 pt on `solid-2`, in 160 ms, out 120 ms, on screen 2.4 s, rising 8 pt as it fades in.
-    static let toastH: CGFloat = 48, toastPadL: CGFloat = 14, toastRise: CGFloat = 8
-    static let motionToastIn = 0.16, motionToastOut = 0.12, motionToastStay = 2.4
-    static let shadowToast = Color(.sRGB, white: 0, opacity: 0.55)
-    static let shadowToastY: CGFloat = 18, shadowToastBlur: CGFloat = 44
 
     // Onboarding (`mockups-2026-12-07`).
     static let hero = TypeStyle(size: 44, line: 46, cut: .semibold)
@@ -28,7 +21,7 @@ extension Th {
     static let autoplayRow = 0.6
     /// A control changing state (the switch), and the onboarding or its grid changing.
     static let motionHover = 0.1, motionPaneOpen = 0.14
-    static let iconSearch: CGFloat = 15, searchGap: CGFloat = 9, iconPager: CGFloat = 13
+    static let iconPager: CGFloat = 13
     /// The artist grid: a 104 pt tile with an 84 pt photo; a picked photo has a 2 pt accent ring inside a 5 pt halo
     /// and a 22 pt check. Photos that aren't picked dim once something is.
     static let pickTileW: CGFloat = 104, pickPhoto: CGFloat = 84, pickRing: CGFloat = 2, pickHalo: CGFloat = 5
@@ -46,20 +39,9 @@ extension Th {
     static let pickCols390 = 3
 }
 
-/// Phosphor code points the settings rows use, as in the Mac app's `theme::icon`. `Icon` in `Theme.swift` has the rest.
+/// Phosphor code points the settings rows use, as in the Mac app's `theme::icon`. `Icon` in `Theme.swift` and
+/// `LibraryIcon` have the rest.
 enum SettingsIcon {
-    static let link: Character = "\u{e2e2}", userCircle: Character = "\u{e4c4}", musicNotes: Character = "\u{e340}"
-    static let shieldCheck: Character = "\u{e40c}", listChecks: Character = "\u{eadc}", sparkle: Character = "\u{e6a2}"
-    static let clockBack: Character = "\u{e1a0}", undo: Character = "\u{e038}"
-}
-
-/// A Phosphor icon by code point, for the icons `Icon` doesn't list.
-struct CodeGlyph: View {
-    let code: Character
-    var size: CGFloat = Th.icon
-    var color: Color = Th.text
-
-    var body: some View {
-        Text(String(code)).font(.custom("Phosphor", fixedSize: size)).foregroundStyle(color).accessibilityHidden(true)
-    }
+    static let link: Character = "\u{e2e2}", userCircle: Character = "\u{e4c4}", shieldCheck: Character = "\u{e40c}"
+    static let listChecks: Character = "\u{eadc}", sparkle: Character = "\u{e6a2}"
 }

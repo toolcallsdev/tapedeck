@@ -58,7 +58,8 @@ def test_sign_out_stops_the_music():
     const $ = (s) => (els[s] ||= { hidden: false });
     const handoff = { detach() {} };
     const fetch = () => Promise.resolve();
-    const closeFs = () => {}, closeQueue = () => {}, PHONE = () => false, fresh = () => {}, checkSetup = () => {};
+    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
     const SWR = { clear() {} };
     globalThis.localStorage = { removeItem() {} };
@@ -112,8 +113,9 @@ def _space(tag: str, keyboard_focus: bool):
 
 
 def test_space_presses_a_button_reached_with_the_keyboard():
-    # Tab to a button, press Space: the button acts (the browser's own Space), the music is left alone.
+    # Tab to a button or <summary>, press Space: the control acts (the browser's own Space), the music is left alone.
     assert _space("BUTTON", True) == {"toggled": 0, "prevented": False}
+    assert _space("SUMMARY", True) == {"toggled": 0, "prevented": False}
     # A button only clicked with the mouse keeps Space as play/pause, as does the page itself.
     assert _space("BUTTON", False) == {"toggled": 1, "prevented": True}
     assert _space("BODY", False) == {"toggled": 1, "prevented": True}
@@ -266,3 +268,53 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
     ]
+
+
+def test_prev_and_load_clear_pending_autoplay_play():
+    got = run(fn("prev") + fn("load") + """
+    const handoff = { detach() {} };
+    const leaveCurrent = () => {}, renderNow = () => {}, reportNow = () => {}, setPlayIcon = () => {}, topUp = () => {};
+    const streamUrl = (v) => `/api/stream/${v}`;
+    const api = () => Promise.resolve();
+    const audio = { currentTime: 10, src: "", play() { return Promise.resolve(); } };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa" }, { video_id: "bbbbbbbbbbb" }], i: 1, playWhenFetched: true, resumeAt: null, seekOnLoad: null };
+    const current = () => P.queue[P.i];
+    prev();  // >4s: restarts the current song from 0
+    const afterPrev = P.playWhenFetched;
+    P.playWhenFetched = true;
+    load(0, false);
+    const afterLoad = P.playWhenFetched;
+    console.log(JSON.stringify({ afterPrev, afterLoad, time: audio.currentTime }));
+    """)
+    assert got == {"afterPrev": False, "afterLoad": False, "time": 0}
+
+
+def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
+    got = run(fn("signOut") + fn("startRadio") + fn("playMix") + """
+    const els = {};
+    const $ = (s) => (els[s] ||= { hidden: false });
+    const handoff = { detach() {} };
+    let menuClosed = false, sleepEnded = false, played = 0, toasts = 0;
+    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => { menuClosed = true; }, endSleep = () => { sleepEnded = true; };
+    const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
+    const SWR = { clear() {} };
+    const playList = () => { played++; };
+    const toast = () => { toasts++; };
+    globalThis.localStorage = { removeItem() {} };
+    globalThis.window = {};
+    const fetch = () => Promise.resolve();
+    let TOKEN = "tok";
+    const P = { queue: [], i: -1, resumeAt: null, playWhenFetched: false };
+    const audio = { paused: true, pause() {}, removeAttribute() {}, load() {} };
+    let landRadio, landFeed;
+    const api = (url) => url.startsWith("/api/radio/")
+      ? new Promise((r) => { landRadio = r; })
+      : new Promise((r) => { landFeed = r; });
+    const p1 = startRadio({ video_id: "aaaaaaaaaaa", title: "S" });
+    const p2 = playMix();
+    signOut();
+    landRadio([{ video_id: "bbbbbbbbbbb" }]);
+    landFeed({ shelves: [{ title: "Mix", items: [{ video_id: "a" }, { video_id: "b" }, { video_id: "c" }] }] });
+    Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ menuClosed, sleepEnded, played, toasts })));
+    """)
+    assert got == {"menuClosed": True, "sleepEnded": True, "played": 0, "toasts": 0}

@@ -159,6 +159,8 @@ function signOut() {
   }
   closeFs();
   closeQueue();
+  closeMenu();
+  endSleep();
   if (PHONE()) pCloseAll();
   localStorage.removeItem("tapedeck.token");
   localStorage.removeItem("tapedeck.swr.feed");
@@ -387,6 +389,7 @@ function removeFromQueue(k) {
 }
 function load(i, autoplay = true) {
   if (i < 0 || i >= P.queue.length) return;
+  P.playWhenFetched = false;
   // A new load replaces any pending resume of the song that stopped when the server went away.
   P.resumeAt = null;
   if (P.seekOnLoad) { audio.removeEventListener("loadedmetadata", P.seekOnLoad); P.seekOnLoad = null; }
@@ -466,6 +469,7 @@ function next() {
 }
 function prev() {
   handoff.detach();
+  P.playWhenFetched = false;
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
   leaveCurrent();
   load(P.i === 0 && REPEAT === "all" ? P.queue.length - 1 : Math.max(0, P.i - 1));  // looping: before the first is the last
@@ -637,7 +641,7 @@ function shortcutKey(e) {
   const el = document.activeElement;
   if (/INPUT|SELECT|TEXTAREA/.test(el.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") {
-    if (el.tagName === "BUTTON" && el.matches(":focus-visible")) return;
+    if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && el.matches(":focus-visible")) return;
     e.preventDefault();
     $("#toggle").click();
   }
@@ -944,11 +948,13 @@ document.addEventListener("click", (e) => { if (e.target.isConnected && !e.targe
 
 async function startRadio(t) {
   handoff.detach();
+  const asked = TOKEN;
   try {
     const tracks = await api(`/api/radio/${t.video_id}`);
+    if (!TOKEN || TOKEN !== asked) return;
     playList(tracks, 0);
     toast(`Radio from ${t.title}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
 }
 
 // ---------- building blocks ----------
@@ -993,12 +999,14 @@ const COLD_START = "Genius learns from what you play. Until it knows you, Discov
 // An empty page says what goes there and offers one button that fills it.
 async function playMix() {
   handoff.detach();
+  const asked = TOKEN;
   try {
     const feed = await api("/api/feed");
+    if (!TOKEN || TOKEN !== asked) return;
     const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
     if (!s) { toast("Nothing to play yet. Try Search.", true); return; }
     playList(s.items.filter((t) => t.video_id), 0, s.title);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
 }
 const FILL = {
   mix: ["play", "Play a mix", playMix],

@@ -88,14 +88,28 @@ pub fn image_mounts(hdiutil_info: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A volume laid out like build-dmg.sh's: `app` sits at its top, beside only the Applications link and hidden files
-/// (`.DS_Store`, `.fseventsd`…). `top` is each top-level name and whether it is a symlink. Any other disk image that
-/// happens to hold a Tapedeck.app (an archive of the person's own) is never ejected.
+/// One top-level item of a volume: its name, and whether it is a folder or a symlink (not followed).
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn ours(app: &Path, mount: &Path, top: &[(String, bool)]) -> bool {
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub link: bool,
+}
+
+/// A volume laid out like build-dmg.sh's: `app` (a folder named Tapedeck.app) at its top, the Applications link
+/// beside it, and nothing else but hidden files (`.DS_Store`, `.fseventsd`…). `top` is `None` when the volume
+/// couldn't be read in full: then it is not ours. Any other disk image that holds a Tapedeck.app (an archive of the
+/// person's own, one without the Applications link) is never ejected.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn ours(app: &Path, mount: &Path, top: Option<&[Entry]>) -> bool {
+    let Some(top) = top else { return false };
+    let has = |name: &str, dir: bool, link: bool| top.iter().any(|e| e.name == name && e.dir == dir && e.link == link);
     app.parent() == Some(mount)
         && app.file_name().is_some_and(|n| n == "Tapedeck.app")
-        && top.iter().all(|(name, link)| name == "Tapedeck.app" || (name == "Applications" && *link) || name.starts_with('.'))
+        && has("Tapedeck.app", true, false)
+        && has("Applications", false, true)
+        && top.iter().all(|e| e.name == "Tapedeck.app" || e.name == "Applications" || e.name.starts_with('.'))
 }
 
 /// Where a move puts Tapedeck: /Applications when this user can write there, otherwise ~/Applications.
@@ -158,13 +172,16 @@ mod mac {
         // A translocated app is judged by where its original is (a disk image, Downloads…).
         let at = original.clone().unwrap_or_else(|| app.clone());
         let (mount, read_only) = mount_of(&at).unwrap_or_default();
-        let top: Vec<(String, bool)> = fs::read_dir(&mount)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_symlink())))
-            .collect();
-        let image = read_only && ours(&at, &mount, &top) && attached_images().contains(&mount);
+        // Any error reading the volume (the list or one item) leaves it unverified: never ejected.
+        let top: Option<Vec<Entry>> = fs::read_dir(&mount).ok().and_then(|rd| {
+            rd.map(|e| {
+                let e = e.ok()?;
+                let t = e.file_type().ok()?;
+                Some(Entry { name: e.file_name().to_string_lossy().into_owned(), dir: t.is_dir(), link: t.is_symlink() })
+            })
+            .collect()
+        });
+        let image = read_only && ours(&at, &mount, top.as_deref()) && attached_images().contains(&mount);
         let facts = Facts { translocated, writable: update::writable(&app).is_ok(), image, original, mount, read_only };
         classify(&app, facts)
     }
@@ -594,13 +611,22 @@ mod tests {
     #[test]
     fn only_our_own_disk_image_counts_as_ours() {
         let (app, mount) = (Path::new("/Volumes/Tapedeck/Tapedeck.app"), Path::new("/Volumes/Tapedeck"));
-        let top = |names: &[(&str, bool)]| names.iter().map(|(n, l)| (n.to_string(), *l)).collect::<Vec<_>>();
-        let ours_layout = top(&[("Tapedeck.app", false), ("Applications", true), (".DS_Store", false), (".fseventsd", false)]);
-        assert!(ours(app, mount, &ours_layout));
-        assert!(!ours(app, mount, &top(&[("Tapedeck.app", false), ("Photos 2019", false)])), "someone's archive");
-        assert!(!ours(app, mount, &top(&[("Tapedeck.app", false), ("Applications", false)])), "a real Applications folder");
+        // (name, folder, link)
+        let top = |items: &[(&str, bool, bool)]| {
+            items.iter().map(|(n, dir, link)| Entry { name: n.to_string(), dir: *dir, link: *link }).collect::<Vec<_>>()
+        };
+        let app_dir = ("Tapedeck.app", true, false);
+        let apps_link = ("Applications", false, true);
+        let layout = top(&[app_dir, apps_link, (".DS_Store", false, false), (".fseventsd", true, false)]);
+        assert!(ours(app, mount, Some(layout.as_slice())));
+        assert!(!ours(app, mount, None), "a volume that couldn't be read in full is not ours");
+        assert!(!ours(app, mount, Some(&[][..])), "an empty listing is not ours");
+        assert!(!ours(app, mount, Some(&top(&[app_dir])[..])), "a person's own image without the Applications link");
+        assert!(!ours(app, mount, Some(&top(&[app_dir, apps_link, ("Photos 2019", true, false)])[..])), "someone's archive");
+        assert!(!ours(app, mount, Some(&top(&[app_dir, ("Applications", true, false)])[..])), "a real Applications folder");
+        assert!(!ours(app, mount, Some(&top(&[("Tapedeck.app", false, true), apps_link])[..])), "Tapedeck.app as a link");
         let deep = Path::new("/Volumes/Backup/Apps/Tapedeck.app");
-        assert!(!ours(deep, Path::new("/Volumes/Backup"), &top(&[("Apps", false)])), "not at the top");
+        assert!(!ours(deep, Path::new("/Volumes/Backup"), Some(&top(&[("Apps", true, false), apps_link])[..])), "not at the top");
     }
 
     #[test]

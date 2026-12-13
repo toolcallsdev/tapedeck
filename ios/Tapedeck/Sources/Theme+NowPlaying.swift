@@ -50,7 +50,7 @@ extension Th {
     /// The round glass buttons beside the title and in the bottom row.
     static let npRound: CGFloat = 34
     /// Lyrics while they fill the page.
-    static let npLyricBig = TypeStyle(size: 26, line: 32, cut: .semibold)
+    static let npLyricBig = TypeStyle(size: 30, line: 36, cut: .semibold)
     static let npLyricBigLines = 6
     /// How small the cover gets while paused, as Apple Music does.
     static let npPausedScale: CGFloat = 0.86
@@ -66,13 +66,17 @@ extension Th {
     static let npSeekThumb: CGFloat = 12
     /// Shuffle and Autoplay, small, in the Up next heading's row.
     static let npPillH: CGFloat = 32
+    /// The queue's drag handle, brighter than other tertiary ink so it reads as something to hold.
+    static let npHandleInk = text.opacity(0.55)
+    /// How much of the cover's tint still shows at the bottom of the player.
+    static let npWashFloor = 0.3
     /// The skip buttons, in Phosphor's fill weight beside the solid play button.
-    static let npSkip: CGFloat = 38
+    static let npSkip: CGFloat = 44
     static let npTime = TypeStyle(size: 13, line: 16, cut: .medium)
     /// The title in the header row while Lyrics or Up next is open.
     static let npHeaderTitle = TypeStyle(size: 17, line: 22, cut: .semibold)
     /// Lyric lines before and after the sung one, while the lyrics fill the page.
-    static let npLyricRest = text.opacity(0.5)
+    static let npLyricRest = text.opacity(0.4)
     /// The volume row's height.
     static let npVolumeH: CGFloat = 34
     static let npSection = TypeStyle(size: 20, line: 24, cut: .semibold)

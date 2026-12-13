@@ -55,7 +55,14 @@ struct NowPlayingPage: View {
         .padding(.horizontal, Th.npInset390)
         .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: model.tab)
         .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.7), value: now.isPlaying)
-        .background { Th.window(model.tint.a, model.tint.b).ignoresSafeArea() }
+        .background {
+            // The cover's tint runs the whole height, as Apple Music's player does, fading to a third at the bottom.
+            ZStack {
+                Th.base
+                LinearGradient(colors: [model.tint.a, model.tint.a.opacity(Th.npWashFloor)], startPoint: .top, endPoint: .bottom)
+            }
+            .ignoresSafeArea()
+        }
         .offset(y: pull)
         .task(id: now.track?.videoId) { model.show(now.track, session: session, player: player) }
         .playlistActions()
@@ -120,6 +127,7 @@ struct NowPlayingPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
+                .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
     }
 
@@ -134,6 +142,7 @@ struct NowPlayingPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
+                .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
     }
 
@@ -331,9 +340,9 @@ struct NowPlayingPage: View {
     /// The phone's volume, as Apple Music's player has it: iOS's own slider between the quiet and loud speakers.
     private var volume: some View {
         HStack(spacing: Th.s12) {
-            Glyph(icon: .speakerNone, size: Th.iconSm, color: Th.text2)
+            Glyph(icon: .speakerNone, size: Th.icon, color: Th.text2)
             SystemVolume().frame(height: Th.npVolumeH)
-            Glyph(icon: .speakerHigh, size: Th.iconSm, color: Th.text2)
+            Glyph(icon: .speakerHigh, size: Th.icon, color: Th.text2)
         }
         .accessibilityElement(children: .contain)
     }
@@ -406,8 +415,8 @@ private struct QueueRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Glyph(icon: .handle, size: Th.npBarIcon - 4, color: Th.text3)
-                .frame(width: Th.minTap, height: Th.minTap)
+            Glyph(icon: .handle, size: Th.npBarIcon - 4, color: Th.npHandleInk)
+                .frame(width: Th.s24, height: Th.minTap, alignment: .trailing)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)

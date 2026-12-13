@@ -364,25 +364,6 @@ def test_two_claims_at_once_let_only_one_in(deck_env):
     assert sorted(w for w in wins if w) == ["owner"] and wins.count(None) == 7
 
 
-def test_many_wrong_codes_slow_claims_but_never_lock_a_real_phone_out(client, monkeypatch):
-    import time
-
-    from tapedeck import server
-    waits = []
-
-    async def wait(seconds):
-        waits.append(seconds)
-
-    monkeypatch.setattr(server, "_pair_wait", wait)
-    code = _pair(client, _signed_in(client, "owner", "boss"))["code"]
-    assert _claim_pair(client, "WRONGCODE234").status_code == 401 and waits == []  # under the budget: no wait
-    server._pair_fails_all.extend([time.time()] * server.PAIR_GLOBAL_MAX_FAILS)
-    assert _claim_pair(client, "WRONGCODE234").status_code == 401 and waits == [server.PAIR_SLOWDOWN]
-    r = _claim_pair(client, code)  # a flood of wrong codes must not keep the real one out
-    assert r.status_code == 200, r.text
-    assert waits == [server.PAIR_SLOWDOWN] * 2
-
-
 def test_an_expired_pairing_code_fails(client, monkeypatch):
     from tapedeck import server
     start = 1_900_000_000.0

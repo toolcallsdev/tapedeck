@@ -419,8 +419,8 @@ mod tests {
             found
         };
         assert!(has_overlay(iced::Element::new(Stateful)), "the stand-in has a popup");
-        assert!(has_overlay(key_trap(Stateful)), "the card's own layer keeps overlays");
-        assert!(!has_overlay(without_overlays(Stateful)), "the player under a card draws none");
+        assert!(has_overlay(key_trap(iced::Element::new(Stateful))), "the card's own layer keeps overlays");
+        assert!(!has_overlay(without_overlays(iced::Element::new(Stateful))), "the player under a card draws none");
     }
 
     /// What the card's layer keeps from the layers underneath: key presses, releases and input-method text;

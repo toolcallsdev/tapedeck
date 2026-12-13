@@ -49,6 +49,7 @@ struct AppShell: View {
     @State private var dockHeight: CGFloat = 0
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
+    @Environment(BackroomsLink.self) private var link
 
     var body: some View {
         GeometryReader { geo in
@@ -77,6 +78,10 @@ struct AppShell: View {
         }
         .background(Th.window().ignoresSafeArea())
         .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        // Backrooms' questions are asked from the app's root, under this cover: close it so they show.
+        .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
+            if asking { router.nowPlayingOpen = false }
+        }
         .fullScreenCover(isPresented: $router.nowPlayingOpen) {
             NowPlayingPage().environment(session).environment(player)
         }

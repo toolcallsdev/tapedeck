@@ -146,6 +146,9 @@ private struct Plan {
             skipped.append("\(name) (a whole export zip: choose it on its own)")
         } else if size > Export.fileMax {
             skipped.append("\(name) (too large)")
+        } else if found.contains(where: { $0.inside == inside }) {
+            // Two chosen files with one name would land on one key, and the server would see only the last.
+            skipped.append("\(name) (another chosen file has the same name)")
         } else {
             found.append(Found(inside: inside, url: url, size: size, zip: zip))
         }

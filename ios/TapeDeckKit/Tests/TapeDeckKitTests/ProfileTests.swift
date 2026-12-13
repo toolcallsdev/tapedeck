@@ -117,6 +117,16 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(PlayedWhen.localDay(ts, offset: -3600), 20_789)
     }
 
+    func testABadServerTimeDoesNotCrash() {
+        for bad in [Double.nan, .infinity, -.infinity, 1e30, -1e30] {
+            _ = PlayedWhen.localDay(bad, offset: 3600)
+            XCTAssertEqual(PlayedWhen.clock(bad, offset: 0).count, 5)
+            XCTAssertFalse(PlayedWhen.ago(bad).isEmpty)
+        }
+        XCTAssertEqual(PlayedWhen.clock(.nan, offset: 0), "00:00")
+        XCTAssertEqual(PlayedWhen.ago(.nan), "just now")
+    }
+
     func testAgoAndPlurals() {
         XCTAssertEqual(PlayedWhen.ago(0), "just now")
         XCTAssertEqual(PlayedWhen.ago(12 * 60), "12 min ago")

@@ -258,7 +258,13 @@ public enum PlayedWhen {
 
     /// Days since 1970-01-01 of unix time `ts` in a zone `offset` seconds east of UTC.
     public static func localDay(_ ts: Double, offset: Int) -> Int {
-        floorDiv(Int(ts) + offset, 86_400)
+        floorDiv(whole(ts) + offset, 86_400)
+    }
+
+    /// A server number as whole seconds. `Int(_:)` traps on NaN, infinity and anything past ±9.2e18, so a bad
+    /// value becomes 0 or is held to ±1e15 (some 31 million years).
+    static func whole(_ x: Double) -> Int {
+        x.isFinite ? Int(min(max(x, -1e15), 1e15)) : 0
     }
 
     /// (year, month 1-12, day 1-31) of a day number.
@@ -289,13 +295,13 @@ public enum PlayedWhen {
 
     /// Local clock time "21:05".
     public static func clock(_ ts: Double, offset: Int) -> String {
-        let s = ((Int(ts) + offset) % 86_400 + 86_400) % 86_400
+        let s = ((whole(ts) + offset) % 86_400 + 86_400) % 86_400
         return String(format: "%02d:%02d", s / 3600, s % 3600 / 60)
     }
 
     /// "just now", "4 min ago", "2 hr ago", "3 days ago".
     public static func ago(_ secs: Double) -> String {
-        let m = Int((max(0, secs) / 60).rounded(.down))
+        let m = max(0, whole(secs)) / 60
         switch m {
         case 0: return "just now"
         case 1...59: return "\(m) min ago"

@@ -101,6 +101,7 @@ final class Session {
     func signOut() async {
         if let client {
             await Outbox.app.flush()   // what this account played, while its token still works
+            _ = try? await client.reportNow(nil)   // Backrooms stops showing this phone's song
             try? await client.logout()
         }
         Outbox.app.setAccount(nil, sender: nil)

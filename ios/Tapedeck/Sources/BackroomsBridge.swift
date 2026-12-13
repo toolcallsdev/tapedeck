@@ -49,6 +49,8 @@ final class BackroomsLink {
     /// The newest report not sent yet (`.some(nil)`: nothing plays). One request at a time, in order.
     @ObservationIgnored private var queued: NowPlaying??
     @ObservationIgnored private var sending = false
+    /// After a failed report, the next one waits until then (seconds of uptime), not the next player tick.
+    @ObservationIgnored private var retryAt: TimeInterval = 0
 
     // Listen Along.
     @ObservationIgnored private var generation = 0
@@ -121,12 +123,19 @@ final class BackroomsLink {
     func refresh() async {
         guard started, !demo, signedIn, let client = session?.client else { return }
         do {
-            status = try await client.backrooms()
+            let fresh = try await client.backrooms()
+            guard current(client) else { return }   // signed out, or another account, while it was asked
+            status = fresh
             refused = false
             report()
         } catch ClientError.notFound, ClientError.status(403) {
-            status = nil
+            if current(client) { status = nil }
         } catch {}   // offline: keep what was known
+    }
+
+    /// `asked` is still this phone's sign-in.
+    private func current(_ asked: Client) -> Bool {
+        signedIn && session?.client?.token == asked.token && session?.client?.base == asked.base
     }
 
     private func say(_ text: String) { notice = text }
@@ -142,13 +151,19 @@ final class BackroomsLink {
         let local = false
         #endif
         guard let link = DeepLink.parse(url.absoluteString, allowLocal: local) else { return }
+        // Any app may register tapedeck:// too, and iOS doesn't say which one gets a link, so a pairing code in a
+        // link could reach another app first. On the phone the code is typed on the Profile page instead.
+        if case .pair = link {
+            say("To connect Backrooms, type its code on your Profile page.")
+            return
+        }
         guard started, signedIn else { waiting = link; return }
         consider(link)
     }
 
-    /// A pairing link asks after the code is traded (`paired`); a song or Listen Along link asks first.
+    /// A song or Listen Along link asks first. (Pairing links never get here: see `open`.)
     private func consider(_ link: DeepLink) {
-        if case .pair = link { handle(link) } else { ask = link }
+        ask = link
     }
 
     /// The answer to "Play this song?" or "Listen along with …?".
@@ -232,7 +247,9 @@ final class BackroomsLink {
         Task {
             defer { busy = false }
             do {
-                status = try await client.adoptBackrooms(base: fresh.origin, token: fresh.token, username: fresh.username, paused: false)
+                let adopted = try await client.adoptBackrooms(base: fresh.origin, token: fresh.token, username: fresh.username, paused: false)
+                guard current(client) else { return }
+                status = adopted
                 refused = false
                 setPausedHere(false)
                 publisher = ActivityPublisher()
@@ -329,8 +346,9 @@ final class BackroomsLink {
         let position = min(Self.ms(player.time), duration ?? UInt64(Int32.max))
         let paused = !player.isPlaying
         // The server checks the privacy rules itself, so here every song counts as public.
-        guard publisher.observe(id: id, positionMs: position, paused: paused, isPrivate: false,
-                                now: ProcessInfo.processInfo.systemUptime) == .publish else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= retryAt, publisher.observe(id: id, positionMs: position, paused: paused, isPrivate: false,
+                                                now: now) == .publish else { return }
         active = true
         enqueue(NowPlaying(videoId: id, title: track.title, artist: track.artists.isEmpty ? nil : track.artistLine,
                            album: track.album, positionMs: Int(position), durationMs: duration.map { Int($0) }, paused: paused))
@@ -344,13 +362,21 @@ final class BackroomsLink {
             defer { sending = false }
             while let next = queued {
                 queued = nil
+                // Another sign-in since this loop began: its songs go with its own client, not this one.
+                guard current(client) else { queued = nil; return }
                 do {
                     _ = try await client.reportNow(next)
+                    retryAt = 0
                 } catch ClientError.notFound, ClientError.status(403) {
                     refused = true
                     queued = nil
+                } catch ClientError.unauthorized {
+                    queued = nil
+                    if current(client) { session?.signedOut() }
                 } catch {
-                    publisher = ActivityPublisher()   // not known to have arrived: the next change sends again
+                    // Not known to have arrived: send again, but not on every tick while offline.
+                    publisher = ActivityPublisher()
+                    retryAt = ProcessInfo.processInfo.systemUptime + 15
                 }
             }
         }

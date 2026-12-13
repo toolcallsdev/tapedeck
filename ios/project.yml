@@ -81,7 +81,8 @@ targets:
         # links below never sign in (DeepLink.parse refuses pair-login), so no other app or website can hand one over.
         NSCameraUsageDescription: Tapedeck scans the code your Mac shows under Pair a phone, to sign you in.
         UIBackgroundModes: [audio]
-        # Links from Backrooms and shared songs: tapedeck://pair, tapedeck://listen-along, tapedeck://play/<id>.
+        # Links from Backrooms and shared songs: tapedeck://listen-along and tapedeck://play/<id>, each asked about first.
+        # tapedeck://pair is refused here: another app could claim the scheme and read its code (BackroomsBridge.open).
         CFBundleURLTypes:
           - CFBundleURLName: com.tapedeck.link
             CFBundleURLSchemes: [tapedeck]

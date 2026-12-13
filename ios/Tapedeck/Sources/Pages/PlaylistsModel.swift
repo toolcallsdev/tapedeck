@@ -91,6 +91,12 @@ final class PlaylistsModel {
         imports = [:]; busy = []; toast = nil
         importJob = nil; importLoaded = false; importFailure = nil; importNote = nil; importSkipped = []
         edits = 0; listSeq += 1; pageSeq += 1; failures = 0; waitUntil = .distantPast
+        importReads = 0   // the old account's read may still be out; its answer is dropped by `still`
+    }
+
+    /// The answer to a request made with `asked` still belongs to the account on screen.
+    private func still(_ asked: Client) -> Bool {
+        client?.token == asked.token && client?.base == asked.base
     }
 
     var importRunning: Bool { importJob?.running == true }
@@ -334,11 +340,13 @@ final class PlaylistsModel {
         show("Reading the link\u{2026}")
         let started: ImportStarted
         do { started = try await client.importPlaylist(link: link) } catch {
+            guard still(client) else { return .nothing }
             busy.remove(link)
             if let old { busy.remove(old) }
             guard let words = failed(error) else { return .nothing }
             return .refused(words)
         }
+        guard still(client) else { return .nothing }
         busy.remove(link)
         imports[started.id] = started
         show("Importing \(started.name)")
@@ -361,13 +369,15 @@ final class PlaylistsModel {
     func loadImport() async {
         guard !demo, let client, importReads == 0 else { return }
         importReads += 1
-        defer { importReads -= 1 }
+        defer { importReads = max(0, importReads - 1) }
         do {
-            importJob = try await client.libraryImport()
+            let job = try await client.libraryImport()
+            guard still(client) else { return }
+            importJob = job
             importLoaded = true
             importFailure = nil
         } catch {
-            guard let words = failed(error) else { return }
+            guard still(client), let words = failed(error) else { return }
             // A failed reload keeps what is on screen; the next tick tries again.
             if !importLoaded { importFailure = words }
         }
@@ -397,12 +407,14 @@ final class PlaylistsModel {
         }
         do {
             let job = try await client.importLibrary(upload)
+            guard still(client) else { return }
             importNote = nil
             importSkipped = upload.skipped
             importJob = job
             importLoaded = true
             importFailure = nil
         } catch {
+            guard still(client) else { return }
             let words = failed(error)
             importNote = words.map { ImportNote(isError: true, text: $0) }
         }

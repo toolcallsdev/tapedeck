@@ -449,6 +449,16 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(try Export.read([d]).skipped, ["takeout-001.zip (a whole export zip: choose it on its own)"])
     }
 
+    func testTwoChosenFilesWithOneNameKeepTheFirstAndSaySo() throws {
+        let a = try scratch("samename-a"), b = try scratch("samename-b")
+        try write("{\"a\":1}", a.appendingPathComponent("Playlist1.json"))
+        try write("{\"b\":2}", b.appendingPathComponent("Playlist1.json"))
+        let upload = try Export.read([a.appendingPathComponent("Playlist1.json"), b.appendingPathComponent("Playlist1.json")])
+        XCTAssertEqual(upload.skipped, ["Playlist1.json (another chosen file has the same name)"])
+        guard case .files(let files, _, _) = upload else { return XCTFail("chosen files are sent as files") }
+        XCTAssertEqual(files["Playlist1.json"].map { $0.contains("\"a\"") }, true)
+    }
+
     func testALinkInsideAFolderIsNotFollowed() throws {
         let d = try scratch("link")
         let outside = try scratch("outside")

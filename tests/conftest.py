@@ -161,24 +161,12 @@ def deck_env(tmp_path, monkeypatch):
 
 
 def _wait_for_builds():
-    import time
-    for _ in range(500):
-        with service._feed_locks_guard:
-            locks = list(service._spare_locks.values())
-        if not any(lock.locked() for lock in locks):
-            return
-        time.sleep(0.01)
+    service.default_runtime().feeds.wait_for_builds(timeout=5.0)
 
 
 def _forget_feeds():
     """Feeds and the ones built ahead are process-wide; no test may pick up another test's."""
-    service._feeds.clear()
-    with service._spares_guard:
-        for timer in service._spare_timers.values():
-            timer.cancel()
-        service._spare_timers.clear()
-        service._spares.clear()
-        service._spare_again.clear()
+    service.default_runtime().feeds.reset()
 
 
 @pytest.fixture(autouse=True)

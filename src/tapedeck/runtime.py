@@ -1,0 +1,207 @@
+"""Runtime DI container owning per-instance feeds, streams, covers, and upstream clients.
+
+Pass an explicit `Runtime(...)` into `Deck(..., runtime=rt)` and `create_app(..., runtime=rt)`
+to run completely isolated instances side by side with zero process-global bleed.
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+from . import config
+from . import outside as outside_mod
+from .covers import CoverCache
+from .feeds import FeedCache
+from .streams import StreamManager
+from .ytm import YTM, Visitor
+
+logger = logging.getLogger("tapedeck")
+
+
+class Runtime:
+    """Dependency container for a Tapedeck server or Deck instance."""
+
+    def __init__(
+        self,
+        *,
+        feeds: FeedCache | None = None,
+        streams: StreamManager | None = None,
+        covers: CoverCache | None = None,
+        ytm: YTM | None = None,
+        outside: outside_mod.Sources | None = None,
+        visitor: Visitor | None = None,
+        io_pool: ThreadPoolExecutor | None = None,
+        ytm_factory: Callable[[float], YTM] | None = None,
+        outside_factory: Callable[[], outside_mod.Sources] | None = None,
+        visitor_factory: Callable[[], Visitor] | None = None,
+        ytm_override: Callable[[], YTM | None] | None = None,
+        outside_override: Callable[[], outside_mod.Sources | None] | None = None,
+        visitor_override: Callable[[], Visitor | None] | None = None,
+        ytm_setter: Callable[[YTM], None] | None = None,
+        outside_setter: Callable[[outside_mod.Sources], None] | None = None,
+        visitor_setter: Callable[[Visitor], None] | None = None,
+    ):
+        self.feeds = feeds if feeds is not None else FeedCache()
+        self.streams = streams if streams is not None else StreamManager()
+        self.covers = covers if covers is not None else CoverCache()
+
+        self._ytm = ytm
+        self._outside = outside
+        self._visitor = visitor
+        self._ytm_factory = ytm_factory
+        self._outside_factory = outside_factory
+        self._visitor_factory = visitor_factory
+        self._ytm_override = ytm_override
+        self._outside_override = outside_override
+        self._visitor_override = visitor_override
+        self._ytm_setter = ytm_setter
+        self._outside_setter = outside_setter
+        self._visitor_setter = visitor_setter
+
+        self._ytm_lock = threading.Lock()
+        self._visitor_lock = threading.Lock()
+        self._visitor_inflight: threading.Event | None = None
+        self._report_worker_lock = threading.Lock()
+        self._visitor_q: queue.Queue[str] = queue.Queue()
+        self._visitor_worker: threading.Thread | None = None
+
+        self._io_executor = io_pool
+        self._owns_io_executor = io_pool is None
+        self._io_executor_lock = threading.Lock()
+
+    def shared_ytm(self, gap: float = 0.25) -> YTM:
+        if self._ytm_override is not None:
+            over = self._ytm_override()
+            if over is not None:
+                return over
+            with self._ytm_lock:
+                over = self._ytm_override()
+                if over is not None:
+                    return over
+                created = self._ytm_factory(gap) if self._ytm_factory is not None else YTM(gap=gap)
+                if self._ytm_setter is not None:
+                    self._ytm_setter(created)
+                return created
+        if self._ytm is None:
+            with self._ytm_lock:
+                if self._ytm is None:
+                    self._ytm = self._ytm_factory(gap) if self._ytm_factory is not None else YTM(gap=gap)
+        return self._ytm
+
+    def shared_outside(self) -> outside_mod.Sources:
+        if self._outside_override is not None:
+            over = self._outside_override()
+            if over is not None:
+                return over
+            with self._ytm_lock:
+                over = self._outside_override()
+                if over is not None:
+                    return over
+                created = self._outside_factory() if self._outside_factory is not None else outside_mod.Sources()
+                if self._outside_setter is not None:
+                    self._outside_setter(created)
+                return created
+        if self._outside is None:
+            with self._ytm_lock:
+                if self._outside is None:
+                    self._outside = (
+                        self._outside_factory() if self._outside_factory is not None else outside_mod.Sources()
+                    )
+        return self._outside
+
+    def shared_visitor(self) -> Visitor:
+        while True:
+            with self._visitor_lock:
+                current = self._visitor_override() if self._visitor_override is not None else self._visitor
+                if current is not None:
+                    return current
+                wait_ev = self._visitor_inflight
+                if wait_ev is None:
+                    wait_ev = threading.Event()
+                    self._visitor_inflight = wait_ev
+                    break
+            wait_ev.wait(timeout=30)
+        try:
+            if self._visitor_factory is not None:
+                v = self._visitor_factory()
+            else:
+                pace = self.shared_ytm()._pace
+                v = Visitor(config.data_dir() / "visitor_id", pace)
+        except BaseException:
+            with self._visitor_lock:
+                if self._visitor_inflight is wait_ev:
+                    self._visitor_inflight = None
+            wait_ev.set()
+            raise
+        with self._visitor_lock:
+            if self._visitor_override is not None:
+                existing = self._visitor_override()
+                if existing is None:
+                    if self._visitor_setter is not None:
+                        self._visitor_setter(v)
+                    res = v
+                else:
+                    res = existing
+            else:
+                if self._visitor is None:
+                    self._visitor = v
+                res = self._visitor
+            if self._visitor_inflight is wait_ev:
+                self._visitor_inflight = None
+        wait_ev.set()
+        return res
+
+    def _report_loop(self) -> None:
+        while True:
+            vid = self._visitor_q.get()
+            try:
+                if not self.shared_visitor().report_play(vid):
+                    logger.info("YouTube Music gave no play report URL for %s", vid)
+            except Exception as e:
+                if not (isinstance(e, (requests.RequestException, OSError, KeyError, ValueError, TypeError))
+                        or type(e).__module__.startswith("ytmusicapi")):
+                    raise
+                # one line, no traceback: bot checks on a VPN exit fail many reports in a row
+                logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__, e)
+            finally:
+                self._visitor_q.task_done()
+
+    def report_play(self, video_id: str) -> None:
+        """Tell the anonymous visitor about a public play, off the request thread."""
+        with self._report_worker_lock:
+            if self._visitor_worker is None or not self._visitor_worker.is_alive():
+                self._visitor_worker = threading.Thread(
+                    target=self._report_loop, name="tapedeck-visitor", daemon=True
+                )
+                self._visitor_worker.start()
+        self._visitor_q.put(video_id)
+
+    def io_pool(self) -> ThreadPoolExecutor:
+        if self._io_executor is None:
+            with self._io_executor_lock:
+                if self._io_executor is None:
+                    self._io_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tapedeck-io")
+        return self._io_executor
+
+    def reset(self) -> None:
+        self.feeds.reset()
+        self.streams.reset()
+        self.covers.reset()
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        return self.feeds.wait_for_builds(timeout=timeout)
+
+    def close(self) -> None:
+        self.feeds.reset()
+        self.covers.close()
+        with self._io_executor_lock:
+            pool = self._io_executor if self._owns_io_executor else None
+            if self._owns_io_executor:
+                self._io_executor = None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)

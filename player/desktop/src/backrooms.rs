@@ -364,6 +364,11 @@ impl Default for Gate {
     }
 }
 
+/// The same music account: the same server and the same token. A token alone can match on two servers.
+fn same_account(a: &Client, b: &Client) -> bool {
+    a.url("", &[]) == b.url("", &[]) && a.token() == b.token()
+}
+
 fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
     let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
     Task::future(share_request(local.url("api/backrooms", &[]), token, connection)).discard()
@@ -485,7 +490,7 @@ impl Bridge {
                     c.paused = !c.paused;
                     profile.paused = c.paused;
                     self.share = Some((writer.local.clone(), c.clone()));
-                    if self.persist && !session::save_connection(app.client(), Some(c)) {
+                    if self.persist && !session::save_connection(&writer.local, Some(c)) {
                         return self.disconnect(app);
                     }
                 }
@@ -515,7 +520,7 @@ impl Bridge {
         if self.intent != app.playback_intent || (self.stream.is_some() && app.following.is_none()) {
             self.detach(app);
         }
-        if self.writer.as_ref().is_some_and(|w| w.local.token() != app.client().token()) {
+        if self.writer.as_ref().is_some_and(|w| !same_account(&w.local, app.client())) {
             return self.disconnect(app);
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
@@ -545,7 +550,7 @@ impl Bridge {
             return answer;
         }
         let answer = (self.gate.ask)(&host);
-        if keep && let Some(writer) = self.writer.as_mut().filter(|w| w.local.url("", &[]) == server.url("", &[])) {
+        if keep && let Some(writer) = self.writer.as_mut().filter(|w| same_account(&w.local, server)) {
             writer.connection.server_share = Some(answer);
             if self.persist {
                 session::save_connection(server, Some(&writer.connection));
@@ -802,28 +807,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_queued_link_stays_with_its_server_and_another_server_is_asked_once() {
-        let friend = Session { base: "https://friend.example".into(), token: "fixture".into() };
-        let store = crate::EnvSession(friend.clone());
-        let (mut app, _) = App::new(&friend.base, Box::new(store), Box::new(crate::NoAudio(String::new())));
-        let mut bridge = Bridge::new(&mut app, false);
-        bridge.gate = Gate {
+    fn asking_gate() -> Gate {
+        Gate {
             own_port: || 4540,
             owner_ok: |_| true,
             ask: |host| {
                 ASKED.with(|a| a.borrow_mut().push(host.into()));
                 false
             },
-        };
+        }
+    }
+
+    #[test]
+    fn another_server_with_the_same_token_is_another_account() {
+        let friend = Session { base: "https://friend.example".into(), token: "fixture".into() };
+        let store = crate::EnvSession(friend.clone());
+        let (mut app, _) = App::new(&friend.base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = asking_gate();
         bridge.attach(&mut app, fixture_link());
-        // Signing in to this computer's own server before the next sync must not send the link there instead.
+        // Signing in to another server before the next sync: the link was this account's, so it goes nowhere.
         let own = Session { base: "http://127.0.0.1:4540".into(), token: "fixture".into() };
         let _ = app.update(Message::LoginDone(Ok(own)));
         let _ = bridge.sync(&mut app, false, false);
+        assert!(bridge.writer.is_none() && bridge.share.is_none());
+        ASKED.with(|a| assert!(a.borrow().is_empty()));
+    }
+
+    #[test]
+    fn another_server_is_asked_once_and_the_answer_stays_with_it() {
+        let friend = Session { base: "https://friend.example".into(), token: "fixture".into() };
+        let store = crate::EnvSession(friend.clone());
+        let (mut app, _) = App::new(&friend.base, Box::new(store), Box::new(crate::NoAudio(String::new())));
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = asking_gate();
+        bridge.attach(&mut app, fixture_link());
+        let _ = bridge.sync(&mut app, false, false);
         ASKED.with(|a| assert_eq!(*a.borrow(), ["https://friend.example"]));
         assert_eq!(bridge.writer.as_ref().unwrap().connection.server_share, Some(false));
-        // The answer is kept: pausing queues the link again, and nobody asks twice.
+        // Pause and resume queue the link again with the kept answer: nobody asks twice.
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
         let _ = bridge.controls(&mut app, Message::PauseSharing);
         let (server, queued) = bridge.share.take().unwrap();
         assert_eq!(server.url("", &[]).as_str(), "https://friend.example/");

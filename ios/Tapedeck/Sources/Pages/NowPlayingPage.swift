@@ -288,6 +288,7 @@ struct NowPlayingPage: View {
                     .onDelete { rows in rows.sorted(by: >).forEach { q?.removeUpcoming($0) } }
                 }
                 .listStyle(.plain)
+                .contentMargins(.top, Th.s8, for: .scrollContent)
                 .scrollContentBackground(.hidden)
                 .scrollIndicators(.hidden)
                 .edgeFades()
@@ -443,7 +444,7 @@ private struct QueueChip: View {
             .frame(height: Th.npPillH)
             .frame(minHeight: Th.minTap)
             .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.14)) }
-            .overlay { Capsule().strokeBorder(on ? Th.accent : Color.white.opacity(0.22), lineWidth: on ? Th.lineW : 0.5) }
+            .overlay { Capsule().strokeBorder(on ? Th.accent : Color.white.opacity(0.3), lineWidth: Th.lineW) }
             .glass(Capsule(), interactive: true)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : Th.disabled)

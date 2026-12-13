@@ -1211,18 +1211,26 @@ impl App {
         th::HERO_BLOCK + self.playlist_notes().iter().map(|n| n.height()).sum::<f32>()
     }
 
-    /// Most the sidebar's Playlists section may take: half the column under the player, and never less than the
-    /// label line, one playlist and the pinned New playlist and Import rows.
+    /// Most the sidebar's Playlists section may take: what Up next's queued songs leave of the column under the
+    /// player, at least half of it, and never less than the label line, one playlist and the pinned New playlist
+    /// and Import rows.
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
-        (free / 2.0).max(th::SIDE_HEAD + 3.0 * th::SIDE_ROW + th::S8 + th::S12)
+        // Up next keeps its label line and a row for each queued song; the playlists may use the rest, and never
+        // less than half. With nothing queued, Up next is only its label, so the playlists get that room.
+        let start = self.queue.current_index().map_or(0, |i| i + 1);
+        let queued = self.queue.tracks().len().saturating_sub(start).min(th::COLUMN_UPNEXT_ROWS);
+        let upnext = th::S14 + th::KEYCAP_SIZE + th::S6 + queued as f32 * th::ROW;
+        (free / 2.0).max(free - upnext).max(th::SIDE_HEAD + 3.0 * th::SIDE_ROW + th::S8 + th::S12)
     }
 
     /// Most the scrolling list of playlists may take inside that box: what is left after the label line, the two
     /// pinned rows and the padding, and never less than one row. Without this cap the list (which shrinks to its
     /// content) took all the height and pushed New playlist and Import out of the box.
     pub(crate) fn column_scroll_max(&self) -> f32 {
-        (self.column_lists_max() - th::SIDE_HEAD - 2.0 * th::SIDE_ROW - th::S8 - th::S12).max(th::SIDE_ROW)
+        let room = self.column_lists_max() - th::SIDE_HEAD - 2.0 * th::SIDE_ROW - th::S8 - th::S12;
+        // Whole rows only: a playlist cut through its name looks broken (1440x900 showed one and a half).
+        ((room / th::SIDE_ROW).floor() * th::SIDE_ROW).max(th::SIDE_ROW)
     }
 
     /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
@@ -6831,6 +6839,19 @@ mod tests {
         app.route = Route::Login;
         let _ = app.update(cmd_r());
         assert!(!app.feed_refreshing, "⌘R on Login must never trigger an unauthenticated feed refresh");
+    }
+
+    #[test]
+    fn column_playlists_show_whole_rows_and_use_the_room_an_empty_queue_leaves() {
+        let (mut app, _) = test_app();
+        app.my_playlists = Load::Ready(vec![my_row("a", "Late night", "ready", 0), my_row("b", "Road trip", "ready", 0)]);
+        for h in [800.0, 900.0, 1000.0] {
+            let _ = app.update(Message::Resized(Size::new(1440.0, h)));
+            let s = app.column_scroll_max();
+            assert_eq!(s % th::SIDE_ROW, 0.0, "{h}px: {s} cuts a playlist row");
+            assert!(s >= 2.0 * th::SIDE_ROW, "{h}px: nothing queued, both playlists should show, got {s}");
+            assert!(app.column_upnext_fit() >= 1, "{h}px");
+        }
     }
 
     #[test]

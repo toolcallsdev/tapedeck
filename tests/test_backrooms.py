@@ -73,6 +73,20 @@ def test_only_the_owner_account_may_hand_this_server_a_backrooms_link(client, wi
     assert wire.calls == []
 
 
+def test_a_person_who_linked_before_the_owner_only_rule_keeps_a_working_link(client, wire):
+    """No stored link is removed by the rule: the person still sees it, their phone still reports, and Disconnect
+    still removes it. Only a new PUT is refused."""
+    from tapedeck.store import Store
+    person = {"Authorization": f"Bearer {Store().add_account('sara')}"}
+    backrooms.adopt("sara", LINK)
+    assert client.get("/api/backrooms", headers=person).json() == {"connected": True, "username": "alice", "paused": False}
+    assert client.post("/api/backrooms/now", headers=person, json={"now": SONG}).json() == {"shared": True}
+    assert client.put("/api/backrooms", headers=person, json={**LINK, "paused": True}).status_code == 403
+    assert backrooms.status("sara")["paused"] is False
+    assert client.delete("/api/backrooms", headers=person).json()["connected"] is False
+    assert [m for _, _, m, _ in wire.calls] == ["PUT"]
+
+
 def test_a_phone_song_reaches_backrooms_once_per_change(client, wire):
     assert now(client, SONG).json() == {"shared": False}  # no link yet: nothing to send
     assert wire.calls == []

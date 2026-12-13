@@ -97,9 +97,14 @@ pub fn load_connection(client: &tapedeck_core::Client) -> Option<Connection> {
     } else {
         backrooms_entry()?.get_password().ok()?
     };
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    from_record(&raw, &owner)
+}
+
+/// The saved link, only for the music account (`account`) that saved it.
+fn from_record(raw: &str, owner: &str) -> Option<Connection> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if value["owner"].as_str()? != owner { return None; }
-    let mut credentials = parse(&raw)?;
+    let mut credentials = parse(raw)?;
     credentials.base = tapedeck_core::backrooms::trusted_origin(&credentials.base)?;
     Some(Connection {
         credentials,
@@ -110,15 +115,19 @@ pub fn load_connection(client: &tapedeck_core::Client) -> Option<Connection> {
 }
 
 pub fn save_connection(client: &tapedeck_core::Client, connection: Option<&Connection>) -> bool {
-    let raw = match connection {
-        Some(c) => serde_json::json!({"owner":account(client), "username":c.username, "paused":c.paused,
-            "serverShare":c.server_share, "base":c.credentials.base, "token":c.credentials.token}).to_string(),
-        None => "{}".into(),
-    };
+    let raw = record(account(client), connection);
     if cfg!(target_os = "macos") {
         crate::support_file("backrooms").is_some_and(|path| write(&path, &raw).is_ok())
     } else {
         backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok())
+    }
+}
+
+fn record(owner: Option<String>, connection: Option<&Connection>) -> String {
+    match connection {
+        Some(c) => serde_json::json!({"owner":owner, "username":c.username, "paused":c.paused,
+            "serverShare":c.server_share, "base":c.credentials.base, "token":c.credentials.token}).to_string(),
+        None => "{}".into(),
     }
 }
 
@@ -156,6 +165,30 @@ mod tests {
         clear(&p).unwrap();
         assert_eq!(load(&p, || Some(s("old-keychain"))), None);
         assert!(!p.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn a_kept_answer_comes_back_only_for_the_account_that_saved_it() {
+        let client = |base: &str, token: &str| tapedeck_core::Client::new(base, Some(token.into())).unwrap();
+        let friend = account(&client("https://friend.example", "t1")).unwrap();
+        let link = Connection {
+            credentials: Session { base: "https://thebackrooms.app".into(), token: "br_app_fixture".into() },
+            username: "alice".into(),
+            paused: true,
+            server_share: Some(true),
+        };
+        let raw = record(Some(friend.clone()), Some(&link));
+        let back = from_record(&raw, &friend).unwrap();
+        assert_eq!((back.username.as_str(), back.paused, back.server_share), ("alice", true, Some(true)));
+        assert_eq!(back.credentials, link.credentials);
+        // Another server with the same token, or the same server with another token: nothing, not even the answer.
+        for other in [client("https://other.example", "t1"), client("https://friend.example", "t2")] {
+            assert!(from_record(&raw, &account(&other).unwrap()).is_none());
+        }
+        // A link saved before the question existed has no answer yet.
+        let old = r#"{"owner":"OWNER","username":"alice","paused":false,"base":"https://thebackrooms.app","token":"br_app_x"}"#;
+        assert_eq!(from_record(&old.replace("OWNER", &friend), &friend).unwrap().server_share, None);
+        assert!(from_record("{}", &friend).is_none());
     }
 
     #[test]

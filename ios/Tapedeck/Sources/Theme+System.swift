@@ -6,8 +6,8 @@ import SwiftUI
 /// the toast and `iconSearch` in `Theme+Library.swift`.
 extension Th {
     // Settings: sections (`.sect`), boxes of rows (`.set`), the switch (`.tog`) and the segmented control (`.seg`).
-    static let settingsRow: CGFloat = 56, settingsPadY: CGFloat = 9, settingsPadX: CGFloat = 16, settingsIconW: CGFloat = 20
-    static let sectLineGap: CGFloat = 4
+    // settingsRow, settingsPadY, settingsPadX and settingsIconW live in Theme.swift.
+    // sectLineGap lives in Theme.swift.
     static let toggleW: CGFloat = 36, toggleH: CGFloat = 22, toggleKnob: CGFloat = 18
     static let knobOn = Color(.sRGB, white: 1, opacity: 1)
     static let monoBody = TypeStyle(size: 13, line: 18, cut: .mono)
@@ -16,7 +16,7 @@ extension Th {
     static let hero = TypeStyle(size: 44, line: 46, cut: .semibold)
     static let buttonLgH: CGFloat = 40, pillPadLg: CGFloat = 18
     static let dot: CGFloat = 10, dotCurrentW: CGFloat = 28, dotGap: CGFloat = 8, dotsPadY: CGFloat = 20
-    static let navPill: CGFloat = 32, navPillPad: CGFloat = 13
+    static let navPill: CGFloat = 32   // navPillPad lives in Theme.swift.
     /// Opacity of Autoplay rows on the Queue page; the Mac's onboarding uses it for the close glyph of a pick's chip.
     static let autoplayRow = 0.6
     /// A control changing state (the switch), and the onboarding or its grid changing.

@@ -2,18 +2,22 @@ import SwiftUI
 import TapeDeckKit
 
 /// Typed sign-in, as the Mac app's login screen (`player/ui/src/view/login.rs`): the wordmark, then a card with the
-/// server address (checked with /api/health after typing stops), username, password, Sign in and the recovery hint.
+/// server address (checked with /api/health after typing stops; the answer is a chip inside the field), username,
+/// password, Sign in and the recovery hint. Fields and the button are 48 pt and type at 16 pt, for a phone.
 struct LoginView: View {
     @Environment(Session.self) private var session
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
     @State private var health = Health.idle
+    /// Under the password: a wrong password or too many tries, nothing else.
     @State private var error: String?
     @State private var busy = false
     @FocusState private var focus: Field?
 
     private enum Field { case address, username, password }
+    /// The lower edge of the Sign in button: what must stay above the keyboard.
+    private static let signInEdge = "sign-in-edge"
     /// What /api/health said about the typed address.
     private enum Health: Equatable { case idle, checking, ok(String), failed }
 
@@ -21,6 +25,7 @@ struct LoginView: View {
         ZStack {
             Th.window().ignoresSafeArea()
             GeometryReader { geo in
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: Th.brandGap) {
@@ -42,6 +47,11 @@ struct LoginView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollBounceBehavior(.basedOnSize)
+                // With the keyboard up the card is taller than the room above it. From the address down to Sign in
+                // fits, so the button's lower edge goes to the top of the keyboard and the fields sit above it.
+                .onChange(of: focus) { _, field in if field != nil { reveal(proxy) } }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in reveal(proxy) }
+                }
             }
         }
         .onAppear { if address.isEmpty { address = session.lastAddress } }
@@ -56,7 +66,7 @@ struct LoginView: View {
             box(.address) {
                 HStack(spacing: Th.s8) {
                     TextField("", text: $address, prompt: Text("http://192.168.1.20:4540").foregroundStyle(Th.text3))
-                        .font(Th.font(Th.monoField))
+                        .font(Th.font(Th.monoInput))
                         .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.next)
                         .focused($focus, equals: .address)
@@ -64,14 +74,17 @@ struct LoginView: View {
                         .onChange(of: address) { check() }
                         .accessibilityLabel("Server address")
                     switch health {
-                    case .ok(let version): Chip(icon: .check, label: version, ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha))
-                    case .checking: Chip(icon: nil, label: "Checking…", ink: Th.text2, fill: Th.fill2)
+                    case .ok(let version):
+                        Chip(icon: .check, label: version, ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha)).accessibilityIdentifier("login-health")
+                    case .checking:
+                        Chip(icon: nil, label: "Checking…", ink: Th.text2, fill: Th.fill2).accessibilityIdentifier("login-health")
                     case .idle, .failed: EmptyView()
                     }
                 }
             }
             if health == .failed {
                 Text("No tapedeck server at this address").style(Th.secondary, Th.danger).padding(.top, Th.s6)
+                    .accessibilityIdentifier("login-address-error")
             }
             if (try? Client(address: address))?.sendsPasswordInClear == true {
                 Text("This address isn't encrypted and isn't on your home network. Your password would cross the internet in plain text. Use https or your Tailscale address.")
@@ -81,22 +94,24 @@ struct LoginView: View {
             label("Username")
             box(.username) {
                 TextField("", text: $username, prompt: Text("owner").foregroundStyle(Th.text3))
-                    .font(Th.font(Th.body))
+                    .font(Th.font(Th.input))
                     .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.next)
                     .focused($focus, equals: .username)
                     .onSubmit { focus = .password }
+                    .onChange(of: username) { error = nil }
                     .accessibilityLabel("Username")
             }
 
             label("Password")
             box(.password) {
                 SecureField("", text: $password, prompt: Text("Password").foregroundStyle(Th.text3))
-                    .font(Th.font(Th.body))
+                    .font(Th.font(Th.input))
                     .textContentType(.password)
                     .submitLabel(.go)
                     .focused($focus, equals: .password)
                     .onSubmit(submit)
+                    .onChange(of: password) { error = nil }
                     .accessibilityLabel("Password")
             }
             if let error {
@@ -108,10 +123,15 @@ struct LoginView: View {
             }
             .buttonStyle(PrimaryButton())
             .disabled(busy || address.isEmpty || username.isEmpty || password.isEmpty)
+            .accessibilityIdentifier("login-submit")
             .padding(.top, Th.loginButtonGap)
+            .padding(.bottom, Th.s12)
+            .id(Self.signInEdge)
 
-            Text("Forgot the password? On the server, run \(Text("tapedeck account password owner").font(Th.font(Th.num)).foregroundStyle(Th.text2))")
-                .style(Th.secondarySm, Th.text3).padding(.top, Th.loginHintGap)
+            // The command has a line of its own, so it never breaks in the middle and is easy to read out or copy.
+            Text("Forgot the password? On the server, run").style(Th.secondarySm, Th.text3).padding(.top, Th.loginHintGap - Th.s12)
+            Text("tapedeck account password owner").style(Th.num, Th.text2).lineLimit(1).minimumScaleFactor(0.8)
+                .textSelection(.enabled).padding(.top, Th.s8)
         }
         .padding(EdgeInsets(top: Th.loginPad, leading: Th.loginPad, bottom: Th.loginPadBottom, trailing: Th.loginPad))
         .background(Th.panel, in: RoundedRectangle(cornerRadius: Th.rPanel))
@@ -128,7 +148,7 @@ struct LoginView: View {
         content()
             .foregroundStyle(Th.text)
             .padding(.horizontal, Th.s12)
-            .frame(minHeight: Th.minTap)
+            .frame(minHeight: Th.field390)
             .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
             .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(focus == field ? Th.text : Th.line2, lineWidth: Th.lineW))
             .contentShape(Rectangle())
@@ -155,11 +175,22 @@ struct LoginView: View {
         // Put the keyboard away, so the answer under the password is on screen.
         focus = nil
         Task {
-            do { try await session.signIn(address: address, username: username, password: password) }
-            catch let e as ClientError { error = e.errorDescription }
-            catch { self.error = error.localizedDescription }
+            do {
+                try await session.signIn(address: address, username: username, password: password)
+            } catch ClientError.unauthorized {
+                error = "Wrong username or password"
+            } catch ClientError.status(429) {
+                error = "Too many tries. Wait 10 minutes."
+            } catch {
+                // Anything else means the address didn't answer as a tapedeck server; the line under the address says so.
+                health = .failed
+            }
             busy = false
         }
+    }
+
+    private func reveal(_ proxy: ScrollViewProxy) {
+        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(Self.signInEdge, anchor: .bottom) }
     }
 }
 
@@ -182,15 +213,18 @@ struct Chip: View {
     }
 }
 
-/// The white full-width button (Sign in): `text` fill, radius 10, moves toward `base` while pressed.
+/// The white full-width button (Sign in): `text` fill with an `inverse` label, radius 10, moves toward `base` while
+/// pressed. Disabled, it is the same button at 40%: the label stays dark on the fill and is not dimmed a second time.
 struct PrimaryButton: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(maxWidth: .infinity, minHeight: Th.minTap)
+            .environment(\.isEnabled, true)
+            .frame(maxWidth: .infinity, minHeight: Th.field390)
             .background(Th.text, in: RoundedRectangle(cornerRadius: Th.rField))
             .overlay(Th.base.opacity(configuration.isPressed ? Th.pressedMix : 0), in: RoundedRectangle(cornerRadius: Th.rField))
+            .compositingGroup()
             .opacity(enabled ? 1 : Th.disabled)
     }
 }

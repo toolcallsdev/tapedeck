@@ -62,6 +62,9 @@ targets:
       path: Tapedeck/Info.plist
       properties:
         CFBundleDisplayName: Tapedeck
+        # The version shown in Settings, from MARKETING_VERSION and CURRENT_PROJECT_VERSION below.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIColorName: ""
         UIApplicationSupportsIndirectInputEvents: true

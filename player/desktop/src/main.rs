@@ -979,10 +979,7 @@ const APP_MUTEX: &str = "TapedeckPlayer";
 
 #[cfg(windows)]
 fn hold_app_mutex() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateMutexW(attributes: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut std::ffi::c_void;
-    }
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     let name: Vec<u16> = APP_MUTEX.encode_utf16().chain([0]).collect();
     // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; null attributes mean the defaults.
     // The handle is kept open (never closed) for the life of the process on purpose.

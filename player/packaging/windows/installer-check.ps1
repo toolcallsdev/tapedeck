@@ -114,13 +114,23 @@ Stop-Process -Id $running.Id -Force -ErrorAction SilentlyContinue
 $null = $running.WaitForExit(15000)
 Clear-Support
 
-# 5. The server set up again for the uninstaller to remove.
+# 5. The server set up again, then the installer run again over the existing install while it serves.
 cargo test --release -p tapedeck-desktop real_service_left_running -- --ignored --nocapture
 if ($LASTEXITCODE -ne 0) { throw "real_service_left_running (again) failed ($LASTEXITCODE)" }
+$p = Start-Process -FilePath $SetupExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Out 'setup-again.log')" -Wait -PassThru
+Check ($p.ExitCode -eq 0) "second install exited with $($p.ExitCode)"
+Check (Test-Path $exe) 'app still installed after the second install'
+Check ($null -ne (Get-ScheduledTask -TaskName 'Tapedeck Server' -ErrorAction SilentlyContinue)) 'server task kept by the second install'
+$port = (Get-Content (Join-Path $support 'port')).Trim()
+$health = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/api/health" -TimeoutSec 10
+Check ($health.StatusCode -eq 200) "server still answers on port $port after the second install"
+
 $tokens = Join-Path $env:USERPROFILE '.config\tapedeck\env'
 $music = Join-Path $env:USERPROFILE 'Music\Tapedeck'
+$library = Join-Path $env:USERPROFILE '.local\share\tapedeck'
 Check (Test-Path $tokens) "sign-in tokens at $tokens before uninstalling"
 Check (Test-Path $music) "music folder at $music before uninstalling"
+Check (Test-Path $library) "library database folder at $library before uninstalling"
 
 # 6. Silent uninstall. The uninstaller hands over to a copy of itself; wait for the app folder to go.
 $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Out 'uninstall.log')" -Wait -PassThru
@@ -136,3 +146,4 @@ Check ($null -eq (Get-ScheduledTask -TaskName 'Tapedeck Server' -ErrorAction Sil
 Check (-not (Test-Path (Join-Path $support 'runtime'))) 'server runtime removed'
 Check (Test-Path $tokens) 'sign-in tokens kept'
 Check (Test-Path $music) 'music folder kept'
+Check (Test-Path $library) 'library database folder kept'

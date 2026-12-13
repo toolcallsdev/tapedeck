@@ -1637,9 +1637,9 @@ mod win {
 
     /// The rows after the count, at most as many as fit in `buf`.
     fn rows<T: Copy>(buf: &[u32]) -> Vec<T> {
-        let fit = (buf.len().saturating_sub(1) * 4) / std::mem::size_of::<T>();
-        let n = (buf.first().copied().unwrap_or(0) as usize).min(fit);
-        let first = buf[1..].as_ptr().cast::<T>();
+        let Some((&count, rest)) = buf.split_first() else { return Vec::new() };
+        let n = (count as usize).min(rest.len() * 4 / std::mem::size_of::<T>());
+        let first = rest.as_ptr().cast::<T>();
         // SAFETY: `n` rows of `T` fit after the count; read_unaligned needs no alignment.
         (0..n).map(|i| unsafe { first.add(i).read_unaligned() }).collect()
     }
@@ -3048,6 +3048,7 @@ mod tests {
         assert!(x.contains(&format!("<Command>{}</Command>", rt.join("pythonw.exe").display())));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && x.contains("<RestartOnFailure>"));
         assert!(x.contains("server.log&quot; 4540</Arguments>"), "{x}");
+        assert!(x.contains("<Arguments>-I -X utf8 -c "), "the server reads and writes text as UTF-8: {x}");
         assert!(x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
         assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
         let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");

@@ -816,6 +816,10 @@ impl AudioBackend for NativePlayer {
         }
         let _prod = self.producer.lock().unwrap();
         self.shared.track_gen.fetch_add(1, Ordering::AcqRel);
+        // Nothing plays after a stop, so nothing is ending: like `load`, clear "decoder at the end" and
+        // "finished", or the next callback (empty ring, eof still set) would report the stopped player finished.
+        self.shared.eof.store(false, Ordering::Relaxed);
+        self.shared.finished.store(false, Ordering::Relaxed);
         request_flush(&self.shared, 0.0);
     }
     fn seek(&mut self, seconds: f64) {
@@ -951,6 +955,13 @@ mod tests {
         assert!(p.is_draining());
         p.load("http://127.0.0.1:9/next");
         assert!(!p.is_draining());
+        // A stop at the end of a song: neither draining nor finished afterwards.
+        p.shared.eof.store(true, Ordering::Release);
+        p.shared.finished.store(true, Ordering::Release);
+        assert!(p.is_draining());
+        p.stop();
+        assert!(!p.is_draining());
+        assert!(!p.is_finished());
     }
 
     #[test]

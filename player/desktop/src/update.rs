@@ -1045,7 +1045,12 @@ pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
 
 fn last_check(cache: &Path) -> Option<SystemTime> {
     let secs: u64 = fs::read_to_string(cache.join("last-check")).ok()?.trim().parse().ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(secs))
+    unix_secs(secs)
+}
+
+/// A time saved as unix seconds; `None` for a value too large to be a time (a damaged file must not crash launch).
+fn unix_secs(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn save_last_check(cache: &Path) {
@@ -1073,7 +1078,7 @@ fn load_choices(cache: &Path) -> Choices {
     let remind_after = fs::read_to_string(cache.join("remind-after"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+        .and_then(unix_secs);
     Choices { skipped, remind_after }
 }
 
@@ -1084,13 +1089,15 @@ fn save_choice(cache: &Path, name: &str, value: String) {
 }
 
 /// Show the update window for `m` now? A check from the menu always shows it. An automatic check doesn't for a
-/// skipped release, or until "Remind Me Later" runs out.
+/// skipped release, or until "Remind Me Later" runs out. A remind time more than `REMIND_AFTER` ahead means the
+/// clock went back since it was saved: it counts as run out, so the window isn't held back for days.
 pub fn prompt_now(m: &Manifest, manual: bool, c: &Choices, now: SystemTime) -> bool {
     if manual {
         return true;
     }
     let skipped = c.skipped.as_ref().is_some_and(|(v, b)| (v.as_str(), b.as_str()) == (m.version.as_str(), m.build.as_str()));
-    !skipped && c.remind_after.is_none_or(|t| now >= t)
+    let waiting = c.remind_after.is_some_and(|t| t > now && t.duration_since(now).is_ok_and(|ahead| ahead <= REMIND_AFTER));
+    !skipped && !waiting
 }
 
 /// "34 of 160 MB" (decimal megabytes, as Finder counts).
@@ -2460,6 +2467,24 @@ mod tests {
         let both = format!("{{{base},\"notes\":\"top\",\"platforms\":{{\"windows-x86_64\":{{{plat}}},\"linux-x86_64\":{{{plat},\"notes\":\"linux\"}}}}}}");
         assert_eq!(parse_manifest_for(&both, Some("windows-x86_64"), false).unwrap().notes.as_deref(), Some("top"));
         assert_eq!(parse_manifest_for(&both, Some("linux-x86_64"), false).unwrap().notes.as_deref(), Some("linux"));
+    }
+
+    /// A damaged cache file (a number too large to be a time) reads as no value instead of crashing the launch, and
+    /// a remind time far in the future (the clock went back) doesn't hold the window back.
+    #[test]
+    fn damaged_times_and_a_clock_that_went_back_are_harmless() {
+        let d = tmp("damaged");
+        let huge = format!("{}\n", u64::MAX);
+        fs::write(d.join("last-check"), &huge).unwrap();
+        fs::write(d.join("remind-after"), &huge).unwrap();
+        assert_eq!(last_check(&d), None);
+        assert_eq!(load_choices(&d).remind_after, None);
+        assert!(due(last_check(&d), SystemTime::now(), LAUNCH_GAP), "an unreadable last check means check now");
+        let (m, now) = (fixture_manifest(), SystemTime::now());
+        let far = Choices { remind_after: Some(now + REMIND_AFTER * 30), ..Default::default() };
+        assert!(prompt_now(&m, false, &far, now), "a month ahead: the clock went back, the reminder has run out");
+        let day = Choices { remind_after: Some(now + REMIND_AFTER), ..Default::default() };
+        assert!(!prompt_now(&m, false, &day, now), "exactly a day ahead is a real Remind Me Later");
     }
 
     #[test]

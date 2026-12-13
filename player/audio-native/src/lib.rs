@@ -372,6 +372,9 @@ impl CallbackState {
         if s.flush.load(Ordering::Acquire) {
             cons.clear();
             s.played.store(0, Ordering::Relaxed);
+            // A callback that ran across `load`/`stop` may have marked the old track finished after they cleared
+            // it: the flush starts something new, so nothing is finished now (else the app skips the new song).
+            s.finished.store(false, Ordering::Relaxed);
             // Set buffering atomically after clearing the old ring so an earlier callback can never
             // prematurely clear `buffering` against the previous track's buffered audio.
             let rate = s.out_rate.load(Ordering::Relaxed);
@@ -434,8 +437,13 @@ impl CallbackState {
             }
         }
         s.played.fetch_add(played, Ordering::Relaxed);
-        if s.eof.load(Ordering::Acquire) && cons.is_empty() {
+        if !s.flush.load(Ordering::Acquire) && s.eof.load(Ordering::Acquire) && cons.is_empty() {
             s.finished.store(true, Ordering::Relaxed);
+            // `load`/`stop` clear eof, then request the flush: if either landed after the check above, this
+            // "finished" belongs to the old track. Take it back now rather than at the next callback.
+            if s.flush.load(Ordering::Acquire) || !s.eof.load(Ordering::Acquire) {
+                s.finished.store(false, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -552,12 +560,18 @@ fn decode_track(
     source: HttpSource,
 ) {
     let stale = || cancel.load(Ordering::Relaxed) || shared.track_gen.load(Ordering::Acquire) != generation;
-    let fail = |msg: String| {
+    // Under the producer lock, like `push_for_gen`: `load`/`stop` bump the generation and clear eof under it,
+    // so a decoder that is replaced can't set eof (or an error) again after they cleared it.
+    let mark_end = |msg: Option<String>| {
+        let _prod = producer.lock().unwrap();
         if !stale() {
-            *shared.error.lock().unwrap() = Some(msg);
+            if let Some(msg) = msg {
+                *shared.error.lock().unwrap() = Some(msg);
+            }
             shared.eof.store(true, Ordering::Release);
         }
     };
+    let fail = |msg: String| mark_end(Some(msg));
     // `load` asked for the flush; nothing of this track is pushed until the callback did it.
     wait_flushed(&shared, &cancel);
     if stale() {
@@ -628,9 +642,7 @@ fn decode_track(
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if !stale() {
-                    shared.eof.store(true, Ordering::Release);
-                }
+                mark_end(None);
                 // Stay alive so a seek after the end still works.
                 while !stale()
                     && seek.lock().unwrap().is_none()
@@ -818,6 +830,7 @@ impl AudioBackend for NativePlayer {
         self.shared.track_gen.fetch_add(1, Ordering::AcqRel);
         // Nothing plays after a stop, so nothing is ending: like `load`, clear "decoder at the end" and
         // "finished", or the next callback (empty ring, eof still set) would report the stopped player finished.
+        *self.shared.error.lock().unwrap() = None;
         self.shared.eof.store(false, Ordering::Relaxed);
         self.shared.finished.store(false, Ordering::Relaxed);
         request_flush(&self.shared, 0.0);
@@ -1068,6 +1081,23 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-5, "packet boundary discontinuity: max_diff={max_diff}");
+    }
+
+    /// A callback that ran across `load`/`stop` left "finished" set after they cleared it: the flush that follows
+    /// must clear it, or the app reads the new song as finished and skips it.
+    #[test]
+    fn flush_clears_a_finished_left_by_a_callback_racing_load() {
+        let rb = HeapRb::<f32>::new(2048);
+        let (_prod, mut cons) = rb.split();
+        let s = Shared::new(48_000);
+        s.playing.store(true, Ordering::Relaxed);
+        let mut cb = CallbackState::new();
+        let mut out = vec![0.0f32; 128];
+        // The racing callback's store landed after `load` cleared the flags and asked for the flush.
+        s.finished.store(true, Ordering::Relaxed);
+        s.flush.store(true, Ordering::Release);
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(!s.finished.load(Ordering::Relaxed), "the flush must clear a stale finished");
     }
 
     #[test]

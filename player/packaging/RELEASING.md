@@ -97,5 +97,6 @@ shortcut, a "Launch Tapedeck" box at the end, and an entry in Apps & Features. U
 `tapedeck-player.exe --remove-server --quiet` (the Scheduled Task and `%LOCALAPPDATA%\Tapedeck` go to the Recycle Bin)
 and keeps the music folder, the library database and the sign-in tokens. The folder layout is the zip's, so the app
 updates itself there the same way. The installer is not code-signed (there is no certificate), so Windows
-SmartScreen shows "Windows protected your PC" once; More info, then Run anyway. The `desktop` workflow builds it,
+SmartScreen shows "Windows protected your PC" for each downloaded copy; More info, then Run anyway. On Windows 11
+with Smart App Control turned on, Windows blocks it with no Run anyway. The `desktop` workflow builds it,
 installs it silently, launches it, uninstalls it and checks what is left (`packaging/windows/installer-check.ps1`).

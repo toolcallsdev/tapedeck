@@ -207,12 +207,13 @@ fn clean_notes(raw: &str) -> Option<String> {
         .chars()
         .map(|c| if c == '\t' { ' ' } else { c })
         .filter(|&c| c == '\n' || !c.is_control())
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_owned();
     if let Some((cut, _)) = out.char_indices().nth(MAX_NOTES) {
         out.truncate(cut);
         out.push('…');
     }
-    let out = out.trim().to_owned();
     (!out.is_empty()).then_some(out)
 }
 
@@ -2490,6 +2491,10 @@ mod tests {
         let n = m.notes.unwrap();
         assert_eq!(n.chars().count(), MAX_NOTES + 1);
         assert!(n.ends_with('…'));
+        // Blank lines around the notes don't count towards the limit.
+        let exact = "a".repeat(MAX_NOTES);
+        let m = parse_manifest_for(&format!("{{{base},\"notes\":\"\\n\\n   {exact}  \\n\"}}"), Some("macos"), false).unwrap();
+        assert_eq!(m.notes.as_deref(), Some(exact.as_str()), "trimmed first, so nothing is cut");
         let plat = r#""build":"2","url":"https://github.com/toolcallsdev/tapedeck/releases/download/v0.2.0/T.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":5,"signature":"s""#;
         let both = format!("{{{base},\"notes\":\"top\",\"platforms\":{{\"windows-x86_64\":{{{plat}}},\"linux-x86_64\":{{{plat},\"notes\":\"linux\"}}}}}}");
         assert_eq!(parse_manifest_for(&both, Some("windows-x86_64"), false).unwrap().notes.as_deref(), Some("top"));

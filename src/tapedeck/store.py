@@ -809,6 +809,12 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (f"backrooms:{self.account}", json.dumps(link)))
         self.db.commit()
 
+    def drop_backrooms_except(self, keep: str) -> int:
+        """Remove every account's Backrooms link but `keep`'s. How many went."""
+        cur = self.db.execute("DELETE FROM settings WHERE key LIKE 'backrooms:%' AND key != ?", (f"backrooms:{keep}",))
+        self.db.commit()
+        return cur.rowcount
+
     # ---- agent permissions -------------------------------------------------------------------
     def permissions(self) -> dict:
         import json

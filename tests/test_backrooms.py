@@ -73,18 +73,30 @@ def test_only_the_owner_account_may_hand_this_server_a_backrooms_link(client, wi
     assert wire.calls == []
 
 
-def test_a_person_who_linked_before_the_owner_only_rule_keeps_a_working_link(client, wire):
-    """No stored link is removed by the rule: the person still sees it, their phone still reports, and Disconnect
-    still removes it. Only a new PUT is refused."""
+def test_people_s_links_stored_before_the_owner_only_rule_are_removed_at_start(wire, caplog):
+    """Owner decision on PR #48: the server's owner could read them. The owner's own link stays; starting again is
+    harmless; the log line counts them and never shows a token."""
+    from tapedeck.store import OWNER as OWNER_ACCOUNT
     from tapedeck.store import Store
     person = {"Authorization": f"Bearer {Store().add_account('sara')}"}
-    backrooms.adopt("sara", LINK)
-    assert client.get("/api/backrooms", headers=person).json() == {"connected": True, "username": "alice", "paused": False}
-    assert client.post("/api/backrooms/now", headers=person, json={"now": SONG}).json() == {"shared": True}
-    assert client.put("/api/backrooms", headers=person, json={**LINK, "paused": True}).status_code == 403
-    assert backrooms.status("sara")["paused"] is False
-    assert client.delete("/api/backrooms", headers=person).json()["connected"] is False
-    assert [m for _, _, m, _ in wire.calls] == ["PUT"]
+    Store().add_account("ipad")
+    for account in ("sara", "ipad", OWNER_ACCOUNT):
+        backrooms.adopt(account, LINK)
+    app = create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)
+    with caplog.at_level("INFO", logger="tapedeck"), TestClient(app, client=("192.168.1.20", 50000)) as c:
+        assert [backrooms.status(a)["connected"] for a in ("sara", "ipad", OWNER_ACCOUNT)] == [False, False, True]
+        assert c.get("/api/backrooms", headers=person).json()["connected"] is False
+        assert c.put("/api/backrooms", headers=person, json=LINK).status_code == 403
+        assert c.delete("/api/backrooms", headers=person).status_code == 200
+    lines = [r.getMessage() for r in caplog.records if "Backrooms link" in r.getMessage()]
+    assert len(lines) == 1 and "Removed 2 " in lines[0] and TOKEN not in caplog.text
+    caplog.clear()
+    again = create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)
+    with caplog.at_level("INFO", logger="tapedeck"), TestClient(again, client=("192.168.1.20", 50000)):
+        assert backrooms.status(OWNER_ACCOUNT)["connected"] is True
+    assert "Backrooms link" not in caplog.text
+    assert backrooms.drop_person_links() == 0
+    assert wire.calls == []
 
 
 def test_a_phone_song_reaches_backrooms_once_per_change(client, wire):

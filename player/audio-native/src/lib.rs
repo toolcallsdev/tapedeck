@@ -14,6 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use source::HttpSource;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,7 +70,10 @@ struct Shared {
     /// The open speaker's sample rate; changes only when the speaker does.
     out_rate: AtomicU32,
     /// The speaker's rate changed: the decoder re-seeks to where it is, with a new resampler.
-    rate_changed: AtomicBool,
+    /// Bumped on every speaker switch to another sample rate. Each decoder keeps the count it last resampled for
+    /// and re-syncs when it differs; nothing resets it, so a cancelled decoder still finishing a pass can't take
+    /// a switch away from the current one (a shared "changed" flag that decoders swapped back to false could).
+    rate_epoch: AtomicU64,
     playing: AtomicBool,
     volume: AtomicU32,
     /// Decoder asks the callback to drop everything buffered (seek / new track).
@@ -87,15 +91,54 @@ struct Shared {
     base: AtomicU64,
     duration: AtomicU64, // f64 bits; NaN = unknown
     eof: AtomicBool,
-    finished: AtomicBool,
+    /// "The song is over" is the end epoch the callback saw the end in (`NOT_FINISHED` before that). Every
+    /// load, stop, seek and rate switch opens a new epoch (`cancel_end`), so an end recorded under an older one
+    /// never counts. One shared flag that other threads cleared after the fact raced the callback (a new song
+    /// could read as finished and be skipped).
+    end_epoch: AtomicU64,
+    finished_at: AtomicU64,
+    /// Held by the decoder's end mark and by a speaker rate switch, so the switch either clears an end marked
+    /// before it or the decoder sees the new `rate_epoch` and decodes the ending again at the new rate. (A seek
+    /// serializes with the end mark through the producer lock.) Lock order: producer, end_lock, seek, error.
+    end_lock: Mutex<()>,
+    /// The current song's decoder failed (set with its error by `fail`). Kept apart from `error`, which also
+    /// carries "no audio output device" from the output thread: that is not a failed song.
+    track_failed: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
+const NOT_FINISHED: u64 = u64::MAX;
+
 impl Shared {
+    /// Not at the end any more: clear eof, then open a new end epoch. The bump is a release and the callback
+    /// reads the epoch (acquire) before eof, so a callback that sees the new epoch also sees eof cleared.
+    fn cancel_end(&self) {
+        self.eof.store(false, Ordering::Relaxed);
+        self.end_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `cancel_end`, except after a failed song: it stays finished with its error (the app keeps a never-started
+    /// failed song current with Retry, and moves on from one that broke later), and no decoder is left to
+    /// finish it again, so clearing it would leave playback stuck silent.
+    fn cancel_end_unless_failed(&self) {
+        if !self.track_failed.load(Ordering::Acquire) {
+            self.cancel_end();
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.finished_at.load(Ordering::Acquire) == self.end_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_finished(&self) {
+        self.finished_at.store(self.end_epoch.load(Ordering::Acquire), Ordering::Release);
+    }
+
     fn new(out_rate: u32) -> Self {
         Self {
             out_rate: AtomicU32::new(out_rate),
-            rate_changed: AtomicBool::new(false),
+            rate_epoch: AtomicU64::new(0),
             playing: AtomicBool::new(false),
             volume: f32_atomic(1.0),
             flush: AtomicBool::new(false),
@@ -106,7 +149,10 @@ impl Shared {
             base: AtomicU64::new(0f64.to_bits()),
             duration: AtomicU64::new(f64::NAN.to_bits()),
             eof: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
+            end_epoch: AtomicU64::new(0),
+            finished_at: AtomicU64::new(NOT_FINISHED),
+            end_lock: Mutex::new(()),
+            track_failed: AtomicBool::new(false),
             error: Mutex::new(None),
         }
     }
@@ -159,7 +205,7 @@ impl NativePlayer {
         let consumer = Arc::new(Mutex::new(consumer));
         // Start with macOS's typical 48 kHz native rate so the UI thread never blocks on CoreAudio
         // startup; when the output thread opens the real speaker, any rate difference triggers a
-        // clean resampler swap via `rate_changed`.
+        // clean resampler swap via `rate_epoch`.
         let shared = Arc::new(Shared::new(48_000));
         let speakers = Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) });
         let sp = speakers.clone();
@@ -282,15 +328,16 @@ fn switch_to(
         // track's timestamp; start it cleanly at 0.0 instead.
         let target_pos = if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { 0.0 };
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
-        // over yet, and the re-seek decodes the ending again.
-        shared.eof.store(false, Ordering::Relaxed);
-        shared.finished.store(false, Ordering::Relaxed);
+        // over yet, and the re-seek decodes the ending again. Under end_lock until `rate_epoch` is bumped, so
+        // the decoder can't mark the end in between (see `Shared::end_lock`).
+        let _end = shared.end_lock.lock().unwrap();
+        shared.cancel_end_unless_failed();
         shared.out_rate.store(rate, Ordering::Relaxed);
         // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
         // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
         cons.lock().unwrap().clear();
         request_flush(shared, target_pos);
-        shared.rate_changed.store(true, Ordering::Release);
+        shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
@@ -434,8 +481,11 @@ impl CallbackState {
             }
         }
         s.played.fetch_add(played, Ordering::Relaxed);
+        // The epoch first, then eof (see `Shared::cancel_end`): an end seen here is recorded under the epoch it
+        // belongs to, even if a load or seek lands in between.
+        let epoch = s.end_epoch.load(Ordering::Acquire);
         if s.eof.load(Ordering::Acquire) && cons.is_empty() {
-            s.finished.store(true, Ordering::Relaxed);
+            s.finished_at.store(epoch, Ordering::Release);
         }
     }
 }
@@ -552,12 +602,32 @@ fn decode_track(
     source: HttpSource,
 ) {
     let stale = || cancel.load(Ordering::Relaxed) || shared.track_gen.load(Ordering::Acquire) != generation;
-    let fail = |msg: String| {
-        if !stale() {
-            *shared.error.lock().unwrap() = Some(msg);
-            shared.eof.store(true, Ordering::Release);
+    // The speaker rate this decoder resamples for, as a `rate_epoch` count. Read before `out_rate` (below): a
+    // switch after this read shows up as a new count and re-syncs.
+    let seen_rate = Cell::new(shared.rate_epoch.load(Ordering::Acquire));
+    let rate_moved = || shared.rate_epoch.load(Ordering::Acquire) != seen_rate.get();
+    // Under the producer lock, like `push_for_gen`: `load`/`stop` bump the generation and clear eof under it,
+    // so a decoder that is replaced can't set eof (or an error) again after they cleared it.
+    // The end of the stream is not the end when a seek came in after this pass's seek check: `seek` asks for it
+    // under the same lock, so either this sees it (and the loop goes to it) or the seek clears this eof after.
+    // The same for a speaker rate switch (`rate_epoch`, bumped under end_lock): the loop re-decodes the ending.
+    let mark_end = |msg: Option<String>| {
+        let _prod = producer.lock().unwrap();
+        let _end = shared.end_lock.lock().unwrap();
+        if stale() {
+            return;
         }
+        match msg {
+            Some(msg) => {
+                *shared.error.lock().unwrap() = Some(msg);
+                shared.track_failed.store(true, Ordering::Release);
+            }
+            None if seek.lock().unwrap().is_some() || rate_moved() => return,
+            None => {}
+        }
+        shared.eof.store(true, Ordering::Release);
     };
+    let fail = |msg: String| mark_end(Some(msg));
     // `load` asked for the flush; nothing of this track is pushed until the callback did it.
     wait_flushed(&shared, &cancel);
     if stale() {
@@ -595,7 +665,9 @@ fn decode_track(
         }
         // A new speaker with another sample rate: what is buffered was made for the old one. Start again from
         // where the music is, resampled for the new speaker.
-        if shared.rate_changed.swap(false, Ordering::AcqRel) {
+        let rate_now = shared.rate_epoch.load(Ordering::Acquire);
+        if rate_now != seen_rate.get() {
+            seen_rate.set(rate_now);
             ratio = in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64;
             resampler = Cubic::new(ratio);
             let mut pending = seek.lock().unwrap();
@@ -603,7 +675,10 @@ fn decode_track(
                 *pending = Some(shared.position());
             }
         }
-        if let Some(to) = seek.lock().unwrap().take() {
+        // Taken out first: in an `if let` scrutinee the guard would stay held across `format.seek` (which can
+        // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
+        let pending = seek.lock().unwrap().take();
+        if let Some(to) = pending {
             let to = to.max(0.0);
             let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
             let landed = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
@@ -621,20 +696,17 @@ fn decode_track(
             }
             decoder.reset();
             resampler.reset();
-            shared.eof.store(false, Ordering::Relaxed);
-            shared.finished.store(false, Ordering::Relaxed);
+            shared.cancel_end();
             flush_and_wait(&shared, landed.unwrap_or(to), &cancel);
         }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if !stale() {
-                    shared.eof.store(true, Ordering::Release);
-                }
+                mark_end(None);
                 // Stay alive so a seek after the end still works.
                 while !stale()
                     && seek.lock().unwrap().is_none()
-                    && !shared.rate_changed.load(Ordering::Acquire)
+                    && !rate_moved()
                 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -673,7 +745,7 @@ fn decode_track(
         let mut off = 0;
         while off < samples.len() {
             // A seek or a new speaker rate: the rest of this packet is not wanted any more.
-            if stale() || seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) {
+            if stale() || seek.lock().unwrap().is_some() || rate_moved() {
                 break;
             }
             let Some(pushed) = push_for_gen(&shared, &producer, generation, &samples[off..]) else {
@@ -765,8 +837,8 @@ impl AudioBackend for NativePlayer {
             let _prod = self.producer.lock().unwrap();
             let g = s.track_gen.fetch_add(1, Ordering::AcqRel) + 1;
             *s.error.lock().unwrap() = None;
-            s.eof.store(false, Ordering::Relaxed);
-            s.finished.store(false, Ordering::Relaxed);
+            s.track_failed.store(false, Ordering::Release);
+            s.cancel_end();
             store_f64(&s.duration, f64::NAN);
             request_flush(s, 0.0);
             g
@@ -816,18 +888,20 @@ impl AudioBackend for NativePlayer {
         }
         let _prod = self.producer.lock().unwrap();
         self.shared.track_gen.fetch_add(1, Ordering::AcqRel);
+        // Nothing plays after a stop, so nothing is ending or failed: like `load`.
+        *self.shared.error.lock().unwrap() = None;
+        self.shared.track_failed.store(false, Ordering::Release);
+        self.shared.cancel_end();
         request_flush(&self.shared, 0.0);
     }
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
+            // Under the producer lock, against the decoder's "no seek pending, so this is the end" (`mark_end`).
+            let _prod = self.producer.lock().unwrap();
             *t.seek.lock().unwrap() = Some(seconds);
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
-            // song) in the moment before the decoder gets to the seek. Not after a failed load, though: no
-            // decoder is left to finish it again, so playback would stick silent.
-            if self.shared.error.lock().unwrap().is_none() {
-                self.shared.finished.store(false, Ordering::Relaxed);
-                self.shared.eof.store(false, Ordering::Relaxed);
-            }
+            // song) in the moment before the decoder gets to the seek.
+            self.shared.cancel_end_unless_failed();
         }
     }
     fn set_volume(&mut self, volume: f32) {
@@ -843,8 +917,11 @@ impl AudioBackend for NativePlayer {
     fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
     }
+    fn is_draining(&self) -> bool {
+        self.shared.eof.load(Ordering::Acquire)
+    }
     fn is_finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Relaxed)
+        self.shared.finished()
     }
     fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
@@ -916,13 +993,47 @@ mod tests {
         // so a seek must not clear it. (The decoder here is
         // still retrying the dead address for many seconds, so it doesn't touch these meanwhile.)
         *p.shared.error.lock().unwrap() = Some("can't read the stream".into());
-        p.shared.finished.store(true, Ordering::Relaxed);
+        p.shared.track_failed.store(true, Ordering::Release);
+        p.shared.set_finished();
         p.seek(30.0);
         assert!(p.is_finished(), "a seek after a failed load would leave playback stuck");
         // A song that plays: a seek back clears it at once.
         *p.shared.error.lock().unwrap() = None;
+        p.shared.track_failed.store(false, Ordering::Release);
         p.shared.eof.store(true, Ordering::Relaxed);
         p.seek(30.0);
+        assert!(!p.is_finished());
+    }
+
+    #[test]
+    fn is_draining_reflects_decoder_eof_until_seek_or_load() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        assert!(!p.is_draining());
+        p.load("http://127.0.0.1:9/never");
+        assert!(!p.is_draining());
+        p.shared.eof.store(true, Ordering::Release);
+        assert!(p.is_draining());
+        p.seek(10.0);
+        assert!(!p.is_draining());
+        p.shared.eof.store(true, Ordering::Release);
+        assert!(p.is_draining());
+        p.load("http://127.0.0.1:9/next");
+        assert!(!p.is_draining());
+        // A stop at the end of a song: neither draining nor finished afterwards.
+        p.shared.eof.store(true, Ordering::Release);
+        p.shared.set_finished();
+        assert!(p.is_draining());
+        assert!(p.is_finished());
+        p.stop();
+        assert!(!p.is_draining());
         assert!(!p.is_finished());
     }
 
@@ -1030,6 +1141,34 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-5, "packet boundary discontinuity: max_diff={max_diff}");
+    }
+
+    /// The race the end epoch closes: a callback reads the epoch, `load` clears eof and opens a new epoch, and
+    /// only then does the callback record "finished" (under the old epoch). The new song must not read as
+    /// finished; its own end, seen by a later callback, must.
+    #[test]
+    fn a_finished_recorded_under_an_old_epoch_never_counts() {
+        let s = Shared::new(48_000);
+        s.eof.store(true, Ordering::Release);
+        let seen_by_callback = s.end_epoch.load(Ordering::Acquire);
+        s.cancel_end();
+        s.finished_at.store(seen_by_callback, Ordering::Release);
+        assert!(!s.finished(), "an end from before the load counted for the new song");
+        s.eof.store(true, Ordering::Release);
+        let (_prod, mut cons) = HeapRb::<f32>::new(64).split();
+        let mut cb = CallbackState::new();
+        let mut out = vec![0.0f32; 64];
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(s.finished(), "the new song's own end must count");
+        // A speaker switch (or seek) after a failed song keeps it finished: no decoder is left to end it again.
+        s.track_failed.store(true, Ordering::Release);
+        s.cancel_end_unless_failed();
+        assert!(s.finished(), "a rate switch after a failed song would leave playback stuck");
+        s.track_failed.store(false, Ordering::Release);
+        // "No audio output device" is not a failed song: a switch when the speaker comes back still clears the end.
+        *s.error.lock().unwrap() = Some("no audio output device".into());
+        s.cancel_end_unless_failed();
+        assert!(!s.finished());
     }
 
     #[test]

@@ -170,7 +170,9 @@ function signOut() {
   TOKEN = "";
   P.resumeAt = null;  // nothing of this session's playback comes back after sign-out
   // The music stops too: the next person at this browser must not hear (or be able to resume) this account's queue.
+  P.fetching = false;
   P.playWhenFetched = false;
+  P.fetchSeq = (P.fetchSeq || 0) + 1;
   P.queue = [];
   P.i = -1;
   audio.pause();
@@ -223,7 +225,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0 };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -305,9 +307,11 @@ function topUp(thenPlay = false) {
   if (!last || !last.video_id) { if (thenPlay) audio.pause(); return; }
   P.fetching = true;
   P.playWhenFetched = thenPlay;
+  const seq = (P.fetchSeq = (P.fetchSeq || 0) + 1);
   const exclude = P.queue.map((x) => x.video_id).slice(-150).join(",");
   const q = P.queue;
   api(`/api/autoplay/${last.video_id}?limit=10&exclude=${encodeURIComponent(exclude)}`).then((more) => {
+    if (seq !== P.fetchSeq) return;
     if (q !== P.queue || P.i < 0) {
       // A new list started (or the queue was emptied) while this was in flight: these picks belong to the old one.
       P.playWhenFetched = P.fetching = false;
@@ -332,7 +336,12 @@ function topUp(thenPlay = false) {
     P.fetching = false;
     if (play && atEnd && fresh.length) load(P.i + 1);
     else if (play && !fresh.length) audio.pause();
-  }).catch(() => { if (P.playWhenFetched) audio.pause(); P.playWhenFetched = false; P.fetching = false; });
+  }).catch(() => {
+    if (seq !== P.fetchSeq) return;
+    if (P.playWhenFetched) audio.pause();
+    P.playWhenFetched = false;
+    P.fetching = false;
+  });
 }
 function enqueue(t, next = false) {
   if (!t.video_id) return;

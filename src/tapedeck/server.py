@@ -7,9 +7,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import base64
 import contextlib
-import hashlib
 import hmac
-import http.cookiejar
 import ipaddress
 import json
 import logging
@@ -21,11 +19,9 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
-from requests.adapters import HTTPAdapter
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, QueryParams
@@ -37,6 +33,15 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, backrooms, config, exports, service, spotify, stream
+from .covers import (  # noqa: F401 - re-exported constants for callers/tests
+    CARD_PX,
+    COVER_DISK_MAX,
+    COVER_HOSTS,
+    COVER_MAX_BYTES,
+    COVER_RETRY,
+    COVERS_KEPT,
+)
+from .covers import cover_url as _cover_url
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store, close_all_thread_conns
@@ -44,27 +49,29 @@ from .store import OWNER, Store, close_all_thread_conns
 logger = logging.getLogger("tapedeck")
 
 WEB = Path(__file__).parent / "web"
-COVER_HOSTS = re.compile(r"^https://(lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|yt3\.ggpht\.com|"
-                         r"i\.ytimg\.com|i\d?\.ytimg\.com|image-cdn-[a-z0-9-]+\.spotifycdn\.com|i\.scdn\.co)/")
-_covers: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
-_covers_lock = threading.Lock()
-_covers_inflight: dict[str, threading.Event] = {}
-COVER_MAX_BYTES = 5 * 1024 * 1024
-COVERS_KEPT = 400
-CARD_PX = 300  # the size the web app asks for on Discover cards (app.js `cover(t)` and `pArt(t, 300)`)
-_warming: set[str] = set()
-_cover_failed: dict[str, float] = {}  # upstream cover URL -> when warming it last failed
-COVER_RETRY = 3600
-_HTTP: requests.Session | None = None
-_HTTP_LOCK = threading.Lock()
+_DEFAULT_COVERS = service.default_runtime().covers
+_covers = _DEFAULT_COVERS._covers
+_covers_lock = _DEFAULT_COVERS._covers_lock
+_covers_inflight = _DEFAULT_COVERS._covers_inflight
+_warming = _DEFAULT_COVERS._warming
+_cover_failed = _DEFAULT_COVERS._cover_failed
 _ORIG_REQUESTS_GET = requests.get
+
+
+def _http_session() -> requests.Session:
+    return _DEFAULT_COVERS.http_session()
 
 
 def _http_get(url: str, **kwargs):
     """Use the pooled Session in production; honor monkeypatched requests.get in tests."""
     if requests.get is not _ORIG_REQUESTS_GET:
         return requests.get(url, **kwargs)
-    return _http_session().get(url, **kwargs)
+    return _DEFAULT_COVERS.http_session().get(url, **kwargs)
+
+
+_DEFAULT_COVERS._http_get_override = _http_get
+_DEFAULT_COVERS._covers_ref = lambda: _covers
+_DEFAULT_COVERS._failed_ref = lambda: _cover_failed
 
 
 class _YtDlpErrorMiddleware:
@@ -92,21 +99,6 @@ def _is_ytdlp_error(exc: BaseException) -> bool:
     class name so yt_dlp itself is never imported just to answer an error."""
     return any(c.__name__ in ("DownloadError", "ExtractorError") and c.__module__.startswith("yt_dlp")
                for c in type(exc).__mro__)
-
-
-def _http_session() -> requests.Session:
-    global _HTTP
-    if _HTTP is None:
-        with _HTTP_LOCK:
-            if _HTTP is None:
-                s = requests.Session()
-                # Shared by every user and CDN: never keep or replay a cookie (tapedeck stays anonymous upstream).
-                s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
-                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
-                s.mount("https://", adapter)
-                s.mount("http://", adapter)
-                _HTTP = s
-    return _HTTP
 
 
 class _CachedStaticFiles(StaticFiles):
@@ -277,8 +269,15 @@ class Auth:
         await self.app(scope, receive, send)
 
 
+def _rt(request: Request) -> service.Runtime:
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    rt = getattr(state, "runtime", None)
+    return rt if rt is not None else service.default_runtime()
+
+
 def deck(request: Request) -> Deck:
-    return Deck(request.state.scope, account=request.state.account)
+    return Deck(request.state.scope, account=request.state.account, runtime=_rt(request))
 
 
 async def body(request: Request) -> dict:
@@ -332,8 +331,12 @@ def r_spotify(request):
 
 # ---- personal ------------------------------------------------------------------------------
 def r_feed(request):
+    rt = _rt(request)
     feed = deck(request).feed(refresh=request.query_params.get("refresh") == "1")
-    _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
+    if rt is service.default_runtime():
+        _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
+    else:
+        rt.covers.warm_later(feed)
     return ok(feed)
 
 
@@ -564,10 +567,16 @@ async def r_prefetch(request):
 
 
 def r_check_stream(request):
+    rt = _rt(request)
     deck(request)._owner_only("the stream check")
-    ok_, detail = service.check_stream()
-    if not ok_:
-        service.note_stream(False, detail)
+    if rt is service.default_runtime():
+        ok_, detail = service.check_stream()
+        if not ok_:
+            service.note_stream(False, detail)
+    else:
+        ok_, detail = rt.streams.check_stream()
+        if not ok_:
+            rt.streams.note_stream(False, detail)
     return ok({"youtube": ok_, "detail": detail})
 
 
@@ -931,6 +940,8 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 
 def r_stream(request):
+    rt = _rt(request)
+    is_default = rt is service.default_runtime()
     vid = request.path_params["id"]
     _note(request)
     kind, src = deck(request).stream_source(vid)
@@ -938,7 +949,7 @@ def r_stream(request):
         try:
             st = os.stat(src)
         except FileNotFoundError:
-            kind, src = "url", service.resolve_stream(vid)
+            kind, src = "url", (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
         else:
             r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
                              stat_result=st)  # stat now, so the headers below exist to be removed
@@ -952,17 +963,18 @@ def r_stream(request):
     whole = not request.headers.get("range")
     # identity: requests would otherwise offer gzip, and a compressed answer's byte ranges and lengths aren't the audio's.
     headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-", "Accept-Encoding": "identity"}
+    http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
     up = None
     for attempt in (0, 1):
-        up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
         if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
             up.close()
-            src = service.resolve_stream(vid, fresh=True)
+            src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue
         if whole and up.status_code == 206 and not _is_full_range(_header(up.headers, "Content-Range")) and attempt == 0:
             # YouTube returned a truncated partial window (e.g. first ~1 MB): retry once with a fresh resolve.
             up.close()
-            src = service.resolve_stream(vid, fresh=True)
+            src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue
         break
     if up.status_code == 416:
@@ -974,9 +986,15 @@ def r_stream(request):
         return Response(status_code=416, headers=out_416)
     if up.status_code >= 400:
         up.close()
-        service.note_stream(False, f"audio fetch answered {up.status_code}")
+        if is_default:
+            service.note_stream(False, f"audio fetch answered {up.status_code}")
+        else:
+            rt.streams.note_stream(False, f"audio fetch answered {up.status_code}")
         return ok({"error": f"YouTube refused the audio ({up.status_code}); the server's network may be blocked"}, 502)
-    service.note_stream(True)
+    if is_default:
+        service.note_stream(True)
+    else:
+        rt.streams.note_stream(True)
     # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
     # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
     encoded = (_header(up.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity")
@@ -1039,150 +1057,31 @@ def _fetch_cover(u: str):
 
 
 def _cover_disk_path(u: str) -> Path:
-    d = config.data_dir() / "covers"
-    h = hashlib.sha256(u.encode()).hexdigest()[:32]
-    return d / h
+    return _DEFAULT_COVERS.disk_path(u)
 
 
 def _cover_disk_read(u: str) -> tuple[bytes, str, str] | None:
-    p = _cover_disk_path(u)
-    try:
-        raw = p.read_bytes()
-    except OSError:
-        return None
-    if raw[:3] == b"\xff\xd8\xff":
-        ctype = "image/jpeg"
-    elif raw[:4] == b"\x89PNG":
-        ctype = "image/png"
-    else:
-        return None
-    with contextlib.suppress(OSError):
-        if time.time() - p.stat().st_mtime > 3600:
-            os.utime(p, None)
-    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    return raw, ctype, etag
+    return _DEFAULT_COVERS.disk_read(u)
 
 
 def _cover_disk_write(u: str, data: bytes) -> None:
-    p = _cover_disk_path(u)
-    tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(data)
-        tmp.replace(p)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        return
-    global _cover_disk_writes
-    with _covers_lock:
-        _cover_disk_writes += 1
-        should_prune = (_cover_disk_writes % 50 == 0)
-    if should_prune:
-        _cover_disk_prune(p.parent)
-
-
-COVER_DISK_MAX = 3000  # ~40 KB each: about 120 MB at most
-_cover_disk_writes = 0
-_COVER_TMP_STALE_SECS = 300
+    _DEFAULT_COVERS.disk_write(u, data)
 
 
 def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
-    """Keep the newest `keep` covers; the oldest go first. Also removes stale `.tmp` files (>5 min). Returns how many covers were removed."""
-    try:
-        entries = list(d.iterdir())
-    except OSError:
-        return 0
-    now = time.time()
-    stamped = []
-    for f in entries:
-        if f.suffix == ".tmp":
-            with contextlib.suppress(OSError):
-                if now - f.stat().st_mtime > _COVER_TMP_STALE_SECS:
-                    f.unlink(missing_ok=True)
-            continue  # another worker may still be writing fresh .tmp files
-        with contextlib.suppress(OSError):  # gone since the listing (renamed, or pruned by another pass)
-            stamped.append((f.stat().st_mtime, f))
-    files = [f for _, f in sorted(stamped, key=lambda x: x[0])]
-    gone = 0
-    for f in files[: max(0, len(files) - keep)]:
-        with contextlib.suppress(OSError):
-            f.unlink()
-            gone += 1
-    return gone
-
-
-def _cover_url(u: str, size: int) -> str:
-    """The upstream URL for `u` at `size` px (JPEG, never WebP); ValueError for a host we don't proxy."""
-    if not COVER_HOSTS.match(u):
-        raise ValueError("cover host not allowed")
-    u = re.sub(r"=w\d+-h\d+.*$", f"=w{size}-h{size}-l90-rj", u)
-    u = u.replace("/vi_webp/", "/vi/").replace(".webp", ".jpg")
-    if re.match(r"^https://i\d?\.ytimg\.com/vi/[^/?#]+/[^/?#.]+$", u):
-        u += ".jpg"  # feed thumbnails sometimes come as ".../hq720" with no extension; YouTube 404s those
-    return u
+    return _DEFAULT_COVERS.disk_prune(d, keep=keep)
 
 
 def _cover(u: str) -> tuple[bytes, str, str] | str:
-    """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
-    per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
-    the upstream has no usable image."""
-    hit = None
-    wait_ev = None
-    owner = False
-    while True:
-        with _covers_lock:
-            hit = _covers.get(u)
-            if hit:
-                _covers.move_to_end(u)
-                break
-            wait_ev = _covers_inflight.get(u)
-            if wait_ev is None:
-                wait_ev = threading.Event()
-                _covers_inflight[u] = wait_ev
-                owner = True
-                break
-        wait_ev.wait(timeout=16)
-        wait_ev = None
-    if hit:
-        return hit
-    try:
-        disk_hit = _cover_disk_read(u)
-        if disk_hit:
-            data, ctype, etag = disk_hit
-        else:
-            r = _fetch_cover(u)
-            try:
-                ctype = r.headers.get("content-type", "").split(";")[0]
-                if r.status_code != 200 or ctype not in ("image/jpeg", "image/png"):
-                    return f"cover unavailable ({r.status_code} {ctype})"
-                buf = bytearray()
-                for chunk in r.iter_content(64 * 1024):
-                    buf.extend(chunk)
-                    if len(buf) > COVER_MAX_BYTES:
-                        return "cover too large"
-                data = bytes(buf)
-            finally:
-                r.close()
-            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-            _cover_disk_write(u, data)
-        with _covers_lock:
-            _covers[u] = (data, ctype, etag)
-            while len(_covers) > COVERS_KEPT:
-                _covers.popitem(last=False)
-        return data, ctype, etag
-    finally:
-        if owner:
-            with _covers_lock:
-                ev = _covers_inflight.pop(u, None)
-            if ev:
-                ev.set()
+    return _DEFAULT_COVERS.get(u, fetch_fn=_fetch_cover)
 
 
 def r_cover(request):
     """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
-    got = _cover(_cover_url(request.query_params.get("u", ""), size))
+    u = _cover_url(request.query_params.get("u", ""), size)
+    got = _cover(u) if rt is service.default_runtime() else rt.covers.get(u)
     if isinstance(got, str):
         return ok({"error": got}, 502)
     data, ctype, etag = got
@@ -1192,73 +1091,12 @@ def r_cover(request):
     return Response(data, media_type=ctype, headers=headers)
 
 
-_cover_pool: ThreadPoolExecutor | None = None
-
-
-def _get_cover_pool() -> ThreadPoolExecutor:
-    global _cover_pool
-    with _covers_lock:
-        if _cover_pool is None:
-            _cover_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tapedeck-covers")
-        return _cover_pool
-
-
-def _claim_uncached_covers(feed: dict, size: int) -> list[str]:
-    urls = []
-    for s in feed.get("shelves") or []:
-        for t in s.get("items") or []:
-            c = t.get("cover")
-            if c and COVER_HOSTS.match(c):
-                u = _cover_url(c, size)
-                with _covers_lock:
-                    failed = _cover_failed.get(u)
-                    if u in _covers or u in _warming or (failed and time.monotonic() - failed < COVER_RETRY):
-                        continue  # cached, being fetched, or failed lately (asked again after COVER_RETRY)
-                    _warming.add(u)
-                urls.append(u)
-    return urls
-
-
-def _warm_one_cover(u: str) -> bool:
-    try:
-        ok_ = not isinstance(_cover(u), str)
-    except requests.RequestException:
-        ok_ = False
-    try:
-        with _covers_lock:
-            if ok_:
-                _cover_failed.pop(u, None)
-            else:
-                _cover_failed[u] = time.monotonic()
-                if len(_cover_failed) > 2000:  # bounded: forget the oldest half
-                    for k in sorted(_cover_failed, key=_cover_failed.get)[:1000]:
-                        _cover_failed.pop(k, None)
-        return ok_
-    finally:
-        with _covers_lock:
-            _warming.discard(u)
-
-
 def warm_covers(feed: dict, size: int = CARD_PX) -> int:
-    """Fetch a feed's card covers into the cache before a browser asks. A browser opens at most 6 connections to
-    the server, and a first Discover asks for ~70 covers; while those are fetched upstream the song you tap waits
-    behind them (measured 2026-12-08, fresh server: first sound 2.7-3.9 s, 0.87 s with covers blocked).
-    Returns how many were fetched now."""
-    urls = _claim_uncached_covers(feed, size)
-    if not urls:
-        return 0
-    pool = _get_cover_pool()
-    futs = [pool.submit(_warm_one_cover, u) for u in urls]
-    return sum(f.result() for f in futs)
+    return _DEFAULT_COVERS.warm(feed, size=size, get_fn=_cover)
 
 
 def _warm_later(feed: dict) -> None:
-    urls = _claim_uncached_covers(feed, CARD_PX)
-    if not urls:
-        return
-    pool = _get_cover_pool()
-    for u in urls:
-        pool.submit(_quiet, lambda u=u: _warm_one_cover(u))
+    _DEFAULT_COVERS.warm_later(feed, get_fn=_cover)
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -1280,7 +1118,12 @@ def _upstream(request, exc):
 
 
 def _blocked(request, exc):
-    service.note_bot_check(request.path_params.get("id", "?"))
+    rt = _rt(request)
+    vid = request.path_params.get("id", "?")
+    if rt is service.default_runtime():
+        service.note_bot_check(vid)
+    else:
+        rt.streams.note_bot_check(vid)
     return JSONResponse({"error": str(exc), "blocked": True}, 503, headers={"Retry-After": "60"})
 
 
@@ -1297,7 +1140,8 @@ class _LazyMCP:
     When attached to the outer ASGI lifespan's task group, the MCP sub-app's lifespan is entered and exited in one
     dedicated task inside that group so AnyIO cancel scopes always exit in the same task that entered them."""
 
-    def __init__(self):
+    def __init__(self, runtime: service.Runtime | None = None):
+        self._runtime = runtime
         self._mcp_app = None
         self._tg = None
         self._shutdown = None
@@ -1328,11 +1172,16 @@ class _LazyMCP:
             raise
 
     @staticmethod
-    def _build_app():
+    def _build_app(runtime: service.Runtime | None = None):
         from .agent import build_mcp
-        return build_mcp().streamable_http_app(
+        return build_mcp(runtime=runtime).streamable_http_app(
             streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
         )
+
+    def _build_for_runtime(self):
+        if self._runtime is None or self._runtime is service.default_runtime():
+            return self._build_app()
+        return self._build_app(self._runtime)
 
     async def __call__(self, scope, receive, send) -> None:
         app = self._mcp_app
@@ -1343,14 +1192,14 @@ class _LazyMCP:
         tg, shutdown, lock = self._tg, self._shutdown, self._lock
         if tg is None or shutdown is None or lock is None:
             # Invoked without lifespan (e.g. direct ASGI transport): enter stateless lifespan for this call.
-            mcp_app = await anyio.to_thread.run_sync(self._build_app)
+            mcp_app = await anyio.to_thread.run_sync(self._build_for_runtime)
             async with mcp_app.router.lifespan_context(mcp_app):
                 await mcp_app(scope, receive, send)
             return
         async with lock:
             app = self._mcp_app
             if app is None:
-                mcp_app = await anyio.to_thread.run_sync(self._build_app)
+                mcp_app = await anyio.to_thread.run_sync(self._build_for_runtime)
                 if self._tg is not tg or shutdown.is_set():
                     async with mcp_app.router.lifespan_context(mcp_app):
                         await mcp_app(scope, receive, send)
@@ -1366,21 +1215,33 @@ class _LazyMCP:
         await app(scope, receive, send)
 
 
-def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth:
+def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
+               runtime: service.Runtime | None = None) -> Auth:
     toks = toks or tokens()
-    lazy_mcp = _LazyMCP()
+    rt = runtime if runtime is not None else service.default_runtime()
+    lazy_mcp = _LazyMCP(runtime=rt)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
         import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
-        service.resume_imports()  # a library import the last run left half done carries on
+        service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
         Store().prune_xmatch()
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
-            threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
+            def _prewarm_feed():
+                d = Deck("owner", runtime=rt)
+                try:
+                    feed = d.feed()
+                finally:
+                    d.close()
+                if rt is service.default_runtime():
+                    warm_covers(feed)
+                else:
+                    rt.covers.warm(feed)
+            threading.Thread(target=lambda: _quiet(_prewarm_feed), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
@@ -1459,6 +1320,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
         ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
+    app.state.runtime = rt
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
     return Auth(_SelectiveGZip(app), toks)
 

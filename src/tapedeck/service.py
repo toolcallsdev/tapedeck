@@ -1,15 +1,11 @@
 """Deck: everything the API, the web UI, MCP tools and the CLI can do, in one place, with the privacy filter
 applied inside every read (see privacy.py). Routes and tools stay thin and can't skip it."""
-import collections
-import copy
 import errno
 import logging
 import math
-import os
 import queue
 import random
 import re
-import shlex
 import sqlite3
 import subprocess
 import threading
@@ -17,151 +13,134 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import requests
 
 from . import bulk, config, exports, importer, navidrome, outside, spotify, stream
+from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedCache
+from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build
 from .library import Log, download
-from .models import Track, Unreachable
+from .models import Track
 from .privacy import Filter, key
+from .runtime import Runtime
 from .store import OWNER, ImportRunning, Store
+from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
+    BLOCKED_TRIGGER_EVERY,
+    BOT_CHECK_TRIGGER_EVERY,
+    CHECK_VIDEO,
+    PREFETCH_MAX,
+    PREFETCH_WORKERS,
+    VIDEO_ID,
+    StreamManager,
+    _BoundedLifoQueue,
+)
+from .streams import own_copy as _own_copy  # noqa: F401 - tested by test_stream_perf.py
 from .ytm import YTM, Visitor, _item, _track, cover_url
 
 logger = logging.getLogger("tapedeck")
-
-VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
-FEED_TTL = 1800
-CHECK_VIDEO = "MX7FSAnRPug"  # a stable, ordinary song used to test that YouTube audio is reachable
-BLOCKED_TRIGGER_EVERY = 2 * 3600
-BOT_CHECK_TRIGGER_EVERY = 15 * 60  # a bot-flagged exit refuses every song, so don't wait two hours to move
 
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
-_ytm_lock = threading.Lock()
 _visitor: Visitor | None = None
-_visitor_lock = threading.Lock()
-_visitor_inflight: threading.Event | None = None
-_report_worker_lock = threading.Lock()  # not _visitor_lock: creating the visitor fetches from the network
-_io_executor: ThreadPoolExecutor | None = None
-_io_executor_lock = threading.Lock()
 _OWNER_FILTER = Filter("owner", [])
-_visitor_q: "queue.Queue[str]" = queue.Queue()
-_visitor_worker: threading.Thread | None = None
-_feeds: dict[str, dict] = {}
-_feed_locks: dict[str, threading.Lock] = {}
-_feed_locks_guard = threading.Lock()
-_refreshing: set[str] = set()
-_refresh_lock = threading.Lock()
-# The next feed, kept built ahead in the background, so pulling to refresh swaps it in at once instead of waiting
-# 7-15 s of paced YouTube Music calls (owner 2026-11-20: the phone gave up with "cancelled"; 2026-11-21: "very
-# slow"). The ready one stays usable while its replacement is built; songs judged since are filtered out of it.
-_spares: dict[str, list[dict]] = {}  # next first; each built from the impressions of the one before it
-SPARE_DEPTH = 2  # two ready, so pulling twice in a row is instant too (owner pulls 2-3 times)
-_spare_locks: dict[str, threading.Lock] = {}  # held while one is being built
-_spare_again: dict[str, tuple[bool, bool]] = {}  # (promote, fresh) asked for mid-build: run once more after
-_spare_timers: dict[str, threading.Timer] = {}
-_spare_gen: dict[str, int] = {}  # bumped by a history clear: anything built before it is from forgotten listening
-_spares_guard = threading.Condition()  # short holds only: the dicts above; notified when a spare lands or a build ends
-SPARE_QUIET = 20  # seconds without a new play or verdict before the feed built ahead is redone
+
+def _set_default_ytm(v: YTM) -> None:
+    global _ytm
+    _ytm = v
 
 
-def _impressions(base: dict) -> dict[str, float]:
-    """Churn (YouTube 2016: "successive requests do not return identical lists"): songs the last feed showed near
-    the front of a row count as an impression; older impressions fade by 0.7 per build. Played songs are
-    banned from recommendations anyway, so what's left here is shown-but-not-played."""
-    shown = {v: c * 0.7 for v, c in (base.get("shown") or {}).items() if c * 0.7 >= 0.2}
-    for s in base.get("shelves") or []:
-        for t in (s.get("items") or [])[:8]:
-            v = t.get("video_id")
-            if v and t.get("kind", "song") == "song":
-                shown[v] = shown.get(v, 0.0) + 1.0
-    return shown
+def _set_default_outside(v: outside.Sources) -> None:
+    global _outside
+    _outside = v
+
+
+def _set_default_visitor(v: Visitor) -> None:
+    global _visitor
+    _visitor = v
+
+
+_DEFAULT_RUNTIME = Runtime(
+    feeds=FeedCache(
+        ttl=lambda: FEED_TTL,
+        spare_depth=lambda: SPARE_DEPTH,
+        spare_quiet=lambda: SPARE_QUIET,
+        rebuild_after=lambda: FEED_REBUILD_AFTER,
+    ),
+    streams=StreamManager(
+        on_prefetch_resolve=lambda vid: resolve_stream(vid),
+        on_check_resolve=lambda vid, fresh=True: resolve_stream(vid, fresh=fresh),
+        on_bot_check=lambda vid: note_bot_check(vid),
+        on_prefetch=lambda ids: prefetch(ids),
+        on_ensure_prefetchers=lambda: _ensure_prefetchers(),
+        popen_fn=lambda *a, **kw: subprocess.Popen(*a, **kw),
+        streams_ref=lambda: _streams,
+        inflight_ref=lambda: _streams_inflight,
+    ),
+    visitor_factory=lambda: Visitor(config.data_dir() / "visitor_id", shared_ytm()._pace),
+    ytm_override=lambda: _ytm,
+    outside_override=lambda: _outside,
+    visitor_override=lambda: _visitor,
+    ytm_setter=_set_default_ytm,
+    outside_setter=_set_default_outside,
+    visitor_setter=_set_default_visitor,
+)
+
+
+def default_runtime() -> Runtime:
+    """Return the process-wide default Runtime (used when Deck/create_app receive no explicit runtime)."""
+    return _DEFAULT_RUNTIME
+
+
+# Backwards-compatible aliases bound to the default Runtime's collections/locks.
+_ytm_lock = _DEFAULT_RUNTIME._ytm_lock
+_visitor_lock = _DEFAULT_RUNTIME._visitor_lock
+_report_worker_lock = _DEFAULT_RUNTIME._report_worker_lock
+_io_executor_lock = _DEFAULT_RUNTIME._io_executor_lock
+_visitor_q = _DEFAULT_RUNTIME._visitor_q
+
+_feeds = _DEFAULT_RUNTIME.feeds._feeds
+_feed_locks = _DEFAULT_RUNTIME.feeds._feed_locks
+_feed_locks_guard = _DEFAULT_RUNTIME.feeds._feed_locks_guard
+_refreshing = _DEFAULT_RUNTIME.feeds._refreshing
+_refresh_lock = _DEFAULT_RUNTIME.feeds._refresh_lock
+_spares = _DEFAULT_RUNTIME.feeds._spares
+_spare_locks = _DEFAULT_RUNTIME.feeds._spare_locks
+_spare_again = _DEFAULT_RUNTIME.feeds._spare_again
+_spare_timers = _DEFAULT_RUNTIME.feeds._spare_timers
+_spare_gen = _DEFAULT_RUNTIME.feeds._spare_gen
+_spares_guard = _DEFAULT_RUNTIME.feeds._spares_guard
+
+_streams = _DEFAULT_RUNTIME.streams._streams
+_streams_inflight = _DEFAULT_RUNTIME.streams._streams_inflight
+_streams_lock = _DEFAULT_RUNTIME.streams._streams_lock
+_streams_gen = _DEFAULT_RUNTIME.streams._streams_gen
+_health = _DEFAULT_RUNTIME.streams._health
+_health_lock = _DEFAULT_RUNTIME.streams._health_lock
+_prefetching = _DEFAULT_RUNTIME.streams._prefetching
+_prefetch_lock = _DEFAULT_RUNTIME.streams._prefetch_lock
+_prefetch_q = _DEFAULT_RUNTIME.streams._prefetch_q
+_prefetch_workers = _DEFAULT_RUNTIME.streams._prefetch_workers
 
 
 def _pop_spare(key: str) -> dict | None:
     """The next feed built ahead, taken off the queue. Call holding _spares_guard."""
-    ready = _spares.get(key)
-    return ready.pop(0) if ready else None
+    return _DEFAULT_RUNTIME.feeds._pop_spare(key)
 
 
 def _feed_lock(key: str) -> threading.Lock:
-    with _feed_locks_guard:
-        return _feed_locks.setdefault(key, threading.Lock())
+    return _DEFAULT_RUNTIME.feeds.feed_lock(key)
 
 
 def _spare_lock(key: str) -> threading.Lock:
-    with _feed_locks_guard:
-        return _spare_locks.setdefault(key, threading.Lock())
-_streams: dict[str, tuple[str, float]] = {}
-_streams_inflight: dict[str, list] = {}  # video_id -> [Event, url | None, Exception | None]
-_streams_lock = threading.Lock()
-_streams_gen: dict[str, int] = {}
+    return _DEFAULT_RUNTIME.feeds.spare_lock(key)
+
+
 _jobs: "queue.Queue[tuple[int | None, list[dict] | None]]" = queue.Queue()
 _worker: threading.Thread | None = None
 _worker_lock = threading.Lock()
-_health = {"youtube": None, "at": None, "detail": "not checked yet", "switch_requested": None}
-_health_lock = threading.Lock()
-_vpn_switching = False
-PREFETCH_MAX = 32
-_prefetching: set[str] = set()
-_prefetch_lock = threading.Lock()
-
-
-class _BoundedLifoQueue:
-    """Bounded LIFO queue (`maxlen=32`) with Queue-compatible `get`/`task_done`/`join`/`qsize`."""
-
-    def __init__(self, maxlen: int = PREFETCH_MAX):
-        self.maxlen = maxlen
-        self._q: collections.deque[str] = collections.deque()
-        self._cond = threading.Condition(_prefetch_lock)
-        self._unfinished = 0
-
-    def put_if_new(self, vid: str) -> bool:
-        with self._cond:
-            if vid in _prefetching:
-                return False
-            if len(self._q) >= self.maxlen:
-                evicted = self._q.popleft()
-                _prefetching.discard(evicted)
-                self._unfinished = max(0, self._unfinished - 1)
-            _prefetching.add(vid)
-            self._q.append(vid)
-            self._unfinished += 1
-            self._cond.notify()
-            return True
-
-    def get(self) -> str:
-        with self._cond:
-            while not self._q:
-                self._cond.wait()
-            return self._q.pop()
-
-    def task_done(self, vid: str | None = None) -> None:
-        with self._cond:
-            if vid is not None:
-                _prefetching.discard(vid)
-            self._unfinished = max(0, self._unfinished - 1)
-            if self._unfinished == 0:
-                self._cond.notify_all()
-
-    def join(self) -> None:
-        with self._cond:
-            while self._unfinished > 0:
-                self._cond.wait()
-
-    def qsize(self) -> int:
-        with self._cond:
-            return len(self._q)
-
-
-_prefetch_q = _BoundedLifoQueue(PREFETCH_MAX)
-_prefetch_workers: list[threading.Thread] = []
-PREFETCH_WORKERS = 2  # each lookup takes YouTube ~2-3 s; two at a time keeps it gentle
-FEED_REBUILD_AFTER = 3  # new listening events since the last build before Genius rebuilds itself
 _TUNING_EVENTS = ("play", "finish", "like", "unlike", "dislike", "skip")  # plain listening tunes it too
 
 
@@ -179,21 +158,17 @@ class BadRequest(TypeError, ValueError):
 
 def shared_ytm(gap: float = 0.25) -> YTM:
     global _ytm
-    with _ytm_lock:
-        if _ytm is None:
-            _ytm = YTM(gap=gap)
-        return _ytm
+    res = _DEFAULT_RUNTIME.shared_ytm(gap=gap)
+    if _ytm is None:
+        _ytm = res
+    return res
 
 
 def _io_pool() -> ThreadPoolExecutor:
-    global _io_executor
-    with _io_executor_lock:
-        if _io_executor is None:
-            _io_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tapedeck-io")
-        return _io_executor
+    return _DEFAULT_RUNTIME.io_pool()
 
 
-def _fetch_portraits(ytm: YTM, artists: list[dict]) -> None:
+def _fetch_portraits(ytm: YTM, artists: list[dict], pool: ThreadPoolExecutor | None = None) -> None:
     targets = [a for a in artists if a.get("artist_id")]
     if not targets:
         return
@@ -204,7 +179,7 @@ def _fetch_portraits(ytm: YTM, artists: list[dict]) -> None:
         except Exception:
             logger.exception("no portrait for artist %s", a["artist_id"])
         return
-    pool = _io_pool()
+    pool = pool or _io_pool()
     futs = [(a, pool.submit(ytm.artist, a["artist_id"])) for a in targets]
     for a, fut in futs:
         try:
@@ -215,69 +190,24 @@ def _fetch_portraits(ytm: YTM, artists: list[dict]) -> None:
 
 def shared_visitor() -> Visitor:
     """The owner's anonymous YouTube Music visitor (id kept in the data dir, mode 600)."""
-    global _visitor, _visitor_inflight
-    while True:
-        with _visitor_lock:
-            if _visitor is not None:
-                return _visitor
-            wait = _visitor_inflight
-            if wait is None:
-                wait = threading.Event()
-                _visitor_inflight = wait
-                owner = True
-            else:
-                owner = False
-        if owner:
-            try:
-                pace = shared_ytm()._pace
-                created = Visitor(config.data_dir() / "visitor_id", pace)
-            except BaseException:
-                with _visitor_lock:
-                    _visitor_inflight = None
-                wait.set()
-                raise
-            with _visitor_lock:
-                if _visitor is None:
-                    _visitor = created
-                res = _visitor
-                _visitor_inflight = None
-            wait.set()
-            return res
-        wait.wait()
-
-
-def _report_loop():
-    while True:
-        vid = _visitor_q.get()
-        try:
-            if not shared_visitor().report_play(vid):
-                logger.info("YouTube Music gave no play report URL for %s", vid)
-        except Exception as e:
-            if not (isinstance(e, (requests.RequestException, OSError, KeyError, ValueError, TypeError))
-                    or type(e).__module__.startswith("ytmusicapi")):
-                raise
-            # one line, no traceback: bot checks on a VPN exit fail many reports in a row
-            logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__, e)
-        finally:
-            _visitor_q.task_done()
+    global _visitor
+    res = _DEFAULT_RUNTIME.shared_visitor()
+    if _visitor is None:
+        _visitor = res
+    return res
 
 
 def report_play(video_id: str) -> None:
     """Queue a play for the anonymous visitor; never blocks the event request."""
-    global _visitor_worker
-    with _report_worker_lock:
-        if _visitor_worker is None or not _visitor_worker.is_alive():
-            _visitor_worker = threading.Thread(target=_report_loop, name="tapedeck-visitor", daemon=True)
-            _visitor_worker.start()
-    _visitor_q.put(video_id)
+    _DEFAULT_RUNTIME.report_play(video_id)
 
 
 def shared_outside() -> outside.Sources:
     global _outside
-    with _ytm_lock:
-        if _outside is None:
-            _outside = outside.Sources()
-        return _outside
+    res = _DEFAULT_RUNTIME.shared_outside()
+    if _outside is None:
+        _outside = res
+    return res
 
 
 SOURCE_WEIGHT = outside.SOURCE_WEIGHT
@@ -331,214 +261,41 @@ def clamp(n, lo: int, hi: int, default: int) -> int:
     return max(lo, min(n, hi))
 
 
-# ---- YouTube reachability (a server behind a VPN: some exits can break streaming) ------------
+# ---- YouTube reachability & stream resolution (delegated to default Runtime's StreamManager) --
 def note_stream(ok: bool, detail: str = "") -> None:
-    with _health_lock:
-        _health.update(youtube=ok, at=time.time(), detail=detail or ("ok" if ok else "refused"))
-    if not ok:
-        _request_vpn_switch()
+    _DEFAULT_RUNTIME.streams.note_stream(ok, detail)
 
 
 def note_bot_check(video_id: str) -> None:
-    """YouTube asked for a sign-in: the exit is flagged, so ask for another one now (at most every 15 minutes)."""
-    logger.warning("YouTube bot check on %s; asking for another VPN exit", video_id)
-    with _health_lock:
-        _health.update(youtube=False, at=time.time(), detail="YouTube bot check")
-    _request_vpn_switch(every=BOT_CHECK_TRIGGER_EVERY)
-
-
-def _reap(proc: subprocess.Popen) -> None:
-    try:
-        proc.wait()
-    except Exception:
-        logger.debug("reaping TAPEDECK_ON_STREAM_BLOCKED failed", exc_info=True)
+    _DEFAULT_RUNTIME.streams.note_bot_check(video_id)
 
 
 def _request_vpn_switch(every: float = BLOCKED_TRIGGER_EVERY) -> None:
-    """Run TAPEDECK_ON_STREAM_BLOCKED (e.g. kick the VPN auto-switch job), at most once per `every` seconds."""
-    global _vpn_switching
-    cmd = os.environ.get("TAPEDECK_ON_STREAM_BLOCKED")
-    if not cmd:
-        return
-    try:
-        argv = shlex.split(cmd)
-    except (ValueError, IndexError):
-        logger.warning("TAPEDECK_ON_STREAM_BLOCKED has invalid shell syntax; ignoring")
-        return
-    if not argv:
-        return
-    with _health_lock:
-        last = _health["switch_requested"]
-        if _vpn_switching or (last and time.time() - last < every):
-            return
-        _vpn_switching = True
-    proc = None
-    try:
-        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        logger.exception("TAPEDECK_ON_STREAM_BLOCKED could not start")
-        return
-    finally:
-        with _health_lock:
-            if proc is not None:
-                _health["switch_requested"] = time.time()
-            _vpn_switching = False
-    logger.warning("YouTube refused audio; ran TAPEDECK_ON_STREAM_BLOCKED")
-    try:
-        threading.Thread(target=_reap, args=(proc,), name="tapedeck-vpn-reap", daemon=True).start()
-    except RuntimeError:
-        logger.warning("could not start reaper thread for TAPEDECK_ON_STREAM_BLOCKED")
+    _DEFAULT_RUNTIME.streams._request_vpn_switch(every=every)
 
 
 def check_stream(video_id: str = CHECK_VIDEO) -> tuple[bool, str]:
-    """Resolve a fresh audio URL and fetch its first bytes twice, the way playback does."""
-    import requests
-    import yt_dlp
-    try:
-        url = resolve_stream(video_id, fresh=True)
-        codes = []
-        for _ in range(2):
-            r = requests.get(url, headers={"Range": "bytes=0-1023", "User-Agent": config.UA}, timeout=20,
-                             proxies=config.proxies())
-            codes.append(r.status_code)
-        ok, detail = all(c == 206 for c in codes), f"audio fetch {codes}"
-    except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError, Unreachable) as e:
-        ok, detail = False, f"{type(e).__name__}: {str(e)[:160]}"
-    with _health_lock:
-        _health.update(youtube=ok, at=time.time(), detail=detail)
-    return ok, detail
+    return _DEFAULT_RUNTIME.streams.check_stream(video_id)
 
 
 def _cached_stream(video_id: str) -> bool:
-    with _streams_lock:
-        hit = _streams.get(video_id)
-    return bool(hit and time.time() < hit[1])
+    return _DEFAULT_RUNTIME.streams.cached(video_id)
 
 
 def prefetch(video_ids) -> int:
-    """Look audio URLs up in the background so the first play starts at once (~3 s cold vs ~0.2 s warm).
-    Fire and forget: invalid ids, cached ids and ids already queued are skipped. Returns how many were queued."""
-    batch: list[str] = []
-    seen: set[str] = set()
-    for vid in list(video_ids or [])[:10]:
-        if not isinstance(vid, str) or not VIDEO_ID.fullmatch(vid) or vid in seen or _cached_stream(vid):
-            continue
-        seen.add(vid)
-        batch.append(vid)
-    queued = 0
-    for vid in reversed(batch):  # LIFO: first item in the batch pops first
-        if _prefetch_q.put_if_new(vid):
-            queued += 1
-    if queued:
-        _ensure_prefetchers()
-    return queued
-
-
-def _prefetch_work() -> None:
-    while True:
-        vid = _prefetch_q.get()
-        try:
-            if not _cached_stream(vid):
-                resolve_stream(vid)
-        except stream.Blocked:
-            note_bot_check(vid)  # a flagged exit shows up here first, before anyone presses play
-        except Exception:
-            logger.info("prefetch of %s failed; it will be looked up on play", vid, exc_info=True)
-        finally:
-            _prefetch_q.task_done(vid)
+    return _DEFAULT_RUNTIME.streams.prefetch(video_ids)
 
 
 def _ensure_prefetchers() -> None:
-    with _prefetch_lock:
-        _prefetch_workers[:] = [t for t in _prefetch_workers if t.is_alive()]
-        while len(_prefetch_workers) < PREFETCH_WORKERS:
-            t = threading.Thread(target=_prefetch_work, name="tapedeck-prefetch", daemon=True)
-            t.start()
-            _prefetch_workers.append(t)
+    _DEFAULT_RUNTIME.streams._ensure_prefetchers()
 
 
 def _prefetch_feed(shelves: list[dict]) -> None:
-    """The songs you're most likely to tap: the first 6 of the first shelf, the first 2 of each other."""
-    ids = []
-    for i, s in enumerate(shelves):
-        songs = [t["video_id"] for t in s.get("items") or [] if t.get("video_id")]
-        ids += songs[: 6 if i == 0 else 2]
-    chunks = [ids[start:start + 10] for start in range(0, len(ids), 10)]
-    for chunk in reversed(chunks):
-        prefetch(chunk)
-
-
-def _own_copy(exc: Exception) -> Exception:
-    """The error for another waiting thread to raise: a copy with no traceback, so two threads don't rewrite one
-    traceback while it may still be logged. copy.copy rebuilds it with its own constructor, which keeps the type,
-    message and attributes of requests, OSError and yt-dlp errors. A class that can't be rebuilt that way (its
-    constructor takes other arguments, as stream.Blocked and a few yt-dlp errors do) is shared as it is: the
-    waiter still gets the right error, and only its traceback is shared."""
-    try:
-        return copy.copy(exc).with_traceback(None)
-    except Exception:  # noqa: BLE001 - any failure to rebuild means: share the original
-        return exc
+    _DEFAULT_RUNTIME.streams.prefetch_feed(shelves)
 
 
 def resolve_stream(video_id: str, fresh: bool = False) -> str:
-    slot: list | None = None
-    wait_slot: list | None = None
-    with _streams_lock:
-        if not fresh:
-            hit = _streams.get(video_id)
-            if hit and time.time() < hit[1]:
-                return hit[0]
-            wait_slot = _streams_inflight.get(video_id)
-            if wait_slot is None:
-                my_gen = _streams_gen.get(video_id, 0)
-                slot = [threading.Event(), None, None]
-                _streams_inflight[video_id] = slot
-        else:
-            my_gen = _streams_gen.get(video_id, 0) + 1
-            _streams_gen[video_id] = my_gen
-            _streams.pop(video_id, None)
-            slot = [threading.Event(), None, None]
-            _streams_inflight[video_id] = slot
-    if wait_slot is not None and wait_slot[0].wait(timeout=30):
-        if wait_slot[2] is not None:
-            # Each waiter raises its own copy: raising one object in several threads rewrites its traceback
-            # while the first thread may still be logging it.
-            raise _own_copy(wait_slot[2])
-        if wait_slot[1] is not None:
-            return wait_slot[1]
-    if slot is None:
-        my_gen = _streams_gen.get(video_id, 0)
-    try:
-        if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
-            stream.reset_fast()
-        url = stream.resolve(video_id)
-        exp_raw = parse_qs(urlparse(url).query).get("expire", [None])[0]
-        try:
-            exp_ts = float(exp_raw) if exp_raw is not None else None
-        except (TypeError, ValueError):
-            exp_ts = None
-        if exp_ts is None or not math.isfinite(exp_ts):
-            exp_ts = time.time() + 3 * 3600
-        expires_at = exp_ts - 600
-        with _streams_lock:
-            if _streams_gen.get(video_id, 0) == my_gen:
-                _streams[video_id] = (url, expires_at)
-                if len(_streams) > 500:
-                    for k in sorted(_streams, key=lambda k: _streams[k][1])[:100]:
-                        _streams.pop(k, None)
-        if slot is not None:
-            slot[1] = url
-        return url
-    except Exception as exc:  # KeyboardInterrupt and SystemExit stay with this thread; finally still frees the slot
-        if slot is not None:
-            slot[2] = exc
-        raise
-    finally:
-        if slot is not None:
-            with _streams_lock:
-                if _streams_inflight.get(video_id) is slot:
-                    _streams_inflight.pop(video_id, None)
-            slot[0].set()
+    return _DEFAULT_RUNTIME.streams.resolve(video_id, fresh=fresh)
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------
@@ -794,81 +551,34 @@ def fail_interrupted_imports() -> int:
 
 def _forget_feeds(account: str) -> None:
     """Drop this account's built feeds (and the agent feed, for the owner) so the next one starts from scratch."""
-    keys = ("owner", "agent") if account == OWNER else (f"owner:{account}",)
-    to_cancel: list[threading.Timer] = []
-    for cache_key in keys:
-        with _spares_guard:
-            _spare_gen[cache_key] = _spare_gen.get(cache_key, 0) + 1
-            _spares.pop(cache_key, None)
-            _spare_again.pop(cache_key, None)
-            old_timer = _spare_timers.pop(cache_key, None)
-            _feeds.pop(cache_key, None)
-        if old_timer is not None:
-            to_cancel.append(old_timer)
-    for timer in to_cancel:
-        timer.cancel()
+    _DEFAULT_RUNTIME.feeds.forget(account)
 
 
 def _start_spare(scope: str, account: str, key: str, promote: bool = False, fresh: bool = False) -> None:
-    """Build the next feed in the background, from the impressions of the one just served. One build at a
-    time: asked again while one runs, it builds once more after (the running one used older listening)."""
-    building = _spare_lock(key)
-    if not building.acquire(blocking=False):  # taken here, not in the thread, so two reads can't both start
-        with _spares_guard:
-            p, f = _spare_again.get(key, (False, False))
-            _spare_again[key] = (p or promote, f or fresh)
-        return
-
-    def release() -> None:
-        building.release()
-        with _spares_guard:
-            _spares_guard.notify_all()  # a refresh waiting for this build stops waiting
-            again = _spare_again.pop(key, None)  # asked for after the builder's last look (or it failed)
-        if again is not None:
-            _start_spare(scope, account, key, *again)
-
-    def run() -> None:
-        d = None
-        try:
-            d = Deck(scope, account=account)
-            d._build_spare(key, promote, fresh)
-        except Exception:
-            logger.exception("building the next Genius feed failed")
-        finally:
-            if d is not None:
-                d.close()
-            release()
-
-    try:
-        threading.Thread(target=run, name="tapedeck-feed-spare", daemon=True).start()
-    except RuntimeError:  # can't start a thread: never leave the lock held, or every refresh would hang
-        logger.exception("could not start building the next Genius feed")
-        building.release()
-        with _spares_guard:
-            _spare_again.pop(key, None)
-            _spares_guard.notify_all()
+    """Build the next feed in the background on the default runtime."""
+    _DEFAULT_RUNTIME.feeds.start_spare(
+        scope,
+        account,
+        key,
+        make_deck=lambda s, a: Deck(s, account=a, runtime=_DEFAULT_RUNTIME),
+        promote=promote,
+        fresh=fresh,
+    )
 
 
-def _fire_spare_timer(scope: str, account: str, cache_key: str, gen: int, promote: bool, fresh: bool) -> None:
-    with _spares_guard:
-        if _spare_timers.get(cache_key) is threading.current_thread():
-            _spare_timers.pop(cache_key, None)
-        if _spare_gen.get(cache_key, 0) != gen:
-            return
-    _start_spare(scope, account, cache_key, promote=promote, fresh=fresh)
-
-
-def _bulk_thread(iid: int, account: str, ytm: YTM | None = None) -> threading.Thread:
+def _bulk_thread(iid: int, account: str, ytm: YTM | None = None, runtime: Runtime | None = None) -> threading.Thread:
     """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`."""
+    rt = runtime or _DEFAULT_RUNTIME
+
     def run():
-        bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached,
+        bulk.run(iid, account, ytm or rt.shared_ytm(), lambda a: Store(account=a), match_cached,
                  match_fresh=match_cached_status)
-        _forget_feeds(account)  # imported likes and artists show in the next feed
+        rt.feeds.forget(account)  # imported likes and artists show in the next feed
 
     return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
 
 
-def resume_imports() -> int:
+def resume_imports(runtime: Runtime | None = None) -> int:
     """At start: carry on with every library import a stopped server left half done. These are owed, so they don't
     wait for room under IMPORTS_MAX (finished ones are let go when the next import is checked)."""
     try:
@@ -878,7 +588,7 @@ def resume_imports() -> int:
         return 0
     started = 0
     for iid, account in todo:
-        t = _bulk_thread(iid, account)
+        t = _bulk_thread(iid, account, runtime=runtime)
         try:
             t.start()
         except RuntimeError:
@@ -896,8 +606,14 @@ def _playlist_name(name) -> str:
     return name.strip()[:120]
 
 
+def _deck_factory(rt: Runtime):
+    """Build a standalone Deck factory bound only to `rt` (never retaining a calling Deck instance)."""
+    return lambda scope, account: Deck(scope, account=account, runtime=rt)
+
+
 class Deck:
-    def __init__(self, scope: str = "owner", ytm: YTM | None = None, account: str = OWNER):
+    def __init__(self, scope: str = "owner", ytm: YTM | None = None, account: str = OWNER,
+                 runtime: Runtime | None = None):
         """scope: "owner" (a person, full access to their own data) or "agent" (filtered, permission-gated).
         account: whose data. Agents always see the owner account's data, filtered."""
         self.scope = scope
@@ -905,9 +621,21 @@ class Deck:
         self.admin = scope == "owner" and self.account == OWNER
         # Feed cache key: the existing "owner"/"agent" keys stay the same for the owner account.
         self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
+        self.runtime = runtime if runtime is not None else _DEFAULT_RUNTIME
         self.store = Store(account=self.account)
         self.log = Log(store=self.store)
-        self.ytm = ytm or shared_ytm()
+        self.ytm = ytm if ytm is not None else self.runtime.shared_ytm()
+
+    def _prefetch_ids(self, video_ids) -> int:
+        if self.runtime is _DEFAULT_RUNTIME:
+            return prefetch(video_ids)
+        return self.runtime.streams.prefetch(video_ids)
+
+    def _prefetch_feed(self, shelves: list[dict]) -> None:
+        if self.runtime is _DEFAULT_RUNTIME:
+            _prefetch_feed(shelves)
+        else:
+            self.runtime.streams.prefetch_feed(shelves)
 
     @cached_property
     def rules_list(self) -> list[dict]:
@@ -949,14 +677,14 @@ class Deck:
         if kind == "all":  # one upstream call for the app's merged list
             found = {k: self._catalog(v[:clamp(limit, 1, 50, 20)]) for k, v in self.ytm.search_all(q).items()}
             if self.scope == "owner":
-                prefetch([t["video_id"] for t in found["songs"] if t.get("video_id")][:3])
+                self._prefetch_ids([t["video_id"] for t in found["songs"] if t.get("video_id")][:3])
             return found
         fn = {"songs": self.ytm.search, "albums": self.ytm.search_albums, "artists": self.ytm.search_artists}.get(kind)
         if not fn:
             raise ValueError("kind must be songs, albums, artists or all")
         results = self._catalog(fn(q, clamp(limit, 1, 50, 20)))
         if self.scope == "owner":
-            prefetch([t["video_id"] for t in results if t.get("video_id")][:3])
+            self._prefetch_ids([t["video_id"] for t in results if t.get("video_id")][:3])
         return results
 
     def lyrics(self, video_id: str) -> dict:
@@ -1004,213 +732,40 @@ class Deck:
         ~10-15 s of paced YouTube Music calls). Only a first build, a privacy-rule change or Refresh waits."""
         self._allowed("feed", "your feed")
         refresh = refresh and self.scope == "owner"  # agents can't force expensive rebuilds
-        sig = self._sig()
-        base = _feeds.get(self.key)
-        must = not base or base.get("sig") != sig
-        expired = bool(base) and time.time() - base["generated"] > FEED_TTL
-        cleared = False
-        if refresh or must or (expired and _wait):
-            with _feed_lock(self.key):  # only builders wait here; readers of a cached feed never do
-                base = _feeds.get(self.key)
-                must = not base or base.get("sig") != sig
-                expired = bool(base) and time.time() - base["generated"] > FEED_TTL
-                if refresh or must or expired:
-                    with _spares_guard:
-                        gen = _spare_gen.get(self.key, 0)
-                    shown = _impressions(base) if base and not must else {}
-                    spare = self._take_spare(sig) if (refresh or expired) and not must else None
-                    new = spare or self._build(shown)
-                    if base and not must and len(new["shelves"]) < len(base["shelves"]) // 2:
-                        # YouTube Music failing mid-build (rate limit, outage) yields a near-empty feed: keep the
-                        # good one and try again in 5 minutes instead of caching the thin one for 30.
-                        logger.warning("Genius rebuild came back thin (%d shelves vs %d); keeping the old feed",
-                                       len(new["shelves"]), len(base["shelves"]))
-                        base["generated"] = time.time() - FEED_TTL + 300
-                        return self._serve(base)
-                    base = new
-                    base["sig"] = sig  # a rule added anywhere (CLI too) invalidates the agent feed
-                    if not spare:  # a spare keeps the count it was built from
-                        base["events"] = self._tuning_count()
-                    base["shown"] = shown
-                    with _spares_guard:
-                        cleared = _spare_gen.get(self.key, 0) != gen
-                        if not cleared:
-                            _feeds[self.key] = base
-                    if not cleared:
-                        if self.scope == "owner":
-                            _prefetch_feed(base["shelves"])
-                        if refresh or spare:
-                            _start_spare(self.scope, self.account, self.key)
-                expired = False
-        if expired:
-            start_refresh = False
-            with _refresh_lock:
-                if self.key not in _refreshing and not _feed_lock(self.key).locked():
-                    _refreshing.add(self.key)
-                    start_refresh = True
-            if start_refresh:
-                scope, account, cache_key = self.scope, self.account, self.key
-
-                def rebuild():
-                    d = None
-                    try:
-                        d = Deck(scope, account=account)
-                        d.feed(_wait=True)
-                    except Exception:
-                        logger.exception("background Genius rebuild failed")
-                    finally:
-                        if d is not None:
-                            d.close()
-                        with _refresh_lock:
-                            _refreshing.discard(cache_key)
-                try:
-                    threading.Thread(target=rebuild, name="tapedeck-feed-refresh", daemon=True).start()
-                except RuntimeError:
-                    with _refresh_lock:
-                        _refreshing.discard(cache_key)
-                    logger.exception("could not start background Genius rebuild")
-        elif self.scope == "owner" and not refresh and not cleared:
-            self._keep_spare_ready()
-        return self._serve(base)
+        return self.runtime.feeds.get_feed(self, refresh=refresh, wait=_wait, make_deck=_deck_factory(self.runtime))
 
     def _sig(self) -> str:
         return "" if self.scope == "owner" else self.filter.signature
 
     def _build(self, shown: dict) -> dict:
         exclude = None if self.scope == "owner" else self.filter.hidden
+        out = self.runtime.shared_outside()
         return build(self.store, self.ytm, self.log.owned(), random.Random(), exclude=exclude,
-                     shown=shown, outside=shared_outside().similar,
-                     outside_artist=shared_outside().artist_similar,
+                     shown=shown, outside=out.similar,
+                     outside_artist=out.artist_similar,
                      resolve=lambda t: resolve_outside(self.ytm, self.store, t),
-                     personal_home=(lambda: shared_visitor().home()) if self.admin else None,
+                     personal_home=(lambda: self.runtime.shared_visitor().home()) if self.admin else None,
                      catalog=self.ytm.catalog)
 
     def _take_spare(self, sig: str) -> dict | None:
-        """The feed built ahead, if it still fits: same privacy rules, under the TTL, and not from before a history
-        clear. Songs disliked or skipped since it was built are taken out of it, so a verdict shows on this
-        refresh without a wait. Waits only when none is ready and one is being built right now."""
-        building = _spare_lock(self.key)
-        with _spares_guard:
-            spare = _pop_spare(self.key)
-            # Part built already: waiting for it beats a build from scratch. Woken when it lands, not when the
-            # builder's queue of rebuilds is done; the timeout re-checks so a missed wake-up can't hang a refresh.
-            while spare is None and building.locked():
-                _spares_guard.wait(1)
-                spare = _pop_spare(self.key)
-            gen = _spare_gen.get(self.key, 0)
-        if not spare or spare.get("sig") != sig or time.time() - spare["generated"] > FEED_TTL:
-            return None
-        if spare.get("gen") != gen:  # built from listening history that was cleared since
-            return None
-        gone = self.store.disliked() | self.store.recent_skips()
-        for s in spare["shelves"]:
-            s["items"] = [t for t in s.get("items") or [] if t.get("video_id") not in gone]
-        spare["shelves"] = [s for s in spare["shelves"] if s["items"]]
-        return spare
+        return self.runtime.feeds.take_spare(self, sig)
 
     def _keep_spare_ready(self) -> None:
-        """On an ordinary read: top up what is built ahead, or redo it if it will expire soon."""
-        if self.key not in _feeds:
-            return
-        with _spares_guard:
-            ready = list(_spares.get(self.key) or [])
-        if _spare_lock(self.key).locked():
-            return
-        if ready and time.time() - ready[0]["generated"] > FEED_TTL - 300:
-            _start_spare(self.scope, self.account, self.key, fresh=True)
-        elif len(ready) < SPARE_DEPTH:
-            _start_spare(self.scope, self.account, self.key)
+        self.runtime.feeds.keep_spare_ready(self, make_deck=_deck_factory(self.runtime))
 
     def _start_spare(self, promote: bool = False, fresh: bool = False) -> None:
-        _start_spare(self.scope, self.account, self.key, promote=promote, fresh=fresh)
+        self.runtime.feeds.start_spare(
+            self.scope, self.account, self.key, make_deck=_deck_factory(self.runtime), promote=promote, fresh=fresh
+        )
 
     def _spare_soon(self) -> None:
-        """After new listening: once Genius would retune (FEED_REBUILD_AFTER new plays or verdicts), redo the feed
-        built ahead after SPARE_QUIET seconds without another one, so a burst of skips costs one build."""
-        base = _feeds.get(self.key)
-        if not base:
-            return
-        with _spares_guard:
-            ready = list(_spares.get(self.key) or [])
-            gen = _spare_gen.get(self.key, 0)
-        count = self._tuning_count()
-        if ready and count - ready[0].get("events", 0) < FEED_REBUILD_AFTER:
-            return
-        promote = count - base.get("events", 0) >= FEED_REBUILD_AFTER  # the next open shows it re-ranked too
-        timer = threading.Timer(
-            SPARE_QUIET, _fire_spare_timer, args=(self.scope, self.account, self.key, gen, promote, True)
-        )
-        timer.daemon = True
-        with _spares_guard:
-            if _spare_gen.get(self.key, 0) != gen or self.key not in _feeds:
-                return
-            old = _spare_timers.pop(self.key, None)
-            _spare_timers[self.key] = timer
-        if old:
-            old.cancel()
-        timer.start()
+        self.runtime.feeds.schedule_retune(self, make_deck=_deck_factory(self.runtime))
 
     def _build_spare(self, key: str, promote: bool = False, fresh: bool = False) -> None:
-        """Runs holding _spare_lock(key). With `fresh`, replace what is built ahead (from older listening), and
-        with `promote` first build a new current feed too; then top up to SPARE_DEPTH. Each result is swapped in
-        only when done, so whatever is ready stays usable the whole time."""
-        while True:
-            ok = self._build_ahead(key, promote, fresh)
-            while ok:
-                with _spares_guard:
-                    if len(_spares.get(key) or []) >= SPARE_DEPTH:
-                        break
-                ok = self._build_ahead(key, False, False)
-            with _spares_guard:
-                if key not in _spare_again:
-                    return
-                promote, fresh = _spare_again.pop(key)
+        self.runtime.feeds.build_spare(self, key, promote=promote, fresh=fresh)
 
     def _build_ahead(self, key: str, promote: bool, fresh: bool) -> bool:
-        base = _feeds.get(key)
-        if not base:
-            return False
-        events, sig = self._tuning_count(), self._sig()
-        with _spares_guard:
-            gen = _spare_gen.get(key, 0)
-        current = None
-        if promote:
-            current = self._build(_impressions(base))
-            if len(current["shelves"]) < len(base["shelves"]) // 2:
-                return False  # YouTube Music failed mid-build; keep what is there
-            current.update(sig=sig, events=events, shown=_impressions(base))
-        with _spares_guard:
-            ready = list(_spares.get(key) or [])
-        after = current or (ready[-1] if ready and not fresh else base)  # what this one is shown after
-        shown = _impressions(after)
-        spare = self._build(shown)
-        if len(spare["shelves"]) < len(base["shelves"]) // 2:
-            return False  # YouTube Music failed mid-build; the next refresh builds on the spot instead
-        spare.update(sig=sig, events=events, gen=gen, shown=shown)
-        now = _feeds.get(key)
-        with _spares_guard:
-            cleared = _spare_gen.get(key, 0) != gen
-        if now is None or now.get("sig") != sig or cleared:
-            return False  # history cleared or rules changed while building: built from the old state
-        # Never wait for the feed lock here: a refresh holding it may be waiting for this build (_take_spare).
-        feed_lock = _feed_lock(key)
-        if current and now is base and feed_lock.acquire(blocking=False):
-            promoted = False
-            try:
-                with _spares_guard:
-                    if _feeds.get(key) is base and _spare_gen.get(key, 0) == gen:
-                        _feeds[key] = current
-                        promoted = True
-                if promoted and self.scope == "owner":
-                    _prefetch_feed(current["shelves"])
-            finally:
-                feed_lock.release()
-        with _spares_guard:
-            if _spare_gen.get(key, 0) != gen:
-                return False
-            _spares[key] = [spare] if fresh else [*(_spares.get(key) or []), spare][-SPARE_DEPTH:]
-            _spares_guard.notify_all()
-        return True
+        return self.runtime.feeds._build_ahead(self, key, promote, fresh)
 
     def _serve(self, base: dict) -> dict:
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
@@ -1373,7 +928,7 @@ class Deck:
                 iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
             except ImportRunning as e:  # two uploads at once: the second one stops here
                 raise Conflict(str(e)) from e
-            t = _bulk_thread(iid, account, self.ytm)
+            t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime)
             t.start()
             started = True
             with _imports_lock:
@@ -1431,7 +986,7 @@ class Deck:
         removed = self.store.delete_history(entry_id)
         if entry_id is not None and not removed:
             raise NotFound("no such history entry")
-        _forget_feeds(self.account)  # rebuild from what's left
+        self.runtime.feeds.forget(self.account)  # rebuild from what's left
         return removed
 
     # ---- onboarding: taste picks (owner and people, never agents) ----------------------------
@@ -1460,7 +1015,7 @@ class Deck:
                     t = t.to_dict() if isinstance(t, Track) else t
                     if t.get("video_id") and t.get("artist_id"):
                         add((t.get("artists") or [""])[0], t["artist_id"])
-        _fetch_portraits(self.ytm, out)
+        _fetch_portraits(self.ytm, out, pool=self.runtime.io_pool())
         return {"artists": out, "picked": self.store.picks()}
 
     def taste_seed(self, artists) -> dict:
@@ -1478,7 +1033,7 @@ class Deck:
             cover = a.get("cover") if isinstance(a.get("cover"), str) else None
             clean.append({"artist_id": a["artist_id"], "name": name.strip()[:120], "cover": cover})
         n = self.store.set_picks(clean)
-        _forget_feeds(self.account)
+        self.runtime.feeds.forget(self.account)
         return {"picked": n}
 
     # ---- Profile page (owner and people, never agents) ---------------------------------------
@@ -1490,7 +1045,7 @@ class Deck:
         s = self.store
         username = s.login_for(self.account)
         top = s.top_artists_since(now - 30 * 86400, 5)
-        _fetch_portraits(self.ytm, top)
+        _fetch_portraits(self.ytm, top, pool=self.runtime.io_pool())
         # The owner's library is the whole library; a person counts only the songs their own downloads saved.
         downloads = self.log.count() if self.admin else self.log.count_for(self.account)
         lists = s.playlists()
@@ -1583,9 +1138,9 @@ class Deck:
             seed = {}
         if seed.get("title"):  # its audio version (another id) and other services' copies mustn't come back
             banned_keys.add(_song_key(seed))
-        pool = _io_pool()
+        pool = self.runtime.io_pool()
         yt = pool.submit(self.ytm.radio, video_id, 50)
-        out = pool.submit(shared_outside().similar, seed) if seed else None
+        out = pool.submit(self.runtime.shared_outside().similar, seed) if seed else None
         fav = pool.submit(self.ytm.radio, top[0]["track"]["video_id"], 25) if top else None
         try:
             votes = {"youtube": [t.to_dict() for t in yt.result()]}
@@ -1638,7 +1193,7 @@ class Deck:
             per_artist[lead] = per_artist.get(lead, 0) + 1
             picks.append(dict(t))
         if self.scope == "owner":
-            prefetch([t["video_id"] for t in picks[:2]])
+            self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
     def event(self, track: dict, event: str) -> None:
@@ -1696,7 +1251,10 @@ class Deck:
                 album=track.get("album"),
                 album_id=track.get("album_id"),
             ):
-                report_play(track["video_id"])
+                if self.runtime is _DEFAULT_RUNTIME:
+                    report_play(track["video_id"])
+                else:
+                    self.runtime.report_play(track["video_id"])
         if event in _TUNING_EVENTS:
             self._spare_soon()
 
@@ -1707,7 +1265,7 @@ class Deck:
         self._owner_only("prefetch")
         if not isinstance(video_ids, list):
             raise BadRequest("video_ids must be a list")
-        return prefetch(video_ids)
+        return self._prefetch_ids(video_ids)
 
     def permissions(self) -> dict:
         return dict(self.perms)  # agents may read their own permissions, so they don't fail blindly
@@ -1827,15 +1385,16 @@ class Deck:
         check_video_id(video_id)
         if self.scope == "owner" and (p := self.log.have(video_id)):
             return "file", p
-        return "url", resolve_stream(video_id)
+        if self.runtime is _DEFAULT_RUNTIME:
+            return "url", resolve_stream(video_id)
+        return "url", self.runtime.streams.resolve(video_id)
 
     def status(self) -> dict:
         import yt_dlp
 
         from . import __version__
-        base = _feeds.get(self.key)
-        with _health_lock:
-            health = dict(_health)
+        base = self.runtime.feeds.get(self.key)
+        health = self.runtime.streams.health_snapshot()
         s = {"version": __version__, "yt_dlp": yt_dlp.version.__version__, "scope": self.scope,
              "queue": _jobs.qsize(), "navidrome": navidrome.configured(),
              "youtube": {k: health[k] for k in ("youtube", "at", "detail")},

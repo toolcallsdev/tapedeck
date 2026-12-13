@@ -843,6 +843,9 @@ impl AudioBackend for NativePlayer {
     fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
     }
+    fn is_draining(&self) -> bool {
+        self.shared.eof.load(Ordering::Acquire)
+    }
     fn is_finished(&self) -> bool {
         self.shared.finished.load(Ordering::Relaxed)
     }
@@ -924,6 +927,30 @@ mod tests {
         p.shared.eof.store(true, Ordering::Relaxed);
         p.seek(30.0);
         assert!(!p.is_finished());
+    }
+
+    #[test]
+    fn is_draining_reflects_decoder_eof_until_seek_or_load() {
+        let (producer, _consumer) = HeapRb::<f32>::new(64).split();
+        let mut p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
+            out_thread: None,
+        };
+        assert!(!p.is_draining());
+        p.load("http://127.0.0.1:9/never");
+        assert!(!p.is_draining());
+        p.shared.eof.store(true, Ordering::Release);
+        assert!(p.is_draining());
+        p.seek(10.0);
+        assert!(!p.is_draining());
+        p.shared.eof.store(true, Ordering::Release);
+        assert!(p.is_draining());
+        p.load("http://127.0.0.1:9/next");
+        assert!(!p.is_draining());
     }
 
     #[test]

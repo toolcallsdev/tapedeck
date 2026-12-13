@@ -212,8 +212,8 @@ pub enum Message {
     AlbumLoaded(u64, Result<Album, String>),
     ArtistLoaded(u64, Result<Artist, String>),
     PlaylistLoaded(u64, Result<Playlist, String>),
-    LibraryLoaded(Result<Vec<Track>, String>),
-    LikesLoaded(Result<Vec<Track>, String>),
+    LibraryLoaded(u64, Result<Vec<Track>, String>),
+    LikesLoaded(u64, Result<Vec<Track>, String>),
     LyricsLoaded(String, Result<Option<Lyrics>, String>),
     /// The wait before asking once more for a song's untimed or missing lyrics is over.
     LyricsRetry(String),
@@ -322,7 +322,7 @@ pub enum Message {
     /// The Library filter field changed.
     LibraryFilter(String),
     // History
-    HistoryLoaded(Result<Vec<HistoryEntry>, String>),
+    HistoryLoaded(u64, Result<Vec<HistoryEntry>, String>),
     /// Play history entry `.0`.
     PlayHistory(usize),
     /// Remove one history entry (`DELETE /api/history/{id}`).
@@ -356,7 +356,7 @@ pub enum Message {
     /// The onboarding (steps 3 to 6, and a replay from Profile).
     Onboard(crate::onboard::Msg),
     // Profile
-    ProfileLoaded(Result<tapedeck_core::Profile, String>),
+    ProfileLoaded(u64, Result<tapedeck_core::Profile, String>),
     /// Edit profile: `Some` starts or types the display name, `None` cancels.
     EditName(Option<String>),
     SaveName,
@@ -1447,15 +1447,15 @@ impl App {
             Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
             Route::Library => {
                 let c = self.client.clone();
-                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let c = self.client.clone();
-                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
             Route::History => {
                 let c = self.client.clone();
-                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
             Route::Activity => self.load_jobs(),
             Route::System => Task::batch([self.load_status(), self.load_jobs()]),
@@ -1469,7 +1469,7 @@ impl App {
             }
             Route::Profile => {
                 let c = self.client.clone();
-                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
             }
             Route::Import => self.load_import(),
             Route::Login | Route::Search | Route::Queue | Route::NowPlaying => Task::none(),
@@ -1853,17 +1853,19 @@ impl App {
                 self.load_my_playlist(id)
             }
             Route::Library => {
+                let session = self.session_gen;
                 if !matches!(self.library, Load::Ready(_)) {
                     self.library = Load::Loading;
                 }
-                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
+                let session = self.session_gen;
                 self.unliked.clear();
                 if !matches!(self.likes, Load::Ready(_)) {
                     self.likes = Load::Loading;
                 }
-                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
             Route::NowPlaying => self.load_lyrics(),
             // Opening the login page checks the address in the form at once.
@@ -1904,23 +1906,25 @@ impl App {
                 self.load_import()
             }
             Route::History => {
+                let session = self.session_gen;
                 self.history_focus = None;
                 self.history_confirm = false;
                 if !matches!(self.history_list, Load::Ready(_)) {
                     self.history_list = Load::Loading;
                 }
-                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
             Route::Queue => {
                 let t: Vec<Track> = self.queue.tracks().to_vec();
                 self.want_covers(t.iter(), PX_SMALL, true)
             }
             Route::Profile => {
+                let session = self.session_gen;
                 self.name_edit = None;
                 if !matches!(self.profile, Load::Ready(_)) {
                     self.profile = Load::Loading;
                 }
-                Task::perform(async move { c.profile().await.map_err(err) }, Message::ProfileLoaded)
+                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
             }
             _ => Task::none(),
         };
@@ -2369,7 +2373,8 @@ impl App {
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
             Message::Onboard(m) => self.onboard(m),
-            Message::ProfileLoaded(Ok(p)) => {
+            Message::ProfileLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::ProfileLoaded(_, Ok(p)) => {
                 let covers: Vec<Track> = p
                     .top_artists
                     .iter()
@@ -2380,7 +2385,7 @@ impl App {
                 self.profile = Load::Ready(p);
                 Task::batch([self.want_covers(covers.iter(), PX_SHELF, true), self.want_covers(rows.iter(), PX_SMALL, true)])
             }
-            Message::ProfileLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.profile = Load::Failed(e)),
+            Message::ProfileLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| a.profile = Load::Failed(e)),
             Message::EditName(v) => {
                 let starting = self.name_edit.is_none() && v.is_some();
                 self.name_edit = v;
@@ -2499,7 +2504,8 @@ impl App {
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.playlist = Load::Failed(e)),
             },
-            Message::LibraryLoaded(r) => match r {
+            Message::LibraryLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::LibraryLoaded(_, r) => match r {
                 Ok(l) => {
                     self.library_shown = filter_rows(&l, &self.library_filter);
                     let shown: Vec<Track> = self.library_shown.iter().take(40).cloned().collect();
@@ -2509,7 +2515,8 @@ impl App {
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| a.library = Load::Failed(e)),
             },
-            Message::LikesLoaded(r) => match r {
+            Message::LikesLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::LikesLoaded(_, r) => match r {
                 Ok(l) => {
                     let t = self.want_covers(l.iter().take(40), PX_SMALL, true);
                     self.likes = Load::Ready(l);
@@ -2901,7 +2908,8 @@ impl App {
                 let c = self.client.clone();
                 Task::perform(async move { c.private_rules().await.map_err(err) }, Message::RulesLoaded)
             }
-            Message::HistoryLoaded(r) => match r {
+            Message::HistoryLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::HistoryLoaded(_, r) => match r {
                 Ok(list) => {
                     let covers: Vec<String> = list.iter().filter_map(|e| e.cover.clone()).collect();
                     self.history_list = Load::Ready(list);
@@ -4733,12 +4741,14 @@ mod tests {
     fn answers_from_before_sign_out_are_dropped() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::SignOut);
-        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("old1", "c")])));
-        let _ = app.update(Message::LikesLoaded(Ok(vec![song("old2", "c")])));
-        let _ = app.update(Message::HistoryLoaded(Ok(Vec::new())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("old1", "c")])));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![song("old2", "c")])));
+        let _ = app.update(Message::HistoryLoaded(0, Ok(Vec::new())));
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
         assert!(matches!(app.library, Load::Idle), "the last account's library");
         assert!(matches!(app.likes, Load::Idle), "the last account's likes");
         assert!(matches!(app.history_list, Load::Idle), "the last account's history");
+        assert!(matches!(app.profile, Load::Idle), "the last account's profile");
     }
 
     /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.
@@ -5129,7 +5139,7 @@ mod tests {
     fn row_menus_act_on_their_row() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..5).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..5).map(|i| song(&format!("r{i}"), "c")).collect())));
         let _ = app.update(Message::PlayRow(0));
         let _ = app.update(Message::OpenMenu(Some(Menu::Row(3))));
         let _ = app.view();
@@ -5203,11 +5213,11 @@ mod tests {
         let _ = app.update(Message::AlbumLoaded(0, Err("502 Bad Gateway: upstream".into())));
         assert!(matches!(app.album, Load::Ready(_)), "a failed refresh must not blank the album");
         // Library and Likes keep their rows the same way.
-        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r1", "c")])));
-        let _ = app.update(Message::LibraryLoaded(Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::LibraryLoaded(0, Err("502 Bad Gateway".into())));
         assert!(matches!(app.library, Load::Ready(_)));
-        let _ = app.update(Message::LikesLoaded(Ok(vec![song("l1", "c")])));
-        let _ = app.update(Message::LikesLoaded(Err("502 Bad Gateway".into())));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![song("l1", "c")])));
+        let _ = app.update(Message::LikesLoaded(0, Err("502 Bad Gateway".into())));
         assert!(matches!(app.likes, Load::Ready(_)));
         // A first load that fails still shows the error.
         let _ = app.update(Message::Go(Route::Album("MPREother".into())));
@@ -5294,7 +5304,7 @@ mod tests {
         // The Library page plays from the filtered rows.
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok(rows.clone())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(rows.clone())));
         let _ = app.update(Message::LibraryFilter("skins".into()));
         let _ = app.view();
         let _ = app.update(Message::PlayRow(0));
@@ -5308,7 +5318,7 @@ mod tests {
         let (mut app, _) = test_app();
         let liked = |id: &str| Track { liked: true, ..song(id, "c") };
         let _ = app.update(Message::Go(Route::Likes));
-        let _ = app.update(Message::LikesLoaded(Ok(vec![liked("l1"), liked("l2")])));
+        let _ = app.update(Message::LikesLoaded(0, Ok(vec![liked("l1"), liked("l2")])));
         let _ = app.update(Message::Like(liked("l1")));
         assert!(app.unliked.contains_key("l1"));
         let _ = app.view();
@@ -5340,7 +5350,7 @@ mod tests {
         let now = crate::when::now_secs();
         let _ = app.update(Message::Go(Route::History));
         let _ = app.view();
-        let _ = app.update(Message::HistoryLoaded(Ok(vec![entry(3, now), entry(2, now - 1.0), entry(1, now - 3.0 * 86_400.0)])));
+        let _ = app.update(Message::HistoryLoaded(0, Ok(vec![entry(3, now), entry(2, now - 1.0), entry(1, now - 3.0 * 86_400.0)])));
         assert_eq!(app.history_rows.len(), 5);
         assert_eq!(app.history_rows[0], HRow::Day("Today".into()));
         assert!(matches!(&app.history_rows[3], HRow::Day(d) if d != "Today" && d != "Yesterday"));
@@ -5603,7 +5613,7 @@ mod tests {
     fn a_failed_song_marks_its_row_and_retries() {
         let (mut app, calls) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("bad", "c"), song("ok", "c")])));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("bad", "c"), song("ok", "c")])));
         let _ = app.update(Message::PlayRow(0));
         app.row_errors.insert("bad".into(), play_error("server said 502").to_owned());
         assert_eq!(app.row_errors.get("bad").map(String::as_str), Some("YouTube refused the audio for this song"));
@@ -5706,7 +5716,7 @@ mod tests {
     fn scroll_bench_runs_on_a_500_row_library() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..500).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..500).map(|i| song(&format!("r{i}"), "c")).collect())));
         let (_, span) = app.bench_target();
         // 34 px list header + 500 rows of 48, less the 900 px viewport.
         assert_eq!(span, th::LIST_HEAD + 500.0 * th::ROW - 900.0);
@@ -5900,7 +5910,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
         let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::LibraryLoaded(Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
         let _ = app.update(Message::OpenMenu(Some(Menu::Row(1))));
         let _ = app.view();
         let _ = app.update(Message::RowAction(1, RowAct::AddTo));
@@ -6200,7 +6210,7 @@ mod tests {
                 let _ = app.update(Message::RenameSubmit);
             }
             let _ = app.update(Message::Go(Route::Library));
-            let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r0", "c")])));
+            let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("r0", "c")])));
             let list = app.pl_sync.list.0;
             app.list_view.0 = 120.0;
             let r = Err("server said 500".into());
@@ -6482,7 +6492,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Profile));
         assert!(matches!(app.profile, Load::Loading));
-        let _ = app.update(Message::ProfileLoaded(Ok(profile())));
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
         let _ = app.view();
         let _ = app.update(Message::Resized(Size::new(1280.0, 720.0)));
         let _ = app.view();

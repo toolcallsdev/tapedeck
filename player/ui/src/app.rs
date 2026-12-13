@@ -2655,6 +2655,7 @@ impl App {
             Message::TogglePlay => {
                 if self.audio.is_playing() {
                     self.audio.pause();
+                    self.queue.on_pause();
                 } else if self.queue.current().is_some() {
                     self.audio.play();
                 }
@@ -3791,6 +3792,7 @@ impl App {
             self.sleep = None;
             self.sleep_gain = 1.0;
             self.audio.pause();
+            self.queue.on_pause();
             self.audio.set_volume(self.volume);
             self.held_at_end |= finished;
             return self.run(fx);

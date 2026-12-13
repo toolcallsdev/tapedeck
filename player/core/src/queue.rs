@@ -295,6 +295,11 @@ impl Queue {
         vec![Effect::Pause]
     }
 
+    /// The user paused: an Autoplay fetch still in flight still queues its picks, but does not start playing.
+    pub fn on_pause(&mut self) {
+        self.play_when_fetched = false;
+    }
+
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     pub fn enqueue(&mut self, t: &Track, next: bool, position: f64) -> Vec<Effect> {
         let Some(id) = vid(t) else { return Vec::new() };

@@ -1791,6 +1791,9 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        // The sleep and speaker menus close with the page they were opened on.
+        self.sleep_menu = false;
+        self.speakers = None;
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
         self.list_view.0 = 0.0;
@@ -3965,7 +3968,6 @@ impl App {
             K::Named(Named::ArrowDown) if cmd => self.update(Message::Volume(self.volume - 0.05)),
             K::Named(Named::ArrowRight) if cmd => self.update(Message::Next),
             K::Named(Named::ArrowLeft) if cmd => self.update(Message::Prev),
-            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
                 Task::none()
@@ -3978,6 +3980,8 @@ impl App {
                 self.speakers = None;
                 Task::none()
             }
+            // An open menu closes first; only then does Escape leave the full-screen player.
+            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) => {
                 self.focus = None;
                 self.queue_focus = None;
@@ -4822,6 +4826,75 @@ mod tests {
         let _ = app.update(Message::SleepMenu(true));
         let _ = app.update(Message::SleepTimer(None));
         assert!(app.sleep.is_none() && !app.sleep_menu);
+    }
+
+    /// On the full-screen player, Escape closes an open sleep menu first and only then leaves the page; leaving
+    /// some other way never leaves the menu open on the page behind.
+    #[test]
+    fn escape_closes_the_sleep_menu_before_leaving_the_player_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.sleep_menu, "the first Escape closes the menu");
+        assert_eq!(app.route, Route::NowPlaying, "and stays on the player page");
+        let _ = app.update(named_key(Named::Escape, false));
+        assert_eq!(app.route, Route::Library, "the second Escape goes back");
+        // The speaker menu is the same.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SpeakerMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.speakers.is_none() && app.route == Route::NowPlaying);
+        // Leaving by a click or shortcut closes a menu left open.
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::Go(Route::Discover));
+        assert!(!app.sleep_menu && app.speakers.is_none());
+    }
+
+    /// The sleep timer set for the end of the song wins over Repeat One and Repeat All: the song ends, nothing
+    /// replays or wraps, and Play carries on from the held end.
+    #[test]
+    fn end_of_song_sleep_beats_repeat_one_and_all() {
+        for mode in [Repeat::One, Repeat::All, Repeat::Off] {
+            let (mut app, calls) = test_app_with(Store { repeat: mode, ..Default::default() });
+            let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+            let loads = calls.borrow().loads;
+            let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+            calls.borrow_mut().finished = true;
+            for _ in 0..3 {
+                let _ = app.update(Message::Tick(Instant::now()));
+            }
+            assert!(calls.borrow().paused && app.sleep.is_none(), "{mode:?}: the music stopped and the timer is spent");
+            assert_eq!(calls.borrow().loads, loads, "{mode:?}: nothing replayed or wrapped while asleep");
+            assert_eq!(app.queue.current_index(), Some(1), "{mode:?}");
+        }
+    }
+
+    /// Removing the song that plays last, under Repeat All, goes to the first song and never asks Autoplay.
+    #[test]
+    fn removing_the_last_playing_song_under_repeat_all_goes_to_the_first() {
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::All, ..Default::default() });
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c"), song("v3", "c")], 2));
+        let _ = app.update(Message::QueueRemove(2));
+        assert_eq!(app.queue.current_index(), Some(0));
+        assert!(!app.queue.is_fetching());
+        assert_eq!(app.queue.tracks().len(), 2);
+    }
+
+    /// Autoplay asked while Repeat was Off, then Repeat All switched on before it answered: the answer adds nothing.
+    #[test]
+    fn a_late_autoplay_answer_adds_nothing_once_repeat_all_is_on() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+        assert!(app.queue.is_fetching(), "the last song asked Autoplay");
+        let g = app.queue.generation();
+        let _ = app.update(Message::CycleRepeat);
+        assert_eq!(app.queue.repeat(), Repeat::All);
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        assert_eq!(app.queue.tracks().len(), 2, "the late picks were dropped");
+        assert!(!app.queue.is_fetching());
     }
 
     #[test]

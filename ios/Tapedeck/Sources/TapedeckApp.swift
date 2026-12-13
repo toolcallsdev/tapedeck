@@ -33,16 +33,28 @@ struct RootView: View {
             Th.window().ignoresSafeArea()
             VStack(spacing: 0) {
                 ShellHeader()
-                #if DEBUG
-                // `-TapedeckOpen Search` shows the Search page in place of Discover until the bottom bar exists.
-                if BrowseDemo.argument("-TapedeckOpen") == "Search" { SearchPage() } else { DiscoverView() }
-                #else
-                DiscoverView()
-                #endif
+                page
             }
             // The floating capsule (370 × 60, `Th.capsuleSide390` from each side, `Th.capsuleBottom390` above the
             // bottom) goes here, on top of the page. Pages already end their scroll with `Th.capsuleClearance390`.
         }
+    }
+
+    /// Debug builds launched with `-TapedeckOpen <Name>` show that page in place of Discover, until the bar exists.
+    @ViewBuilder private var page: some View {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        let open = args.firstIndex(of: "-TapedeckOpen").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? ""
+        switch open {
+        case "Search": SearchPage()
+        case "Library": LibraryPage()
+        case "Likes": LikesPage()
+        case "Activity": ActivityPage()
+        default: DiscoverView()
+        }
+        #else
+        DiscoverView()
+        #endif
     }
 }
 

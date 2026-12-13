@@ -47,6 +47,8 @@ final class Router {
 struct AppShell: View {
     @State private var router = Router()
     @State private var dockHeight: CGFloat = 0
+    @Environment(Session.self) private var session
+    @Environment(Player.self) private var player
 
     var body: some View {
         GeometryReader { geo in
@@ -75,6 +77,9 @@ struct AppShell: View {
         }
         .background(Th.window().ignoresSafeArea())
         .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        .fullScreenCover(isPresented: $router.nowPlayingOpen) {
+            NowPlayingPage().environment(session).environment(player)
+        }
         .environment(router)
     }
 

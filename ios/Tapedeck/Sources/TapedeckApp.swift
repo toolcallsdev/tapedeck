@@ -22,7 +22,11 @@ struct TapedeckApp: App {
         WindowGroup {
             Group {
                 if session.signedIn {
+                    #if DEBUG
+                    if NowPlayingPage.openedByLaunchArgument { NowPlayingPage() } else { AppShell().modifier(OnboardingGate()) }
+                    #else
                     AppShell().modifier(OnboardingGate())
+                    #endif
                 } else {
                     LoginView()
                 }

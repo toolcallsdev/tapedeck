@@ -19,3 +19,5 @@ system -TapedeckDemo -TapedeckOpen System
 system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
 onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
 onboarding-done -TapedeckDemo -TapedeckOnboard Done
+nowplaying -TapedeckDemo -TapedeckOpen NowPlaying
+nowplaying-upnext -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckUpNext

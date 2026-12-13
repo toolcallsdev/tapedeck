@@ -40,6 +40,8 @@ final class NowPlayingModel {
     @ObservationIgnored private var sleepTask: Task<Void, Never>?
     /// The song the sleep timer last saw, and where it was.
     @ObservationIgnored private var sleepSong: (id: String, time: Double, duration: Double)?
+    /// The timer is waiting to hear that the player's song changed.
+    @ObservationIgnored private var watchingSong = false
     @ObservationIgnored private weak var session: Session?
     @ObservationIgnored private weak var player: Player?
     @ObservationIgnored private var token: String?
@@ -238,6 +240,23 @@ final class NowPlayingModel {
                 sleepTick()
             }
         }
+        watchSong()
+    }
+
+    /// "The end of this song" hears of a new song the moment the player has it, not a quarter second later, so
+    /// the next song is paused before it is heard.
+    private func watchSong() {
+        guard sleep == .endOfSong, !watchingSong, let player else { return }
+        watchingSong = true
+        withObservationTracking {
+            _ = player.current
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.watchingSong = false
+                self?.sleepTick()
+                self?.watchSong()
+            }
+        }
     }
 
     private func endSleep() {
@@ -263,7 +282,8 @@ final class NowPlayingModel {
                 return
             }
         case .endOfSong:
-            let nearEnd = seen.duration <= 0 || seen.time >= seen.duration - Self.endWindow
+            // A song whose length isn't known yet has not really started: leaving it is a skip, not its end.
+            let nearEnd = seen.duration > 0 && seen.time >= seen.duration - Self.endWindow
             if current != seen.id, nearEnd {
                 // The song ran out and the next one started by itself: hold it, paused, until Play.
                 player.pause()

@@ -38,7 +38,8 @@ extension Th {
     static let motionTint = 0.2
     static let motionLyric = 0.18
 
-    /// iPhone only: the least height the bottom panel keeps inside the safe area. The cover gives way before the
-    /// panel does, so a short phone still shows the switch and the first lyric lines.
-    static let npPanelMin390: CGFloat = 140
+    /// iPhone only: the least height the bottom panel keeps inside the safe area (it also runs under the home
+    /// indicator). The cover gives way before the panel does, so a short phone still shows the switch and the first
+    /// lyric lines; on a phone 812 pt tall or more the cover keeps the column's full width.
+    static let npPanelMin390: CGFloat = 120
 }

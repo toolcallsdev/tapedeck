@@ -348,6 +348,8 @@ private struct SeekBar: View {
     let duration: Double
     @Binding var drag: Double?
     let seek: (Double) -> Void
+    /// The position under the finger. It goes back to nil when the drag ends, and also when iOS cancels it.
+    @GestureState private var dragging: Double? = nil
 
     var body: some View {
         let length = max(duration, 1)
@@ -363,13 +365,13 @@ private struct SeekBar: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { drag = Self.value(at: $0.location.x, in: geo.size.width, of: length) }
-                        .onEnded {
-                            seek(Self.value(at: $0.location.x, in: geo.size.width, of: length))
-                            drag = nil
+                        .updating($dragging) { gesture, state, _ in
+                            state = Self.value(at: gesture.location.x, in: geo.size.width, of: length)
                         }
+                        .onEnded { seek(Self.value(at: $0.location.x, in: geo.size.width, of: length)) }
                 )
         }
+        .onChange(of: dragging) { drag = dragging }
         .frame(height: Th.minTap)
         .padding(.vertical, (Th.seekHit - Th.minTap) / 2)
         .accessibilityElement()

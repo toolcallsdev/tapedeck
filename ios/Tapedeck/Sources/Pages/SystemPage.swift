@@ -73,7 +73,7 @@ struct SystemPage: View {
             SettingsSection(title: "YouTube audio") { youtube(s) }
             SettingsSection(title: "Genius") { genius(s) }
             AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
-            Color.clear.frame(height: max(0, Th.capsuleClearance390 - Th.sectionGap))
+            Color.clear.frame(height: max(0, Th.s24 - Th.sectionGap))
         }
         .padding(.horizontal, Th.pageInset390)
     }

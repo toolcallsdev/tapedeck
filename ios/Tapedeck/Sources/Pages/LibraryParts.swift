@@ -215,7 +215,7 @@ struct LibraryEmpty<Action: View>: View {
         }
         .padding(.horizontal, Th.pageInset390)
         .padding(.top, Th.s24)
-        .padding(.bottom, Th.emptyLift + Th.capsuleClearance390)
+        .padding(.bottom, Th.emptyLift + Th.s24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

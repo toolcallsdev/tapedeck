@@ -21,6 +21,7 @@ const SOUND = wav();
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
 const seen = [];
+const autoplay = { delay: 0, items: [] };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
   if (url.pathname.startsWith("/api/")) {
@@ -30,7 +31,10 @@ const server = http.createServer((req, res) => {
       return res.end(SOUND);
     }
     res.writeHead(200, { "Content-Type": "application/json" });
-    const empty = url.pathname.startsWith("/api/autoplay") || url.pathname.startsWith("/api/jobs");
+    if (url.pathname.startsWith("/api/autoplay")) {  // a slow answer with songs in it, when a test asks for one
+      return setTimeout(() => res.end(JSON.stringify(autoplay.items)), autoplay.delay);
+    }
+    const empty = url.pathname.startsWith("/api/jobs");
     return res.end(JSON.stringify(url.pathname === "/api/whoami" ? { scope: "owner", username: "t" } : empty ? [] : {}));
   }
   const file = path.join(web, url.pathname === "/" ? "index.html" : url.pathname);
@@ -117,6 +121,93 @@ async function until(page, expr, msg, ms = 6000) {
 
     // 6. The full-screen and phone players have the button too.
     ok((await page.evaluate(() => ["#fs-repeat", "#pnp-repeat", "#ps-repeat"].every((q) => document.querySelector(q) && document.querySelector(q).classList.contains("on")))), "the full-screen and phone repeat buttons show the same state");
+    // 7. Autoplay already asked when All is switched on: its picks are dropped, the queue is not grown.
+    const setMode = (m) => page.evaluate((m) => { while (REPEAT !== m) cycleRepeat(); }, m);
+    await setMode("off");
+    autoplay.delay = 1500; autoplay.items = [song("x"), song("y")];
+    await page.evaluate((l) => playList(l, 2), [song("a"), song("b"), song("c")]);
+    await until(page, "P.fetching === true", "Off: Autoplay was asked and has not answered yet");
+    await setMode("all");  // while the answer is on its way
+    await until(page, "P.fetching === false", "the slow Autoplay answer arrived");
+    ok((await page.evaluate(() => P.queue.length)) === 3, "All: the late Autoplay picks were not added to the queue");
+    autoplay.delay = 0; autoplay.items = [];
+
+    // 8. Removing the last, playing song under All goes to the first; Autoplay is not asked.
+    await page.evaluate((l) => playList(l, 2), [song("a"), song("b"), song("c")]);
+    await until(page, "P.i === 2 && !audio.paused", "C plays");
+    seen.length = 0;
+    await page.evaluate(() => removeFromQueue(2));
+    await until(page, "P.i === 0 && P.queue.length === 2 && !audio.paused", "All: after removing the last song the first plays");
+    ok(!seen.some((r) => r.startsWith("GET /api/autoplay")), "All: removing the last song did not ask Autoplay");
+
+    // 9. A sleep timer set for the end of the song wins over One and over All: the song ends and the music stops.
+    for (const mode of ["one", "all"]) {
+      await setMode(mode);
+      await page.evaluate((l) => playList(l, 0), [song("a"), song("b")]);
+      await until(page, "P.i === 0 && !audio.paused && audio.currentTime > 0.1", `${mode}: A plays`);
+      await page.evaluate(() => setSleep("end"));
+      await until(page, "audio.paused", `${mode}: the song ended and the sleep timer stopped it`);
+      await sleep(400);
+      ok((await page.evaluate(() => P.i === 0 && audio.paused && SLEEP.endOfSong === false)), `${mode}: it stayed on A, stopped, with the timer spent`);
+    }
+
+    // 10. A bad saved value falls back to Off.
+    for (const bad of ["bogus", "", "ALL", "constructor", "__proto__", "[object Object]"]) {
+      await page.evaluate((v) => localStorage.setItem("tapedeck.repeat", v), bad);
+      await page.reload();
+      await page.waitForFunction(() => typeof REPEAT === "string");
+      ok((await state()).mode === "off", `saved "${bad}" reads as Off`);
+    }
+    await page.evaluate(() => localStorage.removeItem("tapedeck.repeat"));
+
+    // 11. Every repeat glyph draws pixels (the button looks different with its icon hidden), in every mode.
+    const draws = async (loc) => {
+      // Slide-ups and fades finish first, so both pictures show the settled button.
+      await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect.getComputedTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
+      await sleep(150);
+      const withIcon = await loc.screenshot();
+      await loc.evaluate((b) => { b.querySelector("i").style.visibility = "hidden"; });
+      const without = await loc.screenshot();
+      await loc.evaluate((b) => { b.querySelector("i").style.visibility = ""; });
+      return !withIcon.equals(without);
+    };
+    await page.reload();
+    await page.waitForFunction(() => typeof playList === "function");
+    for (const mode of ["all", "one"]) {
+      await setMode(mode);
+      ok(await draws(page.locator("#repeat")), `dock: the ${mode} glyph draws pixels`);
+    }
+
+    // 12. The phone: the glyphs draw at phone size and Next never touches Repeat, with Play centred.
+    // A "No lyrics" toast can sit over the transport for a few seconds; it is not what is being measured.
+    await page.addStyleTag({ content: "#toast { display: none !important; }" });
+    for (const [w, h] of [[390, 844], [375, 667], [360, 640]]) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.evaluate((l) => playList(l, 0), [song("a"), song("b")]);
+      await until(page, "P.i === 0 && !audio.paused", `${w}x${h}: A plays`);
+      await page.evaluate(() => { pOpenNow(); });
+      await until(page, "!pnp.hidden", `${w}x${h}: Now Playing is open`);
+      for (const [pre, root] of [["pnp", "#pnp"], ["ps", "#psheet"]]) {
+        if (pre === "ps") {  // the sheet covers Now Playing, so it is checked second
+          await page.evaluate(() => { pOpenSheet("queue"); });
+          await until(page, "!psheet.hidden", `${w}x${h}: the Up next sheet is open`);
+        }
+        await sleep(500);  // the slide-up is done
+        for (const mode of ["all", "one"]) {
+          await setMode(mode);
+          ok(await draws(page.locator(`#${pre}-repeat`)), `${w}x${h} ${pre}: the ${mode} glyph draws pixels`);
+        }
+        const r = await page.evaluate(([pre, root]) => {
+          const box = (q) => { const b = document.querySelector(q).getBoundingClientRect(); return { l: b.left, r: b.right, c: (b.left + b.right) / 2 }; };
+          return { prev: box(`#${pre}-prev`), play: box(`#${pre}-toggle`), next: box(`#${pre}-next`), rep: box(`#${pre}-repeat`), row: box(`${root} .p-tp`) };
+        }, [pre, root]);
+        ok(r.prev.r <= r.play.l && r.play.r <= r.next.l, `${w}x${h} ${pre}: Previous, Play and Next do not overlap`);
+        ok(r.next.r <= r.rep.l, `${w}x${h} ${pre}: Next ends (${r.next.r.toFixed(1)}) before Repeat starts (${r.rep.l.toFixed(1)})`);
+        ok(r.rep.r <= r.row.r + 0.5 && r.prev.l >= r.row.l - 0.5, `${w}x${h} ${pre}: the row fits inside its box`);
+        ok(Math.abs(r.play.c - r.row.c) <= 1, `${w}x${h} ${pre}: Play stays centred`);
+      }
+      await page.evaluate(() => pCloseAll());
+    }
     console.log("ALL OK");
   } finally {
     await browser.close();

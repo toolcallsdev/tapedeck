@@ -281,6 +281,13 @@ function topUp(thenPlay = false) {
       if (P.i >= 0 && P.queue.length - 1 - P.i <= 2) topUp();
       return;
     }
+    if (REPEAT === "all") {
+      // Repeat All was switched on while this was in flight: the queue loops now, so these picks are dropped.
+      const play = P.playWhenFetched;
+      P.playWhenFetched = P.fetching = false;
+      if (play && P.i + 1 >= P.queue.length) load(0);
+      return;
+    }
     const have = new Set(P.queue.map((x) => x.video_id));
     const fresh = (more || []).filter((t) => t.video_id && !have.has(t.video_id));
     fresh.forEach((t) => P.auto.add(t.video_id));
@@ -1736,7 +1743,7 @@ function pPeek() {
   } else if (pTab === "lyrics" && d === null) body.replaceChildren(h("p", { text: "Loading lyrics…" }));
   else {
     const nextUp = P.queue.slice(P.i + 1, P.i + 3);
-    body.replaceChildren(...(nextUp.length ? nextUp.map((t) => pRow(t, { end: null, onclick: () => pOpenSheet("queue") })) : [h("p", { text: "Autoplay picks what comes next." })]));
+    body.replaceChildren(...(nextUp.length ? nextUp.map((t) => pRow(t, { end: null, onclick: () => pOpenSheet("queue") })) : [h("p", { text: REPEAT === "all" ? "Repeat all starts this queue again." : "Autoplay picks what comes next." })]));
   }
   document.querySelectorAll('#peek [data-sheet]').forEach((b) => b.classList.toggle("on", b.dataset.sheet === pTab));
 }
@@ -1756,7 +1763,7 @@ function pRenderQueue() {
       h("span", { class: "p-ib sp" }, ficon("speaker-high"))),
     h("div", { class: "p-qcap" }, P.from ? `Next from ${P.from}` : "Up next", h("span", { text: `${rest.length} song${rest.length === 1 ? "" : "s"}` })),
     list,
-    h("div", { class: "p-qcap", text: "Then Autoplay keeps going with songs like these" }));
+    h("div", { class: "p-qcap", text: REPEAT === "all" ? "Then back to the first song" : "Then Autoplay keeps going with songs like these" }));
 }
 function pQueueRow(t, k, list, base) {
   const grip = h("button", { class: "p-ib grip", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));

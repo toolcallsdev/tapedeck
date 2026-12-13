@@ -29,7 +29,7 @@ pub(crate) fn matching_line(n: usize, total: Option<u32>) -> String {
 }
 
 /// Where the person's playlists are listed: in the Now Playing column when it shows, on the Library page when
-/// it doesn't (a window under 1100 pt, or the column hidden), nowhere for a token that can't have playlists.
+/// it doesn't (a window under 1100 pt, the column hidden, or the phone layout), nowhere for a token that can't have playlists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlaylistsAt {
     Column,
@@ -41,7 +41,8 @@ impl App {
     pub(crate) fn playlists_at(&self) -> PlaylistsAt {
         if self.playlists_forbidden() {
             PlaylistsAt::Nowhere
-        } else if self.column_shown() {
+        } else if self.column_shown() && !self.narrow() {
+            // The phone layout has no sidebar, even in a window that is 1100 pt wide but too narrow for the top bar.
             PlaylistsAt::Column
         } else {
             PlaylistsAt::Library

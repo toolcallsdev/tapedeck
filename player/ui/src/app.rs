@@ -4844,12 +4844,14 @@ mod tests {
     fn playlists_are_reachable_at_every_width() {
         let (mut app, _) = test_app();
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "Focus", "importing", 0)])));
-        for w in (600..=1600).step_by(50) {
+        // Every 50 pt, and every 5 pt through the 1100 to 1160 stretch where the column is on but the top bar may not fit.
+        let widths = (600..=1600).step_by(50).chain((1100..=1160).step_by(5));
+        for w in widths {
             let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
             match app.playlists_at() {
-                PlaylistsAt::Column => assert!(app.column_shown() && app.column_playlists().is_some(), "width {w}"),
+                PlaylistsAt::Column => assert!(app.column_shown() && !app.narrow() && app.column_playlists().is_some(), "width {w}"),
                 PlaylistsAt::Library => {
-                    assert!(!app.column_shown(), "width {w}");
+                    assert!(!app.column_shown() || app.narrow(), "width {w}");
                     let _ = app.update(Message::Go(Route::Library));
                     assert!(app.library_playlists().is_some(), "width {w}: the Library page lists the playlists");
                     let _ = app.view();

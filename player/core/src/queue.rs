@@ -246,6 +246,15 @@ impl Queue {
             }
             return out;
         }
+        if self.repeat == Repeat::All {
+            // Repeat All was switched on while this was in flight: the queue loops now, so the picks are dropped.
+            self.fetching = false;
+            let play = std::mem::take(&mut self.play_when_fetched);
+            if play && self.current.is_some_and(|i| i + 1 >= self.tracks.len()) {
+                self.load(0, true, &mut out);
+            }
+            return out;
+        }
         let have: HashSet<String> = self.tracks.iter().filter_map(vid).map(str::to_owned).collect();
         let mut seen = HashSet::new();
         let fresh: Vec<Track> = more
@@ -274,7 +283,16 @@ impl Queue {
             return Vec::new();
         }
         self.fetching = false;
-        if std::mem::take(&mut self.play_when_fetched) { vec![Effect::Pause] } else { Vec::new() }
+        if !std::mem::take(&mut self.play_when_fetched) {
+            return Vec::new();
+        }
+        // Under Repeat All the end of the queue goes back to the first song, answer or no answer.
+        if self.repeat == Repeat::All {
+            let mut out = Vec::new();
+            self.load(0, true, &mut out);
+            return out;
+        }
+        vec![Effect::Pause]
     }
 
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
@@ -637,6 +655,44 @@ mod tests {
         q.set_repeat(Repeat::All);
         assert!(q.prev(1.0).unwrap().iter().any(|e| matches!(e, Effect::Load { index: 2, play: true, .. })));
         assert_eq!(q.current_index(), Some(2));
+    }
+
+    #[test]
+    fn autoplay_asked_before_repeat_all_was_switched_on_adds_nothing() {
+        let mut q = Queue::default();
+        let fx = q.play_list(&[song("a"), song("b")], 1, 0.0);
+        let g = fetch_gen(&fx).expect("Off: the last song asks Autoplay");
+        q.set_repeat(Repeat::All);
+        let fx = q.autoplay_arrived(g, vec![song("x"), song("y")]);
+        assert_eq!(ids(&q), ["a", "b"], "the late picks are dropped");
+        assert!(fx.is_empty() && !q.is_fetching(), "{fx:?}");
+        // Next was pressed at the end while the answer was in flight: under All it wraps instead of waiting.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        q.next(1.0);  // asks to play the first new song when the answer lands
+        q.set_repeat(Repeat::All);
+        let fx = q.autoplay_arrived(g, vec![song("x")]);
+        assert_eq!(ids(&q), ["a", "b"]);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+        // A failed answer under All wraps too, rather than pausing.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        q.next(1.0);
+        q.set_repeat(Repeat::All);
+        let fx = q.autoplay_failed(g);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+    }
+
+    #[test]
+    fn removing_the_last_song_under_repeat_all_goes_to_the_first() {
+        let mut q = Queue::default();
+        q.set_repeat(Repeat::All);
+        q.play_list(&[song("a"), song("b"), song("c")], 2, 0.0);
+        let fx = q.remove(2, true, 0.0);
+        assert_eq!(ids(&q), ["a", "b"]);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+        assert!(fetch_gen(&fx).is_none(), "All never asks Autoplay");
+        assert_eq!(q.current_index(), Some(0));
     }
 
     #[test]

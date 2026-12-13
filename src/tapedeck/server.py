@@ -484,6 +484,9 @@ async def r_backrooms(request):
         return ok(await _thread(lambda: backrooms.status(account)))
     if request.method == "DELETE":
         return ok(await _thread(lambda: backrooms.forget(account)))
+    # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
+    if account != OWNER:
+        raise PermissionError("only the owner account can link Backrooms on this server")
     data = await body(request)
     return ok(await _thread(lambda: backrooms.adopt(account, data)))
 
@@ -1103,6 +1106,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
+        backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
         backrooms.start_keepalive(stop)  # a phone's page can sleep while its song plays on
         try:

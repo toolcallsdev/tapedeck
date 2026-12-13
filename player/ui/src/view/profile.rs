@@ -64,7 +64,13 @@ impl App {
         };
         let mut body = column![self.profile_head(p), Space::new().height(th::S24)];
         if let Some(status) = &self.backrooms {
-            let (caption, controls) = if let Some(name) = &status.username {
+            let (caption, controls) = if let (Some(_), Some(question)) = (&status.username, &status.asking) {
+                // Mouse only, and the safe choice first: Enter or Space can't hand the token over.
+                (question.clone(), row![
+                    w::pill(None, "Don't share", &[], Pill::Primary, true, Some(Message::ShareWithServer(false))),
+                    w::pill(None, "Share", &[], Pill::Ghost, true, Some(Message::ShareWithServer(true)))
+                ])
+            } else if let Some(name) = &status.username {
                 let (label, suffix) = if status.paused { ("Resume sharing", " · Sharing paused") } else { ("Pause sharing", "") };
                 (format!("Connected as @{name}{suffix}"), row![
                     w::pill(None, label, &[], Pill::Ghost, true, Some(Message::PauseSharing)),

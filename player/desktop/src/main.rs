@@ -636,7 +636,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             window::latest().and_then(|id| window::minimize(id, false).chain(window::gain_focus(id)))
         }
         Msg::Backrooms(event) => d.backrooms.update(&mut d.app, event),
-        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms)) => {
+        Msg::App(m @ (Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms | Message::ShareWithServer(_))) => {
             d.backrooms.controls(&mut d.app, m)
         }
         Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),

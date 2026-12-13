@@ -31,6 +31,7 @@ struct TapedeckApp: App {
                     LoginView()
                 }
             }
+            .backroomsLinks()   // the account's Backrooms link, Listen Along and tapedeck:// links
             .environment(session)
             .environment(player)
             .onChange(of: session.signedIn) { _, signedIn in if !signedIn { player.stop() } }

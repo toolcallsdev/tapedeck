@@ -4,8 +4,8 @@ import TapeDeckKit
 import UIKit
 
 /// Sign in by scanning the code the Mac shows under System, "Pair a phone". Full screen: the camera, the frame the code
-/// goes in, and a glass card with the Mac's words and what went wrong. The code is read here and nowhere else; the app
-/// doesn't register the tapedeck:// scheme, so no other app can pass it a link.
+/// goes in, and a glass card with the Mac's words and what went wrong. The code is read here and nowhere else; the
+/// tapedeck:// link handler refuses pair-login, so no other app can pass it one.
 struct PairScanner: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss

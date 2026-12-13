@@ -2,7 +2,8 @@ import Foundation
 
 /// What the Mac's "Pair a phone" QR code holds (`pair_login_link` in `player/core/src/backrooms.rs`):
 /// `tapedeck://pair-login?server=<URL-encoded server address>&code=<code>`. It never carries a token or a password.
-/// The app reads it only from its own camera; it doesn't register the tapedeck:// scheme, so no other app can hand it one.
+/// The app reads it only from its own camera. Its tapedeck:// link handler (`DeepLink`) refuses pair-login, so no other
+/// app can hand it one.
 public struct PairLink: Equatable, Sendable {
     /// The server address, `http` or `https`, with no trailing slash.
     public let server: String

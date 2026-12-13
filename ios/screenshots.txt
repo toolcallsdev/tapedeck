@@ -15,6 +15,13 @@ library -TapedeckDemo -TapedeckOpen Library
 likes -TapedeckDemo -TapedeckOpen Likes
 activity -TapedeckDemo -TapedeckOpen Activity
 downloads -TapedeckDemo -TapedeckOpen Downloads
+profile -TapedeckDemo -TapedeckOpen Profile
+profile-lists -TapedeckDemo -TapedeckOpen Profile -TapedeckScrollTo playlists
+profile-pair -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms unpaired
+profile-listening -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms listening
+history -TapedeckDemo -TapedeckOpen History
+privacy -TapedeckDemo -TapedeckOpen Privacy
+privacy-rules -TapedeckDemo -TapedeckOpen Privacy -TapedeckScrollTo rules
 system -TapedeckDemo -TapedeckOpen System
 system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
 onboarding-taste -TapedeckDemo -TapedeckOnboard Taste

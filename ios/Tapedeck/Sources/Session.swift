@@ -69,6 +69,12 @@ final class Session {
         let c = try Client(address: address)
         _ = try await c.health()
         let login = try await c.login(username: username, password: password)
+        // Downloads belong to one account on one server. A 401 keeps them for the same person signing back in, so a
+        // different account or server clears them here, before anything of the new account is stored.
+        let d = UserDefaults.standard
+        if d.string(forKey: Self.accountKey) != (login.account ?? username) || d.string(forKey: Self.addressKey) != address {
+            DownloadStore.shared.removeAll()
+        }
         Keychain.write(login.token)
         UserDefaults.standard.set(address, forKey: Self.addressKey)
         UserDefaults.standard.set(login.account ?? username, forKey: Self.accountKey)

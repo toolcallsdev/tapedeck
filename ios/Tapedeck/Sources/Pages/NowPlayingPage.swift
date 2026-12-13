@@ -277,7 +277,8 @@ struct NowPlayingPage: View {
                             .onTapGesture { q?.jumpUpcoming(k) }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: Th.npRowPad, leading: 0, bottom: Th.npRowPad, trailing: 0))
+                            .frame(height: Th.npRowH)
+                            .listRowInsets(EdgeInsets())
                             .accessibilityAction(named: "Play now") { q?.jumpUpcoming(k) }
                     }
                     .onMove { from, to in
@@ -416,7 +417,7 @@ private struct QueueRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Glyph(icon: .handle, size: Th.npBarIcon - 4, color: Th.npHandleInk)
+            Glyph(icon: .list, size: Th.npBarIcon - 4, color: Th.npHandleInk)
                 .frame(width: Th.s24, height: Th.minTap, alignment: .trailing)
                 .accessibilityHidden(true)
         }
@@ -435,14 +436,14 @@ private struct QueueChip: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Th.s6) {
-                Glyph(icon: icon, size: Th.icon, color: on ? Th.accent : Th.text)
-                Text(label).style(Th.buttonSm, on ? Th.accent : Th.text)
+                Glyph(icon: icon, size: Th.icon, color: on ? Th.accent : Th.text.opacity(0.9))
+                Text(label).style(Th.buttonSm, on ? Th.accent : Th.text.opacity(0.9))
             }
             .padding(.horizontal, Th.s12)
             .frame(height: Th.npPillH)
             .frame(minHeight: Th.minTap)
-            .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.10)) }
-            .overlay { Capsule().strokeBorder(on ? Th.accent : Color.white.opacity(0.18), lineWidth: Th.lineW) }
+            .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.14)) }
+            .overlay { Capsule().strokeBorder(on ? Th.accent : Color.white.opacity(0.22), lineWidth: on ? Th.lineW : 0.5) }
             .glass(Capsule(), interactive: true)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : Th.disabled)

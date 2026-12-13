@@ -85,8 +85,8 @@ extension Th {
     /// The volume row's height.
     static let npVolumeH: CGFloat = 34
     static let npSection = TypeStyle(size: 20, line: 24, cut: .semibold)
-    /// A queue row's height comes from its cover and this padding above and below.
-    static let npRowPad: CGFloat = 6
+    /// Every queue row is this tall, with or without an artist line.
+    static let npRowH: CGFloat = 60
     /// The fade where the lyrics and the queue run under the header and above the controls.
     static let npEdgeFade: CGFloat = 32
 }

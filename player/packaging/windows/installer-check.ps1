@@ -85,12 +85,34 @@ cargo test --release -p tapedeck-desktop real_service_left_running -- --ignored 
 if ($LASTEXITCODE -ne 0) { throw "real_service_left_running failed ($LASTEXITCODE)" }
 Check ($null -ne (Get-ScheduledTask -TaskName 'Tapedeck Server' -ErrorAction SilentlyContinue)) 'server task registered before uninstalling'
 Time-Launch 'warm'
+
+# 4. "Remove Tapedeck Server" while the app runs: the app holds player.lock inside the folder being removed. A
+# normal start (not quiet) takes the single-instance lock; --remove-server from a second process meets that lock as
+# the menu item does.
+$running = Start-Process -FilePath $exe -WorkingDirectory $app -PassThru
+$null = $running.Handle
+$ipc = Join-Path $support 'player.ipc'
+$deadline = (Get-Date).AddSeconds(60)
+while (-not (Test-Path $ipc) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+Check (Test-Path $ipc) 'the running app holds its single-instance files'
+$r = Start-Process -FilePath $exe -ArgumentList '--remove-server', '--quiet' -Wait -PassThru -RedirectStandardError (Join-Path $Out 'remove-while-running.stderr.txt') -RedirectStandardOutput (Join-Path $Out 'remove-while-running.stdout.txt')
+Get-Content (Join-Path $Out 'remove-while-running.stdout.txt'), (Join-Path $Out 'remove-while-running.stderr.txt') -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "remove while running: $_" }
+Check ($r.ExitCode -eq 0) "--remove-server while the app runs exited with $($r.ExitCode)"
+Check ($null -eq (Get-ScheduledTask -TaskName 'Tapedeck Server' -ErrorAction SilentlyContinue)) 'server task removed while the app runs'
+Check (-not (Test-Path (Join-Path $support 'runtime'))) 'server runtime removed while the app runs'
+Stop-Process -Id $running.Id -Force -ErrorAction SilentlyContinue
+$null = $running.WaitForExit(15000)
+Clear-Support
+
+# 5. The server set up again for the uninstaller to remove.
+cargo test --release -p tapedeck-desktop real_service_left_running -- --ignored --nocapture
+if ($LASTEXITCODE -ne 0) { throw "real_service_left_running (again) failed ($LASTEXITCODE)" }
 $tokens = Join-Path $env:USERPROFILE '.config\tapedeck\env'
 $music = Join-Path $env:USERPROFILE 'Music\Tapedeck'
 Check (Test-Path $tokens) "sign-in tokens at $tokens before uninstalling"
 Check (Test-Path $music) "music folder at $music before uninstalling"
 
-# 4. Silent uninstall. The uninstaller hands over to a copy of itself; wait for the app folder to go.
+# 6. Silent uninstall. The uninstaller hands over to a copy of itself; wait for the app folder to go.
 $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Out 'uninstall.log')" -Wait -PassThru
 Check ($p.ExitCode -eq 0) "uninstaller exited with $($p.ExitCode)"
 $deadline = (Get-Date).AddSeconds(90)

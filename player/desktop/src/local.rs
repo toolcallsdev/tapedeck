@@ -1856,6 +1856,7 @@ pub fn port_state(port: u16) -> PortState {
 
 /// `to_trash`, retried for up to 5 s on Windows, where a server that was just stopped can still hold its runtime's
 /// files for a moment. Each refusal is printed (the uninstaller logs it).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn to_trash_patiently(path: &Path) -> Result<(), LocalError> {
     let mut tries = if cfg!(windows) { 20 } else { 1 };
     loop {
@@ -1870,12 +1871,34 @@ fn to_trash_patiently(path: &Path) -> Result<(), LocalError> {
     }
 }
 
+/// The running app's single-instance files (`deeplink.rs`), kept open in the support folder while it runs.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LIVE_FILES: [&str; 2] = ["player.lock", "player.ipc"];
+
+/// Windows: the support folder's contents go to the Recycle Bin one by one, all but `LIVE_FILES`, because Windows
+/// won't move a folder with a file open in it, and the app that removes its server from its menu holds
+/// `player.lock`. Those two are then deleted, and the folder too once it is empty (the app quits right after).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trash_support(support: &Path) -> Result<(), LocalError> {
+    let Ok(entries) = fs::read_dir(support) else { return Ok(()) };
+    for e in entries.flatten() {
+        if !LIVE_FILES.iter().any(|f| e.file_name() == *f) {
+            to_trash_patiently(&e.path())?;
+        }
+    }
+    for f in LIVE_FILES {
+        let _ = fs::remove_file(support.join(f));
+    }
+    let _ = fs::remove_dir(support);
+    Ok(())
+}
+
 /// Moves the agent, its plist, the runtime and the logs to the Trash. With `delete_data`, also the env file
 /// and the server's data folder. The music folder is never touched.
 pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
     let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
     remove_service(p)?;
-    to_trash_patiently(&p.support)?;
+    if cfg!(windows) { trash_support(&p.support)? } else { to_trash(&p.support)? }
     if let Some(logs) = p.log.parent() {
         to_trash(logs)?;
     }
@@ -2174,6 +2197,23 @@ mod tests {
         set_owner_login(&p, "ak", "secret1").unwrap();
         assert_eq!(owner_login(&p).unwrap().as_deref(), Some("ak"));
         assert!(home.join("data").is_dir(), "the env file's data folder was used");
+    }
+
+    /// Removing the server while the app runs: everything in the support folder goes except the app's open lock,
+    /// which Windows would not let the whole folder move with. (Tests never use the real Recycle Bin, so the
+    /// sharing violation itself is checked in CI by `installer-check.ps1`.)
+    #[test]
+    fn removing_the_server_leaves_the_running_apps_lock_alone() {
+        let d = tmp("support-lock");
+        fs::create_dir_all(d.join("runtime").join("b1-x86_64")).unwrap();
+        fs::write(d.join("port"), "4540\n").unwrap();
+        fs::write(d.join("player.ipc"), [0u8; 34]).unwrap();
+        let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(d.join("player.lock")).unwrap();
+        lock.try_lock().unwrap();
+        trash_support(&d).unwrap();
+        assert!(!d.join("runtime").exists() && !d.join("port").exists(), "the runtime and settings went");
+        drop(lock);
+        assert!(trash_support(&d.join("missing")).is_ok(), "no folder: nothing to do");
     }
 
     #[test]

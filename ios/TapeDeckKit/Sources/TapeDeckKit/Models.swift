@@ -1,0 +1,153 @@
+import Foundation
+
+// The same shapes as the Mac app's `player/core/src/types.rs`. Field names stay snake_case on the wire;
+// the decoder maps them. Every field the server may leave out is optional or has a default.
+
+public enum Kind: String, Codable, Sendable {
+    case song, album, artist, playlist
+}
+
+/// Search results, feed items, album tracks and library rows all use this shape.
+public struct Track: Codable, Hashable, Sendable {
+    public var title: String
+    public var artists: [String]
+    public var duration: Int?
+    public var album: String?
+    public var videoId: String?
+    public var albumId: String?
+    public var artistId: String?
+    public var playlistId: String?
+    public var spotifyId: String?
+    /// Library rows carry no kind; they are songs.
+    public var kind: Kind
+    public var cover: String?
+    public var owned: Bool
+    public var liked: Bool
+    /// Owner library rows: the download job that wrote the file.
+    public var job: Int?
+
+    public init(title: String, artists: [String] = [], duration: Int? = nil, album: String? = nil, videoId: String? = nil,
+                albumId: String? = nil, artistId: String? = nil, playlistId: String? = nil, spotifyId: String? = nil,
+                kind: Kind = .song, cover: String? = nil, owned: Bool = false, liked: Bool = false, job: Int? = nil) {
+        self.title = title; self.artists = artists; self.duration = duration; self.album = album; self.videoId = videoId
+        self.albumId = albumId; self.artistId = artistId; self.playlistId = playlistId; self.spotifyId = spotifyId
+        self.kind = kind; self.cover = cover; self.owned = owned; self.liked = liked; self.job = job
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title, artists, duration, album, videoId, albumId, artistId, playlistId, spotifyId, kind, cover, owned, liked, job
+    }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        title = try c.decode(String.self, forKey: .title)
+        artists = try c.decodeIfPresent([String].self, forKey: .artists) ?? []
+        duration = try c.decodeIfPresent(Int.self, forKey: .duration)
+        album = try c.decodeIfPresent(String.self, forKey: .album)
+        videoId = try c.decodeIfPresent(String.self, forKey: .videoId)
+        albumId = try c.decodeIfPresent(String.self, forKey: .albumId)
+        artistId = try c.decodeIfPresent(String.self, forKey: .artistId)
+        playlistId = try c.decodeIfPresent(String.self, forKey: .playlistId)
+        spotifyId = try c.decodeIfPresent(String.self, forKey: .spotifyId)
+        kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .song
+        cover = try c.decodeIfPresent(String.self, forKey: .cover)
+        owned = try c.decodeIfPresent(Bool.self, forKey: .owned) ?? false
+        liked = try c.decodeIfPresent(Bool.self, forKey: .liked) ?? false
+        job = try c.decodeIfPresent(Int.self, forKey: .job)
+    }
+
+    /// The job id never goes back to the server inside an event's track.
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: CodingKeys.self)
+        try c.encode(title, forKey: .title)
+        try c.encode(artists, forKey: .artists)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(album, forKey: .album)
+        try c.encodeIfPresent(videoId, forKey: .videoId)
+        try c.encodeIfPresent(albumId, forKey: .albumId)
+        try c.encodeIfPresent(artistId, forKey: .artistId)
+        try c.encodeIfPresent(playlistId, forKey: .playlistId)
+        try c.encodeIfPresent(spotifyId, forKey: .spotifyId)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(cover, forKey: .cover)
+        try c.encode(owned, forKey: .owned)
+        try c.encode(liked, forKey: .liked)
+    }
+
+    public var artistLine: String { artists.joined(separator: ", ") }
+}
+
+public struct Feed: Codable, Sendable {
+    public var generated: Double
+    public var coldStart: Bool
+    public var shelves: [Shelf]
+
+    enum CodingKeys: String, CodingKey { case generated, coldStart, shelves }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        generated = try c.decode(Double.self, forKey: .generated)
+        coldStart = try c.decodeIfPresent(Bool.self, forKey: .coldStart) ?? false
+        shelves = try c.decode([Shelf].self, forKey: .shelves)
+    }
+}
+
+public struct Shelf: Codable, Identifiable, Sendable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var items: [Track]
+
+    /// The Mac app draws this shelf as rows of songs ("quick picks"), every other shelf as covers.
+    public var isRows: Bool { id == "genius-mix" }
+}
+
+public struct Login: Codable, Sendable {
+    public var token: String
+    public var account: String?
+    public var username: String?
+}
+
+public struct Permissions: Codable, Equatable, Sendable {
+    public var library = false, feed = false, likes = false, download = false, jobs = false
+    /// "off", "own" or "all".
+    public var undo = ""
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case library, feed, likes, download, jobs, undo }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        library = try c.decodeIfPresent(Bool.self, forKey: .library) ?? false
+        feed = try c.decodeIfPresent(Bool.self, forKey: .feed) ?? false
+        likes = try c.decodeIfPresent(Bool.self, forKey: .likes) ?? false
+        download = try c.decodeIfPresent(Bool.self, forKey: .download) ?? false
+        jobs = try c.decodeIfPresent(Bool.self, forKey: .jobs) ?? false
+        undo = try c.decodeIfPresent(String.self, forKey: .undo) ?? ""
+    }
+}
+
+public struct WhoAmI: Codable, Sendable {
+    public var scope: String
+    public var account: String
+    public var username: String?
+    public var permissions: Permissions
+
+    enum CodingKeys: String, CodingKey { case scope, account, username, permissions }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        scope = try c.decode(String.self, forKey: .scope)
+        account = try c.decode(String.self, forKey: .account)
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        permissions = try c.decodeIfPresent(Permissions.self, forKey: .permissions) ?? Permissions()
+    }
+}
+
+/// `GET /api/health`: answers without a token, so sign-in can check an address.
+public struct Health: Codable, Sendable {
+    public var ok: Bool
+    public var name: String
+    public var version: String?
+}

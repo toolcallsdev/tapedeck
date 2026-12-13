@@ -1,0 +1,8 @@
+// Signing for your own build. Don't edit this file: copy Local.example.xcconfig to Local.xcconfig and fill it in.
+// Local.xcconfig is ignored by git, so your team ID never lands in a commit.
+PRODUCT_BUNDLE_IDENTIFIER = com.tapedeck.player.$(TAPEDECK_ID_SUFFIX)
+TAPEDECK_ID_SUFFIX = local
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

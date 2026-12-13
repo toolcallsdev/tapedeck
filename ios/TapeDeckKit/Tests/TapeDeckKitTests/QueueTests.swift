@@ -1,0 +1,125 @@
+import XCTest
+@testable import TapeDeckKit
+
+/// One for one with the tests in player/core/src/queue.rs: same scenarios, same expected effects.
+final class QueueTests: XCTestCase {
+    func song(_ id: String) -> Track { Track(title: id.uppercased(), videoId: id) }
+    func ids(_ q: Queue) -> [String] { q.tracks.map { $0.videoId! } }
+    func fetchGen(_ fx: [QueueEffect]) -> UInt64? {
+        for e in fx { if case .fetchAutoplay(_, _, let g) = e { return g } }
+        return nil
+    }
+    func hasSkip(_ fx: [QueueEffect], title: String? = nil) -> Bool {
+        fx.contains { if case .report(let t, .skip) = $0 { title == nil || t.title == title } else { false } }
+    }
+    func hasLoad(_ fx: [QueueEffect], index: Int, play: Bool? = nil) -> Bool {
+        fx.contains { if case .load(index, _, let p) = $0 { play == nil || p == play } else { false } }
+    }
+
+    func testPlayNextMovesInsteadOfDuplicating() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d", "e"].map(song), start: 0, position: 0)
+        _ = q.enqueue(song("d"), next: true, position: 0)
+        XCTAssertEqual(ids(q), ["a", "d", "b", "c", "e"])
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already playing: A")])
+        XCTAssertEqual(ids(q).count, 5)
+    }
+
+    func testCurrentIndexFollowsThePlayingTrackThroughMoves() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 2, position: 0)
+        q.move(from: 0, to: 3) // a moves past c
+        XCTAssertEqual(q.current?.videoId, "c")
+        q.move(from: 1, to: 0) // c itself moves
+        XCTAssertEqual(q.currentIndex, 0)
+        XCTAssertEqual(q.current?.videoId, "c")
+    }
+
+    func testSkipOnlyBefore30SecondsAndOnlyAfterPlay() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 0, position: 0)
+        XCTAssertFalse(hasSkip(q.next(position: 5))) // never started
+        _ = q.onPlaying()
+        XCTAssertTrue(hasSkip(q.next(position: 12), title: "B"))
+        _ = q.onPlaying()
+        XCTAssertFalse(hasSkip(q.next(position: 45)))
+    }
+
+    func testFinishReportedOnceAt90Percent() {
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        XCTAssertTrue(q.onProgress(position: 80, duration: 100).isEmpty)
+        XCTAssertEqual(q.onProgress(position: 91, duration: 100).count, 1)
+        XCTAssertTrue(q.onProgress(position: 95, duration: 100).isEmpty)
+        XCTAssertFalse(q.onEnded().contains { if case .report(_, .finish) = $0 { true } else { false } })
+    }
+
+    func testStaleAutoplayAnswerIsDroppedAfterANewList() throws {
+        var q = Queue()
+        let fx = q.playList([song("a")], start: 0, position: 0)
+        let old = try XCTUnwrap(fetchGen(fx), "one song left: tops up")
+        _ = q.playList(["x", "y", "z", "w"].map(song), start: 0, position: 0)
+        _ = q.autoplayArrived(generation: old, tracks: [song("old1"), song("old2")])
+        XCTAssertEqual(ids(q), ["x", "y", "z", "w"])
+    }
+
+    func testNextAtTheEndPlaysAutoplaysFirstPickWhenItLands() throws {
+        var q = Queue()
+        let g = try XCTUnwrap(fetchGen(q.playList([song("a")], start: 0, position: 0)))
+        XCTAssertTrue(q.next(position: 100).isEmpty) // request already in flight: wait for it
+        let fx = q.autoplayArrived(generation: g, tracks: ["a", "b", "b", "c"].map(song))
+        XCTAssertEqual(ids(q), ["a", "b", "c"]) // no duplicates, nothing already queued
+        XCTAssertTrue(hasLoad(fx, index: 1, play: true))
+        XCTAssertTrue(q.isAuto("b") && !q.isAuto("a"))
+    }
+
+    func testRemovingTheLastPlayingTrackCuesPreviousAndContinues() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 3, position: 0)
+        _ = q.autoplayFailed(generation: q.generation) // clear the in-flight top-up from load
+        let fx = q.remove(at: 3, playing: true, position: 10)
+        XCTAssertEqual(q.currentIndex, 2)
+        XCTAssertTrue(hasLoad(fx, index: 2, play: false))
+        XCTAssertNotNil(fetchGen(fx))
+        var solo = Queue()
+        _ = solo.playList([song("a")], start: 0, position: 0)
+        XCTAssertEqual(solo.remove(at: 0, playing: true, position: 0).last, .stop)
+    }
+
+    func testPrevRestartsAfter4Seconds() throws {
+        var q = Queue()
+        _ = q.playList([song("a"), song("b")], start: 1, position: 0)
+        XCTAssertNil(q.prev(position: 10))
+        XCTAssertTrue(hasLoad(try XCTUnwrap(q.prev(position: 2)), index: 0))
+    }
+
+    func testJumpPlaysThatRowAndReportsASkip() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 0, position: 0)
+        _ = q.onPlaying()
+        let fx = q.jump(to: 2, position: 5)
+        XCTAssertTrue(hasSkip(fx, title: "A"))
+        XCTAssertTrue(hasLoad(fx, index: 2, play: true))
+        XCTAssertEqual(q.currentIndex, 2)
+        XCTAssertTrue(q.jump(to: 2, position: 0).isEmpty) // already playing
+        XCTAssertTrue(q.jump(to: 9, position: 0).isEmpty)
+    }
+
+    func testAutoplayOffStopsAtTheEndAndOnAsksAgain() {
+        var q = Queue()
+        _ = q.setAutoplay(false)
+        let fx = q.playList([song("a")], start: 0, position: 0)
+        XCTAssertNil(fetchGen(fx))
+        XCTAssertEqual(q.next(position: 100), [.pause])
+        XCTAssertNotNil(fetchGen(q.setAutoplay(true)))
+        XCTAssertTrue(q.autoplay)
+    }
+
+    func testClearUpcomingKeepsOnlyWhatPlayed() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c"].map(song), start: 1, position: 0)
+        q.clearUpcoming()
+        XCTAssertEqual(ids(q), ["a", "b"])
+        XCTAssertEqual(q.currentIndex, 1)
+    }
+}

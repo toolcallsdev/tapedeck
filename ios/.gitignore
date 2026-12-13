@@ -1,0 +1,6 @@
+Tapedeck/Config/Local.xcconfig
+xcuserdata/
+*.xcuserstate
+.build/
+build/
+DerivedData/

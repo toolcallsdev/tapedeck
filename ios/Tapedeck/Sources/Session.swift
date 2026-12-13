@@ -1,0 +1,95 @@
+import Foundation
+import Observation
+import Security
+import TapeDeckKit
+
+/// Who is signed in to which server. The address lives in UserDefaults; the token lives in the keychain.
+@MainActor @Observable
+final class Session {
+    private(set) var client: Client?
+    private(set) var account: String?
+
+    static let addressKey = "server-address"
+    static let accountKey = "account"
+
+    /// Debug builds launched with `-TapedeckDemo`: signed in as "demo", showing the Mac app's recorded feed and
+    /// loading covers straight from their source. For designing and screenshots without a server or a password.
+    private(set) var demoFeed: Feed?
+
+    init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-TapedeckDemo") {
+            let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            let file = repo.appendingPathComponent("player/core/tests/fixtures/feed_public.json")
+            if let data = try? Data(contentsOf: file), let feed = try? Client.decoder.decode(Feed.self, from: data) {
+                demoFeed = feed
+                client = try? Client(address: "http://demo.invalid", token: "demo")
+                account = "demo"
+                return
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("-TapedeckSignedOut") { return }
+        #endif
+        let d = UserDefaults.standard
+        if let address = d.string(forKey: Self.addressKey), let token = Keychain.read(), let c = try? Client(address: address, token: token) {
+            client = c
+            account = d.string(forKey: Self.accountKey)
+        }
+    }
+
+    var signedIn: Bool { client?.token != nil }
+
+    /// Typed sign-in: check the address, then log in. Throws an error a person can read.
+    func signIn(address: String, username: String, password: String) async throws {
+        let c = try Client(address: address)
+        _ = try await c.health()
+        let login = try await c.login(username: username, password: password)
+        Keychain.write(login.token)
+        UserDefaults.standard.set(address, forKey: Self.addressKey)
+        UserDefaults.standard.set(login.account ?? username, forKey: Self.accountKey)
+        client = c.with(token: login.token)
+        account = login.account ?? username
+    }
+
+    func signOut() async {
+        if let client { try? await client.logout() }
+        Keychain.delete()
+        UserDefaults.standard.removeObject(forKey: Self.accountKey)
+        client = nil
+        account = nil
+    }
+
+    /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
+    func signedOut() {
+        Keychain.delete()
+        client = nil
+    }
+
+    var lastAddress: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
+}
+
+/// The session token, kept in this device's keychain only.
+enum Keychain {
+    private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "tapedeck", kSecAttrAccount as String: "session"]
+
+    static func read() -> String? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func write(_ token: String) {
+        delete()
+        var q = query
+        q[kSecValueData as String] = Data(token.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func delete() {
+        SecItemDelete(query as CFDictionary)
+    }
+}

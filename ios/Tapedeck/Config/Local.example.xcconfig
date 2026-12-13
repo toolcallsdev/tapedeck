@@ -1,0 +1,5 @@
+// Copy this file to Local.xcconfig (same folder) and fill in both lines.
+// Your team ID: Xcode > Settings > Accounts > your Apple ID > Team, or developer.apple.com > Membership.
+DEVELOPMENT_TEAM = ABCDE12345
+// Anything unique to you (letters and digits). A free Apple ID can't reuse an app ID someone else registered.
+TAPEDECK_ID_SUFFIX = yourname

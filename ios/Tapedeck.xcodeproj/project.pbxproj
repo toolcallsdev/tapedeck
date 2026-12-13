@@ -1,0 +1,481 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		067D7129A6262877A84BE4A7 /* Player.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF4EE06AB3E77D9E595A8E3B /* Player.swift */; };
+		0FAA33D68859D0B85651D30C /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6F23033DA3F7EF2A124BE70 /* Session.swift */; };
+		14C598F670CAA22492CE71FE /* NowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32BCE44614251622CE4D04AF /* NowPlaying.swift */; };
+		2FDE4A7BA2F1DF6BE60ED63E /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEA0097AF4D06AF76708A638 /* Theme.swift */; };
+		3C8EAD2658BB4C1A90F833C5 /* MusicEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 029185F24E56055A65AD1D05 /* MusicEngine.swift */; };
+		4524706B2A6F79E44EAABF69 /* Geist-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = AE3D0BBE2FF3E7700DA7ED2D /* Geist-Medium.ttf */; };
+		4CB3D59C091B6F0EB6D8E42C /* DiscoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B5D873B6E04F6DFBFA576C /* DiscoverView.swift */; };
+		604F5DC9BA5F9AE2FAF11D33 /* TapedeckApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04897002D99B7EBB5DF0E00C /* TapedeckApp.swift */; };
+		70F2BBE5526F59AC4D2C1921 /* PlaybackRules.swift in Sources */ = {isa = PBXBuildFile; fileRef = E61A8D5F411106C35B7E8B3C /* PlaybackRules.swift */; };
+		76BEEBBA32143FE42D1A81E3 /* Phosphor-Fill.ttf in Resources */ = {isa = PBXBuildFile; fileRef = DE3E22F458D2E2385B12D494 /* Phosphor-Fill.ttf */; };
+		78F852E1834D40C4851132DF /* StreamCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A8457C90E76A16A76ECC621 /* StreamCache.swift */; };
+		7E96A2569A0FFAAEC91D3B80 /* GeistMono-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 8F265BECBEC9FADD14679666 /* GeistMono-Regular.ttf */; };
+		8A7D15308B7B6C5FB38E7162 /* Geist-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 4ECE42A5BEEC7623557A157D /* Geist-Regular.ttf */; };
+		94F2B07D90B2B9F12208148E /* TapeDeckKit in Frameworks */ = {isa = PBXBuildFile; productRef = 508E706CDA1FBB84BF8958F5 /* TapeDeckKit */; };
+		A4270EDB8DECC02BEAF932DB /* GeistMono-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = B0AFE7F82090FD38638DF9B6 /* GeistMono-Medium.ttf */; };
+		B54CE7252ED4225E61ABAF98 /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18191020F6CE3D308F2A3E5C /* LoginView.swift */; };
+		B99744B984E95FF7785D228C /* Phosphor.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 72A039E9B3995CF7917D41A9 /* Phosphor.ttf */; };
+		C19895D7511443898E91BA4D /* PlayQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = E472ACFB14B4187DEA198814 /* PlayQueue.swift */; };
+		ED7D8DCACCB21C7763663BFF /* Geist-SemiBold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = B0DC1709A3661E585A39EE02 /* Geist-SemiBold.ttf */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		029185F24E56055A65AD1D05 /* MusicEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicEngine.swift; sourceTree = "<group>"; };
+		04897002D99B7EBB5DF0E00C /* TapedeckApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TapedeckApp.swift; sourceTree = "<group>"; };
+		17F3851D0228E7A68281A7D1 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		18191020F6CE3D308F2A3E5C /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
+		1B89DD89F99656672989B505 /* Tapedeck.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Tapedeck.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		32BCE44614251622CE4D04AF /* NowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlaying.swift; sourceTree = "<group>"; };
+		4A8457C90E76A16A76ECC621 /* StreamCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamCache.swift; sourceTree = "<group>"; };
+		4ECE42A5BEEC7623557A157D /* Geist-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Geist-Regular.ttf"; sourceTree = "<group>"; };
+		72A039E9B3995CF7917D41A9 /* Phosphor.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = Phosphor.ttf; sourceTree = "<group>"; };
+		8F265BECBEC9FADD14679666 /* GeistMono-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Regular.ttf"; sourceTree = "<group>"; };
+		AE3D0BBE2FF3E7700DA7ED2D /* Geist-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Geist-Medium.ttf"; sourceTree = "<group>"; };
+		AF4EE06AB3E77D9E595A8E3B /* Player.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Player.swift; sourceTree = "<group>"; };
+		B0AFE7F82090FD38638DF9B6 /* GeistMono-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Medium.ttf"; sourceTree = "<group>"; };
+		B0DC1709A3661E585A39EE02 /* Geist-SemiBold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Geist-SemiBold.ttf"; sourceTree = "<group>"; };
+		BBAC61168435F9779F5B24AA /* TapeDeckKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TapeDeckKit; path = TapeDeckKit; sourceTree = SOURCE_ROOT; };
+		D6F23033DA3F7EF2A124BE70 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
+		D9B5D873B6E04F6DFBFA576C /* DiscoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverView.swift; sourceTree = "<group>"; };
+		DE3E22F458D2E2385B12D494 /* Phosphor-Fill.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Phosphor-Fill.ttf"; sourceTree = "<group>"; };
+		E472ACFB14B4187DEA198814 /* PlayQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayQueue.swift; sourceTree = "<group>"; };
+		E61A8D5F411106C35B7E8B3C /* PlaybackRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackRules.swift; sourceTree = "<group>"; };
+		FEA0097AF4D06AF76708A638 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		24237EF216C16B73C7313251 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				94F2B07D90B2B9F12208148E /* TapeDeckKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1461BED82009845814E42182 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				D9B5D873B6E04F6DFBFA576C /* DiscoverView.swift */,
+				18191020F6CE3D308F2A3E5C /* LoginView.swift */,
+				D6F23033DA3F7EF2A124BE70 /* Session.swift */,
+				04897002D99B7EBB5DF0E00C /* TapedeckApp.swift */,
+				FEA0097AF4D06AF76708A638 /* Theme.swift */,
+				B2C77D42C6FD93C2A2B576A1 /* Playback */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		1989EE690E18F49C1D7024D0 /* ui */ = {
+			isa = PBXGroup;
+			children = (
+				1C26542125A56D8C06AA9E58 /* assets */,
+			);
+			path = ui;
+			sourceTree = "<group>";
+		};
+		1C26542125A56D8C06AA9E58 /* assets */ = {
+			isa = PBXGroup;
+			children = (
+				BEC15BDEC3C4628006ABF287 /* fonts */,
+			);
+			path = assets;
+			sourceTree = "<group>";
+		};
+		2961CDB67254E5132241A3BB /* ios-int */ = {
+			isa = PBXGroup;
+			children = (
+				BB22669B9C10CFD176F42DEE /* player */,
+			);
+			name = "ios-int";
+			path = ..;
+			sourceTree = "<group>";
+		};
+		3C39CE838EADD0DD964AE0B7 = {
+			isa = PBXGroup;
+			children = (
+				2961CDB67254E5132241A3BB /* ios-int */,
+				A2BACDF04FE92C10172FFB9E /* Packages */,
+				F88C5F45455E9D0DC0280D62 /* Tapedeck */,
+				8AA6EE9421B026227EC9113D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		4C6F192B2B007D1328345B57 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				17F3851D0228E7A68281A7D1 /* Signing.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		8AA6EE9421B026227EC9113D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1B89DD89F99656672989B505 /* Tapedeck.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A2BACDF04FE92C10172FFB9E /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				BBAC61168435F9779F5B24AA /* TapeDeckKit */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		B2C77D42C6FD93C2A2B576A1 /* Playback */ = {
+			isa = PBXGroup;
+			children = (
+				029185F24E56055A65AD1D05 /* MusicEngine.swift */,
+				32BCE44614251622CE4D04AF /* NowPlaying.swift */,
+				E61A8D5F411106C35B7E8B3C /* PlaybackRules.swift */,
+				AF4EE06AB3E77D9E595A8E3B /* Player.swift */,
+				E472ACFB14B4187DEA198814 /* PlayQueue.swift */,
+				4A8457C90E76A16A76ECC621 /* StreamCache.swift */,
+			);
+			path = Playback;
+			sourceTree = "<group>";
+		};
+		BB22669B9C10CFD176F42DEE /* player */ = {
+			isa = PBXGroup;
+			children = (
+				1989EE690E18F49C1D7024D0 /* ui */,
+			);
+			path = player;
+			sourceTree = "<group>";
+		};
+		BEC15BDEC3C4628006ABF287 /* fonts */ = {
+			isa = PBXGroup;
+			children = (
+				AE3D0BBE2FF3E7700DA7ED2D /* Geist-Medium.ttf */,
+				4ECE42A5BEEC7623557A157D /* Geist-Regular.ttf */,
+				B0DC1709A3661E585A39EE02 /* Geist-SemiBold.ttf */,
+				B0AFE7F82090FD38638DF9B6 /* GeistMono-Medium.ttf */,
+				8F265BECBEC9FADD14679666 /* GeistMono-Regular.ttf */,
+				DE3E22F458D2E2385B12D494 /* Phosphor-Fill.ttf */,
+				72A039E9B3995CF7917D41A9 /* Phosphor.ttf */,
+			);
+			path = fonts;
+			sourceTree = "<group>";
+		};
+		F88C5F45455E9D0DC0280D62 /* Tapedeck */ = {
+			isa = PBXGroup;
+			children = (
+				4C6F192B2B007D1328345B57 /* Config */,
+				1461BED82009845814E42182 /* Sources */,
+			);
+			path = Tapedeck;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		42F6F62448241F9F3C19DF57 /* Tapedeck */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B3C935EB233A6EE73C3FE87D /* Build configuration list for PBXNativeTarget "Tapedeck" */;
+			buildPhases = (
+				4C84853DCB78F2375E0127BB /* Sources */,
+				2C679A297124E51EAABB7096 /* Resources */,
+				24237EF216C16B73C7313251 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Tapedeck;
+			packageProductDependencies = (
+				508E706CDA1FBB84BF8958F5 /* TapeDeckKit */,
+			);
+			productName = Tapedeck;
+			productReference = 1B89DD89F99656672989B505 /* Tapedeck.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		E4DFBBC380363C0B5EE82FC4 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					42F6F62448241F9F3C19DF57 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 8992A67BFC3748D1D3814CEF /* Build configuration list for PBXProject "Tapedeck" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 3C39CE838EADD0DD964AE0B7;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C29F9068A5DE52A1396EB22B /* XCLocalSwiftPackageReference "TapeDeckKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 8AA6EE9421B026227EC9113D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				42F6F62448241F9F3C19DF57 /* Tapedeck */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		2C679A297124E51EAABB7096 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4524706B2A6F79E44EAABF69 /* Geist-Medium.ttf in Resources */,
+				8A7D15308B7B6C5FB38E7162 /* Geist-Regular.ttf in Resources */,
+				ED7D8DCACCB21C7763663BFF /* Geist-SemiBold.ttf in Resources */,
+				A4270EDB8DECC02BEAF932DB /* GeistMono-Medium.ttf in Resources */,
+				7E96A2569A0FFAAEC91D3B80 /* GeistMono-Regular.ttf in Resources */,
+				76BEEBBA32143FE42D1A81E3 /* Phosphor-Fill.ttf in Resources */,
+				B99744B984E95FF7785D228C /* Phosphor.ttf in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4C84853DCB78F2375E0127BB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4CB3D59C091B6F0EB6D8E42C /* DiscoverView.swift in Sources */,
+				B54CE7252ED4225E61ABAF98 /* LoginView.swift in Sources */,
+				3C8EAD2658BB4C1A90F833C5 /* MusicEngine.swift in Sources */,
+				14C598F670CAA22492CE71FE /* NowPlaying.swift in Sources */,
+				C19895D7511443898E91BA4D /* PlayQueue.swift in Sources */,
+				70F2BBE5526F59AC4D2C1921 /* PlaybackRules.swift in Sources */,
+				067D7129A6262877A84BE4A7 /* Player.swift in Sources */,
+				0FAA33D68859D0B85651D30C /* Session.swift in Sources */,
+				78F852E1834D40C4851132DF /* StreamCache.swift in Sources */,
+				604F5DC9BA5F9AE2FAF11D33 /* TapedeckApp.swift in Sources */,
+				2FDE4A7BA2F1DF6BE60ED63E /* Theme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2D4EE8ABA4569D223651E7C9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 17F3851D0228E7A68281A7D1 /* Signing.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		C0509B301C1BF8F3C446F0C2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 17F3851D0228E7A68281A7D1 /* Signing.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		E3380015DD355D10D2AC0090 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Tapedeck/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_NAME = Tapedeck;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		F0906C66A9675BF2AD92FC23 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Tapedeck/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_NAME = Tapedeck;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		8992A67BFC3748D1D3814CEF /* Build configuration list for PBXProject "Tapedeck" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2D4EE8ABA4569D223651E7C9 /* Debug */,
+				C0509B301C1BF8F3C446F0C2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B3C935EB233A6EE73C3FE87D /* Build configuration list for PBXNativeTarget "Tapedeck" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F0906C66A9675BF2AD92FC23 /* Debug */,
+				E3380015DD355D10D2AC0090 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C29F9068A5DE52A1396EB22B /* XCLocalSwiftPackageReference "TapeDeckKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TapeDeckKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		508E706CDA1FBB84BF8958F5 /* TapeDeckKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TapeDeckKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = E4DFBBC380363C0B5EE82FC4 /* Project object */;
+}

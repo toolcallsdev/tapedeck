@@ -17,6 +17,10 @@ pub trait AudioBackend {
     fn position(&self) -> f64;
     fn duration(&self) -> Option<f64>;
     fn is_playing(&self) -> bool;
+    /// True once the decoder has reached EOF and only the last buffered samples remain to play.
+    fn is_draining(&self) -> bool {
+        false
+    }
     /// True once the current track has played to its end.
     fn is_finished(&self) -> bool;
     /// Last load or decode error, if any.

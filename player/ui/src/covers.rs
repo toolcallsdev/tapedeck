@@ -42,8 +42,8 @@ pub struct Covers {
     in_flight: HashSet<Key>,
     /// Disk-cached covers currently decoding in a background batch (do not occupy network slots).
     disk_in_flight: HashSet<Key>,
-    /// Keys already checked on disk and absent or corrupt, so `take_cached` never re-stats them
-    /// (avoids O(N²) UI-thread `stat()` calls and prevents infinite retry loops on corrupt files).
+    /// Keys checked on disk and absent or corrupt while still uncached, so `take_cached` never
+    /// re-stats them on every pump (or loops on corrupt files). Cleared when a network fetch settles.
     disk_skip: HashSet<Key>,
     missing: HashSet<Key>,
 }
@@ -106,12 +106,20 @@ impl Covers {
     /// network [`MAX_IN_FLIGHT`] slots. The caller decodes the whole batch on a blocking worker and
     /// delivers it in one `CoversBatchLoaded` message.
     pub fn take_cached(&mut self, url_for: impl Fn(&Key) -> String) -> Vec<(Key, String)> {
+        self.take_cached_with(url_for, is_cached_on_disk)
+    }
+
+    fn take_cached_with(
+        &mut self,
+        url_for: impl Fn(&Key) -> String,
+        cached: impl Fn(&str) -> bool,
+    ) -> Vec<(Key, String)> {
         let mut out = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.pending.len());
         while let Some(k) = self.pending.pop_front() {
             if out.len() < DISK_BATCH && k.1 != PX_TINT && !self.disk_skip.contains(&k) {
                 let url = url_for(&k);
-                if is_cached_on_disk(&url) {
+                if cached(&url) {
                     self.disk_in_flight.insert(k.clone());
                     out.push((k, url));
                     continue;
@@ -151,6 +159,7 @@ impl Covers {
     pub fn arrived(&mut self, key: Key, result: Result<Handle, String>) {
         self.in_flight.remove(&key);
         self.disk_in_flight.remove(&key);
+        self.disk_skip.remove(&key);
         match result {
             Ok(h) => {
                 self.ready.put(key, h);
@@ -441,5 +450,50 @@ mod tests {
         assert!(c.disk_skip.contains(&key));
         assert!(c.take_cached(|k| format!("http://x/{}", k.0)).is_empty(), "must not re-enter disk path");
         assert_eq!(c.next_fetches(), vec![key], "must fall back to network fetch");
+    }
+
+    #[test]
+    fn disk_skip_clears_after_network_arrival_so_evicted_cover_reads_from_disk() {
+        let mut c = Covers::default();
+        let key: Key = ("cover-a".into(), PX_SHELF);
+        let url_for = |k: &Key| format!("http://x/{}", k.0);
+
+        // First request misses disk cache and records the key in `disk_skip`.
+        c.want([key.clone()], true);
+        assert!(c.take_cached_with(url_for, |_| false).is_empty());
+        assert!(c.disk_skip.contains(&key));
+        assert_eq!(c.next_fetches(), vec![key.clone()]);
+
+        // Network fetch succeeds (and writes the bytes to disk), clearing `disk_skip`.
+        c.arrived(key.clone(), Ok(Handle::from_rgba(1, 1, vec![0u8; 4])));
+        assert!(!c.disk_skip.contains(&key));
+
+        // Once evicted from the in-memory LRU, wanting it again must read from the disk cache.
+        assert!(c.ready.pop(&key).is_some());
+        c.want([key.clone()], true);
+        assert_eq!(
+            c.take_cached_with(url_for, |_| true),
+            vec![(key.clone(), "http://x/cover-a".to_owned())],
+            "evicted cover written to disk by an earlier fetch must load via disk batch"
+        );
+
+        // A corrupt disk decode still skips disk during the immediate fallback, then clears once
+        // the replacement network fetch settles.
+        c.arrived_cached(vec![(key.clone(), Err("bad cached cover".into()))]);
+        assert!(c.disk_skip.contains(&key));
+        assert!(c.take_cached_with(url_for, |_| true).is_empty(), "must not spin on corrupt disk file");
+        assert_eq!(c.next_fetches(), vec![key.clone()]);
+        c.arrived(key.clone(), Ok(Handle::from_rgba(1, 1, vec![0u8; 4])));
+        assert!(!c.disk_skip.contains(&key));
+
+        // Failed network fetch also drops the key from `disk_skip` (it lives in `missing` now).
+        let miss: Key = ("cover-miss".into(), PX_SMALL);
+        c.want([miss.clone()], true);
+        assert!(c.take_cached_with(url_for, |_| false).is_empty());
+        assert!(c.disk_skip.contains(&miss));
+        assert_eq!(c.next_fetches(), vec![miss.clone()]);
+        c.arrived(miss.clone(), Err("404".into()));
+        assert!(!c.disk_skip.contains(&miss));
+        assert!(matches!(c.get(&miss), Slot::Missing));
     }
 }

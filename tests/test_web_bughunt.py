@@ -321,3 +321,64 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ menuClosed, sleepEnded, played, toasts })));
     """)
     assert got == {"menuClosed": True, "sleepEnded": True, "played": 0, "toasts": 0}
+
+
+def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
+    got = run(fn("signOut") + fn("topUp") + """
+    const els = {};
+    const $ = (s) => (els[s] ||= { hidden: false });
+    const REPEAT = "off";
+    const handoff = { following: false, detach() {} };
+    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
+    const SWR = { clear() {} };
+    globalThis.localStorage = { removeItem() {} };
+    globalThis.window = {};
+    const fetch = () => Promise.resolve();
+    let TOKEN = "tok-a";
+    const audio = { paused: false, src: "/api/stream/aaaaaaaaaaa", pause() { this.paused = true; },
+                    removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa" }], i: 0, auto: new Set(), fetching: false, playWhenFetched: false, resumeAt: null, endedAt: 0 };
+    const calls = [];
+    const handlers = [];
+    const api = (url) => {
+      calls.push(url);
+      return new Promise((resolve, reject) => handlers.push({ resolve, reject }));
+    };
+    const loads = [];
+    const load = (i) => loads.push(i);
+
+    // Account A starts an Autoplay fetch, then signs out before it settles.
+    topUp(true);
+    signOut();
+    const fetchingAfterSignOut = P.fetching;
+
+    // Account B signs in and triggers Autoplay immediately; A's stale rejection must not clobber B.
+    TOKEN = "tok-b";
+    audio.paused = false;
+    P.queue = [{ video_id: "bbbbbbbbbbb" }];
+    P.i = 0;
+    topUp(true);
+    handlers[0].reject(new Error("401"));
+    setTimeout(() => {
+      const pausedAfterStaleReject = audio.paused;
+      const fetchingAfterStaleReject = P.fetching;
+      if (handlers[1]) handlers[1].resolve([{ video_id: "ccccccccccc" }]);
+      setTimeout(() => console.log(JSON.stringify({
+        fetchingAfterSignOut,
+        calls: calls.length,
+        pausedAfterStaleReject,
+        fetchingAfterStaleReject,
+        loads,
+        queued: P.queue.map((t) => t.video_id),
+      })), 0);
+    }, 0);
+    """)
+    assert got == {
+        "fetchingAfterSignOut": False,
+        "calls": 2,
+        "pausedAfterStaleReject": False,
+        "fetchingAfterStaleReject": True,
+        "loads": [1],
+        "queued": ["bbbbbbbbbbb", "ccccccccccc"],
+    }

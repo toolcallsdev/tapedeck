@@ -229,7 +229,7 @@ pub enum Message {
     TourStart,
     TourNext,
     TourEnd,
-    WhoAmILoaded(Result<WhoAmI, String>),
+    WhoAmILoaded(u64, Result<WhoAmI, String>),
     // Navigation and data
     Go(Route),
     Back,
@@ -361,7 +361,7 @@ pub enum Message {
     HistoryClear,
     HistoryChanged(Result<(), String>),
     // Activity
-    JobsLoaded(Result<Vec<Job>, String>),
+    JobsLoaded(u64, Result<Vec<Job>, String>),
     /// Reload the jobs (every 2 s while one is queued or running).
     JobsPoll(Instant),
     // Privacy
@@ -377,7 +377,7 @@ pub enum Message {
     /// A hide-from-agents rule was added: reload the rules if Privacy shows them.
     RulesReload,
     // System
-    StatusLoaded(Result<Status, String>),
+    StatusLoaded(u64, Result<Status, String>),
     /// "Check now": ask the server to try YouTube's audio again (`POST /api/check-stream`).
     CheckStream,
     StreamChecked(Result<YoutubeReach, String>),
@@ -1329,8 +1329,8 @@ impl App {
     }
 
     fn load_status(&self) -> Task<Message> {
-        let c = self.client.clone();
-        Task::perform(async move { c.status().await.map_err(err) }, Message::StatusLoaded)
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.status().await.map_err(err) }, move |r| Message::StatusLoaded(session, r))
     }
 
     /// The server can't reach YouTube's audio: `Some(detail)` (Discover shows a banner).
@@ -1394,8 +1394,8 @@ impl App {
     }
 
     fn load_jobs(&self) -> Task<Message> {
-        let c = self.client.clone();
-        Task::perform(async move { c.jobs(th::JOBS_LIMIT).await.map_err(err) }, Message::JobsLoaded)
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.jobs(th::JOBS_LIMIT).await.map_err(err) }, move |r| Message::JobsLoaded(session, r))
     }
 
     /// Jobs still queued or running (the Activity badge).
@@ -1404,8 +1404,8 @@ impl App {
     }
 
     fn load_whoami(&self) -> Task<Message> {
-        let c = self.client.clone();
-        Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
     /// Owner scope: hide-from-agents, privacy changes, history and undo are offered.
@@ -2559,8 +2559,7 @@ impl App {
                     m.open = false;
                 }
                 self.account = Some(Load::Loading);
-                let c = self.client.clone();
-                Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+                self.load_whoami()
             }
             Message::DesktopMenu(open) => {
                 if let Some(m) = &mut self.desktop_menu {
@@ -2581,7 +2580,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::WhoAmILoaded(r) => {
+            Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::WhoAmILoaded(_, r) => {
                 if let Ok(w) = &r {
                     self.whoami = Some(w.clone());
                 }
@@ -2944,7 +2944,8 @@ impl App {
                 self.hover = None;
                 Task::none()
             }
-            Message::JobsLoaded(r) => match r {
+            Message::JobsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::JobsLoaded(_, r) => match r {
                 Ok(j) => {
                     self.jobs = Load::Ready(j);
                     Task::none()
@@ -3062,7 +3063,8 @@ impl App {
             }
             Message::ImportPoll(_) if self.import_polling => Task::none(), // the last answer hasn't come back yet
             Message::ImportPoll(_) => self.load_import(),
-            Message::StatusLoaded(r) => match r {
+            Message::StatusLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::StatusLoaded(_, r) => match r {
                 Ok(s) => {
                     self.status = Load::Ready(s);
                     Task::none()
@@ -4459,6 +4461,31 @@ impl App {
         Task::batch([t, scroll, self.want_discover_covers(false)])
     }
 
+    /// Poll interval for `Message::Tick` while a song is queued: 1 Hz while paused, 10 Hz on Now Playing
+    /// (synced lyrics), 4 Hz elsewhere, and 40 Hz (25 ms) only during the last ~3 s or while the audio
+    /// buffer drains at EOF so the preloaded next song starts promptly without raising idle tick rates.
+    pub(crate) fn tick_interval_ms(&self) -> Option<u64> {
+        self.queue.current()?;
+        if !self.audio.is_playing() {
+            return Some(1000);
+        }
+        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let waiting_autoplay = self.audio.is_finished() && self.queue.is_fetching();
+        let dur = self.duration();
+        let near_end = !failed_to_start
+            && !self.held_at_end
+            && self.following.is_none()
+            && !waiting_autoplay
+            && (self.audio.is_draining() || self.audio.is_finished() || (dur > 0.0 && dur - self.position <= 3.0));
+        Some(if near_end {
+            25
+        } else if self.route == Route::NowPlaying {
+            100
+        } else {
+            250
+        })
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = iced::event::listen_with(|e, status, _| match e {
             Event::Keyboard(k) => Some(Message::Key(k, status == iced::event::Status::Captured)),
@@ -4472,16 +4499,7 @@ impl App {
         if self.route == Route::Import && self.import_running() {
             subs.push(iced::time::every(Duration::from_millis(th::IMPORT_POLL_MS)).map(Message::ImportPoll));
         }
-        // Poll audio while a song is queued: 10 Hz on Now Playing (synced lyrics), 4 Hz elsewhere, 1 Hz while
-        // paused so a load error, a missing audio device or a seek while paused still shows.
-        if self.queue.current().is_some() {
-            let ms = if !self.audio.is_playing() {
-                1000
-            } else if self.route == Route::NowPlaying {
-                100
-            } else {
-                250
-            };
+        if let Some(ms) = self.tick_interval_ms() {
             subs.push(iced::time::every(Duration::from_millis(ms)).map(Message::Tick));
         }
         if self.animating() {
@@ -4665,6 +4683,7 @@ mod tests {
         pub preloads: Vec<String>,
         pub pauses: usize,
         pub speaker: Option<String>,
+        pub draining: bool,
         pub finished: bool,
         pub paused: bool,
         /// What `error()` answers: the native backend reports a failed load as an error and as finished.
@@ -4715,6 +4734,9 @@ mod tests {
         }
         fn is_playing(&self) -> bool {
             !self.0.borrow().paused
+        }
+        fn is_draining(&self) -> bool {
+            self.0.borrow().draining
         }
         fn is_finished(&self) -> bool {
             self.0.borrow().finished
@@ -5710,15 +5732,15 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::Activity));
         let _ = app.view();
-        let _ = app.update(Message::JobsLoaded(Ok(jobs())));
+        let _ = app.update(Message::JobsLoaded(app.session_gen, Ok(jobs())));
         assert_eq!(app.busy_jobs(), 2);
         let _ = app.view();
         // A failed poll keeps the list on screen.
-        let _ = app.update(Message::JobsLoaded(Err("network: timed out".into())));
+        let _ = app.update(Message::JobsLoaded(app.session_gen, Err("network: timed out".into())));
         assert_eq!(app.busy_jobs(), 2);
         // Nothing left to wait for: no poll, no badge.
         let done: Vec<Job> = jobs().into_iter().filter(|j| j.status != "running" && j.status != "queued").collect();
-        let _ = app.update(Message::JobsLoaded(Ok(done)));
+        let _ = app.update(Message::JobsLoaded(app.session_gen, Ok(done)));
         assert_eq!(app.busy_jobs(), 0);
         let _ = app.view();
     }
@@ -5765,7 +5787,7 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::System));
         let _ = app.view();
-        let _ = app.update(Message::StatusLoaded(Ok(status(true))));
+        let _ = app.update(Message::StatusLoaded(app.session_gen, Ok(status(true))));
         assert_eq!(app.youtube_blocked(), None);
         let _ = app.view();
         let _ = app.update(Message::CheckStream);
@@ -5783,7 +5805,7 @@ mod tests {
     fn pair_a_phone_shows_a_qr_code_with_a_countdown_until_it_runs_out() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::System));
-        let _ = app.update(Message::StatusLoaded(Ok(status(true))));
+        let _ = app.update(Message::StatusLoaded(app.session_gen, Ok(status(true))));
         // The test app's server is 127.0.0.1: no address a phone can reach, so no code is asked for.
         let _ = app.update(Message::PairPhone);
         assert!(!app.pairing_busy && app.pairing.is_none());
@@ -7249,5 +7271,97 @@ mod tests {
             let w = crate::widgets::text_width(label, th::BODY_SM);
             assert!(w <= label_room, "desktop menu label {label:?} is {w:.1} px > {label_room:.1} px room");
         }
+    }
+
+    #[test]
+    fn tick_tightens_only_near_song_end_and_keeps_idle_rates() {
+        let (mut app, calls) = test_app();
+        // Idle (no song queued): no tick subscription at all.
+        assert_eq!(app.tick_interval_ms(), None);
+
+        let _ = app.update(Message::PlayList(vec![song("a", "ca"), song("b", "cb")], 0));
+        calls.borrow_mut().pos = 30.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        // Mid-song keeps the normal rates (250 ms outside Now Playing, 100 ms on Now Playing, 1000 ms paused).
+        assert_eq!(app.tick_interval_ms(), Some(250));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert_eq!(app.tick_interval_ms(), Some(100));
+        let _ = app.update(Message::Go(Route::Discover));
+        calls.borrow_mut().paused = true;
+        assert_eq!(app.tick_interval_ms(), Some(1000));
+        calls.borrow_mut().paused = false;
+
+        // Within the last 3 s of the track (FakeAudio::duration is 200 s): tightens to 25 ms for prompt hand-off.
+        calls.borrow_mut().pos = 197.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.tick_interval_ms(), Some(25));
+
+        // Decoder EOF (`is_draining`) also tightens even if position/duration metadata has not caught up.
+        calls.borrow_mut().pos = 50.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.tick_interval_ms(), Some(250));
+        calls.borrow_mut().draining = true;
+        assert_eq!(app.tick_interval_ms(), Some(25));
+
+        // A song that failed to start stays at the normal rate instead of spinning at 25 ms.
+        app.reported_playing = false;
+        calls.borrow_mut().error = Some("can't read the stream".into());
+        calls.borrow_mut().finished = true;
+        assert_eq!(app.tick_interval_ms(), Some(250));
+
+        // Normal song end hands off to the next track and drops back to 250 ms.
+        app.reported_playing = true;
+        calls.borrow_mut().error = None;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+        calls.borrow_mut().draining = false;
+        calls.borrow_mut().finished = false;
+        calls.borrow_mut().pos = 0.0;
+        assert_eq!(app.tick_interval_ms(), Some(250));
+    }
+
+    #[test]
+    fn stale_whoami_jobs_and_status_answers_are_dropped_after_sign_out() {
+        let (mut app, _) = test_app();
+        let old = app.session_gen;
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::LoginDone(Ok(Session { base: "http://127.0.0.1:9".into(), token: "new-tok".into() })));
+        assert_ne!(app.session_gen, old);
+        app.account = Some(Load::Loading);
+
+        let old_who = WhoAmI {
+            scope: "owner".into(),
+            account: "old-owner".into(),
+            username: Some("old".into()),
+            permissions: Permissions::default(),
+        };
+        let _ = app.update(Message::WhoAmILoaded(old, Ok(old_who)));
+        assert!(app.whoami.is_none(), "stale WhoAmI must be dropped");
+        assert!(matches!(app.account, Some(Load::Loading)), "stale WhoAmI must not populate the account menu");
+
+        let _ = app.update(Message::JobsLoaded(old, Ok(jobs())));
+        assert!(matches!(app.jobs, Load::Idle), "stale Jobs must be dropped");
+        let _ = app.update(Message::JobsLoaded(old, Err("server said 401".into())));
+        assert_eq!(app.route, Route::Discover, "stale Jobs 401 must not sign out the new session");
+
+        let _ = app.update(Message::StatusLoaded(old, Ok(status(false))));
+        assert!(matches!(app.status, Load::Idle), "stale Status must be dropped");
+        let _ = app.update(Message::StatusLoaded(old, Err("server said 401".into())));
+        assert_eq!(app.route, Route::Discover, "stale Status 401 must not sign out the new session");
+
+        // Current-session answers still land normally.
+        let cur = app.session_gen;
+        let new_who = WhoAmI {
+            scope: "owner".into(),
+            account: "new-owner".into(),
+            username: Some("new".into()),
+            permissions: Permissions::default(),
+        };
+        let _ = app.update(Message::WhoAmILoaded(cur, Ok(new_who)));
+        let _ = app.update(Message::JobsLoaded(cur, Ok(jobs())));
+        let _ = app.update(Message::StatusLoaded(cur, Ok(status(true))));
+        assert_eq!(app.whoami.as_ref().map(|w| w.account.as_str()), Some("new-owner"));
+        assert!(matches!(app.jobs, Load::Ready(_)));
+        assert!(matches!(app.status, Load::Ready(_)));
     }
 }

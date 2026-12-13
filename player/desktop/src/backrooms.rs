@@ -510,7 +510,7 @@ impl Bridge {
             writer.checked = None;
         }
         let shared = match self.share.take() {
-            Some((server, c)) if self.cleared(&server, &c) => share(&server, Some(c)),
+            Some((_server, c)) => share(app.client(), Some(c)),
             _ => Task::none(),
         };
         Task::batch([shared, self.open_link(app, ready)])

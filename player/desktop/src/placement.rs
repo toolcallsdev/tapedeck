@@ -51,7 +51,7 @@ pub struct Facts {
     pub read_only: bool,
     /// This user can replace the bundle where it is (`update::writable`).
     pub writable: bool,
-    /// `mount` is a disk image `hdiutil` has attached.
+    /// `mount` is Tapedeck's own disk image, attached by `hdiutil` (see `ours`): only that one is ejected.
     pub image: bool,
     pub original: Option<PathBuf>,
 }
@@ -84,6 +84,16 @@ pub fn image_mounts(hdiutil_info: &str) -> Vec<PathBuf> {
         .filter_map(|l| l.split('\t').skip(1).map(str::trim).find(|f| f.starts_with('/')))
         .map(PathBuf::from)
         .collect()
+}
+
+/// A volume laid out like build-dmg.sh's: `app` sits at its top, beside only the Applications link and hidden files
+/// (`.DS_Store`, `.fseventsd`…). `top` is each top-level name and whether it is a symlink. Any other disk image that
+/// happens to hold a Tapedeck.app (an archive of the person's own) is never ejected.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn ours(app: &Path, mount: &Path, top: &[(String, bool)]) -> bool {
+    app.parent() == Some(mount)
+        && app.file_name().is_some_and(|n| n == "Tapedeck.app")
+        && top.iter().all(|(name, link)| name == "Tapedeck.app" || (name == "Applications" && *link) || name.starts_with('.'))
 }
 
 /// Where a move puts Tapedeck: /Applications when this user can write there, otherwise ~/Applications.
@@ -145,7 +155,13 @@ mod mac {
         // A translocated app is judged by where its original is (a disk image, Downloads…).
         let at = original.clone().unwrap_or_else(|| app.clone());
         let (mount, read_only) = mount_of(&at).unwrap_or_default();
-        let image = read_only && attached_images().contains(&mount);
+        let top: Vec<(String, bool)> = fs::read_dir(&mount)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_symlink())))
+            .collect();
+        let image = read_only && ours(&at, &mount, &top) && attached_images().contains(&mount);
         let facts = Facts { writable: update::writable(&app).is_ok(), image, original, mount, read_only };
         classify(&app, facts)
     }
@@ -229,6 +245,8 @@ mod mac {
             .arg(std::process::id().to_string())
             .arg(app)
             .arg(eject)
+            // Not the app's own folder: a helper sitting on the disk image would keep it busy and stop the eject.
+            .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -522,6 +540,19 @@ mod tests {
         let unknown = classify(tr, facts("/Volumes/Tapedeck", true, false));
         assert_eq!(unknown, Place::Translocated { app: tr.into(), original: None });
         assert!(!Place::Unbundled.offers_move() && !Place::Installed(app.into()).offers_move());
+    }
+
+    /// Only Tapedeck's own disk image is ejected: the app at its top, beside the Applications link and hidden files.
+    #[test]
+    fn only_our_own_disk_image_counts_as_ours() {
+        let (app, mount) = (Path::new("/Volumes/Tapedeck/Tapedeck.app"), Path::new("/Volumes/Tapedeck"));
+        let top = |names: &[(&str, bool)]| names.iter().map(|(n, l)| (n.to_string(), *l)).collect::<Vec<_>>();
+        let ours_layout = top(&[("Tapedeck.app", false), ("Applications", true), (".DS_Store", false), (".fseventsd", false)]);
+        assert!(ours(app, mount, &ours_layout));
+        assert!(!ours(app, mount, &top(&[("Tapedeck.app", false), ("Photos 2019", false)])), "someone's archive");
+        assert!(!ours(app, mount, &top(&[("Tapedeck.app", false), ("Applications", false)])), "a real Applications folder");
+        let deep = Path::new("/Volumes/Backup/Apps/Tapedeck.app");
+        assert!(!ours(deep, Path::new("/Volumes/Backup"), &top(&[("Apps", false)])), "not at the top");
     }
 
     #[test]

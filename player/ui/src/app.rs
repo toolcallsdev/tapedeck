@@ -2385,7 +2385,11 @@ impl App {
                 self.profile = Load::Ready(p);
                 Task::batch([self.want_covers(covers.iter(), PX_SHELF, true), self.want_covers(rows.iter(), PX_SMALL, true)])
             }
-            Message::ProfileLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| a.profile = Load::Failed(e)),
+            Message::ProfileLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                if !matches!(a.profile, Load::Ready(_)) {
+                    a.profile = Load::Failed(e);
+                }
+            }),
             Message::EditName(v) => {
                 let starting = self.name_edit.is_none() && v.is_some();
                 self.name_edit = v;
@@ -2462,7 +2466,11 @@ impl App {
                     self.album = Load::Ready(a);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.album = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.album, Load::Ready(_)) {
+                        a.album = Load::Failed(e);
+                    }
+                }),
             },
             Message::ArtistLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::ArtistLoaded(_, r) => match r {
@@ -2485,7 +2493,11 @@ impl App {
                     self.strip_page.retain(|k, _| !k.starts_with("artist-"));
                     Task::batch([photo, self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelves.iter(), PX_SHELF, true)])
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.artist = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.artist, Load::Ready(_)) {
+                        a.artist = Load::Failed(e);
+                    }
+                }),
             },
             Message::PlaylistLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::PlaylistLoaded(_, r) => match r {
@@ -2502,7 +2514,11 @@ impl App {
                     self.playlist = Load::Ready(p);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.playlist = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.playlist, Load::Ready(_)) {
+                        a.playlist = Load::Failed(e);
+                    }
+                }),
             },
             Message::LibraryLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::LibraryLoaded(_, r) => match r {
@@ -2513,7 +2529,11 @@ impl App {
                     self.library = Load::Ready(l);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.library = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.library, Load::Ready(_)) {
+                        a.library = Load::Failed(e);
+                    }
+                }),
             },
             Message::LikesLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::LikesLoaded(_, r) => match r {
@@ -2522,7 +2542,11 @@ impl App {
                     self.likes = Load::Ready(l);
                     t
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.likes = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.likes, Load::Ready(_)) {
+                        a.likes = Load::Failed(e);
+                    }
+                }),
             },
             Message::LyricsLoaded(id, r) => {
                 // An answer for a song whose lyrics are no longer shown is dropped.
@@ -2918,7 +2942,11 @@ impl App {
                     self.covers.want(covers.into_iter().map(|c| (c, PX_SMALL)), true);
                     self.pump_covers()
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.history_list = Load::Failed(e)),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if !matches!(a.history_list, Load::Ready(_)) {
+                        a.history_list = Load::Failed(e);
+                    }
+                }),
             },
             Message::PlayHistory(k) => match self.history_list.ready().and_then(|l| l.get(k)) {
                 Some(e) => {

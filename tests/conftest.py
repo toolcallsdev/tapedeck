@@ -186,6 +186,7 @@ def _fresh_login_limits():
     """The sign-in limits live in module-level tables; a test's wrong passwords must not carry into the next."""
     from tapedeck import server
     server._login_fails.clear()
+    server._pair_fails_all.clear()
     server._account_fails.clear()
     server._unknown_fails.clear()
     yield

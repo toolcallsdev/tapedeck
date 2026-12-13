@@ -306,8 +306,13 @@ def test_pairing_code_signs_a_phone_in_to_the_same_account(client, deck_env, tmp
     made = _pair(client, tok)
     assert set(made) == {"code", "expires_in", "expires_at"} and len(made["code"]) == 12
     assert 60 <= made["expires_in"] <= 600
-    raw = (tmp_path / "data" / "tapedeck.db").read_bytes()
-    assert made["code"].encode() not in raw  # only the hash is kept
+    # Only the hash is kept: the table holds the code's hash, and the plaintext is in no database file. New rows sit in
+    # the WAL file before a checkpoint, so all three files are read.
+    from tapedeck.store import Store, _hash
+    assert [r[0] for r in Store().db.execute("SELECT code_sha256 FROM pair_codes")] == [_hash(made["code"])]
+    for name in ("tapedeck.db", "tapedeck.db-wal", "tapedeck.db-shm"):
+        f = tmp_path / "data" / name
+        assert not f.exists() or made["code"].encode() not in f.read_bytes(), name
     r = _claim_pair(client, f"{made['code'][:4].lower()}-{made['code'][4:8]}-{made['code'][8:]}")  # typed by hand
     assert r.status_code == 200, r.text
     phone = r.json()
@@ -325,6 +330,45 @@ def test_a_pairing_code_works_only_once(client):
     assert _claim_pair(client, code).status_code == 200
     second = _claim_pair(client, code)
     assert second.status_code == 401 and "used or expired" in second.json()["error"]
+
+
+def test_removing_an_account_voids_its_waiting_code(client):
+    from tapedeck.store import Store
+    Store().add_account("ana")
+    Store().set_login("ana", "ana", "secret-pass-1")
+    tok = client.post("/api/login", json={"username": "ana", "password": "secret-pass-1"}).json()["token"]
+    code = _pair(client, tok)["code"]
+    assert Store().remove_account("ana")
+    assert _claim_pair(client, code).status_code == 401
+
+
+def test_two_claims_at_once_let_only_one_in(deck_env):
+    import threading
+    from tapedeck.store import Store
+    Store().new_pair_code("owner", "RACECODE2345", 9e18)
+    start, wins, lock = threading.Barrier(8), [], threading.Lock()
+
+    def claim():
+        store = Store()  # each thread its own connection, as each request has
+        start.wait()
+        got = store.claim_pair_code("RACECODE2345", 1.0)
+        with lock:
+            wins.append(got)
+
+    threads = [threading.Thread(target=claim) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(w for w in wins if w) == ["owner"] and wins.count(None) == 7
+
+
+def test_wrong_codes_from_many_addresses_hit_a_global_limit(client, monkeypatch):
+    import time
+    from tapedeck import server
+    server._pair_fails_all.extend([time.time()] * server.PAIR_GLOBAL_MAX_FAILS)
+    r = _claim_pair(client, "WRONGCODE234")
+    assert r.status_code == 429, r.text
 
 
 def test_an_expired_pairing_code_fails(client, monkeypatch):

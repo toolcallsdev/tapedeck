@@ -558,6 +558,9 @@ def r_whoami(request):
 
 # Wrong passwords: 8 per client address per 10 minutes, then 429 until the window passes.
 LOGIN_WINDOW, LOGIN_MAX_FAILS = 600.0, 8
+# Wrong pairing codes from every address together: a cheap cap on a spread-out guessing run (codes carry ~60 bits).
+PAIR_GLOBAL_MAX_FAILS = 200
+_pair_fails_all: list[float] = []
 _login_fails: "OrderedDict[str, list[float]]" = OrderedDict()  # least recently used first
 _login_lock = threading.Lock()
 
@@ -636,7 +639,7 @@ def r_pair(request):
         raise PermissionError("only a signed-in person can pair a phone")
     code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
     expires = _now() + PAIR_TTL
-    Store().new_pair_code(request.state.account, code, expires)
+    Store().new_pair_code(request.state.account, code, expires, _now())
     return ok({"code": code, "expires_in": int(PAIR_TTL), "expires_at": expires})
 
 
@@ -650,17 +653,23 @@ async def r_pair_claim(request):
     ip = client_ip(request)
     with _login_lock:
         fails = _recent_fails(ip, time.time())
-        if len(fails) >= LOGIN_MAX_FAILS:
+        cutoff = time.time() - LOGIN_WINDOW
+        _pair_fails_all[:] = [t for t in _pair_fails_all if t > cutoff]
+        if len(fails) >= LOGIN_MAX_FAILS or len(_pair_fails_all) >= PAIR_GLOBAL_MAX_FAILS:
             return JSONResponse({"error": "too many wrong codes; try again in a few minutes"}, 429)
         slot = time.time()
         fails.append(slot)
+        _pair_fails_all.append(slot)
     store = Store()
     account = store.claim_pair_code(given, _now())
     if not account:
         return JSONResponse({"error": "this pairing code is wrong, used or expired. Show a new code on the device "
                                       "that is signed in, and scan it again"}, 401)
-    with _login_lock, contextlib.suppress(ValueError):
-        _login_fails.get(ip, []).remove(slot)
+    with _login_lock:
+        with contextlib.suppress(ValueError):
+            _login_fails.get(ip, []).remove(slot)
+        with contextlib.suppress(ValueError):
+            _pair_fails_all.remove(slot)
     return ok({"token": store.new_session(account), "account": account, "username": store.login_for(account)})
 
 

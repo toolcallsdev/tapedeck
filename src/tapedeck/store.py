@@ -284,9 +284,11 @@ class Store:
         return cur.rowcount > 0
 
     # ---- QR pairing: a signed-in device lets a phone sign in to the same account -------------
-    def new_pair_code(self, account: str, code: str, expires: float) -> None:
-        """Keep only the code's hash. One live code per account: a new one replaces the last, and expired codes go."""
-        self.db.execute("DELETE FROM pair_codes WHERE account=? OR expires<=?", (account, time.time()))
+    def new_pair_code(self, account: str, code: str, expires: float, now: float | None = None) -> None:
+        """Keep only the code's hash. One live code per account: a new one replaces the last, and expired codes go.
+        `now` is the clock expiry is judged by (the server passes its own, so tests that move it move this too)."""
+        now = time.time() if now is None else now
+        self.db.execute("DELETE FROM pair_codes WHERE account=? OR expires<=?", (account, now))
         self.db.execute("INSERT INTO pair_codes VALUES (?,?,?)", (_hash(code), account, expires))
         self.db.commit()
 

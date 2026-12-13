@@ -1444,12 +1444,21 @@ mod host {
         Some(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
-    /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered.
+    /// What Task Scheduler says about our task, or `None` when PowerShell gave no answer (it could not start, failed
+    /// or timed out). Listing the folder fails as a whole (`-ErrorAction Stop`, so nothing is printed), and a task
+    /// missing from a list that worked is `TaskState::Missing`.
+    fn ask_task() -> Option<TaskState> {
+        parse_task_state(&powershell(&format!(
+            "$t = Get-ScheduledTask -TaskPath '\\' -ErrorAction Stop | Where-Object TaskName -eq '{TASK}'; \"task`t$(if ($t) {{ [string]$t.State }})\""
+        ))?)
+    }
+
+    /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered or nobody could tell.
     fn state() -> Option<String> {
-        let out = powershell(&format!(
-            "$t = Get-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue; if ($t) {{ [string]$t.State }}"
-        ))?;
-        Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+        match ask_task()? {
+            TaskState::Is(s) => Some(s),
+            TaskState::Missing => None,
+        }
     }
 
     /// `DOMAIN\name`: the account the task runs as.
@@ -1514,7 +1523,8 @@ mod host {
     /// Listeners on `port` (IPv4 and IPv6), read from Windows' TCP table, each with whether it runs as this user and
     /// its program (`win`). This runs before the window opens (the session check), so it starts no process: the
     /// PowerShell + CIM query it replaced took seconds there. The task's state is asked only when a listener of this
-    /// user's is not our server's pythonw (`listener_mine`).
+    /// user's is not our server's pythonw (`listener_mine`), and a state nobody could read counts as running, so
+    /// such a listener is not trusted with the owner token.
     pub fn listeners(port: u16) -> Vec<Listener> {
         let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
         let mut running = None;
@@ -1522,7 +1532,7 @@ mod host {
             .into_iter()
             .map(|pid| {
                 let (user, exe) = win::process(pid).unwrap_or_default();
-                let mine = listener_mine(user, &exe, &ours, || *running.get_or_insert_with(is_loaded));
+                let mine = listener_mine(user, &exe, &ours, || *running.get_or_insert_with(|| running_or_unknown(ask_task())));
                 Listener { pid: pid as i32, mine }
             })
             .collect()
@@ -1536,6 +1546,46 @@ mod host {
 fn listener_mine(user: bool, exe: &Path, ours: &Path, task_running: impl FnOnce() -> bool) -> bool {
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
     user && (norm(exe) == norm(ours) || !task_running())
+}
+
+/// Our Scheduled Task as PowerShell reported it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskState {
+    /// The task list was read and ours is not in it.
+    Missing,
+    /// "Ready", "Running", "Disabled", "Queued", …
+    Is(String),
+}
+
+/// The state script's `task<TAB><state>` line (an empty state: no such task). No such line is no answer (`None`):
+/// PowerShell failed before it printed one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_task_state(out: &str) -> Option<TaskState> {
+    let state = out.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("task\t"))?.trim();
+    Some(if state.is_empty() { TaskState::Missing } else { TaskState::Is(state.to_owned()) })
+}
+
+/// For the listener check: our task runs, or nobody could tell. Failing closed keeps the owner token from a
+/// listener that is not our server whenever Task Scheduler can't be asked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn running_or_unknown(state: Option<TaskState>) -> bool {
+    match state {
+        Some(TaskState::Missing) => false,
+        Some(TaskState::Is(s)) => matches!(s.as_str(), "Running" | "Queued"),
+        None => true,
+    }
+}
+
+/// PIDs listening on `port` from the IPv4 and IPv6 tables, as (port, pid) rows. Without the IPv4 table there is no
+/// answer at all: the app talks to the server over 127.0.0.1, and the IPv6 table alone can't say who holds that.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pids_on(port: u16, v4: Option<Vec<(u16, u32)>>, v6: Option<Vec<(u16, u32)>>) -> Vec<u32> {
+    let Some(v4) = v4 else { return Vec::new() };
+    let mut pids: Vec<u32> = v4.into_iter().chain(v6.unwrap_or_default()).filter(|&(p, _)| p == port).map(|(_, pid)| pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 /// A port as Windows' TCP tables store it: network byte order in the low 16 bits of a u32.
@@ -1594,18 +1644,15 @@ mod win {
         (0..n).map(|i| unsafe { first.add(i).read_unaligned() }).collect()
     }
 
-    /// PIDs listening on TCP `port`, IPv4 and IPv6.
+    /// PIDs listening on TCP `port`, IPv4 and IPv6; none when the IPv4 table can't be read (`pids_on`).
     pub fn listening_pids(port: u16) -> Vec<u32> {
-        let mut pids: Vec<u32> = Vec::new();
-        if let Some(t) = table(AF_INET) {
-            pids.extend(rows::<MIB_TCPROW_OWNER_PID>(&t).iter().filter(|r| super::table_port(r.dwLocalPort) == port).map(|r| r.dwOwningPid));
-        }
-        if let Some(t) = table(AF_INET6) {
-            pids.extend(rows::<MIB_TCP6ROW_OWNER_PID>(&t).iter().filter(|r| super::table_port(r.dwLocalPort) == port).map(|r| r.dwOwningPid));
-        }
-        pids.sort_unstable();
-        pids.dedup();
-        pids
+        let v4 = table(AF_INET).map(|t| {
+            rows::<MIB_TCPROW_OWNER_PID>(&t).iter().map(|r| (super::table_port(r.dwLocalPort), r.dwOwningPid)).collect()
+        });
+        let v6 = table(AF_INET6).map(|t| {
+            rows::<MIB_TCP6ROW_OWNER_PID>(&t).iter().map(|r| (super::table_port(r.dwLocalPort), r.dwOwningPid)).collect()
+        });
+        super::pids_on(port, v4, v6)
     }
 
     /// The user a process runs as: its token's TOKEN_USER (the SID inside it), in a u64-aligned buffer.
@@ -2984,6 +3031,21 @@ mod tests {
         assert!(!listener_mine(true, other, ours, || true), "while our task runs, only its pythonw counts");
         assert!(listener_mine(true, other, ours, || false), "no task: this user's own server counts (F4)");
         assert!(!listener_mine(false, other, ours, || false));
+        // Task Scheduler unreachable (PowerShell blocked, failed or timed out): another program of this user's on the
+        // port is not trusted, as if our task ran. A list without our task, or a stopped task, trusts it (F4).
+        let no_answer = parse_task_state("");
+        assert_eq!(no_answer, None);
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(no_answer.clone())), "no answer fails closed");
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("garbage\r\n"))));
+        assert_eq!(parse_task_state("task\t\r\n"), Some(TaskState::Missing));
+        assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\t\r\n"))));
+        assert_eq!(parse_task_state("task\tRunning\r\n"), Some(TaskState::Is("Running".into())));
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tRunning"))));
+        assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tReady"))));
+        // The IPv4 table could not be read: no listener is reported, so nothing gets the token, even when the IPv6
+        // table shows a process on the port.
+        assert_eq!(pids_on(4540, None, Some(vec![(4540, 812)])), Vec::<u32>::new());
+        assert_eq!(pids_on(4540, Some(vec![(4540, 812), (4541, 9)]), Some(vec![(4540, 812), (4540, 77)])), vec![77, 812]);
         // 4540 is 0x11BC; Windows keeps it in network byte order in the low 16 bits: bytes 11 BC 00 00.
         assert_eq!(table_port(u32::from_le_bytes([0x11, 0xBC, 0, 0])), 4540);
         assert!(unit_running("activating\n") && unit_running("active") && !unit_running("inactive") && !unit_running("failed"));

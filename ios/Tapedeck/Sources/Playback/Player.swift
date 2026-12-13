@@ -118,7 +118,7 @@ final class Player {
     /// not count as a play for the cache's order.
     private func deckSong(_ track: Track, playing: Bool) -> DeckSong? {
         guard let id = track.videoId, !id.isEmpty, let client else { return nil }
-        let cached = playing ? cache.file(for: id) : cache.peek(id)
+        let cached = DownloadStore.shared.file(for: id) ?? (playing ? cache.file(for: id) : cache.peek(id))   // a download plays first
         return DeckSong(id: id, url: cached ?? client.streamURL(id), end: StreamEndRules.end(serverDuration: track.duration))
     }
 
@@ -185,6 +185,7 @@ final class Player {
         guard let track = current, let id = track.videoId else { return }
         if let url = music.currentURL, url.isFileURL {
             cache.remove(id)   // a kept copy that won't play is forgotten, so the song streams instead
+            DownloadStore.shared.remove(id)   // so is a download that won't play
             let resumeAt = time
             loadCurrent()
             if resumeAt > 0 { seek(to: resumeAt) }

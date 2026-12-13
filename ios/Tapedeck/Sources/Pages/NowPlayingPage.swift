@@ -1,3 +1,4 @@
+import MediaPlayer
 import SwiftUI
 import TapeDeckKit
 
@@ -48,6 +49,7 @@ struct NowPlayingPage: View {
                 .padding(.top, Th.s12)
             times(now).padding(.top, Th.s4)
             transport(now).padding(.top, Th.s12)
+            volume.padding(.top, Th.s12)
             bottomRow(now).padding(.top, Th.s16).padding(.bottom, Th.s8)
         }
         .padding(.horizontal, Th.npInset390)
@@ -110,7 +112,7 @@ struct NowPlayingPage: View {
             Cover(url: now.track?.cover, px: 192, size: Th.npMiniCover, radius: Th.rShelfCover)
                 .matchedGeometryEffect(id: "cover", in: art)
             VStack(alignment: .leading, spacing: 2) {
-                Text(now.track?.title ?? "Nothing playing").style(Th.npSub390).lineLimit(1)
+                Text(now.track?.title ?? "Nothing playing").style(Th.npHeaderTitle).lineLimit(1)
                 if let sub = now.track.map(Self.subLine), !sub.isEmpty {
                     Text(sub).style(Th.secondary, Th.text2).lineLimit(1)
                 }
@@ -193,7 +195,7 @@ struct NowPlayingPage: View {
         switch lyricsLoad(now) {
         case .ready(.some(let lyrics)) where lyrics.synced:
             LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
-                       count: Th.npLyricBigLines, style: Th.npLyricBig)
+                       count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest)
                 .padding(.top, Th.s8)
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
@@ -326,6 +328,16 @@ struct NowPlayingPage: View {
         }
     }
 
+    /// The phone's volume, as Apple Music's player has it: iOS's own slider between the quiet and loud speakers.
+    private var volume: some View {
+        HStack(spacing: Th.s12) {
+            Glyph(icon: .speakerNone, size: Th.iconSm, color: Th.text2)
+            SystemVolume().frame(height: Th.npVolumeH)
+            Glyph(icon: .speakerHigh, size: Th.iconSm, color: Th.text2)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     /// Lyrics, the sleep timer and Up next. The open one sits on glass.
     private func bottomRow(_ now: Now) -> some View {
         HStack(spacing: 0) {
@@ -344,7 +356,7 @@ struct NowPlayingPage: View {
 
     private func bottomButton(_ icon: Icon, _ label: String, on: Bool, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Glyph(icon: icon, size: Th.npBarIcon, color: on ? Th.accent : Th.text2)
+            Glyph(icon: icon, size: Th.npBarIcon, color: on ? Th.accent : Th.npBarInk)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .modifier(OnGlass(on: on))
                 .contentShape(Rectangle())
@@ -370,7 +382,7 @@ struct NowPlayingPage: View {
             }
         } label: {
             // Accent while a timer runs, as the Mac tints its speaker button.
-            Glyph(icon: .timer, size: Th.npBarIcon, color: model.sleep == nil ? Th.text2 : Th.accent)
+            Glyph(icon: .timer, size: Th.npBarIcon, color: model.sleep == nil ? Th.npBarInk : Th.accent)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .contentShape(Rectangle())
         }
@@ -394,7 +406,8 @@ private struct QueueRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Glyph(icon: .handle, size: Th.icon, color: Th.text3)
+            Glyph(icon: .handle, size: Th.npBarIcon - 4, color: Th.text3)
+                .frame(width: Th.minTap, height: Th.minTap)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
@@ -416,7 +429,8 @@ private struct QueueChip: View {
                 Text(label).style(Th.buttonSm, on ? Th.accent : Th.text)
             }
             .frame(maxWidth: .infinity, minHeight: Th.minTap - Th.s4)
-            .background { if on { Capsule().fill(Th.accent.opacity(0.18)) } }
+            .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.12)) }
+            .overlay { if on { Capsule().strokeBorder(Th.accent, lineWidth: Th.lineW) } }
             .glass(Capsule(), interactive: true)
             .contentShape(Capsule())
             .opacity(enabled ? 1 : Th.disabled)
@@ -433,6 +447,17 @@ private struct OnGlass: ViewModifier {
     func body(content: Content) -> some View {
         if on { content.glass(Circle()) } else { content }
     }
+}
+
+/// iOS's volume slider (`MPVolumeView`), in white. It draws nothing in the Simulator, which has no audio route.
+private struct SystemVolume: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.tintColor = .white
+        return view
+    }
+
+    func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
 private extension View {
@@ -476,6 +501,7 @@ private struct LyricLines: View {
     let isPlaying: Bool
     var count = Th.npLyricLines390
     var style = Th.lyric390
+    var rest = Th.lyricFar
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tickedAt = Date()
@@ -493,7 +519,7 @@ private struct LyricLines: View {
             let last = min(first + count, lyrics.lines.count)
             VStack(alignment: .leading, spacing: Th.npLyricGap390) {
                 ForEach(first..<last, id: \.self) { index in
-                    Text(Self.words(lyrics.lines[index])).style(style, Self.color(index - first))
+                    Text(Self.words(lyrics.lines[index])).style(style, index == first ? Th.text : rest)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .transition(.opacity)
                 }
@@ -506,13 +532,6 @@ private struct LyricLines: View {
     /// A line with no words is an instrumental break.
     private static func words(_ line: LyricLine) -> String {
         line.text.trimmingCharacters(in: .whitespaces).isEmpty ? "♪" : line.text
-    }
-
-    private static func color(_ linesAfterCurrent: Int) -> Color {
-        switch linesAfterCurrent {
-        case 0: return Th.text
-        default: return Th.lyricFar
-        }
     }
 }
 

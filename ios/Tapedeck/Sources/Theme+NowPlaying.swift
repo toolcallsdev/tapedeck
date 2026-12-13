@@ -55,12 +55,20 @@ extension Th {
     /// How small the cover gets while paused, as Apple Music does.
     static let npPausedScale: CGFloat = 0.86
     /// The bottom row's icons, and the round glass behind the open one.
-    static let npBarIcon: CGFloat = 22
+    static let npBarIcon: CGFloat = 24
+    /// The bottom row's icons at rest: bright enough not to read as switched off.
+    static let npBarInk = text.opacity(0.72)
     /// The seek rail, thicker than the Library's.
     static let npSeekH: CGFloat = 6
     /// The skip buttons, in Phosphor's fill weight beside the solid play button.
     static let npSkip: CGFloat = 32
-    static let npTime = TypeStyle(size: 12, line: 16, cut: .medium)
+    static let npTime = TypeStyle(size: 13, line: 16, cut: .medium)
+    /// The title in the header row while Lyrics or Up next is open.
+    static let npHeaderTitle = TypeStyle(size: 17, line: 22, cut: .semibold)
+    /// Lyric lines before and after the sung one, while the lyrics fill the page.
+    static let npLyricRest = text.opacity(0.5)
+    /// The volume row's height.
+    static let npVolumeH: CGFloat = 34
     static let npSection = TypeStyle(size: 20, line: 24, cut: .semibold)
     /// A queue row's height comes from its cover and this padding above and below.
     static let npRowPad: CGFloat = 6

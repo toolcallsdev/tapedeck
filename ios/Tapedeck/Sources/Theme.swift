@@ -192,6 +192,7 @@ enum Icon: Character {
     case musicNotes = "\u{e340}", sparkle = "\u{e6a2}", listChecks = "\u{eadc}", link = "\u{e2e2}"
     case userCircle = "\u{e4c4}", shieldCheck = "\u{e40c}", clockBack = "\u{e1a0}", hardDrives = "\u{e2a0}"
     case export = "\u{eaf0}", eyeSlash = "\u{e224}"
+    case speakerNone = "\u{e44e}", speakerHigh = "\u{e44a}"
     case shuffle = "\u{e422}", infinity = "\u{e634}", quotes = "\u{e660}", timer = "\u{e492}", handle = "\u{eae2}"
     /// identification-card (Phosphor 2: `ph-identification-card`, U+E2C8).
     case idCard = "\u{e2c8}"

@@ -22,6 +22,9 @@ targets:
       - path: ../player/ui/assets/fonts
         buildPhase: resources
         excludes: ["*.txt"]
+        # One "fonts" group at the top. Intermediate groups would be named after the clone's folder, so the
+        # generated project would differ from one checkout to the next (CI's is "tapedeck").
+        createIntermediateGroups: false
     scheme: {}
     dependencies:
       - package: TapeDeckKit

@@ -164,18 +164,22 @@ struct LibrarySongRow<Trailing: View>: View {
     }
 }
 
-/// The "more" glyph of every song row (Discover, Library, Likes, album and artist pages): Phosphor MORE at the
-/// 390 px layout's icon size (`ICON_390`, 20) in `text-2`, centred in a 44 pt tap target.
+/// The "more" glyph of every song row (Discover, Library, Likes, album and artist pages): Phosphor MORE in `text-2`,
+/// centred in a 44 pt tap target. It is 22 pt, the size the Mac's 390 layout gives MORE in the player header
+/// (`ICON_CAPSULE_390`): there its three dots span 14 pt, as wide as the 16 pt filled heart (14) and the owned check
+/// (13.3) beside it, and each dot is 2 to 2.3 pt across against the check's 1.3 pt ring, so it carries the same weight.
+/// At 20 pt it spanned 12.7 and read lighter than them.
 struct LibraryMore: View {
+    static let size = Th.iconCapsule390
     /// Phosphor's dots-three draws its ink from 3/16 to 13/16 of the em, so the right dot ends 5/16 of the icon
-    /// size right of the glyph's centre (measured: 3.75 to 16.25 at 20 pt).
-    private static let inkHalf = Th.icon390 * 5 / 16
+    /// size right of the glyph's centre.
+    private static let inkHalf = size * 5 / 16
     /// The space a row leaves after the button, so the right dot ends on the 16 pt page edge, where "Play all"
     /// and the account button end.
     static let edgePad = Th.pageInset390 - (Th.minTap / 2 - inkHalf)
 
     var body: some View {
-        Glyph(icon: .more, size: Th.icon390, color: Th.text2)
+        Glyph(icon: .more, size: Self.size, color: Th.text2)
             .frame(width: Th.minTap, height: Th.minTap)
             .contentShape(Rectangle())
     }

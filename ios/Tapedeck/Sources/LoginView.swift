@@ -77,7 +77,11 @@ struct LoginView: View {
                 .scrollBounceBehavior(.basedOnSize)
                 // With the keyboard up the card is taller than the room above it. From the address down to Sign in
                 // fits, so the button's lower edge goes to the top of the keyboard and the fields sit above it.
-                .onChange(of: focus) { _, field in if field != nil { reveal(proxy) } }
+                .onChange(of: focus) { _, field in
+                    guard let field else { return }
+                    clearStale(field)
+                    reveal(proxy)
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in reveal(proxy) }
                 }
             }
@@ -201,10 +205,11 @@ struct LoginView: View {
         Text(s).style(Th.label, Th.text2).padding(.top, Th.labelTop).padding(.bottom, Th.labelGap).accessibilityHidden(true)
     }
 
-    /// A field: `fill-1`, a `line-2` border that turns `text` with the keyboard in it, and `danger` while the line
-    /// under it says what is wrong. A tap anywhere in it types.
+    /// A field, as the Mac's `field_style`: `fill-1` and a `line-2` border that turns `text` while the field has the
+    /// keyboard. Without the keyboard, the border is `danger` while the line under it says what is wrong. A tap
+    /// anywhere in it types.
     private func box(_ field: Field, @ViewBuilder _ content: () -> some View) -> some View {
-        let border = wrong(field) ? Th.danger : focus == field ? Th.text : Th.line2
+        let border = focus == field ? Th.text : wrong(field) ? Th.danger : Th.line2
         return content()
             .foregroundStyle(Th.text)
             .padding(.horizontal, Th.s12)
@@ -213,6 +218,14 @@ struct LoginView: View {
             .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(border, lineWidth: Th.lineW))
             .contentShape(Rectangle())
             .onTapGesture { focus = field }
+    }
+
+    /// A field that gets the keyboard drops its own line from the last Sign in tap ("Enter …", or the wrong password
+    /// under the password), since it is being fixed. "No tapedeck server at this address" stays: it is still true
+    /// until the address changes.
+    private func clearStale(_ field: Field) {
+        empty.remove(field)
+        if field == .password { error = nil }
     }
 
     /// The field has a line under it saying what is wrong.

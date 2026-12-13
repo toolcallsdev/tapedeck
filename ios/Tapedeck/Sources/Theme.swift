@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The Mac app's one theme (`player/ui/src/theme.rs`). Names match the Rust constants so a change there is easy to
 /// copy here. Values are copied, not approximated.
@@ -123,7 +124,9 @@ enum Th {
     static let coverShelf390: CGFloat = 148, coverRow390: CGFloat = 44, quickRow390: CGFloat = 56
     static let quickRows390 = 4
     static let header390: CGFloat = 52, headerPadL390: CGFloat = 16, headerPadR390: CGFloat = 12
-    static let touch: CGFloat = 40, icon390: CGFloat = 20
+    static let touch: CGFloat = 40, icon390: CGFloat = 20, iconCapsule390: CGFloat = 22
+    /// The round white play / pause of the Mac's capsule (`PLAY_CAPSULE`) and its glyph (`ICON_PLAY_SMALL`).
+    static let playCapsule: CGFloat = 38, iconPlaySmall: CGFloat = 17
     static let capsuleH390: CGFloat = 60, capsuleBottom390: CGFloat = 12, capsuleSide390: CGFloat = 10
     static let navPill390: CGFloat = 36, navPillPad: CGFloat = 13
     static let coverCapsule390: CGFloat = 42, capsuleLine390: CGFloat = 2
@@ -142,9 +145,9 @@ enum Th {
     /// `.p-bar`, `.p-tabs`, `.p-round`.
     static let pBarGap: CGFloat = 10, pTabsH: CGFloat = 56, pTabsPad: CGFloat = 4, pTabGap: CGFloat = 2, pTabIcon: CGFloat = 22
     static let pRound: CGFloat = 56, pRoundIcon: CGFloat = 23
-    /// `.p-capsule`: 58 high, radius 20, a 42 cover with radius 12, 44 buttons with 23 icons, a 2 px line 20 from each end.
+    /// `.p-capsule`: 58 high, radius 20, a 42 cover with radius 12, 44 pt buttons, a 2 px line 20 from each end.
     static let pCapsuleH: CGFloat = 58, pCapsuleGap: CGFloat = 8, pCapsulePadL: CGFloat = 8, pCapsulePadR: CGFloat = 6
-    static let pCapsuleItemGap: CGFloat = 4, pCapsuleTextGap: CGFloat = 11, pCapsuleIcon: CGFloat = 23, pProgInset: CGFloat = 20
+    static let pCapsuleItemGap: CGFloat = 4, pCapsuleTextGap: CGFloat = 11, pProgInset: CGFloat = 20
     /// A sheet from the bottom (`.p-acct`: radius 24) and the song at its top (`.p-mh`: a 48 cover).
     static let rSheet: CGFloat = 24, sheetCover: CGFloat = 48
     /// iPhone only: the height of a song's "more" sheet with one row.
@@ -163,6 +166,13 @@ enum Th {
     /// The font of a row of the type table. It grows with the Dynamic Type setting; at the default setting it is
     /// the Mac app's size.
     static func font(_ t: TypeStyle) -> Font { .custom(t.cut.rawValue, size: t.size, relativeTo: .body) }
+    /// How much taller one line of `t` draws here than the Mac's line height, on each side. Geist's own line is 1.3
+    /// of its size (ascender 1005, descender 295 per 1000), so a 28 pt title draws 36.4 pt high where the Mac's line
+    /// is 31. Padding less this much puts the text where the Mac puts it.
+    static func lineTrim(_ t: TypeStyle) -> CGFloat {
+        guard let f = UIFont(name: t.cut.rawValue, size: t.size) else { return 0 }
+        return max(0, (f.lineHeight - t.line) / 2)
+    }
 
     private static func hex(_ v: UInt32) -> Color {
         Color(.sRGB, red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
@@ -181,6 +191,8 @@ enum Icon: Character {
     case musicNotes = "\u{e340}", sparkle = "\u{e6a2}", listChecks = "\u{eadc}", link = "\u{e2e2}"
     case userCircle = "\u{e4c4}", shieldCheck = "\u{e40c}", clockBack = "\u{e1a0}", hardDrives = "\u{e2a0}"
     case export = "\u{eaf0}", eyeSlash = "\u{e224}"
+    /// identification-card (Phosphor 2: `ph-identification-card`, U+E2C8).
+    case idCard = "\u{e2c8}"
 }
 
 extension Text {

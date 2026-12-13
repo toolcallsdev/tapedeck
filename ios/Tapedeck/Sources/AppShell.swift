@@ -171,14 +171,14 @@ struct SectionPills: View {
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).maxX } action: { pillsEnd = $0 }
-                // The first pill starts at the 16 pt page margin, as the page's text does.
-                .padding(.horizontal, Th.pageInset390)
             }
+            // The first pill starts at the 16 pt page margin, as the page's text does, and the row keeps 16 pt of
+            // slack after the last pill, so scrolled to its end the last pill stops 16 pt from the edge.
+            .contentMargins(.horizontal, Th.pageInset390, for: .scrollContent)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowW = $0 }
-            // While the row (its pills and the 16 pt margin after the last one) is wider than the screen, its last
-            // 28 pt fade out, so the row reads as more to scroll to. 28 reaches into the last pill's label, which ends
-            // about 20 pt from the edge on a 402 pt screen; 16 would fade only empty space. Scrolled to its end, or
-            // with every pill and its margin on screen, there is no fade.
+            // While the row (its pills and the 16 pt after the last one) is wider than the screen, its last 28 pt
+            // fade out, so the row reads as more to scroll to. 28 reaches into the last pill's label; 16 would fade
+            // only the empty margin. Scrolled to its end, or with every pill and its margin on screen, no fade.
             .mask {
                 HStack(spacing: 0) {
                     Color.black
@@ -192,7 +192,9 @@ struct SectionPills: View {
     }
 
     /// The row runs past the right edge of the screen: the last pill or the margin after it is off screen.
-    private var overflows: Bool { rowW > 0 && pillsEnd + Th.pageInset390 > rowW + Th.lineW }
+    private var overflows: Bool { rowW > 0 && pillsEnd + Th.pageInset390 > rowW + Self.slop }
+    /// Layout rounding, so a row that fits exactly doesn't flicker the fade on.
+    private static let slop: CGFloat = 0.5
 }
 
 /// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
@@ -313,45 +315,66 @@ struct MiniCapsule: View {
             .accessibilityElement(children: .combine)
             .accessibilityHint("Opens Now Playing")
             .accessibilityIdentifier("capsule")
-            button(player.isPlaying ? .pause : .play, player.isPlaying ? "Pause" : "Play", "capsule-toggle") { player.toggle() }
-            button(.skipForward, "Next", "capsule-next") { player.next() }
+            // The Mac capsule's play button (`play_button`, `PLAY_CAPSULE`): a 38 pt white circle with the
+            // `inverse` glyph at `ICON_PLAY_SMALL`, in a 44 pt tap target.
+            Button { player.toggle() } label: {
+                Glyph(icon: player.isPlaying ? .pause : .play, size: Th.iconPlaySmall, color: Th.inverse)
+                    .frame(width: Th.playCapsule, height: Th.playCapsule)
+                    .frame(width: Th.minTap, height: Th.minTap)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(RoundPlay())
+            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+            .accessibilityIdentifier("capsule-toggle")
+            // `capsule_390`'s next: Phosphor regular at `ICON_CAPSULE_390` in `text`.
+            Button { player.next() } label: {
+                Glyph(icon: .skipForward, size: Th.iconCapsule390)
+                    .frame(width: Th.minTap, height: Th.minTap)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFade())
+            .accessibilityLabel("Next")
+            .accessibilityIdentifier("capsule-next")
         }
         .padding(.leading, Th.pCapsulePadL)
         .padding(.trailing, Th.pCapsulePadR)
         .frame(height: Th.pCapsuleH)
         .overlay(alignment: .bottom) {
-            // `.p-prog`: a 2 pt `rail` with the played part filled in `accent` (`.p-prog i`). The web places it in the
-            // capsule's padding box (`left: 20px; right: 20px; bottom: 0`), so it is 20 pt in from the inner edge of
-            // the 1 pt border on both sides and rests on the border's inner lower edge. That leaves 5 pt between it
-            // and the 42 pt cover: (58 - 42) / 2 - 1 - 2.
+            // `.p-prog`: a 2 pt `rail` with the played part filled in `accent` (`.p-prog i`), 20 pt in from the inner
+            // edge of the 1 pt border on both sides (`left: 20px; right: 20px`). The web rests it on the border
+            // (`bottom: 0`), where it reads as part of the border; here it sits midway in the 5 pt under the 42 pt
+            // cover ((58 - 42) / 2 - 1 - 2), 2.5 pt from the cover and 2.5 pt from the border, inside the capsule.
             Th.rail.frame(height: Th.capsuleLine390)
                 .overlay(alignment: .leading) {
                     GeometryReader { g in Th.accent.frame(width: g.size.width * part) }
                 }
                 .clipShape(Capsule())
                 .padding(.horizontal, Th.lineW + Th.pProgInset)
-                .padding(.bottom, Th.lineW)
+                .padding(.bottom, Th.lineW + Self.progLift)
                 .accessibilityHidden(true)
         }
         .clipShape(shape)
         .glass(shape)
     }
 
+    /// The space between the line and the border: half of what is left under the cover once the line is in.
+    private static let progLift = ((Th.pCapsuleH - Th.coverCapsule390) / 2 - Th.lineW - Th.capsuleLine390) / 2
+
     /// How much of the song has played, 0 to 1.
     private var part: Double {
         let d = player.duration
         return d > 0 ? min(max(player.time / d, 0), 1) : 0
     }
+}
 
-    private func button(_ icon: Icon, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Glyph(icon: icon, size: Th.pCapsuleIcon, fill: true)
-                .frame(width: Th.minTap, height: Th.minTap)
-                .contentShape(Rectangle())
+/// The white round play button (`play_button`): `text` fill, moving toward `base` by `PRESSED_MIX` while pressed.
+struct RoundPlay: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background {
+            Circle().fill(Th.text)
+                .overlay(Circle().fill(Th.base.opacity(configuration.isPressed ? Th.pressedMix : 0)))
+                .frame(width: Th.playCapsule, height: Th.playCapsule)
         }
-        .buttonStyle(PressFade())
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(id)
     }
 }
 
@@ -383,7 +406,9 @@ struct AccountMenu: View {
                 .padding(.vertical, Th.s8)
                 .accessibilityElement(children: .combine)
                 divider
-                row(.userCircle, "Profile") { open(.profile) }
+                // The Mac's Profile row draws `USER_CIRCLE`, which here reads as the account button it hangs from
+                // (`USER` in a ring); identification-card tells the two apart.
+                row(.idCard, "Profile") { open(.profile) }
                 row(.shieldCheck, "Privacy") { open(.privacy) }
                 row(.download, "Downloads") { open(.downloads) }
                 row(.hardDrives, "System") { open(.system) }

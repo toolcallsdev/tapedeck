@@ -7,6 +7,8 @@ struct DiscoverView: View {
     @Environment(Session.self) private var session
     @State private var feed: Feed?
     @State private var error: String?
+    /// What the title's line draws beyond the Mac's 31 pt, on each side; it grows with the text.
+    @ScaledMetric(relativeTo: .body) private var titleTrim = Th.lineTrim(Th.pageTitle390)
 
     var body: some View {
         GeometryReader { geo in
@@ -47,12 +49,13 @@ struct DiscoverView: View {
         }
     }
 
-    /// The page title (`PAGE_TITLE_390`, 18 above and 16 below).
+    /// The page title (`PAGE_TITLE_390`, 18 above and 16 below its 31 pt line). Geist draws a 28 pt line 36.4 pt
+    /// high, so the padding gives back the 2.7 pt it adds on each side and the first shelf starts where the Mac's does.
     private var title: some View {
         Text("Discover").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, Th.titleTop390)
-            .padding(.bottom, Th.titleGap390)
+            .padding(.top, Th.titleTop390 - titleTrim)
+            .padding(.bottom, Th.titleGap390 - titleTrim)
             .padding(.horizontal, Th.pageInset390)
     }
 

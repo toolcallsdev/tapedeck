@@ -26,6 +26,9 @@ final class BackroomsLink {
     var notice: String?
     /// A fresh link waiting for "Share your public listening activity with …?".
     private(set) var confirm: BackroomsPairing?
+    /// A song or Listen Along link from outside the app, waiting for a Yes. Any app or website can open one, so
+    /// nothing plays, and nothing is told to Backrooms, until the person says so.
+    private(set) var ask: DeepLink?
 
     private static let pausedKey = "backrooms-paused-here"
 
@@ -97,6 +100,7 @@ final class BackroomsLink {
             pairing = false
             if let fresh = confirm { drop(fresh) }
             confirm = nil
+            ask = nil
             status = nil
             refused = false
             active = false
@@ -108,7 +112,7 @@ final class BackroomsLink {
             await refresh()
             if let link = waiting {
                 waiting = nil
-                handle(link)
+                consider(link)
             }
         }
     }
@@ -139,6 +143,19 @@ final class BackroomsLink {
         #endif
         guard let link = DeepLink.parse(url.absoluteString, allowLocal: local) else { return }
         guard started, signedIn else { waiting = link; return }
+        consider(link)
+    }
+
+    /// A pairing link asks after the code is traded (`paired`); a song or Listen Along link asks first.
+    private func consider(_ link: DeepLink) {
+        if case .pair = link { handle(link) } else { ask = link }
+    }
+
+    /// The answer to "Play this song?" or "Listen along with …?".
+    func answerLink(yes: Bool) {
+        let link = ask
+        ask = nil
+        guard yes, signedIn, let link else { return }
         handle(link)
     }
 
@@ -469,12 +486,28 @@ private struct BackroomsLinks: ViewModifier {
             .onChange(of: phase) { _, now in
                 if now == .active { Task { await link.refresh() } }
             }
+            .alert(Self.askTitle(link.ask), isPresented: Binding(get: { link.ask != nil }, set: { _ in }), presenting: link.ask) { _ in
+                Button("Yes") { link.answerLink(yes: true) }
+                Button("No", role: .cancel) { link.answerLink(yes: false) }
+            } message: { asked in
+                Text(Self.askLine(asked))
+            }
             .alert("Connect Backrooms", isPresented: Binding(get: { link.confirm != nil }, set: { _ in }), presenting: link.confirm) { fresh in
                 Button("Yes") { link.answer(fresh, yes: true) }
                 Button("No", role: .cancel) { link.answer(fresh, yes: false) }
             } message: { fresh in
                 Text("Share your public listening activity with @\(fresh.username) on \(fresh.origin)?")
             }
+    }
+
+    private static func askTitle(_ link: DeepLink?) -> String {
+        if case .follow(_, let host, _) = link { return "Listen along with @\(host)?" }
+        return "Play a shared song?"
+    }
+
+    private static func askLine(_ link: DeepLink) -> String {
+        if case .follow(_, let host, _) = link { return "Tapedeck will play what @\(host) plays until you leave." }
+        return "A link asks Tapedeck to play a song."
     }
 
     private static let toastLift = Th.pTabsH + Th.pCapsuleGap + Th.pCapsuleH - Th.pDockLift - Th.capsuleBottom390 - Th.capsuleH390

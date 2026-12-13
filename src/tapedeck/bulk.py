@@ -116,7 +116,8 @@ def _lookup_key(item: dict) -> tuple[str, str] | None:
 
 
 def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
-        stop: threading.Event | None = None, sleep=time.sleep, cached: Callable | None = None) -> str:
+        stop: threading.Event | None = None, sleep=time.sleep, cached: Callable | None = None,
+        match_fresh: Callable | None = None) -> str:
     """Settle every pending item of import `iid`, then close it. Returns the final state. `cached(store, want)` says
     whether match_song would answer from its cache (such an answer proves nothing about YouTube Music right now)."""
     local = threading.local()
@@ -158,6 +159,9 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             if want.get("video_id"):  # already a YouTube Music song
                 return "ok", Track.from_dict(want).to_dict(), False
             st = thread_store()
+            if match_fresh is not None:
+                hit, fresh = match_fresh(ytm, st, want)
+                return "ok", hit, fresh
             fresh = not (cached and cached(st, want))
             return "ok", match_song(ytm, st, want), fresh
         except NotThere:

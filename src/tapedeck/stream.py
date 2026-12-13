@@ -77,11 +77,7 @@ def _session() -> requests.Session:
         gen = _fast["gen"]
     prev = getattr(_tls, "gen", None)
     if prev is not None and prev != gen:
-        sessions = getattr(http_pool._local, "sessions", None)
-        if isinstance(sessions, dict):
-            old = sessions.pop(("stream", False), None)
-            if old is not None:
-                old.close()
+        http_pool.reset_thread_session("stream", cookies=False)
     s = http_pool.thread_session("stream", cookies=False)
     _tls.gen = gen
     return s

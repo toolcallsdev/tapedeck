@@ -14,6 +14,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Self
 
@@ -29,13 +30,30 @@ FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top art
 
 
 _THREAD_LOCAL = threading.local()
+_POOLS_LOCK = threading.Lock()
+_ALL_POOLS: list[
+    tuple[
+        weakref.ref[threading.Thread],
+        dict[tuple[int, int], tuple[sqlite3.Connection, Path]],
+        threading.Lock,
+    ]
+] = []
 
 
 def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path]], threading.Lock]:
     pool = getattr(_THREAD_LOCAL, "pool", None)
     if pool is None:
-        pool = ({}, threading.Lock())
+        conns: dict[tuple[int, int], tuple[sqlite3.Connection, Path]] = {}
+        lock = threading.Lock()
+        pool = (conns, lock)
         _THREAD_LOCAL.pool = pool
+        tref = weakref.ref(threading.current_thread())
+        with _POOLS_LOCK:
+            _ALL_POOLS[:] = [
+                entry for entry in _ALL_POOLS
+                if (entry[0]() is not None and entry[0]().is_alive()) or entry[1]
+            ]
+            _ALL_POOLS.append((tref, conns, lock))
     return pool
 
 
@@ -108,9 +126,10 @@ def connect(path: Path | None = None, *, pooled: bool = True) -> sqlite3.Connect
     return _pool_get(raw)[0]
 
 
-def close_thread_conns() -> None:
-    """Run PRAGMA optimize and close every pooled SQLite connection owned by the current thread."""
-    conns, lock = _thread_pool()
+def _close_pool_entries(
+    conns: dict[tuple[int, int], tuple[sqlite3.Connection, Path]],
+    lock: threading.Lock,
+) -> None:
     with lock:
         items = list(conns.values())
         conns.clear()
@@ -123,6 +142,25 @@ def close_thread_conns() -> None:
             db.close()
         except sqlite3.Error:
             pass
+
+
+def close_thread_conns() -> None:
+    """Run PRAGMA optimize and close every pooled SQLite connection owned by the current thread."""
+    conns, lock = _thread_pool()
+    _close_pool_entries(conns, lock)
+
+
+def close_all_thread_conns() -> None:
+    """Run PRAGMA optimize and close every pooled SQLite connection across all threads (for shutdown)."""
+    with _POOLS_LOCK:
+        pools = list(_ALL_POOLS)
+    for _, conns, lock in pools:
+        _close_pool_entries(conns, lock)
+    with _POOLS_LOCK:
+        _ALL_POOLS[:] = [
+            entry for entry in _ALL_POOLS
+            if (entry[0]() is not None and entry[0]().is_alive()) or entry[1]
+        ]
 
 
 _STORE_INITED: set[tuple[Path, int, int]] = set()
@@ -244,14 +282,10 @@ class Store:
         raw = Path(path) if path is not None else config.data_dir() / "tapedeck.db"
         self.account = account
         self._closed = False
+        self._closed_db: sqlite3.Connection | None = None
         self._custom_db: sqlite3.Connection | None = None
-        db, pool, lock, ino_key, resolved = _pool_get(raw)
+        _, _, _, ino_key, resolved = _pool_get(raw)
         self._path = resolved
-        self._last_db = db
-        self._last_pool = pool
-        self._last_lock = lock
-        self._last_key = ino_key
-        self._last_tid = threading.get_ident()
         init_key = (resolved, ino_key[0], ino_key[1])
         if init_key not in _STORE_INITED:
             with _STORE_LOCK:
@@ -347,19 +381,11 @@ class Store:
         if self._custom_db is not None:
             return self._custom_db
         if self._closed:
-            return self._last_db
-        tid = threading.get_ident()
-        if tid == self._last_tid and self._last_pool is not None:
-            hit = self._last_pool.get(self._last_key)
-            if hit is not None and hit[0] is self._last_db:
-                return self._last_db
-        db, pool, lock, ino_key, resolved = _pool_get(self._path)
+            if self._closed_db is not None:
+                return self._closed_db
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        db, _, _, _, resolved = _pool_get(self._path)
         self._path = resolved
-        self._last_db = db
-        self._last_pool = pool
-        self._last_lock = lock
-        self._last_key = ino_key
-        self._last_tid = tid
         return db
 
     @db.setter
@@ -371,13 +397,24 @@ class Store:
         if self._custom_db is not None:
             self._custom_db.close()
             return
-        db, pool, lock, key = self._last_db, self._last_pool, self._last_lock, self._last_key
-        if pool is not None and lock is not None:
-            with lock:
-                hit = pool.get(key)
-                if hit is not None and hit[0] is db:
-                    pool.pop(key, None)
+        conns, lock = _thread_pool()
+        db: sqlite3.Connection | None = None
+        with lock:
+            try:
+                st = os.stat(self._path)
+                ino_key: tuple[int, int] | None = (st.st_dev, st.st_ino)
+            except OSError:
+                ino_key = None
+            if ino_key is not None and ino_key in conns:
+                db, _ = conns.pop(ino_key)
+            else:
+                for k, (c, p) in list(conns.items()):
+                    if p == self._path:
+                        db = c
+                        conns.pop(k, None)
+                        break
         if db is not None:
+            self._closed_db = db
             db.close()
 
     def __enter__(self) -> Self:
@@ -972,20 +1009,23 @@ class Store:
             return cur.rowcount
 
     def titles(self, ids) -> list[dict]:
-        """Title and artists last recorded for these songs (any event), to recognise other uploads of them."""
+        """Title, artists and album last recorded for these songs (any event), to recognise other uploads of them."""
         ids = [v for v in ids if v]
         out = []
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             rows = self.db.execute(
-                "SELECT video_id, title, artist, artists_json FROM ("
-                " SELECT video_id, title, artist, artists_json,"
+                "SELECT video_id, title, artist, artists_json, album FROM ("
+                " SELECT video_id, title, artist, artists_json, album,"
                 " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
                 f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))}) AND title IS NOT NULL"
                 ") WHERE rn = 1",
                 (self.account, *chunk),
             )
-            out += [{"video_id": r["video_id"], "title": r["title"], "artists": _row_artists(r)} for r in rows]
+            out += [
+                {"video_id": r["video_id"], "title": r["title"], "artists": _row_artists(r), "album": r["album"]}
+                for r in rows
+            ]
         return out
 
     def disliked(self) -> set[str]:
@@ -1116,7 +1156,8 @@ class Store:
         """Lead artists by plays since `since`; a tie goes to the one played last."""
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
-            name = (r["artist"] or "").split(",")[0].strip()
+            artists = _row_artists(r)
+            name = artists[0] if len(artists) > 1 else (r["artist"] or "").split(",")[0].strip()
             if not name:
                 continue
             a = out.setdefault(artist_key(name), {"name": name, "artist_id": None, "cover": None, "plays": 0, "last": 0.0})
@@ -1146,9 +1187,11 @@ class Store:
     def recent_songs(self, n: int = 5) -> list[dict]:
         """The last `n` different songs played, newest first, with when."""
         rows = self.db.execute(
-            "SELECT MAX(ts) AS ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
+            "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM ("
+            " SELECT ts, rowid AS rid, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
+            " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
             " FROM events WHERE account=? AND event='play' AND ts>=?"
-            " GROUP BY video_id ORDER BY ts DESC, MAX(rowid) DESC LIMIT ?",
+            ") WHERE rn = 1 ORDER BY ts DESC, rid DESC LIMIT ?",
             (self.account, time.time() - self.RECENT_DAYS * 86400, n),
         )
         return [{**_event_track(r), "ts": r["ts"]} for r in rows]

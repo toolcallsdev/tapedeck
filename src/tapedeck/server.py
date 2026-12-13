@@ -39,7 +39,7 @@ from starlette.staticfiles import StaticFiles
 from . import __version__, backrooms, config, exports, service, spotify, stream
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
-from .store import OWNER, Store, close_thread_conns
+from .store import OWNER, Store, close_all_thread_conns
 
 logger = logging.getLogger("tapedeck")
 
@@ -1239,36 +1239,46 @@ class _LazyMCP:
         self._shutdown = shutdown
         self._lock = lock
 
+    def detach(self) -> None:
+        self._mcp_app = None
+        self._tg = None
+        self._shutdown = None
+        self._lock = None
+
     async def _run_lifespan(self, mcp_app, ready, err_box) -> None:
         try:
             async with mcp_app.router.lifespan_context(mcp_app):
                 ready.set()
                 await self._shutdown.wait()
+        except Exception as exc:  # noqa: BLE001 — isolate MCP startup failure from root ASGI lifespan
+            err_box.append(exc)
+            ready.set()
         except BaseException as exc:
             err_box.append(exc)
             ready.set()
             raise
 
+    @staticmethod
+    def _build_app():
+        from .agent import build_mcp
+        return build_mcp().streamable_http_app(
+            streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
+        )
+
     async def __call__(self, scope, receive, send) -> None:
         if self._mcp_app is not None:
             await self._mcp_app(scope, receive, send)
             return
+        import anyio
         if self._tg is None or self._lock is None:
             # Invoked without lifespan (e.g. direct ASGI transport): enter stateless lifespan for this call.
-            from .agent import build_mcp
-            mcp_app = build_mcp().streamable_http_app(
-                streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
-            )
+            mcp_app = await anyio.to_thread.run_sync(self._build_app)
             async with mcp_app.router.lifespan_context(mcp_app):
                 await mcp_app(scope, receive, send)
             return
-        import anyio
         async with self._lock:
             if self._mcp_app is None:
-                from .agent import build_mcp
-                mcp_app = build_mcp().streamable_http_app(
-                    streamable_http_path="/mcp", host="0.0.0.0", stateless_http=True, json_response=True,
-                )
+                mcp_app = await anyio.to_thread.run_sync(self._build_app)
                 ready = anyio.Event()
                 err_box: list[BaseException] = []
                 self._tg.start_soon(self._run_lifespan, mcp_app, ready, err_box)
@@ -1306,8 +1316,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
                 finally:
                     mcp_shutdown.set()
         finally:
+            lazy_mcp.detach()
             stop.set()
-            close_thread_conns()
+            close_all_thread_conns()
 
     get = ["GET"]
     routes = [

@@ -954,11 +954,11 @@ def test_gzip_level_6_cover_disk_hygiene_and_lifespan_cleanup(deck_env, monkeypa
     assert server._cover_disk_read(url) is not None
     assert p.stat().st_mtime > two_hours_ago + 3600
 
-    # Lifespan runs prune_xmatch on startup and close_thread_conns on shutdown
+    # Lifespan runs prune_xmatch on startup and close_all_thread_conns on shutdown
     events = []
     orig_prune = Store.prune_xmatch
     monkeypatch.setattr(Store, "prune_xmatch", lambda self, now=None: events.append("prune") or orig_prune(self, now))
-    monkeypatch.setattr(server, "close_thread_conns", lambda: events.append("close"), raising=False)
+    monkeypatch.setattr(server, "close_all_thread_conns", lambda: events.append("close"), raising=False)
     with TestClient(create_app({"owner": _OWNER_TOK, "agent": _AGENT_TOK}, prewarm=False)):
         assert "prune" in events
     assert "close" in events

@@ -23,7 +23,7 @@ import requests
 from . import bulk, config, exports, importer, navidrome, outside, spotify, stream
 from .genius import _song_key, build
 from .library import Log, download
-from .models import Track
+from .models import Track, Unreachable
 from .privacy import Filter, key
 from .store import OWNER, ImportRunning, Store
 from .ytm import YTM, Visitor, _item, _track, cover_url
@@ -299,18 +299,23 @@ def match_key(t: dict) -> str:
     return f"spotify:{t['spotify_id']}" if t.get("spotify_id") else f"song:{_song_key(t)}"
 
 
+def match_cached_status(ytm, store, t: dict) -> tuple[dict | None, bool]:
+    """A Spotify/SoundCloud/Apple song -> (YouTube Music audio track | None, fresh), with one xmatch_get lookup."""
+    k = match_key(t)
+    known, hit = store.xmatch_get(k)
+    if known:
+        return hit, False
+    found = ytm.match(Track.from_dict(t))
+    hit = found.to_dict() if found else None
+    store.xmatch_put(k, hit)
+    return hit, True
+
+
 def match_cached(ytm, store, t: dict) -> dict | None:
     """A Spotify/SoundCloud/Apple song -> its YouTube Music audio track (search is songs-only, so never a video).
     Answers, misses included, are kept for a week: each song costs at most two searches a week. A failed lookup
     raises and is not cached."""
-    k = match_key(t)
-    known, hit = store.xmatch_get(k)
-    if known:
-        return hit
-    found = ytm.match(Track.from_dict(t))
-    hit = found.to_dict() if found else None
-    store.xmatch_put(k, hit)
-    return hit
+    return match_cached_status(ytm, store, t)[0]
 
 
 def resolve_outside(ytm, store, t: dict) -> dict | None:
@@ -407,7 +412,7 @@ def check_stream(video_id: str = CHECK_VIDEO) -> tuple[bool, str]:
                              proxies=config.proxies())
             codes.append(r.status_code)
         ok, detail = all(c == 206 for c in codes), f"audio fetch {codes}"
-    except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
+    except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError, Unreachable) as e:
         ok, detail = False, f"{type(e).__name__}: {str(e)[:160]}"
     with _health_lock:
         _health.update(youtube=ok, at=time.time(), detail=detail)
@@ -854,7 +859,7 @@ def _bulk_thread(iid: int, account: str, ytm: YTM | None = None) -> threading.Th
     """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`."""
     def run():
         bulk.run(iid, account, ytm or shared_ytm(), lambda a: Store(account=a), match_cached,
-                 cached=lambda store, t: store.xmatch_get(match_key(t))[0])
+                 match_fresh=match_cached_status)
         _forget_feeds(account)  # imported likes and artists show in the next feed
 
     return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
@@ -898,7 +903,7 @@ class Deck:
         # Feed cache key: the existing "owner"/"agent" keys stay the same for the owner account.
         self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
         self.store = Store(account=self.account)
-        self.log = Log(db=self.store.db)
+        self.log = Log(store=self.store)
         self.ytm = ytm or shared_ytm()
 
     @cached_property
@@ -1550,7 +1555,8 @@ class Deck:
                 w = SOURCE_WEIGHT.get(source, 0.5)
                 for pos, d in enumerate(tracks):
                     k = _song_key(d)
-                    if k.startswith("|") or k.endswith("|") or k in banned_keys or d.get("video_id") in banned:
+                    parts = k.split("|")
+                    if len(parts) < 2 or not parts[0] or not parts[1] or k in banned_keys or d.get("video_id") in banned:
                         continue
                     c = cands.setdefault(k, {"track": None, "outside": None, "votes": {}})
                     if d.get("video_id"):
@@ -1638,16 +1644,31 @@ class Deck:
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
         agent_filter = Filter("agent", self.store.rules()) if self.admin else None
+        raw_artists = track.get("artists")
+        artists_valid = (
+            isinstance(raw_artists, list)
+            and bool(raw_artists)
+            and all(isinstance(a, str) and a.strip() for a in raw_artists)
+        )
         needs_meta = bool(
             agent_filter and (
                 (agent_filter.album_ids and not track.get("album_id"))
                 or (agent_filter.album_keys and not track.get("album"))
-                or (agent_filter.artist_ids and not track.get("artist_id"))
+                or (agent_filter.artist_ids and (not track.get("artist_id") or len(raw_artists or []) > 1))
             )
         )
-        if not track.get("title") or not track.get("artists") or needs_meta:  # privacy rules match on names/ids
+        credit_names: list[str] | None = None
+        credit_ids: list[str | None] | None = None
+        if not track.get("title") or not artists_valid or needs_meta:  # privacy rules match on names/ids
             try:
-                full = self.ytm.song(track["video_id"]).to_dict()
+                if agent_filter and agent_filter.artist_ids and hasattr(self.ytm, "song_row"):
+                    row = self.ytm.song_row(track["video_id"])
+                    full = _track(row).to_dict()
+                    credits = row.get("artists") or []
+                    credit_names = [a.get("name", "") if isinstance(a, dict) else "" for a in credits]
+                    credit_ids = [a.get("id") if isinstance(a, dict) else None for a in credits]
+                else:
+                    full = self.ytm.song(track["video_id"]).to_dict()
                 track = {**full, **{k: v for k, v in track.items() if v}}
             except Exception as e:
                 if not (isinstance(e, (LookupError, OSError, requests.RequestException))
@@ -1657,13 +1678,18 @@ class Deck:
         self.store.add_event(track, event)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
-        if event == "play" and agent_filter is not None and track.get("artists"):
-            missing_meta = (
-                (agent_filter.album_ids and not track.get("album_id"))
-                or (agent_filter.album_keys and not track.get("album"))
-                or (agent_filter.artist_ids and not track.get("artist_id"))
-            )
-            if not missing_meta and not agent_filter.hidden(track):
+        if event == "play" and agent_filter is not None:
+            check_artists = credit_names if credit_names is not None else track.get("artists")
+            check_ids = credit_ids
+            if check_ids is None and track.get("artist_id") and isinstance(check_artists, list) and len(check_artists) == 1:
+                check_ids = [track["artist_id"]]
+            if not agent_filter.is_private_meta(
+                track.get("video_id"),
+                check_artists,
+                artist_ids=check_ids,
+                album=track.get("album"),
+                album_id=track.get("album_id"),
+            ):
                 report_play(track["video_id"])
         if event in _TUNING_EVENTS:
             self._spare_soon()
@@ -1700,14 +1726,14 @@ class Deck:
             track = _track(row).to_dict()
             # A slow lookup must not ignore a privacy change made while it was in flight.
             rules = Filter("agent", self.store.rules())
-            credits = row.get("artists")
-            if not credits or not all(a.get("name", "").strip() for a in credits):
-                return True
-            if rules.artist_ids and any(not a.get("id") or a["id"] in rules.artist_ids for a in credits):
-                return True
-            if (rules.album_ids and not track["album_id"]) or (rules.album_keys and not track["album"]):
-                return True
-            return rules.hidden(track)
+            credits = row.get("artists") or []
+            return rules.is_private_meta(
+                video_id,
+                [a.get("name", "") if isinstance(a, dict) else "" for a in credits],
+                artist_ids=[a.get("id") if isinstance(a, dict) else None for a in credits],
+                album=track["album"],
+                album_id=track["album_id"],
+            )
         except Exception as e:
             if not (isinstance(e, (LookupError, TypeError, AttributeError, ValueError, OSError,
                                    requests.RequestException))

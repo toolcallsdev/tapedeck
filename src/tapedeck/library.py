@@ -98,28 +98,46 @@ class Log:
     JOB_COLS: ClassVar[dict[str, str]] = {"status": "TEXT", "label": "TEXT", "actor": "TEXT", "total": "INTEGER", "done": "INTEGER",
                 "failed": "INTEGER", "error": "TEXT", "finished": "TEXT"}
 
-    def __init__(self, path: Path | None = None, *, db: sqlite3.Connection | None = None):
+    def __init__(self, path: Path | None = None, *, db: sqlite3.Connection | None = None, store=None):
         from .store import _db_key, connect
-        if db is not None:
-            self.db = db
+        self._store = store
+        self._db: sqlite3.Connection | None = None
+        if store is not None:
+            self._owns_db = False
+            db_path = None
+            key = _conn_db_key(store.db)
+        elif db is not None:
+            self._db = db
             self._owns_db = False
             db_path = None
             key = _conn_db_key(db)
         else:
             db_path = (path or config.data_dir() / "tapedeck.db").resolve()
-            self.db = connect(db_path, pooled=False)
+            self._db = connect(db_path, pooled=False)
             self._owns_db = True
             key = _db_key(db_path)
         if key is None or key not in _LOG_INITED:
             with _LOG_LOCK:
                 if key is not None:
-                    key = _conn_db_key(self.db) if db is not None else _db_key(db_path)
+                    key = _conn_db_key(self.db) if db_path is None else _db_key(db_path)
                 if key is None or key not in _LOG_INITED:
                     self._init_schema()
                     if key is not None:
-                        final_key = _conn_db_key(self.db) if db is not None else _db_key(db_path)
+                        final_key = _conn_db_key(self.db) if db_path is None else _db_key(db_path)
                         if final_key is not None:
                             _LOG_INITED.add(final_key)
+
+    @property
+    def db(self) -> sqlite3.Connection:
+        if self._db is not None:
+            return self._db
+        if self._store is not None:
+            return self._store.db
+        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
+    @db.setter
+    def db(self, value: sqlite3.Connection) -> None:
+        self._db = value
 
     def _init_schema(self) -> None:
         started_tx = False
@@ -152,8 +170,8 @@ class Log:
             raise
 
     def close(self) -> None:
-        if self._owns_db:
-            self.db.close()
+        if self._owns_db and self._db is not None:
+            self._db.close()
 
     def ask(self, job: int, video_ids: list[str]) -> None:
         self.db.executemany("INSERT OR IGNORE INTO asked VALUES (?,?)", [(job, v) for v in video_ids if v])

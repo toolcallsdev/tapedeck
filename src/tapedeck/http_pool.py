@@ -103,6 +103,9 @@ class TTLCache:
             if owner:
                 try:
                     val = loader()
+                    should_cache = True if cache_if is None else bool(cache_if(val))
+                    stored_ttl = self._ttl_for(ttl, val)
+                    done_now = self._clock()
                 except BaseException as e:
                     with self._lock:
                         flight.ok = False
@@ -110,9 +113,6 @@ class TTLCache:
                         self._inflight.pop(key, None)
                         flight.event.set()
                     raise
-                should_cache = True if cache_if is None else bool(cache_if(val))
-                stored_ttl = self._ttl_for(ttl, val)
-                done_now = self._clock()
                 with self._lock:
                     if should_cache:
                         self._entries[key] = (done_now, val, stored_ttl)
@@ -183,6 +183,15 @@ def thread_session(
         for k, v in headers.items():
             s.headers.setdefault(k, v)
     return s
+
+
+def reset_thread_session(name: str, *, cookies: bool = False) -> None:
+    """Drop and close the current thread's pooled session for `(name, cookies)`, if any."""
+    sessions: dict[tuple[str, bool], requests.Session] | None = getattr(_local, "sessions", None)
+    if isinstance(sessions, dict):
+        old = sessions.pop((name, bool(cookies)), None)
+        if old is not None:
+            old.close()
 
 
 def _content_length(headers) -> int | None:

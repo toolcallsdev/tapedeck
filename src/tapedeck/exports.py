@@ -467,8 +467,6 @@ def _apple_xml(export: Export) -> Library | None:
             raw = export.read(name)
             try:
                 data = plistlib.loads(raw)
-            except _LimitError:
-                raise
             except (plistlib.InvalidFileException, ValueError, ExpatError):
                 continue  # an XML file that isn't a Music library
             if not isinstance(data, dict) or not isinstance(data.get("Tracks"), dict):

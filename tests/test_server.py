@@ -344,6 +344,7 @@ def test_removing_an_account_voids_its_waiting_code(client):
 
 def test_two_claims_at_once_let_only_one_in(deck_env):
     import threading
+
     from tapedeck.store import Store
     Store().new_pair_code("owner", "RACECODE2345", 9e18)
     start, wins, lock = threading.Barrier(8), [], threading.Lock()
@@ -365,6 +366,7 @@ def test_two_claims_at_once_let_only_one_in(deck_env):
 
 def test_many_wrong_codes_slow_claims_but_never_lock_a_real_phone_out(client, monkeypatch):
     import time
+
     from tapedeck import server
     waits = []
 

@@ -7,6 +7,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 """
 import asyncio
 import base64
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -564,7 +565,8 @@ LOGIN_WINDOW, LOGIN_MAX_FAILS = 600.0, 8
 # would let anyone do.
 PAIR_GLOBAL_MAX_FAILS, PAIR_SLOWDOWN = 200, 1.0
 _pair_wait = asyncio.sleep  # tests swap it to record the wait instead of sleeping
-_pair_fails_all: list[float] = []
+_pair_fails_all: collections.deque[float] = collections.deque(maxlen=PAIR_GLOBAL_MAX_FAILS)  # bounded: never grows past the budget
+_pair_gate = asyncio.Lock()  # past the budget, claims are checked one at a time, one a second, server-wide
 _login_fails: "OrderedDict[str, list[float]]" = OrderedDict()  # least recently used first
 _login_lock = threading.Lock()
 
@@ -658,7 +660,8 @@ async def r_pair_claim(request):
     with _login_lock:
         fails = _recent_fails(ip, time.time())
         cutoff = time.time() - LOGIN_WINDOW
-        _pair_fails_all[:] = [t for t in _pair_fails_all if t > cutoff]
+        while _pair_fails_all and _pair_fails_all[0] <= cutoff:
+            _pair_fails_all.popleft()
         if len(fails) >= LOGIN_MAX_FAILS:
             return JSONResponse({"error": "too many wrong codes; try again in a few minutes"}, 429)
         busy = len(_pair_fails_all) >= PAIR_GLOBAL_MAX_FAILS
@@ -666,7 +669,8 @@ async def r_pair_claim(request):
         fails.append(slot)
         _pair_fails_all.append(slot)
     if busy:
-        await _pair_wait(PAIR_SLOWDOWN)
+        async with _pair_gate:
+            await _pair_wait(PAIR_SLOWDOWN)
     store = Store()
     account = store.claim_pair_code(given, _now())
     if not account:

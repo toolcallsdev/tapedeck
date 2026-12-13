@@ -31,7 +31,7 @@ fn tap<'a>(content: impl Into<El<'a>>, on: Message) -> El<'a> {
 
 impl App {
     pub(crate) fn shell_390(&self) -> El<'_> {
-        let header = row![
+        let mut header = row![
             w::ico(icon::VINYL, th::ICON_LOGO, th::TEXT),
             Space::new().width(th::BRAND_GAP),
             w::t("tapedeck", th::BRAND, th::TEXT),
@@ -42,6 +42,13 @@ impl App {
         .align_y(iced::Center)
         .height(th::HEADER_390)
         .padding(Padding { top: 0.0, right: th::HEADER_PAD_R_390, bottom: 0.0, left: th::HEADER_PAD_L_390 });
+        if let Some(dm) = &self.desktop_menu {
+            header = header.push(w::icon_button_sized(
+                w::ico(icon::MORE, th::ICON_390, th::TEXT_2),
+                th::TOUCH,
+                Some(Message::DesktopMenu(!dm.open)),
+            ));
+        }
         let pills = row(PAGES.iter().map(|(label, route)| {
             let on = *route == self.route;
             button(container(w::t(*label, th::BUTTON, if on { th::INVERSE } else { th::TEXT_2 })).center_y(th::NAV_PILL_390))
@@ -76,6 +83,9 @@ impl App {
             );
         }
         if let Some(m) = self.account_menu() {
+            layers = layers.push(m);
+        }
+        if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }
         if let Some(p) = self.palette_overlay() {

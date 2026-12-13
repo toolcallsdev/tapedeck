@@ -16,6 +16,14 @@ pub(crate) fn initial(name: &str) -> Option<String> {
     name.trim().chars().next().map(|c| c.to_uppercase().to_string())
 }
 
+pub(crate) const fn empty_playlists_hint(macos: bool) -> &'static str {
+    w::platform_str(
+        macos,
+        "No playlists yet. Paste a playlist link in ⌘K, or import one from the welcome tour.",
+        "No playlists yet. Paste a playlist link in Ctrl+K, or import one from the welcome tour.",
+    )
+}
+
 /// How many cards of `item` width fit `width` with at least `gap` between them (at most `max`).
 fn fit(width: f32, item: f32, gap: f32, max: usize) -> usize {
     (((width + gap) / (item + gap)).floor() as usize).clamp(1, max)
@@ -174,8 +182,7 @@ impl App {
 
     fn playlist_cards<'a>(&'a self, lists: &'a [PlaylistCard], width: f32) -> El<'a> {
         if lists.is_empty() {
-            return w::t("No playlists yet. Paste a playlist link in ⌘K, or import one from the welcome tour.", th::SECONDARY, th::TEXT_2)
-                .into();
+            return w::t(empty_playlists_hint(w::IS_MACOS), th::SECONDARY, th::TEXT_2).into();
         }
         let n = fit(width, th::PROFILE_PLAYLIST, th::S8, lists.len());
         let slots = fit(width, th::PROFILE_PLAYLIST, th::S8, usize::MAX);

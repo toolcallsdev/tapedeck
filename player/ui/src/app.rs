@@ -195,6 +195,10 @@ pub enum Message {
     SignOut,
     /// Open or close the account menu (top-bar button).
     AccountMenu(bool),
+    /// Open or close the in-app desktop menu (Windows top-bar button).
+    DesktopMenu(bool),
+    /// An action chosen from the in-app desktop menu; `tapedeck-desktop` handles it.
+    DesktopAction(DesktopAction),
     /// The first-run tour: start at the first stop, go to the next one, or end (Skip / Done).
     TourStart,
     TourNext,
@@ -456,8 +460,46 @@ pub(crate) fn mix_shelf(feed: &Feed) -> Option<(usize, usize)> {
     })
 }
 
+/// Action chosen from the in-app desktop menu (Windows); `tapedeck-desktop` handles each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAction {
+    CheckUpdates,
+    ShowLog,
+    RestartServer,
+    RemoveServer,
+    About,
+}
+
+/// In-app desktop menu button and popover state (enabled on Windows instead of a native Win32 menu bar).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopMenu {
+    pub local: bool,
+    pub lan: Option<String>,
+    pub open: bool,
+}
+
+impl DesktopMenu {
+    /// Subtitle under "Tapedeck" describing where phones on this Wi-Fi can reach the server.
+    pub fn lan_line(&self) -> String {
+        match (self.local, self.lan.as_deref()) {
+            (true, Some(addr)) => format!("Phones on this Wi-Fi: {addr}"),
+            (true, None) => "Phones on this Wi-Fi: not connected".to_owned(),
+            (false, _) => "Using your other server".to_owned(),
+        }
+    }
+}
+
 /// Said once, on the first song the app plays.
-pub(crate) const SHORTCUTS_TIP: &str = "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.";
+pub(crate) const fn shortcuts_tip(macos: bool) -> &'static str {
+    crate::widgets::platform_str(
+        macos,
+        "Tip: Space plays or pauses, ⌘→ skips, ⌘K searches.",
+        "Tip: Space plays or pauses, Ctrl+→ skips, Ctrl+K searches.",
+    )
+}
+
+/// Said once, on the first song the app plays.
+pub(crate) const SHORTCUTS_TIP: &str = shortcuts_tip(crate::widgets::IS_MACOS);
 
 /// What a failed song's row and toast say, from the audio error.
 pub(crate) fn play_error(e: &str) -> &'static str {
@@ -736,6 +778,8 @@ pub struct App {
     pub(crate) offline: Option<Offline>,
     /// The account menu, open while `Some`: who is signed in.
     pub(crate) account: Option<Load<WhoAmI>>,
+    /// In-app desktop menu button + popover (enabled on Windows; `None` on macOS/web).
+    pub desktop_menu: Option<DesktopMenu>,
     /// Signed-in account and scope (`/api/whoami`), loaded once after sign-in.
     pub(crate) whoami: Option<WhoAmI>,
     /// Open row menu.
@@ -1040,6 +1084,7 @@ impl App {
                 import: None,
             },
             account: None,
+            desktop_menu: None,
             whoami: None,
             menu: None,
             playing_from: None,
@@ -1595,6 +1640,7 @@ impl App {
             tabs + th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil()
         });
         let search = if compact_search { th::SEARCH_H } else { th::SEARCH_W };
+        let desktop = if self.desktop_menu.is_some() { th::SEARCH_H + th::S4 } else { 0.0 };
         2.0 * th::S14
             + 2.0 * th::ICON_BUTTON
             + th::S6
@@ -1604,6 +1650,7 @@ impl App {
             + search
             + th::S8
             + th::SEARCH_H
+            + desktop
             + 13.0 * th::S4
     }
 
@@ -1807,6 +1854,9 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        if let Some(m) = &mut self.desktop_menu {
+            m.open = false;
+        }
         // The sleep and speaker menus close with the page they were opened on.
         self.sleep_menu = false;
         self.speakers = None;
@@ -1948,6 +1998,16 @@ impl App {
         if self.palette.open {
             self.palette.open = false;
             self.palette.closed = Some(Instant::now());
+        } else {
+            self.palette.closed = None;
+        }
+    }
+
+    fn expire_palette_close(&mut self) {
+        if let Some(c) = self.palette.closed
+            && self.now.saturating_duration_since(c) >= motion::PANE_CLOSE
+        {
+            self.palette.closed = None;
         }
     }
 
@@ -1955,6 +2015,9 @@ impl App {
         self.take_control();
         if self.offline.is_some() {
             return Task::none();
+        }
+        if let Some(m) = &mut self.desktop_menu {
+            m.open = false;
         }
         let p = &mut self.palette;
         if !p.open {
@@ -2239,6 +2302,9 @@ impl App {
                 self.held_at_end = false;
                 self.speakers = None;
                 self.sleep_menu = false;
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
                 // The repeat choice is the person's, not the account's: it stays.
@@ -2285,6 +2351,7 @@ impl App {
                 self.strip_page.clear();
                 self.covers = Covers::default();
                 self.palette.open = false;
+                self.palette.closed = None;
                 self.palette.spotify = None;
                 self.palette.import = None;
                 self.my_playlists = Load::Idle;
@@ -2450,9 +2517,31 @@ impl App {
                     self.account = None;
                     return Task::none();
                 }
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 self.account = Some(Load::Loading);
                 let c = self.client.clone();
                 Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+            }
+            Message::DesktopMenu(open) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = open;
+                    if open {
+                        self.account = None;
+                        self.menu = None;
+                        self.speakers = None;
+                        self.sleep_menu = false;
+                        self.close_palette();
+                    }
+                }
+                Task::none()
+            }
+            Message::DesktopAction(_) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
+                Task::none()
             }
             Message::WhoAmILoaded(r) => {
                 if let Ok(w) = &r {
@@ -2747,6 +2836,9 @@ impl App {
             Message::SleepTimer(choice) => {
                 self.speakers = None;
                 self.sleep_menu = false;
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
                 // The timer runs on the playback tick, which only runs while something is queued.
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
@@ -3089,6 +3181,7 @@ impl App {
             }
             Message::Tick(now) => {
                 self.now = now;
+                self.expire_palette_close();
                 self.tick()
             }
             Message::Frame(now) => self.frame(now),
@@ -3904,6 +3997,7 @@ impl App {
     /// One display frame while something animates (or the scroll benchmark runs).
     fn frame(&mut self, now: Instant) -> Task<Message> {
         self.now = now;
+        self.expire_palette_close();
         if let Some(p) = &mut self.pane_perf {
             match p.frame {
                 None => p.frame = Some(now),
@@ -3951,7 +4045,7 @@ impl App {
 
     /// Something is moving: tint, pane, toast, track change, lyric line.
     fn animating(&self) -> bool {
-        let now = Instant::now();
+        let now = self.now;
         let within = |start: Instant, d: Duration| now.saturating_duration_since(start) < d;
         within(self.tint.start, motion::TINT)
             || (self.palette.open && within(self.palette.opened, motion::PANE_OPEN))
@@ -3992,6 +4086,9 @@ impl App {
         }
         if self.palette.open {
             return self.palette_key(key, m, captured);
+        }
+        if key == K::Named(Named::Escape) && self.palette.closed.is_some() {
+            self.palette.closed = None;
         }
         // Esc in the playlist name field (the field takes the key) leaves the old name.
         if self.pl_edit.is_some() && key == K::Named(Named::Escape) {
@@ -4058,6 +4155,12 @@ impl App {
             K::Named(Named::ArrowDown) if cmd => self.update(Message::Volume(self.volume - 0.05)),
             K::Named(Named::ArrowRight) if cmd => self.update(Message::Next),
             K::Named(Named::ArrowLeft) if cmd => self.update(Message::Prev),
+            K::Named(Named::Escape) if self.desktop_menu.as_ref().is_some_and(|m| m.open) => {
+                if let Some(m) = &mut self.desktop_menu {
+                    m.open = false;
+                }
+                Task::none()
+            }
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
                 Task::none()
@@ -6879,5 +6982,173 @@ mod tests {
         calls.borrow_mut().pos = 12.0;
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().preloads.len(), 1);
+    }
+
+    #[test]
+    fn closing_palette_never_freezes_ghosted_after_a_frame_stall() {
+        let (mut app, _) = test_app();
+        // Settle startup animations and initial feed loading so only the palette drives `animating()`.
+        let old = Instant::now() - Duration::from_secs(10);
+        app.tint.start = old;
+        app.track_start = old;
+        app.lyric_line.1 = old;
+        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new() });
+        app.now = old + Duration::from_secs(5);
+        assert!(!app.animating(), "settled app must be idle before opening palette");
+
+        // Open palette, then close it (as Enter on an Artist result does).
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(!app.palette.open);
+        assert!(app.palette.closed.is_some());
+
+        // Exact frozen-Windows state: palette closed 200 ms ago (past PANE_CLOSE = 100 ms),
+        // while `app.now` stalled at +40 ms after close.
+        let t0 = Instant::now() - Duration::from_millis(200);
+        app.palette.closed = Some(t0);
+        app.now = t0 + Duration::from_millis(40);
+
+        // 1. `animating()` must stay true until `Message::Frame` advances `app.now` past PANE_CLOSE.
+        assert!(app.animating(), "window::frames() must stay subscribed while app.now lags behind PANE_CLOSE");
+        // 2. `pane_alpha()` and `palette_overlay()` must not draw a ghosted overlay once PANE_CLOSE elapsed.
+        assert!(app.pane_alpha().is_none(), "elapsed close animation must not draw a ghosted pane");
+        assert!(app.palette_overlay().is_none(), "elapsed close animation must not trap clicks with a scrim");
+
+        // 3. Once a frame arrives at/after t0 + PANE_CLOSE, `palette.closed` clears and `animating()` stops.
+        let _ = app.update(Message::Frame(t0 + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none(), "Frame past PANE_CLOSE must clear palette.closed");
+        assert!(!app.animating(), "animating() must stop once palette close finishes");
+        assert!(app.pane_alpha().is_none());
+
+        // 4. `Message::Tick` advancing past PANE_CLOSE also clears `palette.closed`.
+        app.palette.closed = Some(t0);
+        app.now = t0 + Duration::from_millis(40);
+        let _ = app.update(Message::Tick(t0 + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none(), "Tick past PANE_CLOSE must clear palette.closed");
+        assert!(!app.animating());
+
+        // 5. Clicking the scrim (`CommandPalette(false)`) or pressing Escape while closing dismisses immediately.
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(!app.palette.open && app.palette.closed.is_some());
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_none(), "CommandPalette(false) while closing must dismiss immediately");
+        assert!(app.pane_alpha().is_none());
+        assert!(app.palette_overlay().is_none());
+
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_some());
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.palette.closed.is_none(), "Escape while closing must dismiss immediately");
+
+        // 6. Normal (unstalled) mid-fade animation still animates smoothly and clears at PANE_CLOSE.
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::CommandPalette(false));
+        assert!(app.palette.closed.is_some());
+        let future = Instant::now() + Duration::from_secs(1);
+        app.palette.closed = Some(future);
+        app.now = future + Duration::from_millis(40);
+        let alpha = app.pane_alpha().expect("mid-fade alpha during PANE_CLOSE");
+        assert!(alpha > 0.0 && alpha < 1.0, "expected partial fade alpha, got {alpha}");
+        assert!(app.animating());
+        let _ = app.update(Message::Frame(future + motion::PANE_CLOSE));
+        assert!(app.palette.closed.is_none());
+        assert!(app.pane_alpha().is_none());
+        assert!(!app.animating());
+    }
+
+    #[test]
+    fn desktop_menu_toggles_closes_on_escape_action_and_formats_lan_line() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        // Disabled by default (macOS / web): toggling is a no-op and no overlay renders.
+        assert!(app.desktop_menu.is_none());
+        let _ = app.update(Message::DesktopMenu(true));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // LAN subtitle formatting covers local+addr, local+offline, and remote.
+        let local_lan = DesktopMenu { local: true, lan: Some("http://192.168.1.4:4540".into()), open: false };
+        assert_eq!(local_lan.lan_line(), "Phones on this Wi-Fi: http://192.168.1.4:4540");
+        assert_eq!(
+            DesktopMenu { local: true, lan: None, open: false }.lan_line(),
+            "Phones on this Wi-Fi: not connected"
+        );
+        assert_eq!(
+            DesktopMenu { local: false, lan: Some("http://192.168.1.4:4540".into()), open: false }.lan_line(),
+            "Using your other server"
+        );
+
+        // Enable Windows desktop menu and verify toggle + mutual exclusion with other popovers.
+        app.desktop_menu = Some(local_lan);
+        let _ = app.update(Message::AccountMenu(true));
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.update(Message::DesktopMenu(true));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| m.open));
+        assert!(app.desktop_menu_overlay().is_some());
+        assert!(app.account.is_none(), "opening desktop menu closes account menu");
+        assert!(!app.sleep_menu, "opening desktop menu closes sleep menu");
+        assert!(!app.palette.open, "opening desktop menu closes command palette");
+        let _ = app.view();
+
+        // Narrow (390) layout also draws cleanly with desktop menu open.
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        let _ = app.view();
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+
+        // Scrim click closes the popover.
+        let _ = app.update(Message::DesktopMenu(false));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // Escape closes the open desktop menu first without navigating back from NowPlaying.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::DesktopMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert_eq!(app.route, Route::NowPlaying, "Escape closed the desktop menu before leaving NowPlaying");
+        let _ = app.update(Message::Go(Route::Discover));
+
+        // Choosing a desktop action closes the popover.
+        let _ = app.update(Message::DesktopMenu(true));
+        let _ = app.update(Message::DesktopAction(DesktopAction::CheckUpdates));
+        assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        assert!(app.desktop_menu_overlay().is_none());
+
+        // Opening AccountMenu, CommandPalette, or SignOut closes an open desktop menu while keeping it enabled.
+        for msg in [Message::AccountMenu(true), Message::CommandPalette(true), Message::SignOut] {
+            let _ = app.update(Message::DesktopMenu(true));
+            assert!(app.desktop_menu.as_ref().is_some_and(|m| m.open));
+            let _ = app.update(msg);
+            assert!(app.desktop_menu.as_ref().is_some_and(|m| !m.open));
+        }
+
+        // Top bar width accounting keeps the extra menu button on screen at every non-narrow width.
+        for w in (600..=1600).step_by(50) {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            if !app.narrow() {
+                let compact = app.search_is_compact();
+                assert!(
+                    app.top_bar_need(compact) <= app.panel_width(),
+                    "width {w} with desktop menu: top bar needs {} > panel {}",
+                    app.top_bar_need(compact),
+                    app.panel_width()
+                );
+            }
+        }
+
+        // Every desktop menu row label fits inside `w::menu_box`'s inner `th::MENU_W` column without truncation.
+        let label_room = th::MENU_W - 2.0 * th::ROW_PAD_X - th::ICON_SM - th::PANE_ROW_GAP;
+        for label in [
+            "Check for Updates…",
+            "Show Server Log",
+            "Restart Server",
+            "Remove Tapedeck Server…",
+            "About Tapedeck",
+        ] {
+            let w = crate::widgets::text_width(label, th::BODY_SM);
+            assert!(w <= label_room, "desktop menu label {label:?} is {w:.1} px > {label_room:.1} px room");
+        }
     }
 }

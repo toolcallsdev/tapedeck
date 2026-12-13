@@ -495,6 +495,14 @@ fn boot() -> (Desktop, Task<Msg>) {
     let dev = env("TAPEDECK_TOKEN").is_some();
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
     perf_mark("setup checked");
+    #[cfg(target_os = "windows")]
+    {
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu {
+            local: setup.is_local(),
+            lan: setup.lan_address().map(str::to_owned),
+            open: false,
+        });
+    }
     tasks.push(setup_task.map(Msg::Setup));
     let dev_server = env("TAPEDECK_KEEP_ON").filter(|v| v != "0").and_then(|_| Some((port_of(&base)?, env("TAPEDECK_TOKEN")?)));
     let power = env("TAPEDECK_POWER").and_then(|v| power_from_env(&v));
@@ -578,6 +586,14 @@ fn starts_onboarding() -> bool {
         return false;
     }
     local::read_mode(&local::paths(&local::home())).is_none() && Keychain.load().is_none()
+}
+
+/// Mirror setup's local-server mode and LAN address into the in-app desktop menu (Windows only; no-op elsewhere).
+fn sync_desktop_menu(app: &mut App, setup: &setup::Setup) {
+    if let Some(dm) = &mut app.desktop_menu {
+        dm.local = setup.is_local();
+        dm.lan = setup.lan_address().map(str::to_owned);
+    }
 }
 
 /// Give the window the onboarding's shape while an onboarding screen shows, and the player's back after.
@@ -674,7 +690,16 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             }
             Task::none()
         }
-        Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::Setup(m) => {
+            let t = d.setup.update(m, &mut d.app).map(Msg::Setup);
+            sync_desktop_menu(&mut d.app, &d.setup);
+            t
+        }
+        Msg::App(Message::DesktopAction(action)) => {
+            let close = d.app.update(Message::DesktopAction(action)).map(Msg::App);
+            let run = d.setup.desktop_action(action).map(Msg::Setup);
+            Task::batch([close, run])
+        }
         Msg::Update(m) => d.updater.update(m).map(Msg::Update),
         Msg::Place(m) => d.mover.update(m).map(Msg::Place),
         // Native parts of Bring your library: the file-or-folder picker, and the guides' links in the browser.
@@ -1177,5 +1202,23 @@ mod tests {
             let err = open_browser(bad).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
+    }
+
+    #[test]
+    fn sync_desktop_menu_mirrors_setup_local_and_lan_without_enabling_on_macos() {
+        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        let (mut app, _) = App::new("http://127.0.0.1:9", Box::new(EnvSession(session)), Box::new(NoAudio("test".into())));
+        let (setup, _) = setup::Setup::boot(true, true);
+        // Remains None when disabled (macOS/Linux).
+        sync_desktop_menu(&mut app, &setup);
+        assert!(app.desktop_menu.is_none());
+
+        // Updates local + lan while preserving open when enabled (Windows).
+        app.desktop_menu = Some(tapedeck_ui::DesktopMenu { local: true, lan: Some("old".into()), open: true });
+        sync_desktop_menu(&mut app, &setup);
+        assert_eq!(
+            app.desktop_menu,
+            Some(tapedeck_ui::DesktopMenu { local: setup.is_local(), lan: setup.lan_address().map(str::to_owned), open: true })
+        );
     }
 }

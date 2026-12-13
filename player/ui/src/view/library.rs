@@ -11,10 +11,15 @@ use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap, Pill};
 use iced::widget::{Space, column, container, row, text_input};
 use iced::{Length, Padding};
+use std::time::Instant;
 use tapedeck_core::DownloadItem;
 
 /// Content panel width from which the Library header has room for its subtitle (a 1280 window with the column).
 const SUBTITLE_MIN_W: f32 = 930.0;
+
+pub(crate) const fn empty_likes_hint(macos: bool) -> &'static str {
+    w::platform_str(macos, "Press ⌘L while a song plays.", "Press Ctrl+L while a song plays.")
+}
 
 const LIBRARY_COLS: Cols =
     Cols { num: false, state: Some(Mark::Owned), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Queue, Act::More] };
@@ -98,9 +103,9 @@ impl App {
         .spacing(th::S8)
         .align_y(iced::Center);
         let head = page_head("Likes", songs_and_time(rows), tools.into());
-        let now = self.now;
+        let now = self.now.max(Instant::now());
         let body = match &self.likes {
-            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", "Press ⌘L while a song plays.", Some(mix_button())),
+            Load::Ready(_) if rows.is_empty() => empty(icon::HEART, "No likes yet", empty_likes_hint(w::IS_MACOS), Some(mix_button())),
             Load::Ready(_) => self.vlist(list_header(LIKES_COLS, None), th::LIST_HEAD, rows.len(), th::ROW, |i| {
                 let t = &rows[i];
                 // An unliked row fades out over 120 ms before it leaves.

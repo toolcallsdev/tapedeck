@@ -22,7 +22,7 @@ mod settings;
 mod system;
 pub(crate) mod tour;
 
-use crate::app::{App, Hover, Load, Message, Route};
+use crate::app::{App, DesktopAction, Hover, Load, Message, Route};
 use crate::sleep::Sleep;
 use crate::coach::Side;
 use tour::Stop;
@@ -36,7 +36,15 @@ use std::time::Instant;
 use tapedeck_core::{Repeat, Track};
 
 pub(crate) type El<'a> = Element<'a, Message>;
+#[cfg(test)]
+pub(crate) use library::empty_likes_hint;
+#[cfg(test)]
+pub(crate) use profile::empty_playlists_hint;
 pub(crate) use profile::name_field_id as profile_name_field;
+
+pub(crate) const fn idle_hint(macos: bool) -> &'static str {
+    w::platform_str(macos, "Pick a song in Discover or press ⌘K", "Pick a song in Discover or press Ctrl+K")
+}
 
 /// The repeat button's glyph and colour for each mode: three looks that differ.
 pub(crate) fn repeat_look(mode: Repeat) -> (char, Color) {
@@ -91,10 +99,11 @@ impl App {
 
     /// Opacity of the column / capsule track info while a new track fades in.
     pub(crate) fn track_fade(&self) -> f32 {
-        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now, motion::TRACK_IN)).max(
-            // Before the first frame after a change `now` lags; never draw fully blank.
-            if self.now < self.track_start { 1.0 } else { 0.0 },
-        )
+        // Before the first frame after a change `now` lags; never draw fully blank.
+        if self.now < self.track_start {
+            return 1.0;
+        }
+        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now.max(Instant::now()), motion::TRACK_IN))
     }
 
     fn shell(&self) -> El<'_> {
@@ -131,6 +140,9 @@ impl App {
         };
         let mut layers = stack![shell];
         if let Some(m) = self.account_menu() {
+            layers = layers.push(m);
+        }
+        if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }
         if let Some(p) = self.palette_overlay() {
@@ -231,6 +243,36 @@ impl App {
         Some(stack![opaque(scrim), placed].into())
     }
 
+    /// In-app Tapedeck menu under the top-bar button (Windows): server controls, updates and About.
+    pub(crate) fn desktop_menu_overlay(&self) -> Option<El<'_>> {
+        let dm = self.desktop_menu.as_ref().filter(|m| m.open)?;
+        let head: El<'_> = container(
+            column![w::one("Tapedeck", th::TITLE, th::TEXT), w::t(dm.lan_line(), th::SECONDARY, th::TEXT_3)].spacing(th::LINE_GAP),
+        )
+        .padding([th::S8, th::ROW_PAD_X])
+        .into();
+        let mut rows = vec![
+            head,
+            w::menu_divider(),
+            w::menu_row(icon::REFRESH, "Check for Updates…", th::TEXT, Message::DesktopAction(DesktopAction::CheckUpdates)),
+        ];
+        if dm.local {
+            rows.push(w::menu_row(icon::HARD_DRIVES, "Show Server Log", th::TEXT, Message::DesktopAction(DesktopAction::ShowLog)));
+            rows.push(w::menu_row(icon::REFRESH, "Restart Server", th::TEXT, Message::DesktopAction(DesktopAction::RestartServer)));
+        }
+        rows.push(w::menu_divider());
+        rows.push(w::menu_row(icon::TRASH, "Remove Tapedeck Server…", th::DANGER, Message::DesktopAction(DesktopAction::RemoveServer)));
+        rows.push(w::menu_row(icon::VINYL, "About Tapedeck", th::TEXT, Message::DesktopAction(DesktopAction::About)));
+        let card = w::menu_box(rows);
+        let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::DesktopMenu(false));
+        let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
+            top: th::WINDOW_INSET + th::TOP_BAR - th::S6,
+            right: th::WINDOW_INSET + th::S14,
+            ..Padding::ZERO
+        });
+        Some(stack![opaque(scrim), placed].into())
+    }
+
     // ------------------------------------------------------------ Now Playing column
 
     fn now_column(&self) -> El<'_> {
@@ -255,7 +297,7 @@ impl App {
 
         let (title, sub): (String, El<'_>) = match cur {
             Some(t) => (t.title.clone(), self.sub_links(t, th::BODY, fade, true, 2)),
-            None => ("Nothing playing".to_owned(), w::one("Pick a song in Discover or press ⌘K", th::BODY, th::fade(th::TEXT_2, fade)).into()),
+            None => ("Nothing playing".to_owned(), w::one(idle_hint(w::IS_MACOS), th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
             Some(t) => self.heart_button(t, th::ICON),
@@ -547,7 +589,7 @@ impl App {
                 ..Default::default()
             })
             .on_press(Message::AccountMenu(self.account.is_none()));
-        row![
+        let mut bar = row![
             hist,
             Space::new().width(th::S6),
             self.tour_at(Stop::Discover, Side::Below, nav("Discover", Some(Route::Discover))),
@@ -566,8 +608,22 @@ impl App {
         .spacing(th::S4)
         .align_y(iced::Center)
         .padding([0.0, th::S14])
-        .height(th::TOP_BAR)
-        .into()
+        .height(th::TOP_BAR);
+        if let Some(dm) = &self.desktop_menu {
+            let open = dm.open;
+            let more = button(container(w::ico(icon::MORE, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+                .padding(0)
+                .width(th::SEARCH_H)
+                .height(th::SEARCH_H)
+                .style(move |_, status| button::Style {
+                    background: Some(if open || matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 }.into()),
+                    border: th::border(th::LINE, th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Message::DesktopMenu(!open));
+            bar = bar.push(more);
+        }
+        bar.into()
     }
 
     // ------------------------------------------------------------ capsule
@@ -656,8 +712,11 @@ impl App {
 
     fn toast_view(&self) -> Option<El<'_>> {
         let (_, text, start) = self.toast.as_ref()?;
-        let e = motion::out(motion::progress(*start, self.now.max(*start), motion::TOAST_IN));
-        let a = if self.now < *start { 1.0 } else { e };
+        let a = if self.now < *start {
+            1.0
+        } else {
+            motion::out(motion::progress(*start, self.now.max(Instant::now()), motion::TOAST_IN))
+        };
         let content: El<'_> = match &self.toast_retry {
             // Error toast: warning glyph, the message, Retry and close.
             Some(retry) => row![

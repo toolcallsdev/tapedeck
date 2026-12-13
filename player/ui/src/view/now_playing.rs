@@ -8,6 +8,7 @@ use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
 use iced::widget::{Space, button, column, container, row, scrollable, stack};
 use iced::{Length, Padding};
+use std::time::Instant;
 
 /// Lines shown: three before the current one, the current one and four after.
 const BEFORE: usize = 3;
@@ -155,7 +156,11 @@ impl App {
             .into();
         }
         let cur = self.lyric_line.0;
-        let e = if self.now < self.lyric_line.1 { 1.0 } else { motion::out_quart(motion::progress(self.lyric_line.1, self.now, motion::LYRIC)) };
+        let e = if self.now < self.lyric_line.1 {
+            1.0
+        } else {
+            motion::out_quart(motion::progress(self.lyric_line.1, self.now.max(Instant::now()), motion::LYRIC))
+        };
         let centre = cur.unwrap_or(0);
         let first = centre.saturating_sub(BEFORE);
         let last = (first + BEFORE + 1 + AFTER).min(l.lines.len());

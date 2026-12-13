@@ -64,7 +64,7 @@ struct DownloadsPage: View {
                     }
                     .downloadsRow()
             }
-            Color.clear.frame(height: Th.capsuleClearance390).downloadsRow()
+            Color.clear.frame(height: Th.s24).downloadsRow()
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)

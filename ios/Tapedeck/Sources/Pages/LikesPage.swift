@@ -73,7 +73,7 @@ struct LikesPage: View {
                         .opacity(leaving.contains(t.videoId ?? "") ? 0 : 1)
                     }
                 }
-                Color.clear.frame(height: Th.capsuleClearance390)
+                Color.clear.frame(height: Th.s24)
             }
         } else if let failure {
             LibraryFailure(error: failure) {

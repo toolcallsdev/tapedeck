@@ -73,7 +73,7 @@ struct BrowseDetail<T, Content: View>: View {
                 case .ready(let value):
                     LazyVStack(alignment: .leading, spacing: 0) {
                         content(value)
-                        Color.clear.frame(height: Th.capsuleClearance390)
+                        Color.clear.frame(height: Th.s24)
                     }
                 case .failed(let message):
                     Failure(message: message) { Task { await run() } }

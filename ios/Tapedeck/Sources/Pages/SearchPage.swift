@@ -132,7 +132,7 @@ struct SearchPage: View {
                     case .albums: BrowseGrid(items: found.albums, width: width)
                     case .artists: BrowseGrid(items: found.artists, width: width)
                     }
-                    Color.clear.frame(height: Th.capsuleClearance390)
+                    Color.clear.frame(height: Th.s24)
                 }
                 .padding(.top, Th.s12)
             case .failed(let message): failure(message, height: height)
@@ -213,7 +213,7 @@ struct SearchPage: View {
                 .padding(.horizontal, Th.pageInset390 - Th.s8)
                 .accessibilityHint("Searches for this song")
             }
-            Color.clear.frame(height: Th.capsuleClearance390)
+            Color.clear.frame(height: Th.s24)
         }
     }
 

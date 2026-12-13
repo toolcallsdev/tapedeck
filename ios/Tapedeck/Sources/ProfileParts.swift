@@ -89,44 +89,9 @@ enum ProfileUI {
         }
     }
 
-    /// `.sect`: a section title (17 / 600), an optional line under it, then the body 12 pt below.
-    struct Sect<Content: View>: View {
-        let title: String
-        var line: String?
-        @ViewBuilder let content: Content
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).style(Th.section).accessibilityAddTraits(.isHeader)
-                if let line {
-                    Text(line).style(Th.secondary, Th.text3).fixedSize(horizontal: false, vertical: true).padding(.top, Th.sectLineGap)
-                }
-                content.padding(.top, Th.s12)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, Th.sectionGap)
-        }
-    }
-
-    /// `.box`: `fill-1` with a `line` border. Put a `Rule` between its rows.
-    struct Box<Content: View>: View {
-        @ViewBuilder let content: Content
-
-        var body: some View {
-            VStack(spacing: 0) { content }
-                .frame(maxWidth: .infinity)
-                .background(Th.fill1)
-                .clipShape(RoundedRectangle(cornerRadius: Th.rBox))
-                .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line, lineWidth: Th.lineW))
-        }
-    }
-
-    /// A 1 pt `line`.
-    struct Rule: View {
-        var body: some View { Th.line.frame(height: Th.lineW).accessibilityHidden(true) }
-    }
-
     /// `.set`: at least 56 pt, an icon (18, in 20), a title and an optional line, the control on the right.
+    /// Unlike `SettingsRow`, the title stays on one line and the control stays on the right: a hidden song's
+    /// name can be long.
     struct SetRow<Right: View>: View {
         let icon: ProfileIcon
         let title: String
@@ -146,69 +111,6 @@ enum ProfileUI {
             .padding(.vertical, Th.settingsPadY)
             .padding(.horizontal, Th.settingsPadX)
             .frame(minHeight: Th.settingsRow)
-        }
-    }
-
-    /// 36 x 22 switch (`.tog`): accent track and white knob when on, `fill-3` when off. No action draws it
-    /// read-only (40%).
-    struct Switch: View {
-        let on: Bool
-        let label: String
-        let action: (() -> Void)?
-
-        var body: some View {
-            let a = action == nil ? Th.disabled : 1
-            Button { action?() } label: {
-                Capsule().fill((on ? Th.accent : Th.fill3).opacity(a))
-                    .frame(width: Th.toggleW, height: Th.toggleH)
-                    .overlay(alignment: on ? .trailing : .leading) {
-                        Circle().fill((on ? Th.knobOn : Th.text).opacity(a))
-                            .frame(width: Th.toggleKnob, height: Th.toggleKnob)
-                            .padding((Th.toggleH - Th.toggleKnob) / 2)
-                    }
-                    .frame(minWidth: Th.minTap, minHeight: Th.minTap)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(action == nil)
-            // The 44 pt tap target reaches past the 36 pt track without moving it.
-            .padding(.horizontal, -(Th.minTap - Th.toggleW) / 2)
-            .accessibilityLabel(label)
-            .accessibilityValue(on ? "On" : "Off")
-            .accessibilityAddTraits(.isToggle)
-        }
-    }
-
-    /// Segmented control (`.seg`): the chosen option on `fill-3`. No `pick` draws it read-only.
-    struct Segmented: View {
-        let options: [String]
-        let chosen: Int
-        let pick: ((Int) -> Void)?
-
-        var body: some View {
-            // Each option's tap target reaches 44 pt without making the control taller than the Mac's.
-            let reach = max(0, (Th.minTap - Th.buttonSmH) / 2)
-            HStack(spacing: 0) {
-                ForEach(Array(options.enumerated()), id: \.offset) { i, label in
-                    Button { pick?(i) } label: {
-                        Text(label).style(Th.buttonSm, i == chosen ? Th.text : Th.text2).lineLimit(1)
-                            .padding(.vertical, Th.segmentPadY)
-                            .padding(.horizontal, Th.s12)
-                            .background(i == chosen ? Th.fill3 : .clear, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                            .padding(.vertical, reach)
-                            .contentShape(Rectangle())
-                            .padding(.vertical, -reach)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(pick == nil)
-                    .accessibilityAddTraits(i == chosen ? .isSelected : [])
-                }
-            }
-            .padding(Th.s2)
-            .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rIconButton))
-            .overlay(RoundedRectangle(cornerRadius: Th.rIconButton).strokeBorder(Th.line, lineWidth: Th.lineW))
-            .opacity(pick == nil ? Th.disabled : 1)
-            .fixedSize()
         }
     }
 
@@ -319,23 +221,12 @@ enum ProfileUI {
         }
     }
 
-    /// What the server said, in words a person can read.
-    static func words(_ error: Error) -> String {
-        (error as? ClientError)?.errorDescription ?? error.localizedDescription
-    }
 }
 
 #if DEBUG
 /// Demo mode (`-TapedeckDemo`) has no server: these pages show the Mac app's recorded answers, read in place, and
 /// songs from the recorded feed where no answer was recorded.
 enum ProfileDemo {
-    /// The word after a launch argument, e.g. `-TapedeckScrollTo playlists`.
-    static func argument(_ name: String) -> String? {
-        let args = ProcessInfo.processInfo.arguments
-        guard let i = args.firstIndex(of: name), args.indices.contains(i + 1) else { return nil }
-        return args[i + 1]
-    }
-
     static func fixture<T: Decodable>(_ name: String, as: T.Type = T.self) -> T? {
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

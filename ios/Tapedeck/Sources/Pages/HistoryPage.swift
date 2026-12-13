@@ -79,7 +79,7 @@ struct HistoryPage: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 0)
-        .contentMargins(.bottom, Th.capsuleClearance390, for: .scrollContent)
+        .contentMargins(.bottom, Th.s24, for: .scrollContent)
         .refreshable { await load() }
     }
 
@@ -134,7 +134,7 @@ struct HistoryPage: View {
             session.signedOut()
         } catch {
             // A list already on screen stays; the reason goes above it.
-            if list == nil { self.error = ProfileUI.words(error) } else { notice = ProfileUI.words(error) }
+            if list == nil { self.error = errorWords(error) } else { notice = errorWords(error) }
         }
     }
 
@@ -170,7 +170,7 @@ struct HistoryPage: View {
                 session.signedOut()
             } catch {
                 // Show the server's list again, and say why the change did not stick.
-                notice = "History not changed: \(ProfileUI.words(error))"
+                notice = "History not changed: \(errorWords(error))"
                 await load()
             }
         }

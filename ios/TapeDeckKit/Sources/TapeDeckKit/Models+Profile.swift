@@ -203,34 +203,6 @@ public struct PrivateRule: Decodable, Hashable, Identifiable, Sendable {
     public var title: String { label.flatMap { $0.isEmpty ? nil : $0 } ?? key }
 }
 
-/// The agent permissions `PUT /api/permissions` takes, one at a time from the Privacy page.
-public enum Permission: String, CaseIterable, Sendable {
-    case library, feed, likes, download, jobs
-}
-
-extension Permissions {
-    public func get(_ p: Permission) -> Bool {
-        switch p {
-        case .library: library
-        case .feed: feed
-        case .likes: likes
-        case .download: download
-        case .jobs: jobs
-        }
-    }
-
-    public mutating func set(_ p: Permission, _ on: Bool) {
-        switch p {
-        case .library: library = on
-        case .feed: feed = on
-        case .likes: likes = on
-        case .download: download = on
-        case .jobs: jobs = on
-        }
-    }
-}
-
-/// One of your top artists (`GET /api/taste`).
 public struct TasteArtist: Decodable, Hashable, Sendable {
     public var name: String
     public var artistId: String?

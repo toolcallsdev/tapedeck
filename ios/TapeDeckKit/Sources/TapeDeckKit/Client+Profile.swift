@@ -66,20 +66,6 @@ extension Client {
         let _: [String: Bool] = try await send(request("DELETE", "api/private/\(id)"))
     }
 
-    public func permissions() async throws(ClientError) -> Permissions {
-        try await send(request("GET", "api/permissions"))
-    }
-
-    /// Turn one agent permission on or off (the owner account only).
-    public func setPermission(_ p: Permission, _ on: Bool) async throws(ClientError) -> Permissions {
-        try await send(jsonRequest("PUT", "api/permissions", [p.rawValue: on]))
-    }
-
-    /// Which download jobs an agent may undo: "off", "own" or "all".
-    public func setUndo(_ who: String) async throws(ClientError) -> Permissions {
-        try await send(request("PUT", "api/permissions", body: ["undo": who]))
-    }
-
     // MARK: Backrooms (the server holds the account's link; no route returns its token)
 
     public func backrooms() async throws(ClientError) -> BackroomsStatus {

@@ -184,19 +184,6 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(try sentBody(), ["display_name": "Rowan  M"])
     }
 
-    func testPermissionsChangeOneKeyAtATime() async throws {
-        StubProtocol.answer = (200, #"{"library":true,"feed":false,"likes":true,"download":true,"jobs":true,"undo":"own"}"#)
-        let p = try await client.setPermission(.feed, false)
-        XCTAssertFalse(p.get(.feed))
-        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "PUT")
-        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/permissions")
-        XCTAssertEqual(try sentBody(), ["feed": false])
-        _ = try await client.setUndo("all")
-        XCTAssertEqual(try sentBody(), ["undo": "all"])
-        _ = try await client.permissions()
-        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "GET")
-    }
-
     func testPrivateRulesAddListAndRemove() async throws {
         StubProtocol.answer = (201, #"{"id": 4, "kind": "artist", "key": "artist", "ref": "UC1", "label": "Artist", "created": 1764660000.5}"#)
         let rule = try await client.addPrivateRule(kind: "artist", key: "Artist", ref: "UC1", label: "Artist")

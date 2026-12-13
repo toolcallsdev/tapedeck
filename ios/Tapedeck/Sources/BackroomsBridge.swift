@@ -78,7 +78,7 @@ final class BackroomsLink {
         #if DEBUG
         if session.demoFeed != nil {
             // Demo mode has no server: `-TapedeckBackrooms unpaired` or `listening` picks what to show.
-            let state = ProfileDemo.argument("-TapedeckBackrooms")
+            let state = DebugLaunch.value("-TapedeckBackrooms")
             status = state == "unpaired" ? BackroomsStatus() : BackroomsStatus(connected: true, username: "rowan")
             if state == "listening" { following = "alice" }
             return
@@ -268,7 +268,7 @@ final class BackroomsLink {
                 status = try await client.forgetBackrooms()
                 say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
             } catch {
-                say("Not changed: \(ProfileUI.words(error))")
+                say("Not changed: \(errorWords(error))")
             }
         }
     }
@@ -457,7 +457,11 @@ private struct BackroomsLinks: ViewModifier {
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let host = link.following, session.signedIn { followBar(host) }
             }
-            .libraryToast($link.notice)
+            .overlay {
+                // The toast sits above the Mac frame's capsule. The phone's dock is taller (the tabs, then the
+                // capsule), so here the toast goes up by the difference.
+                Color.clear.libraryToast($link.notice).padding(.bottom, Self.toastLift).allowsHitTesting(false)
+            }
             .environment(link)
             .onOpenURL { link.open($0) }
             .task { link.start(session: session, player: player) }
@@ -472,6 +476,8 @@ private struct BackroomsLinks: ViewModifier {
                 Text("Share your public listening activity with @\(fresh.username) on \(fresh.origin)?")
             }
     }
+
+    private static let toastLift = Th.pTabsH + Th.pCapsuleGap + Th.pCapsuleH - Th.pDockLift - Th.capsuleBottom390 - Th.capsuleH390
 
     private func followBar(_ host: String) -> some View {
         HStack(spacing: Th.s8) {

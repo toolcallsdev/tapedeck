@@ -68,7 +68,7 @@ struct ProfilePage: View {
             section("Recently played", "").padding(.top, Th.s24)
             playedRows(p.recent, ranked: false)
 
-            Color.clear.frame(height: Th.capsuleClearance390)
+            Color.clear.frame(height: Th.s24)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -279,7 +279,7 @@ struct ProfilePage: View {
         } catch ClientError.unauthorized {
             session.signedOut()
         } catch {
-            self.error = ProfileUI.words(error)
+            self.error = errorWords(error)
         }
     }
 
@@ -299,7 +299,7 @@ struct ProfilePage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                notice = "Couldn't save the name: \(ProfileUI.words(error))"
+                notice = "Couldn't save the name: \(errorWords(error))"
             }
         }
     }
@@ -307,7 +307,7 @@ struct ProfilePage: View {
     /// Debug builds: `-TapedeckScrollTo playlists` shows the lower half of the page, for CI's screenshots.
     private func scrollForScreenshot(_ proxy: ScrollViewProxy) {
         #if DEBUG
-        guard let target = ProfileDemo.argument("-TapedeckScrollTo") else { return }
+        guard let target = DebugLaunch.value("-TapedeckScrollTo") else { return }
         Task {
             try? await Task.sleep(for: .milliseconds(300))
             proxy.scrollTo(target, anchor: .top)

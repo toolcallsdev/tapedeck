@@ -2,14 +2,14 @@ import SwiftUI
 import TapeDeckKit
 
 /// Privacy: what AI agents can see and do, and what is hidden from them. A copy of the Mac app's
-/// `player/ui/src/view/settings.rs` with its two columns one under the other. Agent permissions change one key at a
-/// time; an account that isn't the owner sees them read-only.
+/// `player/ui/src/view/settings.rs` with its two columns one under the other. The agent permissions are the shared
+/// `AgentPermissions`; an account that isn't the owner sees them read-only.
 struct PrivacyPage: View {
     @Environment(Session.self) private var session
     /// Owner scope: privacy changes are offered.
     @State private var owner = true
-    @State private var perms: Permissions?
-    @State private var permsError: String?
+    /// Counts pulls to refresh: the agent permissions read the server again on each.
+    @State private var reloads = 0
     @State private var rules: [PrivateRule]?
     @State private var rulesError: RulesError?
     @State private var notice: String?
@@ -19,17 +19,6 @@ struct PrivacyPage: View {
         case ownerOnly
         case other(String)
     }
-
-    /// The five agent permission rows: icon, title, line.
-    private static let permissions: [(icon: ProfileIcon, title: String, line: String, which: Permission)] = [
-        (.musicNotes, "Read the library", "Agents can list downloaded songs", .library),
-        (.sparkle, "Read the Genius feed", "Agents can see your home shelves", .feed),
-        (.heart, "Read likes", "Agents can see liked songs and top artists", .likes),
-        (.download, "Start downloads", "Downloads an agent starts are labelled", .download),
-        (.listChecks, "See download jobs", "Agents can read the Activity list", .jobs),
-    ]
-    /// "Undo downloads": the three-way control's labels and values.
-    private static let undo: [(label: String, value: String)] = [("Off", "off"), ("Its own", "own"), ("All", "all")]
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -42,77 +31,41 @@ struct PrivacyPage: View {
                         ProfileUI.Notice(message: notice).padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s16)
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        ProfileUI.Sect(title: "Agent permissions", line: "Applies to every agent that connects with the agent token.") {
-                            permissionRows
-                        }
-                        ProfileUI.Sect(title: "Hidden from agents", line: "Agents never see these in your library, feed, likes, taste or jobs.") {
+                        AgentPermissions(owner: owner, reload: reloads, demo: demoPermissions) { notice = $0 }
+                        SettingsSection(title: "Hidden from agents", line: "Agents never see these in your library, feed, likes, taste or jobs.") {
                             ruleRows
                         }
                         .id("rules")
                     }
                     .padding(.horizontal, Th.pageInset390)
-                    Color.clear.frame(height: Th.capsuleClearance390)
+                    Color.clear.frame(height: max(0, Th.s24 - Th.sectionGap))
                 }
             }
-            .refreshable { await load() }
+            .refreshable {
+                reloads += 1
+                await load()
+            }
             .onChange(of: rules == nil) { _, _ in scrollForScreenshot(proxy) }
         }
         .task { await load() }
-    }
-
-    // MARK: agent permissions
-
-    @ViewBuilder private var permissionRows: some View {
-        if let perms {
-            ProfileUI.Box {
-                ForEach(Self.permissions, id: \.which) { row in
-                    let on = perms.get(row.which)
-                    ProfileUI.SetRow(icon: row.icon, title: row.title, line: row.line) {
-                        ProfileUI.Switch(on: on, label: row.title, action: owner ? { set(row.which, !on) } : nil)
-                            .accessibilityIdentifier("permission-\(row.which.rawValue)")
-                    }
-                    ProfileUI.Rule()
-                }
-                undoRow(perms)
-            }
-        } else if let permsError {
-            ProfileUI.Box {
-                ProfileUI.SetRow(icon: .warning, title: "Couldn't load the permissions", line: permsError) { EmptyView() }
-            }
-        } else {
-            ProfileUI.SkeletonRows(count: Self.permissions.count + 1)
-        }
-    }
-
-    /// "Undo downloads" with its three-way control. On the Mac the control is beside the words; a phone is too
-    /// narrow for both, so it goes under them.
-    private func undoRow(_ perms: Permissions) -> some View {
-        let chosen = Self.undo.firstIndex { $0.value == perms.undo } ?? 0
-        return VStack(alignment: .leading, spacing: 0) {
-            ProfileUI.SetRow(icon: .undo, title: "Undo downloads", line: "Which jobs an agent may undo") { EmptyView() }
-            ProfileUI.Segmented(options: Self.undo.map(\.label), chosen: chosen, pick: owner ? { setUndo(Self.undo[$0].value) } : nil)
-                .accessibilityIdentifier("permission-undo")
-                .padding(.leading, Th.settingsPadX + Th.settingsIconW + Th.s14)
-                .padding(.bottom, Th.s14)
-        }
     }
 
     // MARK: hidden from agents
 
     @ViewBuilder private var ruleRows: some View {
         if let rules, rules.isEmpty {
-            ProfileUI.Box {
+            SettingsBox {
                 ProfileUI.SetRow(icon: .shieldCheck, title: "Nothing hidden", line: "Agents see your whole library.") { EmptyView() }
             }
         } else if let rules {
-            ProfileUI.Box {
+            SettingsBox {
                 ForEach(Array(rules.enumerated()), id: \.element.id) { k, rule in
-                    if k > 0 { ProfileUI.Rule() }
+                    if k > 0 { SettingsRule() }
                     ruleRow(rule)
                 }
             }
         } else if let rulesError {
-            ProfileUI.Box {
+            SettingsBox {
                 switch rulesError {
                 case .ownerOnly:
                     ProfileUI.SetRow(icon: .eyeSlash, title: "Only the owner can see these", line: "Agents can't read the rules, by design.") { EmptyView() }
@@ -159,11 +112,17 @@ struct PrivacyPage: View {
         #endif
     }
 
+    /// Demo mode: the recorded permissions. Changes stay on screen and go nowhere.
+    private var demoPermissions: Permissions? {
+        #if DEBUG
+        if demo { return SystemDemo.status()?.permissions ?? Permissions() }
+        #endif
+        return nil
+    }
+
     private func load() async {
         #if DEBUG
         if let feed = session.demoFeed {
-            struct Status: Decodable { let permissions: Permissions }
-            perms = ProfileDemo.fixture("status_public.json", as: Status.self)?.permissions ?? Permissions()
             rules = ProfileDemo.rules(from: feed)
             return
         }
@@ -174,14 +133,7 @@ struct PrivacyPage: View {
         } catch ClientError.unauthorized {
             session.signedOut()
             return
-        } catch {}   // the two lists below say what went wrong
-        do {
-            perms = try await client.permissions()
-            permsError = nil
-        } catch {
-            perms = nil
-            permsError = ProfileUI.words(error)
-        }
+        } catch {}   // the two sections below say what went wrong
         do {
             rules = try await client.privateRules()
             rulesError = nil
@@ -190,18 +142,8 @@ struct PrivacyPage: View {
             rulesError = .ownerOnly
         } catch {
             rules = nil
-            rulesError = .other(ProfileUI.words(error))
+            rulesError = .other(errorWords(error))
         }
-    }
-
-    private func set(_ which: Permission, _ on: Bool) {
-        perms?.set(which, on)
-        change("Not changed") { self.perms = try await $0.setPermission(which, on) }
-    }
-
-    private func setUndo(_ value: String) {
-        perms?.undo = value
-        change("Not changed") { self.perms = try await $0.setUndo(value) }
     }
 
     private func remove(_ rule: PrivateRule) {
@@ -219,7 +161,7 @@ struct PrivacyPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                notice = "\(failed): \(ProfileUI.words(error))"
+                notice = "\(failed): \(errorWords(error))"
                 await load()
             }
         }
@@ -228,7 +170,7 @@ struct PrivacyPage: View {
     /// Debug builds: `-TapedeckScrollTo rules` shows the lower half of the page, for CI's screenshots.
     private func scrollForScreenshot(_ proxy: ScrollViewProxy) {
         #if DEBUG
-        guard let target = ProfileDemo.argument("-TapedeckScrollTo") else { return }
+        guard let target = DebugLaunch.value("-TapedeckScrollTo") else { return }
         Task {
             try? await Task.sleep(for: .milliseconds(300))
             proxy.scrollTo(target, anchor: .top)

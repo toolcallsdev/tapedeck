@@ -12,30 +12,19 @@ extension Th {
     static let profileHeadGap: CGFloat = 22
     static let profilePlaysW: CGFloat = 60
     static let pairCodeW: CGFloat = 148
-    static let shelfTitleGap: CGFloat = 10
     static let fieldPadY: CGFloat = 10
 
     // History.
     static let dayLabel: CGFloat = 36
     static let historyLimit = 200
 
-    // Privacy: `.sect`, `.box`, `.set`, `.tog`, `.seg`.
-    static let settingsRow: CGFloat = 56
-    static let settingsPadY: CGFloat = 9
-    static let settingsPadX: CGFloat = 16
-    static let settingsIconW: CGFloat = 20
-    static let sectLineGap: CGFloat = 4
-    static let toggleW: CGFloat = 36
-    static let toggleH: CGFloat = 22
-    static let toggleKnob: CGFloat = 18
-    static let knobOn = Color(.sRGB, white: 1, opacity: 1)
-    // rSegment, segmentPadY and skelRows are in Theme+Search.swift; the toast's tokens are in Theme+Library.swift.
+    // The settings rows' tokens are in Theme.swift; shelfTitleGap is in Theme+System.swift.
 }
 
 /// Phosphor icons these pages use, as in the Mac app's `theme::icon`.
 enum ProfileIcon: Character {
-    case undo = "\u{e038}", pencil = "\u{e3b4}", trash = "\u{e4a6}", clockBack = "\u{e1a0}"
-    case musicNotes = "\u{e340}", listChecks = "\u{eadc}", sparkle = "\u{e6a2}", shieldCheck = "\u{e40c}"
-    case eyeSlash = "\u{e224}", heart = "\u{e2a8}", download = "\u{e20c}", user = "\u{e4c2}"
+    case pencil = "\u{e3b4}", trash = "\u{e4a6}", clockBack = "\u{e1a0}"
+    case musicNotes = "\u{e340}", listChecks = "\u{eadc}", shieldCheck = "\u{e40c}"
+    case eyeSlash = "\u{e224}", user = "\u{e4c2}"
     case disc = "\u{e564}", note = "\u{e33c}", close = "\u{e4f6}", warning = "\u{e4e0}"
 }

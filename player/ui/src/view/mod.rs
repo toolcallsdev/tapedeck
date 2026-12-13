@@ -8,14 +8,14 @@ mod history;
 mod import;
 mod library;
 mod login;
-mod narrow;
+pub(crate) mod narrow;
 mod now_playing;
 mod onboarding;
 mod palette;
 mod activity;
 mod parts;
 mod profile;
-mod playlists;
+pub(crate) mod playlists;
 mod queue;
 mod search;
 mod settings;
@@ -33,10 +33,19 @@ use iced::widget::{Space, button, column, container, mouse_area, opaque, row, st
 use iced::widget::text::Wrapping;
 use iced::{Background, Color, Element, Length, Padding};
 use std::time::Instant;
-use tapedeck_core::Track;
+use tapedeck_core::{Repeat, Track};
 
 pub(crate) type El<'a> = Element<'a, Message>;
 pub(crate) use profile::name_field_id as profile_name_field;
+
+/// The repeat button's glyph and colour for each mode: three looks that differ.
+pub(crate) fn repeat_look(mode: Repeat) -> (char, Color) {
+    match mode {
+        Repeat::Off => (icon::REPEAT, th::TEXT_2),
+        Repeat::All => (icon::REPEAT, th::ACCENT),
+        Repeat::One => (icon::REPEAT_ONCE, th::ACCENT),
+    }
+}
 
 impl App {
     pub fn view(&self) -> El<'_> {
@@ -288,6 +297,8 @@ impl App {
         ]
         .align_y(iced::Center);
         let volume = row![
+            self.repeat_button(th::ICON, th::ICON_BUTTON),
+            self.sleep_button(th::ICON, th::ICON_BUTTON),
             w::ico(icon::SPEAKER_LOW, th::ICON_SM, th::TEXT_3),
             w::volume(self.volume).width(Length::Fill),
             w::ico(icon::SPEAKER, th::ICON_SM, th::TEXT_3),
@@ -393,19 +404,40 @@ impl App {
                 rows.push(w::menu_row(icon::WARNING, format!("{p} (not connected)"), th::TEXT_3, Message::PickSpeaker(Some(p.clone()))));
             }
             rows.push(w::menu_divider());
-            let now = Instant::now();
-            if let Some(t) = self.sleep {
-                rows.push(w::menu_row(icon::TIMER, t.label(now), th::ACCENT, Message::SpeakerMenu(false)));
-                rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
-            } else {
-                for m in [15, 30, 45, 60] {
-                    rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
-                }
-                rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
-            }
+            rows.extend(self.sleep_rows(Message::SpeakerMenu(false)));
             w::menu_box(rows)
         });
         w::popup(anchor, menu, Message::SpeakerMenu(false)).into()
+    }
+
+    /// The sleep timer's rows: how long is left and Turn off while one runs, else the choices. `close` is what
+    /// the "time left" row sends (it only closes the menu it is in).
+    fn sleep_rows(&self, close: Message) -> Vec<El<'_>> {
+        let mut rows = Vec::new();
+        if let Some(t) = self.sleep {
+            rows.push(w::menu_row(icon::TIMER, t.label(Instant::now()), th::ACCENT, close));
+            rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
+        } else {
+            for m in [15, 30, 45, 60] {
+                rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
+            }
+            rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
+        }
+        rows
+    }
+
+    /// The sleep timer button of the player controls: it opens the sleep menu, and is accent while a timer runs.
+    pub(crate) fn sleep_button(&self, size: f32, hit: f32) -> El<'_> {
+        let tint = if self.sleep.is_some() { th::ACCENT } else { th::TEXT_2 };
+        let anchor = w::icon_button_sized(w::ico(icon::TIMER, size, tint), hit, Some(Message::SleepMenu(!self.sleep_menu)));
+        let menu = self.sleep_menu.then(|| w::menu_box(self.sleep_rows(Message::SleepMenu(false))));
+        w::popup(anchor, menu, Message::SleepMenu(false)).into()
+    }
+
+    /// The repeat button: grey when off, accent for the whole queue, accent with the "1" glyph for one song.
+    pub(crate) fn repeat_button(&self, size: f32, hit: f32) -> El<'_> {
+        let (glyph, tint) = repeat_look(self.queue.repeat());
+        w::icon_button_sized(w::ico(glyph, size, tint), hit, Some(Message::CycleRepeat))
     }
 
     // ------------------------------------------------------------ top bar
@@ -562,6 +594,7 @@ impl App {
             w::icon_button(icon::SKIP_BACK, th::ICON, th::TEXT, Some(Message::Prev)),
             w::play_button(self.audio.is_playing(), th::PLAY_CAPSULE, th::ICON_PLAY_SMALL),
             w::icon_button(icon::SKIP_FORWARD, th::ICON, th::TEXT, Some(Message::Next)),
+            self.repeat_button(th::ICON, th::ICON_BUTTON),
         ]
         .spacing(th::S8)
         .align_y(iced::Center);
@@ -585,7 +618,12 @@ impl App {
         ]
         .spacing(th::S2)
         .align_y(iced::Center);
-        let end = if width >= th::CAPSULE_VOLUME_MIN_W { end.push(w::volume(self.volume).width(th::VOLUME_W)) } else { end };
+        // The sleep timer button needs the room the volume slider needs; narrower, it is on the player page.
+        let end = if width >= th::CAPSULE_VOLUME_MIN_W {
+            end.push(self.sleep_button(th::ICON, th::ICON_BUTTON)).push(w::volume(self.volume).width(th::VOLUME_W))
+        } else {
+            end
+        };
         let end = end
             .push(Space::new().width(th::S2))
             .push(w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)));

@@ -113,6 +113,9 @@ impl App {
                 Space::new().width(Length::Fill),
                 w::icon_button(icon::SKIP_FORWARD, th::ICON_TRANSPORT, th::TEXT, Some(Message::Next)),
                 Space::new().width(Length::Fill),
+                self.repeat_button(th::ICON, th::ICON_BUTTON),
+                self.sleep_button(th::ICON, th::ICON_BUTTON),
+                Space::new().width(Length::Fill),
                 self.volume_button(th::ICON),
             ]
             .align_y(iced::Center),

@@ -822,6 +822,8 @@ pub mod icon {
     pub const EXPORT: char = '\u{eaf0}';
     pub const PLAYLIST: char = '\u{e6aa}';
     pub const SHUFFLE: char = '\u{e422}';
+    pub const REPEAT: char = '\u{e3f6}';
+    pub const REPEAT_ONCE: char = '\u{e3f8}';
     pub const PENCIL: char = '\u{e3b4}';
 }
 

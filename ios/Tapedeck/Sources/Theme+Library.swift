@@ -4,14 +4,14 @@ import SwiftUI
 /// `player/ui/src/theme.rs` with the same names.
 extension Th {
     /// The filter field (the Mac's search pill): height, side padding, the gap after the glyph, the glyph.
-    static let searchH: CGFloat = 34, searchPadL: CGFloat = 13, searchPadR: CGFloat = 7, searchGap: CGFloat = 9
+    /// (searchPadL, searchPadR and searchGap live in Theme+Search.swift.)
+    static let searchH: CGFloat = 34
     static let iconSearch: CGFloat = 15
     /// A row's state slot: the owned check, the liked heart, a job's status glyph.
     static let stateSlot: CGFloat = 20
     /// Activity: the height of a job row, the widest a progress bar gets and its thickness, the gap before "7 / 20".
     static let activityRow: CGFloat = 60, progressW: CGFloat = 180, seekH: CGFloat = 4, capsuleGap: CGFloat = 10
-    /// How many skeleton rows a loading list shows.
-    static let skelRows = 6
+    // skelRows lives in Theme+Search.swift.
     /// Toast: height, side padding, and its shadow (`SHADOW_TOAST`: 18 down, 44 blur, 55% black).
     static let toastH: CGFloat = 48, toastPadL: CGFloat = 14
     static let shadowToastY: CGFloat = 18, shadowToastBlur: CGFloat = 44, shadowToastAlpha = 0.55

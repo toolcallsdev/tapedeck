@@ -4726,6 +4726,48 @@ mod tests {
         assert!(!calls.borrow().paused);
     }
 
+    /// A Library, Likes, History or Profile answer asked for before Sign Out lands after it: it belongs to the
+    /// account that left and must not show (or be cached) for whoever signs in next.
+    #[test]
+    fn answers_from_before_sign_out_are_dropped() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("old1", "c")])));
+        let _ = app.update(Message::LikesLoaded(Ok(vec![song("old2", "c")])));
+        let _ = app.update(Message::HistoryLoaded(Ok(Vec::new())));
+        assert!(matches!(app.library, Load::Idle), "the last account's library");
+        assert!(matches!(app.likes, Load::Idle), "the last account's likes");
+        assert!(matches!(app.history_list, Load::Idle), "the last account's history");
+    }
+
+    /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.
+    /// Signing out must leave that address in the login form, not the address the app opened with.
+    #[test]
+    fn sign_out_keeps_the_address_the_session_used() {
+        let (mut app, _) = test_app();
+        let s = Session { base: "http://127.0.0.1:4541".into(), token: "owner".into() };
+        let _ = app.update(Message::LoginDone(Ok(s)));
+        let _ = app.update(Message::SignOut);
+        assert_eq!(app.login.0, "http://127.0.0.1:4541");
+        assert_eq!(app.client.url("api/health", &[]).port(), Some(4541));
+    }
+
+    /// Next on the last song asks Autoplay and plays its first pick when it lands. Pause before then wins.
+    #[test]
+    fn pause_while_autoplay_is_fetching_keeps_the_pick_from_starting() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Next);
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert!(calls.borrow().paused);
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c")])));
+        assert_eq!(calls.borrow().loads, loads, "a song started after Pause");
+        assert!(calls.borrow().paused);
+        assert_eq!(app.queue.tracks().len(), 2, "the pick is still queued");
+    }
+
     /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
     #[test]
     fn seeking_back_after_a_sleep_hold_resumes_the_song() {
@@ -5146,6 +5188,30 @@ mod tests {
                 .map(|i| Track { duration: Some(180), artist_id: Some("UCd".into()), owned: i == 1, ..song(&format!("a{i}"), "c") })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_page_already_shown() {
+        let (mut app, _) = test_app();
+        // Album: opened again from the cache, then its refresh fails (⌘R or the re-ask on entering).
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        assert!(matches!(app.album, Load::Ready(_)), "the cached album shows at once");
+        let _ = app.update(Message::AlbumLoaded(0, Err("502 Bad Gateway: upstream".into())));
+        assert!(matches!(app.album, Load::Ready(_)), "a failed refresh must not blank the album");
+        // Library and Likes keep their rows the same way.
+        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::LibraryLoaded(Err("502 Bad Gateway".into())));
+        assert!(matches!(app.library, Load::Ready(_)));
+        let _ = app.update(Message::LikesLoaded(Ok(vec![song("l1", "c")])));
+        let _ = app.update(Message::LikesLoaded(Err("502 Bad Gateway".into())));
+        assert!(matches!(app.likes, Load::Ready(_)));
+        // A first load that fails still shows the error.
+        let _ = app.update(Message::Go(Route::Album("MPREother".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Err("404 Not Found".into())));
+        assert!(matches!(app.album, Load::Failed(_)));
     }
 
     #[test]

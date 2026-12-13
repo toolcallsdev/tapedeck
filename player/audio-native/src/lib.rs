@@ -393,7 +393,8 @@ impl CallbackState {
                 return;
             }
         }
-        let target = if s.playing.load(Ordering::Relaxed) { load_f32(&s.volume) } else { 0.0 };
+        let playing = s.playing.load(Ordering::Relaxed);
+        let target = if playing { load_f32(&s.volume) } else { 0.0 };
         let mut played = 0u64;
         let mut underran = false;
         for chunk in out.chunks_mut(out_channels) {
@@ -403,7 +404,7 @@ impl CallbackState {
             }
             let next_gain = if self.gain < target { (self.gain + step).min(target) } else { (self.gain - step).max(target) };
             // Fully faded out while paused: stop consuming, so the position holds still.
-            if next_gain == 0.0 && target == 0.0 {
+            if !playing && next_gain == 0.0 {
                 self.gain = 0.0;
                 self.write_tail(chunk);
                 continue;
@@ -1093,6 +1094,27 @@ mod tests {
         assert!(cons.is_empty());
         assert_eq!(cb.gain, 0.0);
         assert!(out[0] > 0.5 && out[0] < 0.6, "flush must decay last sample smoothly, got {}", out[0]);
+    }
+
+    #[test]
+    fn volume_zero_advances_position_and_stays_silent() {
+        let rb = HeapRb::<f32>::new(2048);
+        let (mut prod, mut cons) = rb.split();
+        let s = Shared::new(48_000);
+        s.playing.store(true, Ordering::Relaxed);
+        store_f32(&s.volume, 0.0);
+        let mut cb = CallbackState::new();
+        prod.push_slice(&vec![0.8f32; 256]);
+        let mut out = vec![1.0f32; 128];
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert!(out.iter().all(|&v| v == 0.0), "muted playback must output silence");
+        assert_eq!(s.played.load(Ordering::Relaxed), 64, "volume 0 must keep advancing position");
+        assert_eq!(cons.occupied_len(), 128, "muted playback must consume buffered samples");
+        // Pausing still freezes position once faded out.
+        s.playing.store(false, Ordering::Relaxed);
+        cb.render(&mut out, 2, &mut cons, &s);
+        assert_eq!(s.played.load(Ordering::Relaxed), 64, "paused playback must hold position still");
+        assert_eq!(cons.occupied_len(), 128, "paused playback must stop consuming samples");
     }
 
     #[test]

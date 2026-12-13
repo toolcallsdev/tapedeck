@@ -212,3 +212,22 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
     Promise.all([p1, p2]).then(() => console.log(JSON.stringify({ draws, timers })));
     """)
     assert got == {"draws": [], "timers": 0}
+
+
+def test_sleep_timer_during_autoplay_fetch_keeps_the_pick_from_starting():
+    got = run(fn("topUp") + fn("sleepNow") + """
+    const handoff = { following: false, detach() {} };
+    const endSleep = () => {};
+    const audio = { paused: false, pause() { this.paused = true; }, play() { this.paused = false; } };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa" }], i: 0, auto: new Set(), fetching: false, playWhenFetched: false, endedAt: 0 };
+    let land;
+    const api = () => new Promise((r) => { land = r; });
+    const renderQueue = () => {};
+    const loads = [];
+    const load = (i) => loads.push(i);
+    topUp(true);           // Next at the end of the queue
+    sleepNow();            // sleep timer fires while Autoplay is fetching
+    land([{ video_id: "bbbbbbbbbbb" }]);
+    setTimeout(() => console.log(JSON.stringify({ loads, paused: audio.paused, queued: P.queue.length })), 0);
+    """)
+    assert got == {"loads": [], "paused": True, "queued": 2}

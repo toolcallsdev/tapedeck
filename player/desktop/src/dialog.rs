@@ -75,7 +75,135 @@ pub fn modal<'a, M: 'a>(body: Element<'a, M>, actions: Option<Element<'a, M>>) -
         });
     let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
         .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
-    stack![opaque(scrim), container(opaque(card)).center(Length::Fill).padding(WINDOW_MARGIN)].into()
+    key_trap(stack![opaque(scrim), container(opaque(card)).center(Length::Fill).padding(WINDOW_MARGIN)])
+}
+
+/// Keeps the keyboard away from the layers under `content`. `opaque` stops only mouse presses, and a text field that
+/// had focus before the card appeared (⌘K, a playlist name, the sign-in form) would otherwise still take typing and
+/// Return. Key presses and releases and input-method text are marked captured here, so the stack under the card never
+/// receives them; the window's key subscription still does, which is how Escape reaches the card (`card_key`).
+/// Modifier changes pass, so the player doesn't keep a stale ⌘ or ⇧.
+pub fn key_trap<'a, M, Theme, Renderer>(
+    content: impl Into<iced::Element<'a, M, Theme, Renderer>>,
+) -> iced::Element<'a, M, Theme, Renderer>
+where
+    M: 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    iced::Element::new(KeyTrap { content: content.into() })
+}
+
+struct KeyTrap<'a, M, Theme, Renderer> {
+    content: iced::Element<'a, M, Theme, Renderer>,
+}
+
+/// The events `KeyTrap` keeps from the layers underneath.
+fn trapped(e: &iced::Event) -> bool {
+    matches!(
+        e,
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }) | iced::Event::InputMethod(_)
+    )
+}
+
+impl<M, Theme, Renderer> iced::advanced::Widget<M, Theme, Renderer> for KeyTrap<'_, M, Theme, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, M>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        if trapped(event) {
+            shell.capture_event();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &Renderer,
+    ) -> iced::advanced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+    }
 }
 
 /// Title and sentence, the top of every card.
@@ -135,5 +263,37 @@ mod tests {
         };
         assert_eq!(card_key(&up), CardKey::Swallow);
         assert_eq!(card_key(&keyboard::Event::ModifiersChanged(Modifiers::COMMAND)), CardKey::Pass);
+    }
+
+    /// The card's layer marks key presses, releases and input-method text as captured, which is what stops a
+    /// `stack` from passing them to the layers underneath (a text field that had focus); modifiers and the mouse pass.
+    #[test]
+    fn a_card_keeps_typing_from_the_layers_underneath() {
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse};
+        let mut el: iced::Element<'_, (), iced::Theme, ()> = key_trap(Space::new());
+        let mut tree = Tree::new(el.as_widget());
+        let size = iced::Size::new(100.0, 100.0);
+        let node = el.as_widget_mut().layout(&mut tree, &(), &layout::Limits::new(iced::Size::ZERO, size));
+        let mut captured = |event: iced::Event| {
+            let mut out = vec![];
+            let mut shell = Shell::new(&mut out);
+            el.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &(),
+                &mut clipboard::Null,
+                &mut shell,
+                &iced::Rectangle::with_size(size),
+            );
+            shell.is_event_captured()
+        };
+        assert!(captured(iced::Event::Keyboard(press(Key::Character("a".into()), false))), "typing");
+        assert!(captured(iced::Event::Keyboard(press(Key::Named(Named::Enter), false))), "Return can't submit a field");
+        assert!(captured(iced::Event::InputMethod(iced::advanced::input_method::Event::Commit("あ".into()))), "IME text");
+        assert!(!captured(iced::Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::SHIFT))));
+        assert!(!captured(iced::Event::Mouse(mouse::Event::CursorLeft)));
     }
 }

@@ -496,7 +496,8 @@ fn prepare(
         .or_else(|| env_text.as_deref().and_then(local::library_of))
         .unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
-    if !(local::is_loaded() && local::healthy(port)) {
+    // Health first: on Windows the service's state comes from PowerShell, which costs seconds.
+    if !(local::healthy(port) && local::is_loaded()) {
         match local::port_state(port) {
             PortState::Free => {}
             // Another program holds the port: move to the next free one instead of asking the user to quit it.
@@ -566,7 +567,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     }
     local::init_tokens(&p).map_err(|e| Fault::Failed(e.to_string()))?;
     let launch = |p: &Paths| -> Result<(), Fault> {
-        if local::is_loaded() && local::healthy(local::port(p)) {
+        if local::healthy(local::port(p)) && local::is_loaded() {
             return Ok(());
         }
         match local::bootstrap(p) {
@@ -1810,6 +1811,9 @@ impl Setup {
         card(body, 520.0)
     }
 
+    /// Windows has no "Listen Anywhere" button here: that guide finds and drives Tailscale with macOS paths and tools
+    /// (`anywhere.rs`), so on Windows it always said "not installed" and its install button did nothing. The Windows
+    /// menu leaves the item out for the same reason.
     fn ready_card(&self) -> El<'_> {
         let lan: El<'_> = match &self.lan {
             Some(a) => column![t(PHONES, th::SECONDARY, th::TEXT_2), t(a.as_str(), th::TITLE, th::ACCENT).font(th::MONO)]
@@ -1821,7 +1825,10 @@ impl Setup {
         let body = row![
             ico(th::icon::CHECK_CIRCLE, 20.0, th::ACCENT),
             column![t(READY, th::TITLE, th::TEXT), lan].spacing(th::S4).width(Length::Fill),
-            column![pill(ANYWHERE_BTN, true, Msg::AnywhereOpen(View::Guide)), pill("Got it", false, Msg::DismissReady)].spacing(th::S8),
+            column![]
+                .push((!cfg!(windows)).then(|| pill(ANYWHERE_BTN, true, Msg::AnywhereOpen(View::Guide))))
+                .push(pill("Got it", false, Msg::DismissReady))
+                .spacing(th::S8),
         ]
         .spacing(th::S12)
         .align_y(iced::Center);

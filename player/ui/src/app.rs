@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
-    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, Permission, Permissions, Playlist, PrivateRule, Queue, SearchAll,
+    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, Permission, Permissions, Playlist, PrivateRule, Queue, Repeat, SearchAll,
     SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
 };
 
@@ -35,6 +35,11 @@ pub trait SessionStore {
         None
     }
     fn save_volume(&self, _: f32) {}
+    /// The repeat mode the user last picked (Off the first time).
+    fn repeat(&self) -> Repeat {
+        Repeat::Off
+    }
+    fn save_repeat(&self, _: Repeat) {}
     /// The speaker the user picked last (`None`: the system default).
     fn output_device(&self) -> Option<String> {
         None
@@ -176,6 +181,8 @@ pub enum Message {
     ConnectBackrooms,
     PauseSharing,
     DisconnectBackrooms,
+    /// The answer to "share your Backrooms link with this server?" on the Profile page.
+    ShareWithServer(bool),
     LeaveFollow,
     // Session
     LoginField(LoginField, String),
@@ -244,6 +251,10 @@ pub enum Message {
     PickSpeaker(Option<String>),
     /// Start a sleep timer, or turn it off.
     SleepTimer(Option<Sleep>),
+    /// Open or close the sleep timer menu beside the repeat button.
+    SleepMenu(bool),
+    /// The repeat button: Off, then All, then One, then Off again. The choice is saved.
+    CycleRepeat,
     /// Copy the song's (album's, playlist's) link and title.
     CopyLink(Track),
     /// Save the volume if no change came after change number `.0`.
@@ -624,6 +635,8 @@ pub struct BackroomsProfile {
     pub paused: bool,
     pub pairing: bool,
     pub code: String,
+    /// The question a server that is not this computer's own waits on before it may keep the link.
+    pub asking: Option<String>,
 }
 
 #[derive(Clone)]
@@ -641,6 +654,8 @@ pub struct App {
     pub speaker_picker: bool,
     /// The speaker menu is open with these speakers.
     pub(crate) speakers: Option<Vec<String>>,
+    /// The sleep timer menu (the timer button in the player controls) is open.
+    pub(crate) sleep_menu: bool,
     /// A running sleep timer, and the share of the volume it plays at now.
     pub(crate) sleep: Option<Timer>,
     sleep_gain: f32,
@@ -947,6 +962,8 @@ impl App {
             .expect("default server address is valid");
         let signed_in = session.is_some();
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
+        let mut queue = Queue::default();
+        queue.set_repeat(store.repeat());
         let mut audio = audio;
         audio.set_volume(volume);
         if let Some(speaker) = store.output_device() {
@@ -960,13 +977,14 @@ impl App {
             playback_intent: 0,
             speaker_picker: false,
             speakers: None,
+            sleep_menu: false,
             sleep: None,
             sleep_gain: 1.0,
             held_at_end: false,
             client,
             store,
             audio,
-            queue: Queue::default(),
+            queue,
             route: if signed_in { Route::Discover } else { Route::Login },
             history: Vec::new(),
             forward: Vec::new(),
@@ -1202,10 +1220,18 @@ impl App {
         th::HERO_BLOCK + self.playlist_notes().iter().map(|n| n.height()).sum::<f32>()
     }
 
-    /// Most the sidebar's Playlists section may take: half the column under the player (at least two rows).
+    /// Most the sidebar's Playlists section may take: half the column under the player, and never less than the
+    /// label line, one playlist and the pinned New playlist and Import rows.
     pub(crate) fn column_lists_max(&self) -> f32 {
         let free = self.window.height - 2.0 * th::WINDOW_INSET - th::COLUMN_TOP;
-        (free / 2.0).max(th::SIDE_HEAD + 2.0 * th::SIDE_ROW + th::S8 + th::S12)
+        (free / 2.0).max(th::SIDE_HEAD + 3.0 * th::SIDE_ROW + th::S8 + th::S12)
+    }
+
+    /// Most the scrolling list of playlists may take inside that box: what is left after the label line, the two
+    /// pinned rows and the padding, and never less than one row. Without this cap the list (which shrinks to its
+    /// content) took all the height and pushed New playlist and Import out of the box.
+    pub(crate) fn column_scroll_max(&self) -> f32 {
+        (self.column_lists_max() - th::SIDE_HEAD - 2.0 * th::SIDE_ROW - th::S8 - th::S12).max(th::SIDE_ROW)
     }
 
     /// Whole Up next rows that fit cleanly in the sidebar above Playlists without clipping text in half.
@@ -1778,6 +1804,9 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        // The sleep and speaker menus close with the page they were opened on.
+        self.sleep_menu = false;
+        self.speakers = None;
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
         self.list_view.0 = 0.0;
@@ -2117,7 +2146,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::LeaveFollow | Message::ConnectBackrooms | Message::PauseSharing | Message::DisconnectBackrooms => Task::none(),
+            Message::LeaveFollow
+            | Message::ConnectBackrooms
+            | Message::PauseSharing
+            | Message::DisconnectBackrooms
+            | Message::ShareWithServer(_) => Task::none(),
             Message::LoginField(f, v) => {
                 match f {
                     LoginField::Base => {
@@ -2202,9 +2235,13 @@ impl App {
                 self.sleep_gain = 1.0;
                 self.held_at_end = false;
                 self.speakers = None;
+                self.sleep_menu = false;
                 self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
+                // The repeat choice is the person's, not the account's: it stays.
+                let repeat = self.queue.repeat();
                 self.queue = Queue::default();
+                self.queue.set_repeat(repeat);
                 self.position = 0.0;
                 self.history.clear();
                 self.forward.clear();
@@ -2652,6 +2689,7 @@ impl App {
                 None => Task::none(),
             },
             Message::SpeakerMenu(open) => {
+                self.sleep_menu = false;
                 self.speakers = open.then(|| self.audio.output_devices());
                 Task::none()
             }
@@ -2664,8 +2702,20 @@ impl App {
                     None => "Playing on the Mac's current speaker".into(),
                 })
             }
+            Message::SleepMenu(open) => {
+                self.sleep_menu = open;
+                self.speakers = None;
+                Task::none()
+            }
+            Message::CycleRepeat => {
+                let mode = self.queue.repeat().cycle();
+                self.queue.set_repeat(mode);
+                self.store.save_repeat(mode);
+                Task::none()
+            }
             Message::SleepTimer(choice) => {
                 self.speakers = None;
+                self.sleep_menu = false;
                 // The timer runs on the playback tick, which only runs while something is queued.
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
@@ -3951,15 +4001,20 @@ impl App {
             K::Named(Named::ArrowDown) if cmd => self.update(Message::Volume(self.volume - 0.05)),
             K::Named(Named::ArrowRight) if cmd => self.update(Message::Next),
             K::Named(Named::ArrowLeft) if cmd => self.update(Message::Prev),
-            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) if self.menu.is_some() => {
                 self.menu = None;
+                Task::none()
+            }
+            K::Named(Named::Escape) if self.sleep_menu => {
+                self.sleep_menu = false;
                 Task::none()
             }
             K::Named(Named::Escape) if self.speakers.is_some() => {
                 self.speakers = None;
                 Task::none()
             }
+            // An open menu closes first; only then does Escape leave the full-screen player.
+            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
             K::Named(Named::Escape) => {
                 self.focus = None;
                 self.queue_focus = None;
@@ -4367,6 +4422,7 @@ async fn sleep(d: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::playlists::PlaylistsAt;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -4444,6 +4500,9 @@ mod tests {
         saved: Rc<RefCell<Vec<f32>>>,
         speaker: Rc<RefCell<Option<String>>>,
         tip_shown: Rc<RefCell<bool>>,
+        /// The repeat mode saved before this run, and every mode saved during it.
+        repeat: Repeat,
+        repeat_saved: Rc<RefCell<Vec<Repeat>>>,
     }
 
     impl SessionStore for Store {
@@ -4458,6 +4517,12 @@ mod tests {
         }
         fn save_volume(&self, v: f32) {
             self.saved.borrow_mut().push(v);
+        }
+        fn repeat(&self) -> Repeat {
+            self.repeat
+        }
+        fn save_repeat(&self, r: Repeat) {
+            self.repeat_saved.borrow_mut().push(r);
         }
         fn output_device(&self) -> Option<String> {
             self.speaker.borrow().clone()
@@ -4715,6 +4780,220 @@ mod tests {
         assert!(app.sleep.is_some());
         let _ = app.update(Message::SignOut);
         assert!(app.sleep.is_none() && app.speakers.is_none());
+    }
+
+    #[test]
+    fn the_repeat_button_cycles_and_the_choice_is_saved_and_restored() {
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let (mut app, _) = test_app_with(Store { repeat_saved: saved.clone(), ..Default::default() });
+        assert_eq!(app.queue.repeat(), Repeat::Off, "the first launch repeats nothing");
+        for want in [Repeat::All, Repeat::One, Repeat::Off] {
+            let _ = app.update(Message::CycleRepeat);
+            assert_eq!(app.queue.repeat(), want);
+        }
+        assert_eq!(*saved.borrow(), [Repeat::All, Repeat::One, Repeat::Off]);
+        // The next launch starts where the last one ended; signing out does not forget it.
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        assert_eq!(app.queue.repeat(), Repeat::One);
+        let _ = app.update(Message::SignOut);
+        assert_eq!(app.queue.repeat(), Repeat::One);
+    }
+
+    #[test]
+    fn the_three_repeat_modes_look_different() {
+        let looks = [Repeat::Off, Repeat::All, Repeat::One].map(crate::view::repeat_look);
+        assert_ne!(looks[0], looks[1], "off and all differ");
+        assert_ne!(looks[1], looks[2], "all and one differ");
+        assert_ne!(looks[0], looks[2], "off and one differ");
+    }
+
+    #[test]
+    fn a_song_that_ends_repeats_the_song_or_the_queue_as_asked() {
+        let ended = |app: &mut App, calls: &Rc<RefCell<Calls>>| {
+            calls.borrow_mut().finished = true;
+            let _ = app.update(Message::Tick(Instant::now()));
+            calls.borrow_mut().finished = false;
+        };
+        let songs = || vec![song("v1", "c"), song("v2", "c"), song("v3", "c")];
+        // Off: the next song plays.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(songs(), 1));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(2), loads + 1));
+        // One: the same song loads again.
+        let (mut app, calls) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        let _ = app.update(Message::PlayList(songs(), 1));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(1), loads + 1));
+        // All: the last song is followed by the first, and Autoplay is never asked.
+        let (mut app, calls) = test_app_with(Store { repeat: Repeat::All, ..Default::default() });
+        let _ = app.update(Message::PlayList(songs(), 2));
+        let loads = calls.borrow().loads;
+        ended(&mut app, &calls);
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(0), loads + 1));
+        assert!(!app.queue.is_fetching());
+    }
+
+    #[test]
+    fn the_sleep_timer_has_its_own_button_with_the_same_menu() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepMenu(true));
+        assert!(app.sleep_menu && app.speakers.is_none());
+        let _ = app.view();
+        // The speaker menu and the sleep menu never stand open together.
+        let _ = app.update(Message::SpeakerMenu(true));
+        assert!(!app.sleep_menu && app.speakers.is_some());
+        let _ = app.update(Message::SleepMenu(true));
+        assert!(app.sleep_menu && app.speakers.is_none());
+        // A choice starts the timer through the existing message and closes the menu.
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert!(app.sleep.is_some() && !app.sleep_menu);
+        // With a timer running the menu offers to turn it off; Escape closes it.
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.view();
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.sleep_menu);
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::SleepTimer(None));
+        assert!(app.sleep.is_none() && !app.sleep_menu);
+    }
+
+    /// On the full-screen player, Escape closes an open sleep menu first and only then leaves the page; leaving
+    /// some other way never leaves the menu open on the page behind.
+    #[test]
+    fn escape_closes_the_sleep_menu_before_leaving_the_player_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(!app.sleep_menu, "the first Escape closes the menu");
+        assert_eq!(app.route, Route::NowPlaying, "and stays on the player page");
+        let _ = app.update(named_key(Named::Escape, false));
+        assert_eq!(app.route, Route::Library, "the second Escape goes back");
+        // The speaker menu is the same.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.update(Message::SpeakerMenu(true));
+        let _ = app.update(named_key(Named::Escape, false));
+        assert!(app.speakers.is_none() && app.route == Route::NowPlaying);
+        // Leaving by a click or shortcut closes a menu left open.
+        let _ = app.update(Message::SleepMenu(true));
+        let _ = app.update(Message::Go(Route::Discover));
+        assert!(!app.sleep_menu && app.speakers.is_none());
+    }
+
+    /// The sleep timer set for the end of the song wins over Repeat One and Repeat All: the song ends, nothing
+    /// replays or wraps, and Play carries on from the held end.
+    #[test]
+    fn end_of_song_sleep_beats_repeat_one_and_all() {
+        for mode in [Repeat::One, Repeat::All, Repeat::Off] {
+            let (mut app, calls) = test_app_with(Store { repeat: mode, ..Default::default() });
+            let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+            let loads = calls.borrow().loads;
+            let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+            calls.borrow_mut().finished = true;
+            for _ in 0..3 {
+                let _ = app.update(Message::Tick(Instant::now()));
+            }
+            assert!(calls.borrow().paused && app.sleep.is_none(), "{mode:?}: the music stopped and the timer is spent");
+            assert_eq!(calls.borrow().loads, loads, "{mode:?}: nothing replayed or wrapped while asleep");
+            assert_eq!(app.queue.current_index(), Some(1), "{mode:?}");
+        }
+    }
+
+    /// Removing the song that plays last, under Repeat All, goes to the first song and never asks Autoplay.
+    #[test]
+    fn removing_the_last_playing_song_under_repeat_all_goes_to_the_first() {
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::All, ..Default::default() });
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c"), song("v3", "c")], 2));
+        let _ = app.update(Message::QueueRemove(2));
+        assert_eq!(app.queue.current_index(), Some(0));
+        assert!(!app.queue.is_fetching());
+        assert_eq!(app.queue.tracks().len(), 2);
+    }
+
+    /// Autoplay asked while Repeat was Off, then Repeat All switched on before it answered: the answer adds nothing.
+    #[test]
+    fn a_late_autoplay_answer_adds_nothing_once_repeat_all_is_on() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+        assert!(app.queue.is_fetching(), "the last song asked Autoplay");
+        let g = app.queue.generation();
+        let _ = app.update(Message::CycleRepeat);
+        assert_eq!(app.queue.repeat(), Repeat::All);
+        let _ = app.update(Message::AutoplayLoaded(g, Ok(vec![song("auto1", "c"), song("auto2", "c")])));
+        assert_eq!(app.queue.tracks().len(), 2, "the late picks were dropped");
+        assert!(!app.queue.is_fetching());
+    }
+
+    #[test]
+    fn repeat_and_sleep_buttons_draw_in_every_player() {
+        let (mut app, _) = test_app_with(Store { repeat: Repeat::One, ..Default::default() });
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        // The column (1440), the capsule with and without room for the sleep button (900, 700), the player page, the phone.
+        for (w, route) in [(1440.0, Route::Discover), (900.0, Route::Discover), (700.0, Route::Discover), (900.0, Route::NowPlaying), (390.0, Route::NowPlaying)] {
+            let _ = app.update(Message::Resized(Size::new(w, 900.0)));
+            let _ = app.update(Message::Go(route.clone()));
+            let _ = app.view();
+            let _ = app.update(Message::SleepMenu(true));
+            let _ = app.view();
+            assert!(app.sleep_menu, "{w} {route:?}: the sleep menu stays open while the page draws");
+            let _ = app.update(Message::SleepMenu(false));
+            // Repeat acts from every layout, and the page draws in each of its three looks.
+            let before = app.queue.repeat();
+            for _ in 0..3 {
+                let _ = app.update(Message::CycleRepeat);
+                let _ = app.view();
+            }
+            assert_eq!(app.queue.repeat(), before, "{w} {route:?}: three presses come back round");
+        }
+    }
+
+    #[test]
+    fn playlists_are_reachable_at_every_width() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "Focus", "importing", 0)])));
+        // Every 50 pt, and every 5 pt through the 1100 to 1160 stretch where the column is on but the top bar may not fit.
+        let widths = (600..=1600).step_by(50).chain((1100..=1160).step_by(5));
+        for w in widths {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            match app.playlists_at() {
+                PlaylistsAt::Column => assert!(app.column_shown() && !app.narrow() && app.column_playlists().is_some(), "width {w}"),
+                PlaylistsAt::Library => {
+                    assert!(!app.column_shown() || app.narrow(), "width {w}");
+                    let _ = app.update(Message::Go(Route::Library));
+                    assert!(app.library_playlists().is_some(), "width {w}: the Library page lists the playlists");
+                    let _ = app.view();
+                }
+                PlaylistsAt::Nowhere => panic!("width {w}: playlists are listed nowhere"),
+            }
+        }
+        // At 900 the column is gone: New playlist, Import and each playlist are on the Library page.
+        let _ = app.update(Message::Resized(Size::new(900.0, 900.0)));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Library);
+        let chips = app.library_playlist_chips();
+        assert!(chips.iter().any(|(_, label, on, _)| label == "New playlist" && matches!(on, Message::NewPlaylist(None))));
+        assert!(chips.iter().any(|(_, _, on, _)| matches!(on, Message::ImportPrompt)));
+        for id in ["td-1", "td-2"] {
+            assert!(chips.iter().any(|(_, _, on, _)| matches!(on, Message::Go(Route::MyPlaylist(p)) if p == id)), "{id} opens from the Library page");
+        }
+        assert!(chips.iter().any(|(_, label, _, _)| label == "Road trip \u{b7} 4"));
+        // Opening one goes to its page.
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
+        // The Library tab itself is in both layouts: the top bar and the phone's pills (`narrow::PAGES`).
+        assert!(crate::view::narrow::PAGES.iter().any(|(_, r)| *r == Route::Library));
+        // The wide window keeps them in the column and nowhere else; an agent token (403) has none.
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Column);
+        let _ = app.update(lists(&app, Err("server said 403".into())));
+        assert_eq!(app.playlists_at(), PlaylistsAt::Nowhere);
+        assert!(app.library_playlist_chips().is_empty());
     }
 
     #[test]
@@ -5664,9 +5943,14 @@ mod tests {
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "importing", 3), my_row("td-2", "Mine", "failed", 0)])));
         assert!(app.column_playlists().is_some());
         let _ = app.view();
-        for size in [Size::new(1440.0, 900.0), Size::new(1280.0, 720.0)] {
+        for size in [Size::new(1440.0, 900.0), Size::new(1180.0, 800.0), Size::new(1280.0, 720.0)] {
             let _ = app.update(Message::Resized(size));
-            assert!(app.column_lists_max() >= th::SIDE_HEAD + 2.0 * th::SIDE_ROW, "{size:?}");
+            // Room for the label line, one playlist and the pinned New playlist and Import rows, even when short.
+            assert!(app.column_lists_max() >= th::SIDE_HEAD + 3.0 * th::SIDE_ROW, "{size:?}");
+            // The scrolling list leaves the pinned rows their room: label line + list + pinned rows + padding fit.
+            let used = th::SIDE_HEAD + app.column_scroll_max() + 2.0 * th::SIDE_ROW + th::S8 + th::S12;
+            assert!(used <= app.column_lists_max() + 0.01, "{size:?}: {used} of {}", app.column_lists_max());
+            assert!(app.column_scroll_max() >= th::SIDE_ROW, "{size:?}: at least one playlist shows");
             let _ = app.view();
         }
         // Typing a playlist's name in the pane offers it.

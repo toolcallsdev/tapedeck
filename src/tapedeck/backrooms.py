@@ -1,0 +1,237 @@
+"""Backrooms "Listening to…" for a whole account, not one device.
+
+Backrooms keeps one Tapedeck link per person. The Mac app pairs it and hands this server a copy
+(PUT /api/backrooms), so every device that plays through this server shows in Backrooms too: the web
+player on a phone through Listen Anywhere reports what plays with POST /api/backrooms/now. The server
+checks the account's privacy rules, sends Backrooms only changes, and keeps a playing song alive
+(Backrooms forgets activity 3 minutes after the last update), because a phone's page can sleep while
+its audio plays on. The token never leaves this server: no route returns it.
+"""
+import logging
+import math
+import os
+import re
+import threading
+import time
+
+import requests
+
+from .service import Deck
+from .store import OWNER, Store
+
+logger = logging.getLogger("tapedeck")
+
+ORIGIN = "https://thebackrooms.app"
+TOKEN = re.compile(r"^br_app_[0-9a-f-]{36}\.[\w-]{43}$", re.IGNORECASE)
+USERNAME = re.compile(r"^[a-z0-9_]{3,20}$")
+VIDEO = re.compile(r"^[A-Za-z0-9_-]{11}$")
+UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]")
+KEEPALIVE = 100.0  # seconds between updates while a song plays; Backrooms drops activity after 180
+DRIFT_MS = 2000  # a reported position this far from the expected one is a seek
+MAX_MS = 2147483647
+
+_lock = threading.Lock()
+_seen: dict[str, dict] = {}  # account -> what this server last sent: {"id": None} after a clear
+
+
+def _origin(base) -> str | None:
+    if base in (ORIGIN, ORIGIN + "/"):
+        return ORIGIN
+    # Tests and local development only, like the Mac app's debug builds.
+    dev = os.environ.get("TAPEDECK_BACKROOMS_DEV") == "1" and isinstance(base, str) \
+        and re.fullmatch(r"http://(127\.0\.0\.1|localhost)(:\d{1,5})?/?", base)
+    return base.rstrip("/") if dev else None
+
+
+def _label(value) -> str | None:
+    """Backrooms takes at most 180 UTF-16 units with no control or direction-override characters."""
+    if not isinstance(value, str):
+        return None
+    out, left = [], 180
+    for c in UNSAFE.sub("", value.strip()):
+        n = 2 if ord(c) > 0xFFFF else 1
+        if n > left:
+            break
+        left -= n
+        out.append(c)
+    return "".join(out).strip() or None
+
+
+def _ms(value, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"now.{name} must be milliseconds")
+    return min(int(value), MAX_MS)
+
+
+def _song(now) -> dict:
+    if not isinstance(now, dict):
+        raise ValueError("now must be an object or null")  # noqa: TRY004  (400 to the client)
+    vid = now.get("video_id")
+    if not isinstance(vid, str) or not VIDEO.match(vid):
+        raise ValueError("now.video_id must be an 11-character video id")
+    title = _label(now.get("title"))
+    if not title:
+        raise ValueError("now.title is required")
+    paused = now.get("paused", False)
+    if not isinstance(paused, bool):
+        raise ValueError("now.paused must be true or false")  # noqa: TRY004  (400 to the client)
+    duration = _ms(now.get("duration_ms"), "duration_ms") or None
+    position = min(_ms(now.get("position_ms", 0), "position_ms") or 0, duration or MAX_MS)
+    return {"kind": "listening", "itemId": vid, "title": title, "subtitle": _label(now.get("artist")),
+            "detail": _label(now.get("album")), "positionMs": position, "durationMs": duration, "paused": paused}
+
+
+def status(account: str) -> dict:
+    link = Store(account=account).backrooms()
+    return {"connected": bool(link), "username": link["username"] if link else None,
+            "paused": bool(link and link["paused"])}
+
+
+def adopt(account: str, data: dict) -> dict:
+    """The Mac app's own Backrooms link, so every device on this account shares one connection."""
+    base, token, username = _origin(data.get("base")), data.get("token"), data.get("username")
+    paused = data.get("paused", False)
+    if not base:
+        raise ValueError(f"base must be {ORIGIN}")
+    if not isinstance(token, str) or not TOKEN.match(token):
+        raise ValueError("token is not a Backrooms app token")
+    if not isinstance(username, str) or not USERNAME.match(username):
+        raise ValueError("username is not a Backrooms username")
+    if not isinstance(paused, bool):
+        raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
+    link = {"base": base, "token": token, "username": username, "paused": paused}
+    with _lock:
+        Store(account=account).set_backrooms(link)
+        if paused:  # "Pause sharing" on the Mac also takes down a song this server put up for a phone
+            _clear(account, link)
+        _seen.pop(account, None)
+    return status(account)
+
+
+def drop_person_links() -> int:
+    """Only the owner account may keep a Backrooms link here: whoever runs the server can read what it stores.
+    Links that people's accounts stored before that rule are removed at every start (none after the first). Their
+    tokens stay valid in Backrooms, so each person's own desktop app keeps sharing."""
+    with _lock:
+        removed = Store().drop_backrooms_except(OWNER)
+        for account in [a for a in _seen if a != OWNER]:
+            _seen.pop(account, None)
+    if removed:
+        logger.info("Removed %d Backrooms link(s) that people's accounts had stored; only the owner's account keeps one now",
+                    removed)
+    return removed
+
+
+def forget(account: str) -> dict:
+    with _lock:
+        Store(account=account).set_backrooms(None)
+        _seen.pop(account, None)
+    return status(account)
+
+
+def _private(account: str, video_id: str) -> bool:
+    try:
+        return Deck("owner", account=account).private_check(video_id)
+    except Exception:  # a doubt is private: never share what we couldn't check
+        logger.warning("backrooms privacy check failed", exc_info=True)
+        return True
+
+
+def _send(link: dict, method: str, body: dict | None = None) -> int:
+    response = requests.request(method, f"{link['base']}/api/integrations/activity", json=body, timeout=4,
+                                allow_redirects=False, headers={"Authorization": f"Bearer {link['token']}"})
+    return response.status_code
+
+
+def _deliver(account: str, link: dict, method: str, body: dict | None) -> bool:
+    """One change to Backrooms. A 401 means the link was revoked or replaced (the Mac app disconnected or
+    paired again), so forget it rather than retry with a dead token."""
+    try:
+        code = _send(link, method, body)
+    except requests.RequestException:
+        code = 0
+    if code == 401:
+        Store(account=account).set_backrooms(None)
+    if 200 <= code < 300:
+        return True
+    _seen.pop(account, None)  # unknown state: the next report sends again
+    return False
+
+
+def _expected(seen: dict, at: float) -> int:
+    pos = seen["pos"] + (0 if seen["paused"] else int((at - seen["at"]) * 1000))
+    duration = seen["body"]["durationMs"]
+    return min(pos, duration) if duration else pos
+
+
+def _clear(account: str, link: dict) -> None:
+    """Take down only what this server put up: a device that stops must not clear the Mac app's song."""
+    seen = _seen.get(account)
+    if seen and seen.get("id") and _deliver(account, link, "DELETE", None):
+        _seen[account] = {"id": None}
+
+
+def report(account: str, now, clock: float | None = None) -> dict:
+    """A device says what it plays (`now`), or that it plays nothing (None)."""
+    at = time.monotonic() if clock is None else clock
+    song = None if now is None else _song(now)
+    with _lock:
+        link = Store(account=account).backrooms()
+        if not link:
+            _seen.pop(account, None)
+            return {"shared": False}
+        if link["paused"] or song is None:
+            _clear(account, link)
+            return {"shared": False}
+        seen = _seen.get(account)
+        if seen and seen.get("id") == song["itemId"] and seen["paused"] == song["paused"] \
+                and abs(_expected(seen, at) - song["positionMs"]) <= DRIFT_MS \
+                and (song["paused"] or at - seen["at"] < KEEPALIVE):
+            return {"shared": True}
+        if _private(account, song["itemId"]):
+            _clear(account, link)
+            return {"shared": False}
+        if not _deliver(account, link, "PUT", song):
+            return {"shared": False}
+        _seen[account] = {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song}
+        return {"shared": True}
+
+
+def tick(clock: float | None = None) -> int:
+    """Keep each playing song alive in Backrooms until its end; a sleeping phone page sends nothing."""
+    at = time.monotonic() if clock is None else clock
+    sent = 0
+    with _lock:
+        for account, seen in list(_seen.items()):
+            body = seen.get("body")
+            if not body or seen["paused"] or not body["durationMs"] or at - seen["at"] < KEEPALIVE:
+                continue
+            pos = _expected(seen, at)
+            if pos >= body["durationMs"]:
+                continue  # the song is over: Backrooms forgets it unless a device reports the next one
+            link = Store(account=account).backrooms()
+            if not link or link["paused"]:
+                _seen.pop(account, None)
+                continue
+            if _private(account, body["itemId"]):  # a rule added while the song plays
+                _clear(account, link)
+                continue
+            fresh = {**body, "positionMs": pos}
+            if _deliver(account, link, "PUT", fresh):
+                _seen[account] = {**seen, "pos": pos, "at": at, "body": fresh}
+                sent += 1
+    return sent
+
+
+def start_keepalive(stop: threading.Event, every: float = 20.0) -> threading.Thread:
+    def run():
+        while not stop.wait(every):
+            try:
+                tick()
+            except Exception:
+                logger.exception("backrooms keepalive failed")
+    thread = threading.Thread(target=run, name="backrooms-keepalive", daemon=True)
+    thread.start()
+    return thread

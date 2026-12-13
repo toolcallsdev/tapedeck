@@ -36,7 +36,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, config, exports, service, spotify, stream
+from . import __version__, backrooms, config, exports, service, spotify, stream
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .store import OWNER, Store
@@ -471,6 +471,32 @@ async def r_event(request):
     return ok({"ok": True})
 
 
+def _owner_scope(request) -> str:
+    if request.state.scope != "owner":
+        raise PermissionError("owner only")
+    return request.state.account
+
+
+async def r_backrooms(request):
+    """The account's Backrooms link: the Mac app hands it over (PUT); nothing ever returns the token."""
+    account = _owner_scope(request)
+    if request.method == "GET":
+        return ok(await _thread(lambda: backrooms.status(account)))
+    if request.method == "DELETE":
+        return ok(await _thread(lambda: backrooms.forget(account)))
+    # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
+    if account != OWNER:
+        raise PermissionError("only the owner account can link Backrooms on this server")
+    data = await body(request)
+    return ok(await _thread(lambda: backrooms.adopt(account, data)))
+
+
+async def r_backrooms_now(request):
+    account = _owner_scope(request)
+    data = await body(request)
+    return ok(await _thread(lambda: backrooms.report(account, data.get("now"))))
+
+
 def r_private_check(request):
     private = deck(request).private_check(request.query_params.get("video_id", ""))
     return JSONResponse({"private": private}, headers={"Cache-Control": "no-store"})
@@ -789,7 +815,8 @@ def r_stream(request):
     # but serves `bytes=0-` at full speed (4.2 MB in 4 s). So always ask for a range; a whole-file request from
     # the client still gets a plain 200 back.
     whole = not request.headers.get("range")
-    headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-"}
+    # identity: requests would otherwise offer gzip, and a compressed answer's byte ranges and lengths aren't the audio's.
+    headers = {"User-Agent": config.UA, "Range": request.headers.get("range") or "bytes=0-", "Accept-Encoding": "identity"}
     up = None
     for attempt in (0, 1):
         up = _http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
@@ -803,8 +830,14 @@ def r_stream(request):
         service.note_stream(False, f"audio fetch answered {up.status_code}")
         return ok({"error": f"YouTube refused the audio ({up.status_code}); the server's network may be blocked"}, 502)
     service.note_stream(True)
-    out = {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
-    out["Accept-Ranges"] = "bytes"
+    # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
+    # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
+    encoded = up.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity")
+    if encoded and not whole:
+        up.close()
+        return ok({"error": "YouTube sent compressed audio for a part of the song; try again"}, 502)
+    out = {} if encoded else {k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}
+    out["Accept-Ranges"] = "none" if encoded else "bytes"
     status = up.status_code
     if whole and status == 206:  # the client asked for the whole file: answer as such
         out.pop("Content-Range", None)
@@ -812,11 +845,25 @@ def r_stream(request):
 
     def chunks():
         try:
-            yield from up.iter_content(128 * 1024)
+            yield from _stream_chunks(up, decode=encoded)
         finally:
             up.close()
 
     return StreamingResponse(chunks(), status_code=status, media_type="audio/mp4", headers=out)
+
+
+def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
+    """Forward upstream audio as soon as bytes arrive. requests' iter_content(N) calls urllib3's read(N),
+    which blocks until a full N bytes accumulate; read1(N) yields the first TCP read right away so MP4
+    headers (~3 KB) reach the player immediately instead of waiting for a full chunk. read1 hands over the
+    wire's bytes as they are, so a compressed answer (`decode`) goes through iter_content, which decodes it."""
+    raw = getattr(up, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    if callable(read1) and not decode:
+        while chunk := read1(size):
+            yield chunk
+        return
+    yield from up.iter_content(size)
 
 
 def _fetch_cover(u: str):
@@ -1059,8 +1106,14 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             threading.Thread(target=lambda: _quiet(lambda: warm_covers(Deck("owner").feed())), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
-        async with mcp_app.router.lifespan_context(mcp_app):
-            yield
+        backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
+        stop = threading.Event()
+        backrooms.start_keepalive(stop)  # a phone's page can sleep while its song plays on
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
+        finally:
+            stop.set()
 
     get = ["GET"]
     routes = [
@@ -1102,6 +1155,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True) -> Auth
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),
         Route("/api/private/check", r_private_check, methods=get),
+        Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/permissions", r_permissions, methods=["GET", "PUT"]),
         Route("/api/check-stream", r_check_stream, methods=["POST"]),
@@ -1135,4 +1190,4 @@ def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning")
+    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning", timeout_keep_alive=65)

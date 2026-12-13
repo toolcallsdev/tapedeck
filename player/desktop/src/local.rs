@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, fs};
+use tapedeck_core::Repeat;
 use tapedeck_ui::{Session, SessionStore};
 
 pub const LABEL: &str = "com.tapedeck.app.server";
@@ -317,7 +318,7 @@ const TASK_CODE: &str = "import os, sys; sys.stdout = sys.stderr = open(sys.argv
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn task_xml(p: &Paths, runtime: &Path, user: &str) -> String {
     let pythonw = xml_escape(&runtime.join("pythonw.exe").to_string_lossy());
-    let args = xml_escape(&format!("-I -c \"{TASK_CODE}\" \"{}\" {}", p.log.to_string_lossy(), port(p)));
+    let args = xml_escape(&format!("-I -X utf8 -c \"{TASK_CODE}\" \"{}\" {}", p.log.to_string_lossy(), port(p)));
     let dir = xml_escape(&p.support.to_string_lossy());
     let user = xml_escape(user);
     format!(
@@ -567,7 +568,7 @@ fn has_quarantine(path: &Path) -> bool {
     n >= 0
 }
 
-fn quarantined_anywhere(path: &Path) -> bool {
+pub fn quarantined_anywhere(path: &Path) -> bool {
     if has_quarantine(path) {
         return true;
     }
@@ -583,8 +584,12 @@ pub fn python_exe(os: Os, runtime: &Path) -> PathBuf {
     }
 }
 
+/// Every Python the app starts runs in UTF-8 mode (`-X utf8`): on Windows Python otherwise reads and writes text in
+/// the ANSI code page, so the env file the app writes as UTF-8 gave the server a wrong library path under a home
+/// folder like `C:\Users\José Smith` (and made `token --init` fail for some names).
 fn python(runtime: &Path) -> Command {
     let mut c = Command::new(python_exe(Os::CURRENT, runtime));
+    c.args(["-X", "utf8"]);
     for v in AGENT_VARS {
         c.env_remove(v);
     }
@@ -1426,26 +1431,47 @@ mod host {
 
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
     /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
-    fn powershell(script: &str) -> Option<String> {
-        // UTF-8 out: redirected Windows PowerShell otherwise writes the OEM code page, and a name like "José"
-        // would never match.
-        let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}");
+    /// Every error stops the script, even one PowerShell would step past (a command or module that can't load, a
+    /// script blocked by Constrained Language Mode, AppLocker or WDAC): it exits 1 and this is `None`, as is a
+    /// PowerShell that can't start or doesn't finish in 20 s. Only a script that ran to the end gives its output.
+    pub(super) fn powershell(script: &str) -> Option<String> {
+        // UTF-8 out: redirected Windows PowerShell otherwise writes the OEM code page. Setting it is inside the
+        // `try`, since Constrained Language Mode refuses it.
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; try {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; {script} }} catch {{ exit 1 }}"
+        );
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         no_window(&mut c);
         let o = output_within(c, Duration::from_secs(20)).ok()?;
         if !o.status.success() {
-            eprintln!("powershell failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            eprintln!("powershell failed ({}): {}", o.status, String::from_utf8_lossy(&o.stderr).trim());
+            return None;
         }
         Some(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
-    /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered.
+    /// The state script, with `list` as the command that lists every task (a test passes one that doesn't exist).
+    /// It lists them all and picks ours from the root folder: asking for the root folder alone fails on a computer
+    /// whose root folder is empty.
+    pub(super) fn task_script(list: &str) -> String {
+        format!(
+            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{TASK}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\""
+        )
+    }
+
+    /// What Task Scheduler says about our task, or `None` when PowerShell gave no answer (it could not start, failed
+    /// at any point, or timed out). A task missing from a list that worked is `TaskState::Missing`.
+    fn ask_task() -> Option<TaskState> {
+        parse_task_state(&powershell(&task_script("Get-ScheduledTask"))?)
+    }
+
+    /// "Ready", "Running", "Disabled", "Queued", or `None` when the task is not registered or nobody could tell.
     fn state() -> Option<String> {
-        let out = powershell(&format!(
-            "$t = Get-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue; if ($t) {{ [string]$t.State }}"
-        ))?;
-        Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+        match ask_task()? {
+            TaskState::Is(s) => Some(s),
+            TaskState::Missing => None,
+        }
     }
 
     /// `DOMAIN\name`: the account the task runs as.
@@ -1507,37 +1533,185 @@ mod host {
         None
     }
 
-    /// Listeners on `port` (IPv4 and IPv6), each with its owner (`Win32_Process.GetOwner`, which answers for this
-    /// user's processes without admin rights) and program. While our task runs, only its `pythonw.exe` counts as
-    /// ours; otherwise (a server the owner started by hand) any of this user's processes does, as on macOS.
-    /// One PowerShell run (the task state on the first line), since this also runs when the app opens.
+    /// Listeners on `port` (IPv4 and IPv6), read from Windows' TCP table, each with whether it runs as this user and
+    /// its program (`win`). This runs before the window opens (the session check), so it starts no process: the
+    /// PowerShell + CIM query it replaced took seconds there. The task's state is asked only when a listener of this
+    /// user's is not our server's pythonw (`listener_mine`), and a state nobody could read counts as running, so
+    /// such a listener is not trusted with the owner token.
     pub fn listeners(port: u16) -> Vec<Listener> {
-        let script = format!(
-            "$t = Get-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue; \"state`t$(if ($t) {{ [string]$t.State }})\"; Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {{ $w = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; $o = if ($w) {{ Invoke-CimMethod -InputObject $w -MethodName GetOwner }}; \"$_`t$($o.Domain)\\$($o.User)`t$($w.ExecutablePath)\" }}"
-        );
-        let Some(out) = powershell(&script) else { return vec![] };
-        let running = out.lines().any(|l| matches!(l.trim_end_matches('\r'), "state\tRunning" | "state\tQueued"));
-        let ours = running.then(|| runtime_dir(&paths(&home())).join("pythonw.exe"));
-        parse_listeners(&out, &user(), ours.as_deref())
+        let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
+        let mut running = None;
+        win::listening_pids(port)
+            .into_iter()
+            .map(|pid| {
+                let (user, exe) = win::process(pid).unwrap_or_default();
+                let mine = listener_mine(user, &exe, &ours, || *running.get_or_insert_with(|| running_or_unknown(ask_task())));
+                Listener { pid: pid as i32, mine }
+            })
+            .collect()
     }
 }
 
-/// Lines of `pid<TAB>DOMAIN\user<TAB>program` from the Windows listener script. `mine` needs this user and, when
-/// `program` is given (our task runs), that exact program (compared without case, as Windows paths are).
+/// Windows: a listener is ours when it runs as this user and is our server's program (compared without case, as
+/// Windows paths are). Another program of this user's counts only while our task is not running (a server the owner
+/// started by hand, F4); `task_running` is asked only in that case, since it starts PowerShell.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_listeners(out: &str, me: &str, program: Option<&Path>) -> Vec<Listener> {
-    out.lines()
-        .filter_map(|l| {
-            let mut f = l.trim_end_matches('\r').splitn(3, '\t');
-            let pid: i32 = f.next()?.trim().parse().ok()?;
-            let owner = f.next().unwrap_or("").trim();
-            let exe = f.next().unwrap_or("").trim();
-            let same = |a: &str, b: &str| a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"));
-            let user_ok = !owner.is_empty() && owner != "\\" && same(owner, me);
-            let program_ok = program.is_none_or(|p| same(exe, &p.to_string_lossy()));
-            Some(Listener { pid, mine: user_ok && program_ok })
-        })
-        .collect()
+fn listener_mine(user: bool, exe: &Path, ours: &Path, task_running: impl FnOnce() -> bool) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    user && (norm(exe) == norm(ours) || !task_running())
+}
+
+/// Our Scheduled Task as PowerShell reported it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskState {
+    /// The task list was read and ours is not in it.
+    Missing,
+    /// "Ready", "Running", "Disabled", "Queued", …
+    Is(String),
+}
+
+/// The state script's `task<TAB><state>` line (an empty state: no such task). No such line is no answer (`None`):
+/// PowerShell failed before it printed one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_task_state(out: &str) -> Option<TaskState> {
+    let state = out.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("task\t"))?.trim();
+    Some(if state.is_empty() { TaskState::Missing } else { TaskState::Is(state.to_owned()) })
+}
+
+/// For the listener check: our task runs, or nobody could tell. Failing closed keeps the owner token from a
+/// listener that is not our server whenever Task Scheduler can't be asked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn running_or_unknown(state: Option<TaskState>) -> bool {
+    match state {
+        Some(TaskState::Missing) => false,
+        Some(TaskState::Is(s)) => matches!(s.as_str(), "Running" | "Queued"),
+        None => true,
+    }
+}
+
+/// PIDs listening on `port` from the IPv4 and IPv6 tables, as (port, pid) rows. Without the IPv4 table there is no
+/// answer at all: the app talks to the server over 127.0.0.1, and the IPv6 table alone can't say who holds that.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pids_on(port: u16, v4: Option<Vec<(u16, u32)>>, v6: Option<Vec<(u16, u32)>>) -> Vec<u32> {
+    let Some(v4) = v4 else { return Vec::new() };
+    let mut pids: Vec<u32> = v4.into_iter().chain(v6.unwrap_or_default()).filter(|&(p, _)| p == port).map(|(_, pid)| pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// A port as Windows' TCP tables store it: network byte order in the low 16 bits of a u32.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn table_port(dw: u32) -> u16 {
+    u16::from_be(dw as u16)
+}
+
+/// Windows facts the app asks at every start, read from Win32 directly: starting `powershell` (with CIM) for them
+/// took seconds before the window could open.
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    /// The listening-socket table for one address family: a u32 count, then the rows (u32-aligned).
+    fn table(af: u32) -> Option<Vec<u32>> {
+        let mut size = 0u32;
+        // SAFETY: a null table with size 0 only asks for the size needed.
+        unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        for _ in 0..4 {
+            let mut buf = vec![0u32; (size as usize).div_ceil(4) + 1];
+            let mut len = (buf.len() * 4) as u32;
+            // SAFETY: `buf` is `len` writable bytes, aligned for the table's u32 fields.
+            let r = unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut len, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            match r {
+                0 => return Some(buf),
+                ERROR_INSUFFICIENT_BUFFER => size = len, // a socket opened meanwhile
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The rows after the count, at most as many as fit in `buf`.
+    fn rows<T: Copy>(buf: &[u32]) -> Vec<T> {
+        let Some((&count, rest)) = buf.split_first() else { return Vec::new() };
+        let n = (count as usize).min(rest.len() * 4 / std::mem::size_of::<T>());
+        let first = rest.as_ptr().cast::<T>();
+        // SAFETY: `n` rows of `T` fit after the count; read_unaligned needs no alignment.
+        (0..n).map(|i| unsafe { first.add(i).read_unaligned() }).collect()
+    }
+
+    /// PIDs listening on TCP `port`, IPv4 and IPv6; none when the IPv4 table can't be read (`pids_on`).
+    pub fn listening_pids(port: u16) -> Vec<u32> {
+        let v4 = table(AF_INET).map(|t| {
+            rows::<MIB_TCPROW_OWNER_PID>(&t).iter().map(|r| (super::table_port(r.dwLocalPort), r.dwOwningPid)).collect()
+        });
+        let v6 = table(AF_INET6).map(|t| {
+            rows::<MIB_TCP6ROW_OWNER_PID>(&t).iter().map(|r| (super::table_port(r.dwLocalPort), r.dwOwningPid)).collect()
+        });
+        super::pids_on(port, v4, v6)
+    }
+
+    /// The user a process runs as: its token's TOKEN_USER (the SID inside it), in a u64-aligned buffer.
+    fn token_user(process: HANDLE) -> Option<Vec<u64>> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `process` is a live process handle (or the current-process pseudo handle); `token` is written.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        // SAFETY: a null buffer with length 0 only asks for the length needed.
+        unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len) };
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        // SAFETY: `buf` holds `buf.len() * 8` writable bytes, aligned for TOKEN_USER.
+        let ok = unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len) } != 0;
+        // SAFETY: `token` came from OpenProcessToken and is closed once.
+        unsafe { CloseHandle(token) };
+        ok.then_some(buf)
+    }
+
+    /// For `pid`: does it run as this user, and its program. `None` when Windows won't open it (another user's
+    /// process, or one that has ended).
+    pub fn process(pid: u32) -> Option<(bool, PathBuf)> {
+        // SAFETY: plain call; a null handle means no access.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut name = vec![0u16; 32_768];
+        let mut len = name.len() as u32;
+        // SAFETY: `name` holds `len` UTF-16 units; Windows writes at most that many and sets `len`.
+        let exe = (unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len) } != 0)
+            .then(|| PathBuf::from(OsString::from_wide(&name[..len as usize])));
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let mine = match (token_user(h), token_user(unsafe { GetCurrentProcess() })) {
+            (Some(theirs), Some(ours)) => {
+                let sid = |b: &[u64]| unsafe { (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+                // SAFETY: both buffers hold a TOKEN_USER whose SID points inside the same buffer, alive here.
+                unsafe { EqualSid(sid(&theirs), sid(&ours)) != 0 }
+            }
+            _ => false,
+        };
+        // SAFETY: `h` came from OpenProcess and is closed once.
+        unsafe { CloseHandle(h) };
+        Some((mine, exe?))
+    }
 }
 
 /// `is-active` output that counts as loaded.
@@ -1627,6 +1801,34 @@ pub fn token_target_ok(port: u16) -> bool {
     listener_is_ours(&host::listeners(port), host::job_pid())
 }
 
+/// The app's own managed server holds `port`: Local mode, the saved port, and every listener is the service's process.
+/// Stricter than `token_target_ok`, which also trusts any process of this user's while no managed job runs (an
+/// `ssh -L` tunnel, a server started by hand). Blocking, like `token_target_ok`.
+pub fn own_server(port: u16) -> bool {
+    let p = paths(&home());
+    read_mode(&p) == Some(Mode::Local) && port == self::port(&p) && managed_listener(port)
+}
+
+/// launchd and systemd name the job's PID: every listener must be that process, run by this user.
+#[cfg(not(windows))]
+fn managed_listener(port: u16) -> bool {
+    job_owns(&host::listeners(port), host::job_pid())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn job_owns(found: &[Listener], job: Option<i32>) -> bool {
+    job.is_some() && listener_is_ours(found, job)
+}
+
+/// Task Scheduler names no PID: every listener must be our runtime's pythonw, run by this user.
+#[cfg(windows)]
+fn managed_listener(port: u16) -> bool {
+    let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
+    let pids = win::listening_pids(port);
+    !pids.is_empty()
+        && pids.iter().all(|&pid| win::process(pid).is_some_and(|(user, exe)| listener_mine(user, &exe, &ours, || true)))
+}
+
 /// True when the server on `port` accepts this token (`/api/whoami` → 200). The token is sent only when the
 /// listener passes `token_target_ok`.
 pub fn token_works(port: u16, token: &str) -> bool {
@@ -1693,12 +1895,57 @@ pub fn port_state(port: u16) -> PortState {
     }
 }
 
+/// `to_trash`, retried for up to 5 s on Windows, where a server that was just stopped can still hold its runtime's
+/// files for a moment. Each refusal is printed (the uninstaller logs it).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn to_trash_patiently(path: &Path) -> Result<(), LocalError> {
+    let mut tries = if cfg!(windows) { 20 } else { 1 };
+    loop {
+        match to_trash(path) {
+            Err(e) if tries > 1 => {
+                eprintln!("couldn't move {} to the Recycle Bin yet: {e}", path.display());
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The running app's single-instance files (`deeplink.rs`), kept open in the support folder while it runs.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LIVE_FILES: [&str; 2] = ["player.lock", "player.ipc"];
+
+/// One of `LIVE_FILES`, compared without case as Windows names are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn live_file(name: &std::ffi::OsStr) -> bool {
+    LIVE_FILES.iter().any(|f| name.to_string_lossy().eq_ignore_ascii_case(f))
+}
+
+/// Windows: the support folder's contents go to the Recycle Bin one by one, all but `LIVE_FILES`, because Windows
+/// won't move a folder with a file open in it, and the app that removes its server from its menu holds
+/// `player.lock`. Those two are then deleted, and the folder too once it is empty (the app quits right after).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trash_support(support: &Path) -> Result<(), LocalError> {
+    let Ok(entries) = fs::read_dir(support) else { return Ok(()) };
+    for e in entries.flatten() {
+        if !live_file(&e.file_name()) {
+            to_trash_patiently(&e.path())?;
+        }
+    }
+    for f in LIVE_FILES {
+        let _ = fs::remove_file(support.join(f));
+    }
+    let _ = fs::remove_dir(support);
+    Ok(())
+}
+
 /// Moves the agent, its plist, the runtime and the logs to the Trash. With `delete_data`, also the env file
 /// and the server's data folder. The music folder is never touched.
 pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
     let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
     remove_service(p)?;
-    to_trash(&p.support)?;
+    if cfg!(windows) { trash_support(&p.support)? } else { to_trash(&p.support)? }
     if let Some(logs) = p.log.parent() {
         to_trash(logs)?;
     }
@@ -1905,6 +2152,12 @@ impl SessionStore for DesktopStore {
     fn save_volume(&self, v: f32) {
         self.inner.save_volume(v)
     }
+    fn repeat(&self) -> Repeat {
+        self.inner.repeat()
+    }
+    fn save_repeat(&self, r: Repeat) {
+        self.inner.save_repeat(r)
+    }
     fn output_device(&self) -> Option<String> {
         self.inner.output_device()
     }
@@ -1997,6 +2250,38 @@ mod tests {
         set_owner_login(&p, "ak", "secret1").unwrap();
         assert_eq!(owner_login(&p).unwrap().as_deref(), Some("ak"));
         assert!(home.join("data").is_dir(), "the env file's data folder was used");
+    }
+
+    /// Removing the server while the app runs: everything in the support folder goes except the app's open lock,
+    /// which Windows would not let the whole folder move with. (Tests never use the real Recycle Bin, so the
+    /// sharing violation itself is checked in CI by `installer-check.ps1`.)
+    #[test]
+    fn removing_the_server_leaves_the_running_apps_lock_alone() {
+        let d = tmp("support-lock");
+        fs::create_dir_all(d.join("runtime").join("b1-x86_64")).unwrap();
+        fs::write(d.join("port"), "4540\n").unwrap();
+        fs::write(d.join("player.ipc"), [0u8; 34]).unwrap();
+        let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(d.join("player.lock")).unwrap();
+        lock.try_lock().unwrap();
+        trash_support(&d).unwrap();
+        assert!(!d.join("runtime").exists() && !d.join("port").exists(), "the runtime and settings went");
+        drop(lock);
+        assert!(trash_support(&d.join("missing")).is_ok(), "no folder: nothing to do");
+        assert!(live_file("PLAYER.LOCK".as_ref()) && live_file("player.ipc".as_ref()));
+        assert!(!live_file("player.lock.old".as_ref()) && !live_file("port".as_ref()));
+    }
+
+    /// The real state script on Windows: when its list command can't run (a module that won't load looks the same
+    /// to PowerShell), the answer is "unknown", which the listener check treats as our task running. Before every
+    /// error stopped the script, it printed an empty state here, read as "no task", and trusted the listener.
+    #[cfg(windows)]
+    #[test]
+    fn windows_task_state_fails_closed_when_powershell_cannot_list_tasks() {
+        let broken = host::powershell(&host::task_script("Get-TapedeckNoSuchCommand")).and_then(|o| parse_task_state(&o));
+        assert_eq!(broken, None, "a failed list is no answer");
+        assert!(running_or_unknown(broken), "no answer counts as our task running");
+        let real = host::powershell(&host::task_script("Get-ScheduledTask")).and_then(|o| parse_task_state(&o));
+        assert!(real.is_some(), "the real list answers (Missing or a state)");
     }
 
     #[test]
@@ -2453,6 +2738,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_named_job_is_the_own_server() {
+        let mine = |pid| Listener { pid, mine: true };
+        // No managed job (an ssh tunnel or a hand-started server of this user's): not the own server.
+        assert!(!job_owns(&[mine(40)], None));
+        assert!(job_owns(&[mine(40)], Some(40)));
+        assert!(!job_owns(&[mine(40), mine(41)], Some(40)));
+        assert!(!job_owns(&[], Some(40)));
+    }
+
+    #[test]
     fn lsof_and_launchctl_output_parse() {
         let out = "p575\nu501\nf15\nf16\np579\nu0\nf12\n";
         assert_eq!(parse_lsof(out, 501), vec![Listener { pid: 575, mine: true }, Listener { pid: 579, mine: false }]);
@@ -2831,6 +3126,7 @@ mod tests {
         assert!(x.contains(&format!("<Command>{}</Command>", rt.join("pythonw.exe").display())));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && x.contains("<RestartOnFailure>"));
         assert!(x.contains("server.log&quot; 4540</Arguments>"), "{x}");
+        assert!(x.contains("<Arguments>-I -X utf8 -c "), "the server reads and writes text as UTF-8: {x}");
         assert!(x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
         assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
         let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");
@@ -2845,15 +3141,32 @@ mod tests {
         assert_eq!(parse_proc_net_tcp(tcp, 4540), vec![(1000, 52311)], "only LISTEN (0A) on 4540 (0x11BC)");
         assert_eq!(parse_proc_net_tcp(tcp, 4541), vec![(1001, 52400)]);
         assert_eq!(parse_proc_net_tcp("header only\n", 4540), vec![]);
-        let ps = "812\tPC\\jane\tC:\\Users\\jane\\AppData\\Local\\Tapedeck\\runtime\\b1-x86_64\\pythonw.exe\r\n90\tPC\\bob\tC:\\x\\evil.exe\r\n91\t\\\t\r\n";
         let ours = Path::new("C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64/pythonw.exe");
-        let found = parse_listeners(ps, "pc\\JANE", Some(ours));
-        let mine = |pid| found.iter().find(|l| l.pid == pid).map(|l| l.mine);
-        assert_eq!((mine(812), mine(90), mine(91)), (Some(true), Some(false), Some(false)), "another user or no owner is not ours");
-        let other_program = parse_listeners("77\tPC\\jane\tC:\\Python313\\python.exe\n", "PC\\jane", Some(ours));
-        assert_eq!(other_program, vec![Listener { pid: 77, mine: false }], "while our task runs, only its pythonw counts");
-        let by_hand = parse_listeners("77\tPC\\jane\tC:\\Python313\\python.exe\n", "PC\\jane", None);
-        assert_eq!(by_hand, vec![Listener { pid: 77, mine: true }], "no task: this user's own server counts (F4)");
+        let server = Path::new(r"C:\USERS\Jane\AppData\Local\Tapedeck\runtime\b1-x86_64\pythonw.exe");
+        let other = Path::new(r"C:\Python313\python.exe");
+        let never = || -> bool { panic!("the task's state is not needed for our own server") };
+        assert!(listener_mine(true, server, ours, never), "this user's process running our pythonw is ours");
+        assert!(!listener_mine(false, server, ours, || true), "another user's process is never ours");
+        assert!(!listener_mine(true, other, ours, || true), "while our task runs, only its pythonw counts");
+        assert!(listener_mine(true, other, ours, || false), "no task: this user's own server counts (F4)");
+        assert!(!listener_mine(false, other, ours, || false));
+        // Task Scheduler unreachable (PowerShell blocked, failed or timed out): another program of this user's on the
+        // port is not trusted, as if our task ran. A list without our task, or a stopped task, trusts it (F4).
+        let no_answer = parse_task_state("");
+        assert_eq!(no_answer, None);
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(no_answer.clone())), "no answer fails closed");
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("garbage\r\n"))));
+        assert_eq!(parse_task_state("task\t\r\n"), Some(TaskState::Missing));
+        assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\t\r\n"))));
+        assert_eq!(parse_task_state("task\tRunning\r\n"), Some(TaskState::Is("Running".into())));
+        assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tRunning"))));
+        assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tReady"))));
+        // The IPv4 table could not be read: no listener is reported, so nothing gets the token, even when the IPv6
+        // table shows a process on the port.
+        assert_eq!(pids_on(4540, None, Some(vec![(4540, 812)])), Vec::<u32>::new());
+        assert_eq!(pids_on(4540, Some(vec![(4540, 812), (4541, 9)]), Some(vec![(4540, 812), (4540, 77)])), vec![77, 812]);
+        // 4540 is 0x11BC; Windows keeps it in network byte order in the low 16 bits: bytes 11 BC 00 00.
+        assert_eq!(table_port(u32::from_le_bytes([0x11, 0xBC, 0, 0])), 4540);
         assert!(unit_running("activating\n") && unit_running("active") && !unit_running("inactive") && !unit_running("failed"));
     }
 
@@ -2912,25 +3225,75 @@ mod tests {
     /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, and that
     /// it stops and unregisters. `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture`
     /// with `CI=true`.
+    /// Runs `f`, printing how long it took as a `startup:` line (the workflow prints these as self-measured timings).
+    fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        let t0 = Instant::now();
+        let r = f();
+        eprintln!("startup: {what}: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        r
+    }
+
+    /// The first-run install the way setup does it, timed step by step: unpack and check, switch, tokens, service,
+    /// health. Returns the port.
+    fn install_service_for_real(res: &Path, p: &Paths) -> u16 {
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this installs a service for the real user: CI only");
+        assert!(read_mode(p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
+        let port = DEFAULT_PORT + 7;
+        save_port(p, port).unwrap();
+        // As setup's `prepare` does: the music folder, then the env file naming it.
+        fs::create_dir_all(home().join("Music/Tapedeck")).unwrap();
+        write_env(p, &home().join("Music/Tapedeck")).unwrap();
+        let staged = timed("first run: unpack and check the runtime", || {
+            stage_runtime(res, p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap()
+        });
+        timed("first run: switch to the new runtime", || activate_runtime(p, &staged).unwrap());
+        assert!(runtime_dir(p).join("RUNTIME.json").is_file(), "current points at the new build");
+        let files: Vec<PathBuf> = walk(&runtime_dir(p));
+        let ext = |e: &str| files.iter().filter(|f| f.extension().is_some_and(|x| x == e)).count();
+        eprintln!("startup: runtime has {} files ({} .py, {} .pyc)", files.len(), ext("py"), ext("pyc"));
+        let root_len = runtime_dir(p).to_string_lossy().chars().count();
+        let deepest = files.iter().map(|f| f.to_string_lossy().chars().count() - root_len).max().unwrap_or(0);
+        eprintln!("startup: deepest runtime file is {deepest} characters below {} ({root_len} characters)", runtime_dir(p).display());
+        timed("first run: make tokens", || init_tokens(p).unwrap());
+        let t0 = Instant::now();
+        timed("service: register and start", || bootstrap(p).unwrap());
+        wait_healthy(port, 120).unwrap_or_else(|e| panic!("{e}; log:\n{}", fs::read_to_string(&p.log).unwrap_or_default()));
+        eprintln!("service answered {:.1} s after bootstrap", t0.elapsed().as_secs_f32());
+        port
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) { out.extend(walk(&path)) } else { out.push(path) }
+        }
+        out
+    }
+
+    /// The checks every launch of the app runs against a running server, timed.
+    fn time_launch_checks(p: &Paths, port: u16) {
+        assert!(timed("launch: is the service running", is_loaded));
+        assert!(!timed("launch: is the service switched off", is_disabled));
+        assert!(timed("launch: is the listener ours (session check)", || token_target_ok(port)), "the listener is this user's service process");
+        timed("launch: health", || assert!(healthy(port)));
+        timed("launch: owner login (Python)", || owner_login(p).unwrap());
+        let py = |what: &str| timed(what, || {
+            let o = python(&runtime_dir(p)).args(["-I", "-c", "import tapedeck.server"]).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        });
+        py("python: import tapedeck.server");
+        py("python: import tapedeck.server again");
+    }
+
     #[test]
     #[ignore]
     fn real_service_round_trip() {
         let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
-        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this installs a service for the real user: CI only");
         let p = paths(&home());
-        assert!(read_mode(&p).is_none() && !p.service.exists(), "the CI machine already has a Tapedeck server");
-        let port = DEFAULT_PORT + 7;
-        save_port(&p, port).unwrap();
-        write_env(&p, &home().join("Music/Tapedeck")).unwrap();
-        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
-        activate_runtime(&p, &staged).unwrap();
-        assert!(runtime_dir(&p).join("RUNTIME.json").is_file(), "current points at the new build");
-        init_tokens(&p).unwrap();
-        let t0 = Instant::now();
-        bootstrap(&p).unwrap();
-        wait_healthy(port, 120).unwrap_or_else(|e| panic!("{e}; log:\n{}", fs::read_to_string(&p.log).unwrap_or_default()));
-        eprintln!("service answered {:.1} s after bootstrap", t0.elapsed().as_secs_f32());
+        let port = install_service_for_real(&res, &p);
         assert!(is_loaded() && !is_disabled());
+        time_launch_checks(&p, port);
         let token = owner_token(&fs::read_to_string(&p.env).unwrap()).unwrap();
         assert!(token_target_ok(port), "the listener is this user's service process");
         assert!(token_works(port, &token));
@@ -2959,5 +3322,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         }
         assert!(!healthy(port), "the server stopped with its service");
+    }
+
+    /// CI only: the install `real_service_round_trip` makes, left running as a finished setup leaves it (mode Local,
+    /// the account marked set up), so the workflow can time a warm launch of the installed app; the uninstaller's
+    /// `--remove-server` removes it. `TAPEDECK_SERVICE_TEST_RES` is the installed app's `resources` folder.
+    #[test]
+    #[ignore]
+    fn real_service_left_running() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
+        let p = paths(&home());
+        let port = install_service_for_real(&res, &p);
+        write_mode(&p, Mode::Local).unwrap();
+        fs::write(p.support.join(crate::setup::ACCOUNT_OK), "").unwrap();
+        time_launch_checks(&p, port);
+    }
+
+    /// CI only, with the real runtime: a home folder with a space and an accent (`C:\Users\José Smith` on Windows,
+    /// whose default code page is not UTF-8). The runtime unpacks and runs from it, and the library path the app
+    /// writes to the env file (UTF-8) reaches the server's Python unchanged.
+    #[test]
+    #[ignore]
+    fn real_runtime_under_a_unicode_home() {
+        let res = PathBuf::from(std::env::var("TAPEDECK_SERVICE_TEST_RES").expect("TAPEDECK_SERVICE_TEST_RES"));
+        let home = tmp("unicode-home").join("José Smith");
+        let p = paths_for(Os::CURRENT, &home);
+        let library = home.join("Music").join("Tapedeck");
+        write_env(&p, &library).unwrap();
+        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        activate_runtime(&p, &staged).unwrap();
+        let code = "import os, sys\nfrom pathlib import Path\nfrom tapedeck import config\nconfig.load_env_file(Path(sys.argv[1]))\nsys.stdout.buffer.write(os.environ['TAPEDECK_LIBRARY'].encode('utf-8'))";
+        // What the server read before the app started Python in UTF-8 mode (`-X utf8=0` turns it off again).
+        let mut old = Command::new(python_exe(Os::CURRENT, &runtime_dir(&p)));
+        let old = old.env_remove("TAPEDECK_LIBRARY").args(["-X", "utf8=0", "-I", "-c", code]).arg(&p.env).output().unwrap();
+        eprintln!(
+            "unicode home: without UTF-8 mode the server's Python read {:?} (exit {:?}); the app wrote {:?}",
+            String::from_utf8_lossy(&old.stdout),
+            old.status.code(),
+            library.to_string_lossy()
+        );
+        let out = python(&runtime_dir(&p)).env_remove("TAPEDECK_LIBRARY").args(["-I", "-c", code]).arg(&p.env).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), library.to_string_lossy(), "the server's Python read the library path");
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// The Win32 lookup behind the session check: this test's own listener (IPv4 and IPv6) is found, runs as this
+    /// user, and is this test's program.
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_who_listens_on_a_port() {
+        let me = std::process::id();
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(win::listening_pids(v4.local_addr().unwrap().port()).contains(&me), "IPv4 listener found");
+        if let Ok(v6) = TcpListener::bind("[::1]:0") {
+            assert!(win::listening_pids(v6.local_addr().unwrap().port()).contains(&me), "IPv6 listener found");
+        }
+        let (mine, exe) = win::process(me).expect("this process opens");
+        assert!(mine, "this process runs as this user");
+        assert_eq!(fs::canonicalize(exe).unwrap(), fs::canonicalize(std::env::current_exe().unwrap()).unwrap());
+        drop(v4);
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(!win::listening_pids(free).contains(&me), "a closed port has no listener of ours");
     }
 }

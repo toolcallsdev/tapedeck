@@ -49,7 +49,12 @@ impl App {
         });
         list = list.push(label("Next up", th::DAY_LABEL));
         if upcoming == 0 {
-            list = list.push(container(w::t("Nothing queued. Autoplay picks what comes next.", th::BODY_SM, th::TEXT_3)).center_y(th::ROW).padding([0.0, th::S8]));
+            let line = if self.queue.repeat() == tapedeck_core::Repeat::All {
+                "Nothing queued. Repeat all starts the queue again."
+            } else {
+                "Nothing queued. Autoplay picks what comes next."
+            };
+            list = list.push(container(w::t(line, th::BODY_SM, th::TEXT_3)).center_y(th::ROW).padding([0.0, th::S8]));
         }
         let manual_end = start + manual;
         let vis = |k: usize| k >= start + first && k < start + first + count;

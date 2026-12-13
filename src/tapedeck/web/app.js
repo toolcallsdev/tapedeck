@@ -210,6 +210,18 @@ function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+// Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
+// passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
+// Along) or nothing loaded shows nothing.
+function reportNow() {
+  const t = current();
+  const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
+  const now = t && t.video_id && audio.src && !handoff.following ? {
+    video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
+    position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
+  } : null;
+  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+}
 
 const handoff = createHandoff({
   audio, api,
@@ -265,6 +277,7 @@ function setList(tracks, i, from, autoplay) {
 // Autoplay: with two songs or fewer left, ask tapedeck what follows the last one (Up Next re-ranked by your taste).
 function topUp(thenPlay = false) {
   if (handoff.following) return;
+  if (REPEAT === "all") return;  // the queue loops on itself: nothing is added, and next() wraps to the first song
   const last = P.queue[P.queue.length - 1];
   // A request already in flight plays its first new track when it lands, so Next at the end never goes nowhere.
   if (P.fetching) { if (thenPlay) P.playWhenFetched = true; return; }
@@ -278,6 +291,13 @@ function topUp(thenPlay = false) {
       // A new list started (or the queue was emptied) while this was in flight: these picks belong to the old one.
       P.playWhenFetched = P.fetching = false;
       if (P.i >= 0 && P.queue.length - 1 - P.i <= 2) topUp();
+      return;
+    }
+    if (REPEAT === "all") {
+      // Repeat All was switched on while this was in flight: the queue loops now, so these picks are dropped.
+      const play = P.playWhenFetched;
+      P.playWhenFetched = P.fetching = false;
+      if (play && P.i + 1 >= P.queue.length) load(0);
       return;
     }
     const have = new Set(P.queue.map((x) => x.video_id));
@@ -339,8 +359,10 @@ function removeFromQueue(k) {
     audio.removeAttribute("src");
     audio.load();
     renderNow();
+    reportNow();  // already paused: no "pause" event will say that nothing plays now
     return;
   }
+  if (REPEAT === "all") return load(0, playing);  // looping: the first song follows the last
   load(k - 1, false);  // nothing after it: cue the last track, and let Autoplay continue if we were playing
   if (playing) topUp(true);
 }
@@ -361,7 +383,7 @@ function load(i, autoplay = true) {
       if (!PHONE()) toast(`Can't play: ${err.message}`, true);
       else toast(plainError(err), true);
     });
-  } else setPlayIcon(false);
+  } else { setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
   renderNow();
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
 }
@@ -417,8 +439,40 @@ function setPlayIcon(playing, loading = false) {
     b.classList.toggle("loading", loading);
   }
 }
-function next() { leaveCurrent(); if (P.i + 1 < P.queue.length) load(P.i + 1); else topUp(true); }
-function prev() { handoff.detach(); if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
+function next() {
+  leaveCurrent();
+  if (P.i + 1 < P.queue.length) load(P.i + 1);
+  else if (REPEAT === "all" && P.queue.length) load(0);  // after the last song, the first
+  else topUp(true);
+}
+function prev() {
+  handoff.detach();
+  if (audio.currentTime > 4) { audio.currentTime = 0; return; }
+  leaveCurrent();
+  load(P.i === 0 && REPEAT === "all" ? P.queue.length - 1 : Math.max(0, P.i - 1));  // looping: before the first is the last
+}
+// Repeat: off, all (after the last song comes the first, with no Autoplay) or one (the same song again). Next and
+// Previous still move. Saved on this device, like the volume.
+const REPEAT_KEY = "tapedeck.repeat";
+const REPEAT_MODES = ["off", "all", "one"];
+const REPEAT_LABEL = { off: "Repeat: off", all: "Repeat: all songs", one: "Repeat: this song" };
+let REPEAT = (() => { try { const v = localStorage.getItem(REPEAT_KEY); return REPEAT_MODES.includes(v) ? v : "off"; } catch (e) { return "off"; } })();
+function renderRepeat() {
+  for (const b of document.querySelectorAll("[data-repeat]")) {
+    b.classList.toggle("on", REPEAT !== "off");
+    b.title = REPEAT_LABEL[REPEAT];
+    b.setAttribute("aria-label", REPEAT_LABEL[REPEAT]);
+    b.replaceChildren(h("i", { class: `ph ph-${REPEAT === "one" ? "repeat-once" : "repeat"}` }));  // the regular set: the filled subset has no repeat glyphs
+  }
+}
+function cycleRepeat() {
+  REPEAT = REPEAT_MODES[(REPEAT_MODES.indexOf(REPEAT) + 1) % REPEAT_MODES.length];
+  try { localStorage.setItem(REPEAT_KEY, REPEAT); } catch (e) { /* private mode */ }
+  renderRepeat();
+  if (PHONE()) { pPeek(); pRenderQueue(); }  // their "what comes next" lines depend on the mode
+}
+document.querySelectorAll("[data-repeat]").forEach((b) => b.addEventListener("click", cycleRepeat));
+renderRepeat();
 function markPlaying() {
   const vid = current() && current().video_id;
   document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
@@ -449,8 +503,9 @@ audio.addEventListener("playing", () => {
   setPlayIcon(true, false);
   syncPosition();
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
+  reportNow();
 });
-audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); });
+audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); reportNow(); });
 audio.addEventListener("timeupdate", () => {
   const d = audio.duration || 0, c = audio.currentTime || 0;
   const isPhone = PHONE();
@@ -474,6 +529,12 @@ audio.addEventListener("ended", () => {
   if (SLEEP.endOfSong) { handoff.detach(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
+  if (REPEAT === "one") {  // the same song again, counted as a new listen
+    P.sentPlay = P.sentFinish = false;
+    audio.currentTime = 0;
+    audio.play().catch(() => {});
+    return;
+  }
   next();
 });
 // A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).
@@ -537,6 +598,7 @@ function syncPosition() {
 audio.addEventListener("durationchange", syncPosition);
 audio.addEventListener("ratechange", syncPosition);
 audio.addEventListener("seeked", syncPosition);
+audio.addEventListener("seeked", reportNow);
 // iOS 16.4+: mark our audio as media playback, so it is treated like a music app's when the screen locks.
 if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch (e) { /* unsupported */ } }
 if ("mediaSession" in navigator) {
@@ -1696,7 +1758,7 @@ function pPeek() {
   } else if (pTab === "lyrics" && d === null) body.replaceChildren(h("p", { text: "Loading lyrics…" }));
   else {
     const nextUp = P.queue.slice(P.i + 1, P.i + 3);
-    body.replaceChildren(...(nextUp.length ? nextUp.map((t) => pRow(t, { end: null, onclick: () => pOpenSheet("queue") })) : [h("p", { text: "Autoplay picks what comes next." })]));
+    body.replaceChildren(...(nextUp.length ? nextUp.map((t) => pRow(t, { end: null, onclick: () => pOpenSheet("queue") })) : [h("p", { text: REPEAT === "all" ? "Repeat all starts this queue again." : "Autoplay picks what comes next." })]));
   }
   document.querySelectorAll('#peek [data-sheet]').forEach((b) => b.classList.toggle("on", b.dataset.sheet === pTab));
 }
@@ -1716,7 +1778,7 @@ function pRenderQueue() {
       h("span", { class: "p-ib sp" }, ficon("speaker-high"))),
     h("div", { class: "p-qcap" }, P.from ? `Next from ${P.from}` : "Up next", h("span", { text: `${rest.length} song${rest.length === 1 ? "" : "s"}` })),
     list,
-    h("div", { class: "p-qcap", text: "Then Autoplay keeps going with songs like these" }));
+    h("div", { class: "p-qcap", text: REPEAT === "all" ? "Then back to the first song" : "Then Autoplay keeps going with songs like these" }));
 }
 function pQueueRow(t, k, list, base) {
   const grip = h("button", { class: "p-ib grip", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));

@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tapedeck: your music, ad-free, on your own computer</title>
-<meta name="description" content="Search any song, play it ad-free and keep it in your own music library. A free, open-source music app for Mac, with Windows, Linux and Chromebook in preview.">
+<title>tapedeck: ad-free music app and self-hosted YouTube Music server</title>
+<meta name="description" content="Search any song, play it ad-free and keep it in your own library. A free, open-source music app for Mac, Windows and Linux, and a self-hosted server for Docker that saves songs into Navidrome.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/">
 <meta property="og:title" content="tapedeck: your music, ad-free">
 <meta property="og:description" content="Search any song, play it ad-free and keep it in your own music library. Free and open source for Mac, Windows, Linux and Chromebook.">
 <meta property="og:type" content="website">
@@ -20,8 +21,29 @@
 <meta name="twitter:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
 <link rel="icon" href="/assets/icon.png">
 <link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@500&f[]=general-sans@400,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css" media="print" onload="this.media='all'">
+<noscript>
 <link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@500&f[]=general-sans@400,500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
+</noscript>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "tapedeck",
+  "url": "https://gettapedeck.pages.dev/",
+  "description": "Search any song, play it ad-free and keep it in your own library. Desktop apps for Mac, Windows and Linux, and a self-hosted server for Docker that saves songs into Navidrome.",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "macOS, Windows, Linux",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "image": "https://gettapedeck.pages.dev/assets/og.jpg",
+  "downloadUrl": "https://gettapedeck.pages.dev/download",
+  "codeRepository": "https://github.com/toolcallsdev/tapedeck"
+}
+</script>
 <style>
   :root {
     --ink: #0f1a2b;
@@ -272,6 +294,7 @@
         <a class="cta" id="cta" href="/download"><i class="ph ph-apple-logo" aria-hidden="true"></i><span>Download for Mac</span></a>
         <p class="compat" id="compat">Free and open source. macOS 13 or newer, Apple silicon and Intel.</p>
         <p class="compat"><a href="#download" id="others">Also for Windows, Linux and Chromebook, in preview.</a></p>
+        <p class="compat">Self-hosting? <a href="https://github.com/toolcallsdev/tapedeck#docker">Run the server with Docker</a>, with downloads into Navidrome.</p>
       </section>
 
       <figure class="shot">
@@ -354,8 +377,8 @@
           </div>
           <div data-os="windows">
             <span class="os"><i class="ph ph-windows-logo" aria-hidden="true"></i>Windows<span class="tag">Preview</span></span>
-            <p>64-bit Windows. Extract the zip and open tapedeck-player.exe.</p>
-            <a class="get" href="/download/windows"><i class="ph ph-download-simple" aria-hidden="true"></i>Download .zip</a>
+            <p>64-bit Windows 10 or 11. Installs for your account, with no admin password.</p>
+            <a class="get" href="/download/windows"><i class="ph ph-download-simple" aria-hidden="true"></i>Download installer</a>
           </div>
           <div data-os="linux">
             <span class="os"><i class="ph ph-linux-logo" aria-hidden="true"></i>Linux<span class="tag">Preview</span></span>
@@ -373,7 +396,7 @@
 
       <section class="help" id="first">
         <h2>Opening it the first time</h2>
-        <p>tapedeck isn't signed by Apple or Microsoft, so the first launch shows a warning. That's expected. You allow it once.</p>
+        <p>tapedeck isn't signed by Apple or Microsoft, so the first launch shows a warning. That's expected. You allow it once for each download.</p>
 
         <details data-os="mac" open>
           <summary><i class="ph ph-apple-logo" aria-hidden="true"></i>Mac<i class="ph ph-caret-down caret" aria-hidden="true"></i></summary>
@@ -392,10 +415,12 @@
           <summary><i class="ph ph-windows-logo" aria-hidden="true"></i>Windows<i class="ph ph-caret-down caret" aria-hidden="true"></i></summary>
           <div class="panel">
             <ol class="steps">
-              <li>Right-click the downloaded zip, choose <kbd>Extract All</kbd>, and pick a folder such as Documents.</li>
-              <li>Open <kbd>tapedeck-player.exe</kbd> in the Tapedeck folder.</li>
-              <li>Windows shows "Windows protected your PC". Click <kbd>More info</kbd>, then <kbd>Run anyway</kbd>.</li>
+              <li>Open <kbd>Tapedeck-Setup-windows-x86_64.exe</kbd> from your Downloads folder.</li>
+              <li>Windows shows "Windows protected your PC", because Tapedeck isn't signed with a code-signing certificate. Click <kbd>More info</kbd>, then <kbd>Run anyway</kbd>. Windows asks again each time you download a new copy.</li>
+              <li>Click <kbd>Install</kbd>, then <kbd>Finish</kbd>. Tapedeck installs for your account only and opens. Next time, open it from the Start menu.</li>
             </ol>
+            <p>To remove it, use <kbd>Settings</kbd> &gt; <kbd>Apps</kbd>. Your music stays. Rather not use an installer? <a href="/download/windows-zip">Get the zip</a>, extract it, and open tapedeck-player.exe.</p>
+            <p>On Windows 11 with Smart App Control turned on, Windows blocks apps that aren't signed and offers no Run anyway, so Tapedeck can't run there yet.</p>
           </div>
         </details>
 

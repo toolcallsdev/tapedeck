@@ -193,22 +193,36 @@ mod apple {
     }
 }
 
+/// The `tapedeck://` handler under HKEY_CURRENT_USER as (subkey, value name, data); an empty name is the key's
+/// default value. `packaging/windows/Tapedeck.iss` writes the same values, so its uninstaller removes them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn handler_values(command: &str) -> [(&'static str, &'static str, String); 3] {
+    [
+        (r"Software\Classes\tapedeck", "", "URL:Tapedeck".into()),
+        (r"Software\Classes\tapedeck", "URL Protocol", String::new()),
+        (r"Software\Classes\tapedeck\shell\open\command", "", command.into()),
+    ]
+}
+
+/// Written with the registry API at every start: three `reg.exe` runs here held the window back.
 #[cfg(windows)]
 fn register() -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
-    let root = r"HKCU\Software\Classes\tapedeck";
-    let command = format!(r"{root}\shell\open\command");
-    let run = |args: &[&str]| -> io::Result<()> {
-        if std::process::Command::new("reg.exe").args(args).creation_flags(0x08000000).status()?.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("URL registration failed"))
-        }
-    };
-    run(&["add", root, "/ve", "/d", "URL:Tapedeck", "/f"])?;
-    run(&["add", root, "/v", "URL Protocol", "/d", "", "/f"])?;
-    run(&["add", &command, "/ve", "/d", &format!("\"{}\" --url \"%1\"", exe.display()), "/f"])
+    for (key, name, value) in handler_values(&format!("\"{}\" --url \"%1\"", exe.display())) {
+        set_user_value(key, name, &value)?;
+    }
+    Ok(())
+}
+
+/// One REG_SZ value under HKEY_CURRENT_USER, creating the key when missing.
+#[cfg(windows)]
+fn set_user_value(subkey: &str, name: &str, value: &str) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name, data) = (wide(subkey), wide(name), wide(value));
+    // SAFETY: three NUL-terminated UTF-16 strings that outlive the call; the length counts `data`'s bytes.
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
+    if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
 #[cfg(target_os = "linux")]
@@ -251,5 +265,60 @@ mod tests {
         assert!(primary(&dir, "", tx.clone()).unwrap());
         assert!(!primary(&dir, "tapedeck://play/dQw4w9WgXcQ?t=42", tx).unwrap());
         assert!(matches!(iced::futures::executor::block_on(rx.next()), Some(Some(DeepLink::Play { seconds: 42, .. }))));
+    }
+
+    /// CI only (it writes this user's tapedeck:// handler): what registering the handler costs each start.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn url_registration_timing() {
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "this changes the real user's link handler: CI only");
+        for run in ["first", "again"] {
+            let t0 = std::time::Instant::now();
+            register().unwrap();
+            eprintln!("startup: tapedeck:// registration ({run}): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let want = format!("\"{}\" --url \"%1\"", std::env::current_exe().unwrap().display());
+        assert_eq!(read_user_value(r"Software\Classes\tapedeck\shell\open\command", "").as_deref(), Some(want.as_str()));
+        assert_eq!(read_user_value(r"Software\Classes\tapedeck", "URL Protocol").as_deref(), Some(""));
+    }
+
+    #[cfg(windows)]
+    fn read_user_value(subkey: &str, name: &str) -> Option<String> {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (wide(subkey), wide(name));
+        let mut buf = vec![0u16; 4096];
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: NUL-terminated names; `buf` holds `len` bytes and Windows writes at most that many.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
+    }
+
+    /// A value written with the registry API reads back unchanged, accents and quotes included (under a throwaway key).
+    #[cfg(windows)]
+    #[test]
+    fn registry_values_are_written_as_given() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        let key = format!(r"Software\TapedeckTest-{}", std::process::id());
+        let value = r#""C:\Users\José Smith\AppData\Local\Programs\Tapedeck\tapedeck-player.exe" --url "%1""#;
+        set_user_value(&format!(r"{key}\shell\open\command"), "", value).unwrap();
+        set_user_value(&key, "URL Protocol", "").unwrap();
+        let got = (read_user_value(&format!(r"{key}\shell\open\command"), ""), read_user_value(&key, "URL Protocol"));
+        let wide: Vec<u16> = key.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated key name under HKEY_CURRENT_USER that this test made.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
+        assert_eq!(got, (Some(value.to_owned()), Some(String::new())));
+    }
+
+    /// The installer writes the handler the app writes (so the uninstaller removes it).
+    #[test]
+    fn the_installer_registers_the_same_link_handler() {
+        let iss = include_str!("../../packaging/windows/Tapedeck.iss").replace("\r\n", "\n");
+        for (key, name, value) in handler_values("CMD") {
+            let data = if value == "CMD" { r#""""{app}\tapedeck-player.exe"" --url ""%1""""#.to_owned() } else { format!("\"{value}\"") };
+            let line = format!(r#"Subkey: "{key}"; ValueType: string; ValueName: "{name}"; ValueData: {data}"#);
+            assert!(iss.contains(&line), "Tapedeck.iss lacks: {line}");
+        }
     }
 }

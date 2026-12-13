@@ -237,20 +237,20 @@ struct NowPlayingPage: View {
     private func queue(_ now: Now) -> some View {
         let q = player.editableQueue
         return VStack(alignment: .leading, spacing: Th.s12) {
-            if let q {
-                HStack(spacing: Th.s8) {
+            HStack(alignment: .center, spacing: Th.s8) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Up next").style(Th.npSection)
+                    if !now.upcoming.isEmpty {
+                        Text(now.upcoming.count == 1 ? "1 song" : "\(now.upcoming.count) songs").style(Th.secondary, Th.text2)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let q {
                     QueueChip(icon: .shuffle, label: "Shuffle", on: false) { q.shuffleUpcoming() }
                         .disabled(now.upcoming.count < 2)
                         .accessibilityIdentifier("queue-shuffle")
                     QueueChip(icon: .infinity, label: "Autoplay", on: q.autoplay) { q.setAutoplay(!q.autoplay) }
                         .accessibilityIdentifier("queue-autoplay")
-                }
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text("Up next").style(Th.npSection)
-                Spacer(minLength: 0)
-                if !now.upcoming.isEmpty {
-                    Text(now.upcoming.count == 1 ? "1 song" : "\(now.upcoming.count) songs").style(Th.secondary, Th.text2)
                 }
             }
             if now.upcoming.isEmpty {
@@ -382,7 +382,7 @@ struct NowPlayingPage: View {
             }
         } label: {
             // Accent while a timer runs, as the Mac tints its speaker button.
-            Glyph(icon: .timer, size: Th.npBarIcon, color: model.sleep == nil ? Th.npBarInk : Th.accent)
+            Glyph(icon: .moon, size: Th.npBarIcon, color: model.sleep == nil ? Th.npBarInk : Th.accent)
                 .frame(width: Th.minTap, height: Th.minTap)
                 .contentShape(Rectangle())
         }
@@ -400,9 +400,9 @@ private struct QueueRow: View {
         HStack(spacing: Th.s12) {
             Cover(url: track.cover, px: 144, size: Th.npQueueCover, radius: Th.s8)
             VStack(alignment: .leading, spacing: 1) {
-                Text(track.title).style(Th.title).lineLimit(1)
+                Text(track.title).style(Th.npSub390).lineLimit(1)
                 if !track.artistLine.isEmpty {
-                    Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+                    Text(track.artistLine).style(Th.bodySm, Th.text2).lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -428,7 +428,9 @@ private struct QueueChip: View {
                 Glyph(icon: icon, size: Th.icon, color: on ? Th.accent : Th.text)
                 Text(label).style(Th.buttonSm, on ? Th.accent : Th.text)
             }
-            .frame(maxWidth: .infinity, minHeight: Th.minTap - Th.s4)
+            .padding(.horizontal, Th.s12)
+            .frame(height: Th.npPillH)
+            .frame(minHeight: Th.minTap)
             .background { Capsule().fill(on ? Th.accent.opacity(0.18) : Color.white.opacity(0.12)) }
             .overlay { if on { Capsule().strokeBorder(Th.accent, lineWidth: Th.lineW) } }
             .glass(Capsule(), interactive: true)
@@ -549,12 +551,18 @@ private struct SeekBar: View {
         let length = max(duration, 1)
         let shown = min(max(drag ?? position, 0), length)
         GeometryReader { geo in
-            Capsule().fill(Th.rail)
+            Capsule().fill(Th.npRail)
                 .overlay(alignment: .leading) {
                     Rectangle().fill(Th.text).frame(width: geo.size.width * CGFloat(shown / length))
                 }
                 .clipShape(Capsule())
                 .frame(height: Th.npSeekH)
+                .overlay(alignment: .leading) {
+                    if drag != nil {
+                        Circle().fill(Th.text).frame(width: Th.npSeekThumb, height: Th.npSeekThumb)
+                            .offset(x: geo.size.width * CGFloat(shown / length) - Th.npSeekThumb / 2)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(

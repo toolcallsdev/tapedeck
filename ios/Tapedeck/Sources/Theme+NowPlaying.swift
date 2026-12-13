@@ -59,9 +59,15 @@ extension Th {
     /// The bottom row's icons at rest: bright enough not to read as switched off.
     static let npBarInk = text.opacity(0.72)
     /// The seek rail, thicker than the Library's.
-    static let npSeekH: CGFloat = 6
+    static let npSeekH: CGFloat = 4
+    /// The seek rail's unplayed part, brighter than the Library's rail so it reads on a dark tint.
+    static let npRail = text.opacity(0.28)
+    /// The dot that shows where the finger is while the rail is dragged.
+    static let npSeekThumb: CGFloat = 12
+    /// Shuffle and Autoplay, small, in the Up next heading's row.
+    static let npPillH: CGFloat = 32
     /// The skip buttons, in Phosphor's fill weight beside the solid play button.
-    static let npSkip: CGFloat = 32
+    static let npSkip: CGFloat = 38
     static let npTime = TypeStyle(size: 13, line: 16, cut: .medium)
     /// The title in the header row while Lyrics or Up next is open.
     static let npHeaderTitle = TypeStyle(size: 17, line: 22, cut: .semibold)

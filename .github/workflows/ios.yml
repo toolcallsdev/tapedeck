@@ -34,9 +34,12 @@ jobs:
       # also carry the regenerated project, so a builder needs only Xcode.
       - name: Generate the Xcode project from project.yml
         working-directory: ios
+        # One fixed XcodeGen: a newer one writes a different project, and the check below would fail on that alone.
         run: |
-          brew install xcodegen
-          xcodegen
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen"
       - name: The committed Xcode project matches project.yml
         if: github.event_name == 'pull_request'
         working-directory: ios

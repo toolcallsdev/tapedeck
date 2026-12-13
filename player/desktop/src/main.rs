@@ -853,7 +853,7 @@ fn view(d: &Desktop) -> Element<'_, Msg> {
     // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
     let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
     match card.filter(|_| !d.setup.busy()) {
-        Some(card) => iced::widget::stack![frame, card].into(),
+        Some(card) => iced::widget::stack![dialog::without_overlays(frame), card].into(),
         None => frame,
     }
 }

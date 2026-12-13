@@ -91,11 +91,28 @@ where
     Theme: 'a,
     Renderer: iced::advanced::Renderer + 'a,
 {
-    iced::Element::new(KeyTrap { content: content.into() })
+    iced::Element::new(KeyTrap { content: content.into(), trap: true, overlays: true })
 }
 
+/// The player while a card is over it: its overlays (the first-run tour's bubble, an open popup menu) aren't drawn,
+/// since iced draws overlays above every layer, the card included. They come back as they were once the card closes.
+pub fn without_overlays<'a, M, Theme, Renderer>(
+    content: impl Into<iced::Element<'a, M, Theme, Renderer>>,
+) -> iced::Element<'a, M, Theme, Renderer>
+where
+    M: 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    iced::Element::new(KeyTrap { content: content.into(), trap: false, overlays: false })
+}
+
+/// A pass-through wrapper: `trap` keeps keys from the layers underneath (`key_trap`), `overlays: false` hides the
+/// content's overlays (`without_overlays`).
 struct KeyTrap<'a, M, Theme, Renderer> {
     content: iced::Element<'a, M, Theme, Renderer>,
+    trap: bool,
+    overlays: bool,
 }
 
 /// The events `KeyTrap` keeps from the layers underneath.
@@ -191,7 +208,7 @@ where
         viewport: &iced::Rectangle,
     ) {
         self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
-        if trapped(event) {
+        if self.trap && trapped(event) {
             shell.capture_event();
         }
     }
@@ -215,6 +232,9 @@ where
         viewport: &iced::Rectangle,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
+        if !self.overlays {
+            return None;
+        }
         self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
     }
 }

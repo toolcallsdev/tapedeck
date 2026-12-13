@@ -171,7 +171,11 @@ with open(out, "w") as f:
     f.write("\n")
 ' "$VERSION" "$BUILD" "$URL" "$SHA256" "$SIZE" "$NOTES" "$NOTES_FILE" "$SIG" "$OUT" ${EXTRA_ENTRIES[@]+"${EXTRA_ENTRIES[@]}"}
 # The app reads at most 64 KiB of latest.json (MAX_MANIFEST in update.rs): a longer file would break every update.
-[ "$(stat -f %z "$OUT")" -le 65536 ] || die "$OUT is over 64 KiB (the app reads at most that); shorten the release notes"
+# Deleted before stopping, so an oversized file can't be uploaded by mistake.
+if [ "$(stat -f %z "$OUT")" -gt 65536 ]; then
+  rm -f "$OUT"
+  die "latest.json came out over 64 KiB (the app reads at most that), so it was deleted; shorten the release notes"
+fi
 echo "signed $NAME (version $VERSION, build $BUILD, $SIZE bytes)"
 echo "wrote $OUT"
 echo "upload to release v$VERSION: $NAME ${UPLOADS[*]+${UPLOADS[*]} }and latest.json"

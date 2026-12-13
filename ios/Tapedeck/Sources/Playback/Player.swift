@@ -18,6 +18,8 @@ final class Player {
     /// Seconds into the current song.
     private(set) var time: Double = 0
     private(set) var hasNext = false
+    /// Moves on whenever the songs after the current one change, so a page listing them draws again.
+    private(set) var queueRevision = 0
     private(set) var hasPrevious = false
     /// A short line about a song that was skipped or couldn't play; it clears itself.
     private(set) var notice: String?
@@ -94,12 +96,14 @@ final class Player {
 
     /// The queue moved on by itself (an Autoplay answer at the end of the queue).
     private func queueMoved(play: Bool) {
+        queueRevision += 1
         loadCurrent()
         if play { resume() } else if isPlaying { pause() }
     }
 
     /// Autoplay added songs behind the current one: hand the new next song to the engine.
     private func upcomingChanged() {
+        queueRevision += 1
         hasNext = queue.next != nil
         prepareNext()
         updateNowPlaying()

@@ -1,10 +1,10 @@
 import SwiftUI
 import TapeDeckKit
 
-/// The full-screen player the capsule opens: the Mac app's 390 px player (`now_playing_390` in
-/// `player/ui/src/view/narrow.rs`). One column: header, cover, title with the heart, seek rail and times, transport,
-/// then a bottom panel that switches between the lyric lines and Up next. The window gradient is tinted from the
-/// cover, as on the Mac. The header's "more" button holds the sleep timer (the Mac keeps it in the speaker menu).
+/// The full-screen player the mini player opens, laid out as Apple Music's: a grab handle (drag the top down to close),
+/// the big cover, title and artist with a heart and "more", the seek rail, the transport, and a bottom row of Lyrics,
+/// the sleep timer and Up next. Lyrics or Up next shrink the cover into a header row and fill the middle; the controls
+/// stay where they are. The window is tinted from the cover, as on the Mac.
 struct NowPlayingPage: View {
     typealias Now = NowPlayingModel.Now
 
@@ -15,86 +15,79 @@ struct NowPlayingPage: View {
     @State private var model = NowPlayingModel.shared
     /// Where the seek rail is dragged to, until the finger lifts (the Mac's `seek_drag`).
     @State private var seekDrag: Double?
+    /// How far the top of the page is pulled down; past `closeAt` it closes.
+    @State private var pull: CGFloat = 0
+    @Namespace private var art
+
+    private static let closeAt: CGFloat = 120
 
     var body: some View {
         let now = model.now(session: session, player: player)
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                header(now)
-                cover(now).padding(.top, Th.npCoverTop390)
-                    .id(now.track?.videoId)
-                    .transition(.opacity)
-                meta(now).padding(.top, Th.npMetaTop390)
-                SeekBar(position: now.time, duration: now.duration, drag: $seekDrag) { player.seek(to: $0) }
-                    .allowsHitTesting(now.track != nil)
-                    .padding(.top, Th.npSeekTop390)
-                times(now).padding(.top, Th.s4)
-                transport(now).padding(.top, Th.s8)
-            }
-            .padding(.horizontal, Th.npInset390)
-            .animation(reduceMotion ? nil : .easeOut(duration: Th.motionTrackIn), value: now.track?.videoId)
-            // The panel takes what the column leaves, and never less than its least height: the cover gives way first.
-            panel(now)
-                .padding(.top, Th.npPanelTop390)
-                .padding(.horizontal, Th.npInset390 - Th.npPanelOut390)
-                .layoutPriority(-1)
-        }
-        .background { Th.window(model.tint.a, model.tint.b).ignoresSafeArea() }
-        .task(id: now.track?.videoId) { model.show(now.track, session: session, player: player) }
-    }
-
-    // MARK: Header
-
-    private func header(_ now: Now) -> some View {
-        HStack(spacing: 0) {
-            Button { dismiss() } label: {
-                Glyph(icon: .caretDown, size: Th.iconCapsule390, color: Th.text2)
-            }
-            .buttonStyle(IconButton(box: Th.touchNp))
-            .accessibilityLabel("Close")
-            .accessibilityIdentifier("now-playing-close")
-            Text("Now playing").style(Th.label, Th.text2).lineLimit(1).frame(maxWidth: .infinity)
-            sleepMenu(now)
-        }
-        .frame(height: Th.npHeader390)
-        // The chevron's and the dots' ink start at the cover's side edges, 24 pt from the screen's.
-        .padding(.horizontal, -Self.headerReach)
-    }
-
-    /// How far a header button's 44 pt box reaches past its glyph's ink: half of what the box has over the glyph,
-    /// and the 3/16 of the glyph Phosphor leaves empty beside the caret and the three dots.
-    private static let headerReach = (Th.touchNp - Th.iconCapsule390) / 2 + Th.iconCapsule390 * 3 / 16
-    /// The same for the heart, whose ink leaves 1/16 of the glyph empty.
-    private static let heartReach = (Th.touchNp - Th.iconNp390) / 2 + Th.iconNp390 / 16
-
-    /// The Mac's sleep timer rows: four lengths and "the end of this song", or the running timer and its off switch.
-    private func sleepMenu(_ now: Now) -> some View {
-        Menu {
-            if let timer = model.sleep {
-                Section(timer.label(now: Date())) {
-                    Button("Turn off sleep timer") { model.setSleep(nil) }
+                grabber
+                if model.tab == .cover {
+                    bigCover(now).padding(.top, Th.s24)
+                } else {
+                    miniHeader(now).padding(.top, Th.s8)
                 }
+            }
+            .contentShape(Rectangle())
+            .gesture(closeDrag)
+            if model.tab == .cover {
+                // The title sits a fixed step under the cover; what the screen has left goes above the controls.
+                meta(now).padding(.top, Th.s24)
+                Spacer(minLength: Th.s16)
             } else {
-                ForEach([15, 30, 45, 60], id: \.self) { minutes in
-                    Button("Sleep in \(minutes) min") { model.setSleep(.minutes(minutes)) }
-                }
-                Button("Sleep at the end of this song") { model.setSleep(.endOfSong) }
+                middle(now)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, Th.s16)
             }
-        } label: {
-            // Accent while a timer runs, as the Mac tints its speaker button.
-            Glyph(icon: .more, size: Th.iconCapsule390, color: model.sleep == nil ? Th.text2 : Th.accent)
-                .frame(width: Th.touchNp, height: Th.touchNp)
+            SeekBar(position: now.time, duration: now.duration, drag: $seekDrag) { player.seek(to: $0) }
+                .allowsHitTesting(now.track != nil)
+                .padding(.top, Th.s12)
+            times(now).padding(.top, Th.s4)
+            transport(now).padding(.top, Th.s12)
+            bottomRow(now).padding(.top, Th.s16).padding(.bottom, Th.s8)
+        }
+        .padding(.horizontal, Th.npInset390)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: model.tab)
+        .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.7), value: now.isPlaying)
+        .background { Th.window(model.tint.a, model.tint.b).ignoresSafeArea() }
+        .offset(y: pull)
+        .task(id: now.track?.videoId) { model.show(now.track, session: session, player: player) }
+        .playlistActions()
+        .accessibilityAction(.escape) { dismiss() }
+    }
+
+    // MARK: Top
+
+    private var grabber: some View {
+        Button { dismiss() } label: {
+            Capsule().fill(Th.text3).frame(width: Th.npGrabberW, height: Th.npGrabberH)
+                .frame(maxWidth: .infinity, minHeight: Th.minTap)
                 .contentShape(Rectangle())
         }
-        .disabled(now.track == nil && model.sleep == nil)
-        .accessibilityLabel("Sleep timer")
-        .accessibilityIdentifier("now-playing-sleep")
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close")
+        .accessibilityIdentifier("now-playing-close")
     }
 
-    // MARK: Cover and title
+    /// Drag the top of the page (handle and cover) down to close it, as a sheet closes.
+    private var closeDrag: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { pull = max(0, $0.translation.height) }
+            .onEnded { value in
+                if value.translation.height > Self.closeAt || value.predictedEndTranslation.height > Self.closeAt * 2.5 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { pull = 0 }
+                }
+            }
+    }
 
-    /// The cover fills the column's width (342 px of the Mac's 390), or less on a short phone, always square.
-    private func cover(_ now: Now) -> some View {
+    /// The cover fills the column's width, square; it shrinks a little while paused.
+    private func bigCover(_ now: Now) -> some View {
         let shadow = Th.shadowNpCover390
         return Color.clear
             .aspectRatio(1, contentMode: .fit)
@@ -105,36 +98,77 @@ struct NowPlayingPage: View {
                         .shadow(color: .black.opacity(shadow.opacity), radius: shadow.blur / 2, y: shadow.y)
                 }
             }
+            .matchedGeometryEffect(id: "cover", in: art)
+            .scaleEffect(now.isPlaying || now.track == nil ? 1 : Th.npPausedScale)
             .frame(maxWidth: .infinity)
+            .id(now.track?.videoId)
+            .transition(.opacity)
+    }
+
+    private func miniHeader(_ now: Now) -> some View {
+        HStack(spacing: Th.s12) {
+            Cover(url: now.track?.cover, px: 192, size: Th.npMiniCover, radius: Th.rShelfCover)
+                .matchedGeometryEffect(id: "cover", in: art)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(now.track?.title ?? "Nothing playing").style(Th.npSub390).lineLimit(1)
+                Text(now.track?.artistLine ?? "").style(Th.secondary, Th.text2).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            trackButtons(now)
+        }
     }
 
     private func meta(_ now: Now) -> some View {
         let title = now.track?.title ?? "Nothing playing"
         let sub = now.track.map { Self.subLine($0) } ?? ""
-        // The heart is centred on the title's line, and its ink ends at the cover's right edge. Its 44 pt box
-        // reaches past the line above and below without making the line taller.
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: Th.s8) {
+        return HStack(alignment: .center, spacing: Th.s12) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title).style(Th.npTitle390).lineLimit(1)
-                    .frame(minHeight: Th.npTitle390.line)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel([title, sub].filter { !$0.isEmpty }.joined(separator: ", "))
-                if let track = now.track {
-                    let liked = model.isLiked(track)
-                    Button { model.toggleLike(track) } label: {
-                        Glyph(icon: .heart, size: Th.iconNp390, fill: liked, color: liked ? Th.accent : Th.text2)
-                    }
-                    .buttonStyle(IconButton(box: Th.touchNp))
-                    .padding(.vertical, -(Th.touchNp - Th.npTitle390.line) / 2)
-                    .padding(.leading, -(Th.touchNp - Th.iconNp390) / 2)
-                    .padding(.trailing, -Self.heartReach)
-                    .accessibilityLabel(liked ? "Remove from Likes" : "Like")
-                    .accessibilityIdentifier("now-playing-like")
+                Text(sub).style(Th.npSub390, Th.text2).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            trackButtons(now)
+        }
+    }
+
+    /// The heart and "more", round glass buttons.
+    @ViewBuilder private func trackButtons(_ now: Now) -> some View {
+        if let track = now.track {
+            let liked = model.isLiked(track)
+            Button { model.toggleLike(track) } label: {
+                Glyph(icon: .heart, size: Th.icon, fill: liked, color: liked ? Th.accent : Th.text)
+                    .roundGlass()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(liked ? "Remove from Likes" : "Like")
+            .accessibilityIdentifier("now-playing-like")
+            Menu {
+                AddToPlaylistMenu(track: track)
+                downloadItem(track)
+            } label: {
+                Glyph(icon: .more, size: Th.icon, color: Th.text).roundGlass()
+            }
+            .accessibilityLabel("More")
+            .accessibilityIdentifier("now-playing-more")
+        }
+    }
+
+    @ViewBuilder private func downloadItem(_ track: Track) -> some View {
+        if DownloadMenu.offers(track) {
+            let store = DownloadStore.shared
+            switch store.state(of: track.videoId ?? "") {
+            case .some(.done):
+                Button("Remove download", role: .destructive) { store.remove(track.videoId ?? "") }
+            case .some(.waiting):
+                Button("Downloading to iPhone") {}.disabled(true)
+            case .some(.failed), .none:
+                Button("Download to iPhone") {
+                    guard let client = session.client else { return }
+                    Task { await store.download(track, client: client) }
                 }
             }
-            Text(sub).style(Th.npSub390, Th.text2).lineLimit(1)
-                .frame(minHeight: Th.npSub390.line)
-                .accessibilityHidden(true)
         }
     }
 
@@ -143,13 +177,114 @@ struct NowPlayingPage: View {
         [track.artistLine, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    // MARK: Times and transport
+    // MARK: Middle: lyrics or the queue
+
+    @ViewBuilder private func middle(_ now: Now) -> some View {
+        switch model.tab {
+        case .lyrics: lyrics(now)
+        case .upNext: queue(now)
+        case .cover: EmptyView()
+        }
+    }
+
+    @ViewBuilder private func lyrics(_ now: Now) -> some View {
+        switch lyricsLoad(now) {
+        case .ready(.some(let lyrics)) where lyrics.synced:
+            LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
+                       count: Th.npLyricBigLines, style: Th.npLyricBig)
+        case .ready(.some(let lyrics)):
+            plainLyrics(lyrics)
+        case .ready(.none), .failed:
+            Text("No lyrics for this song").style(Th.npSub390, Th.text2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .loading:
+            ProgressView().tint(Th.text2).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// What is known about the shown song's lyrics; lyrics kept for another song don't count.
+    private func lyricsLoad(_ now: Now) -> LyricsLoad {
+        guard let kept = model.lyrics, kept.id == now.track?.videoId else { return .loading }
+        return kept.load
+    }
+
+    /// Lyrics without times can't follow the song, so the whole text scrolls, with where the words came from under it.
+    private func plainLyrics(_ lyrics: Lyrics) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Th.s12) {
+                Text(lyrics.lines.map(\.text).joined(separator: "\n")).style(Th.lyric390, Th.text2)
+                Text("Plain lyrics from \(Self.sourceName(lyrics.source))").style(Th.secondarySm, Th.text2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, Th.s16)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    /// "lrclib" is written "LRCLIB"; other sources as the server names them.
+    private static func sourceName(_ source: String) -> String {
+        source.lowercased() == "lrclib" ? "LRCLIB" : source
+    }
+
+    /// Shuffle and Autoplay, then every song after this one with its cover. Tap one to play it, drag one to move it,
+    /// swipe one away to take it out.
+    private func queue(_ now: Now) -> some View {
+        let q = player.editableQueue
+        return VStack(alignment: .leading, spacing: Th.s12) {
+            if let q {
+                HStack(spacing: Th.s8) {
+                    QueueChip(icon: .shuffle, label: "Shuffle", on: false) { q.shuffleUpcoming() }
+                        .disabled(now.upcoming.count < 2)
+                        .accessibilityIdentifier("queue-shuffle")
+                    QueueChip(icon: .infinity, label: "Autoplay", on: q.autoplay) { q.setAutoplay(!q.autoplay) }
+                        .accessibilityIdentifier("queue-autoplay")
+                }
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text("Up next").style(Th.npSub390)
+                Spacer(minLength: 0)
+                if !now.upcoming.isEmpty {
+                    Text(now.upcoming.count == 1 ? "1 song" : "\(now.upcoming.count) songs").style(Th.secondary, Th.text2)
+                }
+            }
+            if now.upcoming.isEmpty {
+                Text(q?.autoplay == false ? "Nothing queued. Turn on Autoplay to keep the music going."
+                                          : "Nothing queued yet. Autoplay adds songs like this one.")
+                    .style(Th.bodySm, Th.text2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, Th.s8)
+            } else {
+                List {
+                    ForEach(Array(now.upcoming.enumerated()), id: \.offset) { k, track in
+                        QueueRow(track: track)
+                            .contentShape(Rectangle())
+                            .onTapGesture { q?.jumpUpcoming(k) }
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: Th.s4, leading: 0, bottom: Th.s4, trailing: 0))
+                            .accessibilityAction(named: "Play now") { q?.jumpUpcoming(k) }
+                    }
+                    .onMove { from, to in
+                        guard let f = from.first else { return }
+                        q?.moveUpcoming(from: f, to: to > f ? to - 1 : to)
+                    }
+                    .onDelete { rows in rows.sorted(by: >).forEach { q?.removeUpcoming($0) } }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .scrollIndicators(.hidden)
+                .accessibilityIdentifier("queue-list")
+            }
+        }
+    }
+
+    // MARK: Times, transport and the bottom row
 
     private func times(_ now: Now) -> some View {
         HStack(spacing: 0) {
             Text(Self.clock(seekDrag ?? now.time)).style(Th.num, Th.text2)
             Spacer(minLength: 0)
-            Text(now.track == nil ? "" : Self.clock(now.duration)).style(Th.num, Th.text2)
+            Text(now.track == nil ? "" : "-" + Self.clock(max(0, now.duration - (seekDrag ?? now.time)))).style(Th.num, Th.text2)
         }
         .accessibilityHidden(true)   // the seek rail says both
     }
@@ -185,115 +320,120 @@ struct NowPlayingPage: View {
         }
     }
 
-    // MARK: Bottom panel
-
-    /// The panel with the Lyrics / Up next switch. Its top corners are round; it runs off the bottom of the screen.
-    private func panel(_ now: Now) -> some View {
-        let shape = UnevenRoundedRectangle(topLeadingRadius: Th.rCapsule390, topTrailingRadius: Th.rCapsule390)
-        return VStack(alignment: .leading, spacing: Th.s12) {
-            tabs
-            // The lines keep their own height and may run past the panel's least height; they never push the cover.
-            Color.clear.overlay(alignment: .topLeading) { panelBody(now) }
-        }
-        .padding(.top, Th.npPanelPadTop390)
-        .padding(.horizontal, Th.npPanelPadX390)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background {
-            // The border's bottom edge sits just below the screen.
-            shape.fill(Th.panel).overlay(shape.stroke(Th.line, lineWidth: Th.lineW)).padding(.bottom, -Th.lineW)
-        }
-        .ignoresSafeArea(edges: .bottom)
-        .frame(minHeight: Th.npPanelMin390)
-    }
-
-    /// The segmented control (`.seg`): a `fill-1` box with the chosen option on `fill-3`.
-    private var tabs: some View {
+    /// Lyrics, the sleep timer and Up next. The open one sits on glass.
+    private func bottomRow(_ now: Now) -> some View {
         HStack(spacing: 0) {
-            tab("Lyrics", .lyrics)
-            tab("Up next", .upNext)
+            bottomButton(.quotes, "Lyrics", on: model.tab == .lyrics, id: "now-playing-tab-lyrics") {
+                model.tab = model.tab == .lyrics ? .cover : .lyrics
+            }
+            Spacer(minLength: 0)
+            sleepMenu(now)
+            Spacer(minLength: 0)
+            bottomButton(.queue, "Up next", on: model.tab == .upNext, id: "now-playing-tab-up-next") {
+                model.tab = model.tab == .upNext ? .cover : .upNext
+            }
         }
-        .padding(Th.s2)
-        .glass(RoundedRectangle(cornerRadius: Th.rIconButton))
+        .padding(.horizontal, Th.s24)
     }
 
-    private func tab(_ label: String, _ tab: NowPlayingModel.Tab) -> some View {
-        let on = model.tab == tab
-        // The segment is 28 pt high; its tap target is 44 pt, reaching past it above and below.
-        let reach = (Th.minTap - Th.buttonSmH) / 2
-        return Button { model.tab = tab } label: {
-            Text(label).style(Th.buttonSm, on ? Th.text : Th.text2)
-                .padding(.vertical, Th.segmentPadY)
-                .padding(.horizontal, Th.s12)
-                .background(on ? Th.fill3 : Color.clear, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                .padding(.vertical, reach)
+    private func bottomButton(_ icon: Icon, _ label: String, on: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Glyph(icon: icon, size: Th.icon, color: on ? Th.text : Th.text2)
+                .frame(width: Th.npRound, height: Th.npRound)
+                .background { if on { Circle().fill(Th.fill3) } }
+                .frame(width: Th.minTap, height: Th.minTap)
                 .contentShape(Rectangle())
-                .padding(.vertical, -reach)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
         .accessibilityAddTraits(on ? .isSelected : [])
-        .accessibilityIdentifier(tab == .lyrics ? "now-playing-tab-lyrics" : "now-playing-tab-up-next")
+        .accessibilityIdentifier(id)
     }
 
-    @ViewBuilder private func panelBody(_ now: Now) -> some View {
-        switch model.tab {
-        case .lyrics:
-            switch lyricsLoad(now) {
-            case .ready(.some(let lyrics)) where lyrics.synced:
-                LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil)
-                    .fixedSize(horizontal: false, vertical: true)
-            case .ready(.some(let lyrics)):
-                plainLyrics(lyrics)
-            case .ready(.none), .failed:
-                Text("No lyrics for this song").style(Th.body, Th.text2)
-            case .loading:
-                EmptyView()
+    /// The Mac's sleep timer rows: four lengths and "the end of this song", or the running timer and its off switch.
+    private func sleepMenu(_ now: Now) -> some View {
+        Menu {
+            if let timer = model.sleep {
+                Section(timer.label(now: Date())) {
+                    Button("Turn off sleep timer") { model.setSleep(nil) }
+                }
+            } else {
+                ForEach([15, 30, 45, 60], id: \.self) { minutes in
+                    Button("Sleep in \(minutes) min") { model.setSleep(.minutes(minutes)) }
+                }
+                Button("Sleep at the end of this song") { model.setSleep(.endOfSong) }
             }
-        case .upNext:
-            upNext(now.upcoming)
+        } label: {
+            // Accent while a timer runs, as the Mac tints its speaker button.
+            Glyph(icon: .timer, size: Th.icon, color: model.sleep == nil ? Th.text2 : Th.accent)
+                .frame(width: Th.minTap, height: Th.minTap)
+                .contentShape(Rectangle())
         }
+        .disabled(now.track == nil && model.sleep == nil)
+        .accessibilityLabel("Sleep timer")
+        .accessibilityIdentifier("now-playing-sleep")
     }
+}
 
-    /// What is known about the shown song's lyrics; lyrics kept for another song don't count.
-    private func lyricsLoad(_ now: Now) -> LyricsLoad {
-        guard let kept = model.lyrics, kept.id == now.track?.videoId else { return .loading }
-        return kept.load
-    }
+/// One song in Up next: its cover, title and artists, and the handle that says it can be dragged.
+private struct QueueRow: View {
+    let track: Track
 
-    /// Lyrics without times can't follow the song, so the whole text scrolls (the Mac's full-screen player does the
-    /// same), with where the words came from under it.
-    private func plainLyrics(_ lyrics: Lyrics) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Th.s12) {
-                Text(lyrics.lines.map(\.text).joined(separator: "\n")).style(Th.lyric390, Th.text2)
-                Text("Plain lyrics from \(Self.sourceName(lyrics.source))").style(Th.secondarySm, Th.text2)
+    var body: some View {
+        HStack(spacing: Th.s12) {
+            Cover(url: track.cover, px: 144, size: Th.npQueueCover, radius: Th.rShelfCover)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(track.title).style(Th.title).lineLimit(1)
+                Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, Th.minTap)
+            Glyph(icon: .handle, size: Th.icon, color: Th.text3)
+                .accessibilityHidden(true)
         }
-        .scrollIndicators(.hidden)
+        .accessibilityElement(children: .combine)
     }
+}
 
-    /// "lrclib" is written "LRCLIB"; other sources as the server names them.
-    private static func sourceName(_ source: String) -> String {
-        source.lowercased() == "lrclib" ? "LRCLIB" : source
-    }
+/// Shuffle or Autoplay above the queue: a glass capsule, white while it is on (as Apple Music's queue buttons).
+private struct QueueChip: View {
+    let icon: Icon
+    let label: String
+    let on: Bool
+    let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
 
-    /// The songs after this one: title, then artists.
-    private func upNext(_ tracks: [Track]) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Th.npLyricGap390) {
-                ForEach(Array(tracks.enumerated()), id: \.offset) { _, track in
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(track.title).style(Th.title).lineLimit(1)
-                        Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
-                }
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Th.s6) {
+                Glyph(icon: icon, size: Th.icon, color: on ? Th.inverse : Th.text)
+                Text(label).style(Th.buttonSm, on ? Th.inverse : Th.text)
             }
-            .padding(.bottom, Th.minTap)
+            .frame(maxWidth: .infinity, minHeight: Th.minTap - Th.s4)
+            .background { if on { Capsule().fill(Th.text) } }
+            .modifier(OffGlass(on: on))
+            .contentShape(Capsule())
+            .opacity(enabled ? 1 : Th.disabled)
         }
-        .scrollIndicators(.hidden)
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+private struct OffGlass: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        if on { content } else { content.glass(Capsule(), interactive: true) }
+    }
+}
+
+private extension View {
+    /// A round glass button: the glyph in a 34 pt glass circle, in a 44 pt tap target.
+    func roundGlass() -> some View {
+        frame(width: Th.npRound, height: Th.npRound)
+            .glass(Circle(), interactive: true)
+            .frame(width: Th.minTap, height: Th.minTap)
+            .contentShape(Rectangle())
     }
 }
 
@@ -315,6 +455,8 @@ private struct LyricLines: View {
     /// The player's clock. It moves twice a second, so the position between two ticks is carried on from the last one.
     let time: Double
     let isPlaying: Bool
+    var count = Th.npLyricLines390
+    var style = Th.lyric390
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tickedAt = Date()
@@ -329,10 +471,10 @@ private struct LyricLines: View {
             let since = min(max(context.date.timeIntervalSince(tickedAt), 0), Self.carry)
             let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
             let first = current ?? 0
-            let last = min(first + Th.npLyricLines390, lyrics.lines.count)
+            let last = min(first + count, lyrics.lines.count)
             VStack(alignment: .leading, spacing: Th.npLyricGap390) {
                 ForEach(first..<last, id: \.self) { index in
-                    Text(Self.words(lyrics.lines[index])).style(Th.lyric390, Self.color(index - first))
+                    Text(Self.words(lyrics.lines[index])).style(style, Self.color(index - first))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .transition(.opacity)
                 }

@@ -48,6 +48,37 @@ final class QueueController: PlayQueue {
 
     func clear() { state.clear() }
 
+    // The Now Playing queue. `k` counts the songs after the playing one, as the page lists them.
+
+    var autoplay: Bool { state.autoplay }
+
+    func setAutoplay(_ on: Bool) {
+        run(state.setAutoplay(on))
+        onUpcoming?()
+    }
+
+    func jumpUpcoming(_ k: Int) {
+        guard let i = state.currentIndex else { return }
+        if let play = run(state.jump(to: i + 1 + k, position: position)) { onMoved?(play) }
+    }
+
+    func removeUpcoming(_ k: Int) {
+        guard let i = state.currentIndex else { return }
+        run(state.remove(at: i + 1 + k, playing: player?.isPlaying ?? false, position: position))
+        onUpcoming?()
+    }
+
+    func moveUpcoming(from: Int, to: Int) {
+        guard let i = state.currentIndex else { return }
+        state.move(from: i + 1 + from, to: i + 1 + to)
+        onUpcoming?()
+    }
+
+    func shuffleUpcoming() {
+        state.shuffleUpcoming()
+        onUpcoming?()
+    }
+
     func playing() { run(state.onPlaying()) }
 
     func progress(position: Double, duration: Double) { run(state.onProgress(position: position, duration: duration)) }

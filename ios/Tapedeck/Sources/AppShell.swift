@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import TapeDeckKit
 
 /// Where the signed-in app is: which tab, which page of the Library tab, and any page opened from the account menu.
@@ -166,7 +167,11 @@ struct ShellHeader: View {
             Spacer(minLength: Th.s12)
             // The web player's `.p-avatar`: a 36 pt circle on `fill-2` with a `line-2` ring and an 18 pt icon, in a
             // 44 pt tap target. The ring sits 16 pt from the screen edge, as the logo does on the left.
-            Button { router.menuOpen.toggle() } label: {
+            Button {
+                // The menu covers the page, so a keyboard still up for a field under it goes away.
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                router.menuOpen.toggle()
+            } label: {
                 Glyph(icon: .user, size: Th.icon, color: router.menuOpen ? Th.text : Th.text2)
                     .frame(width: Th.pRoundButton, height: Th.pRoundButton)
                     .glass(Circle(), interactive: true)

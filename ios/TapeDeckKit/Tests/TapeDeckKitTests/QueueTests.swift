@@ -16,6 +16,30 @@ final class QueueTests: XCTestCase {
         fx.contains { if case .load(index, _, let p) = $0 { play == nil || p == play } else { false } }
     }
 
+    /// SplitMix64, so a shuffle is the same every run.
+    struct Seeded: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    func testShuffleMixesOnlyTheSongsAfterThePlayingOne() {
+        var q = Queue()
+        let list = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        _ = q.playList(list.map(song), start: 2, position: 0)
+        var rng = Seeded(state: 7)
+        q.shuffleUpcoming(using: &rng)
+        XCTAssertEqual(Array(ids(q).prefix(3)), ["a", "b", "c"])
+        XCTAssertEqual(q.current?.videoId, "c")
+        XCTAssertEqual(Set(ids(q)), Set(list))
+        XCTAssertNotEqual(Array(ids(q).dropFirst(3)), ["d", "e", "f", "g", "h"])
+    }
+
     func testPlayNextMovesInsteadOfDuplicating() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d", "e"].map(song), start: 0, position: 0)

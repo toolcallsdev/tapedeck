@@ -9,7 +9,8 @@ import UIKit
 final class NowPlayingModel {
     static let shared = NowPlayingModel()
 
-    enum Tab { case lyrics, upNext }
+    /// What fills the middle of the page: the big cover, or the lyrics or the queue under a small cover.
+    enum Tab { case cover, lyrics, upNext }
 
     /// What the page draws.
     struct Now {
@@ -21,7 +22,7 @@ final class NowPlayingModel {
         var upcoming: [Track] = []
     }
 
-    var tab = Tab.lyrics
+    var tab = Tab.cover
     /// The song the lyrics belong to, and what is known about them.
     private(set) var lyrics: (id: String, load: LyricsLoad)?
     /// The two colours of the window gradient (`Th.window`).

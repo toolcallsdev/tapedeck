@@ -230,6 +230,18 @@ public struct Queue: Sendable {
         return [.toast(next ? "Playing next: \(t.title)" : "Added to queue: \(t.title)")]
     }
 
+    /// Mix up the songs after the playing one (the queue's Shuffle). The playing song and the ones before it stay.
+    public mutating func shuffleUpcoming<G: RandomNumberGenerator>(using rng: inout G) {
+        let start = (currentIndex ?? -1) + 1
+        guard tracks.count - start > 1 else { return }
+        tracks[start...].shuffle(using: &rng)
+    }
+
+    public mutating func shuffleUpcoming() {
+        var rng = SystemRandomNumberGenerator()
+        shuffleUpcoming(using: &rng)
+    }
+
     /// Move a queued track; `to` is its final index. The playing track keeps playing.
     public mutating func move(from: Int, to: Int) {
         let n = tracks.count

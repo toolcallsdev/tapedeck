@@ -40,4 +40,18 @@ extension Th {
     /// indicator). The cover gives way before the panel does, so a short phone still shows the switch and the first
     /// lyric lines; on a phone 812 pt tall or more the cover keeps the column's full width.
     static let npPanelMin390: CGFloat = 120
+
+    // MARK: the Apple Music-style player (round 9)
+    static let npGrabberW: CGFloat = 36, npGrabberH: CGFloat = 5
+    /// The cover in the header row while Lyrics or Up next is open.
+    static let npMiniCover: CGFloat = 56
+    /// A queue row's cover.
+    static let npQueueCover: CGFloat = 44
+    /// The round glass buttons beside the title and in the bottom row.
+    static let npRound: CGFloat = 34
+    /// Lyrics while they fill the page.
+    static let npLyricBig = TypeStyle(size: 26, line: 32, cut: .semibold)
+    static let npLyricBigLines = 6
+    /// How small the cover gets while paused, as Apple Music does.
+    static let npPausedScale: CGFloat = 0.86
 }

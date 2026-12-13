@@ -2185,6 +2185,7 @@ impl App {
             Message::LoginDone(Ok(s)) => {
                 self.session_gen += 1;
                 self.store.save(&s);
+                self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
                 self.route = Route::Discover;

@@ -231,3 +231,38 @@ def test_sleep_timer_during_autoplay_fetch_keeps_the_pick_from_starting():
     setTimeout(() => console.log(JSON.stringify({ loads, paused: audio.paused, queued: P.queue.length })), 0);
     """)
     assert got == {"loads": [], "paused": True, "queued": 2}
+
+
+def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now():
+    got = run(fn("signOut") + fn("reportNow") + """
+    const els = {};
+    const $ = (s) => (els[s] ||= { hidden: false });
+    const handoff = { following: false, detach() {} };
+    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
+    const SWR = { clear() {} };
+    globalThis.localStorage = { removeItem() {} };
+    globalThis.window = {};
+    let TOKEN = "tok";
+    const calls = [];
+    const fetch = (url, opts) => {
+      calls.push({ via: "fetch", url, auth: opts && opts.headers && opts.headers.Authorization, body: opts && opts.body });
+      return Promise.resolve();
+    };
+    const api = (url, opts) => {
+      calls.push({ via: "api", url, token: TOKEN, body: opts && opts.body });
+      return Promise.resolve();
+    };
+    const P = { queue: [{ video_id: "aaaaaaaaaaa", title: "S" }], i: 0, resumeAt: null, playWhenFetched: false };
+    const current = () => P.queue[P.i];
+    const artistsOf = () => "A";
+    const audio = { paused: false, duration: 100, currentTime: 10, src: "/api/stream/aaaaaaaaaaa",
+                    pause() { this.paused = true; reportNow(); },
+                    removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
+    signOut();
+    setTimeout(() => console.log(JSON.stringify(calls)), 0);
+    """)
+    assert got == [
+        {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
+        {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
+    ]

@@ -146,7 +146,17 @@ function toast(msg, isError = false, action = null) {
 // ---------- auth ----------
 function signOut() {
   handoff.detach();
-  if (TOKEN) fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } }).catch(() => {});
+  const tok = TOKEN;
+  if (tok) {
+    // Clear Backrooms "Listening to…" while the token is still valid, then end the session on the server.
+    fetch("/api/backrooms/now", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ now: null }),
+    }).catch(() => {}).finally(() => {
+      fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
+    });
+  }
   closeFs();
   closeQueue();
   if (PHONE()) pCloseAll();
@@ -222,6 +232,7 @@ function event(track, kind) {
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
 function reportNow() {
+  if (!TOKEN) return;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {

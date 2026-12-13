@@ -188,11 +188,8 @@ pub enum Msg {
     ClosePanel,
     OpenSettings,
     PowerRead(awake::Power),
-    /// Windows: the main window's handle, to show the menu in it.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    MenuWindow(Option<isize>),
-    /// A menu item was chosen (muda; Linux has no menu).
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    /// A native macOS menu-bar item was chosen (muda).
+    #[cfg(target_os = "macos")]
     MenuEvent(muda::MenuId),
     /// macOS said it will sleep (`true`) or has woken / won't sleep after all (`false`).
     SleepChanged,
@@ -326,12 +323,6 @@ pub struct Setup {
     removing: bool,
     /// "Restart Server" is running.
     restarting: bool,
-    /// Windows: requests left for the window handle (the window may not exist on the first ticks), and whether the
-    /// menu is in the window.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    menu_attach_tries: u8,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    menu_attached: bool,
     /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
     intel_note: Option<&'static str>,
     /// The runtime upgrade failed (F8); shown once setup has signed in.
@@ -383,20 +374,6 @@ pub(crate) fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static
         },
         |x| x,
     )
-}
-
-/// Windows: the HWND of the app's window (muda shows the menu bar in it).
-#[cfg(windows)]
-fn window_handle() -> Task<Option<isize>> {
-    use iced::window;
-    use raw_window_handle::RawWindowHandle;
-    window::latest().then(|id| match id {
-        Some(id) => window::run(id, |w| match w.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
-            _ => None,
-        }),
-        None => Task::done(None),
-    })
 }
 
 fn internal() -> Fault {
@@ -642,8 +619,6 @@ impl Setup {
             menu_tried: false,
             removing: false,
             restarting: false,
-            menu_attach_tries: 20,
-            menu_attached: false,
             intel_note: None,
             upgrade_failed: false,
             username: None,
@@ -1196,14 +1171,6 @@ impl Setup {
                     }
                 }
                 self.refresh_status();
-                // Windows: no window yet on the first ticks; ask again until it attaches (about 5 s).
-                #[cfg(windows)]
-                if self.menu.is_some() && !self.menu_attached && self.menu_attach_tries > 0 {
-                    self.menu_attach_tries -= 1;
-                    let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
-                    let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
-                    return Task::batch(tasks.into_iter().chain([window_handle().map(Msg::MenuWindow)]));
-                }
                 let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
                 let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
                 Task::batch(tasks)
@@ -1243,22 +1210,7 @@ impl Setup {
                 self.refresh_status();
                 Task::none()
             }
-            Msg::MenuWindow(_hwnd) => {
-                #[cfg(windows)]
-                match (&self.menu, _hwnd, self.menu_attached) {
-                    (Some(bar), Some(h), false) => {
-                        bar.attach(h);
-                        self.menu_attached = true;
-                    }
-                    // No window yet: ask again shortly (MenuTick is sent once, at start).
-                    (Some(_), None, false) if self.menu_attach_tries > 0 => {
-                        return blocking(|| std::thread::sleep(Duration::from_millis(250))).map(|_| Msg::MenuTick);
-                    }
-                    _ => {}
-                }
-                Task::none()
-            }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             Msg::MenuEvent(id) => {
                 if let Some(a) = self.menu.as_ref().and_then(|bar| bar.match_id(&id)) {
                     self.menu_action(a)
@@ -1441,6 +1393,21 @@ impl Setup {
         !matches!(self.stage, Stage::Off)
     }
 
+    /// True when this computer runs its own local server (for the Windows in-app menu).
+    pub fn is_local(&self) -> bool {
+        self.mode == Some(Mode::Local)
+    }
+
+    /// LAN address phones on this Wi-Fi can open, if known (for the Windows in-app menu).
+    pub fn lan_address(&self) -> Option<&str> {
+        self.lan.as_deref()
+    }
+
+    /// Dispatch an action chosen from the in-app desktop menu (Windows).
+    pub fn desktop_action(&mut self, action: tapedeck_ui::DesktopAction) -> Task<Msg> {
+        self.menu_action(map_desktop_action(action))
+    }
+
     fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
         let local = self.mode == Some(Mode::Local);
         match a {
@@ -1484,6 +1451,10 @@ impl Setup {
                         .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
                 }
             },
+            menu::Action::About => {
+                menu::info(&format!("Tapedeck {}", env!("CARGO_PKG_VERSION")));
+                Task::none()
+            }
             _ => {
                 menu::info(menu::NOTHING_HERE);
                 Task::none()
@@ -1497,9 +1468,9 @@ impl Setup {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let menu = Subscription::batch([Subscription::run(menu_events), Subscription::run(sleep_events)]);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         let menu = Subscription::run(sleep_events);
         let poll_secs = if self.fails > 0 || self.offline { 5 } else { 15 };
         let mut subs = vec![menu];
@@ -1514,8 +1485,8 @@ impl Setup {
     }
 }
 
-/// Event-driven menu listener (macOS menu bar, Windows window menu): blocks off the UI thread so idle CPU is 0 Hz.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Event-driven native menu listener (macOS menu bar): blocks off the UI thread so idle CPU is 0 Hz.
+#[cfg(target_os = "macos")]
 fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
     iced::stream::channel(8, |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
         let (tx, mut rx) = iced::futures::channel::mpsc::channel(8);
@@ -1536,6 +1507,17 @@ fn menu_events() -> impl iced::futures::Stream<Item = Msg> {
             }
         }
     })
+}
+
+/// Map an in-app desktop menu action (from `tapedeck-ui`) to a desktop `menu::Action`.
+fn map_desktop_action(action: tapedeck_ui::DesktopAction) -> menu::Action {
+    match action {
+        tapedeck_ui::DesktopAction::CheckUpdates => menu::Action::CheckUpdates,
+        tapedeck_ui::DesktopAction::ShowLog => menu::Action::ShowLog,
+        tapedeck_ui::DesktopAction::RestartServer => menu::Action::Restart,
+        tapedeck_ui::DesktopAction::RemoveServer => menu::Action::Remove,
+        tapedeck_ui::DesktopAction::About => menu::Action::About,
+    }
 }
 
 /// Sleep and wake notices from `awake::watch_sleep`, forwarded the same way (a blocking thread, no timer).
@@ -2420,5 +2402,26 @@ mod tests {
         assert!(s.unpack.clone().unwrap().wait().is_err());
         s.prepare_failed(Fault::Failed("tar".into()));
         assert!(s.unpack.is_none(), "a failed unpack is not reused");
+    }
+
+    #[test]
+    fn desktop_actions_map_to_menu_actions_and_sync_state() {
+        use tapedeck_ui::DesktopAction as D;
+        assert_eq!(map_desktop_action(D::CheckUpdates), menu::Action::CheckUpdates);
+        assert_eq!(map_desktop_action(D::ShowLog), menu::Action::ShowLog);
+        assert_eq!(map_desktop_action(D::RestartServer), menu::Action::Restart);
+        assert_eq!(map_desktop_action(D::RemoveServer), menu::Action::Remove);
+        assert_eq!(map_desktop_action(D::About), menu::Action::About);
+
+        let home = std::env::temp_dir().join(format!("tapedeck-setup-desktop-menu-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&home);
+        let (mut s, _) = Setup::boot_at(home, None, true, true);
+        assert!(!s.is_local());
+        assert_eq!(s.lan_address(), None);
+        s.mode = Some(Mode::Local);
+        s.lan = Some("http://192.168.1.9:4540".into());
+        assert!(s.is_local());
+        assert_eq!(s.lan_address(), Some("http://192.168.1.9:4540"));
+        assert!(s.desktop_action(D::CheckUpdates).units() > 0);
     }
 }

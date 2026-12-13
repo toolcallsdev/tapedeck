@@ -1,6 +1,6 @@
-//! The app menu (`muda`: the macOS menu bar, the window's menu bar on Windows; Linux has none, see main.rs's
-//! `--remove-server`) and the native dialogs (`rfd`) for the local server.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+//! The native app menu (`muda`: the macOS menu bar; Windows uses an in-app top-bar menu button, and Linux has none,
+//! see main.rs's `--remove-server`) and the native dialogs (`rfd`) for the local server.
+#[cfg(target_os = "macos")]
 use muda::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
@@ -23,14 +23,16 @@ pub const NOTHING_HERE: &str = if cfg!(target_os = "macos") {
 } else {
     "Nothing to remove: this computer connects to another server."
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const PHONES: &str = "Phones on this Wi-Fi:";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const ANYWHERE_ITEM: &str = "Listen Anywhere…";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const INTEL_ITEM: &str = "Intel Mac security note…";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const POWER_ITEM: &str = "Keep My Music On…";
-/// Shown in the Tapedeck menu on macOS and Windows (Linux has no menu bar; daily checks still show the banner).
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+/// Shown in the native Tapedeck menu on macOS (Windows uses the in-app top-bar menu; Linux has no menu bar).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const UPDATES_ITEM: &str = "Check for Updates…";
 pub const POWER_REMOTE: &str = "Your music plays from your other computer, so this Mac can sleep. Keep that computer awake instead.";
 
@@ -75,7 +77,7 @@ pub fn status_line(s: Status) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Action {
     CheckUpdates,
     Anywhere,
@@ -84,10 +86,11 @@ pub enum Action {
     Remove,
     IntelNote,
     Power,
+    About,
 }
 
-/// Keeps the menu alive; dropping it would remove the items.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Keeps the macOS menu bar alive; dropping it would remove the items.
+#[cfg(target_os = "macos")]
 pub struct Bar {
     _menu: Menu,
     log: MenuItem,
@@ -99,15 +102,14 @@ pub struct Bar {
     anywhere: MenuItem,
     /// Only on Intel Macs (`local::intel_note`).
     intel: Option<MenuItem>,
-    /// "Check for Updates…": macOS and Windows.
+    /// "Check for Updates…".
     updates: Option<MenuItem>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 impl Bar {
-    /// Builds the app menu and, on macOS, installs it on NSApp. Call on the main thread once the window exists.
-    /// On Windows the menu shows once `attach` gets the window. `intel`: add the "Intel Mac security note…" item.
-    #[cfg(target_os = "macos")]
+    /// Builds the app menu and installs it on NSApp. Call on the main thread once the window exists.
+    /// `intel`: add the "Intel Mac security note…" item.
     pub fn new(intel: bool) -> Option<Self> {
         let about = PredefinedMenuItem::about(
             Some("About Tapedeck"),
@@ -161,59 +163,6 @@ impl Bar {
         Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel, updates: Some(updates) })
     }
 
-    /// Windows: one "Tapedeck" menu in the window's menu bar with the server items and About. (Hide, Show All and
-    /// Quit are macOS menu-bar items; the window's close button quits.)
-    #[cfg(target_os = "windows")]
-    pub fn new(_intel: bool) -> Option<Self> {
-        let about = PredefinedMenuItem::about(
-            Some("About Tapedeck"),
-            Some(AboutMetadata {
-                name: Some("Tapedeck".into()),
-                version: Some(env!("CARGO_PKG_VERSION").into()),
-                ..Default::default()
-            }),
-        );
-        let updates = MenuItem::new(UPDATES_ITEM, true, None);
-        let lan = MenuItem::new(format!("{PHONES} …"), false, None);
-        let log = MenuItem::new("Show Server Log", true, None);
-        let restart = MenuItem::new("Restart Server", true, None);
-        let remove = MenuItem::new(REMOVE_ITEM, true, None);
-        let app = Submenu::with_items(
-            "Tapedeck",
-            true,
-            &[
-                &updates,
-                &PredefinedMenuItem::separator(),
-                &lan,
-                &log,
-                &restart,
-                &PredefinedMenuItem::separator(),
-                &remove,
-                &PredefinedMenuItem::separator(),
-                &about,
-            ],
-        )
-        .map_err(|e| eprintln!("menu: {e}"))
-        .ok()?;
-        let menu = Menu::new();
-        menu.append(&app).map_err(|e| eprintln!("menu: {e}")).ok()?;
-        // Listen Anywhere sets up Tailscale on macOS only: the item exists but is not in the Windows menu.
-        let anywhere = MenuItem::new(ANYWHERE_ITEM, false, None);
-        // "Keep my music on" holds a macOS power assertion: its status row and item are macOS-only too.
-        let status = MenuItem::new("", false, None);
-        let power = MenuItem::new(POWER_ITEM, false, None);
-        Some(Self { _menu: menu, log, restart, remove, lan, status, power, anywhere, intel: None, updates: Some(updates) })
-    }
-
-    /// Windows: show the menu in the window `hwnd` (from `iced::window::run`). Call on the window's thread.
-    #[cfg(target_os = "windows")]
-    pub fn attach(&self, hwnd: isize) {
-        // SAFETY: `hwnd` is the app's live top-level window, and this runs on the thread that owns it.
-        if let Err(e) = unsafe { self._menu.init_for_hwnd(hwnd) } {
-            eprintln!("menu: {e}");
-        }
-    }
-
     /// Menu clicks since the last call.
     pub fn poll(&self) -> Vec<Action> {
         let mut out = Vec::new();
@@ -259,12 +208,12 @@ impl Bar {
     }
 }
 
-/// Linux: no menu bar (muda needs a GTK window, and iced's is not one). The server actions are command-line
-/// flags there (`tapedeck-player --remove-server`), and the failure screens keep their own buttons.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Windows and Linux: no native menu bar (Windows renders an in-app top-bar menu button; Linux uses CLI flags
+/// like `tapedeck-player --remove-server`, and the failure screens keep their own buttons).
+#[cfg(not(target_os = "macos"))]
 pub struct Bar;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 impl Bar {
     pub fn new(_intel: bool) -> Option<Self> {
         None

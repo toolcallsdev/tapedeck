@@ -22,7 +22,7 @@ mod settings;
 mod system;
 pub(crate) mod tour;
 
-use crate::app::{App, Hover, Load, Message, Route};
+use crate::app::{App, DesktopAction, Hover, Load, Message, Route};
 use crate::sleep::Sleep;
 use crate::coach::Side;
 use tour::Stop;
@@ -142,6 +142,9 @@ impl App {
         if let Some(m) = self.account_menu() {
             layers = layers.push(m);
         }
+        if let Some(m) = self.desktop_menu_overlay() {
+            layers = layers.push(m);
+        }
         if let Some(p) = self.palette_overlay() {
             layers = layers.push(p);
         }
@@ -232,6 +235,44 @@ impl App {
                 ..Default::default()
             });
         let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::AccountMenu(false));
+        let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
+            top: th::WINDOW_INSET + th::TOP_BAR - th::S6,
+            right: th::WINDOW_INSET + th::S14,
+            ..Padding::ZERO
+        });
+        Some(stack![opaque(scrim), placed].into())
+    }
+
+    /// In-app Tapedeck menu under the top-bar button (Windows): server controls, updates and About.
+    pub(crate) fn desktop_menu_overlay(&self) -> Option<El<'_>> {
+        let dm = self.desktop_menu.as_ref().filter(|m| m.open)?;
+        let head: El<'_> = container(
+            column![w::one("Tapedeck", th::TITLE, th::TEXT), w::t(dm.lan_line(), th::SECONDARY, th::TEXT_3)].spacing(th::LINE_GAP),
+        )
+        .padding([th::S8, th::ROW_PAD_X])
+        .into();
+        let mut rows = vec![
+            head,
+            w::menu_divider(),
+            w::menu_row(icon::REFRESH, "Check for Updates…", th::TEXT, Message::DesktopAction(DesktopAction::CheckUpdates)),
+        ];
+        if dm.local {
+            rows.push(w::menu_row(icon::HARD_DRIVES, "Show Server Log", th::TEXT, Message::DesktopAction(DesktopAction::ShowLog)));
+            rows.push(w::menu_row(icon::REFRESH, "Restart Server", th::TEXT, Message::DesktopAction(DesktopAction::RestartServer)));
+        }
+        rows.push(w::menu_divider());
+        rows.push(w::menu_row(icon::TRASH, "Remove Tapedeck Server…", th::DANGER, Message::DesktopAction(DesktopAction::RemoveServer)));
+        rows.push(w::menu_row(icon::VINYL, "About Tapedeck", th::TEXT, Message::DesktopAction(DesktopAction::About)));
+        let card = container(column(rows))
+            .width(th::MENU_W)
+            .padding(th::S6)
+            .style(|_| container::Style {
+                background: Some(th::SOLID.into()),
+                border: th::border(th::LINE_2, th::R_BOX),
+                shadow: th::SHADOW_TOAST,
+                ..Default::default()
+            });
+        let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::DesktopMenu(false));
         let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
             top: th::WINDOW_INSET + th::TOP_BAR - th::S6,
             right: th::WINDOW_INSET + th::S14,
@@ -556,7 +597,7 @@ impl App {
                 ..Default::default()
             })
             .on_press(Message::AccountMenu(self.account.is_none()));
-        row![
+        let mut bar = row![
             hist,
             Space::new().width(th::S6),
             self.tour_at(Stop::Discover, Side::Below, nav("Discover", Some(Route::Discover))),
@@ -575,8 +616,22 @@ impl App {
         .spacing(th::S4)
         .align_y(iced::Center)
         .padding([0.0, th::S14])
-        .height(th::TOP_BAR)
-        .into()
+        .height(th::TOP_BAR);
+        if let Some(dm) = &self.desktop_menu {
+            let open = dm.open;
+            let more = button(container(w::ico(icon::MORE, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+                .padding(0)
+                .width(th::SEARCH_H)
+                .height(th::SEARCH_H)
+                .style(move |_, status| button::Style {
+                    background: Some(if open || matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 }.into()),
+                    border: th::border(th::LINE, th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Message::DesktopMenu(!open));
+            bar = bar.push(more);
+        }
+        bar.into()
     }
 
     // ------------------------------------------------------------ capsule

@@ -30,12 +30,17 @@ jobs:
       - name: TapeDeckKit tests
         working-directory: ios/TapeDeckKit
         run: swift test
-      - name: The committed Xcode project matches project.yml
+      # Branch pushes build from project.yml (page lanes may work on a Mac without XcodeGen); a PR into main must
+      # also carry the regenerated project, so a builder needs only Xcode.
+      - name: Generate the Xcode project from project.yml
         working-directory: ios
         run: |
           brew install xcodegen
           xcodegen
-          git diff --exit-code -- Tapedeck.xcodeproj
+      - name: The committed Xcode project matches project.yml
+        if: github.event_name == 'pull_request'
+        working-directory: ios
+        run: git diff --exit-code -- Tapedeck.xcodeproj
       - name: Build for the Simulator
         working-directory: ios
         run: >

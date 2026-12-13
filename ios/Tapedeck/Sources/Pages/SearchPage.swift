@@ -102,8 +102,8 @@ struct SearchPage: View {
         }
         .padding(.leading, Th.searchPadL)
         .padding(.trailing, text.isEmpty ? Th.searchPadL : 0)
-        .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-        .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(focused ? Th.text : Th.line2, lineWidth: Th.lineW))
+        .glass(RoundedRectangle(cornerRadius: Th.rField), interactive: true)
+        .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(focused ? Th.text : .clear, lineWidth: Th.lineW))
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
         .padding(.horizontal, Th.pageInset390)

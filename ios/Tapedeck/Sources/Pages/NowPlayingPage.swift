@@ -213,8 +213,7 @@ struct NowPlayingPage: View {
             tab("Up next", .upNext)
         }
         .padding(Th.s2)
-        .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rIconButton))
-        .overlay(RoundedRectangle(cornerRadius: Th.rIconButton).strokeBorder(Th.line, lineWidth: Th.lineW))
+        .glass(RoundedRectangle(cornerRadius: Th.rIconButton))
     }
 
     private func tab(_ label: String, _ tab: NowPlayingModel.Tab) -> some View {

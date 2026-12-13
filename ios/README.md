@@ -8,8 +8,8 @@ The app is early (version 0.1.0). Some pages from the Mac app are not in it yet.
 
 ## What you need
 
-- A Mac with a current Xcode (16 or newer), from the Mac App Store. Xcode must also support the iOS version on your iPhone.
-- An iPhone with iOS 17 or newer, and a cable.
+- A Mac with a current Xcode (26 or newer), from the Mac App Store. Xcode must also support the iOS version on your iPhone.
+- An iPhone with iOS 17 or newer, and a cable. On iOS 26.1 and newer the app uses Liquid Glass; older iPhones get the same app with plain frosted bars.
 - An Apple ID. Apple now calls it an Apple Account. A free one works.
 - A running TapeDeck server that your iPhone can reach, version 0.5.1 or newer (the Mac app 0.5.1, or the `tapedeck` server package 0.2.1). Older servers can't do the QR sign-in. The [Mac app](../README.md#mac-app) includes a server. You can also [run your own](../README.md#run-it-as-a-server).
 

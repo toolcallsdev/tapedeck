@@ -130,6 +130,8 @@ enum Th {
     static let capsuleH390: CGFloat = 60, capsuleBottom390: CGFloat = 12, capsuleSide390: CGFloat = 10
     static let navPill390: CGFloat = 36, navPillPad: CGFloat = 13
     static let coverCapsule390: CGFloat = 42, capsuleLine390: CGFloat = 2
+    /// The cover in the iOS 26 tab bar's accessory, which the system makes about 48 pt tall.
+    static let accessoryCover: CGFloat = 32
     static let shelfGap390: CGFloat = 14, pageInset390: CGFloat = 16
     static let titleTop390: CGFloat = 18, titleGap390: CGFloat = 16, quickGap390: CGFloat = 22, shelfGapY390: CGFloat = 24
 

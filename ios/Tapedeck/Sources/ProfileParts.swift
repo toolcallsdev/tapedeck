@@ -85,11 +85,20 @@ enum ProfileUI {
 
         func makeBody(configuration: Configuration) -> some View {
             let ghost = kind == .ghost || kind == .ghostDanger
-            configuration.label
+            let pill = configuration.label
                 .padding(.horizontal, small ? Th.pillPadSm : Th.pillPad)
                 .frame(minHeight: small ? Th.buttonSmH : Th.buttonH)
-                .background(fill(pressed: configuration.isPressed), in: Capsule())
-                .overlay(Capsule().strokeBorder(ghost ? Th.line2 : .clear, lineWidth: Th.lineW))
+            Group {
+                if kind == .primary {
+                    pill.background(fill(pressed: configuration.isPressed), in: Capsule())
+                } else if #available(iOS 26, *) {
+                    // Secondary and outlined pills are Liquid Glass, like the rest of the app's controls.
+                    pill.glass(Capsule(), interactive: true)
+                } else {
+                    pill.background(fill(pressed: configuration.isPressed), in: Capsule())
+                        .overlay(Capsule().strokeBorder(ghost ? Th.line2 : .clear, lineWidth: Th.lineW))
+                }
+            }
                 .opacity(enabled ? 1 : Th.disabled)
                 .frame(minHeight: Th.minTap)
                 .contentShape(Rectangle())

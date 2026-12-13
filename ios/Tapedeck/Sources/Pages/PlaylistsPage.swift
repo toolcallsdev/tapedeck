@@ -274,9 +274,7 @@ private struct PlaylistToast: ViewModifier {
                         .padding(.horizontal, Th.toastPadL)
                         .padding(.vertical, Th.s8)
                         .frame(minHeight: Th.toastH)
-                        .background(Th.solid2, in: RoundedRectangle(cornerRadius: Th.rBox))
-                        .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
-                        .shadow(color: .black.opacity(Th.shadowToastAlpha), radius: Th.shadowToastBlur / 2, y: Th.shadowToastY)
+                        .glass(RoundedRectangle(cornerRadius: Th.rBox))
                         .padding(.horizontal, Th.pageInset390)
                         // The shell keeps the page clear of the dock, so the page's bottom edge is just above it.
                         .padding(.bottom, Th.s12)

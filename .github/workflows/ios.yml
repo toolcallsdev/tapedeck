@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   ios:
-    runs-on: macos-15
+    # macOS 26: its Xcode has the iOS 26 SDK the Liquid Glass tab bar and glass effects need.
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1

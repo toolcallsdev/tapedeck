@@ -54,6 +54,31 @@ struct AppShell: View {
     @Environment(BackroomsLink.self) private var link
 
     var body: some View {
+        Group {
+            // iOS 26.1 and later: the system tab bar, in Liquid Glass, as Veil Messenger's (`TabView` with tabs).
+            if #available(iOS 26.1, *) {
+                GlassTabs()
+            } else {
+                dockShell
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if router.menuOpen { AccountMenu() }
+        }
+        .background(Th.window().ignoresSafeArea())
+        .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        // Backrooms' questions are asked from the app's root, under this cover: close it so they show.
+        .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
+            if asking { router.nowPlayingOpen = false }
+        }
+        .fullScreenCover(isPresented: $router.nowPlayingOpen) {
+            NowPlayingPage().environment(session).environment(player)
+        }
+        .environment(router)
+    }
+
+    /// Before iOS 26: the web player's dock, drawn by the app.
+    private var dockShell: some View {
         GeometryReader { geo in
             // `.p-dock`: `max(safe area - 12, 12)` under the bar, so it sits just above the home indicator.
             let under = max(geo.safeAreaInsets.bottom - Th.pDockLift, Th.pDockLift)
@@ -65,7 +90,7 @@ struct AppShell: View {
                     } else if router.tab == .library {
                         SectionPills()
                     }
-                    pages
+                    ShellPages(tab: nil)
                 }
                 // Every page scrolls, and centres what it centres, clear of the bar and the capsule.
                 .safeAreaPadding(.bottom, keyboardUp ? 0 : max(0, dockHeight - Th.pDockTop + Th.s8))
@@ -81,32 +106,28 @@ struct AppShell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .ignoresSafeArea(.container, edges: .bottom)
         }
-        .overlay(alignment: .topTrailing) {
-            if router.menuOpen { AccountMenu() }
-        }
-        .background(Th.window().ignoresSafeArea())
-        .animation(.easeOut(duration: 0.12), value: router.menuOpen)
         // Back once the keyboard is fully down: the safe area is the screen's own again by then.
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in keyboardUp = false }
-        // Backrooms' questions are asked from the app's root, under this cover: close it so they show.
-        .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
-            if asking { router.nowPlayingOpen = false }
-        }
-        .fullScreenCover(isPresented: $router.nowPlayingOpen) {
-            NowPlayingPage().environment(session).environment(player)
-        }
-        .environment(router)
     }
+}
 
-    /// Discover stays loaded under the other pages, so coming back to it doesn't reload the feed or lose its place.
-    private var pages: some View {
-        let onDiscover = router.account == nil && router.tab == .discover
+/// The page under the header. `tab` nil: the dock's single frame, which shows whichever tab is current and keeps
+/// Discover loaded under the other pages. A tab: that tab's own page (the system tab view keeps each tab alive).
+struct ShellPages: View {
+    @Environment(Router.self) private var router
+    let tab: Router.Tab?
+
+    var body: some View {
+        let current = tab ?? router.tab
+        let onDiscover = router.account == nil && current == .discover
         return ZStack {
-            DiscoverView()
-                .opacity(onDiscover ? 1 : 0)
-                .allowsHitTesting(onDiscover)
-                .accessibilityHidden(!onDiscover)
+            if tab == nil || tab == .discover {
+                DiscoverView()
+                    .opacity(onDiscover ? 1 : 0)
+                    .allowsHitTesting(onDiscover)
+                    .accessibilityHidden(!onDiscover)
+            }
             if let account = router.account {
                 switch account {
                 case .profile: ProfilePage()
@@ -114,7 +135,7 @@ struct AppShell: View {
                 case .downloads: DownloadsPage()
                 case .system: SystemPage()
                 }
-            } else if router.tab == .library {
+            } else if current == .library {
                 switch router.section {
                 case .library: LibraryPage()
                 case .likes: LikesPage()
@@ -122,7 +143,7 @@ struct AppShell: View {
                 case .history: HistoryPage()
                 case .activity: ActivityPage()
                 }
-            } else if router.tab == .search {
+            } else if current == .search {
                 SearchPage()
             }
         }
@@ -148,8 +169,7 @@ struct ShellHeader: View {
             Button { router.menuOpen.toggle() } label: {
                 Glyph(icon: .user, size: Th.icon, color: router.menuOpen ? Th.text : Th.text2)
                     .frame(width: Th.pRoundButton, height: Th.pRoundButton)
-                    .background(router.menuOpen ? Th.fill3 : Th.fill2, in: Circle())
-                    .overlay(Circle().strokeBorder(Th.line2, lineWidth: Th.lineW))
+                    .glass(Circle(), interactive: true)
                     .frame(width: Th.minTap, height: Th.minTap)
                     .contentShape(Rectangle())
             }
@@ -243,8 +263,7 @@ struct BackRow: View {
             Button { router.account = nil } label: {
                 Glyph(icon: .caretLeft, size: Th.pRoundButtonIcon)
                     .frame(width: Th.pRoundButton, height: Th.pRoundButton)
-                    .background(Th.fill2, in: Circle())
-                    .overlay(Circle().strokeBorder(Th.line2, lineWidth: Th.lineW))
+                    .glass(Circle(), interactive: true)
                     .frame(width: Th.minTap, height: Th.minTap)
                     .contentShape(Rectangle())
             }
@@ -472,9 +491,7 @@ struct AccountMenu: View {
             }
             .padding(Th.s6)
             .frame(width: Th.menuW)
-            .background(Th.solid, in: RoundedRectangle(cornerRadius: Th.rBox))
-            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line2, lineWidth: Th.lineW))
-            .shadow(color: .black.opacity(Th.shadowToast.a), radius: Th.shadowToast.blur / 2, y: Th.shadowToast.y)
+            .glass(RoundedRectangle(cornerRadius: Th.rBox))
             // Under the account button: its right edge lines up with the circle's, its top 4 pt below the circle.
             .padding(.top, (Th.header390 + Th.pRoundButton) / 2 + Th.s4)
             .padding(.trailing, Th.headerPadL390)
@@ -533,7 +550,17 @@ struct PressFade: ButtonStyle {
 
 extension View {
     /// The web player's `.p-glass`: `solid-2` at 90% over a blur, a `line-2` border and two shadows.
-    func glass<S: InsettableShape>(_ shape: S) -> some View {
+    /// The app's glass. iOS 26 and later: Liquid Glass, the frosted `regular` kind Veil Messenger's tab bar uses;
+    /// `interactive` makes it answer a touch, for buttons. Before iOS 26: the web player's frosted panel.
+    @ViewBuilder func glass<S: InsettableShape>(_ shape: S, interactive: Bool = false) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            panelGlass(shape)
+        }
+    }
+
+    private func panelGlass<S: InsettableShape>(_ shape: S) -> some View {
         // The shadows hang on the fill, so the icons and text on the glass cast none of their own.
         background {
             shape.fill(.ultraThinMaterial)

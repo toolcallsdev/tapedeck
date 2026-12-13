@@ -53,6 +53,7 @@
 		89D5868A9CFF77E07D1689A9 /* NowPlayingModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DDD5CC62A3D4B4C4415E3D9 /* NowPlayingModel.swift */; };
 		8D99E6FE3BE6F477EF39018C /* SearchPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D091F0EF46AF523CDC326960 /* SearchPage.swift */; };
 		94F2B07D90B2B9F12208148E /* TapeDeckKit in Frameworks */ = {isa = PBXBuildFile; productRef = 508E706CDA1FBB84BF8958F5 /* TapeDeckKit */; };
+		958A6C2C5271FA9F03BF43C9 /* GlassTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E4CC1B07A550C7C61F28423 /* GlassTabs.swift */; };
 		9DC886CC556CBC941A3998BD /* PlaylistDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C5B9647E38F8A8FCD54C24C /* PlaylistDetailView.swift */; };
 		A56BAC3F30A866FC1FA7EB23 /* SettingsParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FADD3F799704372C0807C3 /* SettingsParts.swift */; };
 		ACE63C846A9A4DAA3570AE30 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 436E2697F07EB48C53B2C779 /* CarPlaySceneDelegate.swift */; };
@@ -91,6 +92,7 @@
 		17F3851D0228E7A68281A7D1 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		18191020F6CE3D308F2A3E5C /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
 		1B89DD89F99656672989B505 /* Tapedeck.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Tapedeck.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E4CC1B07A550C7C61F28423 /* GlassTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassTabs.swift; sourceTree = "<group>"; };
 		1F13811437131F8DBE03ABBA /* AlbumPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumPage.swift; sourceTree = "<group>"; };
 		2011F56171F6809E6EAC8972 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2878F330552BB0D5F70B932F /* PlaylistDetailPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistDetailPage.swift; sourceTree = "<group>"; };
@@ -201,6 +203,7 @@
 				62303DF577B8BAC4731A6D62 /* BackroomsBridge.swift */,
 				520448C571E0BF4D355EBBA7 /* Demo+System.swift */,
 				D9B5D873B6E04F6DFBFA576C /* DiscoverView.swift */,
+				1E4CC1B07A550C7C61F28423 /* GlassTabs.swift */,
 				18191020F6CE3D308F2A3E5C /* LoginView.swift */,
 				A52220127D1603BE67D7E7D3 /* PairScanner.swift */,
 				7663A625E5B630A1B9195FC6 /* ProfileParts.swift */,
@@ -452,6 +455,7 @@
 				37C8F6D71A6C0A43E62AFB19 /* DownloadMenu.swift in Sources */,
 				73FC339F9176C647BA9A2766 /* DownloadStore.swift in Sources */,
 				7368992E7B91537D400B8C3A /* DownloadsPage.swift in Sources */,
+				958A6C2C5271FA9F03BF43C9 /* GlassTabs.swift in Sources */,
 				DFF4F221CDDD2D3800761E66 /* HistoryPage.swift in Sources */,
 				1F44CDAED62DB636B85E3877 /* LibraryPage.swift in Sources */,
 				C13B8D5D15AFFC686EB6A4CB /* LibraryParts.swift in Sources */,

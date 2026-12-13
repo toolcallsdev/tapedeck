@@ -93,6 +93,10 @@ struct Shared {
     /// could read as finished and be skipped).
     end_epoch: AtomicU64,
     finished_at: AtomicU64,
+    /// Held by the decoder's end mark and by a speaker rate switch, so the switch either clears an end marked
+    /// before it or the decoder sees `rate_changed` and decodes the ending again at the new rate. (A seek
+    /// serializes with the end mark through the producer lock.) Lock order: producer, end_lock, seek, error.
+    end_lock: Mutex<()>,
     error: Mutex<Option<String>>,
 }
 
@@ -104,6 +108,15 @@ impl Shared {
     fn cancel_end(&self) {
         self.eof.store(false, Ordering::Relaxed);
         self.end_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `cancel_end`, except after a failed song: it stays finished with its error (the app keeps a never-started
+    /// failed song current with Retry, and moves on from one that broke later), and no decoder is left to
+    /// finish it again, so clearing it would leave playback stuck silent.
+    fn cancel_end_unless_failed(&self) {
+        if self.error.lock().unwrap().is_none() {
+            self.cancel_end();
+        }
     }
 
     fn finished(&self) -> bool {
@@ -131,6 +144,7 @@ impl Shared {
             eof: AtomicBool::new(false),
             end_epoch: AtomicU64::new(0),
             finished_at: AtomicU64::new(NOT_FINISHED),
+            end_lock: Mutex::new(()),
             error: Mutex::new(None),
         }
     }
@@ -306,8 +320,10 @@ fn switch_to(
         // track's timestamp; start it cleanly at 0.0 instead.
         let target_pos = if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { 0.0 };
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
-        // over yet, and the re-seek decodes the ending again.
-        shared.cancel_end();
+        // over yet, and the re-seek decodes the ending again. Under end_lock until `rate_changed` is set, so
+        // the decoder can't mark the end in between (see `Shared::end_lock`).
+        let _end = shared.end_lock.lock().unwrap();
+        shared.cancel_end_unless_failed();
         shared.out_rate.store(rate, Ordering::Relaxed);
         // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
         // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
@@ -582,14 +598,16 @@ fn decode_track(
     // so a decoder that is replaced can't set eof (or an error) again after they cleared it.
     // The end of the stream is not the end when a seek came in after this pass's seek check: `seek` asks for it
     // under the same lock, so either this sees it (and the loop goes to it) or the seek clears this eof after.
+    // The same for a speaker rate switch (`rate_changed`, under end_lock): the loop re-decodes the ending.
     let mark_end = |msg: Option<String>| {
         let _prod = producer.lock().unwrap();
+        let _end = shared.end_lock.lock().unwrap();
         if stale() {
             return;
         }
         match msg {
             Some(msg) => *shared.error.lock().unwrap() = Some(msg),
-            None if seek.lock().unwrap().is_some() => return,
+            None if seek.lock().unwrap().is_some() || shared.rate_changed.load(Ordering::Acquire) => return,
             None => {}
         }
         shared.eof.store(true, Ordering::Release);
@@ -640,7 +658,10 @@ fn decode_track(
                 *pending = Some(shared.position());
             }
         }
-        if let Some(to) = seek.lock().unwrap().take() {
+        // Taken out first: in an `if let` scrutinee the guard would stay held across `format.seek` (which can
+        // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
+        let pending = seek.lock().unwrap().take();
+        if let Some(to) = pending {
             let to = to.max(0.0);
             let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
             let landed = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
@@ -860,11 +881,8 @@ impl AudioBackend for NativePlayer {
             let _prod = self.producer.lock().unwrap();
             *t.seek.lock().unwrap() = Some(seconds);
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
-            // song) in the moment before the decoder gets to the seek. Not after a failed load, though: no
-            // decoder is left to finish it again, so playback would stick silent.
-            if self.shared.error.lock().unwrap().is_none() {
-                self.shared.cancel_end();
-            }
+            // song) in the moment before the decoder gets to the seek.
+            self.shared.cancel_end_unless_failed();
         }
     }
     fn set_volume(&mut self, volume: f32) {
@@ -1121,6 +1139,13 @@ mod tests {
         let mut out = vec![0.0f32; 64];
         cb.render(&mut out, 2, &mut cons, &s);
         assert!(s.finished(), "the new song's own end must count");
+        // A speaker switch (or seek) after a failed song keeps it finished: no decoder is left to end it again.
+        *s.error.lock().unwrap() = Some("stream error".into());
+        s.cancel_end_unless_failed();
+        assert!(s.finished(), "a rate switch after a failed song would leave playback stuck");
+        *s.error.lock().unwrap() = None;
+        s.cancel_end_unless_failed();
+        assert!(!s.finished());
     }
 
     #[test]

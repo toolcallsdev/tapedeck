@@ -108,7 +108,7 @@ struct CoverShelf: View {
             .padding(.horizontal, Th.pageInset390)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Th.shelfGap390) {
-                    ForEach(Array(shelf.items.enumerated()), id: \.offset) { i, t in CoverTile(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) } }
+                    ForEach(Array(shelf.items.enumerated()), id: \.offset) { i, t in CoverTile(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t) }
                 }
                 .scrollTargetLayout()
             }
@@ -131,7 +131,7 @@ struct QuickShelf: View {
             Text(shelf.title).style(Th.section).accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, Th.pageInset390)
             VStack(spacing: 0) {
-                ForEach(Array(shelf.items.prefix(Th.quickRows390).enumerated()), id: \.offset) { i, t in SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) } }
+                ForEach(Array(shelf.items.prefix(Th.quickRows390).enumerated()), id: \.offset) { i, t in SongRow(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t) }
             }
             .padding(.top, Th.s12)
         }

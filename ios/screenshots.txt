@@ -13,3 +13,4 @@ playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
 library -TapedeckDemo -TapedeckOpen Library
 likes -TapedeckDemo -TapedeckOpen Likes
 activity -TapedeckDemo -TapedeckOpen Activity
+downloads -TapedeckDemo -TapedeckOpen Downloads

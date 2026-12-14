@@ -1,7 +1,8 @@
 """Your week, month or year in Tapedeck, built from one account's listening.
 
-A "play" event is one listen. Minutes add the song length of every listen that reached the end (a "finish" event);
-a finished song whose length was never stored is counted in `untimed` instead of guessed. Likes brought over from
+A "play" event is one listen. Minutes add the time each listen ran, as Profile always counted it and as Wrapped
+does: from the play to the next play, finish or skip, at most the song's length (10 minutes when unknown,
+`untimed` counts those) and at most 30 minutes. A song skipped after 40 seconds adds 40 seconds. Likes brought over from
 another service (`imported` events) are not listening and never count.
 Listening history brought over from Spotify (the `outside_plays` table) is listening: each of those plays counts as a
 play, and the time it ran counts as minutes, together with Tapedeck's own. A song is the same song across both when
@@ -61,7 +62,7 @@ def build(store: Store, period: str, tz_offset_min: int = 0, now: float | None =
     shift = timedelta(minutes=tz_offset_min)
     rows = store.db.execute(
         "SELECT ts, video_id, title, artist, artists_json, artist_id, cover, event, duration FROM events"
-        " WHERE account=? AND event IN ('play','finish') AND NOT imported AND ts>=? AND ts<? ORDER BY ts, rowid",
+        " WHERE account=? AND event IN ('play','finish','skip') AND NOT imported AND ts>=? AND ts<? ORDER BY ts, rowid",
         (store.account, lo, hi)).fetchall()
     outside = store.db.execute(
         "SELECT ts, title, artist, ms FROM outside_plays WHERE account=? AND ts>=? AND ts<? ORDER BY ts",
@@ -77,19 +78,20 @@ def build(store: Store, period: str, tz_offset_min: int = 0, now: float | None =
     def day(ts: float) -> None:
         days[(datetime.fromtimestamp(ts, UTC) - shift).strftime("%Y-%m-%d")] += 1
 
-    for r in rows:
+    for i, r in enumerate(rows):
         credited = _row_artists(r) or [r["artist"] or ""]
         key = _song_key(r["title"], credited[0])
         prev = info.setdefault(key, {"video_id": None, "title": r["title"], "artist": r["artist"], "cover": None})
         for field in ("video_id", "title", "artist", "cover"):
             if r[field]:
                 prev[field] = r[field]
-        if r["event"] == "finish":
-            if r["duration"]:
-                seconds += r["duration"]
-            else:
-                untimed += 1
+        if r["event"] != "play":  # a finish or skip only marks where the play before it stopped
             continue
+        # The time it ran: to the next play, finish or skip (or now, or the period's end), at most its length.
+        end = rows[i + 1]["ts"] if i + 1 < len(rows) else min(now, hi)
+        if not r["duration"]:
+            untimed += 1
+        seconds += max(0.0, min(end - r["ts"], r["duration"] or Store.UNKNOWN_LENGTH, Store.LONGEST_PLAY))
         plays[key] += 1
         day(r["ts"])
         seen: set[str] = set()

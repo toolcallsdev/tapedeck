@@ -361,7 +361,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1600;
+				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					42F6F62448241F9F3C19DF57 = {
 						DevelopmentTeam = "";
@@ -652,7 +652,7 @@
 				TAPEDECK_CARPLAY_SIGNING_NO = Automatic;
 				TAPEDECK_CARPLAY_SIGNING_YES = Manual;
 				TAPEDECK_CARPLAY_SWIFT_YES = TAPEDECK_CARPLAY;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -683,7 +683,7 @@
 				TAPEDECK_CARPLAY_SIGNING_NO = Automatic;
 				TAPEDECK_CARPLAY_SIGNING_YES = Manual;
 				TAPEDECK_CARPLAY_SWIFT_YES = TAPEDECK_CARPLAY;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};

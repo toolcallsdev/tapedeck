@@ -50,7 +50,10 @@ final class OnboardingModel {
         #endif
         guard let client = session.client else { return }
         do {
-            taste.suggested(try await client.tasteSuggest())
+            let suggested = try await client.tasteSuggest()
+            taste.suggested(suggested)
+            let urls = suggested.artists.compactMap { $0.cover.flatMap { client.coverURL($0, px: 300) } }
+            CoverLoader.shared.prefetch(urls)
         } catch ClientError.unauthorized {
             session.signedOut()
         } catch {

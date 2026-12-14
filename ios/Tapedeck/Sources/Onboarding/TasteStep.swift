@@ -149,7 +149,7 @@ private struct ArtistTile: View {
                         Circle().fill(Th.accentHalo).frame(width: box, height: box)
                         Circle().fill(Th.accent).frame(width: ring, height: ring)
                     }
-                    Cover(url: artist.cover, px: 320, size: Th.pickPhoto, radius: Th.pickPhoto / 2)
+                    Cover(url: artist.cover, px: 300, size: Th.pickPhoto, radius: Th.pickPhoto / 2)
                         .opacity(dim ? Th.pickDim : 1)
                 }
                 .frame(width: box, height: box)

@@ -1,0 +1,37 @@
+# One screenshot per line for CI: <name> <launch arguments>. Debug builds only.
+login -TapedeckSignedOut
+scan-error -TapedeckSignedOut -TapedeckScan https://example.com/menu
+discover -TapedeckDemo
+search -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame
+search-songs -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Songs
+search-albums -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Albums
+search-artists -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Artists
+search-empty -TapedeckDemo -TapedeckOpen Search
+search-spotify -TapedeckDemo -TapedeckOpen Search -TapedeckQuery https://open.spotify.com/album/79dL7FLiJFOO0EoehUHQBv
+album -TapedeckDemo -TapedeckOpen Search -TapedeckPush album
+artist -TapedeckDemo -TapedeckOpen Search -TapedeckPush artist
+playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
+library -TapedeckDemo -TapedeckOpen Library
+likes -TapedeckDemo -TapedeckOpen Likes
+activity -TapedeckDemo -TapedeckOpen Activity
+downloads -TapedeckDemo -TapedeckOpen Downloads
+profile -TapedeckDemo -TapedeckOpen Profile
+profile-lists -TapedeckDemo -TapedeckOpen Profile -TapedeckScrollTo playlists
+profile-pair -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms unpaired
+profile-listening -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms listening
+history -TapedeckDemo -TapedeckOpen History
+privacy -TapedeckDemo -TapedeckOpen Privacy
+privacy-rules -TapedeckDemo -TapedeckOpen Privacy -TapedeckScrollTo rules
+system -TapedeckDemo -TapedeckOpen System
+system-permissions -TapedeckDemo -TapedeckOpen System -TapedeckBottom
+onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
+onboarding-done -TapedeckDemo -TapedeckOnboard Done
+nowplaying -TapedeckDemo -TapedeckOpen NowPlaying
+nowplaying-upnext -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckUpNext
+playlists -TapedeckDemo -TapedeckOpen Playlists
+playlists-open -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists playlist
+playlists-importing -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists importing
+import -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import
+import-running -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-running
+import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done -TapedeckBottom
+import-guides -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import -TapedeckBottom

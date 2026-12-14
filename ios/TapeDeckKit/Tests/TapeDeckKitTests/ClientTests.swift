@@ -1,0 +1,75 @@
+import Foundation
+import XCTest
+@testable import TapeDeckKit
+
+/// Answers requests from a table instead of the network, and records what was asked.
+final class StubProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var answer: (Int, String) = (200, "{}")
+    nonisolated(unsafe) static var seen: [URLRequest] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        var r = request
+        if let s = request.httpBodyStream {
+            s.open(); var d = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+            while s.hasBytesAvailable { let n = s.read(&buf, maxLength: buf.count); if n <= 0 { break }; d.append(buf, count: n) }
+            s.close(); r.httpBody = d
+        }
+        Self.seen.append(r)
+        let (code, body) = Self.answer
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+final class ClientTests: XCTestCase {
+    var client: Client!
+
+    override func setUpWithError() throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        client = try Client(address: "http://h:4540", session: URLSession(configuration: cfg))
+        StubProtocol.seen = []
+    }
+
+    func testLoginPostsCredentialsAndReturnsToken() async throws {
+        StubProtocol.answer = (200, #"{"token":"abc","account":"owner","username":"ak"}"#)
+        let l = try await client.login(username: "ak", password: "pw")
+        XCTAssertEqual(l.token, "abc")
+        let r = try XCTUnwrap(StubProtocol.seen.first)
+        XCTAssertEqual(r.httpMethod, "POST")
+        XCTAssertEqual(r.url?.path, "/api/login")
+        XCTAssertNil(r.value(forHTTPHeaderField: "Authorization"))
+        let body = try JSONSerialization.jsonObject(with: r.httpBody ?? Data()) as? [String: String]
+        XCTAssertEqual(body, ["username": "ak", "password": "pw"])
+    }
+
+    func testWrongPasswordIsUnauthorized() async {
+        StubProtocol.answer = (401, "{}")
+        do { _ = try await client.login(username: "ak", password: "no"); XCTFail("signed in") }
+        catch { XCTAssertEqual(error, .unauthorized) }
+    }
+
+    func testFeedSendsBearerToken() async throws {
+        StubProtocol.answer = (200, #"{"generated":1.0,"shelves":[]}"#)
+        let f = try await client.with(token: "tok").feed()
+        XCTAssertTrue(f.shelves.isEmpty)
+        XCTAssertEqual(StubProtocol.seen.first?.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        XCTAssertEqual(StubProtocol.seen.first?.url?.path, "/api/feed")
+    }
+
+    func testRejectionShowsTheServersWords() async {
+        StubProtocol.answer = (400, #"{"error":"Paste a playlist link"}"#)
+        do { _ = try await client.with(token: "t").feed(); XCTFail() }
+        catch { XCTAssertEqual(error, .rejected("Paste a playlist link")) }
+    }
+
+    func testNonTapedeckAnswerIsADecodeError() async {
+        StubProtocol.answer = (200, "<html>router login</html>")
+        do { _ = try await client.health(); XCTFail() }
+        catch { if case .decode = error {} else { XCTFail("\(error)") } }
+    }
+}

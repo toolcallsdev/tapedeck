@@ -1,0 +1,558 @@
+import Observation
+import SwiftUI
+import TapeDeckKit
+
+/// The account's Backrooms link, song links and Listen Along: the Mac app's `player/desktop/src/backrooms.rs` on the
+/// phone. The difference is where the link lives. The TapeDeck server holds it for the whole account, so this app
+/// stores no Backrooms token:
+/// - What this phone plays goes to the server (`POST /api/backrooms/now`), which checks the privacy rules and tells
+///   Backrooms.
+/// - A pairing code is traded for a link, shown for a Yes or No, handed to the server, and dropped.
+/// - Listen Along uses the bearer that comes inside its own link, in memory, for as long as the stream is open.
+@MainActor @Observable
+final class BackroomsLink {
+    /// nil: this server has no account link (an older server), or this sign-in isn't the owner's.
+    private(set) var status: BackroomsStatus?
+    /// The pairing code being typed.
+    var code = ""
+    private(set) var pairing = false
+    /// A connect or disconnect is on its way to the server.
+    private(set) var busy = false
+    /// "Pause sharing" on this phone: it stops saying what it plays. The Mac app's own pause is `status.paused`.
+    private(set) var pausedHere = false
+    /// The friend this phone is listening along with.
+    private(set) var following: String?
+    /// The Mac app's toast. The toast clears it when it leaves.
+    var notice: String?
+    /// A fresh link waiting for "Share your public listening activity with …?".
+    private(set) var confirm: BackroomsPairing?
+    /// A song or Listen Along link from outside the app, waiting for a Yes. Any app or website can open one, so
+    /// nothing plays, and nothing is told to Backrooms, until the person says so.
+    private(set) var ask: DeepLink?
+
+    private static let pausedKey = "backrooms-paused-here"
+
+    @ObservationIgnored private weak var session: Session?
+    @ObservationIgnored private weak var player: Player?
+    @ObservationIgnored private let api = BackroomsAPI.shared
+    @ObservationIgnored private var started = false
+    /// A link that opened the app, or came while signed out, waits for the sign-in.
+    @ObservationIgnored private var waiting: DeepLink?
+    @ObservationIgnored private var pairSeq = 0
+
+    // What this phone plays, for the server.
+    @ObservationIgnored private var publisher = ActivityPublisher()
+    /// The server was told about a song and has not been told it stopped.
+    @ObservationIgnored private var active = false
+    /// The server has no route for this, or said this sign-in may not use it.
+    @ObservationIgnored private var refused = false
+    /// The newest report not sent yet (`.some(nil)`: nothing plays). One request at a time, in order.
+    @ObservationIgnored private var queued: NowPlaying??
+    @ObservationIgnored private var sending = false
+    /// After a failed report, the next one waits until then (seconds of uptime), not the next player tick.
+    @ObservationIgnored private var retryAt: TimeInterval = 0
+
+    // Listen Along.
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var stream: Task<Void, Never>?
+    @ObservationIgnored private var frame: (frame: FollowFrame, at: ContinuousClock.Instant)?
+    @ObservationIgnored private var loading: String?
+    /// The song Listen Along put on.
+    @ObservationIgnored private var put: String?
+    /// The song the player should hold while following. Another one means you picked something else.
+    @ObservationIgnored private var expected: String?
+    @ObservationIgnored private var playAt = 0
+
+    private var demo: Bool {
+        #if DEBUG
+        return session?.demoFeed != nil
+        #else
+        return false
+        #endif
+    }
+
+    private var signedIn: Bool { session?.signedIn == true }
+
+    // MARK: start, sign-in changes
+
+    func start(session: Session, player: Player) {
+        guard !started else { return }
+        started = true
+        self.session = session
+        self.player = player
+        #if DEBUG
+        if session.demoFeed != nil {
+            // Demo mode has no server: `-TapedeckBackrooms unpaired` or `listening` picks what to show.
+            let state = DebugLaunch.value("-TapedeckBackrooms")
+            status = state == "unpaired" ? BackroomsStatus() : BackroomsStatus(connected: true, username: "rowan")
+            if state == "listening" { following = "alice" }
+            return
+        }
+        #endif
+        pausedHere = UserDefaults.standard.bool(forKey: Self.pausedKey)
+        watchPlayer()
+        sessionChanged()
+    }
+
+    func sessionChanged() {
+        guard started, !demo else { return }
+        guard signedIn else {
+            detach()
+            pairSeq += 1
+            pairing = false
+            if let fresh = confirm { drop(fresh) }
+            confirm = nil
+            ask = nil
+            status = nil
+            refused = false
+            active = false
+            queued = nil
+            publisher = ActivityPublisher()
+            return
+        }
+        Task {
+            await refresh()
+            if let link = waiting {
+                waiting = nil
+                consider(link)
+            }
+        }
+    }
+
+    /// Asks the server for the account's link. The Mac app can change it at any time.
+    func refresh() async {
+        guard started, !demo, signedIn, let client = session?.client else { return }
+        do {
+            let fresh = try await client.backrooms()
+            guard current(client) else { return }   // signed out, or another account, while it was asked
+            status = fresh
+            refused = false
+            report()
+        } catch ClientError.notFound, ClientError.status(403) {
+            if current(client) { status = nil }
+        } catch {}   // offline: keep what was known
+    }
+
+    /// `asked` is still this phone's sign-in.
+    private func current(_ asked: Client) -> Bool {
+        signedIn && session?.client?.token == asked.token && session?.client?.base == asked.base
+    }
+
+    private func say(_ text: String) { notice = text }
+
+    // MARK: links
+
+    /// A `tapedeck://` link from Backrooms or a shared song.
+    func open(_ url: URL) {
+        guard !demo else { return }
+        #if DEBUG
+        let local = true
+        #else
+        let local = false
+        #endif
+        guard let link = DeepLink.parse(url.absoluteString, allowLocal: local) else { return }
+        // Any app may register tapedeck:// too, and iOS doesn't say which one gets a link, so a pairing code in a
+        // link could reach another app first. On the phone the code is typed on the Profile page instead.
+        if case .pair = link {
+            say("To connect Backrooms, type its code on your Profile page.")
+            return
+        }
+        guard started, signedIn else { waiting = link; return }
+        consider(link)
+    }
+
+    /// A song or Listen Along link asks first. (Pairing links never get here: see `open`.)
+    private func consider(_ link: DeepLink) {
+        ask = link
+    }
+
+    /// The answer to "Play this song?" or "Listen along with …?".
+    func answerLink(yes: Bool) {
+        let link = ask
+        ask = nil
+        guard yes, signedIn, let link else { return }
+        handle(link)
+    }
+
+    private func handle(_ link: DeepLink) {
+        switch link {
+        case .pair(let origin, let code):
+            guard !pairing else { return }
+            pairing = true
+            pairSeq += 1
+            let seq = pairSeq
+            Task {
+                let result = await api.pair(origin: origin, code: code, deviceLabel: "iPhone")
+                paired(seq, result)
+            }
+        case .play(let id, let seconds):
+            detach()
+            playAt = seconds
+            lookup(id)
+        case .follow(let origin, let host, let token):
+            detach()
+            following = host
+            expected = player?.current?.videoId
+            report()   // a follower shares nothing
+            let gen = generation
+            let updates = api.follow(origin: origin, host: host, token: token)
+            stream = Task { [weak self] in
+                for await update in updates {
+                    guard !Task.isCancelled else { return }
+                    self?.followed(gen, update)
+                }
+            }
+        }
+    }
+
+    // MARK: connect, pause, disconnect
+
+    /// "Connect": no code opens Backrooms, where the code is; a code pairs.
+    func connect(open: (URL) -> Void) {
+        guard !pairing, !demo else { return }
+        let typed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        code = ""
+        if typed.isEmpty {
+            if let url = URL(string: DeepLink.backrooms) { open(url) }
+        } else if DeepLink.pairingCode(typed) {
+            handle(.pair(origin: DeepLink.backrooms, code: typed))
+        } else {
+            say("Enter the 12-character code from Backrooms.")
+        }
+    }
+
+    private func paired(_ seq: Int, _ result: BackroomsPairing?) {
+        guard seq == pairSeq else {
+            if let result { drop(result) }
+            return
+        }
+        pairing = false
+        guard let result else {
+            say("Could not connect. Get a fresh Backrooms code.")
+            return
+        }
+        // A website may open a pairing link. Show who it is before sharing any listening.
+        if let older = confirm { drop(older) }
+        confirm = result
+    }
+
+    /// The answer to "Share your public listening activity with …?".
+    func answer(_ fresh: BackroomsPairing, yes: Bool) {
+        confirm = nil
+        guard yes, signedIn, let client = session?.client else {
+            drop(fresh)
+            return
+        }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let adopted = try await client.adoptBackrooms(base: fresh.origin, token: fresh.token, username: fresh.username, paused: false)
+                guard current(client) else { return }
+                status = adopted
+                refused = false
+                setPausedHere(false)
+                publisher = ActivityPublisher()
+                say("Connected to Backrooms.")
+            } catch {
+                drop(fresh)
+                say("Could not save this connection.")
+                return
+            }
+            busy = false
+            report()
+        }
+    }
+
+    /// Ends a link that will not be used.
+    private func drop(_ link: BackroomsPairing) {
+        Task {
+            let gone = await api.revoke(origin: link.origin, token: link.token)
+            if !gone { say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.") }
+        }
+    }
+
+    func togglePause() {
+        setPausedHere(!pausedHere)
+        report()
+    }
+
+    private func setPausedHere(_ paused: Bool) {
+        pausedHere = paused
+        if !demo { UserDefaults.standard.set(paused, forKey: Self.pausedKey) }
+    }
+
+    /// Takes down this phone's song and removes the server's copy of the link. The link itself ends in the Mac app
+    /// or in Backrooms: this app has no token to end it with.
+    func disconnect() {
+        guard !busy else { return }
+        if demo {
+            status = BackroomsStatus()
+            return
+        }
+        guard let client = session?.client else { return }
+        busy = true
+        queued = nil
+        active = false
+        publisher = ActivityPublisher()
+        Task {
+            defer { busy = false }
+            _ = try? await client.reportNow(nil)
+            do {
+                status = try await client.forgetBackrooms()
+                say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
+            } catch {
+                say("Not changed: \(errorWords(error))")
+            }
+        }
+    }
+
+    // MARK: what this phone plays
+
+    private func watchPlayer() {
+        guard let player else { return }
+        withObservationTracking {
+            _ = player.current
+            _ = player.isPlaying
+            _ = player.time
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.playerChanged()
+                self?.watchPlayer()
+            }
+        }
+    }
+
+    private func playerChanged() {
+        // The Mac app leaves Listen Along when you pick something else to play. Here that shows as a song Listen
+        // Along didn't put on.
+        if stream != nil, player?.current?.videoId != expected { detach() }
+        report()
+    }
+
+    /// Tells the server about a new song, play or pause, a seek, and every two minutes while a song plays.
+    private func report() {
+        guard !demo, !busy, !refused, let player, let status, status.connected else { return }
+        let sharing = following == nil && !pausedHere && !status.paused
+        guard sharing, let track = player.current, let id = track.videoId, DeepLink.videoId(id) else {
+            if active {
+                active = false
+                publisher = ActivityPublisher()
+                enqueue(nil)
+            }
+            return
+        }
+        let duration = player.duration > 0 ? Self.ms(player.duration) : nil
+        let position = min(Self.ms(player.time), duration ?? UInt64(Int32.max))
+        let paused = !player.isPlaying
+        // The server checks the privacy rules itself, so here every song counts as public.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= retryAt, publisher.observe(id: id, positionMs: position, paused: paused, isPrivate: false,
+                                                now: now) == .publish else { return }
+        active = true
+        enqueue(NowPlaying(videoId: id, title: track.title, artist: track.artists.isEmpty ? nil : track.artistLine,
+                           album: track.album, positionMs: Int(position), durationMs: duration.map { Int($0) }, paused: paused))
+    }
+
+    private func enqueue(_ now: NowPlaying?) {
+        queued = .some(now)
+        guard !sending, let client = session?.client else { return }
+        sending = true
+        Task {
+            defer { sending = false }
+            while let next = queued {
+                queued = nil
+                // Another sign-in since this loop began: its songs go with its own client, not this one.
+                guard current(client) else { queued = nil; return }
+                do {
+                    _ = try await client.reportNow(next)
+                    retryAt = 0
+                } catch ClientError.notFound, ClientError.status(403) {
+                    refused = true
+                    queued = nil
+                } catch ClientError.unauthorized {
+                    queued = nil
+                    if current(client) { session?.signedOut() }
+                } catch {
+                    // Not known to have arrived: send again, but not on every tick while offline.
+                    publisher = ActivityPublisher()
+                    retryAt = ProcessInfo.processInfo.systemUptime + 15
+                }
+            }
+        }
+    }
+
+    // MARK: Listen Along
+
+    /// "Leave". The song plays on.
+    func leave() {
+        if demo { following = nil }
+        detach()
+    }
+
+    private func detach() {
+        generation += 1
+        stream?.cancel()
+        stream = nil
+        frame = nil
+        loading = nil
+        put = nil
+        expected = nil
+        if following != nil {
+            following = nil
+            report()
+        }
+    }
+
+    private func followed(_ gen: Int, _ update: FollowUpdate) {
+        guard gen == generation, stream != nil else { return }
+        guard case .activity(let next) = update.event else {
+            detach()
+            say("Listen Along ended.")
+            return
+        }
+        if let old = frame, old.frame.serverNowMs > next.serverNowMs { return }
+        frame = (next, update.at)
+        // A song you put on yourself has your own queue behind it, so Listen Along starts it again by itself.
+        guard put == next.itemId, player?.current?.videoId == next.itemId else {
+            lookup(next.itemId)
+            return
+        }
+        loading = nil
+        apply(nil)
+    }
+
+    private func lookup(_ id: String) {
+        guard loading != id, let client = session?.client else { return }
+        loading = id
+        let gen = generation
+        Task {
+            let track = try? await client.listenAlongTrack(id)
+            loaded(gen, id, track?.videoId == id ? track : nil)
+        }
+    }
+
+    private func loaded(_ gen: Int, _ id: String, _ track: Track?) {
+        guard gen == generation, loading == id else { return }
+        loading = nil
+        guard let track, ShelfQueue.playable(track) else {
+            detach()
+            say("Could not load this song.")
+            return
+        }
+        apply(track)
+    }
+
+    /// Puts the player where the friend is: a new song from the friend's position, or a seek when this phone is more
+    /// than 2.5 s away. With no friend (a song link) the song starts at the link's time.
+    private func apply(_ track: Track?) {
+        guard let player, let client = session?.client else { return }
+        var seek: Double?
+        var paused = false
+        if let got = frame {
+            let elapsed = Self.seconds(since: got.at)
+            if track != nil {
+                seek = Double(got.frame.target(elapsed: elapsed)) / 1000
+            } else {
+                seek = got.frame.seek(localMs: Self.ms(player.time), elapsed: elapsed)
+            }
+            paused = got.frame.paused
+        } else {
+            seek = Double(playAt)
+        }
+        if var track {
+            // The player can seek only inside a length it knows; the friend's stream says it when the server doesn't.
+            if (track.duration ?? 0) <= 0, let ms = frame?.frame.durationMs, ms >= 1000 { track.duration = Int(ms / 1000) }
+            put = track.videoId
+            expected = track.videoId
+            player.play([track], at: 0, client: client)
+            if let length = track.duration, let at = seek { seek = min(at, Double(length)) }
+        }
+        if let seek, seek > 0 || track == nil { player.seek(to: seek) }
+        if paused {
+            if player.isPlaying { player.pause() }
+        } else if !player.isPlaying {
+            player.resume()
+        }
+    }
+
+    private static func ms(_ seconds: Double) -> UInt64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return UInt64((min(seconds, Double(Int32.max) / 1000) * 1000).rounded())
+    }
+
+    private static func seconds(since start: ContinuousClock.Instant) -> Double {
+        let c = start.duration(to: .now).components
+        return max(0, Double(c.seconds) + Double(c.attoseconds) / 1e18)
+    }
+}
+
+/// Puts the link on the app's frame: the Mac app's "Listening along with @friend" bar above the page, its toast above
+/// the capsule, the "Connect Backrooms" question, and `tapedeck://` links.
+private struct BackroomsLinks: ViewModifier {
+    @Environment(Session.self) private var session
+    @Environment(Player.self) private var player
+    @Environment(\.scenePhase) private var phase
+    @State private var link = BackroomsLink()
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let host = link.following, session.signedIn { followBar(host) }
+            }
+            .overlay {
+                // The toast sits above the Mac frame's capsule. The phone's dock is taller (the tabs, then the
+                // capsule), so here the toast goes up by the difference.
+                Color.clear.libraryToast($link.notice).padding(.bottom, Self.toastLift).allowsHitTesting(false)
+            }
+            .environment(link)
+            .onOpenURL { link.open($0) }
+            .task { link.start(session: session, player: player) }
+            .onChange(of: session.signedIn) { _, _ in link.sessionChanged() }
+            .onChange(of: phase) { _, now in
+                if now == .active { Task { await link.refresh() } }
+            }
+            .alert(Self.askTitle(link.ask), isPresented: Binding(get: { link.ask != nil }, set: { _ in }), presenting: link.ask) { _ in
+                Button("Yes") { link.answerLink(yes: true) }
+                Button("No", role: .cancel) { link.answerLink(yes: false) }
+            } message: { asked in
+                Text(Self.askLine(asked))
+            }
+            .alert("Connect Backrooms", isPresented: Binding(get: { link.confirm != nil }, set: { _ in }), presenting: link.confirm) { fresh in
+                Button("Yes") { link.answer(fresh, yes: true) }
+                Button("No", role: .cancel) { link.answer(fresh, yes: false) }
+            } message: { fresh in
+                Text("Share your public listening activity with @\(fresh.username) on \(fresh.origin)?")
+            }
+    }
+
+    private static func askTitle(_ link: DeepLink?) -> String {
+        if case .follow(_, let host, _) = link { return "Listen along with @\(host)?" }
+        return "Play a shared song?"
+    }
+
+    private static func askLine(_ link: DeepLink) -> String {
+        if case .follow(_, let host, _) = link { return "Tapedeck will play what @\(host) plays until you leave." }
+        return "A link asks Tapedeck to play a song."
+    }
+
+    private static let toastLift = Th.pTabsH + Th.pCapsuleGap + Th.pCapsuleH - Th.pDockLift - Th.capsuleBottom390 - Th.capsuleH390
+
+    private func followBar(_ host: String) -> some View {
+        HStack(spacing: Th.s8) {
+            Text("Listening along with @\(host)").style(Th.label, Th.accent).lineLimit(1)
+            Spacer(minLength: 0)
+            ProfileUI.PillButton(label: "Leave", small: true) { link.leave() }
+                .accessibilityIdentifier("listen-along-leave")
+        }
+        // The Mac's bar is the 28 pt pill with 4 above and below; the pill's 44 pt tap target reaches past it.
+        .padding(.vertical, Th.s4 - (Th.minTap - Th.buttonSmH) / 2)
+        .padding(.horizontal, Th.s12)
+        .accessibilityIdentifier("listen-along-bar")
+    }
+}
+
+extension View {
+    /// The Backrooms link, Listen Along and `tapedeck://` links for everything inside.
+    func backroomsLinks() -> some View { modifier(BackroomsLinks()) }
+}

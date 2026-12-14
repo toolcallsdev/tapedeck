@@ -1,0 +1,155 @@
+import Foundation
+
+/// What went wrong talking to the server, in words a person can read.
+public enum ClientError: Error, Equatable, LocalizedError {
+    case unauthorized
+    case notFound
+    case status(Int)
+    case network(String)
+    case badAddress(String)
+    case decode(String)
+    /// A 400 with the server's own words (`{"error": ...}`).
+    case rejected(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unauthorized: "Wrong username or password, or you were signed out."
+        case .notFound: "Not found."
+        case .status(let s): "The server said \(s)."
+        case .network(let m): "Can't reach the server (\(m))."
+        case .badAddress(let a): "That isn't a server address: \(a)"
+        case .decode: "The server's answer didn't make sense. Is this a tapedeck server?"
+        case .rejected(let m): m
+        }
+    }
+}
+
+/// The TapeDeck server API, as the Mac app's `player/core/src/client.rs` uses it.
+/// Bearer token in the Authorization header; `?t=<token>` on stream and cover URLs, for players that can't set headers.
+public struct Client: Sendable {
+    public let base: URL
+    public let token: String?
+    let session: URLSession
+
+    public init(address: String, token: String? = nil, session: URLSession = .shared) throws(ClientError) {
+        var s = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.contains("://") { s = "http://" + s }
+        guard var c = URLComponents(string: s), let scheme = c.scheme, ["http", "https"].contains(scheme), c.host?.isEmpty == false else {
+            throw .badAddress(address)
+        }
+        if !c.path.hasSuffix("/") { c.path += "/" }
+        guard let url = c.url else { throw .badAddress(address) }
+        self.base = url
+        self.token = token
+        self.session = session
+    }
+
+    /// True when a password would cross the internet unencrypted: plain http to a host that isn't on the home
+    /// network (a private or loopback IP, a `.local` name or a bare name). Sign-in warns before it sends one.
+    public var sendsPasswordInClear: Bool {
+        guard base.scheme == "http", let host = base.host?.lowercased() else { return false }
+        if host == "localhost" || host.hasSuffix(".local") || !host.contains(".") { return false }
+        let p = host.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return true }
+        switch (p[0], p[1]) {
+        case (10, _), (127, _), (192, 168), (169, 254): return false
+        case (172, 16...31): return false
+        case (100, 64...127): return false // Tailscale's address range: the tailnet encrypts it
+        default: return true
+        }
+    }
+
+    public func with(token: String?) -> Client {
+        Client(base: base, token: token, session: session)
+    }
+
+    private init(base: URL, token: String?, session: URLSession) {
+        self.base = base; self.token = token; self.session = session
+    }
+
+    /// `path` is relative, e.g. `api/feed`.
+    public func url(_ path: String, _ query: [(String, String)] = []) -> URL {
+        var c = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty {
+            c.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+            // URLComponents leaves ":" "/" "&" "=" "+" unescaped inside values; the server wants them encoded.
+            c.percentEncodedQuery = query.map { "\(Self.escape($0.0))=\(Self.escape($0.1))" }.joined(separator: "&")
+        }
+        return c.url!
+    }
+
+    static func escape(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    public func streamURL(_ videoId: String) -> URL {
+        url("api/stream/\(videoId)", token.map { [("t", $0)] } ?? [])
+    }
+
+    /// Cover art proxied through the server, sized `px`.
+    public func coverURL(_ cover: String, px: Int) -> URL {
+        var q = [("u", cover), ("s", String(px))]
+        if let token { q.append(("t", token)) }
+        return url("api/cover", q)
+    }
+
+    // MARK: requests
+
+    func request(_ method: String, _ path: String, query: [(String, String)] = [], body: [String: String]? = nil,
+                 timeout: TimeInterval = 120, auth: Bool = true) -> URLRequest {
+        var r = URLRequest(url: url(path, query), timeoutInterval: timeout)
+        r.httpMethod = method
+        if auth, let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return r
+    }
+
+    func send<T: Decodable>(_ r: URLRequest) async throws(ClientError) -> T {
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await session.data(for: r) } catch { throw .network(error.localizedDescription) }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        switch status {
+        case 200...299:
+            do { return try Self.decoder.decode(T.self, from: data) } catch { throw .decode(String(describing: error)) }
+        case 400:
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw .rejected(msg.flatMap { $0.isEmpty ? nil : $0 } ?? "The server said 400.")
+        case 401: throw .unauthorized
+        case 404: throw .notFound
+        default: throw .status(status)
+        }
+    }
+
+    public static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+
+    /// No token: is there a tapedeck server at this address? A dead LAN address fails in 5 s, not a minute.
+    public func health() async throws(ClientError) -> Health {
+        try await send(request("GET", "api/health", timeout: 5, auth: false))
+    }
+
+    public func login(username: String, password: String) async throws(ClientError) -> Login {
+        try await send(request("POST", "api/login", body: ["username": username, "password": password], auth: false))
+    }
+
+    public func whoami() async throws(ClientError) -> WhoAmI {
+        try await send(request("GET", "api/whoami"))
+    }
+
+    public func feed(refresh: Bool = false) async throws(ClientError) -> Feed {
+        try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1")] : []))
+    }
+
+    /// End this device's session on the server.
+    public func logout() async throws(ClientError) {
+        let _: [String: Bool]? = try? await send(request("POST", "api/logout", body: [:]))
+    }
+}

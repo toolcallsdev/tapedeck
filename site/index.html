@@ -374,7 +374,7 @@
         <div class="copy">
           <h2>Now on <span class="accent">iPhone.</span></h2>
           <p>A native iPhone app with Liquid Glass, a player laid out like Apple Music with synced lyrics and an Up next queue, downloads for offline listening, and sign-in by scanning a code from the Mac. It's free and open source: you build it yourself with Xcode and your own Apple ID. Everyone else can use the web player in Safari.</p>
-          <p><a href="https://github.com/toolcallsdev/tapedeck/blob/main/ios/README.md">Build it for iPhone</a></p>
+          <p><a href="#iphone-setup">Put it on your iPhone</a></p>
         </div>
         <div class="phones">
           <img src="/assets/iphone-discover.webp" width="603" height="1311" loading="lazy"
@@ -409,7 +409,7 @@
             <a class="get" href="#chromebook"><i class="ph ph-list-checks" aria-hidden="true"></i>Setup guide</a>
           </div>
         </div>
-        <p class="server">Running it on a home server? There's a <a href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Docker image</a>. Every build is on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>. On iPhone, <a href="https://github.com/toolcallsdev/tapedeck/blob/main/ios/README.md">build the app yourself</a> with Xcode.</p>
+        <p class="server">Running it on a home server? There's a <a href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Docker image</a>. Every build is on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>. On iPhone, <a href="#iphone-setup">build the app yourself</a> with Xcode.</p>
       </section>
 
       <section class="help" id="first">
@@ -448,6 +448,25 @@
             <p>Extract it and start the app:</p>
             <p><code>tar -xzf Tapedeck-linux-x86_64.tar.gz &amp;&amp; ./Tapedeck/tapedeck-player</code></p>
             <p>"Use this computer" installs the server as a systemd user service, so it keeps running after you close the app.</p>
+          </div>
+        </details>
+
+        <details data-os="iphone" id="iphone-setup">
+          <summary><i class="ph ph-device-mobile" aria-hidden="true"></i>iPhone<i class="ph ph-caret-down caret" aria-hidden="true"></i></summary>
+          <div class="panel">
+            <p>The iPhone app isn't on the App Store. You build it on a Mac and install it on your iPhone with a cable. It takes about 15 minutes the first time. You need a Mac with Xcode 26 or newer (free on the Mac App Store), an iPhone with iOS 17 or newer, an Apple ID (a free one works), and a TapeDeck server your iPhone can reach, version 0.5.1 or newer. The Mac app includes one.</p>
+            <ol class="steps">
+              <li>Get the code. In Terminal: <code>git clone https://github.com/toolcallsdev/tapedeck &amp;&amp; cd tapedeck</code></li>
+              <li>Open Xcode, then <kbd>Settings</kbd> &gt; <kbd>Apple Accounts</kbd>. Click <kbd>+</kbd> and sign in with your Apple ID.</li>
+              <li>In the same window, select your account and click <kbd>Manage Certificates</kbd>. Click <kbd>+</kbd>, then <kbd>Apple Development</kbd>. Then find your Team ID in Terminal: <code>security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject</code>. It's the 10 characters after <kbd>OU=</kbd>.</li>
+              <li>Make your settings file: <code>cp ios/Tapedeck/Config/Local.example.xcconfig ios/Tapedeck/Config/Local.xcconfig &amp;&amp; open -e ios/Tapedeck/Config/Local.xcconfig</code>. Set <kbd>DEVELOPMENT_TEAM</kbd> to your Team ID, and <kbd>TAPEDECK_ID_SUFFIX</kbd> to something only you would use (letters and digits). Save it.</li>
+              <li>Open the project: <code>open ios/Tapedeck.xcodeproj</code>. Plug in your iPhone and unlock it. If it asks to trust this computer, tap <kbd>Trust</kbd>.</li>
+              <li>On the iPhone, open <kbd>Settings</kbd> &gt; <kbd>Privacy &amp; Security</kbd> &gt; <kbd>Developer Mode</kbd> and turn it on. The iPhone restarts; when it asks, confirm Developer Mode and enter your passcode. The switch only shows after the iPhone has been plugged into the Mac with Xcode open.</li>
+              <li>In Xcode, choose the <kbd>Tapedeck</kbd> scheme and your iPhone at the top, then press <kbd>Run</kbd> (<kbd>⌘R</kbd>). If your Mac asks to use a signing key, enter your Mac password and click <kbd>Always Allow</kbd>. Don't pick a team under Signing &amp; Capabilities; the settings file does that.</li>
+              <li>The first time, the iPhone may say "Untrusted Developer". Open <kbd>Settings</kbd> &gt; <kbd>General</kbd> &gt; <kbd>VPN &amp; Device Management</kbd>, tap your Apple ID, then <kbd>Trust</kbd>. Press <kbd>Run</kbd> again.</li>
+              <li>Sign in. On the Mac app, open <kbd>System</kbd> &gt; <kbd>Phone</kbd> &gt; <kbd>Pair a phone</kbd>, then tap <kbd>Scan a code</kbd> in the iPhone app. Or type your server's address, username and password. Away from home, use your Tailscale address.</li>
+            </ol>
+            <p>With a free Apple ID the app stops opening after 7 days: plug in the iPhone and press <kbd>Run</kbd> again. A paid Apple Developer account lasts a year. To update, run <code>git pull</code> and press <kbd>Run</kbd>. <a href="https://github.com/toolcallsdev/tapedeck/blob/main/ios/README.md">The full guide</a> covers errors and CarPlay.</p>
           </div>
         </details>
 

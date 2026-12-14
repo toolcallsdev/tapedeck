@@ -24,19 +24,25 @@ B = song("bbbbbbbbbbb", "Song B", ["Artist B", "Artist A"], 180)
 C = song("ccccccccccc", "Song C", ["Artist C"])  # no duration known
 
 
-def listen(s, t, day, finished=True, month=12, year=2026):
-    s.add_event(t, "play", ts=utc(year, month, day))
-    if finished:
-        s.add_event(t, "finish", ts=utc(year, month, day) + 1)
+def listen(s, t, day, finished=True, month=12, year=2026, hour=12, skip_after=None):
+    """A play; then, as the app logs them, a finish when the song ends (a song of unknown length runs 240 s) or a
+    skip `skip_after` seconds in."""
+    start = utc(year, month, day, hour)
+    s.add_event(t, "play", ts=start)
+    if skip_after is not None:
+        s.add_event(t, "skip", ts=start + skip_after)
+    elif finished:
+        s.add_event(t, "finish", ts=start + (t["duration"] or 240))
 
 
 def test_month_recap_counts_plays_songs_artists_and_minutes(tmp_path):
     s = Store(tmp_path / "t.db")
-    for day in (1, 2, 2):
-        listen(s, A, day)
+    listen(s, A, 1)
+    listen(s, A, 2, hour=10)
+    listen(s, A, 2, hour=11)
     listen(s, B, 2)
     listen(s, C, 3)
-    listen(s, A, 4, finished=False)  # started, then skipped: a play, but no minutes
+    listen(s, A, 4, skip_after=36)  # skipped 36 s in: a play, and 36 s of listening
     listen(s, A, 5, month=11)  # another month: not counted
     s.add_event(A, "like", ts=utc(2026, 12, 6))  # likes are not plays
     r = recap.build(s, "2026-12")
@@ -44,8 +50,9 @@ def test_month_recap_counts_plays_songs_artists_and_minutes(tmp_path):
     assert r["plays"] == 6
     assert r["songs"] == 3
     assert r["artists"] == 3
-    # 3 finished plays of A (200 s) and 1 of B (180 s); C finished but has no length; the skipped A adds nothing
-    assert r["minutes"] == round((3 * 200 + 180) / 60)
+    # The time each play ran, as Profile counts it: 3 whole plays of A (200 s), B (180 s), C (240 s, its length unknown
+    # so capped at 10 minutes, and counted in untimed), and 36 s of the skipped A
+    assert r["minutes"] == round((3 * 200 + 180 + 240 + 36) / 60)
     assert r["untimed"] == 1
     assert [t["video_id"] for t in r["top_songs"]] == ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
     assert r["top_songs"][0]["plays"] == 4
@@ -53,6 +60,13 @@ def test_month_recap_counts_plays_songs_artists_and_minutes(tmp_path):
     # Artist A gets credit for B's plays too (a featured artist counts)
     assert [(a["name"], a["plays"]) for a in r["top_artists"]] == [("Artist A", 5), ("Artist B", 1), ("Artist C", 1)]
     assert r["busiest_day"] == {"date": "2026-12-02", "plays": 3}
+
+
+def test_a_play_with_nothing_after_it_counts_to_now_at_most_its_length(tmp_path):
+    s = Store(tmp_path / "t.db")
+    s.add_event(A, "play", ts=utc(2026, 12, 10))  # still playing, or the app quit: no finish or skip logged
+    assert recap.build(s, "2026-12", now=utc(2026, 12, 10) + 90)["minutes"] == round(90 / 60)
+    assert recap.build(s, "2026-12", now=utc(2026, 12, 11))["minutes"] == round(200 / 60), "never more than its length"
 
 
 def test_year_recap_and_empty_period(tmp_path):

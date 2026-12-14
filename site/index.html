@@ -153,6 +153,10 @@
   .split { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: center; }
   .split.flip { grid-template-columns: 7fr 5fr; }
   .split.flip .copy { order: 2; }
+  .phones { display: flex; gap: clamp(14px, 3vw, 28px); justify-content: center; min-width: 0; }
+  .phones img { width: calc(50% - 14px); min-width: 0; max-width: 280px; height: auto; border-radius: 40px; border: 6px solid #1c1f22;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.08), 0 30px 60px rgba(0,0,0,.45); }
+  .phones img:last-child { margin-top: 56px; }
 
   .pair { display: grid; grid-template-columns: 1.6fr 1fr; gap: 20px; margin-top: 40px; align-items: start; }
   .pair .window:last-child { margin-top: 56px; }
@@ -366,6 +370,20 @@
         </div>
       </section>
 
+      <section class="feature split reveal" id="iphone">
+        <div class="copy">
+          <h2>Now on <span class="accent">iPhone.</span></h2>
+          <p>A native iPhone app with Liquid Glass, a player laid out like Apple Music with synced lyrics and an Up next queue, downloads for offline listening, and sign-in by scanning a code from the Mac. It's free and open source: you build it yourself with Xcode and your own Apple ID. Everyone else can use the web player in Safari.</p>
+          <p><a href="https://github.com/toolcallsdev/tapedeck/blob/main/ios/README.md">Build it for iPhone</a></p>
+        </div>
+        <div class="phones">
+          <img src="/assets/iphone-discover.webp" width="603" height="1311" loading="lazy"
+               alt="The iPhone app's Discover page, with a song playing above the glass tab bar">
+          <img src="/assets/iphone-queue.webp" width="603" height="1311" loading="lazy"
+               alt="The iPhone player's Up next queue, with Shuffle and Autoplay and each song's cover">
+        </div>
+      </section>
+
       <section class="downloads reveal" id="download">
         <h2>Download tapedeck.</h2>
         <p>Free and open source. Each app sets up its own server, so there's nothing else to install. Windows, Linux and Chromebook are new, so they're marked Preview.</p>
@@ -391,7 +409,7 @@
             <a class="get" href="#chromebook"><i class="ph ph-list-checks" aria-hidden="true"></i>Setup guide</a>
           </div>
         </div>
-        <p class="server">Running it on a home server? There's a <a href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Docker image</a>. Every build is on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>.</p>
+        <p class="server">Running it on a home server? There's a <a href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Docker image</a>. Every build is on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>. On iPhone, <a href="https://github.com/toolcallsdev/tapedeck/blob/main/ios/README.md">build the app yourself</a> with Xcode.</p>
       </section>
 
       <section class="help" id="first">

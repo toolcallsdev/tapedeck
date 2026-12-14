@@ -404,6 +404,30 @@ pub fn pill<'a>(
         .into()
 }
 
+/// A small pill that opens a menu: its label, then a caret ("This month ⌄"). `on`: the period it names is shown.
+pub fn pill_menu<'a>(label: impl text::IntoFragment<'a>, on: bool, press: Message) -> Element<'a, Message> {
+    let ink = th::TEXT;
+    let r = row![t(label, th::BUTTON_SM, ink), ico(th::icon::CARET_DOWN, th::ICON_XS, th::TEXT_2)].spacing(th::HINT_GAP).align_y(iced::Center);
+    button(container(r).center_y(th::BUTTON_SM_H))
+        .padding([0.0, th::PILL_PAD_SM])
+        .height(th::BUTTON_SM_H)
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Pressed => Some(th::FILL_3),
+                button::Status::Hovered => Some(if on { th::FILL_3 } else { th::FILL_1 }),
+                _ => on.then_some(th::FILL_2),
+            };
+            button::Style {
+                background: bg.map(Background::Color),
+                text_color: ink,
+                border: if on { th::radius(th::R_PILL) } else { th::border(th::LINE_2, th::R_PILL) },
+                ..Default::default()
+            }
+        })
+        .on_press(press)
+        .into()
+}
+
 /// 28 px round pager arrow (`.pg`).
 pub fn pager<'a>(cp: char, on: Option<Message>) -> Element<'a, Message> {
     let a = if on.is_some() { 1.0 } else { th::DISABLED };
@@ -557,6 +581,11 @@ pub fn menu_row<'a>(glyph: char, label: impl Into<Cow<'a, str>>, color: Color, o
     .into()
 }
 
+/// A menu's quiet title row ("Add to playlist"), so the rows under it read as choices, not commands.
+pub fn menu_head<'a>(label: &'a str) -> Element<'a, Message> {
+    container(t(label, th::LABEL_SM, th::TEXT_3)).center_y(th::MENU_HEAD).padding([0.0, th::ROW_PAD_X]).into()
+}
+
 /// A hairline between groups of menu rows.
 pub fn menu_divider<'a>() -> Element<'a, Message> {
     container(container(iced::widget::Space::new()).width(Length::Fill).height(th::LINE_W).style(|_| container::Style {
@@ -589,10 +618,19 @@ pub struct Popup<'a> {
     anchor: Element<'a, Message>,
     menu: Option<Element<'a, Message>>,
     dismiss: Message,
+    up: bool,
 }
 
 pub fn popup<'a>(anchor: impl Into<Element<'a, Message>>, menu: Option<Element<'a, Message>>, dismiss: Message) -> Popup<'a> {
-    Popup { anchor: anchor.into(), menu, dismiss }
+    Popup { anchor: anchor.into(), menu, dismiss, up: false }
+}
+
+impl Popup<'_> {
+    /// Open above the anchor when there is room (a menu under the player's + would cover its controls).
+    pub fn up(mut self) -> Self {
+        self.up = true;
+        self
+    }
 }
 
 impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
@@ -668,6 +706,7 @@ impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
             tree: &mut tree.children[1],
             anchor,
             dismiss: self.dismiss.clone(),
+            up: self.up,
         })))
     }
 }
@@ -677,6 +716,7 @@ struct PopupOverlay<'a, 'b> {
     tree: &'b mut Tree,
     anchor: Rectangle,
     dismiss: Message,
+    up: bool,
 }
 
 impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupOverlay<'_, '_> {
@@ -686,7 +726,14 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
         let gap = th::S4;
         let x = (self.anchor.x + self.anchor.width - size.width).clamp(0.0, (bounds.width - size.width).max(0.0));
         let below = self.anchor.y + self.anchor.height + gap;
-        let y = if below + size.height <= bounds.height { below } else { (self.anchor.y - gap - size.height).max(0.0) };
+        let above = self.anchor.y - gap - size.height;
+        let y = if self.up && above >= 0.0 {
+            above
+        } else if below + size.height <= bounds.height {
+            below
+        } else {
+            above.max(0.0)
+        };
         node.move_to(iced::Point::new(x, y))
     }
     fn draw(&self, renderer: &mut iced::Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor) {

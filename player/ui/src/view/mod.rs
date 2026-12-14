@@ -22,7 +22,7 @@ mod settings;
 mod system;
 pub(crate) mod tour;
 
-use crate::app::{App, DesktopAction, Hover, Load, Message, Route};
+use crate::app::{App, DesktopAction, Hover, Load, Menu, Message, NowPlace, Route};
 use crate::sleep::Sleep;
 use crate::coach::Side;
 use tour::Stop;
@@ -300,7 +300,7 @@ impl App {
             None => ("Nothing playing".to_owned(), w::one(idle_hint(w::IS_MACOS), th::BODY, th::fade(th::TEXT_2, fade)).into()),
         };
         let heart: El<'_> = match cur {
-            Some(t) => self.heart_button(t, th::ICON),
+            Some(t) => self.song_buttons(t, NowPlace::Column, th::ICON),
             None => Space::new().width(th::ICON_BUTTON).into(),
         };
         let meta = row![
@@ -404,6 +404,15 @@ impl App {
             .style(w::row_style(false, th::R_ROW))
             .on_press(Message::QueueJump(k));
         mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+    }
+
+    /// The playing song's + and heart, side by side. The + opens "Add to playlist" under it.
+    pub(crate) fn song_buttons<'a>(&'a self, t: &'a Track, place: NowPlace, size: f32) -> El<'a> {
+        let open = self.menu == Some(Menu::NowAddTo(place));
+        let toggle = Message::OpenMenu(if open { None } else { Some(Menu::NowAddTo(place)) });
+        let add = w::icon_button(icon::PLUS, size, th::TEXT_2, self.can_add_to_playlist(t).then_some(toggle));
+        let add = w::popup(add, open.then(|| self.add_to_menu(t)), Message::OpenMenu(None)).up();
+        row![add, self.heart_button(t, size)].spacing(th::S2).align_y(iced::Center).into()
     }
 
     pub(crate) fn heart_button(&self, t: &Track, size: f32) -> El<'_> {
@@ -663,7 +672,7 @@ impl App {
         .align_y(iced::Center)
         .width(Length::Fill);
         let heart: El<'_> = match cur {
-            Some(t) => self.heart_button(t, th::ICON),
+            Some(t) => self.song_buttons(t, NowPlace::Capsule, th::ICON),
             None => w::icon_button(icon::HEART, th::ICON, th::TEXT_2, None),
         };
         let end = row![
@@ -728,9 +737,19 @@ impl App {
             .spacing(th::TOAST_GAP)
             .align_y(iced::Center)
             .into(),
-            None => w::t(text.as_str(), th::BODY_SM, th::fade(th::TEXT, a)).into(),
+            None => match &self.toast_action {
+                // "Deleted Road trip  Undo".
+                Some((label, on)) => row![
+                    w::t(text.as_str(), th::BODY_SM, th::fade(th::TEXT, a)),
+                    w::pill(None, *label, &[], Pill::Secondary, true, Some(on.clone())),
+                ]
+                .spacing(th::TOAST_GAP)
+                .align_y(iced::Center)
+                .into(),
+                None => w::t(text.as_str(), th::BODY_SM, th::fade(th::TEXT, a)).into(),
+            },
         };
-        let pad_r = if self.toast_retry.is_some() { th::TOAST_PAD_R } else { th::TOAST_PAD_L };
+        let pad_r = if self.toast_retry.is_some() || self.toast_action.is_some() { th::TOAST_PAD_R } else { th::TOAST_PAD_L };
         let body = container(content)
             .center_y(th::TOAST_H)
             .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: th::TOAST_PAD_L })

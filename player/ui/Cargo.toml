@@ -12,7 +12,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 lru = "0.12"
 tokio = { version = "1", default-features = false, features = ["rt"] }
-
-# The local time zone offset for History and Activity dates (`localtime_r`).
-[target.'cfg(unix)'.dependencies]
+# The local time zone offset for History, Activity and Profile dates (`localtime_r`, `localtime_s` on Windows).
 libc = "0.2"
+
+

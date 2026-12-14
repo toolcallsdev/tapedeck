@@ -145,6 +145,21 @@ def test_http_create_rename_add_delete(client):
     assert client.get(f"/api/my/playlists/{pid}", headers=H).status_code == 404
 
 
+def test_list_says_which_playlists_hold_a_song(client):
+    """?has=<video id>: the "Add to playlist" menu ticks the playlists that already hold the song."""
+    road = client.post("/api/my/playlists", json={"name": "Road"}, headers=H).json()["id"]
+    gym = client.post("/api/my/playlists", json={"name": "Gym"}, headers=H).json()["id"]
+    assert client.post(f"/api/playlists/{road}/items", json={"track": A}, headers=H).status_code == 201
+    # A second add of the same song (a quick double click, a lost tick) keeps one copy and answers with it.
+    again = client.post(f"/api/playlists/{road}/items", json={"track": A}, headers=H)
+    assert again.status_code == 201
+    assert [i["track"]["video_id"] for i in client.get(f"/api/my/playlists/{road}", headers=H).json()["items"]] == [A["video_id"]]
+    has = {p["id"]: p["has"] for p in client.get("/api/my/playlists", params={"has": A["video_id"]}, headers=H).json()}
+    assert has == {road: True, gym: False}
+    plain = client.get("/api/my/playlists", headers=H).json()
+    assert all("has" not in p for p in plain), "without ?has= the rows stay as they were"
+
+
 def test_http_import_youtube_link_fills_the_playlist(client):
     r = client.post("/api/my/playlists/import", json={"link": "https://music.youtube.com/playlist?list=PLgym"}, headers=H)
     assert r.status_code == 201

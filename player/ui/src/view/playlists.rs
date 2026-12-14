@@ -8,12 +8,12 @@ use super::parts::{Act, Cols, list_header};
 use crate::app::{App, Message, Note, Route, playlist_name_id, source_label};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill};
-use iced::widget::{Space, button, column, container, row, scrollable, text_input};
+use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text_input};
 use iced::{Length, Padding};
 
 /// Playlist rows: number, cover, title and artists, album, action slot, time (as the YouTube Music playlist page).
 const MY_COLS: Cols =
-    Cols { num: true, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Queue, Act::More] };
+    Cols { num: true, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::AddTo, Act::More] };
 
 /// "1 song wasn't found on YouTube Music" / "n songs weren't …".
 pub(crate) fn missed_line(n: usize) -> String {
@@ -73,13 +73,12 @@ impl App {
             Some(_) => w::pill(Some(icon::CHECK), "Save", &[Cap::Ret], Pill::Secondary, false, Some(Message::RenameSubmit)),
             None => w::pill(Some(icon::PENCIL), "Rename", &[], Pill::Secondary, false, Some(Message::RenameStart)),
         };
-        let delete = if self.pl_confirm { "Click again to delete" } else { "Delete" };
         let play_caps: &[Cap] = if self.play_has_return() { &[Cap::Ret] } else { &[] };
         let buttons = vec![
             w::pill(Some(icon::PLAY), "Play", play_caps, Pill::Primary, false, has.then_some(Message::PlayRow(0))),
             w::pill(Some(icon::SHUFFLE), "Shuffle", &[], Pill::Secondary, false, has.then_some(Message::Shuffle)),
             rename,
-            w::pill(Some(icon::TRASH), delete, &[], Pill::GhostDanger, false, Some(Message::DeletePlaylist)),
+            self.delete_control(),
         ];
         let cover = p.items.first().and_then(|i| i.track.cover.as_ref());
         let art = self.hero_art(cover, th::COVER_HERO, th::R_HERO);
@@ -93,6 +92,54 @@ impl App {
         let head_h = self.playlist_head_h() + th::LIST_HEAD;
         let list = self.vlist(head.into(), head_h, rows.len(), th::ROW, |i| self.track_row(i, &rows[i], MY_COLS, true, None));
         self.detail_page(list)
+    }
+
+    /// Delete, or once pressed the question in its place (the button becomes the question, nothing pops up):
+    /// "Delete playlist?", Cancel, and a red pill you hold for a second while it fills.
+    fn delete_control(&self) -> El<'_> {
+        if !self.pl_confirm {
+            return w::pill(Some(icon::TRASH), "Delete", &[], Pill::GhostDanger, false, Some(Message::DeletePlaylist));
+        }
+        let held = self.pl_hold.map_or(0.0, |s| {
+            (self.now.max(std::time::Instant::now()).saturating_duration_since(s).as_secs_f32() / th::motion::HOLD_DELETE.as_secs_f32()).min(1.0)
+        });
+        let r = th::radius(th::R_PILL);
+        let h = th::BUTTON_H - 2.0 * th::S2;
+        let base = container(Space::new()).width(th::HOLD_PILL_W).height(h).style(move |_| container::Style {
+            background: Some(th::fade(th::DANGER, 0.14).into()),
+            border: r,
+            ..Default::default()
+        });
+        let fill = container(Space::new()).width(th::HOLD_PILL_W * held).height(h).style(move |_| container::Style {
+            background: Some(th::fade(th::DANGER, 0.38).into()),
+            border: r,
+            ..Default::default()
+        });
+        let label = container(w::t(if held > 0.0 { "Keep holding\u{2026}" } else { "Hold to delete" }, th::BUTTON, th::DANGER))
+            .center_x(th::HOLD_PILL_W)
+            .center_y(h);
+        let hold = mouse_area(stack![base, fill, label])
+            .on_press(Message::DeleteHold(true))
+            .on_release(Message::DeleteHold(false))
+            .on_exit(Message::DeleteHold(false))
+            .interaction(iced::mouse::Interaction::Pointer);
+        // One outlined pill holds the question, Cancel and the red hold button (uilibrary.dev "Delete pill").
+        let cancel = button(container(w::t("Cancel", th::BUTTON, th::TEXT)).center_y(h))
+            .padding([0.0, th::S12])
+            .style(|_, st| button::Style {
+                background: matches!(st, button::Status::Hovered).then(|| th::FILL_1.into()),
+                border: th::radius(th::R_PILL),
+                ..Default::default()
+            })
+            .on_press(Message::DeleteCancel);
+        container(
+            row![container(w::t("Delete playlist?", th::BUTTON, th::TEXT)).padding([0.0, th::S12]), cancel, hold]
+                .spacing(th::S2)
+                .align_y(iced::Center),
+        )
+        .padding(th::S2)
+        .style(|_| container::Style { border: th::border(th::fade(th::DANGER, 0.45), th::R_PILL), ..Default::default() })
+        .into()
     }
 
     /// Play shows ↵ except while the name is open: then ↵ saves it (the Save pill shows the key).
@@ -142,7 +189,7 @@ impl App {
             Note::MissedLine(k) => container(w::one(p.missed.get(k).map_or("", String::as_str), th::SECONDARY, th::TEXT_3))
                 .padding(Padding { left: th::S14, ..Padding::ZERO })
                 .into(),
-            Note::Empty => w::t("No songs yet. Add one from any song's \u{22ef} menu: Add to playlist.", th::BODY_SM, th::TEXT_3).into(),
+            Note::Empty => w::t("No songs yet. Press + on any song, or right-click it, to add it here.", th::BODY_SM, th::TEXT_3).into(),
         };
         container(body).center_y(n.height()).padding(Padding { left: th::S8, ..Padding::ZERO }).into()
     }

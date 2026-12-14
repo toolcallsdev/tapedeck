@@ -50,3 +50,5 @@
 .ph.ph-copy:before{content:"\e1ca"}
 .ph.ph-calendar-blank:before{content:"\e10a"}
 .ph.ph-image:before{content:"\e2ca"}
+.ph.ph-playlist:before{content:"\e6aa"}
+.ph.ph-check:before{content:"\e182"}

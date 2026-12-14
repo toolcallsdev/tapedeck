@@ -66,6 +66,7 @@ use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::{AudioBackend, Repeat};
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
+use tapedeck_ui::app::{Menu, NowPlace};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
 /// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
@@ -362,6 +363,24 @@ fn route_from_env(v: &str) -> Option<Route> {
     })
 }
 
+fn menu_from_env(v: &str) -> Option<Menu> {
+    let (kind, arg) = v.split_once(':').map_or((v, ""), |(k, a)| (k, a));
+    Some(match kind {
+        "row" => Menu::Row(arg.parse().ok()?),
+        "add" => Menu::AddTo(arg.parse().ok()?),
+        "now" => Menu::NowAddTo(NowPlace::Column),
+        "capsule" => Menu::NowAddTo(NowPlace::Capsule),
+        "page" => Menu::NowAddTo(NowPlace::Page),
+        "months" => Menu::ProfileMonths,
+        "years" => Menu::ProfileYears,
+        "shelf" => {
+            let (s, i) = arg.split_once(',')?;
+            Menu::Shelf(s.trim().parse().ok()?, i.trim().parse().ok()?)
+        }
+        _ => return None,
+    })
+}
+
 /// `http://localhost:4570` -> 4570.
 fn port_of(base: &str) -> Option<u16> {
     base.trim_end_matches('/').rsplit(':').next()?.parse().ok()
@@ -459,6 +478,20 @@ fn boot() -> (Desktop, Task<Msg>) {
     }
     if env("TAPEDECK_SPEAKER_MENU").is_some() {
         tasks.push(after(1.0, Msg::App(Message::SpeakerMenu(true))));
+    }
+    // Screenshots of a menu: `row:3` (a row's ⋯), `add:3` (a row's +), `now`, `capsule`, `page`, `shelf:0,2`, `delete`,
+    // `months`, `years` (Profile's period menus).
+    let menu_after: f64 = env("TAPEDECK_MENU_AFTER").and_then(|s| s.parse().ok()).unwrap_or(3.0);
+    if let Some(m) = env("TAPEDECK_MENU").as_deref().and_then(menu_from_env) {
+        tasks.push(after(menu_after, Msg::App(Message::OpenMenu(Some(m)))));
+    }
+    // Profile's period for a capture: `week`, `2026-11`, `2025`.
+    if let Some(p) = env("TAPEDECK_PERIOD") {
+        tasks.push(after((menu_after - 1.0).max(0.5), Msg::App(Message::ProfilePeriod(p))));
+    }
+    // `TAPEDECK_MENU=delete` on a playlist page: Delete's question ("Delete playlist?"), never the delete itself.
+    if env("TAPEDECK_MENU").as_deref() == Some("delete") {
+        tasks.push(after(menu_after, Msg::App(Message::DeletePlaylist)));
     }
     if env("TAPEDECK_SCROLL_BENCH").is_some() {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);

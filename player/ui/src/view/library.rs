@@ -22,9 +22,9 @@ pub(crate) const fn empty_likes_hint(macos: bool) -> &'static str {
 }
 
 const LIBRARY_COLS: Cols =
-    Cols { num: false, state: Some(Mark::Owned), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Queue, Act::More] };
+    Cols { num: false, state: Some(Mark::Owned), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::AddTo, Act::More] };
 const LIKES_COLS: Cols =
-    Cols { num: false, state: Some(Mark::Liked), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Download, Act::Queue, Act::More] };
+    Cols { num: false, state: Some(Mark::Liked), cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Download, Act::AddTo, Act::More] };
 
 impl App {
     pub(crate) fn library_view(&self) -> El<'_> {

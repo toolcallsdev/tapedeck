@@ -672,13 +672,35 @@ pub const AVATAR_LG: f32 = 96.0;
 pub const AVATAR_LG_T: Type = ty(40.0, 40.0, SANS_SEMIBOLD);
 /// Account button with the person's initial.
 pub const AVATAR_T: Type = ty(13.0, 13.0, SANS_SEMIBOLD);
-pub const STAT_T: Type = ty(26.0, 31.0, MONO_MEDIUM);
-pub const STAT_PAD_X: f32 = 20.0;
-pub const PROFILE_ARTIST: f32 = 88.0;
 pub const PROFILE_PLAYLIST: f32 = 117.0;
 pub const PROFILE_COL_GAP: f32 = 40.0;
 pub const PROFILE_HEAD_GAP: f32 = 22.0;
-pub const PROFILE_PLAYS_W: f32 = 60.0;
+/// Profile's "This week" card, after Spotify Wrapped: one huge number on a mint card, your #1 artist beside it.
+pub const WRAP_PAD: f32 = 32.0;
+/// The card keeps one height across periods, so picking a month doesn't make the page jump.
+pub const WRAP_H: f32 = 352.0;
+/// The hold-to-delete pill: fixed width, so its fill line has a length to grow to.
+pub const HOLD_PILL_W: f32 = 132.0;
+pub const WRAP_NUM: Type = ty(160.0, 150.0, SANS_SEMIBOLD);
+pub const WRAP_UNIT: Type = ty(22.0, 28.0, SANS_SEMIBOLD);
+pub const WRAP_LINE: Type = ty(15.0, 21.0, SANS_MEDIUM);
+pub const WRAP_TOP: f32 = 232.0;
+/// Rows in each ranked list (Wrapped shows five).
+pub const RANK_ROWS: usize = 5;
+/// The "Add to playlist" picker's title row.
+pub const MENU_HEAD: f32 = 26.0;
+/// Ranked rows ("Your top artists", "Your top songs"): a big rank number, a 56 px picture.
+pub const RANK_T: Type = ty(56.0, 58.0, SANS_SEMIBOLD);
+pub const RANK_W: f32 = 64.0;
+pub const RANK_IMG: f32 = 56.0;
+pub const RANK_ROW: f32 = 72.0;
+
+/// The "This week" card: mint at the top left, deeper mint at the bottom right (ink stays above 6:1 on both).
+pub fn wrap_card() -> Background {
+    Background::Gradient(Gradient::Linear(
+        Linear::new(Radians(135f32.to_radians())).add_stop(0.0, ACCENT).add_stop(1.0, hex(0x3BB38A)),
+    ))
+}
 pub const NAME_FIELD_W: f32 = 260.0;
 pub const PAIR_CODE_W: f32 = 148.0;
 
@@ -739,6 +761,10 @@ pub mod motion {
     pub const ERROR_TOAST_STAY: Duration = ms(6000);
     /// How long a toast stays.
     pub const TOAST_STAY: Duration = ms(2400);
+    /// Hold the red Delete this long to delete a playlist; Undo stays this long after.
+    pub const HOLD_DELETE: Duration = ms(1000);
+    pub const UNDO_STAY: Duration = ms(5000);
+
     pub const PANE_SCALE_FROM: f32 = 0.98;
     pub const TOAST_RISE: f32 = 8.0;
     pub const FULL_RISE: f32 = 12.0;

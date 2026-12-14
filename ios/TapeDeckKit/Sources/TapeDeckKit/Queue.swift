@@ -1,0 +1,339 @@
+// The play queue as a pure state machine, ported rule for rule from the Mac app's player/core/src/queue.rs
+// (itself ported from the web player). It does no I/O: every method returns the `QueueEffect`s the app must run.
+//
+// Public API (what a player calls, in order of use):
+//
+//   var q = Queue()
+//   State:   q.tracks, q.currentIndex, q.current, q.isAuto(videoId), q.generation, q.isFetching, q.autoplay
+//   Actions: q.playList(tracks, start:, position:)      replace the queue and play `start`
+//            q.jump(to:, position:)                     play a queued row
+//            q.next(position:) / q.prev(position:)       prev returns nil: restart the song from 0 instead
+//            q.enqueue(track, next:, position:)         add to the end, or play right after the current song
+//            q.move(from:, to:) / q.playNext(from:)     reorder; the playing song keeps playing
+//            q.remove(at:, playing:, position:)         remove a row
+//            q.clearUpcoming()                          empty Next up
+//            q.clear()                                  empty everything (sign-out); late Autoplay answers are dropped
+//            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
+//   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
+//   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:)
+//
+// `position` is always the playing song's position in seconds when the action happens (it decides skips).
+// Effects, and how the Mac app runs them (player/ui/src/app.rs `run`):
+//   .load(index, videoId, play)  load client.streamURL(videoId); when play is false, cue it paused
+//   .report(track, event)        hand it to the Outbox (POST api/events)
+//   .prefetch(ids)               client.prefetch(ids), result ignored
+//   .fetchAutoplay(after, exclude, generation)
+//                                client.autoplay(after, exclude:, limit: 10), then answer with
+//                                autoplayArrived(generation:, tracks:) or autoplayFailed(generation:)
+//   .pause / .stop               pause the player / pause and clear it (the queue is empty)
+//   .toast(text)                 show a short message
+import Foundation
+
+/// A listen past this many seconds is a real listen, never a skip (Spotify's rule).
+public let skipBeforeSecs: Double = 30
+/// Reaching this share of a song counts as finishing it.
+public let finishAt: Double = 0.9
+/// With this many songs or fewer left after the current one, ask Autoplay for more.
+public let topUpWhenLeft = 2
+/// `prev` restarts the song instead when it has played longer than this.
+public let restartAfterSecs: Double = 4
+
+public enum QueueEffect: Equatable, Sendable {
+    /// Start (or cue, when `play` is false) the track at `index`.
+    case load(index: Int, videoId: String, play: Bool)
+    /// Tell the server about a listen (`POST api/events`).
+    case report(Track, PlayEvent)
+    /// Warm the server's stream cache for these songs (`POST api/prefetch`).
+    case prefetch([String])
+    /// Ask `GET api/autoplay/{after}`; answer with `autoplayArrived` using `generation`.
+    case fetchAutoplay(after: String, exclude: [String], generation: UInt64)
+    case pause
+    /// The queue is empty: stop and clear the player.
+    case stop
+    case toast(String)
+}
+
+public struct Queue: Sendable {
+    public private(set) var tracks: [Track] = []
+    public private(set) var currentIndex: Int?
+    /// Video ids Autoplay added (the UI marks them).
+    private var auto: Set<String> = []
+    /// Bumped whenever a new list replaces the queue, so stale Autoplay answers are dropped.
+    public private(set) var generation: UInt64 = 0
+    public private(set) var isFetching = false
+    private var playWhenFetched = false
+    private var sentPlay = false
+    private var sentFinish = false
+    /// The "Autoplay, when the queue ends" switch, off.
+    private var autoplayOff = false
+
+    public init() {}
+
+    public var current: Track? {
+        guard let i = currentIndex, tracks.indices.contains(i) else { return nil }
+        return tracks[i]
+    }
+
+    public func isAuto(_ videoId: String) -> Bool { auto.contains(videoId) }
+
+    public var autoplay: Bool { !autoplayOff }
+
+    /// Turn Autoplay on or off. Turning it on with the queue nearly done asks for more now.
+    public mutating func setAutoplay(_ on: Bool) -> [QueueEffect] {
+        autoplayOff = !on
+        var out: [QueueEffect] = []
+        if on, let i = currentIndex, tracks.count - 1 - i <= topUpWhenLeft {
+            topUp(thenPlay: false, &out)
+        }
+        return out
+    }
+
+    /// Play the queued track at `k` (tap a row in Next up).
+    public mutating func jump(to k: Int, position: Double) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        if k < 0 || k >= tracks.count || k == currentIndex { return out }
+        leaveCurrent(position, &out)
+        load(k, play: true, &out)
+        return out
+    }
+
+    /// Empty the whole queue. `generation` moves on (a fresh `Queue()` would start it again at 0), so an Autoplay answer
+    /// still in flight can't land in whatever list is played next.
+    public mutating func clear() {
+        tracks.removeAll()
+        currentIndex = nil
+        auto.removeAll()
+        generation += 1
+        isFetching = false
+        playWhenFetched = false
+        sentPlay = false
+        sentFinish = false
+    }
+
+    /// Empty "Next up": everything after the playing track goes.
+    public mutating func clearUpcoming() {
+        if let i = currentIndex {
+            tracks.removeSubrange((i + 1)...)
+            let kept = Set(tracks.compactMap(\.videoId))
+            auto = auto.filter { kept.contains($0) }
+        } else {
+            tracks.removeAll()
+            auto.removeAll()
+        }
+    }
+
+    /// Leaving the current song early (before 30 s, before it finished) reports a skip.
+    private func leaveCurrent(_ position: Double, _ out: inout [QueueEffect]) {
+        if let t = current, sentPlay, !sentFinish, position < skipBeforeSecs {
+            out.append(.report(t, .skip))
+        }
+    }
+
+    private mutating func load(_ index: Int, play: Bool, _ out: inout [QueueEffect]) {
+        guard tracks.indices.contains(index), let id = tracks[index].videoId else { return }
+        currentIndex = index
+        sentPlay = false
+        sentFinish = false
+        out.append(.load(index: index, videoId: id, play: play))
+        if play {
+            let upNext = tracks.dropFirst(index + 1).prefix(2).compactMap(\.videoId)
+            if !upNext.isEmpty { out.append(.prefetch(Array(upNext))) }
+            if tracks.count - 1 - index <= topUpWhenLeft { topUp(thenPlay: false, &out) }
+        }
+    }
+
+    private mutating func topUp(thenPlay: Bool, _ out: inout [QueueEffect]) {
+        if autoplayOff {
+            if thenPlay { out.append(.pause) }
+            return
+        }
+        // A request already in flight plays its first new track when it lands, so Next at the end never goes nowhere.
+        if isFetching {
+            if thenPlay { playWhenFetched = true }
+            return
+        }
+        guard let after = tracks.last?.videoId else {
+            if thenPlay { out.append(.pause) }
+            return
+        }
+        isFetching = true
+        playWhenFetched = thenPlay
+        let exclude = tracks.suffix(150).compactMap(\.videoId)
+        out.append(.fetchAutoplay(after: after, exclude: exclude, generation: generation))
+    }
+
+    /// Replace the queue with `tracks` (songs only) and start at `start`.
+    public mutating func playList(_ list: [Track], start: Int, position: Double) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        let songs = list.filter { $0.videoId != nil }
+        if songs.isEmpty { return out }
+        let startId = list.indices.contains(start) ? list[start].videoId : nil
+        let s = songs.firstIndex { $0.videoId == startId } ?? 0
+        leaveCurrent(position, &out)
+        tracks = songs
+        auto.removeAll()
+        generation += 1
+        isFetching = false
+        playWhenFetched = false
+        load(s, play: true, &out)
+        return out
+    }
+
+    public mutating func autoplayArrived(generation g: UInt64, tracks more: [Track]) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        guard g == generation, let i = currentIndex else {
+            // A new list started (or the queue emptied) while this was in flight: these picks belong to the old one.
+            isFetching = false
+            playWhenFetched = false
+            if let i = currentIndex, tracks.count - 1 - i <= topUpWhenLeft { topUp(thenPlay: false, &out) }
+            return out
+        }
+        let have = Set(tracks.compactMap(\.videoId))
+        var seen = Set<String>()
+        let fresh = more.filter { t in
+            guard let v = t.videoId, !have.contains(v) else { return false }
+            return seen.insert(v).inserted
+        }
+        let atEnd = i + 1 >= tracks.count
+        for t in fresh { auto.insert(t.videoId ?? "") }
+        let got = !fresh.isEmpty
+        tracks.append(contentsOf: fresh)
+        let play = playWhenFetched
+        playWhenFetched = false
+        isFetching = false
+        if play && atEnd && got {
+            load(i + 1, play: true, &out)
+        } else if play && !got {
+            out.append(.pause)
+        }
+        return out
+    }
+
+    public mutating func autoplayFailed(generation g: UInt64) -> [QueueEffect] {
+        guard g == generation else { return [] }
+        isFetching = false
+        let play = playWhenFetched
+        playWhenFetched = false
+        return play ? [.pause] : []
+    }
+
+    /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
+    public mutating func enqueue(_ t: Track, next: Bool, position: Double) -> [QueueEffect] {
+        guard let id = t.videoId else { return [] }
+        guard let i = currentIndex else { return playList([t], start: 0, position: position) }
+        if current?.videoId == id { return [.toast("Already playing: \(t.title)")] }
+        if let from = tracks.indices.first(where: { $0 != i && tracks[$0].videoId == id }) {
+            if next { return playNext(from: from) }
+            return [.toast("Already in the queue: \(t.title)")]
+        }
+        tracks.insert(t, at: next ? i + 1 : tracks.count)
+        return [.toast(next ? "Playing next: \(t.title)" : "Added to queue: \(t.title)")]
+    }
+
+    /// Mix up the songs after the playing one (the queue's Shuffle). The playing song and the ones before it stay.
+    public mutating func shuffleUpcoming<G: RandomNumberGenerator>(using rng: inout G) {
+        let start = (currentIndex ?? -1) + 1
+        guard tracks.count - start > 1 else { return }
+        tracks[start...].shuffle(using: &rng)
+    }
+
+    public mutating func shuffleUpcoming() {
+        var rng = SystemRandomNumberGenerator()
+        shuffleUpcoming(using: &rng)
+    }
+
+    /// Move a queued track; `to` is its final index. The playing track keeps playing.
+    public mutating func move(from: Int, to: Int) {
+        let n = tracks.count
+        if from == to || from < 0 || to < 0 || from >= n || to >= n { return }
+        let t = tracks.remove(at: from)
+        tracks.insert(t, at: to)
+        if let i = currentIndex {
+            currentIndex = if i == from { to }
+                else if from < i && to >= i { i - 1 }
+                else if from > i && to <= i { i + 1 }
+                else { i }
+        }
+    }
+
+    public mutating func playNext(from: Int) -> [QueueEffect] {
+        guard let i = currentIndex else { return [] }
+        if from == i || from < 0 || from >= tracks.count { return [] }
+        let title = tracks[from].title
+        move(from: from, to: from < i ? i : i + 1)
+        return [.toast("Playing next: \(title)")]
+    }
+
+    public mutating func remove(at k: Int, playing: Bool, position: Double) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        guard let i = currentIndex else {
+            if tracks.indices.contains(k) { tracks.remove(at: k) }
+            return out
+        }
+        if k < 0 || k >= tracks.count { return out }
+        if k != i {
+            tracks.remove(at: k)
+            if k < i { currentIndex = i - 1 }
+            return out
+        }
+        leaveCurrent(position, &out)
+        tracks.remove(at: k)
+        if k < tracks.count {
+            // The next track takes this slot; keep playing if it was playing.
+            load(k, play: playing, &out)
+        } else if tracks.isEmpty {
+            currentIndex = nil
+            out.append(.stop)
+        } else {
+            // Nothing after it: cue the last track, and let Autoplay continue if we were playing.
+            load(k - 1, play: false, &out)
+            if playing { topUp(thenPlay: true, &out) }
+        }
+        return out
+    }
+
+    public mutating func next(position: Double) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        guard let i = currentIndex else { return out }
+        leaveCurrent(position, &out)
+        if i + 1 < tracks.count {
+            load(i + 1, play: true, &out)
+        } else {
+            topUp(thenPlay: true, &out)
+        }
+        return out
+    }
+
+    /// Returns nil when the song should just restart from 0 (played > 4 s).
+    public mutating func prev(position: Double) -> [QueueEffect]? {
+        if position > restartAfterSecs { return nil }
+        guard let i = currentIndex else { return nil }
+        var out: [QueueEffect] = []
+        leaveCurrent(position, &out)
+        load(max(i - 1, 0), play: true, &out)
+        return out
+    }
+
+    /// The player started producing audio for the current song.
+    public mutating func onPlaying() -> [QueueEffect] {
+        guard let t = current, !sentPlay else { return [] }
+        sentPlay = true
+        return [.report(t, .play)]
+    }
+
+    public mutating func onProgress(position: Double, duration: Double) -> [QueueEffect] {
+        guard let t = current, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
+        sentFinish = true
+        return [.report(t, .finish)]
+    }
+
+    public mutating func onEnded() -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        if let t = current, !sentFinish {
+            sentFinish = true
+            out.append(.report(t, .finish))
+        }
+        out += next(position: .greatestFiniteMagnitude)
+        return out
+    }
+}

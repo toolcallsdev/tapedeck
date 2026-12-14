@@ -1,0 +1,119 @@
+# XcodeGen spec for the iPhone app. The generated Tapedeck.xcodeproj is committed, so building needs only Xcode.
+# After changing this file: `cd ios && xcodegen` and commit both.
+name: Tapedeck
+options:
+  bundleIdPrefix: com.tapedeck
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Tapedeck/Config/Signing.xcconfig
+  Release: Tapedeck/Config/Signing.xcconfig
+packages:
+  TapeDeckKit:
+    path: TapeDeckKit
+targets:
+  Tapedeck:
+    type: application
+    platform: iOS
+    sources:
+      - path: Tapedeck/Sources
+      # The app icon: the Mac app's own icon (player/packaging/AppIcon.icns), at 1024 px.
+      - path: Tapedeck/Assets.xcassets
+      # The Mac app's own font files (OFL / MIT), used in place, not copied.
+      - path: ../player/ui/assets/fonts
+        buildPhase: resources
+        excludes: ["*.txt"]
+        # One "fonts" group at the top. Intermediate groups would be named after the clone's folder, so the
+        # generated project would differ from one checkout to the next (CI's is "tapedeck").
+        createIntermediateGroups: false
+    scheme: {}
+    dependencies:
+      - package: TapeDeckKit
+    # CarPlay, off by default (docs/CARPLAY.md). TAPEDECK_CARPLAY = YES in Local.xcconfig (default NO in Signing.xcconfig)
+    # makes this copy of Info.plist with the CarPlay scene, and the settings below switch to it, compile Sources/CarPlay,
+    # add the CarPlay audio entitlement and sign with your own profile. With it off, none of that is in the app.
+    preBuildScripts:
+      - name: CarPlay scene in Info.plist (TAPEDECK_CARPLAY = YES only)
+        inputFiles: ["$(SRCROOT)/Tapedeck/Info.plist"]
+        outputFiles: ["$(DERIVED_FILE_DIR)/CarPlay-Info.plist"]
+        showEnvVars: false
+        script: |
+          set -eu
+          [ "${TAPEDECK_CARPLAY:-NO}" = YES ] || exit 0
+          out="${DERIVED_FILE_DIR}/CarPlay-Info.plist"
+          mkdir -p "${DERIVED_FILE_DIR}"
+          cp "${SRCROOT}/Tapedeck/Info.plist" "$out"
+          pb() { /usr/libexec/PlistBuddy -c "$1" "$out"; }
+          ensure() { pb "Print $1" >/dev/null 2>&1 || pb "Add $1 dict"; }
+          # The keys from Apple's "Building your app's initial CarPlay interface"; a phone scene manifest, if the app
+          # ever gets one, is kept.
+          m=:UIApplicationSceneManifest
+          r=$m:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication
+          ensure $m
+          ensure $m:UISceneConfigurations
+          pb "Delete $m:UIApplicationSupportsMultipleScenes" >/dev/null 2>&1 || true
+          pb "Add $m:UIApplicationSupportsMultipleScenes bool true"
+          pb "Delete $r" >/dev/null 2>&1 || true
+          pb "Add $r array"
+          pb "Add $r:0 dict"
+          pb "Add $r:0:UISceneClassName string CPTemplateApplicationScene"
+          pb "Add $r:0:UISceneConfigurationName string CarPlay"
+          pb "Add $r:0:UISceneDelegateClassName string ${PRODUCT_MODULE_NAME}.CarPlaySceneDelegate"
+    info:
+      path: Tapedeck/Info.plist
+      properties:
+        CFBundleDisplayName: Tapedeck
+        # The version shown in Settings, from MARKETING_VERSION and CURRENT_PROJECT_VERSION below.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIUserInterfaceStyle: Dark
+        UIAppFonts:
+          - Geist-Regular.ttf
+          - Geist-Medium.ttf
+          - Geist-SemiBold.ttf
+          - GeistMono-Regular.ttf
+          - GeistMono-Medium.ttf
+          - Phosphor.ttf
+          - Phosphor-Fill.ttf
+        # Home servers are plain http on the LAN or a tailnet address.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: Tapedeck connects to the music server you run at home.
+        # Signing in by scanning the Mac's "Pair a phone" code. The code is read only from this camera: the tapedeck://
+        # links below never sign in (DeepLink.parse refuses pair-login), so no other app or website can hand one over.
+        NSCameraUsageDescription: Tapedeck scans the code your Mac shows under Pair a phone, to sign you in.
+        UIBackgroundModes: [audio]
+        # Links from Backrooms and shared songs: tapedeck://listen-along and tapedeck://play/<id>, each asked about first.
+        # tapedeck://pair is refused here: another app could claim the scheme and read its code (BackroomsBridge.open).
+        CFBundleURLTypes:
+          - CFBundleURLName: com.tapedeck.link
+            CFBundleURLSchemes: [tapedeck]
+    settings:
+      base:
+        PRODUCT_NAME: Tapedeck
+        MARKETING_VERSION: "0.1.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: false
+        SWIFT_VERSION: "5.0"
+        # The CarPlay switch (see preBuildScripts). Each setting picks its _YES or _NO value from TAPEDECK_CARPLAY.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(TAPEDECK_CARPLAY_SWIFT_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_SWIFT_YES: TAPEDECK_CARPLAY
+        INFOPLIST_FILE: "$(TAPEDECK_CARPLAY_INFOPLIST_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_INFOPLIST_NO: Tapedeck/Info.plist
+        TAPEDECK_CARPLAY_INFOPLIST_YES: "$(DERIVED_FILE_DIR)/CarPlay-Info.plist"
+        CODE_SIGN_ENTITLEMENTS: "$(TAPEDECK_CARPLAY_ENTITLEMENTS_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_ENTITLEMENTS_YES: Tapedeck/Config/CarPlay.entitlements
+        # Apple: a CarPlay app needs a provisioning profile chosen by hand; automatic signing doesn't install it in CarPlay.
+        CODE_SIGN_STYLE: "$(TAPEDECK_CARPLAY_SIGNING_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_SIGNING_NO: Automatic
+        TAPEDECK_CARPLAY_SIGNING_YES: Manual
+        PROVISIONING_PROFILE_SPECIFIER: "$(TAPEDECK_CARPLAY_PROFILE_$(TAPEDECK_CARPLAY))"
+        TAPEDECK_CARPLAY_PROFILE_YES: "$(TAPEDECK_CARPLAY_PROFILE)"

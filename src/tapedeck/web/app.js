@@ -271,6 +271,21 @@ const handoff = createHandoff({
 });
 $("#follow-leave").addEventListener("click", handoff.detach);
 window.addEventListener("pagehide", handoff.detach);
+// A page closed while a song plays takes the song down at once: otherwise the server would keep it "playing" in
+// Backrooms until it ends. A paused song is left alone: the server stops renewing it, so Backrooms lets it go 1 to 3
+// minutes after the pause (its activity lasts 3 minutes from the last report). `keepalive` lets the request finish
+// while the page is closing.
+function clearNow() {
+  if (!TOKEN) return;
+  fetch("/api/backrooms/now", {
+    method: "POST", keepalive: true,
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ now: null }),
+  }).catch(() => {});
+}
+window.addEventListener("pagehide", () => { if (!audio.paused) clearNow(); });
+window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reportNow(); });
 
 function leaveCurrent() {
   handoff.detach();

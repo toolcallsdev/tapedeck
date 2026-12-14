@@ -1,0 +1,299 @@
+import Foundation
+import XCTest
+@testable import TapeDeckKit
+
+final class EventClientTests: XCTestCase {
+    var client: Client!
+
+    override func setUpWithError() throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
+        StubProtocol.seen = []
+    }
+
+    func testEventPostsTrackInSnakeCaseWithoutTheJob() async throws {
+        StubProtocol.answer = (200, #"{"ok":true}"#)
+        let t = Track(title: "Song", artists: ["Band"], videoId: "abcdefghijk", albumId: "MPRE1", owned: true, job: 42)
+        try await client.event(t, .skip)
+        let r = try XCTUnwrap(StubProtocol.seen.first)
+        XCTAssertEqual(r.httpMethod, "POST")
+        XCTAssertEqual(r.url?.path, "/api/events")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: r.httpBody ?? Data()) as? [String: Any])
+        XCTAssertEqual(body["event"] as? String, "skip")
+        let track = try XCTUnwrap(body["track"] as? [String: Any])
+        XCTAssertEqual(track["video_id"] as? String, "abcdefghijk")
+        XCTAssertEqual(track["album_id"] as? String, "MPRE1")
+        XCTAssertEqual(track["title"] as? String, "Song")
+        XCTAssertEqual(track["artists"] as? [String], ["Band"])
+        XCTAssertNil(track["job"], "the job field must never be sent")
+        XCTAssertNil(track["videoId"])
+    }
+
+    func testEveryEventNameMatchesTheServer() {
+        XCTAssertEqual(PlayEvent.allCases.map(\.rawValue), ["play", "finish", "skip", "like", "unlike", "dislike"])
+    }
+
+    func testAutoplayAsksAfterTheLastSongExcludingTheQueue() async throws {
+        // A recorded list of songs, sent back exactly as the server wrote it.
+        let here = URL(fileURLWithPath: #filePath)
+        let repo = (0..<5).reduce(here) { u, _ in u.deletingLastPathComponent() }
+        let raw = try String(contentsOf: repo.appendingPathComponent("player/core/tests/fixtures/library_public.json"), encoding: .utf8)
+        let expected = try fixture("library_public.json", as: [Track].self)
+        XCTAssertFalse(expected.isEmpty)
+        StubProtocol.answer = (200, raw)
+        let got = try await client.autoplay(after: "abcdefghijk", exclude: ["x1", "x2"])
+        XCTAssertEqual(got, expected)
+        let u = try XCTUnwrap(StubProtocol.seen.first?.url)
+        XCTAssertEqual(u.path, "/api/autoplay/abcdefghijk")
+        XCTAssertEqual(u.query, "exclude=x1%2Cx2&limit=10")
+    }
+
+    func testAutoplaySignedOutIsUnauthorized() async {
+        StubProtocol.answer = (401, "{}")
+        do { _ = try await client.autoplay(after: "a", exclude: []); XCTFail() }
+        catch { XCTAssertEqual(error, .unauthorized) }
+    }
+}
+
+/// Answers each send from a script (nil = success), and records what it tried and what got through.
+final class FakeSender: EventSender, @unchecked Sendable {
+    private let lock = NSLock()
+    private var script: [ClientError?]
+    private var _sent: [String] = []
+    private var _tried: [String] = []
+    /// When set, each send waits this long first (to overlap two flushes).
+    var delay: UInt64 = 0
+
+    init(_ script: [ClientError?] = []) { self.script = script }
+    var sent: [String] { lock.withLock { _sent } }
+    var tried: [String] { lock.withLock { _tried } }
+    func answer(_ more: [ClientError?]) { lock.withLock { script = more } }
+
+    func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
+        if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        let key = "\(event.rawValue):\(track.videoId ?? "")"
+        let r: ClientError? = lock.withLock {
+            _tried.append(key)
+            let r = script.isEmpty ? nil : script.removeFirst()
+            if r == nil { _sent.append(key) }
+            return r
+        }
+        if let r { throw r }
+    }
+}
+
+final class OutboxTests: XCTestCase {
+    func song(_ id: String) -> Track { Track(title: id.uppercased(), videoId: id) }
+    func makeBox(_ sender: EventSender, store: OutboxStore = MemoryOutboxStore(), account: String = "me") -> Outbox {
+        Outbox(store: store, account: account, sender: sender)
+    }
+
+    func testOfflineEventsAreKeptThenSentInOrderOnce() async {
+        let store = MemoryOutboxStore()
+        let offline = FakeSender([.network("offline"), .network("offline"), .network("offline")])
+        let box = makeBox(offline, store: store)
+        box.append(song("a"), .play)
+        var stop = await box.flush()
+        XCTAssertEqual(stop, .offline(.network("offline")))
+        box.append(song("a"), .finish)
+        await box.flush()
+        box.append(song("b"), .play)
+        await box.flush()
+        XCTAssertEqual(offline.sent, [])
+        let kept = box.pending
+        XCTAssertEqual(kept.map(\.event), [.play, .finish, .play])
+        XCTAssertEqual(store.load(), kept, "kept in the store, not only in memory")
+
+        let online = FakeSender()
+        box.setAccount("me", sender: online)
+        stop = await box.flush()
+        XCTAssertEqual(stop, .empty)
+        XCTAssertEqual(online.sent, ["play:a", "finish:a", "play:b"])
+        await box.flush()
+        XCTAssertEqual(online.sent.count, 3, "each event is sent once")
+        XCTAssertEqual(store.load(), [])
+    }
+
+    func testEventsSurviveARestartThroughTheFileStore() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("events.json")
+        let first = makeBox(FakeSender([.network("x")]), store: FileOutboxStore(url: url))
+        first.append(song("a"), .like)
+        first.append(song("b"), .dislike)
+        await first.flush()
+
+        let online = FakeSender()
+        let second = makeBox(online, store: FileOutboxStore(url: url))
+        XCTAssertEqual(second.pending.map(\.track.videoId), ["a", "b"])
+        await second.flush()
+        XCTAssertEqual(online.sent, ["like:a", "dislike:b"])
+        XCTAssertEqual(FileOutboxStore(url: url).load(), [])
+    }
+
+    func test401StopsSendingAndKeepsEverything() async {
+        let s = FakeSender([.unauthorized])
+        let box = makeBox(s)
+        box.append(song("a"), .play)
+        let first = await box.flush()
+        XCTAssertEqual(first, .unauthorized)
+        s.answer([.unauthorized])
+        box.append(song("b"), .play)
+        let second = await box.flush()
+        XCTAssertEqual(second, .unauthorized)
+        XCTAssertEqual(s.tried, ["play:a", "play:a"], "after a 401 nothing behind it is tried")
+        XCTAssertEqual(box.pending.map(\.track.videoId), ["a", "b"])
+
+        // Signed in again: everything goes, in order.
+        let again = await box.flush()
+        XCTAssertEqual(again, .empty)
+        XCTAssertEqual(s.sent, ["play:a", "play:b"])
+    }
+
+    func testAServerRejectionDropsThatEventAndSendsTheRest() async {
+        let s = FakeSender([.rejected("track must be an object")])
+        let store = MemoryOutboxStore()
+        let box = makeBox(s, store: store)
+        box.append(song("bad"), .play)
+        box.append(song("ok"), .play)
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .empty)
+        XCTAssertEqual(s.sent, ["play:ok"])
+        XCTAssertEqual(store.load(), [])
+    }
+
+    func test403And404DropThatEventAndSendTheRest() async {
+        let s = FakeSender([.status(403), .notFound, .status(409)])
+        let box = makeBox(s)
+        for id in ["forbidden", "gone", "conflict", "ok"] { box.append(song(id), .play) }
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .empty, "a 4xx is final: it must not block the events behind it")
+        XCTAssertEqual(s.tried, ["play:forbidden", "play:gone", "play:conflict", "play:ok"])
+        XCTAssertEqual(s.sent, ["play:ok"])
+        XCTAssertEqual(box.pending, [])
+    }
+
+    func test429And408And5xxAreRetriedLater() async {
+        for failure in [ClientError.status(429), .status(408), .status(503)] {
+            let s = FakeSender([failure])
+            let box = makeBox(s)
+            box.append(song("a"), .play)
+            box.append(song("b"), .play)
+            let stop = await box.flush()
+            XCTAssertEqual(stop, .offline(failure))
+            XCTAssertEqual(s.tried, ["play:a"], "\(failure): nothing behind it is tried yet")
+            XCTAssertEqual(box.pending.map(\.track.videoId), ["a", "b"], "\(failure) keeps the event")
+            let later = await box.flush()
+            XCTAssertEqual(later, .empty)
+            XCTAssertEqual(s.sent, ["play:a", "play:b"])
+        }
+    }
+
+    func testEventsGoOutOnlyUnderTheAccountThatMadeThem() async {
+        let alice = FakeSender([.network("x")])
+        let store = MemoryOutboxStore()
+        let box = Outbox(store: store, account: "alice", sender: alice)
+        box.append(song("a1"), .play)
+        box.append(song("a2"), .finish)
+        await box.flush()   // offline: both kept
+
+        let bob = FakeSender()
+        box.setAccount("bob", sender: bob)
+        box.append(song("b1"), .play)
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .empty)
+        XCTAssertEqual(bob.tried, ["play:b1"], "Alice's events must never go out as Bob")
+        XCTAssertEqual(box.pending.map(\.track.videoId), ["a1", "a2"])
+        XCTAssertEqual(box.pending.map(\.account), ["alice", "alice"])
+
+        box.setAccount(nil, sender: nil)
+        box.append(song("nobody"), .play)
+        let signedOut = await box.flush()
+        XCTAssertEqual(signedOut, .unauthorized)
+        XCTAssertEqual(box.pending.count, 2, "nothing is kept when no one is signed in")
+
+        let aliceAgain = FakeSender()
+        box.setAccount("alice", sender: aliceAgain)
+        await box.flush()
+        XCTAssertEqual(aliceAgain.sent, ["play:a1", "finish:a2"], "in order, once Alice is back")
+        XCTAssertEqual(store.load(), [])
+    }
+
+    func testAnOldFileWithoutAccountsStillLoads() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("events.json")
+        let old = #"[{"id":"9B1DEB4D-3B7D-4BAD-9BDD-2B0D7B3DCB6D","track":{"title":"A","artists":[],"videoId":"a","kind":"song","owned":false,"liked":false},"event":"play"}]"#
+        try Data(old.utf8).write(to: url)
+        let loaded = FileOutboxStore(url: url).load()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertNil(loaded.first?.account)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "a readable old file is not moved aside")
+        // Nobody can say whose listen it was, so the outbox lets it go rather than send it as whoever signs in.
+        let box = Outbox(store: FileOutboxStore(url: url), account: "me", sender: FakeSender())
+        XCTAssertEqual(box.pending, [])
+    }
+
+    func testAppendsFromOneThreadKeepTheirOrder() async {
+        let s = FakeSender()
+        let box = makeBox(s)
+        let events: [PlayEvent] = [.play, .finish, .skip]
+        let expected = (0..<300).map { "\(events[$0 % 3].rawValue):s\($0)" }
+        DispatchQueue.global().sync {
+            for i in 0..<300 { box.append(song("s\(i)"), events[i % 3]) }
+        }
+        XCTAssertEqual(box.pending.map { "\($0.event.rawValue):\($0.track.videoId!)" }, expected)
+        await box.flush()
+        XCTAssertEqual(s.sent, expected)
+    }
+
+    func testAFileThatWontDecodeIsMovedAsideNotOverwritten() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("events.json")
+        try Data("not json".utf8).write(to: url)
+        let store = FileOutboxStore(url: url)
+        XCTAssertEqual(store.load(), [])
+        let aside = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("events.json.bad-") }
+        XCTAssertEqual(aside.count, 1)
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent(aside[0]), encoding: .utf8), "not json")
+
+        let e = PendingEvent(track: song("a"), event: .play, account: "me")
+        store.save([e])
+        XCTAssertEqual(store.load(), [e])
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent(aside[0]), encoding: .utf8), "not json", "the bad file survives the next save")
+    }
+
+    func testTwoFlushesAtOnceStillSendEachOnce() async {
+        let s = FakeSender()
+        let box = makeBox(s)
+        for id in ["a", "b", "c"] { box.append(song(id), .play) }
+        s.delay = 20_000_000
+        async let one = box.flush()
+        async let two = box.flush()
+        let stops = await [one, two]
+        XCTAssertTrue(stops.contains(.busy))
+        XCTAssertEqual(s.sent, ["play:a", "play:b", "play:c"])
+    }
+
+    func testOutboxSendsThroughTheRealClient() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
+        StubProtocol.seen = []
+        StubProtocol.answer = (200, #"{"ok":true}"#)
+        let box = makeBox(client)
+        box.append(song("a"), .play)
+        box.append(song("b"), .finish)
+        await box.flush()
+        let events = StubProtocol.seen.compactMap { r in
+            (try? JSONSerialization.jsonObject(with: r.httpBody ?? Data()) as? [String: Any])?["event"] as? String
+        }
+        XCTAssertEqual(events, ["play", "finish"])
+        XCTAssertTrue(box.pending.isEmpty)
+    }
+}

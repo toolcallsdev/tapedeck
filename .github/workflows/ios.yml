@@ -1,0 +1,100 @@
+# The iPhone app: TapeDeckKit's tests (against the Mac app's recorded server answers), a Simulator build, and
+# screenshots of the screens listed in ios/screenshots.txt (uploaded as the "screenshots" artifact).
+# Nothing is signed or uploaded to Apple: the app is built by each person with their own Apple ID.
+name: ios
+
+# Every branch push that touches the iPhone app, so a branch is checked before its PR opens.
+on:
+  push:
+    paths: ["ios/**", "player/core/tests/fixtures/**", "player/ui/assets/fonts/**", ".github/workflows/ios.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["ios/**", "player/core/tests/fixtures/**", "player/ui/assets/fonts/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    # macOS 26: its Xcode has the iOS 26 SDK the Liquid Glass tab bar and glass effects need.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Xcode version
+        run: xcodebuild -version
+      - name: TapeDeckKit tests
+        working-directory: ios/TapeDeckKit
+        run: swift test
+      # Branch pushes build from project.yml (page lanes may work on a Mac without XcodeGen); a PR into main must
+      # also carry the regenerated project, so a builder needs only Xcode.
+      - name: Generate the Xcode project from project.yml
+        working-directory: ios
+        # One fixed XcodeGen: a newer one writes a different project, and the check below would fail on that alone.
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen"
+      - name: The committed Xcode project matches project.yml
+        if: github.event_name == 'pull_request'
+        working-directory: ios
+        run: git diff --exit-code -- Tapedeck.xcodeproj
+      - name: Build for the Simulator
+        working-directory: ios
+        run: >
+          xcodebuild -project Tapedeck.xcodeproj -scheme Tapedeck -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      # CarPlay is behind a switch (ios/docs/CARPLAY.md): the default build has none of it, so a free Apple ID can sign it.
+      - name: CarPlay is out of the default build
+        working-directory: ios
+        run: scripts/carplay-check.sh off build/Build/Products/Debug-iphonesimulator/Tapedeck.app
+      - name: Screenshots
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x["platform"]=="iOS" and x["isAvailable"]]; print(r[-1]["identifier"])')
+          type=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; t=[x["identifier"] for x in json.load(sys.stdin)["devicetypes"] if x["name"].startswith("iPhone") and "Pro" in x["name"] and "Max" not in x["name"]]; print(t[-1])')
+          udid=$(xcrun simctl create shots "$type" "$runtime")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl ui "$udid" appearance dark
+          app=build/Build/Products/Debug-iphonesimulator/Tapedeck.app
+          xcrun simctl install "$udid" "$app"
+          id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          mkdir -p shots
+          # Each line of screenshots.txt: <name> <launch arguments...>. Lines starting with # are notes.
+          grep -v '^\s*#' screenshots.txt | grep -v '^\s*$' | while read -r name args; do
+            xcrun simctl terminate "$udid" "$id" 2>/dev/null || true
+            # shellcheck disable=SC2086
+            xcrun simctl launch "$udid" "$id" $args
+            sleep 8
+            xcrun simctl io "$udid" screenshot "shots/$name.png"
+          done
+      # A second build with the switch on keeps the CarPlay code compiling.
+      - name: Build for the Simulator with CarPlay on
+        working-directory: ios
+        run: >
+          xcodebuild -project Tapedeck.xcodeproj -scheme Tapedeck -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath build-carplay CODE_SIGNING_ALLOWED=NO
+          TAPEDECK_CARPLAY=YES build
+      - name: CarPlay is in the switched-on build
+        working-directory: ios
+        run: |
+          scripts/carplay-check.sh on build-carplay/Build/Products/Debug-iphonesimulator/Tapedeck.app
+          # Each check must also fail on the other build, or it can't tell them apart.
+          if scripts/carplay-check.sh on build/Build/Products/Debug-iphonesimulator/Tapedeck.app; then exit 1; fi
+          if scripts/carplay-check.sh off build-carplay/Build/Products/Debug-iphonesimulator/Tapedeck.app; then exit 1; fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: screenshots
+          path: ios/shots
+          if-no-files-found: ignore
+          retention-days: 7

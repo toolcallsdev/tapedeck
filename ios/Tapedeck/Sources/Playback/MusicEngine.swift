@@ -1,0 +1,561 @@
+import AVFoundation
+import Observation
+import os
+
+// Ported from an earlier iPhone player's MusicEngine.swift. Changed: a song carries the item time it ends at (`DeckSong.end`), because the
+// server's YouTube streams claim twice their real length; the deck stops each item there so the queue player hands over on time.
+
+/// A song as a deck plays it.
+struct DeckSong: Equatable {
+    let id: String
+    let url: URL
+    var gain: Float = 1
+    /// Item time where the song ends (`AVPlayerItem.forwardPlaybackEndTime`); nil plays to the item's own end.
+    var end: Double?
+}
+
+/// One AVQueuePlayer (`QueueDeck`) or a test fake.
+@MainActor
+protocol MusicDeck: AnyObject {
+    var volume: Float { get set }
+    var isPlaying: Bool { get }
+    /// The current item has loaded far enough to start without a wait.
+    var isReady: Bool { get }
+    var currentID: String? { get }
+    var queuedID: String? { get }
+    var itemTime: Double { get }
+    var itemDuration: Double? { get }           // the song's end if known, else the item's duration once numeric
+    var pausesAtEnd: Bool { get set }           // actionAtItemEnd .pause when true, .advance when false
+    /// Reported by the deck: a 0.5 s tick of the current item, the id of an item that played to its end, an item that failed,
+    /// and the time set by `setBoundary` being reached.
+    var onTick: ((Double) -> Void)? { get set }
+    var onItemEnd: ((String) -> Void)? { get set }
+    var onFailed: ((String) -> Void)? { get set }
+    var onBoundary: (() -> Void)? { get set }
+    func setBoundary(at seconds: Double?)
+    func load(_ song: DeckSong)                 // removeAllItems, then insert a fresh AVPlayerItem; paused
+    func enqueue(_ song: DeckSong)              // insert a fresh AVPlayerItem after the current one (never reuse an item)
+    func clearQueued()
+    func play()
+    func pause()
+    func seek(to seconds: Double)
+    func clear()
+}
+
+enum TransitionKind: String, Sendable { case gapless, crossfade, plain, cut }
+
+enum EngineEvent: Equatable {
+    case tick(id: String, seconds: Double)
+    case advanced(from: String, to: String, kind: TransitionKind)   // the song changed without a reload (gapless) or a fade began
+    case ended(id: String)                                           // nothing was queued: the deck stopped
+    case failed(id: String)
+}
+
+struct TransitionRecord: Equatable, Sendable {
+    let from: String, to: String, kind: TransitionKind
+    /// Wall time not covered by played media at the first tick of the new song:
+    /// 1000 * ((hostAtFirstTick - hostAtEnd) - itemTimeAtFirstTick). A proxy, not an audio measurement.
+    let gapMs: Double?
+    let overlapMs: Double?
+}
+
+/// A real deck: an AVQueuePlayer that keeps the next song queued behind the current one.
+@MainActor
+final class QueueDeck: MusicDeck {
+    private let player = AVQueuePlayer()
+    private struct Entry {
+        let item: AVPlayerItem; let id: String; let end: Double?; let status: NSKeyValueObservation
+        /// Reported to `onFailed` already: an item can fail through its status and through the failed-to-end notification.
+        var failed = false
+    }
+    private var entries: [ObjectIdentifier: Entry] = [:]
+    /// The item whose end the engine is hearing about right now. The player may or may not have moved past it yet, so the
+    /// deck reports its queue without it: the same view an already-advanced AVQueuePlayer gives.
+    private var finishing: ObjectIdentifier?
+    private var timeObserver: Any?
+    private var boundaryObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+
+    var onTick: ((Double) -> Void)?
+    var onItemEnd: ((String) -> Void)?
+    var onFailed: ((String) -> Void)?
+    var onBoundary: (() -> Void)?
+
+    init() {
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.actionAtItemEnd = .pause
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated { if t.seconds.isFinite { self?.onTick?(t.seconds) } }
+        }
+        // An AVQueuePlayer removes a finished item, but whether it has already done so when this arrives varies run to run,
+        // so the ended song is identified by the notification's object, never by currentItem, and the deck hides it from
+        // its own queue view while the engine reacts (`finishing`).
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            let ended = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let ended, let entry = self.entries[ended] else { return }
+                self.finishing = ended
+                self.onItemEnd?(entry.id)
+                self.finishing = nil
+            }
+        }
+        failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            let failed = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let failed else { return }
+                self.reportFailure(failed)
+            }
+        }
+    }
+
+    var volume: Float {
+        get { player.volume }
+        set { player.volume = newValue }
+    }
+    var isPlaying: Bool { player.rate > 0 }
+    var isReady: Bool { player.currentItem?.status == .readyToPlay }
+    /// The player's items, minus one that just ended.
+    private var items: [AVPlayerItem] { player.items().filter { ObjectIdentifier($0) != finishing } }
+    var currentID: String? { items.first.flatMap { entries[ObjectIdentifier($0)]?.id } }
+    var queuedID: String? { items.dropFirst().first.flatMap { entries[ObjectIdentifier($0)]?.id } }
+    var itemTime: Double {
+        let t = player.currentTime().seconds
+        return t.isFinite ? t : 0
+    }
+    var itemDuration: Double? {
+        guard let item = player.currentItem else { return nil }
+        if let end = entries[ObjectIdentifier(item)]?.end { return end }
+        let d = item.duration.seconds
+        return d.isFinite && d > 0 ? d : nil
+    }
+    var pausesAtEnd: Bool {
+        get { player.actionAtItemEnd == .pause }
+        set { player.actionAtItemEnd = newValue ? .pause : .advance }
+    }
+
+    func setBoundary(at seconds: Double?) {
+        if let boundaryObserver { player.removeTimeObserver(boundaryObserver); self.boundaryObserver = nil }
+        guard let seconds else { return }
+        boundaryObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: CMTime(seconds: seconds, preferredTimescale: 600))], queue: .main) { [weak self] in
+            MainActor.assumeIsolated { self?.onBoundary?() }
+        }
+    }
+
+    private func item(_ song: DeckSong) -> AVPlayerItem {
+        let item = AVPlayerItem(url: song.url)
+        if let end = song.end { item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600) }
+        let status = item.observe(\.status, options: [.new]) { [weak self, weak item] _, _ in
+            guard let item, item.status == .failed else { return }
+            let key = ObjectIdentifier(item)
+            Task { @MainActor in self?.reportFailure(key) }
+        }
+        entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, status: status)
+        return item
+    }
+
+    /// Tells `onFailed` about an item once, however many ways it failed.
+    private func reportFailure(_ key: ObjectIdentifier) {
+        guard let entry = entries[key], !entry.failed else { return }
+        entries[key]?.failed = true
+        onFailed?(entry.id)
+    }
+
+    /// Entries of items that left the queue (played or removed) are dropped.
+    private func prune() {
+        let live = Set(player.items().map(ObjectIdentifier.init))
+        entries = entries.filter { live.contains($0.key) }
+    }
+
+    func load(_ song: DeckSong) {
+        player.pause()
+        player.removeAllItems()
+        entries.removeAll()
+        player.insert(item(song), after: nil)
+    }
+
+    func enqueue(_ song: DeckSong) {
+        prune()
+        let new = item(song)
+        if player.canInsert(new, after: player.items().last) { player.insert(new, after: player.items().last) }
+        else { entries[ObjectIdentifier(new)] = nil }
+    }
+
+    func clearQueued() {
+        for queued in items.dropFirst() { player.remove(queued) }
+        prune()
+    }
+
+    func play() { player.play() }
+    func pause() { player.pause() }
+
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
+    func clear() {
+        player.pause()
+        player.removeAllItems()
+        entries.removeAll()
+        setBoundary(at: nil)
+    }
+}
+
+/// Plays music on two decks. With gapless the active deck carries a queue (current + next) and one AVQueuePlayer moves between
+/// songs by itself; the engine hears about it from the deck and reports `.advanced`. With a crossfade the next song waits, paused,
+/// on the idle deck and the two decks swap roles when the fade begins. Every number it acts on comes from a rule in
+/// PlaybackRules.swift; the engine only keeps the decks in step.
+@MainActor @Observable
+final class MusicEngine {
+    private struct Plan {
+        var song: DeckSong
+        /// Seconds of fade asked for; 0 for a gapless hand-over.
+        let requested: Double
+        /// The song sits in the active deck's queue (gapless).
+        var queued = false
+        /// Item time on the current song where the fade starts, once a boundary is set there.
+        var fadeAt: Double?
+        /// The song is loaded, paused and silent, on the idle deck.
+        var preloaded = false
+        /// The song was not ready when the fade was due, so it starts when the current one ends.
+        var skipped = false
+        var id: String { song.id }
+    }
+    private struct Fade { let from: String, to: String, overlap: Double, outgoingGain: Float; var lastLoggedAt = -1.0 }
+    private struct Pending { let next: DeckSong?; let overlap: Double }
+    private enum FadeEnd { case complete, cut }
+
+    @ObservationIgnored private let decks: [MusicDeck]
+    @ObservationIgnored private let scheduleFadeTimer: Bool
+    @ObservationIgnored private let clock: () -> Double
+    @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tapedeck", category: "music-engine")
+    @ObservationIgnored private var active = 0
+    @ObservationIgnored var onEvent: ((EngineEvent) -> Void)?
+
+    private(set) var currentID: String?
+    /// The address the current song was loaded from.
+    private(set) var currentURL: URL?
+    private(set) var isFading = false
+    private(set) var log: [TransitionRecord] = []    // last 20
+
+    @ObservationIgnored private var gain: Float = 1
+    @ObservationIgnored private var plan: Plan?
+    @ObservationIgnored private var fade: Fade?
+    @ObservationIgnored private var fadeTimer: Timer?
+    /// What the player asked for while a fade ran; it applies when the fade ends.
+    @ObservationIgnored private var pending: Pending?
+    /// The song that just ended with nothing queued behind it; a `start` in the same breath is a plain reload.
+    @ObservationIgnored private var pendingEnd: (id: String, host: Double)?
+    /// The newest log record is waiting for the first tick of its song to learn its gap.
+    @ObservationIgnored private var awaitingTick: (from: String, to: String, kind: TransitionKind, hostAtEnd: Double)?
+    /// Songs that failed while queued; reported if they become current.
+    @ObservationIgnored private var failedIDs: Set<String> = []
+
+    init(decks: [MusicDeck]? = nil, scheduleFadeTimer: Bool = true,
+         clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
+        let decks = decks ?? [QueueDeck(), QueueDeck()]
+        precondition(decks.count == 2, "the engine runs two decks")
+        self.decks = decks
+        self.scheduleFadeTimer = scheduleFadeTimer
+        self.clock = clock
+        for (i, deck) in decks.enumerated() {
+            deck.onTick = { [weak self] t in self?.deckTicked(i, t) }
+            deck.onItemEnd = { [weak self] id in self?.deckEnded(i, id) }
+            deck.onFailed = { [weak self] id in self?.deckFailed(i, id) }
+            deck.onBoundary = { [weak self] in self?.deckReachedBoundary(i) }
+        }
+    }
+
+    private var deck: MusicDeck { decks[active] }
+    private var idle: MusicDeck { decks[1 - active] }
+
+    /// Active deck volume.
+    var outputVolume: Float { deck.volume }
+    /// The current song's length as the deck knows it (its end time, else the item's duration).
+    var itemDuration: Double? { deck.itemDuration }
+
+    // MARK: Transport
+
+    /// A song the listener chose: no fade. It loads paused; `play()` starts it.
+    func start(_ song: DeckSong, at seconds: Double) {
+        endFade(.cut, applyPending: false)
+        pending = nil
+        idle.clear()
+        deck.setBoundary(at: nil)
+        plan = nil
+        failedIDs = []
+        gain = song.gain
+        deck.load(song)
+        deck.pausesAtEnd = true
+        applyVolume()
+        if seconds > 0 { deck.seek(to: seconds) }
+        currentID = song.id
+        currentURL = song.url
+        if let e = pendingEnd { record(from: e.id, to: song.id, kind: .plain, hostAtEnd: e.host) } else { awaitingTick = nil }
+    }
+
+    /// The song to play after this one, or nil for none, and the seconds the two should sound together (0 = a gapless hand-over).
+    /// Called again after every queue change, so it replaces the last answer. While a fade runs the answer waits for its end.
+    func prepare(next: DeckSong?, overlap: Double) {
+        guard currentID != nil else { return }
+        if isFading {
+            pending = Pending(next: next, overlap: overlap)
+            return
+        }
+        guard let next else {
+            disarm()
+            plan = nil
+            deck.pausesAtEnd = true
+            return
+        }
+        let requested = overlap >= CrossfadeRules.minimumOverlap ? overlap : 0
+        if let p = plan, p.song.id == next.id, p.song.url == next.url, p.song.end == next.end, p.requested == requested {
+            plan?.song.gain = next.gain
+            return
+        }
+        disarm()
+        plan = Plan(song: next, requested: requested)
+        arm(at: deck.itemTime)
+    }
+
+    func play() { deck.play() }
+
+    func pause() {
+        endFade(.cut)
+        awaitingTick = nil
+        deck.pause()
+    }
+
+    func seek(to seconds: Double) {
+        endFade(.cut)
+        deck.seek(to: seconds)
+        // A seek never fades. One that lands inside the closing seconds leaves the hand-over to the deck's queue.
+        if let p = plan, !p.queued {
+            deck.setBoundary(at: nil)
+            plan?.fadeAt = nil
+            arm(at: seconds)
+        }
+    }
+
+    func stop() {
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        isFading = false
+        fade = nil
+        pending = nil
+        for d in decks { d.clear() }
+        plan = nil
+        awaitingTick = nil
+        currentID = nil
+        currentURL = nil
+    }
+
+    private func applyVolume() {
+        if isFading { updateFade() } else { deck.volume = gain }
+    }
+
+    // MARK: Preparing the next song
+
+    /// Forget the plan's footprint on the decks: its queue entry, its boundary, its preloaded copy.
+    private func disarm() {
+        deck.setBoundary(at: nil)
+        deck.clearQueued()
+        idle.clear()
+    }
+
+    /// Puts the planned song where its hand-over happens: a boundary at the fade start, or, with no fade (or no room left for
+    /// one), behind the current song in the deck's queue. Without the current song's duration yet, it waits for a later tick.
+    private func arm(at time: Double) {
+        guard var p = plan, !p.queued, !p.skipped else { return }
+        if p.requested > 0 {
+            deck.pausesAtEnd = true
+            guard let duration = deck.itemDuration else { return }
+            if let start = CrossfadeRules.fadeStart(duration: duration, overlap: p.requested, armedAt: time) {
+                p.fadeAt = start
+                plan = p
+                deck.setBoundary(at: start)
+                preloadIfDue()
+                return
+            }
+        }
+        deck.setBoundary(at: nil)
+        idle.clear()
+        deck.enqueue(p.song)
+        deck.pausesAtEnd = false
+        p.queued = true
+        p.fadeAt = nil
+        p.preloaded = false
+        plan = p
+    }
+
+    /// `prepareLead` seconds before the fade the next song loads on the idle deck, paused and silent.
+    private func preloadIfDue() {
+        guard !isFading, var p = plan, !p.queued, !p.preloaded, let at = p.fadeAt,
+              deck.itemTime >= at - CrossfadeRules.prepareLead else { return }
+        idle.load(p.song)
+        idle.volume = 0
+        idle.pausesAtEnd = true
+        p.preloaded = true
+        plan = p
+    }
+
+    // MARK: The fade
+
+    private func beginFade() {
+        guard !isFading, var p = plan, !p.queued, p.fadeAt != nil, let from = currentID else { return }
+        deck.setBoundary(at: nil)
+        if !p.preloaded {   // the lead-time load never ran (the clock jumped); load now and see whether it is ready
+            idle.load(p.song)
+            idle.pausesAtEnd = true
+            p.preloaded = true
+        }
+        guard idle.currentID == p.id, idle.isReady, !failedIDs.contains(p.id) else {
+            p.skipped = true
+            p.fadeAt = nil
+            p.preloaded = false
+            plan = p
+            idle.clear()
+            return
+        }
+        let outgoingGain = gain
+        let incoming = idle
+        incoming.volume = 0
+        incoming.play()
+        plan = nil
+        active = 1 - active
+        currentID = p.id
+        currentURL = p.song.url
+        gain = p.song.gain
+        deck.pausesAtEnd = true
+        awaitingTick = nil
+        isFading = true
+        fade = Fade(from: from, to: p.id, overlap: p.requested, outgoingGain: outgoingGain)
+        append(TransitionRecord(from: from, to: p.id, kind: .crossfade, gapMs: nil, overlapMs: nil))
+        if scheduleFadeTimer {
+            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateFade() }
+            }
+            RunLoop.main.add(timer, forMode: .common)   // .common: the fade keeps going while a list scrolls
+            fadeTimer = timer
+        }
+        updateFade()
+        onEvent?(.advanced(from: from, to: p.id, kind: .crossfade))
+    }
+
+    /// Sets both volumes from how far the incoming song has played; ends the fade when it has played the overlap.
+    private func updateFade() {
+        guard isFading, var f = fade else { return }
+        let t = deck.itemTime
+        let progress = min(max(t / f.overlap, 0), 1)
+        let g = CrossfadeRules.gains(progress: progress)
+        idle.volume = g.outgoing * f.outgoingGain      // the idle deck is the outgoing one
+        deck.volume = g.incoming * gain
+        if t - f.lastLoggedAt >= 0.5 || progress >= 1 {
+            f.lastLoggedAt = t
+            fade = f
+        }
+        if progress >= 1 { endFade(.complete) }
+    }
+
+    /// Clears the outgoing deck and leaves the incoming one alone at its own volume. A cut is a fade ended early.
+    private func endFade(_ how: FadeEnd, applyPending: Bool = true) {
+        guard isFading, let f = fade else { return }
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        let overlapMs = 1000 * deck.itemTime
+        idle.clear()
+        isFading = false
+        fade = nil
+        deck.volume = gain
+        if let i = log.lastIndex(where: { $0.from == f.from && $0.to == f.to && $0.kind == .crossfade }) {
+            log[i] = TransitionRecord(from: f.from, to: f.to, kind: how == .complete ? .crossfade : .cut, gapMs: nil, overlapMs: overlapMs)
+            logTransition(log[i])
+        }
+        let waiting = pending
+        pending = nil
+        if applyPending, let waiting { prepare(next: waiting.next, overlap: waiting.overlap) }
+    }
+
+    // MARK: Hearing the decks
+
+    private func deckTicked(_ index: Int, _ t: Double) {
+        guard index == active, let id = currentID else { return }
+        // The queue player moved on to the queued song without saying the last one ended: catch up, or Now Playing stays behind.
+        if let next = plan, next.queued, next.id != id, decks[index].currentID == next.id {
+            deckEnded(index, id)
+            return
+        }
+        if let a = awaitingTick, a.to == id, !log.isEmpty {
+            let gap = 1000 * ((clock() - a.hostAtEnd) - t)
+            let done = TransitionRecord(from: a.from, to: a.to, kind: a.kind, gapMs: gap, overlapMs: nil)
+            log[log.count - 1] = done
+            awaitingTick = nil
+            logTransition(done)
+        }
+        if isFading {
+            updateFade()
+        } else if let p = plan, !p.queued {
+            if p.fadeAt == nil, p.requested > 0, !p.skipped { arm(at: t) }
+            preloadIfDue()
+            // The boundary observer normally starts the fade; a tick past the start does it if the boundary was missed.
+            if let at = plan?.fadeAt, t >= at {
+                beginFade()
+                if isFading { return }   // `t` belongs to the song that just ended
+            }
+        }
+        onEvent?(.tick(id: id, seconds: t))
+    }
+
+    private func deckEnded(_ index: Int, _ ended: String) {
+        guard index == active, ended == currentID else { return }
+        guard let next = plan, next.queued else {
+            pendingEnd = (ended, clock())
+            onEvent?(.ended(id: ended))
+            pendingEnd = nil
+            return
+        }
+        plan = nil
+        currentID = next.id
+        currentURL = next.song.url
+        gain = next.song.gain
+        deck.pausesAtEnd = true
+        applyVolume()
+        record(from: ended, to: next.id, kind: .gapless, hostAtEnd: clock())
+        onEvent?(.advanced(from: ended, to: next.id, kind: .gapless))
+        if failedIDs.remove(next.id) != nil { onEvent?(.failed(id: next.id)) }
+    }
+
+    private func deckFailed(_ index: Int, _ id: String) {
+        // A stream that runs out short of the length its header claims can be reported as failing at its end, while the queue
+        // player moves on to the queued song anyway. That is the song's end.
+        if index == active, id == currentID, let next = plan, next.queued, decks[index].currentID == next.id {
+            deckEnded(index, id)
+            return
+        }
+        if index == active, id == currentID { onEvent?(.failed(id: id)) } else { failedIDs.insert(id) }
+    }
+
+    private func deckReachedBoundary(_ index: Int) {
+        guard index == active, !isFading, plan?.fadeAt != nil else { return }
+        beginFade()
+    }
+
+    // MARK: Log
+
+    /// Adds a record whose gap is filled in at the song's first tick.
+    private func record(from: String, to: String, kind: TransitionKind, hostAtEnd: Double) {
+        append(TransitionRecord(from: from, to: to, kind: kind, gapMs: nil, overlapMs: nil))
+        awaitingTick = (from, to, kind, hostAtEnd)
+    }
+
+    private func append(_ r: TransitionRecord) {
+        log.append(r)
+        if log.count > 20 { log.removeFirst(log.count - 20) }
+    }
+
+    private func logTransition(_ r: TransitionRecord) {
+        let gap = r.gapMs.map { String(format: "%.0f", $0) } ?? "nil"
+        let overlap = r.overlapMs.map { String(format: "%.0f", $0) } ?? "nil"
+        logger.info("transition kind=\(r.kind.rawValue, privacy: .public) gapMs=\(gap, privacy: .public) overlapMs=\(overlap, privacy: .public)")
+    }
+}

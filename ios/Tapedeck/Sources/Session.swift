@@ -1,0 +1,148 @@
+import Foundation
+import Observation
+import Security
+import TapeDeckKit
+import UIKit
+
+/// Who is signed in to which server. The address lives in UserDefaults; the token lives in the keychain.
+@MainActor @Observable
+final class Session {
+    private(set) var client: Client?
+    private(set) var account: String?
+
+    static let addressKey = "server-address"
+    static let accountKey = "account"
+
+    /// Debug builds launched with `-TapedeckDemo`: signed in as "demo", showing the Mac app's recorded feed and
+    /// loading covers straight from their source. For designing and screenshots without a server or a password.
+    private(set) var demoFeed: Feed?
+    /// Demo mode's answer to "who is signed in": the Mac app's recorded one.
+    private var demoWho: WhoAmI?
+
+    init() {
+        // Play reports made offline go out when the app comes back to the foreground.
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            Task { await Outbox.app.flush() }
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-TapedeckDemo") {
+            let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            let file = repo.appendingPathComponent("player/core/tests/fixtures/feed_public.json")
+            if let data = try? Data(contentsOf: file), let feed = try? Client.decoder.decode(Feed.self, from: data) {
+                demoFeed = feed
+                demoWho = (try? Data(contentsOf: file.deletingLastPathComponent().appendingPathComponent("whoami_public.json")))
+                    .flatMap { try? Client.decoder.decode(WhoAmI.self, from: $0) }
+                client = try? Client(address: "http://demo.invalid", token: "demo")
+                account = "demo"
+                return
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("-TapedeckSignedOut") { return }
+        #endif
+        let d = UserDefaults.standard
+        if let address = d.string(forKey: Self.addressKey), let token = Keychain.read(), let c = try? Client(address: address, token: token) {
+            client = c
+            account = d.string(forKey: Self.accountKey)
+            startOutbox()
+        }
+    }
+
+    /// Play reports go out as this account, and only this account's reports go out. The server address is part of the key,
+    /// so the same name on another server is another account.
+    private func startOutbox() {
+        guard let client else { return }
+        Outbox.app.setAccount("\(client.base.absoluteString) \(account ?? "")", sender: client)
+        Task { await Outbox.app.flush() }
+    }
+
+    var signedIn: Bool { client?.token != nil }
+
+    /// The account and its scope, as the server knows them. nil when the server can't be asked.
+    func whoami() async -> WhoAmI? {
+        if demoFeed != nil { return demoWho }
+        return try? await client?.whoami()
+    }
+
+    /// Typed sign-in: check the address, then log in. Throws an error a person can read.
+    func signIn(address: String, username: String, password: String) async throws {
+        let c = try Client(address: address)
+        _ = try await c.health()
+        let login = try await c.login(username: username, password: password)
+        begin(login, at: c, address: address, account: login.account ?? username)
+    }
+
+    /// Scanned sign-in: the Mac's "Pair a phone" code, read by this app's own camera. Check the server the code names,
+    /// claim the code there, then sign in exactly as a typed sign-in does.
+    func signIn(pairing link: PairLink) async throws {
+        let c = try Client(address: link.server)
+        _ = try await c.health()
+        let login = try await c.claimPairCode(link.code)
+        begin(login, at: c, address: link.server, account: login.account ?? login.username ?? "")
+    }
+
+    /// Keep a new session and start using it. Both sign-in paths end here.
+    private func begin(_ login: Login, at c: Client, address: String, account name: String) {
+        // Downloads belong to one account on one server. A 401 keeps them for the same person signing back in, so a
+        // different account or server clears them here, before anything of the new account is stored. The server is
+        // compared as an address, so "192.168.1.20:4540" typed and "http://192.168.1.20:4540" scanned are one server.
+        let d = UserDefaults.standard
+        if d.string(forKey: Self.accountKey) != name || !Client.names(d.string(forKey: Self.addressKey), c.base) {
+            DownloadStore.shared.removeAll()
+        }
+        Keychain.write(login.token)
+        d.set(address, forKey: Self.addressKey)
+        d.set(name, forKey: Self.accountKey)
+        client = c.with(token: login.token)
+        account = name
+        startOutbox()
+    }
+
+    func signOut() async {
+        if let client {
+            await Outbox.app.flush()   // what this account played, while its token still works
+            _ = try? await client.reportNow(nil)   // Backrooms stops showing this phone's song
+            try? await client.logout()
+        }
+        Outbox.app.setAccount(nil, sender: nil)
+        Keychain.delete()
+        DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
+        UserDefaults.standard.removeObject(forKey: Self.accountKey)
+        client = nil
+        account = nil
+    }
+
+    /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
+    func signedOut() {
+        Keychain.delete()
+        client = nil
+        Outbox.app.setAccount(nil, sender: nil)
+    }
+
+    var lastAddress: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
+}
+
+/// The session token, kept in this device's keychain only.
+enum Keychain {
+    private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "tapedeck", kSecAttrAccount as String: "session"]
+
+    static func read() -> String? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func write(_ token: String) {
+        delete()
+        var q = query
+        q[kSecValueData as String] = Data(token.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func delete() {
+        SecItemDelete(query as CFDictionary)
+    }
+}

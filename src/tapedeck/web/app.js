@@ -149,12 +149,15 @@ function signOut() {
   handoff.detach();
   const tok = TOKEN;
   if (tok) {
+    // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.
+    const deletes = sendDeletes(tok);
     // Clear Backrooms "Listening to…" while the token is still valid, then end the session on the server.
-    fetch("/api/backrooms/now", {
+    const now = fetch("/api/backrooms/now", {
       method: "POST",
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
-    }).catch(() => {}).finally(() => {
+    }).catch(() => {});
+    Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
   }
@@ -1078,9 +1081,10 @@ async function sendDelete(id, tok) {
   if (TOKEN === tok) loadPlaylists();
 }
 // The tab is closing with Undo still running: they did confirm, so send it now.
-function sendDeletes() {
-  for (const [id, timer] of GONE) { clearTimeout(timer); deleteRequest(id, TOKEN).catch(() => {}); }
+function sendDeletes(tok = TOKEN) {
+  const sent = [...GONE].map(([id, timer]) => { clearTimeout(timer); return deleteRequest(id, tok).catch(() => {}); });
   GONE.clear();
+  return Promise.all(sent);
 }
 window.addEventListener("pagehide", sendDeletes);
 // The Delete button turns into "Delete playlist?  Cancel  [Delete]". The red Delete is held for a second: a thin line

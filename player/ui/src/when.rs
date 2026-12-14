@@ -26,6 +26,20 @@ pub(crate) fn utc_offset(ts: i64) -> i64 {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        // Windows' `tm` has no UTC offset: read the local date and time and subtract the instant.
+        // SAFETY: localtime_s only writes into `tm`, which lives in this frame.
+        unsafe {
+            let t = ts as libc::time_t;
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_s(&mut tm, &t) == 0 {
+                let day = days_from_civil(tm.tm_year as i64 + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32);
+                let local = day * 86_400 + tm.tm_hour as i64 * 3600 + tm.tm_min as i64 * 60 + tm.tm_sec as i64;
+                return local - ts;
+            }
+        }
+    }
     let _ = ts;
     0
 }
@@ -125,6 +139,17 @@ pub(crate) fn clock(ts: f64, off: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs on every CI system (macOS, Linux, Windows): the offset is a real time zone, and the local day it gives
+    /// is the day the system's own clock reads.
+    #[test]
+    fn the_local_offset_is_a_real_time_zone() {
+        let now = now_secs() as i64;
+        let off = utc_offset(now);
+        assert!(off.abs() <= 14 * 3600 && off % 900 == 0, "offset {off}");
+        let (y, m, d) = civil(local_day(now as f64, off));
+        assert!((2024..2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d));
+    }
 
     #[test]
     fn calendar_days_and_labels() {

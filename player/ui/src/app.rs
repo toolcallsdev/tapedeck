@@ -1630,9 +1630,8 @@ impl App {
         let (session, period, c) = (self.session_gen, self.profile_period.clone(), self.client.clone());
         // The server takes the web's getTimezoneOffset(): minutes *behind* UTC.
         let tz = -crate::when::utc_offset(crate::when::now_secs() as i64) / 60;
-        Task::perform(async move { c.recap(&period, tz).await.map_err(err).map(|r| (period, r)) }, move |r| match r {
-            Ok((p, r)) => Message::RecapLoaded(session, p, Ok(r)),
-            Err(e) => Message::RecapLoaded(session, String::new(), Err(e)),
+        Task::perform(async move { (period.clone(), c.recap(&period, tz).await.map_err(err)) }, move |(p, r)| {
+            Message::RecapLoaded(session, p, r)
         })
     }
 
@@ -2395,6 +2394,9 @@ impl App {
                 self.pairing = None;
                 self.pairing_busy = false;
                 self.profile = Load::Idle;
+                self.recap = Load::Idle;
+                self.profile_period = "week".to_owned();
+                self.picker_has = None;
                 self.name_edit = None;
                 self.lan = None;
                 self.import_session += 1;
@@ -2482,7 +2484,17 @@ impl App {
                 self.pl_sync.ok();
                 self.tint.cover = None;
                 self.set_tint((th::FALLBACK_A, th::FALLBACK_B));
-                Task::perform(async move { old.logout().await.ok() }, |_| Message::Ignore)
+                // A playlist deleted with Undo still showing goes now, with this account's token, before it is revoked.
+                let pending = self.pl_undo.take().map(|(row, _)| row.id);
+                Task::perform(
+                    async move {
+                        if let Some(id) = pending {
+                            let _ = old.delete_playlist(&id).await;
+                        }
+                        old.logout().await.ok()
+                    },
+                    |_| Message::Ignore,
+                )
             }
             Message::Go(r) => self.go(r),
             Message::Back => match self.history.pop() {
@@ -6501,6 +6513,14 @@ mod tests {
         let _ = app.view();
         let _ = app.update(Message::ProfilePeriod("2025".into()));
         assert_eq!(app.profile_period, "2025");
+        // A failed recap for the period asked for reaches the card (Retry), not "Counting…" for ever.
+        let _ = app.update(Message::RecapLoaded(0, "2025".into(), Err("server said 500".into())));
+        assert!(matches!(&app.recap, Load::Failed(e) if e.contains("500")));
+        let _ = app.view();
+        // Signing out forgets this account's numbers and period: the next account never sees them.
+        let _ = app.update(Message::SignOut);
+        assert!(matches!(app.recap, Load::Idle));
+        assert_eq!(app.profile_period, "week");
     }
 
     #[test]
@@ -6542,6 +6562,16 @@ mod tests {
         let _ = app.update(Message::DeleteCommit("td-1".into()));
         assert!(app.pl_undo.is_none());
         assert_eq!(ids(&app), ["td-1", "td-2"]);
+        // Signing out while Undo still shows sends that delete now, with this account's token.
+        let _ = app.update(page(&app, "td-1", Ok(road())));
+        let _ = app.update(Message::DeletePlaylist);
+        let _ = app.update(Message::DeletePlaylist);
+        assert!(app.pl_undo.is_some());
+        let _ = app.update(Message::SignOut);
+        assert!(app.pl_undo.is_none(), "taken by sign-out, not left for a timer that fires with no token");
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(both())));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
         // Cancel takes the question back.
         let _ = app.update(page(&app, "td-1", Ok(road())));
         let _ = app.update(Message::DeletePlaylist);

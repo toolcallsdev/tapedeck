@@ -150,6 +150,10 @@ def test_list_says_which_playlists_hold_a_song(client):
     road = client.post("/api/my/playlists", json={"name": "Road"}, headers=H).json()["id"]
     gym = client.post("/api/my/playlists", json={"name": "Gym"}, headers=H).json()["id"]
     assert client.post(f"/api/playlists/{road}/items", json={"track": A}, headers=H).status_code == 201
+    # A second add of the same song (a quick double click, a lost tick) keeps one copy and answers with it.
+    again = client.post(f"/api/playlists/{road}/items", json={"track": A}, headers=H)
+    assert again.status_code == 201
+    assert [i["track"]["video_id"] for i in client.get(f"/api/my/playlists/{road}", headers=H).json()["items"]] == [A["video_id"]]
     has = {p["id"]: p["has"] for p in client.get("/api/my/playlists", params={"has": A["video_id"]}, headers=H).json()}
     assert has == {road: True, gym: False}
     plain = client.get("/api/my/playlists", headers=H).json()

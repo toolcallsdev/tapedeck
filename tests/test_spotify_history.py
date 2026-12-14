@@ -134,6 +134,16 @@ def test_spotify_plays_count_in_the_recap_with_tapedecks_own(tmp_path):
     assert s.profile_stats(now=now) == before
 
 
+def test_clearing_history_also_clears_imported_spotify_plays(tmp_path):
+    s = Store(tmp_path / "t.db")
+    other = Store(tmp_path / "t.db", account="sara")
+    s.add_outside_plays("spotify", read(history_files()).history)
+    other.add_outside_plays("spotify", read(history_files()).history)
+    assert s.delete_history() == 7
+    assert s.outside_stats("spotify")["plays"] == 0 and recap.build(s, "2025")["plays"] == 0
+    assert other.outside_stats("spotify")["plays"] == 7, "another account's history stays"
+
+
 def test_the_week_is_the_last_seven_days(tmp_path):
     s = Store(tmp_path / "t.db")
     now = utc(2026, 1, 8)

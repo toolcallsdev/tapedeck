@@ -385,6 +385,7 @@ class Store:
                 " title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, ms INTEGER NOT NULL, spotify_id TEXT,"
                 " UNIQUE(account, source, ts, title, artist))"
             ),
+            "CREATE INDEX IF NOT EXISTS outside_plays_ts ON outside_plays(account, ts)",  # recap: one account, a range
             (
                 "CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,"
                 " cover TEXT, ts REAL, PRIMARY KEY (account, artist_id))"
@@ -640,6 +641,12 @@ class Store:
                 "SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, playlist_id)
             ).fetchone():
                 raise LookupError("no such playlist")
+            # The + menu ticks playlists that hold the song, but a quick second click (or a lost lookup) must not
+            # add it twice: the one already there is the answer.
+            held = db.execute("SELECT id FROM playlist_items WHERE account=? AND playlist_id=? AND video_id=?",
+                              (self.account, playlist_id, track["video_id"])).fetchone()
+            if held:
+                return held[0]
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",
@@ -972,14 +979,17 @@ class Store:
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 
     def delete_history(self, entry_id: int | None = None) -> int:
-        """Remove one entry (any kind, by id) or, with no id, all of this account's listening history."""
+        """Remove one entry (any kind, by id) or, with no id, all of this account's listening history, the plays
+        an imported Spotify history brought included (they count in Recap, so clearing must take them too)."""
         if entry_id is not None:
             cur = self.db.execute("DELETE FROM events WHERE account=? AND rowid=?", (self.account, entry_id))
-        else:
-            cur = self.db.execute(f"DELETE FROM events WHERE account=? AND event IN ({','.join('?' * len(self.LISTENING))})",
-                                  (self.account, *self.LISTENING))
-        self.db.commit()
-        return cur.rowcount
+            self.db.commit()
+            return cur.rowcount
+        with self._write_tx() as db:
+            cur = db.execute(f"DELETE FROM events WHERE account=? AND event IN ({','.join('?' * len(self.LISTENING))})",
+                             (self.account, *self.LISTENING))
+            outside = db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,))
+            return cur.rowcount + outside.rowcount
 
     def recently_played(self, n: int = 50) -> set[str]:
         if n <= 0:

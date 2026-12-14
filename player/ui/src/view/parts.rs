@@ -13,12 +13,13 @@ use iced::widget::{Space, button, column, container, mouse_area, row, scrollable
 use iced::{Background, Length, Padding};
 use tapedeck_core::{Kind, Track};
 
-/// A hover action in a row's reserved 88 px slot.
+/// A hover action in a row's action slot (28 px each, see [`Cols::slot_w`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Act {
     Heart,
     Download,
-    Queue,
+    /// "+": opens the "Add to playlist" menu right there (Spotify's ⊕).
+    AddTo,
     More,
 }
 
@@ -44,7 +45,13 @@ pub(crate) struct Cols {
 impl Cols {
     /// Search, Artist top songs: cover, title and artists, album, time.
     pub const LIST: Cols =
-        Cols { num: false, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::More] };
+        Cols { num: false, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::AddTo, Act::More] };
+
+    /// Width of the hover action slot: one small button per act, never narrower than three.
+    pub fn slot_w(&self) -> f32 {
+        let n = self.acts.len() as f32;
+        (n * th::BUTTON_SM_H + (n - 1.0).max(0.0) * th::S2).max(th::ACTION_SLOT)
+    }
 }
 
 /// `.hd`: page title, the line beside it, and tools on the right, bottom-aligned.
@@ -109,7 +116,7 @@ pub(crate) fn list_header<'a>(c: Cols, extra: Option<(&'a str, f32)>) -> El<'a> 
     if let Some((s, wd)) = extra {
         r = r.push(container(lbl(s)).width(wd));
     }
-    r = r.push(Space::new().width(th::ACTION_SLOT));
+    r = r.push(Space::new().width(c.slot_w()));
     if c.dur {
         r = r.push(container(lbl("Time")).align_right(th::TIME_COL));
     }
@@ -184,15 +191,16 @@ impl App {
             r = r.push(x);
         }
         let slot: El<'a> = if error.is_some() {
-            container(w::pill(None, "Retry", &[], Pill::Secondary, true, Some(Message::PlayRow(i)))).align_right(th::ACTION_SLOT).into()
+            container(w::pill(None, "Retry", &[], Pill::Secondary, true, Some(Message::PlayRow(i)))).align_right(c.slot_w()).into()
         } else if hovered {
-            container(row(c.acts.iter().map(|&act| self.row_act_button(i, t, act, menu_open))).spacing(th::S2))
-                .align_right(th::ACTION_SLOT)
+            let has_add = c.acts.contains(&Act::AddTo);
+            container(row(c.acts.iter().map(|&act| self.row_act_button(i, t, act, has_add))).spacing(th::S2))
+                .align_right(c.slot_w())
                 .into()
         } else if t.owned && c.state.is_none() {
-            container(w::ico(icon::CHECK_CIRCLE, th::ICON_SM, th::fade(th::ACCENT, a))).align_right(th::ACTION_SLOT).into()
+            container(w::ico(icon::CHECK_CIRCLE, th::ICON_SM, th::fade(th::ACCENT, a))).align_right(c.slot_w()).into()
         } else {
-            Space::new().width(th::ACTION_SLOT).into()
+            Space::new().width(c.slot_w()).into()
         };
         r = r.push(slot);
         if c.dur {
@@ -216,10 +224,19 @@ impl App {
                 s
             })
             .on_press(on);
-        mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+        // Right-click opens the row's menu, as in every desktop music app.
+        let area = mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h));
+        let area = if failed { area } else { area.on_right_press(Message::OpenMenu(Some(Menu::Row(i)))) };
+        area.into()
     }
 
-    fn row_act_button<'a>(&'a self, i: usize, t: &'a Track, a: Act, menu_open: bool) -> El<'a> {
+    /// Whether this song can go in a playlist: a song with an id, for a person (agent tokens get 403).
+    pub(crate) fn can_add_to_playlist(&self, t: &Track) -> bool {
+        t.kind == Kind::Song && t.video_id.is_some() && !self.playlists_forbidden()
+    }
+
+    /// `has_add`: the row has its own + button, so the "Add to playlist" menu opens there, not under ⋯.
+    fn row_act_button<'a>(&'a self, i: usize, t: &'a Track, a: Act, has_add: bool) -> El<'a> {
         let small = |g: char, on: Option<Message>| w::icon_button_sized(w::ico(g, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, on);
         match a {
             Act::Heart => {
@@ -228,11 +245,17 @@ impl App {
                 w::icon_button_sized(g, th::BUTTON_SM_H, t.video_id.is_some().then(|| Message::Like(t.clone())))
             }
             Act::Download => small(icon::DOWNLOAD, download_item(t).map(|d| Message::Download(d, t.title.clone()))),
-            Act::Queue => small(icon::QUEUE, Some(Message::Enqueue(t.clone(), true))),
+            Act::AddTo => {
+                let open = self.menu == Some(Menu::AddTo(i));
+                let toggle = Message::OpenMenu(if open { None } else { Some(Menu::AddTo(i)) });
+                let menu = open.then(|| self.add_to_menu(t));
+                w::popup(small(icon::PLUS, self.can_add_to_playlist(t).then_some(toggle)), menu, Message::OpenMenu(None)).into()
+            }
             Act::More => {
-                let toggle = Message::OpenMenu(if menu_open { None } else { Some(Menu::Row(i)) });
+                let open = self.menu == Some(Menu::Row(i));
+                let toggle = Message::OpenMenu(if open { None } else { Some(Menu::Row(i)) });
                 let menu = match self.menu {
-                    Some(Menu::AddTo(j)) if j == i => Some(self.add_to_menu(t)),
+                    Some(Menu::AddTo(j)) if j == i && !has_add => Some(self.add_to_menu(t)),
                     Some(Menu::Row(j)) if j == i => Some(self.row_menu(i, t)),
                     _ => None,
                 };
@@ -245,9 +268,13 @@ impl App {
     fn row_menu<'a>(&'a self, i: usize, t: &'a Track) -> El<'a> {
         let mut rows = Vec::new();
         let item = |g: char, label: &'a str, a: RowAct| w::menu_row(g, label, th::TEXT, Message::RowAction(i, a));
+        // First, as in Spotify and Apple Music.
+        if self.can_add_to_playlist(t) {
+            rows.push(item(icon::PLUS, "Add to playlist", RowAct::AddTo));
+        }
         if t.kind == Kind::Song {
-            rows.push(item(icon::QUEUE, "Play next", RowAct::PlayNext));
-            rows.push(item(icon::PLUS, "Add to queue", RowAct::AddToQueue));
+            rows.push(item(icon::SKIP_FORWARD, "Play next", RowAct::PlayNext));
+            rows.push(item(icon::QUEUE, "Add to queue", RowAct::AddToQueue));
             if t.video_id.is_some() {
                 rows.push(item(icon::RADIO, "Start radio", RowAct::Radio));
             }
@@ -261,10 +288,6 @@ impl App {
         if t.artist_id.is_some() {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
-        // Playlists exist for people, not agent tokens (their list answers 403).
-        if t.kind == Kind::Song && t.video_id.is_some() && !self.playlists_forbidden() {
-            rows.push(item(icon::PLAYLIST, "Add to playlist", RowAct::AddTo));
-        }
         if matches!(self.route, Route::MyPlaylist(_)) {
             rows.push(w::menu_row(icon::TRASH, "Remove from playlist", th::DANGER, Message::RowAction(i, RowAct::Remove)));
         }
@@ -277,20 +300,35 @@ impl App {
         w::menu_box(rows)
     }
 
-    /// "Add to playlist": the newest playlists, then "New playlist" (made with this song in it).
-    fn add_to_menu<'a>(&'a self, t: &'a Track) -> El<'a> {
+    /// "Add to playlist": "New playlist" (made with this song in it), then the newest playlists.
+    pub(crate) fn add_to_menu<'a>(&'a self, t: &'a Track) -> El<'a> {
         let lists = self.my_playlists.ready().map_or(&[][..], |v| v.as_slice());
         let here = match &self.route {
             Route::MyPlaylist(id) => Some(id.as_str()),
             _ => None,
         };
-        let mut rows: Vec<El<'a>> = lists
-            .iter()
-            .filter(|p| Some(p.id.as_str()) != here)
-            .take(th::ADD_MENU_ROWS)
-            .map(|p| w::menu_row(icon::PLAYLIST, p.name.as_str(), th::TEXT, Message::AddToPlaylist(p.id.clone(), t.clone())))
-            .collect();
-        rows.push(w::menu_row(icon::PLUS, "New playlist", th::TEXT, Message::NewPlaylist(Some(t.clone()))));
+        let mut rows: Vec<El<'a>> = vec![
+            w::menu_head("Add to playlist"),
+            w::menu_row(icon::PLUS, "New playlist", th::TEXT, Message::NewPlaylist(Some(t.clone()))),
+        ];
+        if lists.iter().any(|p| Some(p.id.as_str()) != here) {
+            rows.push(w::menu_divider());
+        }
+        rows.extend(
+            lists
+                .iter()
+                .filter(|p| Some(p.id.as_str()) != here)
+                .take(th::ADD_MENU_ROWS)
+                .map(|p| {
+                    // Already holds this song: a tick, and picking it says so instead of adding it twice.
+                    let held = self.picker_has.as_ref().is_some_and(|(v, ids)| t.video_id.as_ref() == Some(v) && ids.contains(&p.id));
+                    if held {
+                        w::menu_row(icon::CHECK, p.name.as_str(), th::TEXT, Message::AlreadyIn(p.name.clone()))
+                    } else {
+                        w::menu_row(icon::PLAYLIST, p.name.as_str(), th::TEXT, Message::AddToPlaylist(p.id.clone(), t.clone()))
+                    }
+                }),
+        );
         w::menu_box(rows)
     }
 
@@ -468,4 +506,17 @@ pub(crate) fn empty<'a>(glyph: char, title: impl IntoFragment<'a>, line: impl In
         c = c.push(Space::new().height(th::EMPTY_BUTTON_GAP)).push(a);
     }
     container(c).center(Length::Fill).padding(Padding { bottom: th::EMPTY_LIFT, ..Padding::ZERO }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_slot_fits_every_button() {
+        // Search, Album and Artist rows have four buttons (heart, download, +, more): 4 x 28 + 3 x 2.
+        assert_eq!(Cols::LIST.slot_w(), 118.0);
+        let three = Cols { acts: &[Act::Heart, Act::AddTo, Act::More], ..Cols::LIST };
+        assert_eq!(three.slot_w(), th::ACTION_SLOT);
+    }
 }

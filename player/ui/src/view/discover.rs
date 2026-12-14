@@ -3,7 +3,7 @@
 //! shelves in (or next to) the viewport are built.
 
 use super::El;
-use crate::app::{App, Hover, Load, Message, QUICK_PICKS, discover_id, is_rows_shelf, open_route, shelf_height};
+use crate::app::{App, Hover, Load, Menu, Message, QUICK_PICKS, RowAct, discover_id, is_rows_shelf, open_route, shelf_height};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill};
@@ -133,16 +133,51 @@ impl App {
         column![self.shelf_head(s, tools), Space::new().height(th::S12), grid].into()
     }
 
+    /// A Quick picks song's ⋯ button and its menu ("Add to playlist" first), `size` px square.
+    pub(crate) fn shelf_more<'a>(&'a self, si: usize, ii: usize, t: &'a Track, size: f32) -> El<'a> {
+        let open = matches!(self.menu, Some(Menu::Shelf(a, b) | Menu::ShelfAddTo(a, b)) if (a, b) == (si, ii));
+        let toggle = Message::OpenMenu(if open { None } else { Some(Menu::Shelf(si, ii)) });
+        let menu = match self.menu {
+            Some(Menu::ShelfAddTo(a, b)) if (a, b) == (si, ii) => Some(self.add_to_menu(t)),
+            Some(Menu::Shelf(a, b)) if (a, b) == (si, ii) => {
+                let item = |g: char, label: &'a str, a: RowAct| w::menu_row(g, label, th::TEXT, Message::ShelfAction(si, ii, a));
+                let mut sheet = Vec::new();
+                if self.can_add_to_playlist(t) {
+                    sheet.push(item(icon::PLUS, "Add to playlist", RowAct::AddTo));
+                }
+                sheet.push(item(icon::SKIP_FORWARD, "Play next", RowAct::PlayNext));
+                sheet.push(item(icon::QUEUE, "Add to queue", RowAct::AddToQueue));
+                if t.video_id.is_some() {
+                    sheet.push(item(icon::RADIO, "Start radio", RowAct::Radio));
+                }
+                if t.album_id.is_some() {
+                    sheet.push(item(icon::DISC, "Go to album", RowAct::GoAlbum));
+                }
+                if t.artist_id.is_some() {
+                    sheet.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
+                }
+                if t.share_link().is_some() {
+                    sheet.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
+                }
+                Some(w::menu_box(sheet))
+            }
+            _ => None,
+        };
+        let more = w::icon_button_sized(w::ico(icon::MORE, th::ICON_SM, th::TEXT_2), size, Some(toggle));
+        w::popup(more, menu, Message::OpenMenu(None)).into()
+    }
+
     fn quick_row<'a>(&'a self, si: usize, ii: usize, t: &'a Track) -> El<'a> {
         let h = Hover::Quick(ii);
-        let hovered = self.hover == Some(h);
+        let menu_open = matches!(self.menu, Some(Menu::Shelf(a, b) | Menu::ShelfAddTo(a, b)) if (a, b) == (si, ii));
+        let hovered = self.hover == Some(h) || menu_open;
         let focused = self.focus == Some((si, ii));
         let title_c = if self.is_playing(t) { th::ACCENT } else { th::TEXT };
         let end: El<'a> = if hovered {
             row![
                 self.small_heart(t),
                 w::icon_button_sized(w::ico(icon::DOWNLOAD, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, crate::app::download_item(t).map(|d| Message::Download(d, t.title.clone()))),
-                w::icon_button_sized(w::ico(icon::MORE, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, Some(Message::Enqueue(t.clone(), true))),
+                self.shelf_more(si, ii, t, th::BUTTON_SM_H),
             ]
             .spacing(th::S2)
             .into()
@@ -170,7 +205,11 @@ impl App {
                 s
             })
             .on_press(Message::PlayShelf(si, ii));
-        mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+        mouse_area(b)
+            .on_enter(Message::Hover(h))
+            .on_exit(Message::Unhover(h))
+            .on_right_press(Message::OpenMenu(Some(Menu::Shelf(si, ii))))
+            .into()
     }
 
     fn small_heart(&self, t: &Track) -> El<'_> {

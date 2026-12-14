@@ -830,9 +830,9 @@ class Deck:
         return self.store.drop_playlist(self._playlist_id(pid))
 
     # ---- Tapedeck's own playlists (owner and people, never agents) ---------------------------
-    def my_playlists(self) -> list[dict]:
+    def my_playlists(self, has: str | None = None) -> list[dict]:
         self._owner_only("playlists")
-        return self.store.playlists()
+        return self.store.playlists(has)
 
     def create_playlist(self, name) -> dict:
         self._owner_only("playlists")
@@ -914,8 +914,8 @@ class Deck:
             lib = exports.read(export)
         playlists = [(p.key, _playlist_name(p.name), [t.to_dict() for t in p.songs]) for p in lib.playlists if p.songs]
         likes = [t.to_dict() for t in lib.likes]
-        if not (playlists or likes or lib.artists):
-            raise ValueError("That export has no playlists, liked songs or artists Tapedeck can read")
+        if not (playlists or likes or lib.artists or lib.history):
+            raise ValueError("That export has no playlists, liked songs, artists or listening history Tapedeck can read")
         account = self.account
         reservation = _ImportReservation()
         with _imports_lock:  # reserve a slot without holding the lock across SQLite writes
@@ -925,7 +925,7 @@ class Deck:
         started = False
         try:
             try:
-                iid = self.store.start_import(lib.service, playlists, likes, lib.artists)
+                iid = self.store.start_import(lib.service, playlists, likes, lib.artists, lib.history)
             except ImportRunning as e:  # two uploads at once: the second one stops here
                 raise Conflict(str(e)) from e
             t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime)
@@ -975,10 +975,18 @@ class Deck:
         return self.store.history(clamp(n, 1, 500, 50))
 
     def recap(self, period: str, tz_offset_min: int = 0) -> dict:
-        """This account's month or year in Tapedeck (see recap.py). Plays are private listening: owner scope only."""
+        """This account's week, month or year (see recap.py), Spotify history included. Plays are private
+        listening: owner scope only. Top artists get their photos, as Profile's do."""
         self._owner_only("your recap")
         from . import recap
-        return recap.build(self.store, period, clamp(tz_offset_min, -900, 900, 0))
+        r = recap.build(self.store, period, clamp(tz_offset_min, -900, 900, 0))
+        _fetch_portraits(self.ytm, r["top_artists"], pool=self.runtime.io_pool())
+        return r
+
+    def outside(self) -> dict:
+        """What listening history other services' exports brought over, for the Recap page's From Spotify switch."""
+        self._owner_only("your Spotify history")
+        return {"spotify": self.store.outside_stats("spotify")}
 
     def clear_history(self, entry_id: int | None = None) -> int:
         """Delete one history entry, or all listening history (likes stay). Genius forgets those plays too."""

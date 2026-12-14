@@ -16,14 +16,14 @@ use tapedeck_core::Track;
 
 /// Album rows: number, title (artists only when they differ from the album's), action slot, time.
 const ALBUM_COLS: Cols =
-    Cols { num: true, state: None, cover: false, album: false, dur: true, h: th::ROW_ALBUM, acts: &[Act::Heart, Act::Download, Act::More] };
+    Cols { num: true, state: None, cover: false, album: false, dur: true, h: th::ROW_ALBUM, acts: &[Act::Heart, Act::Download, Act::AddTo, Act::More] };
 /// Playlist rows: number, cover, title and artists, album, action slot, time.
 const PLAYLIST_COLS: Cols =
-    Cols { num: true, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::More] };
+    Cols { num: true, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::AddTo, Act::More] };
 
 /// Artist top songs: number, cover, title and artists, album; no time (the route sends none).
 const ARTIST_COLS: Cols =
-    Cols { num: true, state: None, cover: true, album: true, dur: false, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::More] };
+    Cols { num: true, state: None, cover: true, album: true, dur: false, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::AddTo, Act::More] };
 
 /// "20 songs · 1 hr 4 min" from the rows' durations.
 pub(crate) fn songs_and_time(tracks: &[Track]) -> String {

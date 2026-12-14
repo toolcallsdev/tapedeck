@@ -52,6 +52,7 @@
       <a href="#/activity" data-nav="activity"><i class="ph ph-list-checks"></i> Activity <span id="busy" class="count" hidden></span></a>
       <a href="#/privacy" data-nav="privacy"><i class="ph ph-shield-check"></i> Privacy</a>
       <a href="#/system" data-nav="system"><i class="ph ph-gear"></i> System</a>
+      <div id="side-pl" class="side-pl" hidden></div>
       <button id="install-app" type="button" class="side-install" hidden><i class="ph ph-download-simple" aria-hidden="true"></i> Install app</button>
     </nav>
     <main id="view" class="view" tabindex="-1"></main>
@@ -60,6 +61,7 @@
         <div id="np-open" class="np-open" title="Open full screen player"><img id="np-cover" alt="" hidden>
         <div class="np-text"><div id="np-title" class="np-title">Nothing playing</div><div id="np-artist" class="muted"></div></div></div>
         <button id="np-like" class="icon" title="Like" disabled><i class="ph ph-heart"></i></button>
+        <button id="np-add" class="icon" title="Add to playlist" aria-label="Add to playlist" data-menu data-add disabled><i class="ph ph-plus"></i></button>
       </div>
       <div class="controls">
         <div class="buttons">
@@ -115,7 +117,7 @@
   </section>
   <section id="pnp" class="p-np" role="dialog" aria-modal="true" aria-label="Now Playing" hidden>
     <div id="pnp-drag" class="p-drag"><i class="p-grab"></i>
-      <div class="p-np-top"><button id="pnp-close" class="p-ib" aria-label="Close Now Playing"><i class="ph ph-caret-down"></i></button><span id="pnp-from" class="p-one"></span><button id="pnp-more" class="p-ib" aria-label="More" data-menu><i class="ph ph-dots-three"></i></button></div>
+      <div class="p-np-top"><button id="pnp-close" class="p-ib" aria-label="Close Now Playing"><i class="ph ph-caret-down"></i></button><span id="pnp-from" class="p-one"></span><button id="pnp-add" class="p-ib" aria-label="Add to playlist" data-menu data-add><i class="ph ph-plus"></i></button><button id="pnp-more" class="p-ib" aria-label="More" data-menu><i class="ph ph-dots-three"></i></button></div>
       <img id="pnp-cover" class="p-cover p-art" alt="">
     </div>
     <div class="p-meta"><div class="p-t"><b id="pnp-title" class="p-one"></b><span id="pnp-artist" class="p-one"></span></div></div>

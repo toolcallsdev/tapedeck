@@ -52,7 +52,7 @@ async function api(path, opts = {}) {
   setOffline(false);
   if (res.status === 401) { signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 const SWR = new Map();
@@ -129,18 +129,19 @@ function coverImg(src, attrs = {}) {
   return img;
 }
 
-function toast(msg, isError = false, action = null) {
+function toast(msg, isError = false, action = null, ms = 3200) {
   const el = $("#toast");
+  const act = action && h("button", { class: "p-act", type: "button", onclick: () => { el.hidden = true; action.fn(); } }, action.label);
   if (PHONE()) {
-    el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }),
-      ...(action ? [h("button", { class: "p-act", type: "button", onclick: () => { el.hidden = true; action.fn(); } }, action.label)] : []));
+    el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }), ...(act ? [act] : []));
     el.classList.toggle("low", pOpen());  // over Now Playing there is no dock: sit at the bottom, clear of the transport
   }
+  else if (act) el.replaceChildren(h("span", { text: msg }), act);
   else el.textContent = msg;
   el.classList.toggle("error", isError);
   el.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (el.hidden = true), 3200);
+  toast.timer = setTimeout(() => (el.hidden = true), ms);
 }
 
 // ---------- auth ----------
@@ -436,6 +437,7 @@ function renderNow() {
     img.hidden = !(t && t.cover);
     if (t && t.cover) img.src = cover(t, 120);
     $("#np-like").disabled = !t;
+    $("#np-add").disabled = !t;
     $("#np-like").classList.toggle("on", !!(t && t.liked));
     $("#fs-like").disabled = !t;
     $("#fs-like").classList.toggle("on", !!(t && t.liked));
@@ -831,9 +833,10 @@ function openMenu(anchor, t, extra = []) {
   const item = (ic, label, fn) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), label);
   if (t.kind === "song" || t.video_id) {
     m.append(
+      ...(MINE.off || !t.video_id ? [] : [item("plus", "Add to playlist", () => openAddMenu(anchor, t))]),
       item("play", "Play", () => playList([t])),
       item("skip-forward", "Play next", () => enqueue(t, true)),
-      item("plus", "Add to queue", () => enqueue(t)),
+      item("queue", "Add to queue", () => enqueue(t)),
       item("radio", "Start radio", () => startRadio(t)),
       item("heart", t.liked ? "Remove like" : "Like", () => toggleLike(t)),
       item("export", "Share song", () => share(t)),
@@ -859,8 +862,9 @@ function placeMenu(anchor) {
   m.hidden = false;
   if (PHONE()) { m.style.left = m.style.top = ""; return; }  // a bottom sheet on the phone (CSS places it)
   const r = anchor.getBoundingClientRect();
-  m.style.left = `${Math.min(r.left, innerWidth - m.offsetWidth - 8)}px`;
-  m.style.top = `${Math.min(r.bottom + 4, innerHeight - m.offsetHeight - 8)}px`;
+  m.style.left = `${Math.max(12, Math.min(r.right - m.offsetWidth, innerWidth - m.offsetWidth - 12))}px`;  // right edge under the button
+  const below = r.bottom + 4;
+  m.style.top = `${below + m.offsetHeight > innerHeight - 8 ? Math.max(8, r.top - m.offsetHeight - 4) : below}px`;  // no room below: above
 }
 function closeMenu() { $("#menu").hidden = true; }
 
@@ -966,6 +970,160 @@ async function startRadio(t) {
   } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
 }
 
+// ---------- your playlists ----------
+// Tapedeck's own playlists (/api/my/playlists). An agent or limited token gets 403 from them: then the sidebar section
+// and every "Add to playlist" item and + button stay hidden (body.no-playlists) instead of showing errors.
+const MINE = { list: [], off: false };
+const GONE = new Map();  // id -> timer: deleted playlists waiting out their 5 seconds of Undo before the server hears of it
+const DELETE_UNDO_MS = 5000, DELETE_HOLD_MS = 1000;
+const shownPlaylists = () => MINE.list.filter((p) => !GONE.has(p.id));
+const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot, so the song lands last
+const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
+function resetPlaylists() {  // a new session starts with nothing of the last one on screen
+  MINE.list = []; MINE.off = false;
+  document.body.classList.remove("no-playlists");
+  $("#side-pl").hidden = true;
+}
+async function loadPlaylists() {
+  const asked = TOKEN;
+  try {
+    const list = await api("/api/my/playlists");
+    if (TOKEN !== asked) return;
+    MINE.list = list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
+    MINE.off = false;
+  } catch (err) {
+    if (err.status !== 403 || TOKEN !== asked) return;  // unreachable: keep what is on screen
+    MINE.list = []; MINE.off = true;
+  }
+  document.body.classList.toggle("no-playlists", MINE.off);
+  renderSidePlaylists();
+}
+function renderSidePlaylists() {
+  const box = $("#side-pl");
+  box.hidden = MINE.off;
+  if (MINE.off) return;
+  box.replaceChildren(
+    h("div", { class: "side-h", text: "Playlists" }),
+    ...shownPlaylists().map((p) => h("a", { href: `#/my/${p.id}`, "data-pl": p.id, title: p.name, class: p.id === openPlaylistId() ? "active" : null }, icon("music-notes"), h("span", { text: p.name }))),
+    h("button", { type: "button", class: "side-new", onclick: () => newPlaylist() }, icon("plus"), "New playlist"));
+}
+function markSidePlaylist() {
+  document.querySelectorAll("[data-pl]").forEach((a) => a.classList.toggle("active", a.dataset.pl === openPlaylistId()));
+}
+const playlistPost = (pid, t) => api(`/api/playlists/${pid}/items`, { method: "POST", body: { track: t, slot: PLAYLIST_END } });
+async function addToPlaylist(p, t) {
+  try {
+    await playlistPost(p.id, t);
+    toast(`Added to ${p.name}`);
+    loadPlaylists();
+  } catch (err) { toast(err.message, true); }
+}
+// Creates "New playlist" (rename it on its page), puts the song in it if there is one, and opens it.
+async function newPlaylist(t = null) {
+  try {
+    const p = await api("/api/my/playlists", { method: "POST", body: { name: "New playlist" } });
+    if (t) await playlistPost(p.id, t);
+    await loadPlaylists();
+    location.hash = `#/my/${p.id}`;
+    if (t) toast(`Added to ${p.name}`);
+  } catch (err) { toast(err.message, true); }
+}
+// The second menu, in the same place as the first (like the sleep timer's): New playlist, then up to 8, never the open one.
+function openAddMenu(anchor, t) {
+  const item = (ic, label, fn, pid) => h("button", { "data-pid": pid || "", onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), h("span", { text: label }));
+  const here = openPlaylistId();
+  const lists = shownPlaylists().filter((p) => p.id !== here).slice(0, 8);
+  const m = $("#menu");
+  m.dataset.addFor = t.video_id || "";
+  // Tick the playlists that already hold the song once the server says which (?has=); picking one then says so.
+  if (t.video_id) api(`/api/my/playlists?has=${encodeURIComponent(t.video_id)}`).then((rows) => {
+    if (m.hidden || m.dataset.addFor !== t.video_id) return;
+    for (const r of rows) {
+      const b = r.has && m.querySelector(`button[data-pid="${CSS.escape(r.id)}"]`);
+      if (!b) continue;
+      // A new button, not a new handler: h() adds listeners, so the old one would still add the song again.
+      b.replaceWith(item("check", r.name, () => toast(`Already in ${r.name}`), r.id));
+    }
+  }).catch(() => {});  // no ticks when the server can't say: the picker still adds
+  m.replaceChildren(
+    h("div", { class: "menu-head", text: "Add to playlist" }),  // a title, so the names below read as choices
+    item("plus", "New playlist", () => newPlaylist(t)),
+    ...(lists.length ? [h("hr")] : []),
+    ...lists.map((p) => item("playlist", p.name, () => addToPlaylist(p, t), p.id)));
+  placeMenu(anchor);
+}
+// Deleting a whole playlist: hidden at once, "Deleted · Undo" for 5 seconds, and only then does the server hear of it.
+function deletePlaylist(p) {
+  const tok = TOKEN;  // signing out in the meantime must not lose the delete
+  GONE.set(p.id, setTimeout(() => sendDelete(p.id, tok), DELETE_UNDO_MS));
+  renderSidePlaylists();
+  if (openPlaylistId() === p.id) location.hash = "#/library";
+  toast(`Deleted ${p.name}`, false, { label: "Undo", fn: () => {
+    clearTimeout(GONE.get(p.id)); GONE.delete(p.id);  // nothing was sent: it is simply back
+    renderSidePlaylists();
+    location.hash = `#/my/${p.id}`;
+  } }, DELETE_UNDO_MS);
+}
+const deleteRequest = (id, tok) => fetch(`/api/my/playlists/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true, headers: { Authorization: `Bearer ${tok}` } });
+async function sendDelete(id, tok) {
+  try {
+    const res = await deleteRequest(id, tok);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+  } catch (err) {
+    GONE.delete(id);  // it is still there: show it again
+    if (TOKEN === tok) { toast(err.message, true); loadPlaylists(); }
+    return;
+  }
+  GONE.delete(id);
+  if (TOKEN === tok) loadPlaylists();
+}
+// The tab is closing with Undo still running: they did confirm, so send it now.
+function sendDeletes() {
+  for (const [id, timer] of GONE) { clearTimeout(timer); deleteRequest(id, TOKEN).catch(() => {}); }
+  GONE.clear();
+}
+window.addEventListener("pagehide", sendDeletes);
+// The Delete button turns into "Delete playlist?  Cancel  [Delete]". The red Delete is held for a second: a thin line
+// fills across it, and letting go early starts over. Enter on it (no hold) confirms too; Escape or Cancel goes back.
+function deleteControl(p) {
+  const box = h("span", { class: "del" });
+  const plain = () => {
+    box.replaceChildren(h("button", { class: "btn danger", onclick: ask }, icon("trash"), "Delete"));
+    return box.firstChild;
+  };
+  let hold = 0;
+  const release = (line) => { clearTimeout(hold); hold = 0; line.classList.remove("on"); };
+  function ask() {
+    const line = h("i", { class: "del-line" });
+    const go = h("button", { class: "del-go", type: "button", title: "Hold to delete", "aria-label": `Delete ${p.name}: hold for one second, or press Enter` }, h("span", { text: "Hold to delete" }), line);
+    const back = () => { document.removeEventListener("keydown", esc, true); release(line); plain().focus(); };
+    const esc = (e) => {
+      if (!box.isConnected) return document.removeEventListener("keydown", esc, true);
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back(); }
+    };
+    const fire = () => { document.removeEventListener("keydown", esc, true); hold = 0; deletePlaylist(p); };
+    const start = () => { if (hold) return; line.classList.add("on"); hold = setTimeout(fire, DELETE_HOLD_MS); };
+    go.addEventListener("pointerdown", (e) => { if (e.button === 0) start(); });
+    for (const ev of ["pointerup", "pointerleave", "pointercancel", "blur"]) go.addEventListener(ev, () => release(line));
+    go.addEventListener("keydown", (e) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Enter") { e.preventDefault(); fire(); }  // keyboard users can't hold easily: a plain Enter counts
+      else if (e.key === " ") { e.preventDefault(); start(); }
+    });
+    go.addEventListener("keyup", (e) => { if (e.key === " ") release(line); });
+    go.addEventListener("click", (e) => e.preventDefault());
+    document.addEventListener("keydown", esc, true);
+    box.replaceChildren(h("span", { class: "del-pill", role: "group", "aria-label": "Delete playlist?" },
+      h("span", { class: "del-q", text: "Delete playlist?" }), h("button", { class: "del-cancel", type: "button", onclick: back }, "Cancel"), go));
+    go.focus();
+  }
+  plain();
+  return box;
+}
+const addButton = (t) => h("button", { class: "icon", title: "Add to playlist", "aria-label": `Add ${t.title} to a playlist`, "data-menu": true, "data-add": true,
+  onclick: (e) => { e.stopPropagation(); openAddMenu(e.currentTarget, t); } }, icon("plus"));
+for (const id of ["#np-add", "#pnp-add"]) $(id).addEventListener("click", (e) => { e.stopPropagation(); const t = current(); if (t) openAddMenu(e.currentTarget, t); });
+
 // ---------- building blocks ----------
 function open(t, list, from) {
   if (t.kind === "album") location.hash = `#/album/${t.album_id}`;
@@ -987,20 +1145,22 @@ function shelf(s) {
     h("div", { class: "row" }, s.items.map((t) => card(t, s.items))));
 }
 // alone: search results aren't a playlist, so a song plays by itself and Autoplay picks what matches it.
-function trackTable(tracks, { numbers = false, alone = false } = {}) {
+// extra(t, i): more menu items for a row, as [icon, label, fn].
+function trackTable(tracks, { numbers = false, alone = false, extra = null } = {}) {
   const playAt = (i) => alone ? playList([tracks[i]]) : playList(tracks, i);
   if (!tracks.length) return empty("music-notes", "No songs here.");
   return h("table", { class: "tracks" }, h("tbody", {}, tracks.map((t, i) => {
-    const menuBtn = h("button", { class: "icon", title: "More", "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t); } }, icon("dots-three"));
+    const more = extra ? extra(t, i) : [];
+    const menuBtn = h("button", { class: "icon", title: "More", "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, more); } }, icon("dots-three"));
     const dl = t.owned ? h("span", { class: "icon owned", title: "In your library" }, icon("check-circle"))
       : t.video_id ? h("button", { class: "icon", title: "Download", onclick: (e) => { e.stopPropagation(); download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]); } }, icon("download-simple")) : null;
-    return h("tr", { "data-vid": t.video_id || "", ondblclick: () => playAt(i) },
+    return h("tr", { "data-vid": t.video_id || "", ondblclick: () => playAt(i), oncontextmenu: (e) => { e.preventDefault(); openMenu(e.currentTarget, t, more); } },
       h("td", { class: "mono", text: numbers ? i + 1 : "" }, numbers ? null : h("button", { class: "icon", title: "Play", onclick: () => playAt(i) }, icon("play"))),
       h("td", {}, t.cover ? coverImg(cover(t, 80), { class: "thumb" }) : null),
       h("td", {}, h("div", { class: "ttl", text: t.title }), h("div", { class: "sub", text: artistsOf(t) })),
       h("td", { class: "sub hide-sm", text: t.album || "" }),
       h("td", { class: "dur mono", text: fmt(t.duration) }),
-      h("td", {}, dl, menuBtn));
+      h("td", {}, dl, t.video_id ? addButton(t) : null, menuBtn));
   })));
 }
 function empty(ic, msg, ...extra) { return h("div", { class: "empty" }, icon(ic), h("div", { text: msg }), ...extra); }
@@ -1133,6 +1293,41 @@ async function vDetail(kind, id) {
     view.replaceChildren(...parts.filter(Boolean));
     markPlaying();
   } catch (err) { if (live()) view.replaceChildren(failed(err, () => vDetail(kind, id))); }
+}
+
+// One of your own playlists. quiet: redraw in place (after a remove or rename) instead of showing the loading shelves.
+async function vMyPlaylist(id, quiet = false) {
+  const live = fresh();
+  if (!quiet) { view.replaceChildren(...loadingShelves()); loadPlaylists(); }
+  try {
+    const d = await api(`/api/my/playlists/${encodeURIComponent(id)}`);
+    if (!live()) return;
+    const tracks = d.items.map((i) => i.track);
+    const shuffled = () => tracks.map((t) => [Math.random(), t]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+    const redraw = () => { loadPlaylists(); vMyPlaylist(id, true); };
+    const rename = async () => {
+      const name = (prompt("Rename playlist", d.name) || "").trim();
+      if (!name || name === d.name) return;
+      try { await api(`/api/my/playlists/${encodeURIComponent(id)}`, { method: "PUT", body: { name } }); redraw(); } catch (err) { toast(err.message, true); }
+    };
+    const dropItem = (item) => async () => {
+      try { await api(`/api/playlists/${encodeURIComponent(id)}/items/${item.id}`, { method: "DELETE" }); toast(`Removed from ${d.name}`); redraw(); } catch (err) { toast(err.message, true); }
+    };
+    const first = tracks.find((t) => t.cover);
+    view.replaceChildren(
+      h("div", { class: "hero playlist" }, first ? h("img", { src: cover(first, 400), alt: "" }) : h("div"),
+        h("div", {}, h("div", { class: "muted", text: "Playlist" }), h("h1", { text: d.name }), h("div", { class: "muted", text: `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}` }),
+          h("div", { class: "actions" },
+            tracks.length ? h("button", { class: "btn primary", onclick: () => playList(tracks, 0, d.name) }, icon("play"), "Play") : null,
+            tracks.length > 1 ? h("button", { class: "btn", onclick: () => playList(shuffled(), 0, d.name) }, "Shuffle") : null,
+            h("button", { class: "btn", onclick: rename }, "Rename"),
+            deleteControl({ id, name: d.name })))),
+      ...(d.state === "importing" ? [h("p", { class: "muted", text: "Still bringing in songs…" })] : []),
+      tracks.length ? trackTable(tracks, { extra: (t, i) => [["trash", "Remove from playlist", dropItem(d.items[i])]] })
+        : empty("music-notes", "No songs yet. Press + on any song, or right-click it, to add it here."));
+    markPlaying();
+    if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500);
+  } catch (err) { if (live()) view.replaceChildren(failed(err, () => vMyPlaylist(id))); }
 }
 
 async function vLibrary() {
@@ -1360,7 +1555,7 @@ function pAnywhere() {
 // ---------- Bring your library: a Spotify, Apple Music or YouTube Music account export ----------
 const IMPORT_GUIDE = [
   { name: "Spotify", ic: "spotify-logo", link: "https://www.spotify.com/account/privacy/", linkText: "Spotify privacy settings",
-    steps: ["Open your Spotify privacy settings and sign in.", "Under Download your data, tick Account data and ask for it.",
+    steps: ["Open your Spotify privacy settings and sign in.", "Under Download your data, tick Account data (and Extended streaming history, if you want your listening history too) and ask for it.",
       "Spotify emails you a link. It can take up to 5 days.", "Download the zip and drop it here."] },
   { name: "Apple Music", ic: "music-notes", link: "https://privacy.apple.com/", linkText: "Apple Data and Privacy",
     steps: ["Fastest, on a Mac: open Music, choose File > Library > Export Library, and drop the Library.xml file here.",
@@ -1372,7 +1567,8 @@ const IMPORT_GUIDE = [
       "Google emails you a link. It can take hours or days.", "Download the zip and drop it here."] },
 ];
 // Files a browser picks out of an unpacked export folder: the library files, never play history or videos.
-const IMPORT_SKIP = /(streaming_?history|watch-history|search-history|play activity|container activity|comments|live chats)/i;
+// Spotify's listening history is kept (it counts in your Recap); other services' play history and videos are not.
+const IMPORT_SKIP = /(watch-history|search-history|play activity|container activity|comments|live chats)/i;
 const IMPORT_FILE_MAX = 50 * 1024 * 1024, IMPORT_SEND_MAX = 140 * 1024 * 1024, IMPORT_FILES_MAX = 20000;
 const IMPORT_ZIP_MAX = 4 * 1024 ** 3;  // the server's limit for one zip
 let importSending = false;  // one upload at a time, across visits to the page
@@ -1459,6 +1655,8 @@ function importProgress(job) {
   const lines = [
     job.playlists ? `${n(job.playlists)} playlist${job.playlists === 1 ? "" : "s"}, ${n(job.songs.matched)} of ${n(job.songs.total)} songs found` : null,
     job.likes.total ? `${n(job.likes.matched)} of ${n(job.likes.total)} liked songs found, ${n(job.likes.added)} new likes` : null,
+    job.history && job.history.added ? `${n(job.history.added)} plays from your Spotify history, now counted in your Recap` : null,
+    job.history && job.history.plays && !job.history.added ? `Your Spotify history (${n(job.history.plays)} plays) was already here` : null,
     job.artists.total ? `${n(job.artists.matched)} of ${n(job.artists.total)} artists found. They shape your Discover feed.` : null,
   ].filter(Boolean);
   const missed = job.missed || [];
@@ -1481,7 +1679,7 @@ async function importView(phone = false) {
   const dirIn = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: () => go([...dirIn.files]) });
   const drop = h("div", { class: "imp-drop", tabindex: "0" }, icon("arrow-circle-down"),
     h("b", { text: phone ? "Choose your export" : "Drop the zip or folder here" }),
-    h("p", { class: "muted", text: "Tapedeck reads only your playlists, liked songs and followed artists." }),
+    h("p", { class: "muted", text: "Tapedeck reads your playlists, liked songs, followed artists and Spotify listening history." }),
     h("div", { class: "imp-btns" },
       h("button", { class: phone ? "p-btn pri" : "btn primary", type: "button", onclick: () => zipIn.click() }, icon("plus"), "Choose file"),
       phone ? null : h("button", { class: "btn", type: "button", onclick: () => dirIn.click() }, icon("plus"), "Choose folder")),
@@ -2537,43 +2735,80 @@ function pRoute(name, id) {
 // ---------- recap ----------
 // Your month or year in Tapedeck (GET /api/recap), with a picture to save or send.
 const pad2 = (n) => String(n).padStart(2, "0");
-function recapPeriods(now = new Date()) {
+// The month picker: this month, then this year's earlier months, newest first ([label, "2026-12"]).
+function recapMonths(now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth() + 1;
-  const prev = m === 1 ? `${y - 1}-12` : `${y}-${pad2(m - 1)}`;
-  return [["This month", `${y}-${pad2(m)}`], ["Last month", prev], ["This year", `${y}`], ["Last year", `${y - 1}`]];
+  return Array.from({ length: m }, (_, k) => m - k).map((mm) =>
+    [mm === m ? "This month" : new Date(y, mm - 1, 1).toLocaleDateString(undefined, { month: "long" }), `${y}-${pad2(mm)}`]);
 }
 let recapPeriod = "";
-async function vRecap(period = recapPeriod || recapPeriods()[0][1]) {
+let recapYears = [new Date().getFullYear()];  // the server's `years`: from the first play (Spotify history included) to now
+// This week · This month ▾ · This year ▾ (a year menu only when there is more than one year to pick).
+function recapPicker(period) {
+  const thisYear = `${new Date().getFullYear()}`;
+  const pick = (opts, isOn, label) => {
+    const on = opts.some(([, v]) => v === period);
+    const sel = h("select", { class: `chip pick${on ? " on" : ""}`, "aria-label": label, onchange: (e) => vRecap(e.target.value) },
+      ...(on ? [] : [h("option", { value: "", text: opts[0][0], selected: true, disabled: true, hidden: true })]),
+      ...opts.map(([l, v]) => h("option", { value: v, text: l, selected: v === period })));
+    return sel;
+  };
+  const years = recapYears.map((y) => [`${y}` === thisYear ? "This year" : `${y}`, `${y}`]);
+  return h("div", { class: "recap-chips" },
+    h("button", { class: `chip${period === "week" ? " on" : ""}`, onclick: () => vRecap("week") }, "This week"),
+    pick(recapMonths(), null, "Pick a month"),
+    years.length > 1 ? pick(years, null, "Pick a year")
+      : h("button", { class: `chip${period === thisYear ? " on" : ""}`, onclick: () => vRecap(thisYear) }, "This year"));
+}
+// "212 hr 55 min": the parts that are not zero.
+const hoursMinutes = (min) => [min >= 60 ? `${Math.floor(min / 60).toLocaleString()} hr` : "", min % 60 ? `${min % 60} min` : ""].filter(Boolean).join(" ");
+// The big card (Spotify Wrapped style): the minutes as one huge number, and your number one artist beside it.
+function recapHero(r) {
+  const top = r.top_artists[0];
+  if (!r.plays && !r.minutes) return h("section", { class: "rc-hero" }, h("div", { class: "rc-main" },
+    h("div", { class: "rc-label", text: r.label }), h("div", { class: "rc-empty", text: "Nothing played yet" }),
+    h("div", { class: "rc-line", text: "Play a few songs and your month fills in here." })));
+  const count = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+  const line = [r.minutes ? `That's ${hoursMinutes(r.minutes)} of music` : "", r.songs ? count(r.songs, "song") : "", r.artists ? count(r.artists, "artist") : "",
+    r.untimed ? `${count(r.untimed, "song")} of unknown length` : ""].filter(Boolean).join(" · ");
+  return h("section", { class: "rc-hero" },
+    h("div", { class: "rc-main" }, h("div", { class: "rc-label", text: r.label }),
+      h("div", { class: "rc-big", text: r.minutes.toLocaleString() }), h("div", { class: "rc-unit", text: "minutes listened" }),
+      line ? h("div", { class: "rc-line", text: line }) : null),
+    top ? h("div", { class: "rc-top" },
+      top.cover ? h("img", { class: "rc-photo", src: cover(top, 336), alt: "" }) : h("div", { class: "rc-photo", "aria-hidden": "true", text: (top.name || "?").trim().charAt(0).toUpperCase() }),
+      h("div", { class: "rc-top-l", text: "Your top artist" }), h("div", { class: "rc-top-n", text: top.name })) : null);
+}
+async function vRecap(period = recapPeriod || recapMonths()[0][1]) {
   const live = fresh();
   recapPeriod = period;
   const show = (...kids) => view.replaceChildren(h("div", { class: "recap" }, ...kids));
-  const chips = h("div", { class: "recap-chips" }, recapPeriods().map(([label, p]) =>
-    h("button", { class: `chip${p === period ? " on" : ""}`, onclick: () => vRecap(p) }, label)));
-  show(page("Recap"), chips, ...loadingShelves());
+  let chips = recapPicker(period);
+  show(page("Your recap"), chips, ...loadingShelves());
   try {
     const r = await api(`/api/recap?period=${period}&tz=${new Date().getTimezoneOffset()}`);
     if (!live() || !location.hash.startsWith("#/recap") || recapPeriod !== period) return;
-    if (!r.plays) return show(page("Recap"), chips, empty("calendar-blank", `No listening in ${r.label} yet.`));
-    const stat = (n, label) => h("div", { class: "recap-stat" }, h("b", { text: n.toLocaleString() }), h("span", { class: "muted", text: label }));
+    if (Array.isArray(r.years) && r.years.length) { recapYears = r.years; chips = recapPicker(period); }  // a year menu once there are two
     const tracks = r.top_songs.map((t) => ({ ...t, artists: t.artist ? t.artist.split(", ") : [] }));
-    const songRow = (t, k) => h("li", { class: "recap-row play", onclick: () => playList(tracks, k, `Recap · ${r.label}`) },
-      h("span", { class: "recap-no mono", text: k + 1 }), t.cover ? h("img", { src: cover(t, 120), alt: "" }) : h("span", { class: "recap-ph" }),
-      h("span", { class: "recap-t" }, h("b", { text: t.title || t.video_id }), h("span", { class: "muted", text: t.artist || "" })),
-      h("span", { class: "muted mono", text: plural(t.plays, "play") }));
-    const artistRow = (a, k) => h("li", { class: "recap-row artist" }, h("span", { class: "recap-no mono", text: k + 1 }),
-      h("span", { class: "recap-t" }, h("b", { text: a.name })), h("span", { class: "muted mono", text: plural(a.plays, "play") }));
+    // One ranked row: rank, picture, name, a second line. The first rank is mint, the rest are quiet.
+    const row = (k, art, name, sub, onclick) => h("li", { class: `rc-row${onclick ? " play" : ""}`, ...(onclick ? { onclick, tabindex: 0, role: "button", onkeydown: (e) => { if (e.key === "Enter") onclick(); } } : {}) },
+      h("span", { class: `rc-no${k ? "" : " first"}`, text: k + 1 }), art,
+      h("span", { class: "rc-t" }, h("b", { class: "ttl", text: name }), h("span", { class: "sub", text: sub })));
+    const songRow = (t, k) => row(k, t.cover ? coverImg(cover(t, 120), { class: "rc-art" }) : h("span", { class: "rc-art" }),
+      t.title || t.video_id, [t.artist, plural(t.plays, "play")].filter(Boolean).join(" · "),
+      // A song only Spotify's history knows has no YouTube Music id: nothing to play.
+      t.video_id ? () => { const ok = tracks.filter((x) => x.video_id); playList(ok, ok.indexOf(t), `Recap · ${r.label}`); } : null);
+    const artistRow = (a, k) => row(k, a.cover ? coverImg(cover(a, 120), { class: "rc-art round" }) : h("span", { class: "rc-art round", text: (a.name || "?").trim().charAt(0).toUpperCase() }),
+      a.name, plural(a.plays, "play"));
     const busy = r.busiest_day ? new Date(`${r.busiest_day.date}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) : "";
-    show(
-      page("Recap", h("button", { class: "btn", onclick: () => recapImage(r) }, icon("image"), "Save image")),
-      chips,
-      h("h2", { class: "recap-title", text: `Your ${r.label} in Tapedeck` }),
-      h("div", { class: "recap-stats" }, stat(r.minutes, r.untimed ? `minutes (+${plural(r.untimed, "song")} of unknown length)` : "minutes"),
-        stat(r.plays, "plays"), stat(r.songs, "songs"), stat(r.artists, "artists")),
-      h("div", { class: "recap-cols" },
-        h("section", {}, h("h3", { text: "Top songs" }), h("ol", { class: "recap-list" }, tracks.map(songRow))),
-        h("section", {}, h("h3", { text: "Top artists" }), h("ol", { class: "recap-list" }, r.top_artists.map(artistRow)),
-          busy ? h("p", { class: "muted recap-busy", text: `Busiest day: ${busy}, ${plural(r.busiest_day.plays, "play")}.` }) : null)));
-  } catch (err) { if (live()) show(page("Recap"), chips, failed(err, () => vRecap(period))); }
+    show(page("Your recap"), chips, recapHero(r),
+      r.plays ? h("div", { class: "rc-cols" },
+        h("section", {}, h("h2", { class: "rc-h" }, "Your top artists", h("span", { class: "rc-when", text: r.label })), h("ol", { class: "rc-list" }, r.top_artists.map(artistRow))),
+        h("section", {}, h("h2", { class: "rc-h" }, "Your top songs", h("span", { class: "rc-when", text: r.label })), h("ol", { class: "rc-list" }, tracks.map(songRow)))) : null,
+      r.plays ? h("div", { class: "rc-foot" },
+        busy ? h("p", { class: "muted recap-busy", text: `Busiest day: ${busy}, ${plural(r.busiest_day.plays, "play")}.` }) : null,
+        h("button", { class: "btn", onclick: () => recapImage(r) }, icon("image"), "Save image")) : null);
+  } catch (err) { if (live()) show(page("Your recap"), chips, failed(err, () => vRecap(period))); }
 }
 // A 1080 x 1350 picture (the size Instagram and Messages show whole): covers come through /api/cover, same origin,
 // so the canvas stays readable and can be saved.
@@ -2636,12 +2871,13 @@ function route() {
   const [, name = "discover", id] = location.hash.split("/");
   if (name === "search") handoff.detach();
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
+  markSidePlaylist();
   view.scrollTop = 0;
   clearTimeout(importTimer);
   if (PHONE() && pRoute(name, id)) return;
   ({
     discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, recap: () => vRecap(), import: vImport, anywhere: vAnywhere,
-    album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id),
+    album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id), my: () => vMyPlaylist(id),
   }[name] || vDiscover)();
 }
 window.addEventListener("hashchange", route);
@@ -2650,7 +2886,9 @@ function start() {
   health();  // learns whether the server is a Mac, for the banner above
   $("#login").hidden = true;
   $("#app").hidden = false;
+  resetPlaylists();
   route();
+  loadPlaylists();
   pollBusy(true);
   if (PHONE()) pLoadLikes();
 }

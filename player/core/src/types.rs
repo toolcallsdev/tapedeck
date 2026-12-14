@@ -611,6 +611,58 @@ pub struct TopArtist {
     pub plays: u32,
 }
 
+/// `GET /api/recap`: a week, month or year of listening, Spotify history included.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Recap {
+    #[serde(default)]
+    pub period: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub plays: u32,
+    #[serde(default)]
+    pub songs: u32,
+    #[serde(default)]
+    pub artists: u32,
+    #[serde(default)]
+    pub minutes: u64,
+    #[serde(default)]
+    pub top_songs: Vec<RecapSong>,
+    #[serde(default)]
+    pub top_artists: Vec<TopArtist>,
+    /// Every year from the first play to this one, newest first (the year menu shows when there are two).
+    #[serde(default)]
+    pub years: Vec<i32>,
+}
+
+/// A recap's top song: a song only Spotify's history knows has no `video_id` and nothing to play.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RecapSong {
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub plays: u32,
+}
+
+impl RecapSong {
+    /// As a track the rows can draw and play ("Lithe, Don Toliver" back into two artists).
+    pub fn track(&self) -> Track {
+        Track {
+            video_id: self.video_id.clone(),
+            title: self.title.clone().unwrap_or_default(),
+            artists: self.artist.as_deref().map(|a| a.split(", ").map(str::to_owned).collect()).unwrap_or_default(),
+            cover: self.cover.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 /// A song with how often (top songs) or when (recently played) it was played.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlayedTrack {

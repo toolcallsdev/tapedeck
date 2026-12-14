@@ -375,6 +375,12 @@ impl Client {
         self.get("api/profile", &[]).await
     }
 
+    /// `period`: "week", a year ("2026") or a month ("2026-12"); `tz`: minutes behind UTC, as the web's
+    /// `Date.getTimezoneOffset()` gives it, so months end at the listener's midnight.
+    pub async fn recap(&self, period: &str, tz: i64) -> Result<Recap, Error> {
+        self.get("api/recap", &[("period", period), ("tz", &tz.to_string())]).await
+    }
+
     /// Edit profile: the display name (not the sign-in username).
     pub async fn set_display_name(&self, name: &str) -> Result<serde_json::Value, Error> {
         self.send_json(reqwest::Method::PUT, "api/profile", json!({ "display_name": name })).await
@@ -384,6 +390,18 @@ impl Client {
 
     pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
         self.get_polled("api/my/playlists").await
+    }
+
+    /// Ids of the playlists that already hold this song (`?has=`), so "Add to playlist" can tick them.
+    pub async fn playlists_holding(&self, video_id: &str) -> Result<Vec<String>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Holds {
+            id: String,
+            #[serde(default)]
+            has: bool,
+        }
+        let rows: Vec<Holds> = self.get("api/my/playlists", &[("has", video_id)]).await?;
+        Ok(rows.into_iter().filter(|r| r.has).map(|r| r.id).collect())
     }
 
     pub async fn my_playlist(&self, id: &str) -> Result<MyPlaylist, Error> {

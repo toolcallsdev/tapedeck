@@ -367,7 +367,8 @@ async def r_playlist_item(request):
 
 async def r_my_playlists(request):
     if request.method == "GET":
-        return ok(await _thread(lambda: deck(request).my_playlists()))
+        has = (request.query_params.get("has") or "").strip()[:64] or None  # ?has=<video id>: each row says if it holds that song
+        return ok(await _thread(lambda: deck(request).my_playlists(has)))
     data = await body(request)
     return ok(await _thread(lambda: deck(request).create_playlist(data.get("name"))), 201)
 
@@ -496,6 +497,10 @@ def r_recap(request):
     except ValueError as e:
         raise ValueError("tz must be minutes, like JavaScript's getTimezoneOffset()") from e
     return ok(deck(request).recap(q.get("period", ""), tz))
+
+
+def r_outside(request):
+    return ok(deck(request).outside())
 
 
 def r_history_entry(request):
@@ -1297,6 +1302,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
         Route("/api/recap", r_recap, methods=get),
+        Route("/api/my/outside", r_outside, methods=get),
         Route("/api/autoplay/{id}", r_autoplay, methods=get),
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),

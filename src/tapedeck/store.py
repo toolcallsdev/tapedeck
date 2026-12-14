@@ -368,7 +368,8 @@ class Store:
             "CREATE TABLE IF NOT EXISTS xmatch (key TEXT PRIMARY KEY, track TEXT, ts REAL)",
             (
                 "CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,"
-                " service TEXT NOT NULL, state TEXT NOT NULL, error TEXT, created REAL, updated REAL)"
+                " service TEXT NOT NULL, state TEXT NOT NULL, error TEXT, created REAL, updated REAL,"
+                " history_plays INTEGER NOT NULL DEFAULT 0, history_added INTEGER NOT NULL DEFAULT 0)"
             ),
             (
                 "CREATE TABLE IF NOT EXISTS import_items (import_id INTEGER NOT NULL, seq INTEGER NOT NULL,"
@@ -378,6 +379,11 @@ class Store:
             (
                 "CREATE TABLE IF NOT EXISTS followed (account TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,"
                 " artist_id TEXT, source TEXT, added REAL, PRIMARY KEY (account, key))"
+            ),
+            (  # listening done on another service (a Spotify export): never counted as Tapedeck listening
+                "CREATE TABLE IF NOT EXISTS outside_plays (account TEXT NOT NULL, source TEXT NOT NULL, ts REAL NOT NULL,"
+                " title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, ms INTEGER NOT NULL, spotify_id TEXT,"
+                " UNIQUE(account, source, ts, title, artist))"
             ),
             (
                 "CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,"
@@ -468,6 +474,11 @@ class Store:
                     )
                     db.execute("DROP TABLE private")
                     db.execute("ALTER TABLE private_new RENAME TO private")
+            if "imports" in tables:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(imports)")}
+                if "history_plays" not in cols:  # listening history read from the export, and how much of it was new
+                    db.execute("ALTER TABLE imports ADD COLUMN history_plays INTEGER NOT NULL DEFAULT 0")
+                    db.execute("ALTER TABLE imports ADD COLUMN history_added INTEGER NOT NULL DEFAULT 0")
             if "playlist_items" in tables:
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS playlist_items_order"
@@ -681,12 +692,20 @@ class Store:
         self.db.commit()
         return pid
 
-    def playlists(self) -> list[dict]:
+    def playlists(self, has: str | None = None) -> list[dict]:
+        """has: a video id; each row then says whether that song is in it (the "Add to playlist" menu ticks those)."""
         rows = self.db.execute(
             "SELECT p.id, p.name, p.source, p.state, p.created, p.updated,"
-            " (SELECT COUNT(*) FROM playlist_items i WHERE i.account=p.account AND i.playlist_id=p.id) AS count"
-            " FROM playlists p WHERE p.account=? ORDER BY p.updated DESC", (self.account,))
-        return [dict(r) for r in rows]
+            " (SELECT COUNT(*) FROM playlist_items i WHERE i.account=p.account AND i.playlist_id=p.id) AS count,"
+            " EXISTS(SELECT 1 FROM playlist_items i WHERE i.account=p.account AND i.playlist_id=p.id AND i.video_id=?)"
+            " AS has FROM playlists p WHERE p.account=? ORDER BY p.updated DESC", (has or "", self.account))
+        out = [dict(r) for r in rows]
+        for r in out:
+            if has:
+                r["has"] = bool(r["has"])
+            else:
+                del r["has"]
+        return out
 
     def playlist_meta(self, pid: str) -> dict | None:
         r = self.db.execute("SELECT id, name, source, source_url, state, missed, created, updated FROM playlists"
@@ -743,9 +762,10 @@ class Store:
     # One import is a list of songs, likes and artists to match, kept here so a server restart resumes where it
     # stopped. Each matched song is written in the same transaction that marks it done, so nothing lands twice.
     def start_import(self, service: str, playlists: list[tuple[str, str, list[dict]]], likes: list[dict],
-                     artists: list[dict]) -> int:
+                     artists: list[dict], plays: list | None = None) -> int:
         """playlists: (source key, name, songs). A playlist imported before from the same service and key is reused,
-        so importing the same export again only adds what is new."""
+        so importing the same export again only adds what is new. `plays` (exports.Play) go to outside_plays in the
+        same transaction."""
         now = time.time()
         with self._write_tx() as db:  # the running-import check and the insert can't interleave with another
             if db.execute("SELECT 1 FROM imports WHERE account=? AND state='matching'", (self.account,)).fetchone():
@@ -753,6 +773,9 @@ class Store:
             cur = db.execute("INSERT INTO imports (account, service, state, created, updated) VALUES (?,?,?,?,?)",
                              (self.account, service, "matching", now, now))
             iid = cur.lastrowid
+            if plays:
+                added = self.add_outside_plays(service, plays)
+                db.execute("UPDATE imports SET history_plays=?, history_added=? WHERE id=?", (len(plays), added, iid))
             # Only the latest import's work list is kept (its summary is what the page shows); older finished ones
             # go, so importing again and again doesn't grow the database without end.
             db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=? AND"
@@ -778,6 +801,24 @@ class Store:
                     rows.append((iid, seq, what, None, json.dumps(t)))
             db.executemany("INSERT INTO import_items (import_id, seq, what, target, want) VALUES (?,?,?,?,?)", rows)
         return iid
+
+    # ---- listening done elsewhere (a Spotify export): its own table, never mixed into events -------------
+    def add_outside_plays(self, source: str, plays: list) -> int:
+        """Store plays (exports.Play); one already stored for the same minute, song and artist is skipped, so the
+        same export again adds nothing. Returns how many were new."""
+        with self._write_tx() as db:
+            before = db.total_changes
+            db.executemany(
+                "INSERT OR IGNORE INTO outside_plays (account, source, ts, title, artist, album, ms, spotify_id)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                [(self.account, source, p.ts, p.title, p.artist, p.album, p.ms, p.spotify_id) for p in plays])
+            return db.total_changes - before
+
+    def outside_stats(self, source: str) -> dict:
+        """How many plays this account has from `source`, and the times of the first and last."""
+        r = self.db.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM outside_plays WHERE account=? AND source=?",
+                            (self.account, source)).fetchone()
+        return {"plays": r[0], "first": r[1], "last": r[2]}
 
     def importing(self) -> int | None:
         row = self.db.execute("SELECT id FROM imports WHERE account=? AND state='matching' ORDER BY id DESC LIMIT 1",
@@ -892,6 +933,7 @@ class Store:
         return {"id": row["id"], "service": row["service"], "state": row["state"], "error": row["error"],
                 "created": row["created"], "updated": row["updated"], "total": total, "done": done,
                 "playlists": playlists, "songs": counts["song"], "likes": counts["like"], "artists": counts["artist"],
+                "history": {"plays": row["history_plays"], "added": row["history_added"]},
                 "missed": missed, "missed_count": sum(c["done"] - c["matched"] for c in counts.values())}
 
     def followed_artists(self) -> list[dict]:

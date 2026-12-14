@@ -2,7 +2,8 @@
 
 An export arrives as the zip the service sends (zips inside it are opened too), as the folder it unpacks to, or as
 the few files a browser picked out of that folder. Only the library files described above each reader are read;
-everything else in the export (play history, account details, videos) is never opened.
+everything else in the export (account details, videos) is never opened. The one exception is Spotify's listening
+history, read into `Library.history` so Tapedeck can show it apart from its own stats.
 
 Where each format comes from: `docs/import-formats.md`.
 """
@@ -18,6 +19,7 @@ import zlib
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Self
 from xml.parsers.expat import ExpatError
@@ -63,11 +65,23 @@ class Playlist:
 
 
 @dataclass
+class Play:
+    """One listen on the service the export came from (never a Tapedeck listen)."""
+    ts: float         # when it ended, UTC seconds, floored to the minute (the older Spotify file has no seconds)
+    title: str
+    artist: str
+    album: str | None
+    ms: int           # how long it played
+    spotify_id: str | None = None
+
+
+@dataclass
 class Library:
     service: str      # "spotify" | "apple" | "youtube"
     playlists: list[Playlist] = field(default_factory=list)
     likes: list[Track] = field(default_factory=list)
     artists: list[dict] = field(default_factory=list)   # {"name", "artist_id"?}
+    history: list[Play] = field(default_factory=list)   # listening history, kept apart from the library
 
 
 class Export:
@@ -347,12 +361,52 @@ def _spotify_id(uri) -> str | None:
     return m.group(1) if m else None
 
 
+# Listening history ("Streaming History" for the past year, "Extended streaming history" for life). Spotify's support
+# page doesn't list the JSON keys; these are the ones the files are known to use, both a list of one object per play:
+#   StreamingHistory_music_0.json: endTime "YYYY-MM-DD HH:MM" (UTC), artistName, trackName, msPlayed
+#   Streaming_History_Audio_2019-2021_0.json / endsong_0.json: ts (ISO, UTC), ms_played, master_metadata_track_name,
+#     master_metadata_album_artist_name, master_metadata_album_album_name, spotify_track_uri
+# A row missing what it needs (a podcast has no track name) is skipped, never guessed.
+_SPOTIFY_HISTORY = re.compile(r"^(streaming_?history|endsong)", re.IGNORECASE)
+MIN_PLAY_MS = 30_000  # Spotify itself doesn't count a play under 30 seconds as a stream
+
+
+def _play_time(v) -> float | None:
+    """UTC seconds, floored to the minute, from "2021-03-01 12:30", "2021-03-01T12:30:45Z" or similar."""
+    try:
+        d = datetime.fromisoformat(str(v).strip().replace(" ", "T", 1))
+    except ValueError:
+        return None
+    d = d.replace(tzinfo=UTC) if d.tzinfo is None else d.astimezone(UTC)
+    return float(int(d.timestamp()) // 60 * 60)
+
+
+def _plays(data) -> list[Play]:
+    out = []
+    for r in _list(data):
+        title = _str(r.get("master_metadata_track_name") or r.get("trackName"))
+        artist = _str(r.get("master_metadata_album_artist_name") or r.get("artistName"))
+        ms = r.get("ms_played", r.get("msPlayed"))
+        ts = _play_time(r.get("ts") or r.get("endTime"))
+        if not (title and artist) or ts is None or isinstance(ms, bool) or not isinstance(ms, (int, float)):
+            continue
+        if ms < MIN_PLAY_MS:
+            continue
+        out.append(Play(ts, title, artist, _str(r.get("master_metadata_album_album_name")) or None, int(ms),
+                        _spotify_id(r.get("spotify_track_uri"))))
+    return out
+
+
 def _spotify(export: Export) -> Library | None:
     lists = [n for n in export.names() if _SPOTIFY_PLAYLIST.match(PurePosixPath(n).name)]
     library = export.find("YourLibrary.json")
-    if not lists and not library:
+    history = [n for n in export.names() if n.lower().endswith(".json") and _SPOTIFY_HISTORY.match(PurePosixPath(n).name)
+               and not re.search(r"podcast|video", PurePosixPath(n).name, re.IGNORECASE)]
+    if not lists and not library and not history:
         return None
     lib = Library("spotify")
+    for name in history:
+        lib.history.extend(_plays(export.json(name)))
     seen_keys: dict[str, int] = {}
     for name in lists:
         data = export.json(name)

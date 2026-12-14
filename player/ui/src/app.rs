@@ -147,8 +147,23 @@ pub enum Menu {
     Row(usize),
     /// A Quick picks row's "more" sheet on the narrow layout: shelf, item.
     Shelf(usize, usize),
-    /// A list row's "Add to playlist" menu: each playlist, then "New playlist".
+    /// A list row's "Add to playlist" menu: "New playlist", then each playlist.
     AddTo(usize),
+    /// A Quick picks row's "Add to playlist" menu: shelf, item.
+    ShelfAddTo(usize, usize),
+    /// The playing song's "Add to playlist" menu, by where its + button is (see [`NowPlace`]).
+    NowAddTo(NowPlace),
+    /// Profile's month menu (this year's months) and year menu (when there are two years of plays).
+    ProfileMonths,
+    ProfileYears,
+}
+
+/// Where a + button for the playing song sits, so only that one opens its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowPlace {
+    Column,
+    Capsule,
+    Page,
 }
 
 impl Menu {
@@ -392,6 +407,10 @@ pub enum Message {
     Onboard(crate::onboard::Msg),
     // Profile
     ProfileLoaded(u64, Result<tapedeck_core::Profile, String>),
+    /// Profile's period: "week", a month ("2026-12") or a year ("2026").
+    ProfilePeriod(String),
+    /// Session, the period asked for, and its recap.
+    RecapLoaded(u64, String, Result<tapedeck_core::Recap, String>),
     /// Edit profile: `Some` starts or types the display name, `None` cancels.
     EditName(Option<String>),
     SaveName,
@@ -412,7 +431,15 @@ pub enum Message {
     RenameSubmit,
     Renamed(Result<(), String>),
     /// The first press asks, the second deletes the open playlist.
+    /// Delete: the first press asks ("Delete playlist?  Cancel  Delete"); asking again deletes (the keyboard's way).
     DeletePlaylist,
+    DeleteCancel,
+    /// The red Delete pressed (true) or let go (false): held for `motion::HOLD_DELETE` it deletes.
+    DeleteHold(bool),
+    DeleteHoldDone(u64),
+    /// Undo within `motion::UNDO_STAY` brings the playlist back; after it the server deletes it.
+    DeleteUndo,
+    DeleteCommit(String),
     PlaylistDeleted(String, String, Result<(), String>),
     /// Show or hide the songs an import could not find.
     ToggleMissed,
@@ -426,6 +453,10 @@ pub enum Message {
     ImportPrompt,
     /// Append a song to playlist `.0`.
     AddToPlaylist(String, Track),
+    /// Which playlists already hold this song (video id), for the picker's ticks.
+    PickerHas(String, Result<Vec<String>, String>),
+    /// A ticked playlist was picked: the song is already in it.
+    AlreadyIn(String),
     AddedToPlaylist(String, String, Result<(), String>),
     /// Take item `.0` (`MyPlaylistItem::id`) out of the open playlist.
     RemoveFromPlaylist(i64),
@@ -860,6 +891,9 @@ pub struct App {
     pub(crate) lan: Option<String>,
     /// The Profile page (`/api/profile`) and the display name being edited.
     pub(crate) profile: Load<tapedeck_core::Profile>,
+    /// The period Profile's card and ranked lists show, and its recap (Spotify history included).
+    pub(crate) profile_period: String,
+    pub(crate) recap: Load<tapedeck_core::Recap>,
     pub(crate) name_edit: Option<String>,
     /// Tapedeck's own playlists (the sidebar), the open one, and its songs as list rows.
     pub(crate) my_playlists: Load<Vec<MyPlaylistRow>>,
@@ -870,6 +904,16 @@ pub struct App {
     pl_focus: bool,
     /// Delete asked once; the missed-songs list is open.
     pub(crate) pl_confirm: bool,
+    /// When the red Delete was pressed and is still held (it deletes after `motion::HOLD_DELETE`).
+    pub(crate) pl_hold: Option<Instant>,
+    pl_hold_seq: u64,
+    /// A deleted playlist Undo can still bring back: its row and its place in the list. The server
+    /// deletes it only once Undo is gone.
+    pl_undo: Option<(MyPlaylistRow, usize)>,
+    /// The open "Add to playlist" picker's song (video id) and the playlists that already hold it.
+    pub(crate) picker_has: Option<(String, std::collections::HashSet<String>)>,
+    /// A toast's button other than Retry ("Undo"), with what it sends.
+    pub(crate) toast_action: Option<(&'static str, Message)>,
     pub(crate) pl_missed: bool,
     /// Imports this session started: total songs and Spotify's 100 cut, which only the import answer carries.
     pub(crate) imports: HashMap<String, ImportStarted>,
@@ -1154,6 +1198,8 @@ impl App {
             onboarding: None,
             lan: None,
             profile: Load::Idle,
+            profile_period: "week".to_owned(),
+            recap: Load::Idle,
             name_edit: None,
             my_playlists: Load::Idle,
             my_playlist: Load::Idle,
@@ -1161,6 +1207,11 @@ impl App {
             pl_edit: None,
             pl_focus: false,
             pl_confirm: false,
+            pl_hold: None,
+            pl_hold_seq: 0,
+            pl_undo: None,
+            picker_has: None,
+            toast_action: None,
             pl_missed: false,
             imports: HashMap::new(),
             pl_busy: Default::default(),
@@ -1561,11 +1612,28 @@ impl App {
             }
             Route::Profile => {
                 let c = self.client.clone();
-                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
+                Task::batch([
+                    Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
+                    self.load_recap(),
+                ])
             }
             Route::Import => self.load_import(),
             Route::Login | Route::Search | Route::Queue | Route::NowPlaying => Task::none(),
         }
+    }
+
+    /// Ask for Profile's recap for `profile_period`, months ending at this Mac's midnight.
+    fn load_recap(&mut self) -> Task<Message> {
+        if !matches!(self.recap, Load::Ready(_)) {
+            self.recap = Load::Loading;
+        }
+        let (session, period, c) = (self.session_gen, self.profile_period.clone(), self.client.clone());
+        // The server takes the web's getTimezoneOffset(): minutes *behind* UTC.
+        let tz = -crate::when::utc_offset(crate::when::now_secs() as i64) / 60;
+        Task::perform(async move { c.recap(&period, tz).await.map_err(err).map(|r| (period, r)) }, move |r| match r {
+            Ok((p, r)) => Message::RecapLoaded(session, p, Ok(r)),
+            Err(e) => Message::RecapLoaded(session, String::new(), Err(e)),
+        })
     }
 
     /// Queue one cover (a page's hero art) at `px`, ahead of everything waiting.
@@ -1716,6 +1784,7 @@ impl App {
         let id = self.toast_seq;
         self.toast = Some((id, text, Instant::now()));
         self.toast_retry = None;
+        self.toast_action = None;
         Task::perform(sleep(motion::TOAST_STAY), move |_| Message::ToastExpired(id))
     }
 
@@ -1725,6 +1794,7 @@ impl App {
         let id = self.toast_seq;
         self.toast = Some((id, text, Instant::now()));
         self.toast_retry = Some(retry);
+        self.toast_action = None;
         Task::perform(sleep(motion::ERROR_TOAST_STAY), move |_| Message::ToastExpired(id))
     }
 
@@ -1943,6 +2013,7 @@ impl App {
             Route::MyPlaylist(id) => {
                 self.pl_edit = None;
                 self.pl_confirm = false;
+                self.pl_hold = None;
                 self.pl_missed = false;
                 if self.my_playlist.ready().is_none_or(|p| p.id != id) {
                     self.my_playlist = Load::Loading;
@@ -2023,7 +2094,10 @@ impl App {
                 if !matches!(self.profile, Load::Ready(_)) {
                     self.profile = Load::Loading;
                 }
-                Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
+                Task::batch([
+                    Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
+                    self.load_recap(),
+                ])
             }
             _ => Task::none(),
         };
@@ -2398,6 +2472,7 @@ impl App {
                 self.pl_edit = None;
                 self.pl_focus = false;
                 self.pl_confirm = false;
+                self.pl_hold = None;
                 self.pl_missed = false;
                 self.imports.clear();
                 self.pl_busy.clear();
@@ -2508,6 +2583,23 @@ impl App {
                 self.profile = Load::Ready(p);
                 Task::batch([self.want_covers(covers.iter(), PX_SHELF, true), self.want_covers(rows.iter(), PX_SMALL, true)])
             }
+            Message::ProfilePeriod(p) => {
+                self.menu = None;
+                if p != self.profile_period {
+                    self.profile_period = p;
+                    self.recap = Load::Loading;
+                }
+                self.load_recap()
+            }
+            Message::RecapLoaded(session, p, _) if session != self.session_gen || p != self.profile_period => Task::none(),
+            Message::RecapLoaded(_, _, Ok(r)) => {
+                let artists: Vec<Track> = r.top_artists.iter().map(|a| Track { cover: a.cover.clone(), ..Default::default() }).collect();
+                let songs: Vec<Track> = r.top_songs.iter().map(|s| s.track()).collect();
+                self.recap = Load::Ready(r);
+                Task::batch([self.want_covers(artists.iter(), PX_SHELF, true), self.want_covers(songs.iter(), PX_SMALL, true)])
+            }
+            // The card says so in place of the numbers; the rest of Profile still shows.
+            Message::RecapLoaded(_, _, Err(e)) => self.failed_or_signed_out(e, |a, e| a.recap = Load::Failed(e)),
             Message::ProfileLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
                 if !matches!(a.profile, Load::Ready(_)) {
                     a.profile = Load::Failed(e);
@@ -3403,12 +3495,14 @@ impl App {
                 if self.toast.as_ref().is_some_and(|(t, _, _)| *t == id) {
                     self.toast = None;
                     self.toast_retry = None;
+                    self.toast_action = None;
                 }
                 Task::none()
             }
             Message::ToastClose => {
                 self.toast = None;
                 self.toast_retry = None;
+                self.toast_action = None;
                 Task::none()
             }
             Message::RetryPlay => {
@@ -3443,12 +3537,31 @@ impl App {
             },
             Message::OpenMenu(m) => {
                 self.menu = m;
+                // A playlist picker asks which playlists already hold its song, to tick them.
+                let song = match m {
+                    Some(Menu::AddTo(i)) => self.list_rows().get(i).cloned(),
+                    Some(Menu::ShelfAddTo(si, ii)) => self.feed.ready().and_then(|f| f.shelves.get(si)?.items.get(ii).cloned()),
+                    Some(Menu::NowAddTo(_)) => self.queue.current().cloned(),
+                    _ => None,
+                };
+                let Some(vid) = song.filter(|t| self.can_add_to_playlist(t)).and_then(|t| t.video_id) else { return Task::none() };
+                self.picker_has = None;
+                let c = self.client.clone();
+                Task::perform(async move { c.playlists_holding(&vid).await.map_err(err).map(|ids| (vid, ids)) }, |r| match r {
+                    Ok((vid, ids)) => Message::PickerHas(vid, Ok(ids)),
+                    Err(e) => Message::PickerHas(String::new(), Err(e)),
+                })
+            }
+            Message::PickerHas(vid, r) => {
+                // No ticks when the server can't say: the picker still adds.
+                self.picker_has = r.ok().map(|ids| (vid, ids.into_iter().collect()));
                 Task::none()
             }
-            Message::RowAction(i, RowAct::AddTo) => {
-                self.menu = Some(Menu::AddTo(i));
-                Task::none()
+            Message::AlreadyIn(name) => {
+                self.menu = None;
+                self.toast(format!("Already in {name}"))
             }
+            Message::RowAction(i, RowAct::AddTo) => self.update(Message::OpenMenu(Some(Menu::AddTo(i)))),
             // The row's index is only good now (the list the user clicked): send the item's own id.
             Message::RowAction(i, RowAct::Remove) => {
                 match self.open_playlist().and_then(|p| p.items.get(i)).map(|it| it.id) {
@@ -3464,6 +3577,7 @@ impl App {
                 let Some(t) = self.list_rows().get(i).cloned() else { return Task::none() };
                 self.row_act(t, a)
             }
+            Message::ShelfAction(si, ii, RowAct::AddTo) => self.update(Message::OpenMenu(Some(Menu::ShelfAddTo(si, ii)))),
             Message::ShelfAction(si, ii, a) => {
                 self.menu = None;
                 let Some(t) = self.feed.ready().and_then(|f| f.shelves.get(si)?.items.get(ii).cloned()) else { return Task::none() };
@@ -3496,8 +3610,12 @@ impl App {
                     return Task::none();
                 }
                 match r {
-                    Ok(l) => {
+                    Ok(mut l) => {
                         self.pl_sync.ok();
+                        // A playlist waiting on Undo stays hidden though the server still has it.
+                        if let Some((gone, _)) = &self.pl_undo {
+                            l.retain(|r| r.id != gone.id);
+                        }
                         self.my_playlists = Load::Ready(l);
                         Task::none()
                     }
@@ -3603,6 +3721,7 @@ impl App {
                 let Some(name) = self.open_playlist().map(|p| p.name.clone()) else { return Task::none() };
                 self.pl_edit = Some(name);
                 self.pl_confirm = false;
+                self.pl_hold = None;
                 Task::batch([operation::focus(playlist_name_id()), operation::select_all(playlist_name_id())])
             }
             Message::RenameInput(v) => {
@@ -3639,28 +3758,65 @@ impl App {
                 }
             }
             Message::DeletePlaylist => {
-                let Some((id, name)) = self.open_playlist().map(|p| (p.id.clone(), p.name.clone())) else { return Task::none() };
+                if self.open_playlist().is_none() {
+                    return Task::none();
+                }
                 if !self.pl_confirm {
                     self.pl_confirm = true;
                     return Task::none();
                 }
+                self.delete_now()
+            }
+            Message::DeleteCancel => {
                 self.pl_confirm = false;
+                self.pl_hold = None;
+                Task::none()
+            }
+            Message::DeleteHold(true) => {
+                self.pl_hold_seq += 1;
+                self.pl_hold = Some(Instant::now());
+                let seq = self.pl_hold_seq;
+                Task::perform(sleep(motion::HOLD_DELETE), move |_| Message::DeleteHoldDone(seq))
+            }
+            Message::DeleteHold(false) => {
+                self.pl_hold_seq += 1;
+                self.pl_hold = None;
+                Task::none()
+            }
+            Message::DeleteHoldDone(seq) => {
+                if seq != self.pl_hold_seq || self.pl_hold.is_none() || !self.pl_confirm {
+                    return Task::none();
+                }
+                self.delete_now()
+            }
+            Message::DeleteUndo => {
+                let Some((row, at)) = self.pl_undo.take() else { return Task::none() };
+                let id = row.id.clone();
+                if let Load::Ready(l) = &mut self.my_playlists {
+                    l.insert(at.min(l.len()), row);
+                }
+                self.toast = None;
+                self.toast_action = None;
+                self.update(Message::Go(Route::MyPlaylist(id)))
+            }
+            Message::DeleteCommit(id) => {
+                if self.pl_undo.as_ref().is_none_or(|(r, _)| r.id != id) {
+                    return Task::none();
+                }
+                let (row, _) = self.pl_undo.take().expect("checked above");
                 self.begin_edit();
                 let c = self.client.clone();
-                let id2 = id.clone();
-                Task::perform(async move { c.delete_playlist(&id2).await.map(|_| ()).map_err(err) }, move |r| {
-                    Message::PlaylistDeleted(id.clone(), name.clone(), r)
+                let name = row.name;
+                Task::perform(async move { c.delete_playlist(&id).await.map(|_| ()).map_err(err) }, move |r| {
+                    Message::PlaylistDeleted(row.id.clone(), name.clone(), r)
                 })
             }
-            Message::PlaylistDeleted(id, name, r) => {
+            Message::PlaylistDeleted(_, name, r) => {
                 self.end_edit();
                 match r {
-                    Ok(()) => {
-                        let toast = self.toast(format!("Deleted {name}"));
-                        let page = self.leave_playlist(&id);
-                        Task::batch([toast, page, self.resync_playlists()])
-                    }
-                    Err(e) => Task::batch([self.toast(format!("Not deleted: {e}")), self.resync_playlists()]),
+                    // "Deleted <name>" already showed, with Undo.
+                    Ok(()) => self.resync_playlists(),
+                    Err(e) => Task::batch([self.toast(format!("Not deleted {name}: {e}")), self.resync_playlists()]),
                 }
             }
             Message::ToggleMissed => {
@@ -3805,6 +3961,32 @@ impl App {
     }
 
     /// The open playlist `id` was deleted: show the page before it (Discover if none).
+    /// Delete the open playlist the way Undo can take back: hide it now, say "Deleted" with Undo, and ask the
+    /// server only once `motion::UNDO_STAY` has passed. A delete still waiting is sent first.
+    fn delete_now(&mut self) -> Task<Message> {
+        self.pl_confirm = false;
+        self.pl_hold = None;
+        let Some((id, name)) = self.open_playlist().map(|p| (p.id.clone(), p.name.clone())) else { return Task::none() };
+        let earlier = match self.pl_undo.as_ref() {
+            Some((r, _)) => self.update(Message::DeleteCommit(r.id.clone())),
+            None => Task::none(),
+        };
+        let row = match &mut self.my_playlists {
+            Load::Ready(l) => l.iter().position(|r| r.id == id).map(|at| (l.remove(at), at)),
+            _ => None,
+        };
+        let row = row.unwrap_or_else(|| {
+            let state = "ready".to_owned();
+            (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None }, 0)
+        });
+        self.pl_undo = Some(row);
+        let toast = self.toast(format!("Deleted {name}"));
+        self.toast_action = Some(("Undo", Message::DeleteUndo));
+        let page = self.leave_playlist(&id);
+        let commit = Task::perform(sleep(motion::UNDO_STAY), move |_| Message::DeleteCommit(id.clone()));
+        Task::batch([earlier, toast, page, commit])
+    }
+
     fn leave_playlist(&mut self, id: &str) -> Task<Message> {
         let gone = Route::MyPlaylist(id.to_owned());
         self.forget_route(&gone);
@@ -4125,6 +4307,7 @@ impl App {
             || self.bench.as_ref().is_some_and(|b| !b.done)
             || self.page_loading()
             || self.unliked.values().any(|s| within(*s, motion::ROW_OUT))
+            || self.pl_hold.is_some()
     }
 
     fn key(&mut self, e: keyboard::Event, captured: bool) -> Task<Message> {
@@ -4250,6 +4433,7 @@ impl App {
                 self.history_focus = None;
                 self.history_confirm = false;
                 self.pl_confirm = false;
+                self.pl_hold = None;
                 self.account = None;
                 Task::none()
             }
@@ -6286,6 +6470,119 @@ mod tests {
         let _ = app.update(page(&app, "td-9", Ok(MyPlaylist { name: NEW_PLAYLIST.into(), ..my_list("td-9", "ready", 1, 0) })));
         assert!(!app.pl_focus, "the field took focus once the page drew");
         assert_eq!(app.pl_edit.as_deref(), Some(NEW_PLAYLIST));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn profile_period_picks_the_recap() {
+        use tapedeck_core::Recap;
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Profile));
+        assert_eq!(app.profile_period, "week", "Profile opens on this week");
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
+        let week = Recap { label: "This week".into(), plays: 3, minutes: 12, artists: 1, years: vec![2026, 2025], ..Default::default() };
+        let _ = app.update(Message::RecapLoaded(0, "week".into(), Ok(week)));
+        assert!(matches!(&app.recap, Load::Ready(r) if r.plays == 3));
+        let _ = app.view();
+        let _ = app.update(Message::OpenMenu(Some(Menu::ProfileMonths)));
+        let _ = app.view();
+        let _ = app.update(Message::ProfilePeriod("2026-11".into()));
+        assert_eq!((app.profile_period.as_str(), app.menu), ("2026-11", None));
+        assert!(matches!(app.recap, Load::Loading));
+        // A late answer for the week is dropped: November is what was asked for.
+        let _ = app.update(Message::RecapLoaded(0, "week".into(), Ok(Recap::default())));
+        assert!(matches!(app.recap, Load::Loading));
+        let nov = Recap { label: "November 2026".into(), years: vec![2026, 2025], ..Default::default() };
+        let _ = app.update(Message::RecapLoaded(0, "2026-11".into(), Ok(nov)));
+        assert!(matches!(&app.recap, Load::Ready(r) if r.label == "November 2026"));
+        let _ = app.view();
+        // Two years of plays: the year is a menu.
+        let _ = app.update(Message::OpenMenu(Some(Menu::ProfileYears)));
+        let _ = app.view();
+        let _ = app.update(Message::ProfilePeriod("2025".into()));
+        assert_eq!(app.profile_period, "2025");
+    }
+
+    #[test]
+    fn deleting_a_playlist_is_held_and_can_be_undone() {
+        let (mut app, _) = test_app();
+        let both = || vec![my_row("td-1", "Road trip", "ready", 4), my_row("td-2", "B", "ready", 0)];
+        let ids = |a: &App| a.my_playlists.ready().unwrap().iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let road = || MyPlaylist { name: "Road trip".into(), ..my_list("td-1", "ready", 4, 0) };
+        let _ = app.update(lists(&app, Ok(both())));
+        let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+        let _ = app.update(page(&app, "td-1", Ok(road())));
+        let _ = app.update(Message::DeletePlaylist);
+        assert!(app.pl_confirm, "the first press asks");
+        let _ = app.view();
+        // Let go before a second: nothing is deleted.
+        let _ = app.update(Message::DeleteHold(true));
+        let early = app.pl_hold_seq;
+        let _ = app.update(Message::DeleteHold(false));
+        let _ = app.update(Message::DeleteHoldDone(early));
+        assert_eq!(ids(&app), ["td-1", "td-2"]);
+        assert!(app.pl_undo.is_none());
+        // Held through: gone from the list and the page, "Deleted" with Undo, the server not asked yet.
+        let _ = app.update(Message::DeleteHold(true));
+        let _ = app.view();
+        let _ = app.update(Message::DeleteHoldDone(app.pl_hold_seq));
+        assert_eq!(ids(&app), ["td-2"]);
+        assert!(app.toast_action.as_ref().is_some_and(|(l, m)| *l == "Undo" && matches!(m, Message::DeleteUndo)));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Deleted Road trip"));
+        assert_ne!(app.route, Route::MyPlaylist("td-1".into()));
+        let _ = app.view();
+        // A list fetched meanwhile still has it on the server: it stays hidden while Undo stands.
+        let _ = app.update(lists(&app, Ok(both())));
+        assert_eq!(ids(&app), ["td-2"]);
+        // Undo puts it back in its place and opens it; the commit that comes later does nothing.
+        let _ = app.update(Message::DeleteUndo);
+        assert_eq!(ids(&app), ["td-1", "td-2"]);
+        assert_eq!(app.route, Route::MyPlaylist("td-1".into()));
+        assert!(app.toast_action.is_none());
+        let _ = app.update(Message::DeleteCommit("td-1".into()));
+        assert!(app.pl_undo.is_none());
+        assert_eq!(ids(&app), ["td-1", "td-2"]);
+        // Cancel takes the question back.
+        let _ = app.update(page(&app, "td-1", Ok(road())));
+        let _ = app.update(Message::DeletePlaylist);
+        let _ = app.update(Message::DeleteCancel);
+        assert!(!app.pl_confirm && app.pl_hold.is_none());
+    }
+
+    #[test]
+    fn plus_buttons_open_add_to_playlist_everywhere() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
+        // A list row's + opens the playlist picker in place.
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(0, Ok((0..3).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::OpenMenu(Some(Menu::AddTo(2))));
+        assert!(app.picker_has.is_none(), "opening asks the server afresh");
+        let _ = app.view();
+        // The server says Road trip already holds it: a tick, and picking it says so instead of adding again.
+        let _ = app.update(Message::PickerHas("r2".into(), Ok(vec!["td-1".into()])));
+        assert!(app.picker_has.as_ref().is_some_and(|(v, ids)| v == "r2" && ids.contains("td-1")));
+        let _ = app.view();
+        let _ = app.update(Message::AlreadyIn("Road trip".into()));
+        assert_eq!(app.menu, None);
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Already in Road trip"));
+        // A failed lookup leaves no ticks; the picker still adds.
+        let _ = app.update(Message::PickerHas(String::new(), Err("offline".into())));
+        assert!(app.picker_has.is_none());
+        // Quick picks: ⋯ opens a real menu, and its "Add to playlist" opens the picker for that song.
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::OpenMenu(Some(Menu::Shelf(0, 2))));
+        let _ = app.view();
+        let _ = app.update(Message::ShelfAction(0, 2, RowAct::AddTo));
+        assert_eq!(app.menu, Some(Menu::ShelfAddTo(0, 2)));
+        let _ = app.view();
+        // The playing song's + in each place it is drawn.
+        for place in [NowPlace::Column, NowPlace::Capsule, NowPlace::Page] {
+            let _ = app.update(Message::OpenMenu(Some(Menu::NowAddTo(place))));
+            let _ = app.view();
+        }
+        let _ = app.update(Message::Go(Route::NowPlaying));
         let _ = app.view();
     }
 

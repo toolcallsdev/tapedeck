@@ -10,6 +10,15 @@ parsers. No real personal export was opened; fixtures are built from these docum
   Source: dsar-export-schemas `Spotify/Spotify Account Data/Playlist#.json.schema.json`; Prism `SpotifyExport.kt`.
 - `YourLibrary.json`: `tracks[]` (`artist`, `album`, `track`, `uri`) = Liked Songs; `artists[]` (`name`, `uri`) =
   followed artists. Source: dsar-export-schemas `YourLibrary.json.schema.json`; Prism.
+- Listening history, stored in its own table (`outside_plays`) and counted in Recap and Profile together with
+  Tapedeck's own plays (Profile's streak stays Tapedeck listening only). Plays under 30 s, podcasts and rows with no track or artist name are skipped; the same play in
+  both files, or imported twice, is one row (time floored to the minute).
+  - `StreamingHistory_music_#.json` (past year): `endTime` ("YYYY-MM-DD HH:MM", UTC), `artistName`, `trackName`,
+    `msPlayed`. Source: dsar-export-schemas `Spotify/Spotify Account Data/StreamingHistory_music_#.json.schema.json`.
+  - `Streaming_History_Audio_*.json` / `endsong_*.json` (extended, lifetime): `ts` (ISO, UTC), `ms_played`,
+    `master_metadata_track_name`, `master_metadata_album_artist_name`, `master_metadata_album_album_name`,
+    `spotify_track_uri`. NOT verified against a schema or a real file: Spotify's support page doesn't list the keys; they
+    are the names commonly seen in these files.
 - Spotify: account data "can take up to 5 days" (support.spotify.com/article/understanding-my-data).
 
 **Apple Music, privacy export** (privacy.apple.com → Apple Media Services information; zip of zips)

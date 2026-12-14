@@ -2,7 +2,7 @@
 //! on the left, eight synced lyric lines on the right, on the tint gradient.
 
 use super::El;
-use crate::app::{App, Load, Message, NpTab, Route};
+use crate::app::{App, Load, Message, NowPlace, NpTab, Route};
 use crate::covers::{PX_LARGE, PX_SMALL};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
@@ -80,7 +80,7 @@ impl App {
             None => ("Nothing playing".to_owned(), Space::new().height(th::FULL_SUB.line).into()),
         };
         let heart: El<'_> = match cur {
-            Some(t) => self.heart_button(t, th::ICON),
+            Some(t) => self.song_buttons(t, NowPlace::Page, th::ICON),
             None => Space::new().width(th::ICON_BUTTON).into(),
         };
         let dur = self.duration();

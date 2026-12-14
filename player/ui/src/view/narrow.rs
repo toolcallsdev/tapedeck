@@ -5,7 +5,7 @@
 //! with a bottom panel for the current lyric lines or Up next.
 
 use super::El;
-use crate::app::{App, Load, Menu, Message, NpTab, QUICK_PICKS, RowAct, Route, is_rows_shelf, open_route};
+use crate::app::{App, Load, Message, NpTab, QUICK_PICKS, Route, is_rows_shelf, open_route};
 use crate::covers::{PX_LARGE, PX_SHELF, PX_SMALL};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill};
@@ -130,24 +130,7 @@ impl App {
     }
 
     fn quick_row_390<'a>(&'a self, si: usize, ii: usize, t: &'a Track) -> El<'a> {
-        let open = self.menu == Some(Menu::Shelf(si, ii));
-        let toggle = Message::OpenMenu(if open { None } else { Some(Menu::Shelf(si, ii)) });
-        let item = |g: char, label: &'a str, a: RowAct| w::menu_row(g, label, th::TEXT, Message::ShelfAction(si, ii, a));
-        let mut sheet = vec![item(icon::QUEUE, "Play next", RowAct::PlayNext), item(icon::PLUS, "Add to queue", RowAct::AddToQueue)];
-        if t.video_id.is_some() {
-            sheet.push(item(icon::RADIO, "Start radio", RowAct::Radio));
-        }
-        if t.album_id.is_some() {
-            sheet.push(item(icon::DISC, "Go to album", RowAct::GoAlbum));
-        }
-        if t.artist_id.is_some() {
-            sheet.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
-        }
-        if t.share_link().is_some() {
-            sheet.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
-        }
-        let more = w::icon_button_sized(w::ico(icon::MORE, th::ICON_SM, th::TEXT_2), th::TOUCH, Some(toggle));
-        let more: El<'a> = w::popup(more, open.then(|| w::menu_box(sheet)), Message::OpenMenu(None)).into();
+        let more = self.shelf_more(si, ii, t, th::TOUCH);
         let title_c = if self.is_playing(t) { th::ACCENT } else { th::TEXT };
         let body = row![
             self.cover_of(t, PX_SMALL, th::COVER_ROW_390, th::R_COVER_MD),

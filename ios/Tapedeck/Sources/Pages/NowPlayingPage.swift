@@ -234,8 +234,11 @@ struct NowPlayingPage: View {
                        count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest,
                        blur: Th.npLyricBlur, gap: Th.npLyricBigGap)
                 .padding(.top, Th.s8)
-                // Long lines wrap, so the later lines may not all fit: they run off the bottom, cut there.
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                // Long lines wrap, so the later lines may not all fit: they run off the bottom, cut there. The
+                // frame takes the height it is offered (min 0 and max ∞), never the lines' taller height, so the
+                // header and the controls stay where they are.
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .frame(maxWidth: .infinity)
                 .clipped()
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)

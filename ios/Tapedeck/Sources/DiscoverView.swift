@@ -529,7 +529,7 @@ extension View {
     /// A real Button (not `.onTapGesture`) so taps inside scroll views never lose the gesture race on iPadOS/iOS.
     @ViewBuilder func playsOnTap(_ enabled: Bool, _ action: @escaping () -> Void) -> some View {
         if enabled {
-            Button(action: action) { self }.buttonStyle(PressFade())
+            Button(action: action) { contentShape(Rectangle()) }.buttonStyle(PressFade())
         } else {
             self
         }

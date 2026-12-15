@@ -88,6 +88,13 @@ public struct Queue: Sendable {
 
     public mutating func setRepeat(_ mode: RepeatMode) { repeatMode = mode }
 
+    /// Next moves to another song: one is queued after this one, or Repeat All wraps to the first. Not the same as
+    /// the song a natural end plays (Repeat One replays this one), so the lock screen's Next follows this.
+    public var canSkipForward: Bool {
+        guard let i = currentIndex else { return false }
+        return i + 1 < tracks.count || (repeatMode == .all && !tracks.isEmpty)
+    }
+
     public var current: Track? {
         guard let i = currentIndex, tracks.indices.contains(i) else { return nil }
         return tracks[i]
@@ -374,7 +381,7 @@ public struct Queue: Sendable {
             sentFinish = true
             out.append(.report(t, .finish))
         }
-        if repeatMode == .one, let i = currentIndex, let id = tracks[i].videoId {
+        if repeatMode == .one, let i = currentIndex, tracks.indices.contains(i), let id = tracks[i].videoId {
             // The same song again, as a new listen: no Autoplay, no prefetch.
             sentPlay = false
             sentFinish = false

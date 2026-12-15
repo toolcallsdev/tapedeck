@@ -1,3 +1,4 @@
+import AVKit
 import MediaPlayer
 import SwiftUI
 import TapeDeckKit
@@ -72,6 +73,7 @@ struct NowPlayingPage: View {
                 .environment(session).environment(player)
         }
         .playlistActions()
+        .libraryToast(player.noticeBinding)
         .accessibilityAction(.escape) { dismiss() }
     }
 
@@ -160,11 +162,49 @@ struct NowPlayingPage: View {
             Menu {
                 AddToPlaylistMenu(track: track)
                 downloadItem(track)
+                moreItems(track)
             } label: {
                 Glyph(icon: .more, size: Th.icon, color: Th.text).roundGlass()
             }
             .accessibilityLabel("More")
             .accessibilityIdentifier("now-playing-more")
+        }
+    }
+
+    /// The rest of the Mac's Now Playing menu: Start radio, the album and artist pages, and Copy link.
+    @ViewBuilder private func moreItems(_ track: Track) -> some View {
+        if let id = track.videoId, track.kind == .song {
+            Button("Start radio") { startRadio(from: id) }
+        }
+        if let album = track.albumId {
+            Button("Go to album") { opened = OpenedPage(page: .album(album)) }
+        }
+        if let artist = track.artistId {
+            Button("Go to artist") { opened = OpenedPage(page: .artist(artist)) }
+        }
+        if let link = track.songLink {
+            Button("Copy link") {
+                UIPasteboard.general.string = link
+                player.showNotice("Link copied", seconds: 2)
+            }
+        }
+    }
+
+    /// "Start radio": songs that follow from this one replace the queue, as the row menus' Start radio does.
+    private func startRadio(from videoId: String) {
+        Task {
+            do {
+                let list = try await Browse(session: session).radio(videoId)
+                guard let first = list.firstIndex(where: ShelfQueue.playable), let client = session.client else {
+                    player.showNotice("No radio for this song")
+                    return
+                }
+                player.play(list, at: first, client: client)
+            } catch ClientError.unauthorized {
+                session.signedOut()
+            } catch {
+                player.showNotice("Radio failed: \(Browse.message(error))")
+            }
         }
     }
 
@@ -385,7 +425,7 @@ struct NowPlayingPage: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// Lyrics, the sleep timer, Repeat and Up next. The open one sits on glass.
+    /// Lyrics, the sleep timer, Repeat, the speaker picker and Up next. The open one sits on glass.
     private func bottomRow(_ now: Now) -> some View {
         HStack(spacing: 0) {
             bottomButton(.quotes, "Lyrics", on: model.tab == .lyrics, id: "now-playing-tab-lyrics") {
@@ -395,6 +435,11 @@ struct NowPlayingPage: View {
             sleepMenu(now)
             Spacer(minLength: 0)
             repeatButton
+            Spacer(minLength: 0)
+            SpeakerPicker()
+                .frame(width: Th.minTap, height: Th.minTap)
+                .accessibilityLabel("Speaker")
+                .accessibilityIdentifier("now-playing-speaker")
             Spacer(minLength: 0)
             bottomButton(.queue, "Up next", on: model.tab == .upNext, id: "now-playing-tab-up-next") {
                 model.tab = model.tab == .upNext ? .cover : .upNext
@@ -515,6 +560,20 @@ private struct OnGlass: ViewModifier {
     func body(content: Content) -> some View {
         if on { content.glass(Circle()) } else { content }
     }
+}
+
+/// The Mac's speaker picker (`PickSpeaker`): iOS's AirPlay button, which lists the phone, Bluetooth and AirPlay
+/// speakers. Drawn in the bar's ink; the accent while audio plays somewhere other than the phone.
+private struct SpeakerPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = UIColor(Th.npBarInk)
+        view.activeTintColor = UIColor(Th.accent)
+        view.prioritizesVideoDevices = false
+        return view
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
 }
 
 /// iOS's volume slider (`MPVolumeView`), in white. It draws nothing in the Simulator, which has no audio route.

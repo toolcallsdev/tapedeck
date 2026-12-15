@@ -40,6 +40,7 @@ final class QueueController: PlayQueue {
         if state.tracks.indices.contains(i + 1) { return state.tracks[i + 1] }
         return state.repeatMode == .all && state.tracks.count > 1 ? state.tracks.first : nil
     }
+    var canSkipForward: Bool { state.canSkipForward }
     /// Under Repeat All the first song's Previous goes to the last song.
     var hasPrevious: Bool { (state.currentIndex ?? 0) > 0 || (state.repeatMode == .all && state.tracks.count > 1) }
 
@@ -96,6 +97,12 @@ final class QueueController: PlayQueue {
         guard let i = state.currentIndex else { return }
         state.move(from: i + 1 + from, to: i + 1 + to)
         onUpcoming?()
+    }
+
+    /// "Play next" (`next`) or "Add to queue": the song goes right after the playing one, or to the end. A song already
+    /// queued moves (Play next) or stays where it is; the toast says which. Never a second copy (the Mac's `Enqueue`).
+    func enqueue(_ track: Track, next: Bool) {
+        if let play = run(state.enqueue(track, next: next, position: position)) { onMoved?(play) } else { onUpcoming?() }
     }
 
     func shuffleUpcoming() {

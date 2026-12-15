@@ -152,7 +152,8 @@ enum Th {
     /// A sheet from the bottom (`.p-acct`: radius 24) and the song at its top (`.p-mh`: a 48 cover).
     static let rSheet: CGFloat = 24, sheetCover: CGFloat = 48
     /// iPhone only: the height of a song's "more" sheet with one row.
-    static let sheetH: CGFloat = s28 + sheetCover + 2 * s12 + lineW + minTap + s24
+    /// The song sheet: the song, a rule, then three rows (Play next, Add to queue, Copy link).
+    static let sheetH: CGFloat = s28 + sheetCover + 2 * s12 + lineW + 3 * minTap + s24
     /// `.p-rb`: the round back button of a page behind another (36, on `fill-2` with a `line-2` border, a 17 icon).
     static let pNavH: CGFloat = 44, pRoundButton: CGFloat = 36, pRoundButtonIcon: CGFloat = 17
 

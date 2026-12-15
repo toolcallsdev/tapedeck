@@ -258,6 +258,16 @@ enum ProfileDemo {
         return try? Client.decoder.decode(T.self, from: data)
     }
 
+    /// Demo mode has no recap answer: the demo profile's numbers as one, scaled by the period.
+    static func recap(_ period: RecapPeriod, from p: Profile) -> Recap {
+        let scale = period == .week ? 1 : period == .month ? 4 : 40
+        let songs = p.topSongs.map { RecapSong(videoId: $0.track.videoId, title: $0.track.title, artist: $0.track.artistLine,
+                                               cover: $0.track.cover, plays: $0.plays * scale) }
+        return Recap(period: period.rawValue, label: period.label, plays: p.stats.playsWeek * scale,
+                     songs: 41 * scale, artists: 12 * scale, minutes: p.stats.minutesWeek * scale, topSongs: songs,
+                     topArtists: p.topArtists.map { TopArtist(name: $0.name, artistId: $0.artistId, cover: $0.cover, plays: $0.plays * scale) })
+    }
+
     static func profile(from feed: Feed) -> Profile {
         let all = feed.shelves.flatMap(\.items)
         let songs = all.filter { $0.kind == .song }

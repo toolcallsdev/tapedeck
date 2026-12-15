@@ -255,6 +255,21 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(q.currentIndex, 0)
     }
 
+    func testCanSkipForwardIgnoresRepeatOneAndWrapsUnderAll() {
+        var q = Queue()
+        XCTAssertFalse(q.canSkipForward, "nothing playing")
+        _ = q.playList(["a", "b", "c"].map(song), start: 1, position: 0)
+        XCTAssertTrue(q.canSkipForward)
+        q.setRepeat(.one)
+        XCTAssertTrue(q.canSkipForward, "Repeat One replays at the end, but Next still moves on")
+        _ = q.jump(to: 2, position: 0)
+        XCTAssertFalse(q.canSkipForward, "last song, Repeat One: Next has nowhere to go")
+        q.setRepeat(.all)
+        XCTAssertTrue(q.canSkipForward, "last song, Repeat All: Next wraps to the first")
+        q.setRepeat(.off)
+        XCTAssertFalse(q.canSkipForward)
+    }
+
     func testRepeatOffIsTheOldBehaviour() {
         var q = Queue()
         XCTAssertNotNil(fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0)))

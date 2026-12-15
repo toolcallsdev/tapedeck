@@ -159,4 +159,123 @@ final class QueueTests: XCTestCase {
         _ = q.autoplayArrived(generation: gen!, tracks: [song("x"), song("y")])
         XCTAssertEqual(ids(q), ["b"])
     }
+
+    // MARK: Repeat (player/core/src/queue.rs `repeat_*`)
+
+    func testRepeatCyclesOffAllOne() {
+        XCTAssertEqual(Queue().repeatMode, .off)
+        XCTAssertEqual(RepeatMode.off.cycled, .all)
+        XCTAssertEqual(RepeatMode.all.cycled, .one)
+        XCTAssertEqual(RepeatMode.one.cycled, .off)
+        for m in RepeatMode.allCases { XCTAssertEqual(RepeatMode(rawValue: m.rawValue), m) }
+    }
+
+    func testRepeatOnePlaysTheSameSongAgainWhenItEnds() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 1, position: 0)
+        q.setRepeat(.one)
+        _ = q.onPlaying()
+        let fx = q.onEnded()
+        XCTAssertTrue(hasLoad(fx, index: 1, play: true), "\(fx)")
+        XCTAssertEqual(q.currentIndex, 1)
+        // A new listen; the finished one was reported once.
+        XCTAssertTrue(fx.contains { if case .report(_, .finish) = $0 { true } else { false } })
+        XCTAssertTrue(q.onPlaying().contains { if case .report(_, .play) = $0 { true } else { false } })
+        // Next still moves on.
+        XCTAssertTrue(hasLoad(q.next(position: 100), index: 2))
+    }
+
+    func testRepeatOneOnTheLastSongReplaysItAndAsksAutoplayForNothing() {
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.autoplayFailed(generation: q.generation)
+        q.setRepeat(.one)
+        let fx = q.onEnded()
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+        XCTAssertNil(fetchGen(fx))
+    }
+
+    func testRepeatAllWrapsToTheFirstSongInsteadOfAutoplay() {
+        var q = Queue()
+        q.setRepeat(.all)
+        var fx = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        XCTAssertNil(fetchGen(fx), "no Autoplay top-up while looping")
+        fx = q.onEnded()
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+        XCTAssertNil(fetchGen(fx))
+        XCTAssertEqual(q.currentIndex, 0)
+        XCTAssertEqual(ids(q), ["a", "b", "c"])
+        XCTAssertTrue(hasLoad(q.onEnded(), index: 1))
+        _ = q.jump(to: 2, position: 0)
+        XCTAssertTrue(hasLoad(q.next(position: 100), index: 0, play: true))
+    }
+
+    func testRepeatAllPrevOnTheFirstSongGoesToTheLast() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c"].map(song), start: 0, position: 0)
+        _ = q.autoplayFailed(generation: q.generation)
+        XCTAssertTrue(hasLoad(q.prev(position: 1)!, index: 0), "Off stays on the first")
+        q.setRepeat(.all)
+        XCTAssertTrue(hasLoad(q.prev(position: 1)!, index: 2, play: true))
+        XCTAssertEqual(q.currentIndex, 2)
+    }
+
+    func testAutoplayAskedBeforeRepeatAllWasSwitchedOnAddsNothing() {
+        var q = Queue()
+        let g = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+        q.setRepeat(.all)
+        var fx = q.autoplayArrived(generation: g, tracks: [song("x"), song("y")])
+        XCTAssertEqual(ids(q), ["a", "b"], "the late picks are dropped")
+        XCTAssertTrue(fx.isEmpty && !q.isFetching, "\(fx)")
+        // Next pressed at the end while the answer was in flight: under All it wraps instead of waiting.
+        q = Queue()
+        var g2 = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+        _ = q.next(position: 1)
+        q.setRepeat(.all)
+        fx = q.autoplayArrived(generation: g2, tracks: [song("x")])
+        XCTAssertEqual(ids(q), ["a", "b"])
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+        // A failed answer under All wraps too, rather than pausing.
+        q = Queue()
+        g2 = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+        _ = q.next(position: 1)
+        q.setRepeat(.all)
+        fx = q.autoplayFailed(generation: g2)
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+    }
+
+    func testRemovingTheLastSongUnderRepeatAllGoesToTheFirst() {
+        var q = Queue()
+        q.setRepeat(.all)
+        _ = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        let fx = q.remove(at: 2, playing: true, position: 0)
+        XCTAssertEqual(ids(q), ["a", "b"])
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+        XCTAssertNil(fetchGen(fx), "All never asks Autoplay")
+        XCTAssertEqual(q.currentIndex, 0)
+    }
+
+    func testCanSkipForwardIgnoresRepeatOneAndWrapsUnderAll() {
+        var q = Queue()
+        XCTAssertFalse(q.canSkipForward, "nothing playing")
+        _ = q.playList(["a", "b", "c"].map(song), start: 1, position: 0)
+        XCTAssertTrue(q.canSkipForward)
+        q.setRepeat(.one)
+        XCTAssertTrue(q.canSkipForward, "Repeat One replays at the end, but Next still moves on")
+        _ = q.jump(to: 2, position: 0)
+        XCTAssertFalse(q.canSkipForward, "last song, Repeat One: Next has nowhere to go")
+        q.setRepeat(.all)
+        XCTAssertTrue(q.canSkipForward, "last song, Repeat All: Next wraps to the first")
+        q.setRepeat(.off)
+        XCTAssertFalse(q.canSkipForward)
+    }
+
+    func testRepeatOffIsTheOldBehaviour() {
+        var q = Queue()
+        XCTAssertNotNil(fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0)))
+        _ = q.autoplayFailed(generation: q.generation)
+        let fx = q.onEnded()
+        XCTAssertNotNil(fetchGen(fx), "the end of the queue asks Autoplay: \(fx)")
+        XCTAssertEqual(q.currentIndex, 1)
+    }
 }

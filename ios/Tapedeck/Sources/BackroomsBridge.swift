@@ -503,7 +503,7 @@ private struct BackroomsLinks: ViewModifier {
             .overlay {
                 // The toast sits above the Mac frame's capsule. The phone's dock is taller (the tabs, then the
                 // capsule), so here the toast goes up by the difference.
-                Color.clear.libraryToast($link.notice).padding(.bottom, Self.toastLift).allowsHitTesting(false)
+                Color.clear.libraryToast($link.notice).padding(.bottom, Th.rootToastLift).allowsHitTesting(false)
             }
             .environment(link)
             .onOpenURL { link.open($0) }
@@ -536,7 +536,6 @@ private struct BackroomsLinks: ViewModifier {
         return "A link asks Tapedeck to play a song."
     }
 
-    private static let toastLift = Th.pTabsH + Th.pCapsuleGap + Th.pCapsuleH - Th.pDockLift - Th.capsuleBottom390 - Th.capsuleH390
 
     private func followBar(_ host: String) -> some View {
         HStack(spacing: Th.s8) {
@@ -555,4 +554,10 @@ private struct BackroomsLinks: ViewModifier {
 extension View {
     /// The Backrooms link, Listen Along and `tapedeck://` links for everything inside.
     func backroomsLinks() -> some View { modifier(BackroomsLinks()) }
+}
+
+extension Th {
+    /// A toast over the whole app (Backrooms', the player's notices) sits above the phone's dock: the tabs, then the
+    /// capsule. `libraryToast` clears the Mac frame's capsule only, so these go up by the difference.
+    static let rootToastLift = pTabsH + pCapsuleGap + pCapsuleH - pDockLift - capsuleBottom390 - capsuleH390
 }

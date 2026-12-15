@@ -210,9 +210,11 @@ struct QuickShelf: View {
 }
 
 /// A song's "more" sheet (the `sheet` of `quick_row_390`, laid out as the web player's `.p-mh` sheet): the song, then
-/// what can be done with it. Only "Copy link" works until the queue, radio and album pages are in the app.
+/// what can be done with it: Play next, Add to queue and Copy link.
 struct SongSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(Session.self) private var session
+    @Environment(Player.self) private var player
     let track: Track
 
     var body: some View {
@@ -228,21 +230,9 @@ struct SongSheet: View {
             .padding(.horizontal, Th.rowPadX)
             .accessibilityElement(children: .combine)
             Th.line.frame(height: Th.lineW).padding(.vertical, Th.s12)
-            Button {
-                UIPasteboard.general.string = track.songLink
-                dismiss()
-            } label: {
-                HStack(spacing: Th.paneRowGap) {
-                    Glyph(icon: .export, size: Th.iconSm, color: Th.text2)
-                    Text("Copy link").style(Th.bodySm)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, Th.rowPadX)
-                .frame(minHeight: Th.minTap)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(MenuRow())
-            .accessibilityIdentifier("song-copy-link")
+            row(.list, "Play next", id: "song-play-next") { enqueue(next: true) }
+            row(.plus, "Add to queue", id: "song-add-to-queue") { enqueue(next: false) }
+            row(.export, "Copy link", id: "song-copy-link") { UIPasteboard.general.string = track.songLink }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, Th.s12)
@@ -251,6 +241,30 @@ struct SongSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Th.solid)
         .presentationCornerRadius(Th.rSheet)
+    }
+
+    private func enqueue(next: Bool) {
+        guard let client = session.client else { return }
+        player.enqueue(track, next: next, client: client)
+    }
+
+    /// One row of the sheet: a glyph and a label; a tap runs `action` and closes the sheet.
+    private func row(_ icon: Icon, _ label: String, id: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            dismiss()
+        } label: {
+            HStack(spacing: Th.paneRowGap) {
+                Glyph(icon: icon, size: Th.iconSm, color: Th.text2)
+                Text(label).style(Th.bodySm)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Th.rowPadX)
+            .frame(minHeight: Th.minTap)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MenuRow())
+        .accessibilityIdentifier(id)
     }
 }
 

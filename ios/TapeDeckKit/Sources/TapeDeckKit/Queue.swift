@@ -14,6 +14,7 @@
 //            q.clearUpcoming()                          empty Next up
 //            q.clear()                                  empty everything (sign-out); late Autoplay answers are dropped
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
+//            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:)
 //
@@ -53,6 +54,21 @@ public enum QueueEffect: Equatable, Sendable {
     case toast(String)
 }
 
+/// What happens when a song ends: `off` moves on (then Autoplay), `all` wraps to the first song after the last,
+/// `one` plays the same song again. Next and Prev always move, whatever the mode (the Mac's `Repeat`).
+public enum RepeatMode: String, Sendable, CaseIterable {
+    case off, all, one
+
+    /// The repeat button: Off, then All, then One, then Off again.
+    public var cycled: RepeatMode {
+        switch self {
+        case .off: .all
+        case .all: .one
+        case .one: .off
+        }
+    }
+}
+
 public struct Queue: Sendable {
     public private(set) var tracks: [Track] = []
     public private(set) var currentIndex: Int?
@@ -66,8 +82,18 @@ public struct Queue: Sendable {
     private var sentFinish = false
     /// The "Autoplay, when the queue ends" switch, off.
     private var autoplayOff = false
+    public private(set) var repeatMode = RepeatMode.off
 
     public init() {}
+
+    public mutating func setRepeat(_ mode: RepeatMode) { repeatMode = mode }
+
+    /// Next moves to another song: one is queued after this one, or Repeat All wraps to the first. Not the same as
+    /// the song a natural end plays (Repeat One replays this one), so the lock screen's Next follows this.
+    public var canSkipForward: Bool {
+        guard let i = currentIndex else { return false }
+        return i + 1 < tracks.count || (repeatMode == .all && !tracks.isEmpty)
+    }
 
     public var current: Track? {
         guard let i = currentIndex, tracks.indices.contains(i) else { return nil }
@@ -143,6 +169,8 @@ public struct Queue: Sendable {
     }
 
     private mutating func topUp(thenPlay: Bool, _ out: inout [QueueEffect]) {
+        // Looping the queue: nothing is added, and the end wraps to the first song.
+        if repeatMode == .all { return }
         if autoplayOff {
             if thenPlay { out.append(.pause) }
             return
@@ -188,6 +216,14 @@ public struct Queue: Sendable {
             if let i = currentIndex, tracks.count - 1 - i <= topUpWhenLeft { topUp(thenPlay: false, &out) }
             return out
         }
+        if repeatMode == .all {
+            // Repeat All was switched on while this was in flight: the queue loops now, so the picks are dropped.
+            isFetching = false
+            let play = playWhenFetched
+            playWhenFetched = false
+            if play && i + 1 >= tracks.count { load(0, play: true, &out) }
+            return out
+        }
         let have = Set(tracks.compactMap(\.videoId))
         var seen = Set<String>()
         let fresh = more.filter { t in
@@ -214,7 +250,14 @@ public struct Queue: Sendable {
         isFetching = false
         let play = playWhenFetched
         playWhenFetched = false
-        return play ? [.pause] : []
+        guard play else { return [] }
+        // Under Repeat All the end of the queue goes back to the first song, answer or no answer.
+        if repeatMode == .all {
+            var out: [QueueEffect] = []
+            load(0, play: true, &out)
+            return out
+        }
+        return [.pause]
     }
 
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
@@ -284,6 +327,9 @@ public struct Queue: Sendable {
         } else if tracks.isEmpty {
             currentIndex = nil
             out.append(.stop)
+        } else if repeatMode == .all {
+            // Looping: the first song follows the last.
+            load(0, play: playing, &out)
         } else {
             // Nothing after it: cue the last track, and let Autoplay continue if we were playing.
             load(k - 1, play: false, &out)
@@ -298,6 +344,8 @@ public struct Queue: Sendable {
         leaveCurrent(position, &out)
         if i + 1 < tracks.count {
             load(i + 1, play: true, &out)
+        } else if repeatMode == .all {
+            load(0, play: true, &out)
         } else {
             topUp(thenPlay: true, &out)
         }
@@ -310,7 +358,7 @@ public struct Queue: Sendable {
         guard let i = currentIndex else { return nil }
         var out: [QueueEffect] = []
         leaveCurrent(position, &out)
-        load(max(i - 1, 0), play: true, &out)
+        load(i == 0 && repeatMode == .all ? tracks.count - 1 : max(i - 1, 0), play: true, &out)
         return out
     }
 
@@ -332,6 +380,13 @@ public struct Queue: Sendable {
         if let t = current, !sentFinish {
             sentFinish = true
             out.append(.report(t, .finish))
+        }
+        if repeatMode == .one, let i = currentIndex, tracks.indices.contains(i), let id = tracks[i].videoId {
+            // The same song again, as a new listen: no Autoplay, no prefetch.
+            sentPlay = false
+            sentFinish = false
+            out.append(.load(index: i, videoId: id, play: true))
+            return out
         }
         out += next(position: .greatestFiniteMagnitude)
         return out

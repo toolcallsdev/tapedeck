@@ -94,6 +94,16 @@ final class Player {
         resume()
     }
 
+    /// "Play next" or "Add to queue" from a song's menu. With nothing playing, the song just plays.
+    func enqueue(_ track: Track, next: Bool, client: Client) {
+        guard QueueController.playable(track) else { return }
+        guard current != nil, let queue = editableQueue else {
+            play([track], at: 0, client: client)
+            return
+        }
+        queue.enqueue(track, next: next)
+    }
+
     /// The queue moved on by itself (an Autoplay answer at the end of the queue).
     private func queueMoved(play: Bool) {
         queueRevision += 1
@@ -104,7 +114,7 @@ final class Player {
     /// Autoplay added songs behind the current one: hand the new next song to the engine.
     private func upcomingChanged() {
         queueRevision += 1
-        hasNext = queue.next != nil
+        hasNext = queue.canSkipForward
         prepareNext()
         updateNowPlaying()
     }
@@ -133,7 +143,7 @@ final class Player {
         seekTarget = nil
         songListened = 0
         cacheRequested = false
-        hasNext = queue.next != nil
+        hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
         loadArtwork()
     }
@@ -335,9 +345,15 @@ final class Player {
         }
     }
 
+    /// The toast showing `notice` timed out or was dismissed.
+    func clearNotice() {
+        noticeTask?.cancel()
+        notice = nil
+    }
+
     /// Skip to the next song with a notice; stop after three in a row or at the end of the queue.
     private func streamFailed(_ track: Track, _ problem: String) {
-        switch TransportRules.failureAction(hasNext: queue.next != nil, skippedInARow: skipsInARow) {
+        switch TransportRules.failureAction(hasNext: queue.canSkipForward, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
             showNotice("Skipped “\(track.title)”. \(problem)")

@@ -152,7 +152,8 @@ enum Th {
     /// A sheet from the bottom (`.p-acct`: radius 24) and the song at its top (`.p-mh`: a 48 cover).
     static let rSheet: CGFloat = 24, sheetCover: CGFloat = 48
     /// iPhone only: the height of a song's "more" sheet with one row.
-    static let sheetH: CGFloat = s28 + sheetCover + 2 * s12 + lineW + minTap + s24
+    /// The song sheet: the song, a rule, then three rows (Play next, Add to queue, Copy link).
+    static let sheetH: CGFloat = s28 + sheetCover + 2 * s12 + lineW + 3 * minTap + s24
     /// `.p-rb`: the round back button of a page behind another (36, on `fill-2` with a `line-2` border, a 17 icon).
     static let pNavH: CGFloat = 44, pRoundButton: CGFloat = 36, pRoundButtonIcon: CGFloat = 17
 
@@ -194,6 +195,8 @@ enum Icon: Character {
     case export = "\u{eaf0}", eyeSlash = "\u{e224}"
     case speakerNone = "\u{e44e}", speakerHigh = "\u{e44a}", moon = "\u{e330}", list = "\u{e2f0}"
     case shuffle = "\u{e422}", infinity = "\u{e634}", quotes = "\u{e660}", timer = "\u{e492}"
+    /// repeat and repeat-once (Phosphor 2: `ph-repeat` U+E3F6, `ph-repeat-once` U+E3F8, as in the web player's CSS).
+    case repeatAll = "\u{e3f6}", repeatOnce = "\u{e3f8}"
     /// identification-card (Phosphor 2: `ph-identification-card`, U+E2C8).
     case idCard = "\u{e2c8}"
 }

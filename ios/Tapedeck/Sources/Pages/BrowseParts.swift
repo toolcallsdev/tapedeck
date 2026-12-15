@@ -237,10 +237,12 @@ struct BrowseMore: View {
         let radio = track.kind == .song ? track.videoId : nil
         let album = track.kind == .album ? nil : track.albumId.map(Track.Page.album).flatMap { $0 == here ? nil : $0 }
         let artist = track.artistId.map(Track.Page.artist).flatMap { $0 == here ? nil : $0 }
-        if radio == nil && album == nil && artist == nil {
+        let queueable = QueueController.playable(track)
+        if radio == nil && album == nil && artist == nil && !queueable {
             Color.clear.frame(width: Th.minTap, height: Th.minTap)
         } else {
             Menu {
+                if queueable { QueueMenuItems(track: track) }
                 if let radio { Button("Start radio") { actions.radio(from: radio, session: session, player: player) } }
                 if let album { Button("Go to album") { actions.open(album) } }
                 if let artist { Button("Go to artist") { actions.open(artist) } }
@@ -249,6 +251,23 @@ struct BrowseMore: View {
             }
             .accessibilityLabel("More for \(track.title)")
         }
+    }
+}
+
+/// "Play next" and "Add to queue" (the Mac's `row_menu` queue items), for any song's menu.
+struct QueueMenuItems: View {
+    @Environment(Session.self) private var session
+    @Environment(Player.self) private var player
+    let track: Track
+
+    var body: some View {
+        Button("Play next") { add(next: true) }
+        Button("Add to queue") { add(next: false) }
+    }
+
+    private func add(next: Bool) {
+        guard let client = session.client else { return }
+        player.enqueue(track, next: next, client: client)
     }
 }
 

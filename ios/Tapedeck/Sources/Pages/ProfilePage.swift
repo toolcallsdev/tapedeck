@@ -1,8 +1,8 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Profile: who you are, this week's numbers, this month's top artists and songs, your playlists and what you played
-/// last. A copy of the Mac app's `player/ui/src/view/profile.rs` in one column; the two shelves of cards scroll
+/// Profile: who you are, this week's numbers, your recap (minutes, top artists and songs for this week, month or year),
+/// your playlists and what you played last. A copy of the Mac app's `player/ui/src/view/profile.rs` in one column; the two shelves of cards scroll
 /// sideways, as Discover's do, and the four numbers sit two by two.
 struct ProfilePage: View {
     @Environment(Session.self) private var session
@@ -15,6 +15,10 @@ struct ProfilePage: View {
     @State private var nameEdit: String?
     @State private var saving = false
     @FocusState private var nameFocused: Bool
+    /// The recap's period (the Mac's `profile_period`), its answer, and why it failed.
+    @State private var period = RecapPeriod.month
+    @State private var recap: Recap?
+    @State private var recapError: String?
 
     var body: some View {
         GeometryReader { geo in
@@ -59,10 +63,19 @@ struct ProfilePage: View {
                 .padding(.top, Th.s24)
                 .padding(.horizontal, Th.pageInset390)
 
-            section("Top artists", "This month").padding(.top, Th.s28)
-            topArtists(p.topArtists)
-            section("Top songs", "This month").padding(.top, Th.s24)
-            playedRows(p.topSongs, ranked: true)
+            periodPicker
+                .padding(.top, Th.s24)
+                .padding(.horizontal, Th.pageInset390 - Th.s4)
+            recapCard(p.stats)
+                .padding(.top, Th.s12)
+                .padding(.horizontal, Th.pageInset390)
+
+            // Until the recap answers, this month's tops come from the profile.
+            let label = recap?.label ?? period.label
+            section("Top artists", label).padding(.top, Th.s28)
+            topArtists(recap?.topArtists ?? (period == .month ? p.topArtists : []), label: label)
+            section("Top songs", label).padding(.top, Th.s24)
+            playedRows(recap?.topPlayed ?? (period == .month ? p.topSongs : []), ranked: true)
             section("Your playlists", PlayedWhen.plural(p.playlists.count, "playlist")).padding(.top, Th.s24).id("playlists")
             playlistCards(p.playlists)
             section("Recently played", "").padding(.top, Th.s24)
@@ -191,9 +204,69 @@ struct ProfilePage: View {
         .padding(.bottom, Th.s12)
     }
 
-    @ViewBuilder private func topArtists(_ artists: [TopArtist]) -> some View {
+    // MARK: the recap
+
+    /// This week, this month, this year (the Mac's period chips).
+    private var periodPicker: some View {
+        HStack(spacing: Th.s8) {
+            ForEach(RecapPeriod.allCases, id: \.self) { p in
+                Button {
+                    guard period != p else { return }
+                    period = p
+                    recap = nil
+                    recapError = nil
+                    Task { await loadRecap() }
+                } label: { ChoicePill(label: p.label, on: period == p) }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(period == p ? .isSelected : [])
+                .accessibilityIdentifier("recap-\(p.rawValue)")
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// The period's minutes as one big number, and a line that says what it means (the Mac's `wrap_card`).
+    private func recapCard(_ stats: ProfileStats) -> some View {
+        let soft = Th.accentInk.opacity(0.72)
+        return VStack(alignment: .leading, spacing: 0) {
+            if let recap, recap.plays == 0 {
+                Text(recap.label).style(Th.label, soft)
+                Text("Nothing played yet").style(Th.section, Th.accentInk).padding(.top, Th.s12)
+                Text("Songs you play \(period == .week ? "this week" : period == .month ? "this month" : "this year") count here.")
+                    .style(Th.secondary, soft).padding(.top, Th.s8)
+            } else if let recap {
+                Text(recap.label).style(Th.label, soft)
+                Text(recap.minutes.formatted()).style(Th.recapNum, Th.accentInk).lineLimit(1).minimumScaleFactor(0.5)
+                    .padding(.top, Th.s8)
+                Text(recap.minutes == 1 ? "minute listened" : "minutes listened").style(Th.section, Th.accentInk)
+                Text(recap.line(streak: period == .week ? stats.streakDays : 0)).style(Th.secondary, soft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Th.s14)
+            } else if let recapError {
+                Text("Your numbers didn't load").style(Th.section, Th.accentInk)
+                Text(recapError).style(Th.secondary, soft).padding(.top, Th.s8)
+                Button {
+                    self.recapError = nil
+                    Task { await loadRecap() }
+                } label: {
+                    Text("Retry").style(Th.button, Th.accentInk).frame(minHeight: Th.minTap)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, Th.s4)
+            } else {
+                Text("Counting your minutes\u{2026}").style(Th.section, soft)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Th.s20)
+        .background(Th.accent, in: RoundedRectangle(cornerRadius: Th.rBox))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("recap-card")
+    }
+
+    @ViewBuilder private func topArtists(_ artists: [TopArtist], label: String) -> some View {
         if artists.isEmpty {
-            ProfileUI.Empty(icon: .musicNotes, title: "No plays this month yet", line: "Artists you play most show here.")
+            ProfileUI.Empty(icon: .musicNotes, title: "No plays yet", line: "Artists you play most \(label.lowercased()) show here.")
                 .padding(.vertical, Th.s12)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -269,10 +342,15 @@ struct ProfilePage: View {
 
     private func load() async {
         #if DEBUG
-        if let feed = session.demoFeed { profile = ProfileDemo.profile(from: feed); return }
+        if let feed = session.demoFeed {
+            profile = ProfileDemo.profile(from: feed)
+            await loadRecap()
+            return
+        }
         #endif
         guard let client = session.client else { return }
         await backrooms?.refresh()
+        async let recapLoad: Void = loadRecap()
         do {
             profile = try await client.profile()
             error = nil
@@ -280,6 +358,27 @@ struct ProfilePage: View {
             session.signedOut()
         } catch {
             self.error = errorWords(error)
+        }
+        await recapLoad
+    }
+
+    /// The recap for `period`. An answer for a period no longer picked is dropped.
+    private func loadRecap() async {
+        let asked = period
+        #if DEBUG
+        if session.demoFeed != nil, let p = profile {
+            recap = ProfileDemo.recap(asked, from: p)
+            return
+        }
+        #endif
+        guard let client = session.client else { return }
+        do {
+            let answer = try await client.recap(asked)
+            if period == asked { recap = answer; recapError = nil }
+        } catch ClientError.unauthorized {
+            session.signedOut()
+        } catch {
+            if period == asked { recapError = errorWords(error) }
         }
     }
 

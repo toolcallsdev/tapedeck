@@ -171,12 +171,14 @@ struct SearchPage: View {
         if !found.artists.isEmpty { BrowseShelf(title: "Artists", items: found.artists) }
     }
 
-    /// The first `first` songs as rows. A tap plays that song with the rest of the songs after it.
+    /// The first `first` songs as rows. A tap plays that song by itself: search results aren't a playlist, so the
+    /// other results (often songs with the same name) don't follow it, and Autoplay adds songs like it instead, as
+    /// the web player does (`trackTable` with `alone`).
     private func songs(_ list: [Track], first: Int) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(list.prefix(first).enumerated()), id: \.offset) { i, t in
+            ForEach(Array(list.prefix(first).enumerated()), id: \.offset) { _, t in
                 BrowseSongRow(track: t, sub: t.artistLine, showsTime: true) {
-                    actions.play(list, at: i, session: session, player: player)
+                    actions.play([t], at: 0, session: session, player: player)
                 }
             }
         }

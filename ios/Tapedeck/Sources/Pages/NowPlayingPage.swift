@@ -1,3 +1,4 @@
+import AVKit
 import MediaPlayer
 import SwiftUI
 import TapeDeckKit
@@ -18,6 +19,8 @@ struct NowPlayingPage: View {
     @State private var seekDrag: Double?
     /// How far the top of the page is pulled down; past `closeAt` it closes.
     @State private var pull: CGFloat = 0
+    /// The artist or album page opened from the line under the title, shown over the player.
+    @State private var opened: OpenedPage?
     @Namespace private var art
 
     private static let closeAt: CGFloat = 120
@@ -65,7 +68,15 @@ struct NowPlayingPage: View {
         }
         .offset(y: pull)
         .task(id: now.track?.videoId) { model.show(now.track, session: session, player: player) }
+        .sheet(item: $opened) { opened in
+            NavigationStack { BrowsePage(page: opened.page) }
+                .environment(session).environment(player)
+        }
         .playlistActions()
+        .overlay {
+            // Above the seek rail: here there is no capsule, but the controls fill the bottom of the screen.
+            Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.npToastLift).allowsHitTesting(false)
+        }
         .accessibilityAction(.escape) { dismiss() }
     }
 
@@ -120,27 +131,21 @@ struct NowPlayingPage: View {
                 .matchedGeometryEffect(id: "cover", in: art)
             VStack(alignment: .leading, spacing: 2) {
                 Text(now.track?.title ?? "Nothing playing").style(Th.npHeaderTitle).lineLimit(1)
-                if let sub = now.track.map(Self.subLine), !sub.isEmpty {
-                    Text(sub).style(Th.secondary, Th.text2).lineLimit(1)
-                }
+                if let track = now.track { subLinks(track, style: Th.secondary) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
                 .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
     }
 
     private func meta(_ now: Now) -> some View {
-        let title = now.track?.title ?? "Nothing playing"
-        let sub = now.track.map { Self.subLine($0) } ?? ""
-        return HStack(alignment: .center, spacing: Th.s12) {
+        HStack(alignment: .center, spacing: Th.s12) {
             VStack(alignment: .leading, spacing: Th.s4) {
-                Text(title).style(Th.npTitle390).lineLimit(1)
-                if !sub.isEmpty { Text(sub).style(Th.npSub390, Th.text2).lineLimit(1) }
+                Text(now.track?.title ?? "Nothing playing").style(Th.npTitle390).lineLimit(1)
+                if let track = now.track { subLinks(track, style: Th.npSub390) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
                 .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
@@ -160,11 +165,49 @@ struct NowPlayingPage: View {
             Menu {
                 AddToPlaylistMenu(track: track)
                 downloadItem(track)
+                moreItems(track)
             } label: {
                 Glyph(icon: .more, size: Th.icon, color: Th.text).roundGlass()
             }
             .accessibilityLabel("More")
             .accessibilityIdentifier("now-playing-more")
+        }
+    }
+
+    /// The rest of the Mac's Now Playing menu: Start radio, the album and artist pages, and Copy link.
+    @ViewBuilder private func moreItems(_ track: Track) -> some View {
+        if let id = track.videoId, track.kind == .song {
+            Button("Start radio") { startRadio(from: id) }
+        }
+        if let album = track.albumId {
+            Button("Go to album") { opened = OpenedPage(page: .album(album)) }
+        }
+        if let artist = track.artistId {
+            Button("Go to artist") { opened = OpenedPage(page: .artist(artist)) }
+        }
+        if let link = track.songLink {
+            Button("Copy link") {
+                UIPasteboard.general.string = link
+                player.showNotice("Link copied", seconds: 2)
+            }
+        }
+    }
+
+    /// "Start radio": songs that follow from this one replace the queue, as the row menus' Start radio does.
+    private func startRadio(from videoId: String) {
+        Task {
+            do {
+                let list = try await Browse(session: session).radio(videoId)
+                guard let first = list.firstIndex(where: ShelfQueue.playable), let client = session.client else {
+                    player.showNotice("No radio for this song")
+                    return
+                }
+                player.play(list, at: first, client: client)
+            } catch ClientError.unauthorized {
+                session.signedOut()
+            } catch {
+                player.showNotice("Radio failed: \(Browse.message(error))")
+            }
         }
     }
 
@@ -185,9 +228,36 @@ struct NowPlayingPage: View {
         }
     }
 
-    /// The artists, then the album (the Mac's `sub_parts`).
-    private static func subLine(_ track: Track) -> String {
-        [track.artistLine, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    /// The artists, then the album (the Mac's `sub_parts`). The artists open the first artist's page (the only
+    /// artist id a song carries) and the album its album page; a part without an id is plain text.
+    @ViewBuilder private func subLinks(_ track: Track, style: Th.TypeStyle) -> some View {
+        let album = track.album ?? ""
+        if !track.artistLine.isEmpty || !album.isEmpty {
+            HStack(spacing: 0) {
+                if !track.artistLine.isEmpty {
+                    subPart(track.artistLine, style: style, page: track.artistId.map(Track.Page.artist),
+                            hint: "Opens the artist", id: "now-playing-artist")
+                        .layoutPriority(1)
+                }
+                if !album.isEmpty {
+                    subPart((track.artistLine.isEmpty ? "" : " · ") + album, style: style,
+                            page: track.albumId.map(Track.Page.album), hint: "Opens the album", id: "now-playing-album")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func subPart(_ text: String, style: Th.TypeStyle, page: Track.Page?, hint: String,
+                                      id: String) -> some View {
+        let label = Text(text).style(style, Th.text2).lineLimit(1)
+        if let page {
+            Button { opened = OpenedPage(page: page) } label: { label }
+                .buttonStyle(.plain)
+                .accessibilityHint(hint)
+                .accessibilityIdentifier(id)
+        } else {
+            label
+        }
     }
 
     // MARK: Middle: lyrics or the queue
@@ -204,9 +274,15 @@ struct NowPlayingPage: View {
         switch lyricsLoad(now) {
         case .ready(.some(let lyrics)) where lyrics.synced:
             LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
-                       count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest,
-                       blur: Th.npLyricBlur, gap: Th.npLyricBigGap)
-                .padding(.top, Th.s8)
+                       style: Th.npLyricBig, rest: Th.npLyricRest, blur: Th.npLyricBlur, gap: Th.npLyricBigGap) {
+                player.seek(to: $0)
+            }
+            // The sheet takes the height it is offered (min 0 and max ∞), so the header and the controls stay where
+            // they are; it fades out under the header and over the controls, as Up next does.
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity)
+            .clipped()
+            .edgeFades()
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
         case .ready(.none), .failed:
@@ -330,10 +406,12 @@ struct NowPlayingPage: View {
             .accessibilityLabel(now.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("now-playing-play")
             Spacer(minLength: 0)
+            // Under Repeat All the last song's Next goes back to the first.
+            let canNext = !now.upcoming.isEmpty || (player.editableQueue?.repeatMode == .all && now.track != nil)
             Button { player.next() } label: { Glyph(icon: .skipForward, size: Th.npSkip, fill: true) }
                 .buttonStyle(IconButton(box: Th.touchTransport))
-                .disabled(now.upcoming.isEmpty)
-                .opacity(now.upcoming.isEmpty ? Th.disabled : 1)
+                .disabled(!canNext)
+                .opacity(canNext ? 1 : Th.disabled)
                 .accessibilityLabel("Next")
                 .accessibilityIdentifier("now-playing-next")
             Spacer(minLength: 0)
@@ -350,7 +428,7 @@ struct NowPlayingPage: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// Lyrics, the sleep timer and Up next. The open one sits on glass.
+    /// Lyrics, the sleep timer, Repeat, the speaker picker and Up next. The open one sits on glass.
     private func bottomRow(_ now: Now) -> some View {
         HStack(spacing: 0) {
             bottomButton(.quotes, "Lyrics", on: model.tab == .lyrics, id: "now-playing-tab-lyrics") {
@@ -358,6 +436,13 @@ struct NowPlayingPage: View {
             }
             Spacer(minLength: 0)
             sleepMenu(now)
+            Spacer(minLength: 0)
+            repeatButton
+            Spacer(minLength: 0)
+            SpeakerPicker()
+                .frame(width: Th.minTap, height: Th.minTap)
+                .accessibilityLabel("Speaker")
+                .accessibilityIdentifier("now-playing-speaker")
             Spacer(minLength: 0)
             bottomButton(.queue, "Up next", on: model.tab == .upNext, id: "now-playing-tab-up-next") {
                 model.tab = model.tab == .upNext ? .cover : .upNext
@@ -377,6 +462,23 @@ struct NowPlayingPage: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(on ? .isSelected : [])
         .accessibilityIdentifier(id)
+    }
+
+    /// Repeat (the Mac's `CycleRepeat`): a tap goes Off, All (the queue loops), One (the song loops). Accent while on,
+    /// as the sleep timer's moon; One shows the repeat-once glyph.
+    @ViewBuilder private var repeatButton: some View {
+        let mode = player.editableQueue?.repeatMode ?? .off
+        Button { player.editableQueue?.cycleRepeat() } label: {
+            Glyph(icon: mode == .one ? .repeatOnce : .repeatAll, size: Th.npBarIcon, fill: true,
+                  color: mode == .off ? Th.npBarInk : Th.accent)
+                .frame(width: Th.minTap, height: Th.minTap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(player.editableQueue == nil)
+        .accessibilityLabel("Repeat")
+        .accessibilityValue(mode == .off ? "Off" : mode == .all ? "All" : "One")
+        .accessibilityIdentifier("now-playing-repeat")
     }
 
     /// The Mac's sleep timer rows: four lengths and "the end of this song", or the running timer and its off switch.
@@ -463,6 +565,20 @@ private struct OnGlass: ViewModifier {
     }
 }
 
+/// The Mac's speaker picker (`PickSpeaker`): iOS's AirPlay button, which lists the phone, Bluetooth and AirPlay
+/// speakers. Drawn in the bar's ink; the accent while audio plays somewhere other than the phone.
+private struct SpeakerPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = UIColor(Th.npBarInk)
+        view.activeTintColor = UIColor(Th.accent)
+        view.prioritizesVideoDevices = false
+        return view
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
 /// iOS's volume slider (`MPVolumeView`), in white. It draws nothing in the Simulator, which has no audio route.
 private struct SystemVolume: UIViewRepresentable {
     func makeUIView(context: Context) -> MPVolumeView {
@@ -506,44 +622,90 @@ extension NowPlayingPage {
 }
 #endif
 
-/// The current lyric line and the next two (`lyric_lines_390`). The current line is `text`, the next one
-/// `lyric-near`, the one after `lyric-far`.
+/// An artist or album page opened from Now Playing.
+private struct OpenedPage: Identifiable {
+    let page: Track.Page
+    var id: Track.Page { page }
+}
+
+/// Synced lyrics as one sheet, Apple Music's way: every line, the sung one lit and kept near the top as the song
+/// moves. A tap on a line plays the song from it (the Mac's lyric buttons, the web's `onclick`). Scrolling by hand
+/// shows the rest; the sheet follows the song again a few seconds after the finger stops.
 private struct LyricLines: View {
     let lyrics: Lyrics
     /// The player's clock. It moves twice a second, so the position between two ticks is carried on from the last one.
     let time: Double
     let isPlaying: Bool
-    var count = Th.npLyricLines390
     var style = Th.lyric390
     var rest = Th.lyricFar
     var blur: CGFloat = 0
     var gap = Th.npLyricGap390
+    /// Jump the song to a line's time.
+    let seek: (Double) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tickedAt = Date()
+    /// When the listener last scrolled the sheet by hand.
+    @State private var scrolledAt: Date?
 
     /// The highlight moves this early, as on the Mac.
     private static let lead = 0.15
     /// The longest the position is carried on without a tick.
     private static let carry = 0.6
+    /// Where the sung line sits: a little below the top, so the line before it still shows.
+    private static let anchor = UnitPoint(x: 0, y: 0.12)
+    /// After a hand scroll, the sheet waits this long before it follows the song again.
+    private static let handHold: TimeInterval = 4
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.1, paused: !isPlaying)) { context in
-            let since = min(max(context.date.timeIntervalSince(tickedAt), 0), Self.carry)
-            let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
-            let first = current ?? 0
-            let last = min(first + count, lyrics.lines.count)
-            VStack(alignment: .leading, spacing: gap) {
-                ForEach(first..<last, id: \.self) { index in
-                    Text(Self.words(lyrics.lines[index])).style(style, index == first ? Th.text : rest)
-                        .blur(radius: index == first ? 0 : blur)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .transition(.opacity)
+        ScrollViewReader { proxy in
+            ScrollView {
+                TimelineView(.animation(minimumInterval: 0.1, paused: !isPlaying)) { context in
+                    let since = min(max(context.date.timeIntervalSince(tickedAt), 0), Self.carry)
+                    let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
+                    VStack(alignment: .leading, spacing: gap) {
+                        ForEach(lyrics.lines.indices, id: \.self) { index in
+                            line(index, lit: index == current)
+                        }
+                    }
+                    .padding(.vertical, Th.s24)
+                    .onAppear { proxy.scrollTo(current ?? 0, anchor: Self.anchor) }
+                    .onChange(of: current) { _, new in follow(new, proxy) }
                 }
             }
-            .animation(reduceMotion ? nil : .timingCurve(0.25, 1, 0.5, 1, duration: Th.motionLyric), value: current)
+            .scrollIndicators(.hidden)
+            .simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in scrolledAt = Date() })
         }
         .onChange(of: time) { tickedAt = Date() }
+    }
+
+    private func line(_ index: Int, lit: Bool) -> some View {
+        let line = lyrics.lines[index]
+        return Button {
+            guard let t = line.t else { return }
+            scrolledAt = nil   // the song moves to this line, and the sheet follows it
+            seek(t)
+        } label: {
+            // Its full height: a line too long for one row wraps rather than ending in "…".
+            Text(Self.words(line)).style(style, lit ? Th.text : rest)
+                .fixedSize(horizontal: false, vertical: true)
+                .blur(radius: lit ? 0 : blur)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(line.t == nil)
+        .accessibilityHint("Plays from this line")
+        .id(index)
+    }
+
+    /// Keep the sung line in view, unless the listener scrolled away a moment ago.
+    private func follow(_ index: Int?, _ proxy: ScrollViewProxy) {
+        guard let index else { return }
+        if let scrolledAt, Date().timeIntervalSince(scrolledAt) < Self.handHold { return }
+        withAnimation(reduceMotion ? nil : .timingCurve(0.25, 1, 0.5, 1, duration: Th.motionLyric)) {
+            proxy.scrollTo(index, anchor: Self.anchor)
+        }
     }
 
     /// A line with no words is an instrumental break.

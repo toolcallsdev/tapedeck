@@ -23,9 +23,8 @@ extension Th {
     static let npCoverTop390: CGFloat = 6, npMetaTop390: CGFloat = 24, npSeekTop390: CGFloat = 18
     static let npPanelTop390: CGFloat = 22, npPanelOut390: CGFloat = 12
     static let npPanelPadTop390: CGFloat = 16, npPanelPadX390: CGFloat = 20
-    /// Side inset, lyric lines shown in the bottom panel, their gap.
+    /// Side inset, and the gap between lyric lines.
     static let npInset390: CGFloat = 24
-    static let npLyricLines390 = 3
     static let npLyricGap390: CGFloat = 10
 
     /// The 342 px cover's shadow (`SHADOW_NP_COVER_390`): offset down, CSS blur, black at this opacity.
@@ -51,7 +50,9 @@ extension Th {
     static let npRound: CGFloat = 34
     /// Lyrics while they fill the page.
     static let npLyricBig = TypeStyle(size: 30, line: 36, cut: .semibold)
-    static let npLyricBigLines = 6
+    /// How far a toast goes up in Now Playing so it sits above the seek rail: the rail, times, transport, volume and
+    /// bottom row, less the capsule clearance `libraryToast` already leaves (measured on the iPhone 18 Pro).
+    static let npToastLift: CGFloat = 160
     /// How small the cover gets while paused, as Apple Music does.
     static let npPausedScale: CGFloat = 0.86
     /// The bottom row's icons, and the round glass behind the open one.

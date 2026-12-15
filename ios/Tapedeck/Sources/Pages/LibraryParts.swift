@@ -201,6 +201,7 @@ struct LibraryRowMenu<Items: View>: View {
     var body: some View {
         if let link = track.songLink {
             Menu {
+                QueueMenuItems(track: track)
                 items
                 Button("Copy link") {
                     UIPasteboard.general.string = link
@@ -357,6 +358,13 @@ private struct LibraryToast: ViewModifier {
             .onChange(of: text) { _, new in
                 if let new { AccessibilityNotification.Announcement(new).post() }
             }
+    }
+}
+
+extension Player {
+    /// The player's notice as a toast binding (`libraryToast`): set by the player, cleared by the toast.
+    var noticeBinding: Binding<String?> {
+        Binding(get: { self.notice }, set: { if $0 == nil { self.clearNotice() } })
     }
 }
 

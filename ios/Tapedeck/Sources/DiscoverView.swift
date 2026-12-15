@@ -5,32 +5,39 @@ import TapeDeckKit
 /// now (`Shelf.drawsRows`) is rows with "Play all"; every other shelf is 148 pt covers that scroll sideways.
 struct DiscoverView: View {
     @Environment(Session.self) private var session
+    @State private var actions = BrowseActions()
     @State private var feed: Feed?
     @State private var error: String?
     /// What the title's line draws beyond the Mac's 31 pt, on each side; it grows with the text.
     @ScaledMetric(relativeTo: .body) private var titleTrim = Th.lineTrim(Th.pageTitle390)
 
     var body: some View {
-        GeometryReader { geo in
-            ScrollView {
-                if let feed {
-                    page(feed)
-                } else if let error {
-                    Failure(message: error) {
-                        self.error = nil
-                        Task { await load(refresh: false) }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        title
-                        DiscoverSkeleton()
+        NavigationStack {
+            GeometryReader { geo in
+                ScrollView {
+                    if let feed {
+                        page(feed)
+                    } else if let error {
+                        Failure(message: error) {
+                            self.error = nil
+                            Task { await load(refresh: false) }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            title
+                            DiscoverSkeleton()
+                        }
                     }
                 }
+                .refreshable { await load(refresh: true) }
             }
-            .refreshable { await load(refresh: true) }
+            .background(BrowseBackground())
+            .toolbar(.hidden, for: .navigationBar)
+            .browseHost(actions)
         }
+        .tint(Th.text)
         .task { await load(refresh: false) }
     }
 
@@ -63,8 +70,12 @@ struct DiscoverView: View {
         if let demo = session.demoFeed { feed = demo; return }
         guard let client = session.client else { return }
         do {
-            feed = try await client.feed(refresh: refresh)
+            let loaded = try await client.feed(refresh: refresh)
+            feed = loaded
             error = nil
+            let urls = loaded.shelves.prefix(4).flatMap(\.items).prefix(24)
+                .compactMap { $0.cover.flatMap { client.coverURL($0, px: 300) } }
+            CoverLoader.shared.prefetch(urls)
         } catch ClientError.unauthorized {
             session.signedOut()
         } catch {
@@ -113,6 +124,7 @@ struct ShelfTitle: View {
 struct CoverShelf: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
+    @Environment(BrowseActions.self) private var actions
     let shelf: Shelf
 
     var body: some View {
@@ -121,15 +133,27 @@ struct CoverShelf: View {
                 .padding(.horizontal, Th.pageInset390)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Th.shelfGap390) {
-                    ForEach(Array(shelf.items.enumerated()), id: \.offset) { i, t in CoverTile(track: t).playsOnTap(ShelfQueue.playable(t)) { playShelf(shelf, from: i, session: session, player: player) }.downloadMenu(t) }
+                    ForEach(Array(shelf.items.enumerated()), id: \.offset) { i, t in
+                        tile(t, at: i).downloadMenu(t)
+                    }
                 }
-                .scrollTargetLayout()
             }
             .contentMargins(.horizontal, Th.pageInset390, for: .scrollContent)
-            .scrollTargetBehavior(.viewAligned)
             .padding(.top, Th.s12)
         }
         .padding(.bottom, Th.shelfGapY390)
+    }
+
+    @ViewBuilder private func tile(_ t: Track, at i: Int) -> some View {
+        if ShelfQueue.playable(t) {
+            Button { playShelf(shelf, from: i, session: session, player: player) } label: { CoverTile(track: t) }
+                .buttonStyle(PressFade())
+        } else if let page = t.page {
+            Button { actions.open(page) } label: { CoverTile(track: t) }
+                .buttonStyle(PressFade())
+        } else {
+            CoverTile(track: t)
+        }
     }
 }
 
@@ -244,6 +268,63 @@ struct SongSheet: View {
     }
 }
 
+/// In-memory + disk cached cover image loader with higher per-host concurrency and request deduplication.
+/// Replaces bare `AsyncImage` so covers don't re-fetch or stall on scroll/selection changes.
+@MainActor
+final class CoverLoader {
+    static let shared = CoverLoader()
+
+    private let memory: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 400
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 128 * 1024 * 1024)
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.timeoutIntervalForRequest = 15
+        return URLSession(configuration: cfg)
+    }()
+
+    private var inflight: [URL: Task<UIImage?, Never>] = [:]
+
+    func cached(_ url: URL) -> UIImage? {
+        memory.object(forKey: url as NSURL)
+    }
+
+    func load(_ url: URL) async -> UIImage? {
+        if let img = memory.object(forKey: url as NSURL) { return img }
+        if let existing = inflight[url] { return await existing.value }
+        let task = Task<UIImage?, Never> {
+            let sess = self.session
+            return await Task.detached(priority: .userInitiated) {
+                guard let (data, resp) = try? await sess.data(from: url),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let img = UIImage(data: data) else { return nil }
+                return img
+            }.value
+        }
+        inflight[url] = task
+        let img = await task.value
+        inflight.removeValue(forKey: url)
+        if let img {
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            memory.setObject(img, forKey: url as NSURL, cost: cost)
+        }
+        return img
+    }
+
+    func prefetch(_ urls: [URL]) {
+        for url in urls where memory.object(forKey: url as NSURL) == nil && inflight[url] == nil {
+            Task { _ = await self.load(url) }
+        }
+    }
+}
+
 /// A cover: the image, the loading shimmer, or the missing-cover box with a note.
 struct Cover: View {
     @Environment(Session.self) private var session
@@ -251,26 +332,31 @@ struct Cover: View {
     let px: Int
     let size: CGFloat
     var radius: CGFloat = Th.rShelfCover
+    @State private var loaded: (url: URL, image: UIImage?)?
 
     var body: some View {
         let src = url.flatMap { u in session.demoFeed != nil ? URL(string: u) : session.client?.coverURL(u, px: px) }
         let shape = RoundedRectangle(cornerRadius: radius)
+        let cached = src.flatMap { CoverLoader.shared.cached($0) }
+        let image = cached ?? (loaded?.url == src ? loaded?.image : nil)
+        let failed = src != nil && cached == nil && loaded?.url == src && loaded?.image == nil
         Group {
-            if let src {
-                AsyncImage(url: src) { phase in
-                    switch phase {
-                    case .success(let img): img.resizable().scaledToFill()
-                    case .failure: missing
-                    default: LinearGradient(colors: Th.skeleton, startPoint: .leading, endPoint: .trailing)
-                    }
-                }
-            } else {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else if src == nil || failed {
                 missing
+            } else {
+                LinearGradient(colors: Th.skeleton, startPoint: .leading, endPoint: .trailing)
             }
         }
         .frame(width: size, height: size)
         .clipShape(shape)
         .accessibilityHidden(true)
+        .task(id: src) {
+            guard let src, CoverLoader.shared.cached(src) == nil else { return }
+            let img = await CoverLoader.shared.load(src)
+            loaded = (src, img)
+        }
     }
 
     private var missing: some View {
@@ -293,7 +379,7 @@ struct CoverTile: View {
         // The second line keeps its place when a song has no artists, so every card in a row has one height.
         let sub = round ? "Artist" : track.artistLine
         VStack(alignment: .leading, spacing: 0) {
-            Cover(url: track.cover, px: 320, size: Th.coverShelf390, radius: round ? Th.coverShelf390 / 2 : Th.rShelfCover)
+            Cover(url: track.cover, px: 300, size: Th.coverShelf390, radius: round ? Th.coverShelf390 / 2 : Th.rShelfCover)
             Text(track.title).style(Th.title, player.isCurrent(track) ? Th.accent : Th.text).lineLimit(1).padding(.top, Th.captionGap)
             Text(sub.isEmpty ? " " : sub).style(Th.secondary, Th.text2).lineLimit(1).padding(.top, Th.captionLineGap)
         }
@@ -454,10 +540,10 @@ struct Banner: View {
 }
 
 extension View {
-    /// A tap plays the song; other items (albums, artists) stay as they are until their screens exist.
+    /// A real Button (not `.onTapGesture`) so taps inside scroll views never lose the gesture race on iPadOS/iOS.
     @ViewBuilder func playsOnTap(_ enabled: Bool, _ action: @escaping () -> Void) -> some View {
         if enabled {
-            contentShape(Rectangle()).onTapGesture(perform: action).accessibilityAddTraits(.isButton)
+            Button(action: action) { contentShape(Rectangle()) }.buttonStyle(PressFade())
         } else {
             self
         }

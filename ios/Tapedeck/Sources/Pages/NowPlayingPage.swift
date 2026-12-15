@@ -274,15 +274,15 @@ struct NowPlayingPage: View {
         switch lyricsLoad(now) {
         case .ready(.some(let lyrics)) where lyrics.synced:
             LyricLines(lyrics: lyrics, time: seekDrag ?? now.time, isPlaying: now.isPlaying && seekDrag == nil,
-                       count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest,
-                       blur: Th.npLyricBlur, gap: Th.npLyricBigGap)
-                .padding(.top, Th.s8)
-                // Long lines wrap, so the later lines may not all fit: they run off the bottom, cut there. The
-                // frame takes the height it is offered (min 0 and max ∞), never the lines' taller height, so the
-                // header and the controls stay where they are.
-                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-                .frame(maxWidth: .infinity)
-                .clipped()
+                       style: Th.npLyricBig, rest: Th.npLyricRest, blur: Th.npLyricBlur, gap: Th.npLyricBigGap) {
+                player.seek(to: $0)
+            }
+            // The sheet takes the height it is offered (min 0 and max ∞), so the header and the controls stay where
+            // they are; it fades out under the header and over the controls, as Up next does.
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity)
+            .clipped()
+            .edgeFades()
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
         case .ready(.none), .failed:
@@ -628,46 +628,84 @@ private struct OpenedPage: Identifiable {
     var id: Track.Page { page }
 }
 
-/// The current lyric line and the next two (`lyric_lines_390`). The current line is `text`, the next one
-/// `lyric-near`, the one after `lyric-far`.
+/// Synced lyrics as one sheet, Apple Music's way: every line, the sung one lit and kept near the top as the song
+/// moves. A tap on a line plays the song from it (the Mac's lyric buttons, the web's `onclick`). Scrolling by hand
+/// shows the rest; the sheet follows the song again a few seconds after the finger stops.
 private struct LyricLines: View {
     let lyrics: Lyrics
     /// The player's clock. It moves twice a second, so the position between two ticks is carried on from the last one.
     let time: Double
     let isPlaying: Bool
-    var count = Th.npLyricLines390
     var style = Th.lyric390
     var rest = Th.lyricFar
     var blur: CGFloat = 0
     var gap = Th.npLyricGap390
+    /// Jump the song to a line's time.
+    let seek: (Double) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tickedAt = Date()
+    /// When the listener last scrolled the sheet by hand.
+    @State private var scrolledAt: Date?
 
     /// The highlight moves this early, as on the Mac.
     private static let lead = 0.15
     /// The longest the position is carried on without a tick.
     private static let carry = 0.6
+    /// Where the sung line sits: a little below the top, so the line before it still shows.
+    private static let anchor = UnitPoint(x: 0, y: 0.12)
+    /// After a hand scroll, the sheet waits this long before it follows the song again.
+    private static let handHold: TimeInterval = 4
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.1, paused: !isPlaying)) { context in
-            let since = min(max(context.date.timeIntervalSince(tickedAt), 0), Self.carry)
-            let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
-            let first = current ?? 0
-            let last = min(first + count, lyrics.lines.count)
-            VStack(alignment: .leading, spacing: gap) {
-                ForEach(first..<last, id: \.self) { index in
-                    // Its full height: a line too long for one row wraps rather than ending in "…".
-                    Text(Self.words(lyrics.lines[index])).style(style, index == first ? Th.text : rest)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .blur(radius: index == first ? 0 : blur)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .transition(.opacity)
+        ScrollViewReader { proxy in
+            ScrollView {
+                TimelineView(.animation(minimumInterval: 0.1, paused: !isPlaying)) { context in
+                    let since = min(max(context.date.timeIntervalSince(tickedAt), 0), Self.carry)
+                    let current = lyrics.line(at: time + (isPlaying ? since : 0) + Self.lead)
+                    VStack(alignment: .leading, spacing: gap) {
+                        ForEach(lyrics.lines.indices, id: \.self) { index in
+                            line(index, lit: index == current)
+                        }
+                    }
+                    .padding(.vertical, Th.s24)
+                    .onAppear { proxy.scrollTo(current ?? 0, anchor: Self.anchor) }
+                    .onChange(of: current) { _, new in follow(new, proxy) }
                 }
             }
-            .animation(reduceMotion ? nil : .timingCurve(0.25, 1, 0.5, 1, duration: Th.motionLyric), value: current)
+            .scrollIndicators(.hidden)
+            .simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in scrolledAt = Date() })
         }
         .onChange(of: time) { tickedAt = Date() }
+    }
+
+    private func line(_ index: Int, lit: Bool) -> some View {
+        let line = lyrics.lines[index]
+        return Button {
+            guard let t = line.t else { return }
+            scrolledAt = nil   // the song moves to this line, and the sheet follows it
+            seek(t)
+        } label: {
+            // Its full height: a line too long for one row wraps rather than ending in "…".
+            Text(Self.words(line)).style(style, lit ? Th.text : rest)
+                .fixedSize(horizontal: false, vertical: true)
+                .blur(radius: lit ? 0 : blur)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(line.t == nil)
+        .accessibilityHint("Plays from this line")
+        .id(index)
+    }
+
+    /// Keep the sung line in view, unless the listener scrolled away a moment ago.
+    private func follow(_ index: Int?, _ proxy: ScrollViewProxy) {
+        guard let index else { return }
+        if let scrolledAt, Date().timeIntervalSince(scrolledAt) < Self.handHold { return }
+        withAnimation(reduceMotion ? nil : .timingCurve(0.25, 1, 0.5, 1, duration: Th.motionLyric)) {
+            proxy.scrollTo(index, anchor: Self.anchor)
+        }
     }
 
     /// A line with no words is an instrumental break.

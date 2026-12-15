@@ -342,7 +342,11 @@ struct ProfilePage: View {
 
     private func load() async {
         #if DEBUG
-        if let feed = session.demoFeed { profile = ProfileDemo.profile(from: feed); return }
+        if let feed = session.demoFeed {
+            profile = ProfileDemo.profile(from: feed)
+            await loadRecap()
+            return
+        }
         #endif
         guard let client = session.client else { return }
         await backrooms?.refresh()

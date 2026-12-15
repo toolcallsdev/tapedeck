@@ -51,6 +51,9 @@ extension Th {
     static let npRound: CGFloat = 34
     /// Lyrics while they fill the page.
     static let npLyricBig = TypeStyle(size: 30, line: 36, cut: .semibold)
+    /// How far a toast goes up in Now Playing so it sits above the seek rail: the rail, times, transport, volume and
+    /// bottom row, less the capsule clearance `libraryToast` already leaves (measured on the iPhone 18 Pro).
+    static let npToastLift: CGFloat = 160
     static let npLyricBigLines = 6
     /// How small the cover gets while paused, as Apple Music does.
     static let npPausedScale: CGFloat = 0.86

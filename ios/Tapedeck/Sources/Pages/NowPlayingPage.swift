@@ -73,7 +73,10 @@ struct NowPlayingPage: View {
                 .environment(session).environment(player)
         }
         .playlistActions()
-        .libraryToast(player.noticeBinding)
+        .overlay {
+            // Above the seek rail: here there is no capsule, but the controls fill the bottom of the screen.
+            Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.npToastLift).allowsHitTesting(false)
+        }
         .accessibilityAction(.escape) { dismiss() }
     }
 

@@ -72,8 +72,10 @@ struct AppShell: View {
         .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
             if asking { router.nowPlayingOpen = false }
         }
-        // The player's notices ("Playing next: …", a song that failed and was skipped) over every page.
-        .libraryToast(player.noticeBinding)
+        // The player's notices ("Playing next: …", a song that failed and was skipped) over every page, above the dock.
+        .overlay {
+            Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.rootToastLift).allowsHitTesting(false)
+        }
         .fullScreenCover(isPresented: $router.nowPlayingOpen) {
             NowPlayingPage().environment(session).environment(player)
         }

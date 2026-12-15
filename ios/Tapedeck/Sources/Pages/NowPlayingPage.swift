@@ -18,6 +18,8 @@ struct NowPlayingPage: View {
     @State private var seekDrag: Double?
     /// How far the top of the page is pulled down; past `closeAt` it closes.
     @State private var pull: CGFloat = 0
+    /// The artist or album page opened from the line under the title, shown over the player.
+    @State private var opened: OpenedPage?
     @Namespace private var art
 
     private static let closeAt: CGFloat = 120
@@ -65,6 +67,10 @@ struct NowPlayingPage: View {
         }
         .offset(y: pull)
         .task(id: now.track?.videoId) { model.show(now.track, session: session, player: player) }
+        .sheet(item: $opened) { opened in
+            NavigationStack { BrowsePage(page: opened.page) }
+                .environment(session).environment(player)
+        }
         .playlistActions()
         .accessibilityAction(.escape) { dismiss() }
     }
@@ -120,27 +126,21 @@ struct NowPlayingPage: View {
                 .matchedGeometryEffect(id: "cover", in: art)
             VStack(alignment: .leading, spacing: 2) {
                 Text(now.track?.title ?? "Nothing playing").style(Th.npHeaderTitle).lineLimit(1)
-                if let sub = now.track.map(Self.subLine), !sub.isEmpty {
-                    Text(sub).style(Th.secondary, Th.text2).lineLimit(1)
-                }
+                if let track = now.track { subLinks(track, style: Th.secondary) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
                 .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
     }
 
     private func meta(_ now: Now) -> some View {
-        let title = now.track?.title ?? "Nothing playing"
-        let sub = now.track.map { Self.subLine($0) } ?? ""
-        return HStack(alignment: .center, spacing: Th.s12) {
+        HStack(alignment: .center, spacing: Th.s12) {
             VStack(alignment: .leading, spacing: Th.s4) {
-                Text(title).style(Th.npTitle390).lineLimit(1)
-                if !sub.isEmpty { Text(sub).style(Th.npSub390, Th.text2).lineLimit(1) }
+                Text(now.track?.title ?? "Nothing playing").style(Th.npTitle390).lineLimit(1)
+                if let track = now.track { subLinks(track, style: Th.npSub390) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
             HStack(spacing: 0) { trackButtons(now) }
                 .padding(.trailing, -(Th.minTap - Th.npRound) / 2)
         }
@@ -185,9 +185,36 @@ struct NowPlayingPage: View {
         }
     }
 
-    /// The artists, then the album (the Mac's `sub_parts`).
-    private static func subLine(_ track: Track) -> String {
-        [track.artistLine, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    /// The artists, then the album (the Mac's `sub_parts`). The artists open the first artist's page (the only
+    /// artist id a song carries) and the album its album page; a part without an id is plain text.
+    @ViewBuilder private func subLinks(_ track: Track, style: Th.TypeStyle) -> some View {
+        let album = track.album ?? ""
+        if !track.artistLine.isEmpty || !album.isEmpty {
+            HStack(spacing: 0) {
+                if !track.artistLine.isEmpty {
+                    subPart(track.artistLine, style: style, page: track.artistId.map(Track.Page.artist),
+                            hint: "Opens the artist", id: "now-playing-artist")
+                        .layoutPriority(1)
+                }
+                if !album.isEmpty {
+                    subPart((track.artistLine.isEmpty ? "" : " · ") + album, style: style,
+                            page: track.albumId.map(Track.Page.album), hint: "Opens the album", id: "now-playing-album")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func subPart(_ text: String, style: Th.TypeStyle, page: Track.Page?, hint: String,
+                                      id: String) -> some View {
+        let label = Text(text).style(style, Th.text2).lineLimit(1)
+        if let page {
+            Button { opened = OpenedPage(page: page) } label: { label }
+                .buttonStyle(.plain)
+                .accessibilityHint(hint)
+                .accessibilityIdentifier(id)
+        } else {
+            label
+        }
     }
 
     // MARK: Middle: lyrics or the queue
@@ -207,6 +234,9 @@ struct NowPlayingPage: View {
                        count: Th.npLyricBigLines, style: Th.npLyricBig, rest: Th.npLyricRest,
                        blur: Th.npLyricBlur, gap: Th.npLyricBigGap)
                 .padding(.top, Th.s8)
+                // Long lines wrap, so the later lines may not all fit: they run off the bottom, cut there.
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .clipped()
         case .ready(.some(let lyrics)):
             plainLyrics(lyrics)
         case .ready(.none), .failed:
@@ -330,10 +360,12 @@ struct NowPlayingPage: View {
             .accessibilityLabel(now.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("now-playing-play")
             Spacer(minLength: 0)
+            // Under Repeat All the last song's Next goes back to the first.
+            let canNext = !now.upcoming.isEmpty || (player.editableQueue?.repeatMode == .all && now.track != nil)
             Button { player.next() } label: { Glyph(icon: .skipForward, size: Th.npSkip, fill: true) }
                 .buttonStyle(IconButton(box: Th.touchTransport))
-                .disabled(now.upcoming.isEmpty)
-                .opacity(now.upcoming.isEmpty ? Th.disabled : 1)
+                .disabled(!canNext)
+                .opacity(canNext ? 1 : Th.disabled)
                 .accessibilityLabel("Next")
                 .accessibilityIdentifier("now-playing-next")
             Spacer(minLength: 0)
@@ -350,7 +382,7 @@ struct NowPlayingPage: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// Lyrics, the sleep timer and Up next. The open one sits on glass.
+    /// Lyrics, the sleep timer, Repeat and Up next. The open one sits on glass.
     private func bottomRow(_ now: Now) -> some View {
         HStack(spacing: 0) {
             bottomButton(.quotes, "Lyrics", on: model.tab == .lyrics, id: "now-playing-tab-lyrics") {
@@ -358,6 +390,8 @@ struct NowPlayingPage: View {
             }
             Spacer(minLength: 0)
             sleepMenu(now)
+            Spacer(minLength: 0)
+            repeatButton
             Spacer(minLength: 0)
             bottomButton(.queue, "Up next", on: model.tab == .upNext, id: "now-playing-tab-up-next") {
                 model.tab = model.tab == .upNext ? .cover : .upNext
@@ -377,6 +411,23 @@ struct NowPlayingPage: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(on ? .isSelected : [])
         .accessibilityIdentifier(id)
+    }
+
+    /// Repeat (the Mac's `CycleRepeat`): a tap goes Off, All (the queue loops), One (the song loops). Accent while on,
+    /// as the sleep timer's moon; One shows the repeat-once glyph.
+    @ViewBuilder private var repeatButton: some View {
+        let mode = player.editableQueue?.repeatMode ?? .off
+        Button { player.editableQueue?.cycleRepeat() } label: {
+            Glyph(icon: mode == .one ? .repeatOnce : .repeatAll, size: Th.npBarIcon, fill: true,
+                  color: mode == .off ? Th.npBarInk : Th.accent)
+                .frame(width: Th.minTap, height: Th.minTap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(player.editableQueue == nil)
+        .accessibilityLabel("Repeat")
+        .accessibilityValue(mode == .off ? "Off" : mode == .all ? "All" : "One")
+        .accessibilityIdentifier("now-playing-repeat")
     }
 
     /// The Mac's sleep timer rows: four lengths and "the end of this song", or the running timer and its off switch.
@@ -506,6 +557,12 @@ extension NowPlayingPage {
 }
 #endif
 
+/// An artist or album page opened from Now Playing.
+private struct OpenedPage: Identifiable {
+    let page: Track.Page
+    var id: Track.Page { page }
+}
+
 /// The current lyric line and the next two (`lyric_lines_390`). The current line is `text`, the next one
 /// `lyric-near`, the one after `lyric-far`.
 private struct LyricLines: View {
@@ -535,7 +592,9 @@ private struct LyricLines: View {
             let last = min(first + count, lyrics.lines.count)
             VStack(alignment: .leading, spacing: gap) {
                 ForEach(first..<last, id: \.self) { index in
+                    // Its full height: a line too long for one row wraps rather than ending in "…".
                     Text(Self.words(lyrics.lines[index])).style(style, index == first ? Th.text : rest)
+                        .fixedSize(horizontal: false, vertical: true)
                         .blur(radius: index == first ? 0 : blur)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .transition(.opacity)

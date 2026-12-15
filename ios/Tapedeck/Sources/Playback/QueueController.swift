@@ -14,7 +14,16 @@ final class QueueController: PlayQueue {
     var onMoved: ((_ play: Bool) -> Void)?
     var onUpcoming: (() -> Void)?
 
-    init(outbox: Outbox = .app) { self.outbox = outbox }
+    /// Where the Repeat mode is kept between launches, as the Mac keeps it in its settings file.
+    static let repeatKey = "tapedeck.repeat"
+
+    init(outbox: Outbox = .app, defaults: UserDefaults = .standard) {
+        self.outbox = outbox
+        self.defaults = defaults
+        state.setRepeat(RepeatMode(rawValue: defaults.string(forKey: Self.repeatKey) ?? "") ?? .off)
+    }
+
+    private let defaults: UserDefaults
 
     /// Only songs with a video id can stream.
     static func playable(_ t: Track) -> Bool { t.kind == .song && !(t.videoId ?? "").isEmpty }
@@ -23,11 +32,16 @@ final class QueueController: PlayQueue {
     /// The whole queue and the playing song's place in it (the car screen's Queue tab lists them).
     var tracks: [Track] { state.tracks }
     var index: Int { state.currentIndex ?? 0 }
+    /// The song the engine preloads for a natural end. Repeat One preloads nothing: the song ends and `finished`
+    /// loads it again. Repeat All preloads the first song after the last, so the loop is gapless.
     var next: Track? {
-        guard let i = state.currentIndex, state.tracks.indices.contains(i + 1) else { return nil }
-        return state.tracks[i + 1]
+        guard let i = state.currentIndex else { return nil }
+        if state.repeatMode == .one { return nil }
+        if state.tracks.indices.contains(i + 1) { return state.tracks[i + 1] }
+        return state.repeatMode == .all && state.tracks.count > 1 ? state.tracks.first : nil
     }
-    var hasPrevious: Bool { (state.currentIndex ?? 0) > 0 }
+    /// Under Repeat All the first song's Previous goes to the last song.
+    var hasPrevious: Bool { (state.currentIndex ?? 0) > 0 || (state.repeatMode == .all && state.tracks.count > 1) }
 
     /// The playing song's position, which decides whether leaving it is a skip.
     private var position: Double { player?.time ?? 0 }
@@ -51,6 +65,16 @@ final class QueueController: PlayQueue {
     // The Now Playing queue. `k` counts the songs after the playing one, as the page lists them.
 
     var autoplay: Bool { state.autoplay }
+
+    var repeatMode: RepeatMode { state.repeatMode }
+
+    /// The Repeat button: Off, All, One. Kept for the next launch; the engine's preloaded song follows the mode.
+    func cycleRepeat() {
+        let mode = state.repeatMode.cycled
+        state.setRepeat(mode)
+        defaults.set(mode.rawValue, forKey: Self.repeatKey)
+        onUpcoming?()
+    }
 
     func setAutoplay(_ on: Bool) {
         run(state.setAutoplay(on))

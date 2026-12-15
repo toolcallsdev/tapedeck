@@ -194,6 +194,8 @@ enum Icon: Character {
     case export = "\u{eaf0}", eyeSlash = "\u{e224}"
     case speakerNone = "\u{e44e}", speakerHigh = "\u{e44a}", moon = "\u{e330}", list = "\u{e2f0}"
     case shuffle = "\u{e422}", infinity = "\u{e634}", quotes = "\u{e660}", timer = "\u{e492}"
+    /// repeat and repeat-once (Phosphor 2: `ph-repeat` U+E3F6, `ph-repeat-once` U+E3F8, as in the web player's CSS).
+    case repeatAll = "\u{e3f6}", repeatOnce = "\u{e3f8}"
     /// identification-card (Phosphor 2: `ph-identification-card`, U+E2C8).
     case idCard = "\u{e2c8}"
 }

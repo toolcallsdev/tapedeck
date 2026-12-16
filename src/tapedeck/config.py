@@ -3,6 +3,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -88,11 +89,24 @@ def load_env_file(path: Path | None = None) -> None:
         os.environ.setdefault(key, _unquote(value))
 
 
+def _venv_runtime(name: str) -> str | None:
+    if not sys.executable:
+        return None
+    bin_dir = Path(sys.executable).parent
+    for candidate in (bin_dir / name, bin_dir / f"{name}.exe"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def js_runtimes() -> dict:
-    """yt-dlp needs a JS runtime for YouTube. It enables only deno by default; fall back to node 22+."""
+    """yt-dlp needs a JS runtime for YouTube. Prefer deno (venv then PATH), then node (venv then PATH)."""
+    venv_deno = _venv_runtime("deno")
+    if venv_deno:
+        return {"deno": {"path": venv_deno}}
     if shutil.which("deno"):
         return {"deno": {}}
-    node = shutil.which("node")
+    node = _venv_runtime("node") or shutil.which("node")
     return {"node": {"path": node}} if node else {"deno": {}}
 
 

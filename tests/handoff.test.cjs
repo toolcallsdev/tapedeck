@@ -147,8 +147,8 @@ test("untrusted origins, URL credentials and malformed hosts receive no bearer",
   assert.equal(p.errors.length, 6);
 });
 
-function landing(userAgent, pathname = "/play/dQw4w9WgXcQ", search = "?t=42") {
-  const page = readFileSync("site/play/index.html", "utf8");
+function landing(userAgent, pathname = "/play/dQw4w9WgXcQ", search = "?t=42", extraNav = {}) {
+  const page = readFileSync("site/play.html", "utf8");
   const elements = new Map();
   const getElementById = id => {
     if (!elements.has(id)) elements.set(id, {});
@@ -157,18 +157,28 @@ function landing(userAgent, pathname = "/play/dQw4w9WgXcQ", search = "?t=42") {
   const location = { pathname, search, assign(url) { this.opened = url; } };
   runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], {
     window: { addEventListener(type, handler) { if (type === "load") handler(); } },
-    document: { getElementById }, navigator: { userAgent }, location, URLSearchParams,
+    document: { getElementById }, navigator: { userAgent, ...extraNav }, location, URLSearchParams,
   });
   return { ...Object.fromEntries(elements), location };
 }
 
 test("download landing opens a validated song on desktop and offers the matching installer", () => {
-  assert.match(readFileSync("site/_redirects", "utf8"), /^\/play\/\*\s+\/play\/index.html\s+200$/m);
+  assert.match(readFileSync("site/_redirects", "utf8"), /^\/play\/\*\s+\/play\s+200$/m);
   for (const [ua, os] of [["Windows NT", "windows"], ["Macintosh", "mac"], ["X11 Linux", "linux"]]) {
     const page = landing(ua);
     assert.equal(page.location.opened, "tapedeck://play/dQw4w9WgXcQ?t=42");
     assert.equal(page.download.href, "/download/" + os);
     assert.equal(page.preview.href, "https://song.link/y/dQw4w9WgXcQ");
+  }
+  for (const [ua, extraNav] of [
+    ["Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/126.0.0.0", {}],
+    ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0", { userAgentData: { platform: "Chrome OS" } }],
+  ]) {
+    const page = landing(ua, "/play/dQw4w9WgXcQ", "?t=42", extraNav);
+    assert.ok(!page.location.opened);
+    assert.equal(page.download.href, "/#chromebook");
+    assert.equal(page.download.textContent, "Set up on Chromebook");
+    assert.equal(page.download.hidden, false);
   }
   for (const ua of ["iPhone", "Android Linux", "Macintosh Mobile/15E148"]) {
     assert.ok(!landing(ua).location.opened);

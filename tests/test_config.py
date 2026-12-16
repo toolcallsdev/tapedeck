@@ -12,13 +12,56 @@ def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):
     assert os.environ["TAPEDECK_PROXY"] == "http://already-set"
 
 
-def test_js_runtime_prefers_deno_then_node(monkeypatch):
+def test_js_runtime_prefers_deno_then_node(tmp_path, monkeypatch):
+    # Point sys.executable at an empty bin dir so host venv binaries cannot interfere.
+    fake_py = tmp_path / "empty-venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("")
+    monkeypatch.setattr(config.sys, "executable", str(fake_py))
+
     monkeypatch.setattr(config.shutil, "which", lambda n: f"/bin/{n}" if n in ("deno", "node") else None)
     assert config.js_runtimes() == {"deno": {}}
     monkeypatch.setattr(config.shutil, "which", lambda n: "/usr/local/bin/node" if n == "node" else None)
     assert config.js_runtimes() == {"node": {"path": "/usr/local/bin/node"}}
     monkeypatch.setattr(config.shutil, "which", lambda n: None)
     assert config.js_runtimes() == {"deno": {}}
+
+
+def test_js_runtime_prefers_venv_deno_over_stale_system_node(tmp_path, monkeypatch):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text("")
+    venv_deno = venv_bin / "deno"
+    venv_deno.write_text("#!/bin/sh\n")
+    venv_deno.chmod(0o755)
+    monkeypatch.setattr(config.sys, "executable", str(fake_py))
+    # Simulate stale Debian /usr/bin/node on PATH with no deno on PATH.
+    monkeypatch.setattr(config.shutil, "which", lambda n: "/usr/bin/node" if n == "node" else None)
+    assert config.js_runtimes() == {"deno": {"path": str(venv_deno)}}
+
+
+def test_js_runtime_prefers_venv_node_over_system_node_when_deno_absent(tmp_path, monkeypatch):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text("")
+    venv_node = venv_bin / "node"
+    venv_node.write_text("#!/bin/sh\n")
+    venv_node.chmod(0o755)
+    monkeypatch.setattr(config.sys, "executable", str(fake_py))
+    monkeypatch.setattr(config.shutil, "which", lambda n: "/usr/bin/node" if n == "node" else None)
+    assert config.js_runtimes() == {"node": {"path": str(venv_node)}}
+
+
+def test_js_runtime_ignores_cwd_when_sys_executable_is_empty(tmp_path, monkeypatch):
+    cwd_deno = tmp_path / "deno"
+    cwd_deno.write_text("#!/bin/sh\n")
+    cwd_deno.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config.sys, "executable", "")
+    monkeypatch.setattr(config.shutil, "which", lambda n: "/usr/bin/node" if n == "node" else None)
+    assert config.js_runtimes() == {"node": {"path": "/usr/bin/node"}}
 
 
 def test_env_file_strips_quotes_and_export(tmp_path, monkeypatch):

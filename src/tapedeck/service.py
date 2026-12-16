@@ -47,17 +47,17 @@ _outside: "outside.Sources | None" = None
 _visitor: Visitor | None = None
 _OWNER_FILTER = Filter("owner", [])
 
-def _set_default_ytm(v: YTM) -> None:
+def _set_default_ytm(v: YTM | None) -> None:
     global _ytm
     _ytm = v
 
 
-def _set_default_outside(v: outside.Sources) -> None:
+def _set_default_outside(v: outside.Sources | None) -> None:
     global _outside
     _outside = v
 
 
-def _set_default_visitor(v: Visitor) -> None:
+def _set_default_visitor(v: Visitor | None) -> None:
     global _visitor
     _visitor = v
 
@@ -740,11 +740,12 @@ class Deck:
     def _build(self, shown: dict) -> dict:
         exclude = None if self.scope == "owner" else self.filter.hidden
         out = self.runtime.shared_outside()
+        use_visitor = self.admin and self.store.visitor_reporting()
         return build(self.store, self.ytm, self.log.owned(), random.Random(), exclude=exclude,
                      shown=shown, outside=out.similar,
                      outside_artist=out.artist_similar,
                      resolve=lambda t: resolve_outside(self.ytm, self.store, t),
-                     personal_home=(lambda: self.runtime.shared_visitor().home()) if self.admin else None,
+                     personal_home=(lambda: self.runtime.shared_visitor().home()) if use_visitor else None,
                      catalog=self.ytm.catalog)
 
     def _take_spare(self, sig: str) -> dict | None:
@@ -1247,7 +1248,7 @@ class Deck:
         self.store.add_event(track, event)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
-        if event == "play" and agent_filter is not None:
+        if event == "play" and agent_filter is not None and self.store.visitor_reporting():
             check_artists = credit_names if credit_names is not None else track.get("artists")
             check_ids = credit_ids
             if check_ids is None and track.get("artist_id") and isinstance(check_artists, list) and len(check_artists) == 1:
@@ -1312,6 +1313,65 @@ class Deck:
                     or type(e).__module__.startswith("ytmusicapi")):
                 raise
             return True
+
+    def privacy_settings(self) -> dict:
+        self._owner_only("privacy settings")
+        self._admin_only("privacy settings")
+        return {
+            "visitor_reporting": self.store.visitor_reporting(),
+            "has_visitor_id": (config.data_dir() / "visitor_id").exists(),
+        }
+
+    def set_visitor_reporting(self, enabled: bool) -> dict:
+        self._owner_only("privacy settings")
+        self._admin_only("privacy settings")
+        self.store.set_visitor_reporting(enabled)
+        if not enabled:
+            self.runtime.drain_visitor_queue()
+        self.runtime.feeds.forget(self.account)
+        return self.privacy_settings()
+
+    def reset_visitor_id(self) -> dict:
+        self._owner_only("privacy settings")
+        self._admin_only("privacy settings")
+        self.runtime.reset_visitor()
+        (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+        self.runtime.feeds.forget(self.account)
+        return self.privacy_settings()
+
+    def export_data(self) -> dict:
+        self._owner_only("data export")
+        return self.store.export_account(include_private_rules=self.admin)
+
+    def reset_taste(self) -> dict:
+        self._owner_only("taste reset")
+        removed = self.store.reset_taste()
+        visitor_reset = False
+        if self.admin:
+            self.runtime.reset_visitor()
+            (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+            visitor_reset = True
+        self.runtime.feeds.forget(self.account)
+        return {"removed": removed, "visitor_reset": visitor_reset}
+
+    def proxy_status(self) -> dict:
+        self._owner_only("proxy settings")
+        self._admin_only("proxy settings")
+        return config.proxy_info()
+
+    def set_proxy(self, url: str | None) -> dict:
+        self._owner_only("proxy settings")
+        self._admin_only("proxy settings")
+        info = config.apply_proxy(url)
+        self.runtime.reset_network()
+        return info
+
+    def test_proxy(self, url: str | None) -> dict:
+        self._owner_only("proxy settings")
+        self._admin_only("proxy settings")
+        resolved = config.resolve_masked_proxy(url, config.proxy())
+        ok_, detail = stream.test_proxy_connection(resolved)
+        return {"ok": ok_, "detail": detail, "url": config.mask_proxy_url(resolved)}
 
     def rules(self) -> list[dict]:
         self._owner_only("privacy rules")
@@ -1413,6 +1473,10 @@ class Deck:
             s.update(downloads=self.log.count(), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
                      library=str(config.library()), vpn_switch_requested=health["switch_requested"])
+            if self.admin:
+                pinfo = config.proxy_info()
+                s["proxy_configured"] = pinfo["configured"]
+                s["proxy_url"] = pinfo["url"]
         else:
             s["downloads"] = len(self._library_rows()) if self.perms.get("library") else None
         return s

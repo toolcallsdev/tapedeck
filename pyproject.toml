@@ -32,6 +32,7 @@ dependencies = [
   "yt-dlp>=2026.11.23",
   "mutagen>=1.47",
   "requests>=2.32",
+  "PySocks>=1.7.1",
   "mcp>=2.3",
   "starlette>=0.47",
   "uvicorn>=0.35",

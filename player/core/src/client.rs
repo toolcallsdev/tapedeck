@@ -325,6 +325,68 @@ impl Client {
         self.send_json(reqwest::Method::POST, "api/check-stream", json!({})).await
     }
 
+    pub async fn privacy_settings(&self) -> Result<PrivacySettings, Error> {
+        self.get("api/privacy/settings", &[]).await
+    }
+
+    pub async fn set_visitor_reporting(&self, enabled: bool) -> Result<PrivacySettings, Error> {
+        self.send_json(reqwest::Method::PUT, "api/privacy/settings", json!({ "visitor_reporting": enabled })).await
+    }
+
+    pub async fn reset_visitor_id(&self) -> Result<PrivacySettings, Error> {
+        self.send_json(reqwest::Method::POST, "api/privacy/visitor/reset", json!({})).await
+    }
+
+    pub async fn reset_taste(&self) -> Result<ResetTasteResult, Error> {
+        self.send_json(reqwest::Method::POST, "api/privacy/reset-taste", json!({})).await
+    }
+
+    pub async fn export_data_bytes(&self) -> Result<(String, Vec<u8>), Error> {
+        let mut req = self.http.get(self.url("api/export", &[]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.as_u16() == 401 {
+            return Err(Error::Unauthorized);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if let Some(msg) = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+            {
+                return Err(Error::Said(status.as_u16(), msg));
+            }
+            return Err(Error::Status(status.as_u16()));
+        }
+        let filename = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split("filename=\"").nth(1))
+            .and_then(|s| s.split('"').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tapedeck-export.json")
+            .to_owned();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((filename, bytes))
+    }
+
+    pub async fn proxy_status(&self) -> Result<ProxyInfo, Error> {
+        self.get("api/proxy", &[]).await
+    }
+
+    pub async fn set_proxy(&self, url: Option<&str>) -> Result<ProxyInfo, Error> {
+        self.send_json(reqwest::Method::PUT, "api/proxy", json!({ "url": url })).await
+    }
+
+    pub async fn test_proxy(&self, url: Option<&str>) -> Result<ProxyTestResult, Error> {
+        self.send_json(reqwest::Method::POST, "api/proxy/test", json!({ "url": url })).await
+    }
+
     async fn delete(&self, path: &str) -> Result<serde_json::Value, Error> {
         let mut req = self.http.delete(self.url(path, &[]));
         if let Some(t) = &self.token {

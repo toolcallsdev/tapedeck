@@ -566,6 +566,49 @@ async def r_permissions(request):
     return ok(await _thread(lambda: deck(request).set_permissions(data)))
 
 
+async def r_privacy_settings(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).privacy_settings()))
+    data = await body(request)
+    if "visitor_reporting" not in data or not isinstance(data["visitor_reporting"], bool):
+        raise ValueError("visitor_reporting must be a boolean")
+    return ok(await _thread(lambda: deck(request).set_visitor_reporting(data["visitor_reporting"])))
+
+
+async def r_visitor_reset(request):
+    return ok(await _thread(lambda: deck(request).reset_visitor_id()))
+
+
+async def r_export(request):
+    data = await _thread(lambda: deck(request).export_data())
+    safe_account = re.sub(r"[^A-Za-z0-9_-]", "_", data.get("account") or "owner")
+    return JSONResponse(
+        data,
+        headers={
+            "Content-Disposition": f'attachment; filename="tapedeck-export-{safe_account}.json"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def r_reset_taste(request):
+    return ok(await _thread(lambda: deck(request).reset_taste()))
+
+
+async def r_proxy(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).proxy_status()))
+    data = await body(request)
+    if "url" not in data:
+        raise ValueError("url is required (use null or empty string to clear)")
+    return ok(await _thread(lambda: deck(request).set_proxy(data.get("url"))))
+
+
+async def r_proxy_test(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).test_proxy(data.get("url"))))
+
+
 async def r_prefetch(request):
     data = await body(request)
     return ok({"queued": await _thread(lambda: deck(request).prefetch(data.get("video_ids")))}, 202)
@@ -1118,7 +1161,7 @@ def _err(status):
 
 def _upstream(request, exc):
     """Never a class name: people read this in an alert (owner saw "upstream: DownloadError" and read "download")."""
-    logger.warning("upstream failure on %s: %s", request.url.path, str(exc)[:300])
+    logger.warning("upstream failure on %s: %s", request.url.path, config.scrub_proxy_secrets(str(exc))[:300])
     return JSONResponse({"error": "YouTube didn't answer for this song. Try again in a moment."}, 502)
 
 
@@ -1310,6 +1353,12 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "DELETE"]),
         Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
+        Route("/api/privacy/settings", r_privacy_settings, methods=["GET", "PUT"]),
+        Route("/api/privacy/visitor/reset", r_visitor_reset, methods=["POST"]),
+        Route("/api/privacy/reset-taste", r_reset_taste, methods=["POST"]),
+        Route("/api/export", r_export, methods=get),
+        Route("/api/proxy", r_proxy, methods=["GET", "PUT"]),
+        Route("/api/proxy/test", r_proxy_test, methods=["POST"]),
         Route("/api/permissions", r_permissions, methods=["GET", "PUT"]),
         Route("/api/check-stream", r_check_stream, methods=["POST"]),
         Route("/api/prefetch", r_prefetch, methods=["POST"]),

@@ -283,6 +283,13 @@ class Sources:
         self._cache = TTLCache(max_size=CACHE_MAX, clock=lambda: time.monotonic())
         self._lock = self._cache._lock
 
+    def close(self) -> None:
+        """Shut down per-provider thread pools when replacing or closing this Sources instance."""
+        pools = list(self._pools.values())
+        self._pools.clear()
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=True)
+
     def similar(self, seed: dict) -> dict[str, list[dict]]:
         """Songs like this song, from every service."""
         return self._ask(seed, "similar")
@@ -314,7 +321,8 @@ class Sources:
                 except Exception as e:  # noqa: BLE001 - one service failing (any error) must not cost the others' answers
                     complete = False
                     job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
-                    logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__, e)
+                    logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__,
+                                   config.scrub_proxy_secrets(str(e)))
             return complete, out
 
         _, result = self._cache.get_or_load(

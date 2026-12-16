@@ -13,6 +13,10 @@ struct SystemPage: View {
     @State private var error: String?
     @State private var checking = false
     @State private var refreshing = false
+    @State private var proxyInfo: ProxyInfo?
+    @State private var proxyInput = ""
+    @State private var proxyBusy = false
+    @State private var proxyNote: (ok: Bool, text: String)?
     @State private var loads = 0
     @State private var now = Date().timeIntervalSince1970
     /// Why a check or a change failed: one line that shows for a moment (the Mac's toast).
@@ -62,6 +66,11 @@ struct SystemPage: View {
             SettingsSection(title: "Server") { server(s) }
             SettingsSection(title: "Library") { library(s) }
             SettingsSection(title: "YouTube audio") { youtube(s) }
+            if proxyInfo != nil || s.proxyConfigured != nil {
+                SettingsSection(title: "Proxy & VPN", line: "Applies live with no restart. Supports HTTP, HTTPS, and SOCKS5.") {
+                    proxySection(s)
+                }
+            }
             SettingsSection(title: "Genius") { genius(s) }
             AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
             Color.clear.frame(height: max(0, Th.s24 - Th.sectionGap))
@@ -135,6 +144,62 @@ struct SystemPage: View {
         }
     }
 
+    private func proxySection(_ s: Status) -> some View {
+        let configured = proxyInfo?.configured ?? s.proxyConfigured ?? false
+        let line = configured
+            ? (proxyInfo?.url ?? s.proxyUrl ?? "Proxy active")
+            : "Using Proton VPN or another VPN on the server? Tapedeck routes through it automatically — leave Proxy blank."
+        return SettingsBox {
+            SettingsRow(glyph: SettingsIcon.shieldCheck, title: "Outbound proxy", line: line) {
+                if configured {
+                    Chip(icon: .check, label: "Proxy active", ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha))
+                } else {
+                    Chip(icon: nil, label: "Direct / VPN", ink: Th.text2, fill: Th.fill2)
+                }
+            }
+            SettingsRule()
+            VStack(alignment: .leading, spacing: Th.s8) {
+                TextField("socks5://127.0.0.1:1080 or http://host:8080", text: $proxyInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.system(size: Th.monoBody.size, design: .monospaced))
+                    .foregroundStyle(Th.text)
+                    .padding(.horizontal, Th.s12)
+                    .padding(.vertical, Th.s8)
+                    .background(Th.fill2, in: RoundedRectangle(cornerRadius: Th.rSegment))
+                    .accessibilityIdentifier("system-proxy-input")
+                HStack(spacing: Th.s8) {
+                    Button(action: testProxy) {
+                        Text(proxyBusy ? "Testing…" : "Test").style(Th.buttonSm)
+                    }
+                    .buttonStyle(SmallPill())
+                    .disabled(proxyBusy)
+                    .accessibilityIdentifier("system-proxy-test")
+                    Button(action: saveProxy) {
+                        Text("Save").style(Th.buttonSm, Th.accent)
+                    }
+                    .buttonStyle(SmallPill())
+                    .disabled(proxyBusy)
+                    .accessibilityIdentifier("system-proxy-save")
+                    if configured {
+                        Button(action: clearProxy) {
+                            Text("Clear").style(Th.buttonSm, Th.text2)
+                        }
+                        .buttonStyle(SmallPill(kind: .ghost))
+                        .disabled(proxyBusy)
+                        .accessibilityIdentifier("system-proxy-clear")
+                    }
+                }
+                if let note = proxyNote {
+                    Text(note.text).style(Th.secondary, note.ok ? Th.accent : Th.danger)
+                }
+            }
+            .padding(.vertical, Th.settingsPadY)
+            .padding(.horizontal, Th.settingsPadX)
+        }
+    }
+
     private func genius(_ s: Status) -> some View {
         SettingsBox {
             SettingsRow(glyph: SettingsIcon.sparkle, title: "Home feed", line: "Rebuilds after 3 new plays, or every 30 min") {
@@ -204,6 +269,64 @@ struct SystemPage: View {
         // A reload that fails keeps the last answer: the owner's switches don't go read-only.
         if let answer = try? await client.whoami() { who = answer }
         if let answer = try? await client.queueCounts() { counts = answer }
+        if let answer = try? await client.proxyStatus() {
+            proxyInfo = answer
+            if !proxyBusy { proxyInput = answer.url ?? "" }
+        }
+    }
+
+    private func testProxy() {
+        guard !proxyBusy, !demo, let client = session.client else { return }
+        proxyBusy = true
+        proxyNote = nil
+        let raw = proxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: String? = raw.isEmpty ? nil : raw
+        Task {
+            defer { proxyBusy = false }
+            do {
+                let res = try await client.testProxy(candidate)
+                proxyNote = (res.ok, res.detail)
+                toast = res.detail
+            } catch ClientError.unauthorized {
+                session.signedOut()
+            } catch {
+                let msg = errorWords(error)
+                proxyNote = (false, msg)
+                toast = "Proxy test failed: \(msg)"
+            }
+        }
+    }
+
+    private func saveProxy() {
+        guard !proxyBusy, !demo, let client = session.client else { return }
+        proxyBusy = true
+        proxyNote = nil
+        let raw = proxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: String? = raw.isEmpty ? nil : raw
+        Task {
+            defer { proxyBusy = false }
+            do {
+                let saved = try await client.setProxy(candidate)
+                proxyInfo = saved
+                proxyInput = saved.url ?? ""
+                status?.proxyConfigured = saved.configured
+                status?.proxyUrl = saved.url
+                let msg = saved.configured ? "Proxy saved and applied live" : "Proxy cleared — using direct / system VPN"
+                proxyNote = (true, msg)
+                toast = msg
+            } catch ClientError.unauthorized {
+                session.signedOut()
+            } catch {
+                let msg = errorWords(error)
+                proxyNote = (false, msg)
+                toast = "Proxy not saved: \(msg)"
+            }
+        }
+    }
+
+    private func clearProxy() {
+        proxyInput = ""
+        saveProxy()
     }
 
     private func check() {

@@ -239,7 +239,7 @@ class StreamManager:
                 codes.append(r.status_code)
             ok, detail = all(c == 206 for c in codes), f"audio fetch {codes}"
         except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError, Unreachable) as e:
-            ok, detail = False, f"{type(e).__name__}: {str(e)[:160]}"
+            ok, detail = False, f"{type(e).__name__}: {config.scrub_proxy_secrets(str(e))[:160]}"
         with self._health_lock:
             self._health.update(youtube=ok, at=time.time(), detail=detail)
         return ok, detail

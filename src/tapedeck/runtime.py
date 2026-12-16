@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from . import config
+from . import config, http_pool, stream
 from . import outside as outside_mod
 from .covers import CoverCache
 from .feeds import FeedCache
@@ -42,9 +42,9 @@ class Runtime:
         ytm_override: Callable[[], YTM | None] | None = None,
         outside_override: Callable[[], outside_mod.Sources | None] | None = None,
         visitor_override: Callable[[], Visitor | None] | None = None,
-        ytm_setter: Callable[[YTM], None] | None = None,
-        outside_setter: Callable[[outside_mod.Sources], None] | None = None,
-        visitor_setter: Callable[[Visitor], None] | None = None,
+        ytm_setter: Callable[[YTM | None], None] | None = None,
+        outside_setter: Callable[[outside_mod.Sources | None], None] | None = None,
+        visitor_setter: Callable[[Visitor | None], None] | None = None,
     ):
         self.feeds = feeds if feeds is not None else FeedCache()
         self.streams = streams if streams is not None else StreamManager()
@@ -65,6 +65,7 @@ class Runtime:
 
         self._ytm_lock = threading.Lock()
         self._visitor_lock = threading.Lock()
+        self._visitor_gen = 0
         self._visitor_inflight: threading.Event | None = None
         self._report_worker_lock = threading.Lock()
         self._visitor_q: queue.Queue[str | None] = queue.Queue()
@@ -125,6 +126,7 @@ class Runtime:
                 if wait_ev is None:
                     wait_ev = threading.Event()
                     self._visitor_inflight = wait_ev
+                    gen = self._visitor_gen
                     break
             wait_ev.wait(timeout=30)
         try:
@@ -140,7 +142,11 @@ class Runtime:
             wait_ev.set()
             raise
         with self._visitor_lock:
-            if self._visitor_override is not None:
+            stale = self._visitor_gen != gen
+            if stale:
+                (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+                res = v
+            elif self._visitor_override is not None:
                 existing = self._visitor_override()
                 if existing is None:
                     if self._visitor_setter is not None:
@@ -157,13 +163,28 @@ class Runtime:
         wait_ev.set()
         return res
 
+    def drain_visitor_queue(self) -> None:
+        """Drop any pending play reports so a toggle-off or reset cannot report stale plays afterward."""
+        while True:
+            try:
+                vid = self._visitor_q.get_nowait()
+            except queue.Empty:
+                return
+            self._visitor_q.task_done()
+            if vid is None:
+                self._visitor_q.put(None)
+                return
+
     def _report_loop(self) -> None:
+        from .store import Store
         while True:
             vid = self._visitor_q.get()
             if vid is None:
                 self._visitor_q.task_done()
                 return
             try:
+                if not Store().visitor_reporting():
+                    continue
                 if not self.shared_visitor().report_play(vid):
                     logger.info("YouTube Music gave no play report URL for %s", vid)
             except Exception as e:
@@ -171,7 +192,8 @@ class Runtime:
                         or type(e).__module__.startswith("ytmusicapi")):
                     raise
                 # one line, no traceback: bot checks on a VPN exit fail many reports in a row
-                logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__, e)
+                logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__,
+                               config.scrub_proxy_secrets(str(e)))
             finally:
                 self._visitor_q.task_done()
 
@@ -196,6 +218,34 @@ class Runtime:
                 if self._io_executor is None:
                     self._io_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tapedeck-io")
         return self._io_executor
+
+    def reset_network(self) -> None:
+        """Apply updated network/proxy settings live across pooled sessions, YTM clients, covers, and stream caches."""
+        http_pool.reset_all_thread_sessions()
+        stream.force_reset_fast()
+        self.covers.reset_http()
+        old_outside = None
+        with self._ytm_lock:
+            self._ytm = None
+            if self._ytm_setter is not None:
+                self._ytm_setter(None)
+            old_outside = self._outside_override() if self._outside_override is not None else self._outside
+            self._outside = None
+            if self._outside_setter is not None:
+                self._outside_setter(None)
+        if old_outside is not None and hasattr(old_outside, "close"):
+            old_outside.close()
+        self.reset_visitor()
+        self.streams.reset()
+
+    def reset_visitor(self) -> None:
+        """Forget the cached anonymous YouTube Music visitor and advance generation so in-flight loads cannot resurrect it."""
+        self.drain_visitor_queue()
+        with self._visitor_lock:
+            self._visitor_gen += 1
+            self._visitor = None
+            if self._visitor_setter is not None:
+                self._visitor_setter(None)
 
     def reset(self) -> None:
         self.feeds.reset()

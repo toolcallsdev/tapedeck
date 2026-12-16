@@ -4,12 +4,14 @@
 //! listening events).
 
 use super::El;
+use super::field_style;
 use super::parts::{page, page_head};
 use super::settings::{boxed, sect, set_row, two_columns};
 use crate::app::{App, Load, Message, Pairing, Route};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill, Tone};
-use iced::widget::{Space, column, container, qr_code, row};
+use iced::widget::{Space, column, container, qr_code, row, text_input};
+use iced::Length;
 use tapedeck_core::Status;
 
 /// A value on the right of a settings row (13.5, `text-2`).
@@ -121,7 +123,71 @@ impl App {
             Some("From Spotify, Apple Music or YouTube Music".to_owned()),
             w::pill(None, "Open", &[], Pill::Secondary, true, Some(Message::Go(Route::Import))),
         )]);
-        vec![sect("YouTube audio", None, youtube), sect("Genius", None, genius), sect("Move to Tapedeck", None, import)]
+        let mut sections = vec![sect("YouTube audio", None, youtube)];
+        if let Some(proxy_sect) = self.proxy_section(s) {
+            sections.push(proxy_sect);
+        }
+        sections.push(sect("Genius", None, genius));
+        sections.push(sect("Move to Tapedeck", None, import));
+        sections
+    }
+
+    fn proxy_section<'a>(&'a self, s: &'a Status) -> Option<El<'a>> {
+        let configured = match &self.proxy {
+            Load::Ready(p) => p.configured,
+            Load::Failed(e) if e.contains("403") => return None,
+            _ => s.proxy_configured?,
+        };
+        let chip = if configured {
+            w::chip(Some(icon::SHIELD_CHECK), "Proxy active", Tone::Ok)
+        } else {
+            w::chip(Some(icon::WIFI), "Direct / system VPN", Tone::Plain)
+        };
+        let status_line = match &self.proxy {
+            Load::Ready(p) if p.configured => p.url.clone(),
+            _ => Some("Using Proton VPN or another VPN on this Mac? Tapedeck routes through it automatically — leave Proxy blank.".to_owned()),
+        };
+        let field = text_input("socks5://127.0.0.1:1080 or http://host:8080", &self.proxy_input)
+            .on_input(Message::ProxyInput)
+            .on_submit(Message::SaveProxy)
+            .padding([th::S8, th::S12])
+            .size(th::BODY.size)
+            .font(th::MONO_BODY.font)
+            .style(field_style)
+            .width(Length::Fill);
+        let test_btn = w::pill(
+            None,
+            if self.proxy_busy { "Testing…" } else { "Test" },
+            &[],
+            Pill::Secondary,
+            true,
+            (!self.proxy_busy).then_some(Message::TestProxy),
+        );
+        let save_btn = w::pill(
+            None,
+            "Save",
+            &[],
+            Pill::Primary,
+            true,
+            (!self.proxy_busy).then_some(Message::SaveProxy),
+        );
+        let mut actions = row![test_btn, save_btn].spacing(th::S6).align_y(iced::Center);
+        if configured {
+            actions = actions.push(w::pill(None, "Clear", &[], Pill::Ghost, true, (!self.proxy_busy).then_some(Message::ClearProxy)));
+        }
+        let mut editor = column![
+            row![field, actions].spacing(th::S8).align_y(iced::Center),
+        ]
+        .spacing(th::S8);
+        if let Some((ok, msg)) = &self.proxy_note {
+            editor = editor.push(w::t(msg.as_str(), th::SECONDARY, if *ok { th::ACCENT } else { th::DANGER }));
+        }
+        let editor_row = container(editor).padding([th::SETTINGS_PAD_Y, th::SETTINGS_PAD_X]).width(Length::Fill).into();
+        let body = boxed(vec![
+            set_row(icon::SHIELD_CHECK, "Outbound proxy", status_line, chip),
+            editor_row,
+        ]);
+        Some(sect("Proxy & VPN", Some("Applies live with no restart. Supports HTTP, HTTPS, and SOCKS5."), body))
     }
 }
 

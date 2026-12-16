@@ -4,9 +4,9 @@
 
 use super::El;
 use super::parts::{page, page_head, rule};
-use crate::app::{App, Load, Message};
+use crate::app::{App, Load, Message, Route};
 use crate::theme::{self as th, icon};
-use crate::widgets::{self as w, Cap, Tone};
+use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, button, column, container, row};
 use iced::{Length, Padding};
 use tapedeck_core::{Permission, PrivateRule};
@@ -71,11 +71,94 @@ impl App {
     pub(crate) fn privacy_view(&self) -> El<'_> {
         let owner = self.is_owner();
         let sub = if owner {
-            "What AI agents can see and do. Only the owner account can change this."
+            "Control your data, YouTube personalization, and what AI agents can see and do."
         } else {
-            "What AI agents can see and do. Only the owner can change this."
+            "Control your data, and see what AI agents can access."
         };
         let head = page_head("Privacy", sub, Space::new().into());
+        let is_admin = matches!(self.privacy_settings, Load::Ready(_));
+        let export_pill = w::pill(
+            Some(icon::DOWNLOAD),
+            if self.exporting_data { "Exporting…" } else { "Export JSON" },
+            &[],
+            Pill::Secondary,
+            true,
+            (owner && !self.exporting_data).then_some(Message::ExportData),
+        );
+        let clear_pill = w::pill(
+            Some(icon::TRASH),
+            if self.history_confirm { "Click again to clear" } else { "Clear history" },
+            &[],
+            Pill::GhostDanger,
+            true,
+            owner.then_some(Message::HistoryClear),
+        );
+        let reset_label = if is_admin { "Reset taste & ID" } else { "Reset taste" };
+        let reset_title = if is_admin { "Reset taste & YouTube ID" } else { "Reset taste" };
+        let reset_line = if is_admin {
+            "Clears history, dislikes, picks and anonymous YouTube ID; keeps library"
+        } else {
+            "Clears history, dislikes and picks; keeps library and playlists"
+        };
+        let reset_pill = w::pill(
+            Some(icon::UNDO),
+            if self.reset_taste_confirm { "Click again to reset" } else { reset_label },
+            &[],
+            Pill::GhostDanger,
+            true,
+            owner.then_some(Message::ResetTaste),
+        );
+        let your_data = boxed(vec![
+            set_row(icon::DOWNLOAD, "Export my data", Some("Instant JSON copy of your history, likes, playlists and rules".to_owned()), export_pill),
+            set_row(icon::TRASH, "Clear listening history", Some("Wipes plays immediately; keeps downloaded files and playlists".to_owned()), clear_pill),
+            set_row(icon::UNDO, reset_title, Some(reset_line.to_owned()), reset_pill),
+        ]);
+        let mut left = vec![sect("Your data", Some("Everything lives locally in SQLite. Export or erase in zero seconds."), your_data)];
+        if let Load::Ready(ps) = &self.privacy_settings {
+            let toggle_row = set_row(
+                icon::YOUTUBE,
+                "Anonymous YouTube shelves",
+                Some(
+                    if ps.visitor_reporting {
+                        "On · public plays tune one anonymous visitor ID (no Google account)".to_owned()
+                    } else {
+                        "Off · local-only Genius, nothing reported to YouTube".to_owned()
+                    },
+                ),
+                w::toggle(ps.visitor_reporting, owner.then_some(Message::SetVisitorReporting(!ps.visitor_reporting))),
+            );
+            let reset_vid = w::pill(
+                Some(icon::TRASH),
+                if ps.has_visitor_id { "Reset YouTube ID" } else { "No ID saved" },
+                &[],
+                Pill::Secondary,
+                true,
+                (owner && ps.has_visitor_id).then_some(Message::ResetVisitorId),
+            );
+            let id_row = set_row(
+                icon::SHIELD_CHECK,
+                "Anonymous YouTube ID",
+                Some(if ps.has_visitor_id { "Saved locally on server".to_owned() } else { "None saved".to_owned() }),
+                reset_vid,
+            );
+            left.push(sect("YouTube Music personalization", Some("Turn off to stop reporting plays; toggling off keeps your ID until you reset it."), boxed(vec![toggle_row, id_row])));
+        }
+        if let Load::Ready(st) = &self.status
+            && let Some(configured) = st.proxy_configured
+        {
+            let line = if configured {
+                st.proxy_url.clone().unwrap_or_else(|| "Proxy active".to_owned())
+            } else {
+                "Direct (uses Proton VPN or system VPN automatically)".to_owned()
+            };
+            let net_row = set_row(
+                icon::WIFI,
+                "Outbound proxy",
+                Some(line),
+                w::pill(None, "Configure", &[], Pill::Secondary, true, Some(Message::Go(Route::System))),
+            );
+            left.push(sect("Network & proxy", None, boxed(vec![net_row])));
+        }
         let perms: El<'_> = match &self.permissions {
             Load::Ready(p) => {
                 let mut rows: Vec<El<'_>> = PERMISSIONS
@@ -93,7 +176,7 @@ impl App {
             Load::Failed(e) => boxed(vec![set_row(icon::WARNING, "Couldn't load the permissions", Some(e.clone()), Space::new().into())]),
             _ => self.skeleton_rows(PERMISSIONS.len() + 1),
         };
-        let left = vec![sect("Agent permissions", Some("Applies to every agent that connects with the agent token."), perms)];
+        left.push(sect("Agent permissions", Some("Applies to every agent that connects with the agent token."), perms));
         // "Add" opens the command pane; ⇧⌘P (Hide from agents) on a result adds the rule.
         let add = button(
             container(

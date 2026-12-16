@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
-    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivateRule, Queue,
-    Repeat, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
+    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivacySettings,
+    PrivateRule, ProxyInfo, ProxyTestResult, Queue, Repeat, ResetTasteResult, SearchAll, SpotifyImport, Status, Track,
+    WhoAmI, YoutubeReach,
 };
 
 /// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
@@ -391,11 +392,26 @@ pub enum Message {
     RuleRemoved(Result<(), String>),
     /// A hide-from-agents rule was added: reload the rules if Privacy shows them.
     RulesReload,
+    PrivacySettingsLoaded(u64, Result<PrivacySettings, String>),
+    SetVisitorReporting(bool),
+    ResetVisitorId,
+    PrivacySettingsSaved(u64, bool, Result<PrivacySettings, String>),
+    ExportData,
+    DataExported(u64, Result<String, String>),
+    ResetTaste,
+    TasteReset(u64, Result<ResetTasteResult, String>),
     // System
     StatusLoaded(u64, Result<Status, String>),
     /// "Check now": ask the server to try YouTube's audio again (`POST /api/check-stream`).
     CheckStream,
     StreamChecked(Result<YoutubeReach, String>),
+    ProxyLoaded(u64, Result<ProxyInfo, String>),
+    ProxyInput(String),
+    TestProxy,
+    ProxyTested(u64, Result<ProxyTestResult, String>),
+    SaveProxy,
+    ClearProxy,
+    ProxySaved(u64, Result<ProxyInfo, String>),
     /// "Pair a phone": ask the server for a one-time code (`POST /api/pair`) and show it as a QR code.
     PairPhone,
     PairMade(u64, Result<PairLoginCode, String>),
@@ -807,11 +823,19 @@ pub struct App {
     pub(crate) history_confirm: bool,
     /// Download jobs (`/api/jobs`): the Activity page and the nav badge.
     pub(crate) jobs: Load<Vec<Job>>,
-    /// Privacy: agent permissions and hide-from-agents rules (owner only).
+    /// Privacy: agent permissions, hide-from-agents rules, visitor toggle, and instant data actions.
     pub(crate) permissions: Load<Permissions>,
     pub(crate) rules: Load<Vec<PrivateRule>>,
+    pub(crate) privacy_settings: Load<PrivacySettings>,
+    pub(crate) reset_taste_confirm: bool,
+    pub(crate) exporting_data: bool,
     /// Server status (`/api/status`): System, and the YouTube banner on Discover.
     pub(crate) status: Load<Status>,
+    /// Outbound HTTP/SOCKS5 proxy settings on System (owner-admin only).
+    pub(crate) proxy: Load<ProxyInfo>,
+    pub(crate) proxy_input: String,
+    pub(crate) proxy_busy: bool,
+    pub(crate) proxy_note: Option<(bool, String)>,
     /// Bring your library: the latest import (`None` before the first), and a line while a file is read and sent
     /// or why it failed (`true` = an error).
     pub(crate) import: Load<Option<ImportJob>>,
@@ -1022,6 +1046,20 @@ fn clear_cached_feed(base: &str) {
 #[cfg(test)]
 fn clear_cached_feed(_base: &str) {}
 
+/// Write user-owned export data with owner-only permissions (0600 on Unix).
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)
+}
+
 /// What a background task failed with, as one line for the UI.
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -1136,7 +1174,14 @@ impl App {
             jobs: Load::Idle,
             permissions: Load::Idle,
             rules: Load::Idle,
+            privacy_settings: Load::Idle,
+            reset_taste_confirm: false,
+            exporting_data: false,
             status: Load::Idle,
+            proxy: Load::Idle,
+            proxy_input: String::new(),
+            proxy_busy: false,
+            proxy_note: None,
             import: Load::Idle,
             import_note: None,
             import_drops: Vec::new(),
@@ -1601,13 +1646,23 @@ impl App {
                 Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
             Route::Activity => self.load_jobs(),
-            Route::System => Task::batch([self.load_status(), self.load_jobs()]),
+            Route::System => {
+                let c = self.client.clone();
+                Task::batch([
+                    self.load_status(),
+                    self.load_jobs(),
+                    Task::perform(async move { c.proxy_status().await.map_err(err) }, move |r| Message::ProxyLoaded(session, r)),
+                ])
+            }
             Route::Privacy => {
                 let c = self.client.clone();
                 let c2 = c.clone();
+                let c3 = c.clone();
                 Task::batch([
                     Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
                     Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
+                    Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
+                    self.load_status(),
                 ])
             }
             Route::Profile => {
@@ -2040,23 +2095,39 @@ impl App {
             Route::Login => self.update(Message::CheckHealth(self.health_seq)),
             Route::Search => self.want_search_covers(),
             Route::System => {
+                let session = self.session_gen;
                 if !matches!(self.status, Load::Ready(_)) {
                     self.status = Load::Loading;
                 }
-                Task::batch([self.load_status(), self.load_jobs()])
+                if !matches!(self.proxy, Load::Ready(_)) {
+                    self.proxy = Load::Loading;
+                }
+                Task::batch([
+                    self.load_status(),
+                    self.load_jobs(),
+                    Task::perform(async move { c.proxy_status().await.map_err(err) }, move |r| Message::ProxyLoaded(session, r)),
+                ])
             }
             Route::Privacy => {
                 let session = self.session_gen;
+                self.reset_taste_confirm = false;
+                self.history_confirm = false;
                 if !matches!(self.permissions, Load::Ready(_)) {
                     self.permissions = Load::Loading;
                 }
                 if !matches!(self.rules, Load::Ready(_)) {
                     self.rules = Load::Loading;
                 }
+                if !matches!(self.privacy_settings, Load::Ready(_)) {
+                    self.privacy_settings = Load::Loading;
+                }
                 let c2 = c.clone();
+                let c3 = c.clone();
                 Task::batch([
                     Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
                     Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
+                    Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
+                    self.load_status(),
                 ])
             }
             Route::Activity => {
@@ -2455,7 +2526,14 @@ impl App {
                 self.jobs = Load::Idle;
                 self.permissions = Load::Idle;
                 self.rules = Load::Idle;
+                self.privacy_settings = Load::Idle;
+                self.reset_taste_confirm = false;
+                self.exporting_data = false;
                 self.status = Load::Idle;
+                self.proxy = Load::Idle;
+                self.proxy_input.clear();
+                self.proxy_busy = false;
+                self.proxy_note = None;
                 self.lyrics = None;
                 self.lyrics_retried.clear();
                 self.liked.clear();
@@ -3117,6 +3195,133 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(e) => Task::batch([self.toast(format!("Rule not removed: {e}")), self.enter(Route::Privacy)]),
             },
+            Message::PrivacySettingsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::PrivacySettingsLoaded(_, r) => match r {
+                Ok(p) => {
+                    self.privacy_settings = Load::Ready(p);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.privacy_settings, Load::Ready(_)) {
+                        a.privacy_settings = Load::Failed(e);
+                    }
+                }),
+            },
+            Message::SetVisitorReporting(on) => {
+                if let Load::Ready(p) = &mut self.privacy_settings {
+                    p.visitor_reporting = on;
+                }
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move { c.set_visitor_reporting(on).await.map_err(err) },
+                    move |r| Message::PrivacySettingsSaved(session, false, r),
+                )
+            }
+            Message::ResetVisitorId => {
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move { c.reset_visitor_id().await.map_err(err) },
+                    move |r| Message::PrivacySettingsSaved(session, true, r),
+                )
+            }
+            Message::PrivacySettingsSaved(session, _, _) if session != self.session_gen => Task::none(),
+            Message::PrivacySettingsSaved(_, is_reset, r) => match r {
+                Ok(p) => {
+                    let msg = if is_reset {
+                        "Anonymous YouTube ID wiped".to_owned()
+                    } else if p.visitor_reporting {
+                        "YouTube personalized shelves enabled".to_owned()
+                    } else {
+                        "YouTube play reporting paused (local-only Genius)".to_owned()
+                    };
+                    self.privacy_settings = Load::Ready(p);
+                    self.feed = Load::Idle;
+                    clear_cached_feed(&self.login.0);
+                    self.toast(msg)
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    let _ = a.toast(format!("Not changed: {e}"));
+                }),
+            },
+            Message::ExportData => {
+                if self.exporting_data {
+                    return Task::none();
+                }
+                self.exporting_data = true;
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move {
+                        let (raw_name, bytes) = c.export_data_bytes().await.map_err(err)?;
+                        let filename = std::path::Path::new(&raw_name)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                            .unwrap_or("tapedeck-export.json")
+                            .to_owned();
+                        let home = std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(std::path::PathBuf::from);
+                        let base_dir = home
+                            .as_ref()
+                            .map(|h| h.join("Downloads"))
+                            .filter(|d| d.is_dir())
+                            .or(home)
+                            .unwrap_or_else(std::env::temp_dir);
+                        let mut dest = base_dir.join(&filename);
+                        if dest.exists() {
+                            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("tapedeck-export").to_owned();
+                            let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("json").to_owned();
+                            for n in 1..1000 {
+                                let cand = base_dir.join(format!("{stem}-{n}.{ext}"));
+                                if !cand.exists() {
+                                    dest = cand;
+                                    break;
+                                }
+                            }
+                        }
+                        write_private_file(&dest, &bytes).map_err(|e| e.to_string())?;
+                        Ok(dest.to_string_lossy().into_owned())
+                    },
+                    move |r| Message::DataExported(session, r),
+                )
+            }
+            Message::DataExported(session, _) if session != self.session_gen => Task::none(),
+            Message::DataExported(_, r) => {
+                self.exporting_data = false;
+                match r {
+                    Ok(path) => self.toast(format!("Exported to {path}")),
+                    Err(e) => self.failed_or_signed_out(e, |a, e| {
+                        let _ = a.toast(format!("Export failed: {e}"));
+                    }),
+                }
+            }
+            Message::ResetTaste => {
+                if !self.reset_taste_confirm {
+                    self.reset_taste_confirm = true;
+                    return Task::none();
+                }
+                self.reset_taste_confirm = false;
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(async move { c.reset_taste().await.map_err(err) }, move |r| Message::TasteReset(session, r))
+            }
+            Message::TasteReset(session, _) if session != self.session_gen => Task::none(),
+            Message::TasteReset(_, r) => match r {
+                Ok(res) => {
+                    self.history_list = Load::Ready(Vec::new());
+                    self.layout_history();
+                    self.feed = Load::Idle;
+                    clear_cached_feed(&self.login.0);
+                    if let Load::Ready(p) = &mut self.privacy_settings
+                        && res.visitor_reset
+                    {
+                        p.has_visitor_id = false;
+                    }
+                    self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed))
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    let _ = a.toast(format!("Reset failed: {e}"));
+                }),
+            },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
             Message::ImportPath(p) => self.send_export(vec![p]),
             // A drop on the sign-in screen, or while an upload is on its way, is not an import.
@@ -3194,6 +3399,111 @@ impl App {
                         Task::none()
                     }
                     Err(e) => self.toast(format!("Check failed: {e}")),
+                }
+            }
+            Message::ProxyLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::ProxyLoaded(_, r) => match r {
+                Ok(p) => {
+                    if !self.proxy_busy {
+                        self.proxy_input = p.url.clone().unwrap_or_default();
+                    }
+                    self.proxy = Load::Ready(p);
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e.contains("403") || !matches!(a.proxy, Load::Ready(_)) {
+                        a.proxy = Load::Failed(e);
+                    }
+                }),
+            },
+            Message::ProxyInput(v) => {
+                self.proxy_input = v;
+                self.proxy_note = None;
+                Task::none()
+            }
+            Message::TestProxy => {
+                if self.proxy_busy {
+                    return Task::none();
+                }
+                self.proxy_busy = true;
+                self.proxy_note = None;
+                let url = {
+                    let t = self.proxy_input.trim().to_owned();
+                    (!t.is_empty()).then_some(t)
+                };
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move { c.test_proxy(url.as_deref()).await.map_err(err) },
+                    move |r| Message::ProxyTested(session, r),
+                )
+            }
+            Message::ProxyTested(session, _) if session != self.session_gen => Task::none(),
+            Message::ProxyTested(_, r) => {
+                self.proxy_busy = false;
+                match r {
+                    Ok(res) => {
+                        self.proxy_note = Some((res.ok, res.detail.clone()));
+                        self.toast(res.detail)
+                    }
+                    Err(e) => self.failed_or_signed_out(e, |a, e| {
+                        a.proxy_note = Some((false, e.clone()));
+                        let _ = a.toast(format!("Proxy test failed: {e}"));
+                    }),
+                }
+            }
+            Message::SaveProxy => {
+                if self.proxy_busy {
+                    return Task::none();
+                }
+                self.proxy_busy = true;
+                self.proxy_note = None;
+                let url = {
+                    let t = self.proxy_input.trim().to_owned();
+                    (!t.is_empty()).then_some(t)
+                };
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move { c.set_proxy(url.as_deref()).await.map_err(err) },
+                    move |r| Message::ProxySaved(session, r),
+                )
+            }
+            Message::ClearProxy => {
+                if self.proxy_busy {
+                    return Task::none();
+                }
+                self.proxy_busy = true;
+                self.proxy_note = None;
+                let (c, session) = (self.client.clone(), self.session_gen);
+                Task::perform(
+                    async move { c.set_proxy(None).await.map_err(err) },
+                    move |r| Message::ProxySaved(session, r),
+                )
+            }
+            Message::ProxySaved(session, _) if session != self.session_gen => Task::none(),
+            Message::ProxySaved(_, r) => {
+                self.proxy_busy = false;
+                match r {
+                    Ok(p) => {
+                        self.proxy_input = p.url.clone().unwrap_or_default();
+                        if let Load::Ready(s) = &mut self.status {
+                            s.proxy_configured = Some(p.configured);
+                            s.proxy_url = p.url.clone();
+                        }
+                        self.feed = Load::Idle;
+                        clear_cached_feed(&self.login.0);
+                        let msg = if p.configured {
+                            "Proxy saved and applied live".to_owned()
+                        } else {
+                            "Proxy cleared — using direct / system VPN".to_owned()
+                        };
+                        self.proxy = Load::Ready(p);
+                        self.proxy_note = Some((true, msg.clone()));
+                        self.toast(msg)
+                    }
+                    Err(e) => self.failed_or_signed_out(e, |a, e| {
+                        a.proxy_note = Some((false, e.clone()));
+                        let _ = a.toast(format!("Proxy not saved: {e}"));
+                    }),
                 }
             }
             Message::PairPhone => {
@@ -4444,6 +4754,7 @@ impl App {
                 self.queue_focus = None;
                 self.history_focus = None;
                 self.history_confirm = false;
+                self.reset_taste_confirm = false;
                 self.pl_confirm = false;
                 self.pl_hold = None;
                 self.account = None;
@@ -5962,6 +6273,53 @@ mod tests {
         let _ = app.view();
     }
 
+    #[test]
+    fn privacy_data_visitor_and_proxy_controls_roundtrip() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Privacy));
+        let _ = app.update(Message::PrivacySettingsLoaded(
+            app.session_gen,
+            Ok(PrivacySettings { visitor_reporting: true, has_visitor_id: true }),
+        ));
+        let _ = app.update(Message::StatusLoaded(app.session_gen, Ok(status(true))));
+        let _ = app.view();
+
+        let _ = app.update(Message::SetVisitorReporting(false));
+        assert_eq!(app.privacy_settings.ready().map(|p| p.visitor_reporting), Some(false));
+        let _ = app.update(Message::ResetTaste);
+        assert!(app.reset_taste_confirm);
+        let _ = app.update(Message::ResetTaste);
+        assert!(!app.reset_taste_confirm);
+        let _ = app.update(Message::TasteReset(app.session_gen, Ok(ResetTasteResult { removed: 12, visitor_reset: true })));
+        assert_eq!(app.privacy_settings.ready().map(|p| p.has_visitor_id), Some(false));
+
+        // Toggling reporting when has_visitor_id == false must show the toggle toast, not "wiped".
+        let _ = app.update(Message::PrivacySettingsSaved(
+            app.session_gen,
+            false,
+            Ok(PrivacySettings { visitor_reporting: false, has_visitor_id: false }),
+        ));
+        assert!(app.toast.as_ref().is_some_and(|(_, m, _)| m.contains("paused")));
+
+        let _ = app.update(Message::Go(Route::System));
+        let _ = app.update(Message::ProxyLoaded(
+            app.session_gen,
+            Ok(ProxyInfo { configured: false, url: None, has_password: false, scheme: None }),
+        ));
+        let _ = app.update(Message::ProxyInput("socks5://127.0.0.1:1080".into()));
+        let _ = app.update(Message::ProxySaved(
+            app.session_gen,
+            Ok(ProxyInfo {
+                configured: true,
+                url: Some("socks5://127.0.0.1:1080".into()),
+                has_password: false,
+                scheme: Some("socks5".into()),
+            }),
+        ));
+        assert_eq!(app.status.ready().and_then(|s| s.proxy_configured), Some(true));
+        let _ = app.view();
+    }
+
     fn status(youtube: bool) -> Status {
         Status {
             version: "0.2.0".into(),
@@ -5975,6 +6333,8 @@ mod tests {
             private_rules: Some(3),
             events: Some(214),
             library: Some("/music/tapedeck".into()),
+            proxy_configured: Some(false),
+            proxy_url: None,
         }
     }
 

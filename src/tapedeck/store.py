@@ -991,6 +991,82 @@ class Store:
             outside = db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,))
             return cur.rowcount + outside.rowcount
 
+    def reset_taste(self) -> int:
+        """Remove listening history, outside plays, dislikes and onboarding picks for this account.
+        Likes, playlists and downloaded library files are untouched; songs whose latest opinion was
+        dislike never resurrect as liked."""
+        wipe_events = (*self.LISTENING, "dislike")
+        with self._write_tx() as db:
+            # Find songs whose latest opinion is 'dislike' so removing dislike doesn't resurrect an earlier 'like'.
+            disliked_now = [v for v, (ev, _) in self._latest(("like", "unlike", "dislike")).items() if ev == "dislike"]
+            removed = 0
+            for i in range(0, len(disliked_now), 500):
+                chunk = disliked_now[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                removed += db.execute(
+                    f"DELETE FROM events WHERE account=? AND event IN ('like','unlike') AND video_id IN ({marks})",
+                    (self.account, *chunk),
+                ).rowcount
+            cur = db.execute(f"DELETE FROM events WHERE account=? AND event IN ({','.join('?' * len(wipe_events))})",
+                             (self.account, *wipe_events))
+            outside = db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,))
+            picks = db.execute("DELETE FROM picks WHERE account=?", (self.account,))
+            return removed + cur.rowcount + outside.rowcount + picks.rowcount
+
+    def export_account(self, *, include_private_rules: bool = False) -> dict:
+        """All user-owned listening data for this account as plain dicts (never credentials or tokens)."""
+        db = self.db
+        started_tx = not db.in_transaction
+        if started_tx:
+            db.execute("BEGIN")
+        try:
+            events = [
+                {
+                    "ts": r["ts"],
+                    "video_id": r["video_id"],
+                    "title": r["title"],
+                    "artists": _row_artists(r),
+                    "album": r["album"],
+                    "album_id": r["album_id"],
+                    "artist_id": r["artist_id"],
+                    "cover": r["cover"],
+                    "duration": r["duration"],
+                    "event": r["event"],
+                    "imported": bool(r["imported"]),
+                }
+                for r in db.execute(
+                    "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
+                    " event, imported FROM events WHERE account=? ORDER BY ts ASC, rowid ASC",
+                    (self.account,),
+                )
+            ]
+            outside_plays = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT source, ts, title, artist, album, ms, spotify_id FROM outside_plays"
+                    " WHERE account=? ORDER BY ts ASC",
+                    (self.account,),
+                )
+            ]
+            playlists = []
+            for pl in self.playlists():
+                playlists.append({**pl, "items": self.playlist_items(pl["id"])})
+            return {
+                "version": 1,
+                "exported_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+                "account": self.account,
+                "display_name": self.display_name(),
+                "events": events,
+                "outside_plays": outside_plays,
+                "playlists": playlists,
+                "followed_artists": self.followed_artists(),
+                "picks": self.picks(),
+                "private_rules": self.rules() if include_private_rules else [],
+            }
+        finally:
+            if started_tx and db.in_transaction:
+                db.rollback()
+
     def recently_played(self, n: int = 50) -> set[str]:
         if n <= 0:
             return set()
@@ -1344,6 +1420,19 @@ class Store:
         with self._write_tx() as db:
             cur = db.execute("DELETE FROM settings WHERE key LIKE 'backrooms:%' AND key != ?", (f"backrooms:{keep}",))
             return cur.rowcount
+
+    # ---- visitor reporting ------------------------------------------------------------------
+    def visitor_reporting(self) -> bool:
+        """Whether the owner's public plays tune an anonymous YouTube Music visitor (on by default)."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='visitor_reporting'").fetchone()
+        return bool(json.loads(row[0])) if row else True
+
+    def set_visitor_reporting(self, enabled: bool) -> bool:
+        if type(enabled) is not bool:
+            raise ValueError("visitor_reporting must be a boolean")
+        with self._write_tx() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('visitor_reporting', ?)", (json.dumps(enabled),))
+        return enabled
 
     # ---- agent permissions -------------------------------------------------------------------
     def permissions(self) -> dict:

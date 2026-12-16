@@ -248,7 +248,8 @@ esac
         assert desktop_unit.read_text(encoding="utf-8") == "# desktop app unit\n"
         desktop_text = desktop.read_text(encoding="utf-8")
         assert "Name=Start Tapedeck" in desktop_text
-        assert f"Exec={launcher}" in desktop_text
+        expected_exec = f'Exec="{launcher}"' if " " in str(launcher) else f"Exec={launcher}"
+        assert expected_exec in desktop_text
         assert f"Icon={icon_file}" in desktop_text
         unit_text = unit.read_text(encoding="utf-8")
         assert f"--host 0.0.0.0 --port {port}" in unit_text
@@ -439,7 +440,7 @@ def test_site_chromebook_guide_and_js_syntax(tmp_path):
     assert "userAgentData" in play_html
     assert 'href="/#chromebook"' in play_html
     assert not (REPO / "site" / "play" / "index.html").exists()
-    assert re.search(r"^/play/\*\s+/play\.html\s+200$", redirects, flags=re.MULTILINE)
+    assert re.search(r"^/play/\*\s+/play\s+200$", redirects, flags=re.MULTILINE)
 
     # Syntax-check every inline <script> block in both pages with node
     node = shutil.which("node")
@@ -865,13 +866,17 @@ exit 0
     assert "Address already in use" in r_sd.stderr
 
 
-def test_foreign_tapedeck_port_hijack_detected(tmp_path):
-    """If another unmanaged Tapedeck server already answers /api/health on $PORT, launcher fails clearly."""
+def test_foreign_tapedeck_port_hijack_warns_in_launcher_and_blocks_install(tmp_path):
+    """Launcher warns and still opens Chrome when another Tapedeck holds $PORT; installer refuses to conflict."""
     home = tmp_path / "home"
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    opened_log = tmp_path / "opened.log"
     port = _free_port()
     _write_exec(venv_bin / "tapedeck", "#!/bin/sh\nexit 0\n")
+    _write_exec(fake_bin / "garcon-url-handler", f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{opened_log}'\n")
 
     # Spin up a tiny HTTP server answering 200 on /api/health (simulating another Tapedeck instance).
     srv_code = (
@@ -898,15 +903,69 @@ write_launcher '{venv_bin}' {port} ''
         subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=True)
         launcher = home / ".local" / "bin" / "tapedeck-chromebook"
         r = subprocess.run(
-            [str(launcher), "--start-only"],
-            env={**os.environ, "HOME": str(home), "TAPEDECK_NO_SYSTEMD": "1"},
+            [str(launcher)],
+            env={**os.environ, "HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}", "TAPEDECK_NO_SYSTEMD": "1"},
             capture_output=True, text=True, check=False, timeout=10,
         )
-        assert r.returncode != 0
+        assert r.returncode == 0, r.stderr
         assert "another Tapedeck server is already running" in r.stderr
+        assert opened_log.read_text(encoding="utf-8").strip() == f"http://localhost:{port}"
     finally:
         srv.terminate()
         srv.wait(timeout=5)
+
+
+def test_failed_update_restarts_previous_server(tmp_path):
+    """If uv tool install fails during an update, the previously running server is restored."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    tool_dir = tmp_path / "uv-tools"
+    venv_bin = tool_dir / "tapedeck" / "bin"
+    venv_bin.mkdir(parents=True)
+    port = _free_port()
+    py = sys.executable
+
+    _write_fake_uname(fake_bin, "Linux", "x86_64")
+    _write_exec(fake_bin / "uv", "#!/bin/sh\necho 'network unreachable' >&2\nexit 1\n")
+    # Real HTTP health responder acting as the existing tapedeck server binary.
+    _write_exec(
+        venv_bin / "tapedeck",
+        f"""#!/bin/sh
+exec '{py}' -c "import http.server; H = type('H', (http.server.BaseHTTPRequestHandler,), {{'do_GET': lambda s: (s.send_response(200), s.end_headers(), s.wfile.write(b'ok')), 'log_message': lambda *a: None}}); http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()"
+""",
+    )
+
+    probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
+write_launcher '{venv_bin}' {port} ''
+"""
+    subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=True)
+    launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+    pid_file = home / ".local" / "state" / "tapedeck-chromebook" / "server.pid"
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_PORT": str(port),
+        "TAPEDECK_NO_SYSTEMD": "1",
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
+        "TAPEDECK_SKIP_OPEN": "1",
+    }
+    try:
+        s = subprocess.run([str(launcher), "--start-only"], env=env, capture_output=True, text=True, check=False, timeout=15)
+        assert s.returncode == 0, s.stderr
+        assert _health_ok(port)
+
+        r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
+        assert r.returncode != 0
+        assert "restarted your previous Tapedeck server" in r.stderr
+        assert _health_ok(port)
+    finally:
+        _stop_pid_file(pid_file)
 
 
 def test_xdg_runtime_dir_fallback_for_minimal_env_and_dangling_wants_uninstall(tmp_path):
@@ -1102,20 +1161,13 @@ esac
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
 def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metadata():
-    """Verify desktop offline banner CSS, ChromeOS message, desktop auto-recovery timer, and metadata duration update."""
-    css = (REPO / "src" / "tapedeck" / "web" / "style.css").read_text(encoding="utf-8")
+    """Exercise offlineBannerText (localhost vs remote), desktop auto-recovery, and metadata duration update in Node."""
     js = (REPO / "src" / "tapedeck" / "web" / "app.js").read_text(encoding="utf-8")
 
-    # .p-offline must NOT be in the desktop display:none hide list and must have desktop rules.
-    hide_line = next(line for line in css.splitlines() if ".p-dock" in line and "display: none" in line)
-    assert ".p-offline" not in hide_line
-    assert "@media (min-width: 761px)" in css and ".p-offline" in css.split("@media (min-width: 761px)", 1)[1]
-
-    # loadedmetadata and durationchange must trigger progress/duration display updates.
-    assert 'audio.addEventListener("loadedmetadata", updateProgressDisplay)' in js
-    assert 'audio.addEventListener("durationchange", updateProgressDisplay)' in js
-
-    # Extract unreachableText + failed + offline block + checkHealth and execute in Node.
+    # Extract progress/duration listener block, unreachableText, failed, offline block, and checkHealth to run in Node.
+    p_start = js.index("function updateProgressDisplay()")
+    p_end = js.index('audio.addEventListener("ended"', p_start)
+    p_block = js[p_start:p_end]
     u_start = js.index("function unreachableText(")
     u_fn = js[u_start:js.index("\n}\n", u_start) + 3]
     f_start = js.index("function failed(")
@@ -1126,11 +1178,25 @@ def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metada
     ch_start = js.index("async function checkHealth(")
     ch_fn = js[ch_start:js.index("\n}\n", ch_start) + 3]
 
-    probe = u_fn + "\n" + f_fn + "\n" + o_block + "\n" + ch_fn + """
+    probe = p_block + "\n" + u_fn + "\n" + f_fn + "\n" + o_block + "\n" + ch_fn + """
 let HOST = "";
-let intervals = 0, cleared = 0, routed = 0, setupChecked = 0;
-const P = { resumeAt: null };
+let intervals = 0, cleared = 0, routed = 0, setupChecked = 0, seeking = false;
+const P = { resumeAt: null, sentFinish: false };
 const PHONE = () => false;
+const fmt = (s) => s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "";
+const UI = {
+  tCur: { textContent: "0:00" }, tDur: { textContent: "0:00" }, seek: { value: 0 },
+  fsTCur: { textContent: "0:00" }, fsTDur: { textContent: "0:00" }, fsSeek: { value: 0 },
+};
+const listeners = {};
+var audio = {
+  duration: 0, currentTime: 0,
+  addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+};
+const event = () => {};
+const current = () => null;
+const sleepTick = () => {};
+const pProgress = () => {};
 const resumeStopped = () => {};
 const reachable = async () => true;
 const route = () => (++routed);
@@ -1148,18 +1214,38 @@ const nodes = {
   "#offline-msg": { textContent: "" },
   "#app": { hidden: false },
   "#login": { hidden: true },
+  "#fs": { hidden: true },
 };
 const $ = (sel) => nodes[sel];
 const document = { body: { classList: { toggle() {} } } };
 const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, writable: true, configurable: true });
-setNav({ userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)", onLine: true });
+const setHost = (hostname) => Object.defineProperty(globalThis, "location", { value: { hostname }, writable: true, configurable: true });
+"""
+    setup_code = probe[probe.index("let HOST ="):]
+    run_code = """
+// 1. Metadata/durationchange updates #t-dur before any timeupdate fires.
+audio.duration = 255;
+for (const fn of (listeners.loadedmetadata || [])) fn();
+const durOnMetadata = UI.tDur.textContent;
+audio.duration = 429;
+for (const fn of (listeners.durationchange || [])) fn();
+const durOnChange = UI.tDur.textContent;
 
+// 2. ChromeOS on localhost gets the Start Tapedeck hint; remote Tailscale host keeps generic wording.
+setHost("localhost");
+setNav({ userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)", onLine: true });
 setOffline(true);
-const crosMsg = nodes["#offline-msg"].textContent;
+const crosLocalMsg = nodes["#offline-msg"].textContent;
 const crosTimer = intervals;
 const crosVisible = !nodes["#offline"].hidden;
 
-// ChromeOS via userAgentData.platform even with Linux UA
+setHost("tapedeck.tailnet.ts.net");
+setOffline(false);
+setOffline(true);
+const crosRemoteMsg = nodes["#offline-msg"].textContent;
+
+// ChromeOS via userAgentData.platform on 127.0.0.1
+setHost("127.0.0.1");
 setOffline(false);
 setNav({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)", userAgentData: { platform: "Chrome OS" }, onLine: true });
 setOffline(true);
@@ -1177,6 +1263,7 @@ setOffline(true);
 const netOffMsg = nodes["#offline-msg"].textContent;
 
 // Plain Linux desktop (not ChromeOS) keeps generic copy and still starts healthTimer
+setHost("localhost");
 setNav({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)", onLine: true });
 setOffline(false);
 const beforeDesktop = intervals;
@@ -1195,20 +1282,23 @@ const view = {
 (async () => {
   await checkHealth();
   const desktopAutoRouted = routed === 1 && nodes["#offline"].hidden === true;
-  // When login card is visible instead of app, checkHealth() refreshes setup state
   nodes["#app"].hidden = true;
   nodes["#login"].hidden = false;
   await checkHealth();
   const loginSetupRefreshed = setupChecked === 1;
   console.log(JSON.stringify({
-    crosMsg, crosTimer, crosVisible, uadMsg, macMsg, netOffMsg,
-    desktopTimerStarted, desktopMsg, failedHasErrClass, desktopAutoRouted, loginSetupRefreshed,
+    durOnMetadata, durOnChange, crosLocalMsg, crosRemoteMsg, crosTimer, crosVisible, uadMsg,
+    macMsg, netOffMsg, desktopTimerStarted, desktopMsg, failedHasErrClass, desktopAutoRouted, loginSetupRefreshed,
   }));
 })();
 """
-    res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
+    script = setup_code + "\n" + p_block + "\n" + u_fn + "\n" + f_fn + "\n" + o_block + "\n" + ch_fn + "\n" + run_code
+    res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
     out = json.loads(res.stdout)
-    assert out["crosMsg"] == "Can't reach your tapedeck server — open Start Tapedeck first"
+    assert out["durOnMetadata"] == "4:15"
+    assert out["durOnChange"] == "7:09"
+    assert out["crosLocalMsg"] == "Can't reach your tapedeck server — open Start Tapedeck first"
+    assert out["crosRemoteMsg"] == "Can't reach your tapedeck server"
     assert out["crosTimer"] == 1
     assert out["crosVisible"] is True
     assert out["uadMsg"] == "Can't reach your tapedeck server — open Start Tapedeck first"

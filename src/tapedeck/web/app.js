@@ -2685,8 +2685,12 @@ function isChromeOS() {
   const plat = (navigator.userAgentData && navigator.userAgentData.platform) || "";
   return /CrOS/.test(navigator.userAgent || "") || /chrome\s*os/i.test(plat);
 }
+function isLocalHost() {
+  const h = (typeof location !== "undefined" && location.hostname) || "";
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
 function offlineBannerText(host, online) {
-  if (host !== "mac" && online !== false && isChromeOS()) {
+  if (host !== "mac" && online !== false && isChromeOS() && isLocalHost()) {
     return "Can't reach your tapedeck server — open Start Tapedeck first";
   }
   return unreachableText(host, online);

@@ -54,6 +54,16 @@ def test_js_runtime_prefers_venv_node_over_system_node_when_deno_absent(tmp_path
     assert config.js_runtimes() == {"node": {"path": str(venv_node)}}
 
 
+def test_js_runtime_ignores_cwd_when_sys_executable_is_empty(tmp_path, monkeypatch):
+    cwd_deno = tmp_path / "deno"
+    cwd_deno.write_text("#!/bin/sh\n")
+    cwd_deno.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config.sys, "executable", "")
+    monkeypatch.setattr(config.shutil, "which", lambda n: "/usr/bin/node" if n == "node" else None)
+    assert config.js_runtimes() == {"node": {"path": "/usr/bin/node"}}
+
+
 def test_env_file_strips_quotes_and_export(tmp_path, monkeypatch):
     import os
     f = tmp_path / "env"

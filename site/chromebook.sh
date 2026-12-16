@@ -135,7 +135,7 @@ ensure_library_env() {
 }
 
 # Writes what this install was set up with, so a plain re-run (the update command) and the server after a
-# restart keep the same port, data, and library folders.
+# restart keep the same port and data folder (TAPEDECK_LIBRARY is persisted by ensure_library_env).
 remember_settings() {
   port="$1"
   if [ "$(read_env_var TAPEDECK_PORT)" != "$port" ]; then
@@ -145,12 +145,6 @@ remember_settings() {
     exp_data="$(expand_tilde "$TAPEDECK_DATA")"
     if [ "$(read_env_var TAPEDECK_DATA)" != "$exp_data" ]; then
       set_env_var TAPEDECK_DATA "$exp_data"
-    fi
-  fi
-  if [ -n "${TAPEDECK_LIBRARY:-}" ]; then
-    exp_lib="$(expand_tilde "$TAPEDECK_LIBRARY")"
-    if [ "$(read_env_var TAPEDECK_LIBRARY)" != "$exp_lib" ]; then
-      set_env_var TAPEDECK_LIBRARY "$exp_lib"
     fi
   fi
 }
@@ -490,9 +484,8 @@ start_server() {
     if service_active || [ -n "\$(fallback_pid)" ]; then
       return 0
     fi
-    printf 'tapedeck: another Tapedeck server is already running on port %s (not managed by %s).\n' "\$PORT" "\$UNIT_NAME" >&2
-    printf 'tapedeck: stop it first, or re-run the installer with TAPEDECK_PORT=<free-port>.\n' >&2
-    return 1
+    printf 'tapedeck: another Tapedeck server is already running on port %s (not managed by %s); opening it.\n' "\$PORT" "\$UNIT_NAME" >&2
+    return 0
   fi
   mkdir -p "\$STATE_DIR"
   chmod 0700 "\$STATE_DIR"
@@ -670,33 +663,78 @@ do_install() {
   ensure_git
   UV_BIN="$(ensure_uv)"
 
+  prev_running=""
   if has_user_systemd; then
+    if systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then
+      prev_running="systemd"
+    fi
     systemctl --user stop "$UNIT_NAME" >/dev/null 2>&1 || true
+  fi
+  if [ -z "$prev_running" ] && [ -f "$PID_FILE" ]; then
+    old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    case "$old_pid" in
+      *[!0-9]*|"") ;;
+      *)
+        if kill -0 "$old_pid" 2>/dev/null && pid_is_tapedeck "$old_pid"; then
+          prev_running="fallback"
+        fi
+        ;;
+    esac
   fi
   stop_fallback_pid
 
+  restore_previous_server() {
+    if [ "$prev_running" = "systemd" ] && [ -f "$UNIT_FILE" ] && has_user_systemd; then
+      if systemctl --user start "$UNIT_NAME" >/dev/null 2>&1; then
+        err "update failed; restarted your previous Tapedeck server."
+        return 0
+      fi
+    elif [ "$prev_running" = "fallback" ] && [ -x "$LAUNCHER" ]; then
+      if TAPEDECK_WAIT="${TAPEDECK_WAIT:-15}" "$LAUNCHER" --start-only >/dev/null 2>&1; then
+        err "update failed; restarted your previous Tapedeck server."
+        return 0
+      fi
+    fi
+    if [ -n "$prev_running" ]; then
+      err "update failed and Tapedeck was stopped. Open 'Start Tapedeck' to start it again."
+    fi
+  }
+
   say "Installing Tapedeck and its audio tools (this takes a minute on first run)..."
-  "$UV_BIN" tool install --python 3.13 --with "deno>=2.0,<3" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
+  if ! "$UV_BIN" tool install --python 3.13 --with "deno>=2.0,<3" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"; then
+    restore_previous_server
+    exit 1
+  fi
 
   TOOL_DIR="$("$UV_BIN" tool dir 2>/dev/null || printf '%s\n' "$HOME/.local/share/uv/tools")"
   VENV_BIN="$TOOL_DIR/tapedeck/bin"
   if [ ! -x "$VENV_BIN/tapedeck" ]; then
     err "tapedeck executable not found at $VENV_BIN/tapedeck"
+    restore_previous_server
     exit 1
   fi
   deno_err=""
   node_err=""
   if [ ! -x "$VENV_BIN/deno" ] || ! deno_err="$("$VENV_BIN/deno" --version 2>&1)"; then
-    say "deno could not run on this CPU; falling back to Node.js 22+..." >&2
-    "$UV_BIN" tool install --python 3.13 --with "nodejs-wheel>=22" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
+    if [ ! -x "$VENV_BIN/deno" ]; then
+      say "deno was not found in the install; falling back to Node.js 22+..." >&2
+    else
+      say "deno could not run on this CPU; falling back to Node.js 22+..." >&2
+    fi
+    if ! "$UV_BIN" tool install --python 3.13 --with "nodejs-wheel>=22" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"; then
+      restore_previous_server
+      exit 1
+    fi
     if [ ! -x "$VENV_BIN/tapedeck" ]; then
       err "tapedeck executable not found at $VENV_BIN/tapedeck"
+      restore_previous_server
       exit 1
     fi
     if [ ! -x "$VENV_BIN/node" ] || ! node_err="$("$VENV_BIN/node" --version 2>&1)"; then
       err "no working JavaScript runtime (deno or node) could be installed for YouTube playback."
       [ -n "$deno_err" ] && err "deno: $deno_err"
       [ -n "$node_err" ] && err "node: $node_err"
+      restore_previous_server
       exit 1
     fi
   fi

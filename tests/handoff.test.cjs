@@ -163,7 +163,7 @@ function landing(userAgent, pathname = "/play/dQw4w9WgXcQ", search = "?t=42", ex
 }
 
 test("download landing opens a validated song on desktop and offers the matching installer", () => {
-  assert.match(readFileSync("site/_redirects", "utf8"), /^\/play\/\*\s+\/play\.html\s+200$/m);
+  assert.match(readFileSync("site/_redirects", "utf8"), /^\/play\/\*\s+\/play\s+200$/m);
   for (const [ua, os] of [["Windows NT", "windows"], ["Macintosh", "mac"], ["X11 Linux", "linux"]]) {
     const page = landing(ua);
     assert.equal(page.location.opened, "tapedeck://play/dQw4w9WgXcQ?t=42");

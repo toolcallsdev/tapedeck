@@ -90,6 +90,8 @@ def load_env_file(path: Path | None = None) -> None:
 
 
 def _venv_runtime(name: str) -> str | None:
+    if not sys.executable:
+        return None
     bin_dir = Path(sys.executable).parent
     for candidate in (bin_dir / name, bin_dir / f"{name}.exe"):
         if candidate.is_file() and os.access(candidate, os.X_OK):

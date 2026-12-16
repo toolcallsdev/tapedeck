@@ -1215,7 +1215,9 @@ function loadingShelves() {
     h("div", { class: "row" }, Array.from({ length: 6 }, () => h("div", { class: "card" }, h("div", { class: "art" }), h("div", { class: "t" }), h("div", { class: "a" }))))));
 }
 function failed(err, retry) {
-  return empty("warning", err.message, h("div", { style: "margin-top:12px" }, h("button", { class: "btn", onclick: retry }, icon("arrow-clockwise"), "Try again")));
+  const el = empty("warning", err.message, h("div", { style: "margin-top:12px" }, h("button", { class: "btn", onclick: retry }, icon("arrow-clockwise"), "Try again")));
+  el.classList.add("err");
+  return el;
 }
 function page(title, ...tools) { return h("div", { class: "toolbar" }, h("h1", { text: title }), ...tools); }
 
@@ -2735,7 +2737,8 @@ function resumeStopped() {
 async function checkHealth() {
   if (!(await reachable())) return;  // still unreachable
   setOffline(false);
-  if (!$("#app").hidden && view.querySelector(".p-mt.err")) route();
+  if (!$("#app").hidden && view.querySelector(".p-mt.err, .empty.err")) route();
+  else if (!$("#login").hidden) checkSetup();
 }
 window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);

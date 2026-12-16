@@ -549,12 +549,12 @@ def test_tilde_expansion_and_read_env_var_quotes(tmp_path):
     workdir = tmp_path / "cwd"
     workdir.mkdir()
     env_file = tmp_path / "env"
-    env_file.write_text(
-        "TAPEDECK_DATA='~/quoted-data'\n"
-        'export TAPEDECK_LIBRARY="~/quoted-lib"\n'
-        "TAPEDECK_APOSTROPHE=\"/home/o'brien/music\"\n"
-        "TAPEDECK_BACKSLASH='/tmp/a\\b'\n",
-        encoding="utf-8",
+    env_file.write_bytes(
+        b"TAPEDECK_DATA='~/quoted-data'\n"
+        b'export TAPEDECK_LIBRARY="~/quoted-lib"\n'
+        b"TAPEDECK_APOSTROPHE=\"/home/o'brien/music\"\n"
+        b"TAPEDECK_BACKSLASH='/tmp/a\\b'\n"
+        b"TAPEDECK_CRLF='crlf-val'\r\n",
     )
     probe = _script_functions() + f"""
 HOME='{home}'
@@ -563,6 +563,7 @@ printf 'RD_DATA=%s\\n' "$(read_env_var TAPEDECK_DATA)"
 printf 'RD_LIB=%s\\n' "$(read_env_var TAPEDECK_LIBRARY)"
 printf 'RD_APO=%s\\n' "$(read_env_var TAPEDECK_APOSTROPHE)"
 printf 'RD_BS=%s\\n' "$(read_env_var TAPEDECK_BACKSLASH)"
+printf 'RD_CRLF=%s\\n' "$(read_env_var TAPEDECK_CRLF)"
 printf 'RES_DATA=%s\\n' "$(resolve_data_dir)"
 printf 'RES_LIB=%s\\n' "$(resolve_library_dir)"
 printf 'TILDE_ONLY=%s\\n' "$(expand_tilde '~')"
@@ -578,6 +579,7 @@ ensure_library_env "$(resolve_library_dir)"
     assert vals["RD_LIB"] == "~/quoted-lib"
     assert vals["RD_APO"] == "/home/o'brien/music"
     assert vals["RD_BS"] == r"/tmp/a\b"
+    assert vals["RD_CRLF"] == "crlf-val"
     assert vals["RES_DATA"] == str(home / "quoted-data")
     assert vals["RES_LIB"] == str(home / "quoted-lib")
     assert vals["TILDE_ONLY"] == str(home)
@@ -1022,7 +1024,7 @@ write_launcher '{venv_bin}' {port} ''
 
 
 def test_js_runtime_fallback_to_node_when_deno_fails(tmp_path):
-    """If deno fails to execute (e.g. SIGILL on unsupported CPU), installer falls back to nodejs-wheel-binaries>=22."""
+    """If deno fails to execute (e.g. SIGILL on unsupported CPU), installer falls back to nodejs-wheel>=22."""
     home = tmp_path / "home"
     home.mkdir()
     fake_bin = tmp_path / "fake-bin"
@@ -1055,7 +1057,7 @@ PYTHONPATH='{src_dir}' exec '{py}' -c 'import sys; from tapedeck.cli import main
 TDSH
     chmod 0755 '{venv_bin}/python' '{venv_bin}/tapedeck'
     case "$*" in
-      *nodejs-wheel-binaries*)
+      *"nodejs-wheel>=22"*)
         rm -f '{venv_bin}/deno'
         cat > '{venv_bin}/node' <<'NDSH'
 #!/bin/sh
@@ -1091,7 +1093,7 @@ esac
         r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
         assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
         assert "falling back to Node.js 22+" in r.stderr
-        assert "nodejs-wheel-binaries>=22" in uv_log.read_text(encoding="utf-8")
+        assert "nodejs-wheel>=22" in uv_log.read_text(encoding="utf-8")
         assert (venv_bin / "node").exists()
         assert _health_ok(port)
     finally:
@@ -1113,23 +1115,40 @@ def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metada
     assert 'audio.addEventListener("loadedmetadata", updateProgressDisplay)' in js
     assert 'audio.addEventListener("durationchange", updateProgressDisplay)' in js
 
-    # Extract unreachableText + isChromeOS + offlineBannerText + setOffline and execute in Node.
+    # Extract unreachableText + failed + offline block + checkHealth and execute in Node.
     u_start = js.index("function unreachableText(")
     u_fn = js[u_start:js.index("\n}\n", u_start) + 3]
+    f_start = js.index("function failed(")
+    f_fn = js[f_start:js.index("\n}\n", f_start) + 3]
     o_start = js.index("let healthTimer = null;")
     o_end = js.index("\n// /api/health", o_start)
     o_block = js[o_start:o_end]
+    ch_start = js.index("async function checkHealth(")
+    ch_fn = js[ch_start:js.index("\n}\n", ch_start) + 3]
 
-    probe = u_fn + "\n" + o_block + """
+    probe = u_fn + "\n" + f_fn + "\n" + o_block + "\n" + ch_fn + """
 let HOST = "";
-let intervals = 0, cleared = 0;
+let intervals = 0, cleared = 0, routed = 0, setupChecked = 0;
 const P = { resumeAt: null };
 const PHONE = () => false;
-const checkHealth = () => {};
 const resumeStopped = () => {};
+const reachable = async () => true;
+const route = () => (++routed);
+const checkSetup = () => (++setupChecked);
 const setInterval = () => (++intervals);
 const clearInterval = () => (++cleared);
-const nodes = { "#offline": { hidden: true }, "#offline-msg": { textContent: "" } };
+const h = (tag, attrs, ...children) => ({ tag, attrs, children });
+const icon = (name) => ({ icon: name });
+const empty = (ic, msg, ...extra) => {
+  const classes = new Set(["empty"]);
+  return { ic, msg, extra, classList: { add: (c) => classes.add(c), has: (c) => classes.has(c) } };
+};
+const nodes = {
+  "#offline": { hidden: true },
+  "#offline-msg": { textContent: "" },
+  "#app": { hidden: false },
+  "#login": { hidden: true },
+};
 const $ = (sel) => nodes[sel];
 const document = { body: { classList: { toggle() {} } } };
 const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, writable: true, configurable: true });
@@ -1165,7 +1184,27 @@ setOffline(true);
 const desktopTimerStarted = intervals > beforeDesktop;
 const desktopMsg = nodes["#offline-msg"].textContent;
 
-console.log(JSON.stringify({ crosMsg, crosTimer, crosVisible, uadMsg, macMsg, netOffMsg, desktopTimerStarted, desktopMsg }));
+// Desktop failed() adds .err to .empty and checkHealth() re-routes desktop failed views
+const failEl = failed(new Error("Failed to fetch"), () => {});
+const failedHasErrClass = failEl.classList.has("empty") && failEl.classList.has("err");
+const view = {
+  querySelector(sel) {
+    return sel.includes(".empty.err") ? failEl : null;
+  },
+};
+(async () => {
+  await checkHealth();
+  const desktopAutoRouted = routed === 1 && nodes["#offline"].hidden === true;
+  // When login card is visible instead of app, checkHealth() refreshes setup state
+  nodes["#app"].hidden = true;
+  nodes["#login"].hidden = false;
+  await checkHealth();
+  const loginSetupRefreshed = setupChecked === 1;
+  console.log(JSON.stringify({
+    crosMsg, crosTimer, crosVisible, uadMsg, macMsg, netOffMsg,
+    desktopTimerStarted, desktopMsg, failedHasErrClass, desktopAutoRouted, loginSetupRefreshed,
+  }));
+})();
 """
     res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
     out = json.loads(res.stdout)
@@ -1177,3 +1216,6 @@ console.log(JSON.stringify({ crosMsg, crosTimer, crosVisible, uadMsg, macMsg, ne
     assert out["netOffMsg"] == "Can't reach your tapedeck server"
     assert out["desktopTimerStarted"] is True
     assert out["desktopMsg"] == "Can't reach your tapedeck server"
+    assert out["failedHasErrClass"] is True
+    assert out["desktopAutoRouted"] is True
+    assert out["loginSetupRefreshed"] is True

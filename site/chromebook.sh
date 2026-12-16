@@ -44,7 +44,7 @@ read_env_var() {
       if (index(l, k "=") == 1) {
         v = substr(l, length(k) + 2)
         sub(/^[ \t]+/, "", v)
-        sub(/[ \t]+$/, "", v)
+        sub(/[ \t\r]+$/, "", v)
         if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\047" && substr(v, length(v), 1) == "\047"))) {
           v = substr(v, 2, length(v) - 2)
         }
@@ -688,7 +688,7 @@ do_install() {
   node_err=""
   if [ ! -x "$VENV_BIN/deno" ] || ! deno_err="$("$VENV_BIN/deno" --version 2>&1)"; then
     say "deno could not run on this CPU; falling back to Node.js 22+..." >&2
-    "$UV_BIN" tool install --python 3.13 --with "nodejs-wheel-binaries>=22" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
+    "$UV_BIN" tool install --python 3.13 --with "nodejs-wheel>=22" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
     if [ ! -x "$VENV_BIN/tapedeck" ]; then
       err "tapedeck executable not found at $VENV_BIN/tapedeck"
       exit 1

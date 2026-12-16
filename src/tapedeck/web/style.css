@@ -10,6 +10,7 @@
   --accent: #5fd4a8;
   --accent-ink: #062016;
   --danger: #f07171;
+  --warn: #e8b45a;
   --r: 6px;
   --r-art: 10px;
   --player: 76px;
@@ -265,7 +266,21 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
 @font-face { font-family: "Geist"; src: url("Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "Geist"; src: url("Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-.p-dock, .p-np, .p-full, .p-acct, .p-scrim, .p-offline, .login-card .p-sub, .login-card .p-run { display: none; }
+.p-dock, .p-np, .p-full, .p-acct, .p-scrim, .login-card .p-sub, .login-card .p-run { display: none; }
+@media (min-width: 761px) {
+  .p-offline {
+    position: fixed; z-index: 90; top: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px);
+    padding: 8px 16px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--warn);
+    font-size: 13px; font-weight: 500; box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
+  }
+  .p-offline .ph { font-size: 18px; flex: none; }
+  .p-offline b { font-weight: inherit; line-height: 18px; }
+  .p-offline span { color: var(--muted); font-weight: 400; flex: none; }
+  body.offline .view { padding-top: 64px; }
+  body.offline .login { padding-top: 72px; }
+}
 
 @media (max-width: 760px) {
   :root {

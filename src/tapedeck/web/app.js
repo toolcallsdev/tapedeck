@@ -558,8 +558,8 @@ audio.addEventListener("playing", () => {
   reportNow();
 });
 audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); reportNow(); });
-audio.addEventListener("timeupdate", () => {
-  const d = audio.duration || 0, c = audio.currentTime || 0;
+function updateProgressDisplay() {
+  const d = Number.isFinite(audio.duration) ? audio.duration : 0, c = audio.currentTime || 0;
   const isPhone = PHONE();
   if (!isPhone) {
     const fc = fmt(c) || "0:00", fd = fmt(d) || "0:00", v = d ? Math.round((c / d) * 1000) : 0;
@@ -571,10 +571,17 @@ audio.addEventListener("timeupdate", () => {
       UI.fsTDur.textContent = fd;
       if (!seeking) UI.fsSeek.value = v;
     }
+  } else {
+    pProgress(c, d);
   }
+  return { c, d };
+}
+audio.addEventListener("loadedmetadata", updateProgressDisplay);
+audio.addEventListener("durationchange", updateProgressDisplay);
+audio.addEventListener("timeupdate", () => {
+  const { c, d } = updateProgressDisplay();
   if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
-  if (isPhone) pProgress(c, d);
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
@@ -2669,18 +2676,27 @@ async function pSystem() {
   } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load System", err, pSystem)); }
 }
 
-// Offline banner (phone only; hidden by CSS on desktop): shown when a request cannot reach the server or the
-// browser goes offline; /api/health is retried every 5 s, and a page that failed loads again once it answers.
+// Offline banner: shown when a request cannot reach the server or the browser goes offline;
+// /api/health is retried every 5 s, and a page that failed loads again once it answers.
 let healthTimer = null;
+function isChromeOS() {
+  const plat = (navigator.userAgentData && navigator.userAgentData.platform) || "";
+  return /CrOS/.test(navigator.userAgent || "") || /chrome\s*os/i.test(plat);
+}
+function offlineBannerText(host, online) {
+  if (host !== "mac" && online !== false && isChromeOS()) {
+    return "Can't reach your tapedeck server — open Start Tapedeck first";
+  }
+  return unreachableText(host, online);
+}
 function setOffline(off) {
   const banner = $("#offline");
-  if (off) $("#offline-msg").textContent = unreachableText(HOST, navigator.onLine);
-  // Retry while the banner shows on a phone, or while a stopped song waits (the banner may already be up).
-  if (off && !healthTimer && (PHONE() || P.resumeAt)) healthTimer = setInterval(checkHealth, 5000);
+  if (off) $("#offline-msg").textContent = offlineBannerText(HOST, navigator.onLine);
+  if (off && !healthTimer) healthTimer = setInterval(checkHealth, 5000);
   if (!off) { clearInterval(healthTimer); healthTimer = null; resumeStopped(); }  // every "server is back" path
   if (banner.hidden === !off) return;
   banner.hidden = !off;
-  document.body.classList.toggle("offline", off);  // phone CSS moves the page below the banner
+  document.body.classList.toggle("offline", off);  // moves the page below the banner
 }
 // /api/health within 4 s; a sleeping Mac never answers, so a plain fetch could hang for a minute.
 async function health() {

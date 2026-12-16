@@ -57,9 +57,9 @@
   <a id="preview" hidden>Open via song.link</a>
 </main>
 <script>
-  const ua = navigator.userAgent;
+  const ua = navigator.userAgent, plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
   const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-  const chromebook = !mobile && /CrOS/.test(ua);
+  const chromebook = !mobile && (/CrOS/.test(ua) || /chrome\s*os/i.test(plat));
   const os = mobile || chromebook ? null : /Windows/.test(ua) ? "Windows" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : null;
   const el = id => document.getElementById(id);
   if (chromebook) {

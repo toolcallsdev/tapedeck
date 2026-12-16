@@ -1,5 +1,6 @@
 """End-to-end and static checks for the Chromebook Option B installer and website guide."""
 
+import json
 import os
 import pathlib
 import re
@@ -14,12 +15,15 @@ import time
 import urllib.error
 import urllib.request
 
+import pytest
+
 from tapedeck import config
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "site" / "chromebook.sh"
 SITE_INDEX = REPO / "site" / "index.html"
-SITE_PLAY = REPO / "site" / "play" / "index.html"
+SITE_PLAY = REPO / "site" / "play.html"
+SITE_REDIRECTS = REPO / "site" / "_redirects"
 
 
 def _free_port() -> int:
@@ -227,17 +231,20 @@ esac
         assert f"TAPEDECK_LIBRARY={home / 'Music' / 'Tapedeck'}" in first_env
         assert (home / "Music" / "Tapedeck").is_dir()
 
-        # Icon extracted as real 512x512 PNG
+        # Icon extracted as real 512x512 PNG with mode 0644
         icon_file = home / ".local" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "tapedeck.png"
         icon_bytes = icon_file.read_bytes()
         assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n"
         assert struct.unpack(">II", icon_bytes[16:24]) == (512, 512)
+        assert stat.S_IMODE(icon_file.stat().st_mode) == 0o644
 
-        # Desktop entry + Chromebook systemd unit + launcher created cleanly; desktop app unit untouched
+        # Desktop entry + Chromebook systemd unit + launcher created cleanly with expected modes; desktop app unit untouched
         launcher = home / ".local" / "bin" / "tapedeck-chromebook"
         desktop = home / ".local" / "share" / "applications" / "tapedeck.desktop"
         unit = home / ".config" / "systemd" / "user" / "tapedeck-chromebook.service"
         assert launcher.exists() and os.access(launcher, os.X_OK)
+        assert stat.S_IMODE(desktop.stat().st_mode) == 0o644
+        assert stat.S_IMODE(unit.stat().st_mode) == 0o644
         assert desktop_unit.read_text(encoding="utf-8") == "# desktop app unit\n"
         desktop_text = desktop.read_text(encoding="utf-8")
         assert "Name=Start Tapedeck" in desktop_text
@@ -416,6 +423,7 @@ exit 0
 def test_site_chromebook_guide_and_js_syntax(tmp_path):
     index_html = SITE_INDEX.read_text(encoding="utf-8")
     play_html = SITE_PLAY.read_text(encoding="utf-8")
+    redirects = SITE_REDIRECTS.read_text(encoding="utf-8")
 
     # Exact URL consistency across the site and script
     install_cmd = "curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh"
@@ -423,15 +431,20 @@ def test_site_chromebook_guide_and_js_syntax(tmp_path):
     assert install_cmd in index_html
     assert uninstall_cmd in index_html
     assert "64-bit" in index_html
+    assert "ChromeOS" in index_html
+    assert "Chromebook" in index_html
     assert 'data-os="chromebook" id="chromebook"' in index_html
     assert "/CrOS/.test(ua)" in index_html
     assert "/CrOS/.test(ua)" in play_html
+    assert "userAgentData" in play_html
     assert 'href="/#chromebook"' in play_html
+    assert not (REPO / "site" / "play" / "index.html").exists()
+    assert re.search(r"^/play/\*\s+/play\.html\s+200$", redirects, flags=re.MULTILINE)
 
     # Syntax-check every inline <script> block in both pages with node
     node = shutil.which("node")
     if node:
-        for page_name, html in (("index.html", index_html), ("play/index.html", play_html)):
+        for page_name, html in (("index.html", index_html), ("play.html", play_html)):
             scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.DOTALL)
             assert scripts, f"no inline <script> in {page_name}"
             for i, body in enumerate(scripts):
@@ -464,7 +477,8 @@ remember_settings 4545
     assert r.returncode == 0, r.stderr
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     for k in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN", "TAPEDECK_LIBRARY", "TAPEDECK_PORT", "TAPEDECK_DATA"):
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv(k, "")
+        monkeypatch.delenv(k)
     config.load_env_file(env_file)
     assert os.environ["TAPEDECK_OWNER_TOKEN"] == "tok1"
     assert os.environ["TAPEDECK_AGENT_TOKEN"] == "tok2"
@@ -526,3 +540,640 @@ mkdir -p "$STATE_DIR"; printf '%s\\n' {p.pid} > "$PID_FILE"
             assert chk.returncode == 0, chk.stdout + chk.stderr
     finally:
         p.kill()
+
+
+def test_tilde_expansion_and_read_env_var_quotes(tmp_path):
+    """Tilde paths expand against $HOME (never creating literal ./~) and read_env_var handles single/double quotes."""
+    home = tmp_path / "home"
+    home.mkdir()
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "TAPEDECK_DATA='~/quoted-data'\n"
+        'export TAPEDECK_LIBRARY="~/quoted-lib"\n'
+        "TAPEDECK_APOSTROPHE=\"/home/o'brien/music\"\n"
+        "TAPEDECK_BACKSLASH='/tmp/a\\b'\n",
+        encoding="utf-8",
+    )
+    probe = _script_functions() + f"""
+HOME='{home}'
+ENV_FILE='{env_file}'
+printf 'RD_DATA=%s\\n' "$(read_env_var TAPEDECK_DATA)"
+printf 'RD_LIB=%s\\n' "$(read_env_var TAPEDECK_LIBRARY)"
+printf 'RD_APO=%s\\n' "$(read_env_var TAPEDECK_APOSTROPHE)"
+printf 'RD_BS=%s\\n' "$(read_env_var TAPEDECK_BACKSLASH)"
+printf 'RES_DATA=%s\\n' "$(resolve_data_dir)"
+printf 'RES_LIB=%s\\n' "$(resolve_library_dir)"
+printf 'TILDE_ONLY=%s\\n' "$(expand_tilde '~')"
+printf 'TILDE_OTHER=%s\\n' "$(expand_tilde '~other/dir')"
+ensure_library_env "$(resolve_library_dir)"
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ("TAPEDECK_DATA", "TAPEDECK_LIBRARY")}
+    env["HOME"] = str(home)
+    r = subprocess.run([_sh(), "-c", probe], cwd=str(workdir), env=env, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    vals = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
+    assert vals["RD_DATA"] == "~/quoted-data"
+    assert vals["RD_LIB"] == "~/quoted-lib"
+    assert vals["RD_APO"] == "/home/o'brien/music"
+    assert vals["RD_BS"] == r"/tmp/a\b"
+    assert vals["RES_DATA"] == str(home / "quoted-data")
+    assert vals["RES_LIB"] == str(home / "quoted-lib")
+    assert vals["TILDE_ONLY"] == str(home)
+    assert vals["TILDE_OTHER"] == "~other/dir"
+    assert (home / "quoted-lib").is_dir()
+    assert not (workdir / "~").exists(), "must never create a literal ~ directory in cwd"
+
+
+def test_tapedeck_library_update_persists_on_rerun(tmp_path):
+    """Explicit TAPEDECK_LIBRARY on re-run updates ENV_FILE (with tilde expanded); plain re-run keeps it."""
+    home = tmp_path / "home"
+    home.mkdir()
+    env_file = home / ".config" / "tapedeck" / "env"
+
+    # Initial save
+    probe = _script_functions() + f"""
+HOME='{home}'
+ENV_FILE='{env_file}'
+LIB_DIR="$(resolve_library_dir)"
+ensure_library_env "$LIB_DIR"
+remember_settings 4540
+"""
+    env1 = {k: v for k, v in os.environ.items() if k not in ("TAPEDECK_LIBRARY", "TAPEDECK_DATA")}
+    env1["HOME"] = str(home)
+    r1 = subprocess.run([_sh(), "-c", probe], env=env1, capture_output=True, text=True, check=False)
+    assert r1.returncode == 0, r1.stderr
+    assert f"TAPEDECK_LIBRARY={home / 'Music' / 'Tapedeck'}" in env_file.read_text(encoding="utf-8")
+
+    # Re-run with explicit TAPEDECK_LIBRARY=~/new-music
+    env2 = {**env1, "TAPEDECK_LIBRARY": "~/new-music", "TAPEDECK_DATA": "~/new-data"}
+    r2 = subprocess.run([_sh(), "-c", probe], env=env2, capture_output=True, text=True, check=False)
+    assert r2.returncode == 0, r2.stderr
+    content2 = env_file.read_text(encoding="utf-8")
+    assert f"TAPEDECK_LIBRARY={home / 'new-music'}" in content2
+    assert f"TAPEDECK_DATA={home / 'new-data'}" in content2
+    assert (home / "new-music").is_dir()
+
+    # Plain re-run without TAPEDECK_LIBRARY preserves ~/new-music
+    r3 = subprocess.run([_sh(), "-c", probe], env=env1, capture_output=True, text=True, check=False)
+    assert r3.returncode == 0, r3.stderr
+    assert env_file.read_text(encoding="utf-8") == content2
+
+
+def test_ensure_uv_honors_xdg_bin_home_and_reports_curl_failure(tmp_path):
+    """ensure_uv downloads to temp file, passes UV_INSTALL_DIR, handles XDG_BIN_HOME, and catches curl failure."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    xdg_bin = tmp_path / "xdg-bin"
+    xdg_bin.mkdir()
+    uv_tmpdir = tmp_path / "uv-tmp"
+    uv_tmpdir.mkdir()
+
+    # Fake curl that writes an installer script verifying UV_INSTALL_DIR is set and writes $UV_INSTALL_DIR/uv.
+    _write_exec(
+        fake_bin / "curl",
+        """#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+done
+cat > "$out" <<'INST'
+#!/bin/sh
+set -eu
+mkdir -p "$UV_INSTALL_DIR"
+cat > "$UV_INSTALL_DIR/uv" <<'UV'
+#!/bin/sh
+printf 'uv 0.9.9\n'
+UV
+chmod 0755 "$UV_INSTALL_DIR/uv"
+INST
+""",
+    )
+
+    # Provide a clean PATH without system uv so ensure_uv actually runs the installer path.
+    minimal_path = f"{fake_bin}:/usr/bin:/bin"
+    probe = _script_functions() + """
+BIN_DIR="$HOME/.local/bin"
+ensure_uv
+"""
+    env = {
+        "HOME": str(home),
+        "PATH": minimal_path,
+        "XDG_BIN_HOME": str(xdg_bin),
+        "TMPDIR": str(uv_tmpdir),
+    }
+    r = subprocess.run([_sh(), "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(home / ".local" / "bin" / "uv")
+    assert list(uv_tmpdir.iterdir()) == [], "temp uv installer script must be cleaned up"
+
+    # Also verify find_uv discovers a pre-existing uv in XDG_BIN_HOME when not on PATH.
+    _write_exec(xdg_bin / "uv", "#!/bin/sh\necho ok\n")
+    probe_find = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR='{tmp_path / "empty-bin"}'
+find_uv
+"""
+    rf = subprocess.run([_sh(), "-c", probe_find], env=env, capture_output=True, text=True, check=False)
+    assert rf.returncode == 0, rf.stderr
+    assert rf.stdout.strip() == str(xdg_bin / "uv")
+
+    # Verify failing curl exits non-zero with clear error and cleans temp file.
+    _write_exec(fake_bin / "curl", "#!/bin/sh\nexit 22\n")
+    env_fail = {"HOME": str(tmp_path / "home2"), "PATH": minimal_path, "TMPDIR": str(uv_tmpdir)}
+    r_fail = subprocess.run([_sh(), "-c", probe], env=env_fail, capture_output=True, text=True, check=False)
+    assert r_fail.returncode != 0
+    assert "could not download uv installer" in r_fail.stderr
+    assert list(uv_tmpdir.iterdir()) == [], "temp file must be removed even on curl failure"
+
+
+def test_ensure_git_checks_capability_before_messaging_and_supports_root(tmp_path):
+    """ensure_git checks root/sudo before printing 'Installing git...' and runs apt-get directly as root."""
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    apt_log = tmp_path / "apt.log"
+
+    # Case 1: non-root, no passwordless sudo -> must NOT say "Installing git..."
+    _write_exec(fake_bin / "id", "#!/bin/sh\necho 1000\n")
+    _write_exec(fake_bin / "apt-get", f"#!/bin/sh\necho \"$*\" >> '{apt_log}'\n")
+    _write_exec(fake_bin / "sudo", "#!/bin/sh\nexit 1\n")
+    probe = _script_functions() + "\nensure_git\n"
+    r1 = subprocess.run([_sh(), "-c", probe], env={"PATH": str(fake_bin), "HOME": str(tmp_path)},
+                        capture_output=True, text=True, check=False)
+    assert r1.returncode != 0
+    assert "Installing git" not in r1.stdout
+    assert "git is not installed" in r1.stderr
+    assert not apt_log.exists()
+
+    # Case 2: root (id -u == 0) -> prints "Installing git..." and calls apt-get directly without sudo
+    _write_exec(fake_bin / "id", "#!/bin/sh\necho 0\n")
+    r2 = subprocess.run([_sh(), "-c", probe], env={"PATH": str(fake_bin), "HOME": str(tmp_path)},
+                        capture_output=True, text=True, check=False)
+    assert r2.returncode == 0, r2.stderr
+    assert "Installing git" in r2.stdout
+    log_text = apt_log.read_text(encoding="utf-8")
+    assert "update -qq" in log_text and "install -y -qq git ca-certificates" in log_text
+
+
+def test_upgrade_stops_running_server_before_uv_tool_install(tmp_path):
+    """On re-run/upgrade, the running server must be stopped BEFORE uv tool install mutates the venv."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    tool_dir = tmp_path / "uv-tools"
+    venv_bin = tool_dir / "tapedeck" / "bin"
+    port = _free_port()
+    state_dir = home / ".local" / "state" / "tapedeck-chromebook"
+    state_dir.mkdir(parents=True)
+    pid_file = state_dir / "server.pid"
+    alive_during_install = tmp_path / "alive_during_install.txt"
+
+    stub_script = tmp_path / "tapedeck-stub.sh"
+    stub_script.write_text("trap '' TERM\nwhile :; do sleep 0.2; done\n", encoding="utf-8")
+    # Spawn detached (adopted by PID 1) so the kernel reaps it on exit instead of keeping a pytest-owned zombie.
+    old_pid = int(
+        subprocess.check_output(
+            ["/bin/sh", "-c", f"nohup /bin/sh '{stub_script}' >/dev/null 2>&1 </dev/null & echo $!"],
+            text=True,
+        ).strip()
+    )
+    time.sleep(0.2)
+    pid_file.write_text(f"{old_pid}\n", encoding="utf-8")
+
+    py = sys.executable
+    src_dir = str(REPO / "src")
+    _write_fake_uname(fake_bin, "Linux", "x86_64")
+    _write_exec(fake_bin / "garcon-url-handler", "#!/bin/sh\nexit 0\n")
+    _write_exec(
+        fake_bin / "uv",
+        f"""#!/bin/sh
+set -eu
+case "${{1:-}} ${{2:-}}" in
+  "tool dir") printf '%s\\n' '{tool_dir}' ;;
+  "tool install")
+    if kill -0 {old_pid} 2>/dev/null; then
+      printf 'ALIVE\\n' > '{alive_during_install}'
+    else
+      printf 'STOPPED\\n' > '{alive_during_install}'
+    fi
+    mkdir -p '{venv_bin}'
+    cat > '{venv_bin}/python' <<'PYSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' "$@"
+PYSH
+    cat > '{venv_bin}/tapedeck' <<'TDSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' -c 'import sys; from tapedeck.cli import main; main(sys.argv[1:])' "$@"
+TDSH
+    cat > '{venv_bin}/deno' <<'DNSH'
+#!/bin/sh
+printf 'deno 2.9.9\\n'
+DNSH
+    chmod 0755 '{venv_bin}/python' '{venv_bin}/tapedeck' '{venv_bin}/deno'
+    ;;
+esac
+""",
+    )
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_PORT": str(port),
+        "TAPEDECK_NO_SYSTEMD": "1",
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
+        "TAPEDECK_SKIP_OPEN": "1",
+    }
+    try:
+        r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert alive_during_install.read_text(encoding="utf-8").strip() == "STOPPED"
+    finally:
+        try:
+            os.kill(old_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _stop_pid_file(pid_file)
+
+
+def test_launcher_fast_fails_on_crash_with_log_tail_and_systemd_autorestart(tmp_path):
+    """Launcher fails fast (not waiting 30s) on immediate crash or systemd auto-restart, printing log tail."""
+    home = tmp_path / "home"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    port = _free_port()
+    _write_exec(
+        venv_bin / "tapedeck",
+        "#!/bin/sh\necho 'OSError: [Errno 98] Address already in use' >&2\nexit 1\n",
+    )
+
+    # 1. Fallback mode immediate crash
+    probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
+write_launcher '{venv_bin}' {port} ''
+"""
+    r_gen = subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=False)
+    assert r_gen.returncode == 0, r_gen.stderr
+    launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+
+    t0 = time.monotonic()
+    r_fb = subprocess.run(
+        [str(launcher), "--start-only"],
+        env={**os.environ, "HOME": str(home), "TAPEDECK_NO_SYSTEMD": "1", "TAPEDECK_WAIT": "30"},
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    elapsed_fb = time.monotonic() - t0
+    assert r_fb.returncode != 0
+    assert elapsed_fb < 5.0, f"expected fast fail in fallback mode, took {elapsed_fb:.1f}s"
+    assert "Address already in use" in r_fb.stderr
+
+    # 2. Systemd mode auto-restart fast-fail (~2s instead of 30s)
+    fake_bin = tmp_path / "sd-bin"
+    fake_bin.mkdir()
+    unit_file = home / ".config" / "systemd" / "user" / "tapedeck-chromebook.service"
+    unit_file.parent.mkdir(parents=True, exist_ok=True)
+    unit_file.write_text("[Unit]\n", encoding="utf-8")
+    _write_exec(
+        fake_bin / "systemctl",
+        """#!/bin/sh
+case "$*" in
+  "--user show-environment") exit 0 ;;
+  "--user start "*) exit 0 ;;
+  "--user show "*) printf 'activating\\nauto-restart\\n'; exit 0 ;;
+esac
+exit 0
+""",
+    )
+    t1 = time.monotonic()
+    r_sd = subprocess.run(
+        [str(launcher), "--start-only"],
+        env={**os.environ, "HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}", "TAPEDECK_WAIT": "30"},
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    elapsed_sd = time.monotonic() - t1
+    assert r_sd.returncode != 0
+    assert elapsed_sd < 8.0, f"expected fast fail in systemd auto-restart mode, took {elapsed_sd:.1f}s"
+    assert "auto-restart" in r_sd.stderr
+    assert "Address already in use" in r_sd.stderr
+
+
+def test_foreign_tapedeck_port_hijack_detected(tmp_path):
+    """If another unmanaged Tapedeck server already answers /api/health on $PORT, launcher fails clearly."""
+    home = tmp_path / "home"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    port = _free_port()
+    _write_exec(venv_bin / "tapedeck", "#!/bin/sh\nexit 0\n")
+
+    # Spin up a tiny HTTP server answering 200 on /api/health (simulating another Tapedeck instance).
+    srv_code = (
+        "import http.server; "
+        "H = type('H', (http.server.BaseHTTPRequestHandler,), "
+        "{'do_GET': lambda self: (self.send_response(200), self.end_headers(), self.wfile.write(b'ok')), "
+        "'log_message': lambda *a: None}); "
+        f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()"
+    )
+    srv = subprocess.Popen([sys.executable, "-c", srv_code])
+    try:
+        for _ in range(40):
+            if _health_ok(port):
+                break
+            time.sleep(0.05)
+        assert _health_ok(port)
+
+        probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
+write_launcher '{venv_bin}' {port} ''
+"""
+        subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=True)
+        launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+        r = subprocess.run(
+            [str(launcher), "--start-only"],
+            env={**os.environ, "HOME": str(home), "TAPEDECK_NO_SYSTEMD": "1"},
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        assert r.returncode != 0
+        assert "another Tapedeck server is already running" in r.stderr
+    finally:
+        srv.terminate()
+        srv.wait(timeout=5)
+
+
+def test_xdg_runtime_dir_fallback_for_minimal_env_and_dangling_wants_uninstall(tmp_path):
+    """Minimal-env launcher --stop recovers XDG_RUNTIME_DIR/DBUS socket; --uninstall removes dangling wants symlink."""
+    home = tmp_path / "home"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    _write_exec(venv_bin / "tapedeck", "#!/bin/sh\nexit 0\n")
+
+    uid = os.getuid()
+    # Create a real Unix domain socket at $short_run_dir/bus (keep path short enough for sun_path).
+    short_run_base = pathlib.Path(f"/tmp/td-run-{os.getpid()}")
+    short_run_dir = short_run_base / str(uid)
+    short_run_dir.mkdir(parents=True, exist_ok=True)
+    short_bus = short_run_dir / "bus"
+    if short_bus.exists():
+        short_bus.unlink()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sd_env_log = tmp_path / "sd-env.log"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    try:
+        sock.bind(str(short_bus))
+        _write_exec(
+            fake_bin / "systemctl",
+            f"""#!/bin/sh
+printf 'CMD=%s XDG=%s DBUS=%s\\n' "$*" "${{XDG_RUNTIME_DIR:-}}" "${{DBUS_SESSION_BUS_ADDRESS:-}}" >> '{sd_env_log}'
+exit 0
+""",
+        )
+        probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
+write_launcher '{venv_bin}' {_free_port()} ''
+"""
+        subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=True)
+        launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+
+        # Run --stop with XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS completely absent.
+        min_env = {
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "TAPEDECK_RUN_USER_DIR": str(short_run_base),
+        }
+        r = subprocess.run([str(launcher), "--stop"], env=min_env, capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stderr
+        log_text = sd_env_log.read_text(encoding="utf-8")
+        assert f"XDG={short_run_dir}" in log_text
+        assert f"DBUS=unix:path={short_bus}" in log_text
+        assert "CMD=--user stop tapedeck-chromebook.service" in log_text
+    finally:
+        sock.close()
+        shutil.rmtree(short_run_base, ignore_errors=True)
+
+    # Verify --uninstall removes dangling default.target.wants symlink even with TAPEDECK_NO_SYSTEMD=1.
+    unit_dir = home / ".config" / "systemd" / "user"
+    wants_dir = unit_dir / "default.target.wants"
+    wants_dir.mkdir(parents=True, exist_ok=True)
+    dangling = wants_dir / "tapedeck-chromebook.service"
+    dangling.symlink_to(unit_dir / "tapedeck-chromebook.service")
+    assert dangling.is_symlink()
+    u = subprocess.run(
+        ["/bin/sh", str(SCRIPT), "--uninstall"],
+        env={**os.environ, "HOME": str(home), "TAPEDECK_NO_SYSTEMD": "1"},
+        capture_output=True, text=True, check=False,
+    )
+    assert u.returncode == 0, u.stderr
+    assert not dangling.exists() and not dangling.is_symlink()
+
+
+def test_open_browser_falls_back_when_garcon_fails_or_headless_xdg(tmp_path):
+    """open_browser prints fallback URL if garcon-url-handler fails or xdg-open has no DISPLAY/WAYLAND_DISPLAY."""
+    home = tmp_path / "home"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    port = _free_port()
+    _write_exec(venv_bin / "tapedeck", "#!/bin/sh\nexit 0\n")
+
+    probe = _script_functions() + f"""
+HOME='{home}'
+BIN_DIR="$HOME/.local/bin"; LAUNCHER="$BIN_DIR/tapedeck-chromebook"
+STATE_DIR="$HOME/.local/state/tapedeck-chromebook"
+write_launcher '{venv_bin}' {port} ''
+"""
+    subprocess.run([_sh(), "-c", probe], capture_output=True, text=True, check=True)
+    launcher = home / ".local" / "bin" / "tapedeck-chromebook"
+    launcher_funcs = launcher.read_text(encoding="utf-8").split('\ncase "${1:-}" in', 1)[0]
+
+    # 1. Failing garcon-url-handler -> prints Open http://localhost:<port> in Chrome.
+    b1 = tmp_path / "b1"
+    b1.mkdir()
+    _write_exec(b1 / "garcon-url-handler", "#!/bin/sh\nexit 1\n")
+    r1 = subprocess.run(
+        [_sh(), "-c", launcher_funcs + "\nopen_browser\n"],
+        env={"HOME": str(home), "PATH": f"{b1}:/usr/bin:/bin"},
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert f"Open http://localhost:{port} in Chrome." in r1.stdout
+
+    # 2. Headless xdg-open (no DISPLAY / WAYLAND_DISPLAY) -> does NOT invoke xdg-open, prints fallback URL.
+    b2 = tmp_path / "b2"
+    b2.mkdir()
+    xdg_called = tmp_path / "xdg.called"
+    _write_exec(b2 / "xdg-open", f"#!/bin/sh\ntouch '{xdg_called}'\n")
+    r2 = subprocess.run(
+        [_sh(), "-c", launcher_funcs + "\nopen_browser\n"],
+        env={"HOME": str(home), "PATH": f"{b2}:/usr/bin:/bin"},
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert f"Open http://localhost:{port} in Chrome." in r2.stdout
+    assert not xdg_called.exists()
+
+
+def test_js_runtime_fallback_to_node_when_deno_fails(tmp_path):
+    """If deno fails to execute (e.g. SIGILL on unsupported CPU), installer falls back to nodejs-wheel-binaries>=22."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    tool_dir = tmp_path / "uv-tools"
+    venv_bin = tool_dir / "tapedeck" / "bin"
+    uv_log = tmp_path / "uv.log"
+    port = _free_port()
+    py = sys.executable
+    src_dir = str(REPO / "src")
+
+    _write_fake_uname(fake_bin, "Linux", "x86_64")
+    _write_exec(fake_bin / "garcon-url-handler", "#!/bin/sh\nexit 0\n")
+    _write_exec(
+        fake_bin / "uv",
+        f"""#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> '{uv_log}'
+case "${{1:-}} ${{2:-}}" in
+  "tool dir") printf '%s\\n' '{tool_dir}' ;;
+  "tool install")
+    mkdir -p '{venv_bin}'
+    cat > '{venv_bin}/python' <<'PYSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' "$@"
+PYSH
+    cat > '{venv_bin}/tapedeck' <<'TDSH'
+#!/bin/sh
+PYTHONPATH='{src_dir}' exec '{py}' -c 'import sys; from tapedeck.cli import main; main(sys.argv[1:])' "$@"
+TDSH
+    chmod 0755 '{venv_bin}/python' '{venv_bin}/tapedeck'
+    case "$*" in
+      *nodejs-wheel-binaries*)
+        rm -f '{venv_bin}/deno'
+        cat > '{venv_bin}/node' <<'NDSH'
+#!/bin/sh
+printf 'v22.14.0\\n'
+NDSH
+        chmod 0755 '{venv_bin}/node'
+        ;;
+      *)
+        cat > '{venv_bin}/deno' <<'DNSH'
+#!/bin/sh
+echo 'Illegal instruction' >&2
+exit 132
+DNSH
+        chmod 0755 '{venv_bin}/deno'
+        ;;
+    esac
+    ;;
+esac
+""",
+    )
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TAPEDECK_PORT": str(port),
+        "TAPEDECK_NO_SYSTEMD": "1",
+        "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
+        "TAPEDECK_SKIP_OPEN": "1",
+    }
+    pid_file = home / ".local" / "state" / "tapedeck-chromebook" / "server.pid"
+    try:
+        r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=45)
+        assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert "falling back to Node.js 22+" in r.stderr
+        assert "nodejs-wheel-binaries>=22" in uv_log.read_text(encoding="utf-8")
+        assert (venv_bin / "node").exists()
+        assert _health_ok(port)
+    finally:
+        _stop_pid_file(pid_file)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metadata():
+    """Verify desktop offline banner CSS, ChromeOS message, desktop auto-recovery timer, and metadata duration update."""
+    css = (REPO / "src" / "tapedeck" / "web" / "style.css").read_text(encoding="utf-8")
+    js = (REPO / "src" / "tapedeck" / "web" / "app.js").read_text(encoding="utf-8")
+
+    # .p-offline must NOT be in the desktop display:none hide list and must have desktop rules.
+    hide_line = next(line for line in css.splitlines() if ".p-dock" in line and "display: none" in line)
+    assert ".p-offline" not in hide_line
+    assert "@media (min-width: 761px)" in css and ".p-offline" in css.split("@media (min-width: 761px)", 1)[1]
+
+    # loadedmetadata and durationchange must trigger progress/duration display updates.
+    assert 'audio.addEventListener("loadedmetadata", updateProgressDisplay)' in js
+    assert 'audio.addEventListener("durationchange", updateProgressDisplay)' in js
+
+    # Extract unreachableText + isChromeOS + offlineBannerText + setOffline and execute in Node.
+    u_start = js.index("function unreachableText(")
+    u_fn = js[u_start:js.index("\n}\n", u_start) + 3]
+    o_start = js.index("let healthTimer = null;")
+    o_end = js.index("\n// /api/health", o_start)
+    o_block = js[o_start:o_end]
+
+    probe = u_fn + "\n" + o_block + """
+let HOST = "";
+let intervals = 0, cleared = 0;
+const P = { resumeAt: null };
+const PHONE = () => false;
+const checkHealth = () => {};
+const resumeStopped = () => {};
+const setInterval = () => (++intervals);
+const clearInterval = () => (++cleared);
+const nodes = { "#offline": { hidden: true }, "#offline-msg": { textContent: "" } };
+const $ = (sel) => nodes[sel];
+const document = { body: { classList: { toggle() {} } } };
+const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, writable: true, configurable: true });
+setNav({ userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)", onLine: true });
+
+setOffline(true);
+const crosMsg = nodes["#offline-msg"].textContent;
+const crosTimer = intervals;
+const crosVisible = !nodes["#offline"].hidden;
+
+// ChromeOS via userAgentData.platform even with Linux UA
+setOffline(false);
+setNav({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)", userAgentData: { platform: "Chrome OS" }, onLine: true });
+setOffline(true);
+const uadMsg = nodes["#offline-msg"].textContent;
+
+// ChromeOS connecting to a Mac server keeps the Mac-asleep copy
+HOST = "mac";
+setOffline(true);
+const macMsg = nodes["#offline-msg"].textContent;
+
+// ChromeOS when browser itself is offline keeps generic copy
+HOST = "";
+navigator.onLine = false;
+setOffline(true);
+const netOffMsg = nodes["#offline-msg"].textContent;
+
+// Plain Linux desktop (not ChromeOS) keeps generic copy and still starts healthTimer
+setNav({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)", onLine: true });
+setOffline(false);
+const beforeDesktop = intervals;
+setOffline(true);
+const desktopTimerStarted = intervals > beforeDesktop;
+const desktopMsg = nodes["#offline-msg"].textContent;
+
+console.log(JSON.stringify({ crosMsg, crosTimer, crosVisible, uadMsg, macMsg, netOffMsg, desktopTimerStarted, desktopMsg }));
+"""
+    res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout)
+    assert out["crosMsg"] == "Can't reach your tapedeck server — open Start Tapedeck first"
+    assert out["crosTimer"] == 1
+    assert out["crosVisible"] is True
+    assert out["uadMsg"] == "Can't reach your tapedeck server — open Start Tapedeck first"
+    assert out["macMsg"] == "Your Mac is asleep or off. Music will come back when it wakes."
+    assert out["netOffMsg"] == "Can't reach your tapedeck server"
+    assert out["desktopTimerStarted"] is True
+    assert out["desktopMsg"] == "Can't reach your tapedeck server"

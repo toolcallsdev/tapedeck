@@ -25,10 +25,34 @@ UNIT_FILE="$UNIT_DIR/$UNIT_NAME"
 say() { printf '%s\n' "$*"; }
 err() { printf 'tapedeck: %s\n' "$*" >&2; }
 
+expand_tilde() {
+  case "$1" in
+    \~) printf '%s\n' "$HOME" ;;
+    \~/*) printf '%s\n' "$HOME/${1#\~/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 read_env_var() {
   key="$1"
   [ -f "$ENV_FILE" ] || return 0
-  sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}${key}=[\"\']\{0,1\}\([^\"\']*\)[\"\']\{0,1\}[[:space:]]*$/\2/p" "$ENV_FILE" | head -n 1
+  awk -v k="$key" '
+    {
+      l = $0
+      sub(/^[ \t]+/, "", l)
+      sub(/^export[ \t]+/, "", l)
+      if (index(l, k "=") == 1) {
+        v = substr(l, length(k) + 2)
+        sub(/^[ \t]+/, "", v)
+        sub(/[ \t]+$/, "", v)
+        if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "\047" && substr(v, length(v), 1) == "\047"))) {
+          v = substr(v, 2, length(v) - 2)
+        }
+        print v
+        exit
+      }
+    }
+  ' "$ENV_FILE"
 }
 
 resolve_port() {
@@ -59,6 +83,8 @@ resolve_data_dir() {
   fi
   if [ -z "$d" ]; then
     d="$HOME/.local/share/tapedeck"
+  else
+    d="$(expand_tilde "$d")"
   fi
   printf '%s\n' "$d"
 }
@@ -70,6 +96,8 @@ resolve_library_dir() {
   fi
   if [ -z "$d" ]; then
     d="$HOME/Music/Tapedeck"
+  else
+    d="$(expand_tilde "$d")"
   fi
   printf '%s\n' "$d"
 }
@@ -96,28 +124,56 @@ set_env_var() {
 }
 
 ensure_library_env() {
-  lib_dir="$1"
+  lib_dir="$(expand_tilde "$1")"
   mkdir -p "$lib_dir"
-  if [ -z "$(read_env_var TAPEDECK_LIBRARY)" ]; then
+  cur_lib="$(read_env_var TAPEDECK_LIBRARY)"
+  if [ -z "$cur_lib" ]; then
+    set_env_var TAPEDECK_LIBRARY "$lib_dir"
+  elif [ -n "${TAPEDECK_LIBRARY:-}" ] && [ "$cur_lib" != "$lib_dir" ]; then
     set_env_var TAPEDECK_LIBRARY "$lib_dir"
   fi
 }
 
 # Writes what this install was set up with, so a plain re-run (the update command) and the server after a
-# restart keep the same port and data folder.
+# restart keep the same port, data, and library folders.
 remember_settings() {
   port="$1"
   if [ "$(read_env_var TAPEDECK_PORT)" != "$port" ]; then
     set_env_var TAPEDECK_PORT "$port"
   fi
-  if [ -n "${TAPEDECK_DATA:-}" ] && [ "$(read_env_var TAPEDECK_DATA)" != "$TAPEDECK_DATA" ]; then
-    set_env_var TAPEDECK_DATA "$TAPEDECK_DATA"
+  if [ -n "${TAPEDECK_DATA:-}" ]; then
+    exp_data="$(expand_tilde "$TAPEDECK_DATA")"
+    if [ "$(read_env_var TAPEDECK_DATA)" != "$exp_data" ]; then
+      set_env_var TAPEDECK_DATA "$exp_data"
+    fi
+  fi
+  if [ -n "${TAPEDECK_LIBRARY:-}" ]; then
+    exp_lib="$(expand_tilde "$TAPEDECK_LIBRARY")"
+    if [ "$(read_env_var TAPEDECK_LIBRARY)" != "$exp_lib" ]; then
+      set_env_var TAPEDECK_LIBRARY "$exp_lib"
+    fi
+  fi
+}
+
+ensure_systemd_env() {
+  if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    uid="$(id -u 2>/dev/null || true)"
+    run_dir="${TAPEDECK_RUN_USER_DIR:-/run/user}/$uid"
+    if [ -n "$uid" ] && [ -d "$run_dir" ] && [ ! -L "$run_dir" ] && [ -n "$(find "$run_dir" -prune -user "$uid" 2>/dev/null)" ]; then
+      XDG_RUNTIME_DIR="$run_dir"
+      export XDG_RUNTIME_DIR
+    fi
+  fi
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    export DBUS_SESSION_BUS_ADDRESS
   fi
 }
 
 has_user_systemd() {
-  [ "${TAPEDECK_NO_SYSTEMD:-0}" != "1" ] \
-    && command -v systemctl >/dev/null 2>&1 \
+  [ "${TAPEDECK_NO_SYSTEMD:-0}" != "1" ] || return 1
+  ensure_systemd_env
+  command -v systemctl >/dev/null 2>&1 \
     && systemctl --user show-environment >/dev/null 2>&1
 }
 
@@ -128,6 +184,14 @@ find_uv() {
   fi
   if command -v uv >/dev/null 2>&1; then
     command -v uv
+    return 0
+  fi
+  if [ -n "${UV_INSTALL_DIR:-}" ] && [ -x "$UV_INSTALL_DIR/uv" ]; then
+    printf '%s\n' "$UV_INSTALL_DIR/uv"
+    return 0
+  fi
+  if [ -n "${XDG_BIN_HOME:-}" ] && [ -x "$XDG_BIN_HOME/uv" ]; then
+    printf '%s\n' "$XDG_BIN_HOME/uv"
     return 0
   fi
   if [ -x "$BIN_DIR/uv" ]; then
@@ -188,7 +252,7 @@ do_uninstall() {
     systemctl --user disable --now "$UNIT_NAME" >/dev/null 2>&1 || true
   fi
   stop_fallback_pid
-  rm -f "$UNIT_FILE" "$DESKTOP_FILE" "$ICON_PATH" "$LAUNCHER"
+  rm -f "$UNIT_FILE" "$UNIT_DIR/default.target.wants/$UNIT_NAME" "$DESKTOP_FILE" "$ICON_PATH" "$LAUNCHER"
   if has_user_systemd; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi
@@ -241,8 +305,12 @@ ensure_git() {
   if command -v git >/dev/null 2>&1; then
     return 0
   fi
-  say "Installing git (needed once to fetch Tapedeck)..."
-  if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  if command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    say "Installing git (needed once to fetch Tapedeck)..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates </dev/null
+  elif command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    say "Installing git (needed once to fetch Tapedeck)..."
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates </dev/null
   else
@@ -257,7 +325,20 @@ ensure_uv() {
     return 0
   fi
   say "Installing uv (fast Python package manager)..." >&2
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >&2
+  mkdir -p "$BIN_DIR"
+  tmp_uv="$(mktemp "${TMPDIR:-/tmp}/tapedeck-uv.XXXXXX")"
+  uv_url="${TAPEDECK_UV_INSTALL_URL:-https://astral.sh/uv/install.sh}"
+  if ! curl -LsSf "$uv_url" -o "$tmp_uv"; then
+    rm -f "$tmp_uv"
+    err "could not download uv installer from $uv_url (check your internet connection)"
+    exit 1
+  fi
+  if ! env UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$BIN_DIR" sh "$tmp_uv" >&2; then
+    rm -f "$tmp_uv"
+    err "uv installer failed"
+    exit 1
+  fi
+  rm -f "$tmp_uv"
   if uv_bin="$(find_uv 2>/dev/null)"; then
     printf '%s\n' "$uv_bin"
     return 0
@@ -322,10 +403,38 @@ is_healthy() {
   curl -fsS --max-time 2 "\$HEALTH_URL" >/dev/null 2>&1
 }
 
+ensure_systemd_env() {
+  if [ -z "\${XDG_RUNTIME_DIR:-}" ]; then
+    uid="\$(id -u 2>/dev/null || true)"
+    run_dir="\${TAPEDECK_RUN_USER_DIR:-/run/user}/\$uid"
+    if [ -n "\$uid" ] && [ -d "\$run_dir" ] && [ ! -L "\$run_dir" ] && [ -n "\$(find "\$run_dir" -prune -user "\$uid" 2>/dev/null)" ]; then
+      XDG_RUNTIME_DIR="\$run_dir"
+      export XDG_RUNTIME_DIR
+    fi
+  fi
+  if [ -n "\${XDG_RUNTIME_DIR:-}" ] && [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "\$XDG_RUNTIME_DIR/bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=\$XDG_RUNTIME_DIR/bus"
+    export DBUS_SESSION_BUS_ADDRESS
+  fi
+}
+
 has_systemd() {
-  [ "\${TAPEDECK_NO_SYSTEMD:-0}" != "1" ] \\
-    && command -v systemctl >/dev/null 2>&1 \\
+  [ "\${TAPEDECK_NO_SYSTEMD:-0}" != "1" ] || return 1
+  ensure_systemd_env
+  command -v systemctl >/dev/null 2>&1 \\
     && systemctl --user show-environment >/dev/null 2>&1
+}
+
+service_active() {
+  has_systemd && [ -f "\$HOME/.config/systemd/user/\$UNIT_NAME" ] \\
+    && systemctl --user is-active --quiet "\$UNIT_NAME" 2>/dev/null
+}
+
+show_log_tail() {
+  if [ -s "\$LOG_FILE" ]; then
+    printf '%s\n' "--- last lines of \$LOG_FILE ---" >&2
+    tail -n 15 "\$LOG_FILE" >&2 || true
+  fi
 }
 
 pid_is_tapedeck() {
@@ -378,25 +487,38 @@ stop_fallback() {
 
 start_server() {
   if is_healthy; then
-    return 0
+    if service_active || [ -n "\$(fallback_pid)" ]; then
+      return 0
+    fi
+    printf 'tapedeck: another Tapedeck server is already running on port %s (not managed by %s).\n' "\$PORT" "\$UNIT_NAME" >&2
+    printf 'tapedeck: stop it first, or re-run the installer with TAPEDECK_PORT=<free-port>.\n' >&2
+    return 1
   fi
   mkdir -p "\$STATE_DIR"
   chmod 0700 "\$STATE_DIR"
+  mode="fallback"
+  wait_pid=""
   if has_systemd && [ -f "\$HOME/.config/systemd/user/\$UNIT_NAME" ]; then
+    mode="systemd"
     # The unit restarts the server itself; starting a second copy beside it would fight it for the port.
     if ! systemctl --user start "\$UNIT_NAME" >/dev/null 2>&1; then
       printf 'tapedeck: could not start %s. Check: systemctl --user status %s\n' "\$UNIT_NAME" "\$UNIT_NAME" >&2
+      show_log_tail
       return 1
     fi
-  elif [ -z "\$(fallback_pid)" ]; then
-    # A second click while the first server is still starting waits for it instead of starting another.
-    if [ -n "\$CERT_FILE" ] && [ -f "\$CERT_FILE" ]; then
-      export SSL_CERT_FILE="\$CERT_FILE"
+  else
+    wait_pid="\$(fallback_pid)"
+    if [ -z "\$wait_pid" ]; then
+      # A second click while the first server is still starting waits for it instead of starting another.
+      if [ -n "\$CERT_FILE" ] && [ -f "\$CERT_FILE" ]; then
+        export SSL_CERT_FILE="\$CERT_FILE"
+      fi
+      PATH="\$VENV_BIN:\$PATH" TAPEDECK_SETUP=open \\
+        nohup "\$VENV_BIN/tapedeck" serve --host 0.0.0.0 --port "\$PORT" \\
+        >>"\$LOG_FILE" 2>&1 </dev/null &
+      wait_pid="\$!"
+      printf '%s\n' "\$wait_pid" > "\$PID_FILE"
     fi
-    PATH="\$VENV_BIN:\$PATH" TAPEDECK_SETUP=open \\
-      nohup "\$VENV_BIN/tapedeck" serve --host 0.0.0.0 --port "\$PORT" \\
-      >>"\$LOG_FILE" 2>&1 </dev/null &
-    printf '%s\n' "\$!" > "\$PID_FILE"
   fi
   wait_sec="\${TAPEDECK_WAIT:-30}"
   case "\$wait_sec" in
@@ -408,18 +530,44 @@ start_server() {
     if is_healthy; then
       return 0
     fi
+    if [ "\$mode" = "fallback" ]; then
+      if [ -n "\$wait_pid" ] && ! kill -0 "\$wait_pid" 2>/dev/null; then
+        if is_healthy; then
+          return 0
+        fi
+        rm -f "\$PID_FILE"
+        printf 'tapedeck: server exited before answering on %s. Check %s\n' "\$HEALTH_URL" "\$LOG_FILE" >&2
+        show_log_tail
+        return 1
+      fi
+    elif [ "\$tries" -ge 8 ]; then
+      sd_states="\$(systemctl --user show -p ActiveState -p SubState --value "\$UNIT_NAME" 2>/dev/null || true)"
+      sd_active="\$(printf '%s\n' "\$sd_states" | sed -n '1p')"
+      sd_sub="\$(printf '%s\n' "\$sd_states" | sed -n '2p')"
+      if [ "\$sd_active" = "failed" ] || [ "\$sd_active" = "inactive" ] || [ "\$sd_sub" = "auto-restart" ] || [ "\$sd_sub" = "failed" ]; then
+        if is_healthy; then
+          return 0
+        fi
+        printf 'tapedeck: %s failed to start (%s/%s). Check %s\n' "\$UNIT_NAME" "\$sd_active" "\$sd_sub" "\$LOG_FILE" >&2
+        show_log_tail
+        return 1
+      fi
+    fi
     tries=\$((tries + 1))
     sleep 0.25
   done
   printf 'tapedeck: server did not answer on %s. Check %s\n' "\$HEALTH_URL" "\$LOG_FILE" >&2
+  show_log_tail
   return 1
 }
 
 open_browser() {
   [ "\${TAPEDECK_SKIP_OPEN:-0}" = "1" ] && return 0
   if command -v garcon-url-handler >/dev/null 2>&1; then
-    nohup garcon-url-handler "\$OPEN_URL" >/dev/null 2>&1 </dev/null &
-  elif command -v xdg-open >/dev/null 2>&1; then
+    if ! garcon-url-handler "\$OPEN_URL" >/dev/null 2>&1; then
+      printf 'Open %s in Chrome.\n' "\$OPEN_URL"
+    fi
+  elif command -v xdg-open >/dev/null 2>&1 && { [ -n "\${DISPLAY:-}" ] || [ -n "\${WAYLAND_DISPLAY:-}" ]; }; then
     nohup xdg-open "\$OPEN_URL" >/dev/null 2>&1 </dev/null &
   else
     printf 'Open %s in Chrome.\n' "\$OPEN_URL"
@@ -472,6 +620,7 @@ Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 StartupNotify=false
 EOF
+  chmod 0644 "$DESKTOP_FILE.tmp"
   mv "$DESKTOP_FILE.tmp" "$DESKTOP_FILE"
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -508,6 +657,7 @@ StandardError=append:$log_p
 [Install]
 WantedBy=default.target
 EOF
+  chmod 0644 "$UNIT_FILE.tmp"
   mv "$UNIT_FILE.tmp" "$UNIT_FILE"
 }
 
@@ -520,6 +670,11 @@ do_install() {
   ensure_git
   UV_BIN="$(ensure_uv)"
 
+  if has_user_systemd; then
+    systemctl --user stop "$UNIT_NAME" >/dev/null 2>&1 || true
+  fi
+  stop_fallback_pid
+
   say "Installing Tapedeck and its audio tools (this takes a minute on first run)..."
   "$UV_BIN" tool install --python 3.13 --with "deno>=2.0,<3" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
 
@@ -529,11 +684,22 @@ do_install() {
     err "tapedeck executable not found at $VENV_BIN/tapedeck"
     exit 1
   fi
-  if [ ! -x "$VENV_BIN/deno" ]; then
-    err "deno executable not found at $VENV_BIN/deno"
-    exit 1
+  deno_err=""
+  node_err=""
+  if [ ! -x "$VENV_BIN/deno" ] || ! deno_err="$("$VENV_BIN/deno" --version 2>&1)"; then
+    say "deno could not run on this CPU; falling back to Node.js 22+..." >&2
+    "$UV_BIN" tool install --python 3.13 --with "nodejs-wheel-binaries>=22" --with "yt-dlp-ejs" --force --upgrade "$REPO_URL"
+    if [ ! -x "$VENV_BIN/tapedeck" ]; then
+      err "tapedeck executable not found at $VENV_BIN/tapedeck"
+      exit 1
+    fi
+    if [ ! -x "$VENV_BIN/node" ] || ! node_err="$("$VENV_BIN/node" --version 2>&1)"; then
+      err "no working JavaScript runtime (deno or node) could be installed for YouTube playback."
+      [ -n "$deno_err" ] && err "deno: $deno_err"
+      [ -n "$node_err" ] && err "node: $node_err"
+      exit 1
+    fi
   fi
-  "$VENV_BIN/deno" --version >/dev/null
 
   say "Setting up local tokens, music folder, and app icon..."
   (umask 077; env -u CLAUDECODE -u AI_AGENT -u TAPEDECK_SCOPE "$VENV_BIN/tapedeck" token --init >/dev/null)
@@ -552,6 +718,7 @@ with importlib.resources.as_file(res) as src:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
 PY
+  chmod 0644 "$ICON_PATH"
 
   CERT_FILE="$("$VENV_BIN/python" -c 'import certifi; print(certifi.where())' 2>/dev/null || true)"
 
@@ -560,6 +727,11 @@ PY
   write_systemd_unit "$VENV_BIN" "$PORT" "$CERT_FILE"
 
   say "Starting Tapedeck server on http://localhost:$PORT..."
+  if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+    err "another Tapedeck server is already running on port $PORT (not managed by $UNIT_NAME)."
+    err "Stop that server first, or re-run with TAPEDECK_PORT=<free-port>."
+    exit 1
+  fi
   if has_user_systemd; then
     stop_fallback_pid
     systemctl --user daemon-reload

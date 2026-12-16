@@ -683,21 +683,18 @@ do_install() {
   fi
   stop_fallback_pid
 
+  venv_replaced=0
   restore_previous_server() {
-    if [ "$prev_running" = "systemd" ] && [ -f "$UNIT_FILE" ] && has_user_systemd; then
-      if systemctl --user start "$UNIT_NAME" >/dev/null 2>&1; then
-        err "update failed; restarted your previous Tapedeck server."
-        return 0
-      fi
-    elif [ "$prev_running" = "fallback" ] && [ -x "$LAUNCHER" ]; then
-      if TAPEDECK_WAIT="${TAPEDECK_WAIT:-15}" "$LAUNCHER" --start-only >/dev/null 2>&1; then
-        err "update failed; restarted your previous Tapedeck server."
-        return 0
-      fi
+    [ -n "$prev_running" ] || return 0
+    if [ "$venv_replaced" = "1" ]; then
+      err "update failed and Tapedeck was stopped. Re-run the installer once fixed, or open 'Start Tapedeck'."
+      return 0
     fi
-    if [ -n "$prev_running" ]; then
-      err "update failed and Tapedeck was stopped. Open 'Start Tapedeck' to start it again."
+    if [ -x "$LAUNCHER" ] && TAPEDECK_WAIT="${TAPEDECK_WAIT:-15}" "$LAUNCHER" --start-only >/dev/null 2>&1; then
+      err "update failed; restarted your previous Tapedeck server."
+      return 0
     fi
+    err "update failed and Tapedeck was stopped. Open 'Start Tapedeck' to start it again."
   }
 
   say "Installing Tapedeck and its audio tools (this takes a minute on first run)..."
@@ -705,6 +702,7 @@ do_install() {
     restore_previous_server
     exit 1
   fi
+  venv_replaced=1
 
   TOOL_DIR="$("$UV_BIN" tool dir 2>/dev/null || printf '%s\n' "$HOME/.local/share/uv/tools")"
   VENV_BIN="$TOOL_DIR/tapedeck/bin"

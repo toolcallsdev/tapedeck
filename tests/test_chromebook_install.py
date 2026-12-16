@@ -930,10 +930,11 @@ def test_failed_update_restarts_previous_server(tmp_path):
     _write_fake_uname(fake_bin, "Linux", "x86_64")
     _write_exec(fake_bin / "uv", "#!/bin/sh\necho 'network unreachable' >&2\nexit 1\n")
     # Real HTTP health responder acting as the existing tapedeck server binary.
+    # Include "tapedeck" in the command line so pid_is_tapedeck matches regardless of where Python is installed.
     _write_exec(
         venv_bin / "tapedeck",
         f"""#!/bin/sh
-exec '{py}' -c "import http.server; H = type('H', (http.server.BaseHTTPRequestHandler,), {{'do_GET': lambda s: (s.send_response(200), s.end_headers(), s.wfile.write(b'ok')), 'log_message': lambda *a: None}}); http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()"
+exec '{py}' -c "import http.server; H = type('H', (http.server.BaseHTTPRequestHandler,), {{'do_GET': lambda s: (s.send_response(200), s.end_headers(), s.wfile.write(b'ok')), 'log_message': lambda *a: None}}); http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()" tapedeck-serve
 """,
     )
 
@@ -955,10 +956,12 @@ write_launcher '{venv_bin}' {port} ''
         "TAPEDECK_UV_BIN": str(fake_bin / "uv"),
         "TAPEDECK_SKIP_OPEN": "1",
     }
+    first_pid = None
     try:
         s = subprocess.run([str(launcher), "--start-only"], env=env, capture_output=True, text=True, check=False, timeout=15)
         assert s.returncode == 0, s.stderr
         assert _health_ok(port)
+        first_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
         r = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
         assert r.returncode != 0
@@ -966,6 +969,11 @@ write_launcher '{venv_bin}' {port} ''
         assert _health_ok(port)
     finally:
         _stop_pid_file(pid_file)
+        if first_pid is not None:
+            try:
+                os.kill(first_pid, signal.SIGTERM)
+            except OSError:
+                pass
 
 
 def test_xdg_runtime_dir_fallback_for_minimal_env_and_dangling_wants_uninstall(tmp_path):

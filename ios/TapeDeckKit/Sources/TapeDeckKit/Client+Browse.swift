@@ -3,13 +3,17 @@ import Foundation
 // Search and the album, artist and playlist pages, as the Mac app's `player/core/src/client.rs` calls them.
 extension Client {
     /// Every kind in one answer.
-    public func search(_ q: String, limit: Int) async throws(ClientError) -> SearchAll {
-        try await send(request("GET", "api/search", query: [("q", q), ("kind", "all"), ("limit", String(limit))]))
+    public func search(_ q: String, limit: Int, source: SearchSource = .youtube) async throws(ClientError) -> SearchAll {
+        var query = [("q", q), ("kind", "all"), ("limit", String(limit))]
+        if source != .youtube { query.append(("source", source.rawValue)) }
+        return try await send(request("GET", "api/search", query: query))
     }
 
-    /// One kind only (`songs`, `albums` or `artists`): the server answers a plain list.
-    public func search(_ q: String, kind: String, limit: Int) async throws(ClientError) -> [Track] {
-        try await send(request("GET", "api/search", query: [("q", q), ("kind", kind), ("limit", String(limit))]))
+    /// One kind only (`songs`, `albums`, `artists` or `playlists`): the server answers a plain list.
+    public func search(_ q: String, kind: String, limit: Int, source: SearchSource = .youtube) async throws(ClientError) -> [Track] {
+        var query = [("q", q), ("kind", kind), ("limit", String(limit))]
+        if source != .youtube { query.append(("source", source.rawValue)) }
+        return try await send(request("GET", "api/search", query: query))
     }
 
     public func album(_ id: String) async throws(ClientError) -> Album {
@@ -35,9 +39,9 @@ extension Client {
     }
 
     /// The Search page's call for a filter: all kinds (12 of each) or one kind (20), put into the same shape.
-    public func search(_ q: String, filter: SearchFilter) async throws(ClientError) -> SearchAll {
-        guard let kind = filter.kind else { return try await search(q, limit: 12) }
-        let list = try await search(q, kind: kind, limit: 20)
+    public func search(_ q: String, filter: SearchFilter, source: SearchSource = .youtube) async throws(ClientError) -> SearchAll {
+        guard let kind = filter.kind else { return try await search(q, limit: 12, source: source) }
+        let list = try await search(q, kind: kind, limit: 20, source: source)
         switch filter {
         case .songs: return SearchAll(songs: list)
         case .albums: return SearchAll(albums: list)

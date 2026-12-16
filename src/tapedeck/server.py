@@ -297,7 +297,12 @@ def ok(data, status: int = 200) -> JSONResponse:
 # ---- catalog -------------------------------------------------------------------------------
 def r_search(request):
     q = request.query_params
-    return ok(deck(request).search(q.get("q", ""), q.get("kind", "songs"), min(int(q.get("limit", 20)), 50)))
+    return ok(deck(request).search(
+        q.get("q", ""),
+        q.get("kind", "songs"),
+        min(int(q.get("limit", 20)), 50),
+        source=q.get("source", "youtube"),
+    ))
 
 
 def r_lyrics(request):
@@ -1276,6 +1281,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
         Store().prune_xmatch()
+        Store().prune_outside_cache()
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast

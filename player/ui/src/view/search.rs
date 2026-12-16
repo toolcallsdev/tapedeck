@@ -7,7 +7,7 @@ use super::El;
 use super::parts::{Cols, empty, list_header, page, page_head, section_head};
 use crate::app::{App, Load, Message, open_route};
 use crate::covers::PX_SHELF;
-use crate::palette::Filter;
+use crate::palette::{Filter, SearchSource};
 use crate::theme::{self as th, icon};
 use crate::widgets as w;
 use iced::widget::{Space, button, column, container, row, scrollable};
@@ -21,13 +21,22 @@ impl App {
     pub(crate) fn search_view(&self) -> El<'_> {
         let q = self.search_q.trim();
         let filter = self.palette.filter;
+        let source_seg = w::seg(
+            SearchSource::ALL.iter().map(|&s| (s.label(), Some(Message::SearchSource(s)))).collect(),
+            SearchSource::ALL.iter().position(|&s| s == self.search_source).unwrap_or(0),
+        );
         let seg = w::seg(
             Filter::ALL.iter().map(|&f| (f.label(), Some(Message::PaletteFilter(f)))).collect(),
             Filter::ALL.iter().position(|&f| f == filter).unwrap_or(0),
         );
-        let head = page_head(q, "Results from YouTube Music", seg);
+        let controls = row![source_seg, seg].spacing(th::S8).align_y(iced::Center).into();
+        let subtitle = match self.search_source {
+            SearchSource::YouTube => "Results from YouTube Music",
+            SearchSource::Spotify => "Results from Spotify (played via YouTube Music)",
+        };
+        let head = page_head(q, subtitle, controls);
         let body = match &self.search {
-            Load::Ready(s) if s.songs.is_empty() && s.albums.is_empty() && s.artists.is_empty() => {
+            Load::Ready(s) if s.songs.is_empty() && s.albums.is_empty() && s.artists.is_empty() && s.playlists.is_empty() => {
                 empty(icon::SEARCH, format!("No results for {q}"), "Check the spelling, or paste a link", None)
             }
             Load::Ready(s) => match filter {
@@ -70,6 +79,9 @@ impl App {
         }
         if !s.artists.is_empty() {
             page = page.push(self.strip("search-artists", "Artists", &s.artists, None));
+        }
+        if !s.playlists.is_empty() {
+            page = page.push(self.strip("search-playlists", "Playlists", &s.playlists, None));
         }
         self.list_scroll(page.push(Space::new().height(self.list_bottom())).into())
     }

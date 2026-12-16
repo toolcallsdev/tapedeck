@@ -18,7 +18,7 @@ enum BrowseLoad<T> {
 struct Browse {
     let session: Session
 
-    func search(_ q: String, filter: SearchFilter) async throws -> SearchAll {
+    func search(_ q: String, filter: SearchFilter, source: SearchSource = .youtube) async throws -> SearchAll {
         #if DEBUG
         if demo {
             let all: SearchAll = try BrowseDemo.fixture("search_all.json")
@@ -30,7 +30,7 @@ struct Browse {
             }
         }
         #endif
-        return try await client().search(q, filter: filter)
+        return try await client().search(q, filter: filter, source: source)
     }
 
     func album(_ id: String) async throws -> Album {

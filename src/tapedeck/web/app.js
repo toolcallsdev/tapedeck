@@ -897,11 +897,25 @@ function closeMenu() { $("#menu").hidden = true; }
 // A song link goes through song.link, so a friend opens it in Spotify, Apple Music or YouTube without Tapedeck.
 // Albums, playlists and artists link to YouTube Music, which plays in any browser without an account.
 const YTM = "https://music.youtube.com";
+const SPOTIFY_URI_RE = /^spotify:(album|playlist|artist):([A-Za-z0-9]{22})$/;
 function shareLink(t) {
-  if (t.kind === "album") return t.album_id ? `${YTM}/browse/${t.album_id}` : "";
+  if (t.kind === "album") {
+    const m = SPOTIFY_URI_RE.exec(t.album_id || "");
+    if (m) return `https://open.spotify.com/${m[1]}/${m[2]}`;
+    return t.album_id ? `${YTM}/browse/${t.album_id}` : "";
+  }
   // Tapedeck's own playlists ("td-") live only on this server: no public link, so Share copies the title.
-  if (t.kind === "playlist") { const id = (t.playlist_id || "").replace(/^VL/, ""); return id && !id.startsWith("td-") ? `${YTM}/playlist?list=${id}` : ""; }
-  if (t.kind === "artist") return t.artist_id ? `${YTM}/channel/${t.artist_id}` : "";
+  if (t.kind === "playlist") {
+    const m = SPOTIFY_URI_RE.exec(t.playlist_id || "");
+    if (m) return `https://open.spotify.com/${m[1]}/${m[2]}`;
+    const id = (t.playlist_id || "").replace(/^VL/, "");
+    return id && !id.startsWith("td-") ? `${YTM}/playlist?list=${id}` : "";
+  }
+  if (t.kind === "artist") {
+    const m = SPOTIFY_URI_RE.exec(t.artist_id || "");
+    if (m) return `https://open.spotify.com/${m[1]}/${m[2]}`;
+    return t.artist_id ? `${YTM}/channel/${t.artist_id}` : "";
+  }
   return t.video_id ? `https://song.link/y/${t.video_id}` : "";
 }
 function shareText(t) {
@@ -1253,23 +1267,58 @@ function ytPlaylistId(q) {
   const id = u.searchParams.get("list");
   return id && /^[A-Za-z0-9_-]{12,64}$/.test(id) ? id : null;
 }
-let searchState = { q: "", kind: "songs" };
+let searchState = { q: "", kind: "songs", source: "youtube" };
 let searchAbort = null;
 function vSearch() {
   const input = h("input", { type: "search", placeholder: "Songs, albums, artists, or paste a Spotify or YouTube Music link", value: searchState.q, style: "flex:1;min-width:240px", "aria-label": "Search" });
-  const tabs = h("div", { class: "tabs" }, ["songs", "albums", "artists"].map((k) =>
-    h("button", { class: searchState.kind === k ? "on" : "", onclick: () => { searchState.kind = k; run(); } }, k[0].toUpperCase() + k.slice(1))));
+  const sourceTabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Search source" }, [
+    ["youtube", "YouTube"],
+    ["spotify", "Spotify"],
+  ].map(([src, label]) =>
+    h("button", {
+      type: "button",
+      role: "tab",
+      "aria-selected": searchState.source === src ? "true" : "false",
+      class: searchState.source === src ? "on" : "",
+      "data-src": src,
+      onclick: () => {
+        if (searchState.source === src) return;
+        searchState.q = input.value.trim();
+        searchState.source = src;
+        if (src === "youtube" && searchState.kind === "playlists") searchState.kind = "songs";
+        drawKinds();
+        run();
+      },
+    }, src === "spotify" ? icon("spotify-logo") : null, label)));
+  const tabs = h("div", { class: "tabs" });
+  function drawKinds() {
+    const kinds = searchState.source === "spotify" ? ["songs", "albums", "artists", "playlists"] : ["songs", "albums", "artists"];
+    tabs.replaceChildren(...kinds.map((k) =>
+      h("button", { type: "button", class: searchState.kind === k ? "on" : "", onclick: () => { searchState.q = input.value.trim(); searchState.kind = k; run(); } }, k[0].toUpperCase() + k.slice(1))));
+  }
+  drawKinds();
   const results = h("div", {});
-  const form = h("form", { class: "toolbar", onsubmit: (e) => { e.preventDefault(); searchState.q = input.value.trim(); run(); } }, input, tabs, h("button", { class: "btn primary", type: "submit" }, icon("magnifying-glass"), "Search"));
+  const form = h("form", { class: "toolbar", onsubmit: (e) => { e.preventDefault(); searchState.q = input.value.trim(); run(); } }, input, sourceTabs, tabs, h("button", { class: "btn primary", type: "submit" }, icon("magnifying-glass"), "Search"));
   view.replaceChildren(page("Search"), form, results);
   input.focus();
   async function run() {
+    if (searchAbort) { searchAbort.abort(); searchAbort = null; }
+    sourceTabs.querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.src === searchState.source;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
     tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.textContent.toLowerCase() === searchState.kind));
     const q = searchState.q;
-    if (!q) { results.replaceChildren(empty("magnifying-glass", "Search YouTube Music with no account, or paste a YouTube Music playlist link or a public Spotify playlist, album or track link.")); return; }
+    if (!q) {
+      const hint = searchState.source === "spotify"
+        ? "Search Spotify's catalog anonymously — songs, albums, artists and playlists play via YouTube Music audio with no account."
+        : "Search YouTube Music with no account, or paste a YouTube Music playlist link or a public Spotify playlist, album or track link.";
+      results.replaceChildren(empty("magnifying-glass", hint));
+      return;
+    }
     const list = ytPlaylistId(q);
     if (list) { searchState.q = ""; location.hash = `#/playlist/${list}`; return; }  // cleared: Back returns to Search, not here again
-    if (searchAbort) searchAbort.abort();
     searchAbort = new AbortController();
     const { signal } = searchAbort;
     results.replaceChildren(h("p", { class: "muted", text: "Searching…" }));
@@ -1283,7 +1332,7 @@ function vSearch() {
           trackTable(sp.tracks, { numbers: true }));
         return;
       }
-      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30`, { signal });
+      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30&source=${searchState.source}`, { signal });
       if (!items.length) return results.replaceChildren(empty("magnifying-glass", `Nothing found for "${q}".`));
       results.replaceChildren(searchState.kind === "songs" ? trackTable(items, { alone: true }) : h("div", { class: "row", style: "grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" }, items.map((t) => card(t, items))));
     } catch (err) { if (!err || err.name !== "AbortError") results.replaceChildren(failed(err, run)); }
@@ -2398,7 +2447,27 @@ function tintOf(img) {
 
 // Search: the field lives in the dock. Empty field: recent searches (localStorage, last 8), top artists and the Spotify hint.
 // "Top results" uses kind=all (artist first, then album, then songs); the other scopes ask for one kind.
-const PS = { q: "", scope: "all" }, RECENT_KEY = "tapedeck.recent";
+const PS = { q: "", scope: "all", source: "youtube" }, RECENT_KEY = "tapedeck.recent";
+let pSearchAbort = null;
+function pSourceTabs() {
+  return h("div", { class: "p-scopes", role: "tablist", "aria-label": "Search source", style: "padding-bottom:6px" }, [
+    ["youtube", "YouTube"],
+    ["spotify", "Spotify"],
+  ].map(([src, label]) =>
+    h("button", {
+      class: PS.source === src ? "on" : "",
+      role: "tab",
+      "aria-selected": PS.source === src ? "true" : "false",
+      onclick: () => {
+        if (PS.source === src) return;
+        const typed = ($("#p-q") && $("#p-q").value || "").trim();
+        if (typed) PS.q = typed;
+        PS.source = src;
+        if (src === "youtube" && PS.scope === "playlists") PS.scope = "all";
+        pSearch();
+      },
+    }, label)));
+}
 function recentSearches() {
   try {
     const r = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
@@ -2424,7 +2493,7 @@ function pSearch() {
 const artistCovers = new Map();
 function pSearchHome(live) {
   const r = recentSearches(), artists = h("div", {});
-  const parts = [h("div", { class: "p-ttl", style: "padding-top:2px" }, h("h1", { text: "Search" }))];
+  const parts = [h("div", { class: "p-ttl", style: "padding-top:2px" }, h("h1", { text: "Search" })), pSourceTabs()];
   if (r.length) {
     parts.push(pSec("Recent", "", h("button", { class: "p-link", onclick: () => { saveRecent([]); pSearch(); } }, "Clear")),
       h("div", { style: "padding-top:4px" }, r.map((q) => h("div", { class: "p-rec", ...tap(() => pSearchFor(q)) },
@@ -2469,20 +2538,26 @@ async function pResults(live) {
     } catch (err) { if (live()) box.replaceChildren(pFailed("Could not read that Spotify link", err, pSearch)); }
     return;
   }
-  const scopes = h("div", { class: "p-scopes", role: "tablist" }, [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"]].map(([k, label]) =>
+  const scopeDefs = PS.source === "spotify"
+    ? [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"], ["playlists", "Playlists"]]
+    : [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"]];
+  const scopes = h("div", { class: "p-scopes", role: "tablist" }, scopeDefs.map(([k, label]) =>
     h("button", { class: PS.scope === k ? "on" : "", role: "tab", "aria-selected": PS.scope === k ? "true" : "false", onclick: () => { PS.scope = k; pSearch(); } }, label)));
-  view.replaceChildren(scopes, box);
+  view.replaceChildren(pSourceTabs(), scopes, box);
+  if (pSearchAbort) pSearchAbort.abort();
+  pSearchAbort = new AbortController();
+  const { signal } = pSearchAbort;
   try {
-    const res = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${PS.scope}&limit=30`);
+    const res = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${PS.scope}&limit=30&source=${PS.source}`, { signal });
     if (!live()) return;
     let items = res;
     if (PS.scope === "all") {
-      const { songs = [], albums = [], artists = [] } = res || {};
-      items = [artists[0], albums[0], ...songs.slice(0, 5), albums[1], artists[1], ...songs.slice(5), ...albums.slice(2), ...artists.slice(2)].filter(Boolean);
+      const { songs = [], albums = [], artists = [], playlists = [] } = res || {};
+      items = [artists[0], albums[0], playlists[0], ...songs.slice(0, 5), ...playlists.slice(1, 3), albums[1], artists[1], ...songs.slice(5), ...playlists.slice(3), ...albums.slice(2), ...artists.slice(2)].filter(Boolean);
     }
     box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify or YouTube Music link.")]));
     markPlaying();
-  } catch (err) { if (live()) box.replaceChildren(pFailed("Search failed", err, pSearch)); }
+  } catch (err) { if (live() && (!err || err.name !== "AbortError")) box.replaceChildren(pFailed("Search failed", err, pSearch)); }
 }
 $("#searchbar").addEventListener("submit", (e) => { e.preventDefault(); $("#p-q").blur(); pSearchFor($("#p-q").value); });
 $("#p-q").addEventListener("input", () => ($("#p-q-clear").hidden = !$("#p-q").value));
@@ -3096,7 +3171,9 @@ function route() {
   }
   fresh();  // every page change makes earlier in-flight views stale, desktop pages included
   closeMenu();
-  const [, name = "discover", id] = location.hash.split("/");
+  const [, name = "discover", rawId] = location.hash.split("/");
+  let id = rawId;
+  if (rawId) { try { id = decodeURIComponent(rawId); } catch (e) { /* keep raw */ } }
   if (name === "search") handoff.detach();
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
   markSidePlaylist();

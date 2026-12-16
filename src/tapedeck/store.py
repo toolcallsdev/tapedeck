@@ -390,6 +390,10 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS picks (account TEXT NOT NULL, artist_id TEXT NOT NULL, name TEXT NOT NULL,"
                 " cover TEXT, ts REAL, PRIMARY KEY (account, artist_id))"
             ),
+            (
+                "CREATE TABLE IF NOT EXISTS outside_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts REAL NOT NULL)"
+            ),
+            "CREATE INDEX IF NOT EXISTS outside_cache_ts ON outside_cache(ts)",
         )
         with self._write_tx() as db:
             for sql in stmts:
@@ -826,6 +830,79 @@ class Store:
         r = self.db.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM outside_plays WHERE account=? AND source=?",
                             (self.account, source)).fetchone()
         return {"plays": r[0], "first": r[1], "last": r[2]}
+
+    def top_outside_tracks(self, limit: int = 12) -> list[dict]:
+        """Top distinct-artist songs from imported listening history (e.g. Spotify export) for Day-1 Genius seeding."""
+        rows = self.db.execute(
+            "SELECT title, artist, album, spotify_id, COUNT(*) AS plays, MAX(ts) AS latest"
+            " FROM outside_plays WHERE account=? AND ms >= 30000"
+            " GROUP BY lower(title), lower(artist)"
+            " ORDER BY plays DESC, latest DESC LIMIT ?",
+            (self.account, max(1, limit * 4)),
+        )
+        out: list[dict] = []
+        seen_artists: set[str] = set()
+        for r in rows:
+            artist = (r["artist"] or "").strip()
+            title = (r["title"] or "").strip()
+            ak = norm(artist)
+            if not title or not ak or ak in seen_artists:
+                continue
+            seen_artists.add(ak)
+            out.append({
+                "title": title,
+                "artists": [artist],
+                "album": r["album"],
+                "spotify_id": r["spotify_id"],
+                "plays": r["plays"],
+            })
+            if len(out) >= limit:
+                break
+        return out
+
+    OUTSIDE_CACHE_MAX = 2000
+
+    @staticmethod
+    def _outside_cache_key(key: str) -> str:
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def get_outside_cache(self, key: str, max_age: float = 7 * 86400) -> dict | None:
+        hashed = self._outside_cache_key(key)
+        row = self.db.execute("SELECT value, ts FROM outside_cache WHERE key=?", (hashed,)).fetchone()
+        if not row:
+            return None
+        if time.time() - row["ts"] >= max_age:
+            return None
+        try:
+            data = json.loads(row["value"])
+        except json.JSONDecodeError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def set_outside_cache(self, key: str, value: dict) -> None:
+        now = time.time()
+        hashed = self._outside_cache_key(key)
+        with self._write_tx() as db:
+            db.execute("INSERT OR REPLACE INTO outside_cache (key, value, ts) VALUES (?, ?, ?)",
+                       (hashed, json.dumps(value), now))
+            count = db.execute("SELECT COUNT(*) FROM outside_cache").fetchone()[0]
+            if count > self.OUTSIDE_CACHE_MAX:
+                db.execute(
+                    "DELETE FROM outside_cache WHERE key IN ("
+                    " SELECT key FROM outside_cache ORDER BY ts ASC LIMIT ?)",
+                    (count - self.OUTSIDE_CACHE_MAX,),
+                )
+
+    def prune_outside_cache(self, max_age: float = 7 * 86400) -> int:
+        cutoff = time.time() - max_age
+        with self._write_tx() as db:
+            cur = db.execute("DELETE FROM outside_cache WHERE ts < ?", (cutoff,))
+            return cur.rowcount
+
+    def clear_outside_cache(self) -> int:
+        with self._write_tx() as db:
+            cur = db.execute("DELETE FROM outside_cache")
+            return cur.rowcount
 
     def importing(self) -> int | None:
         row = self.db.execute("SELECT id FROM imports WHERE account=? AND state='matching' ORDER BY id DESC LIMIT 1",

@@ -96,6 +96,18 @@ class Runtime:
                     self._ytm = self._ytm_factory(gap) if self._ytm_factory is not None else YTM(gap=gap)
         return self._ytm
 
+    @staticmethod
+    def _default_outside() -> outside_mod.Sources:
+        from .store import Store
+
+        def db_get(key: str, max_age: float):
+            return Store().get_outside_cache(key, max_age)
+
+        def db_set(key: str, val: dict):
+            Store().set_outside_cache(key, val)
+
+        return outside_mod.Sources(db_get=db_get, db_set=db_set)
+
     def shared_outside(self) -> outside_mod.Sources:
         if self._outside_override is not None:
             over = self._outside_override()
@@ -105,7 +117,7 @@ class Runtime:
                 over = self._outside_override()
                 if over is not None:
                     return over
-                created = self._outside_factory() if self._outside_factory is not None else outside_mod.Sources()
+                created = self._outside_factory() if self._outside_factory is not None else self._default_outside()
                 if self._outside_setter is not None:
                     self._outside_setter(created)
                 return created
@@ -113,7 +125,7 @@ class Runtime:
             with self._ytm_lock:
                 if self._outside is None:
                     self._outside = (
-                        self._outside_factory() if self._outside_factory is not None else outside_mod.Sources()
+                        self._outside_factory() if self._outside_factory is not None else self._default_outside()
                     )
         return self._outside
 
@@ -274,6 +286,13 @@ class Runtime:
         self.feeds.reset()
         self.streams.close()
         self.covers.close()
+        with self._ytm_lock:
+            old_outside = self._outside_override() if self._outside_override is not None else self._outside
+            self._outside = None
+            if self._outside_setter is not None:
+                self._outside_setter(None)
+        if old_outside is not None and hasattr(old_outside, "close"):
+            old_outside.close()
         with self._io_executor_lock:
             pool = self._io_executor if self._owns_io_executor else None
             if self._owns_io_executor:

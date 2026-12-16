@@ -21,7 +21,7 @@ from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedC
 from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build
 from .library import Log, download
-from .models import Track
+from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
 from .store import OWNER, ImportRunning, Store
@@ -41,6 +41,7 @@ from .ytm import YTM, Visitor, _item, _track, cover_url
 logger = logging.getLogger("tapedeck")
 
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{22})$")
 PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
@@ -299,6 +300,20 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------
+def _expand_spotify(link: str, ytm: YTM, say) -> list[Track]:
+    name, wanted, truncated = spotify.fetch(link)
+    say(f"Spotify: {name}, {len(wanted)} track(s)" + (" (first 100 only)" if truncated else ""))
+    matched: list[Track] = []
+    for w in wanted:
+        if w.artists:
+            w.artists = outside._artists(w.artists[0])
+        hit = ytm.match(w)
+        say(f"  {'✓ ' + hit.video_id if hit else '✗ no confident match'}  {w.title} — {w.artist}")
+        if hit:
+            matched.append(hit)
+    return matched
+
+
 def expand(items: list[dict], ytm: YTM, say=lambda msg: None) -> list[Track]:
     """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download."""
     out: list[Track] = []
@@ -306,17 +321,19 @@ def expand(items: list[dict], ytm: YTM, say=lambda msg: None) -> list[Track]:
         if it.get("video_id"):
             out.append(ytm.song(check_video_id(it["video_id"])))
         elif it.get("album_id"):
-            out += ytm.album_tracks(it["album_id"])
+            m = SPOTIFY_BROWSE_ID.fullmatch(str(it["album_id"]))
+            if m and m.group(1) == "album":
+                out += _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say)
+            else:
+                out += ytm.album_tracks(it["album_id"])
         elif it.get("playlist_id"):
-            out += ytm.playlist_tracks(it["playlist_id"])[1]
+            m = SPOTIFY_BROWSE_ID.fullmatch(str(it["playlist_id"]))
+            if m and m.group(1) == "playlist":
+                out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say)
+            else:
+                out += ytm.playlist_tracks(it["playlist_id"])[1]
         elif it.get("spotify"):
-            name, wanted, truncated = spotify.fetch(it["spotify"])
-            say(f"Spotify: {name}, {len(wanted)} track(s)" + (" (first 100 only)" if truncated else ""))
-            for w in wanted:
-                hit = ytm.match(w)
-                say(f"  {'✓ ' + hit.video_id if hit else '✗ no confident match'}  {w.title} — {w.artist}")
-                if hit:
-                    out.append(hit)
+            out += _expand_spotify(it["spotify"], ytm, say)
         else:
             raise ValueError(f"don't know how to download {it!r}")
     return out
@@ -670,19 +687,79 @@ class Deck:
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
         return flt.catalog(items, self.log.owned(), self.store.liked())
 
+    def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
+        """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
+        and returning `(source_dict, resolved_ytm_dict)` pairs."""
+        items = [t.to_dict() if isinstance(t, Track) else dict(t) for t in tracks[:limit]]
+        if not items:
+            return []
+
+        def match_one(t_dict: dict) -> tuple[dict, dict] | None:
+            if t_dict.get("video_id"):
+                return t_dict, t_dict
+            # Each io_pool worker thread reuses its own thread-local pooled SQLite connection without closing it per track.
+            s = Store(account=self.account)
+            hit = resolve_outside(self.ytm, s, t_dict)
+            if hit and not hit.get("cover") and t_dict.get("cover"):
+                hit = {**hit, "cover": t_dict["cover"]}
+            return (t_dict, hit) if hit else None
+
+        pool = self.runtime.io_pool()
+        futs = [pool.submit(match_one, item) for item in items]
+        out: list[tuple[dict, dict]] = []
+        seen: set[str] = set()
+        for fut in futs:
+            pair = fut.result()
+            if pair and pair[1].get("video_id") and pair[1]["video_id"] not in seen:
+                seen.add(pair[1]["video_id"])
+                out.append(pair)
+        return out
+
+    def _resolve_tracks_parallel(self, tracks: list[Track | dict], limit: int = 50) -> list[dict]:
+        """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order."""
+        return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit)]
+
     # catalog: public, same for everyone, never filtered (see privacy.py)
-    def search(self, q: str, kind: str = "songs", limit: int = 20) -> list[dict] | dict[str, list[dict]]:
+    def search(self, q: str, kind: str = "songs", limit: int = 20, source: str = "youtube") -> list[dict] | dict[str, list[dict]]:
         if not isinstance(q, str) or not q.strip():
             raise ValueError("empty search")
+        if source not in ("youtube", "spotify"):
+            raise ValueError("source must be youtube or spotify")
+        lim = clamp(limit, 1, 50, 20)
+        if source == "spotify":
+            if kind not in ("all", "songs", "albums", "artists", "playlists"):
+                raise ValueError("kind must be songs, albums, artists, playlists or all")
+            try:
+                cat = self.runtime.shared_outside().search_catalog(q.strip(), limit=min(lim, 20))
+            except (requests.RequestException, ValueError) as e:
+                logger.warning("Spotify search unavailable: %s", config.scrub_proxy_secrets(str(e)))
+                raise Unreachable(spotify.DOWN) from e
+            if kind == "songs":
+                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 10)))
+                if self.scope == "owner":
+                    self._prefetch_ids([t["video_id"] for t in songs if t.get("video_id")][:3])
+                return songs
+            if kind in ("albums", "artists", "playlists"):
+                return self._catalog((cat.get(kind) or [])[:lim])
+            songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 8)))
+            found = {
+                "songs": songs,
+                "albums": self._catalog((cat.get("albums") or [])[:lim]),
+                "artists": self._catalog((cat.get("artists") or [])[:lim]),
+                "playlists": self._catalog((cat.get("playlists") or [])[:lim]),
+            }
+            if self.scope == "owner":
+                self._prefetch_ids([t["video_id"] for t in songs if t.get("video_id")][:3])
+            return found
         if kind == "all":  # one upstream call for the app's merged list
-            found = {k: self._catalog(v[:clamp(limit, 1, 50, 20)]) for k, v in self.ytm.search_all(q).items()}
+            found = {k: self._catalog(v[:lim]) for k, v in self.ytm.search_all(q).items()}
             if self.scope == "owner":
                 self._prefetch_ids([t["video_id"] for t in found["songs"] if t.get("video_id")][:3])
             return found
         fn = {"songs": self.ytm.search, "albums": self.ytm.search_albums, "artists": self.ytm.search_artists}.get(kind)
         if not fn:
             raise ValueError("kind must be songs, albums, artists or all")
-        results = self._catalog(fn(q, clamp(limit, 1, 50, 20)))
+        results = self._catalog(fn(q, lim))
         if self.scope == "owner":
             self._prefetch_ids([t["video_id"] for t in results if t.get("video_id")][:3])
         return results
@@ -695,6 +772,19 @@ class Deck:
         return found
 
     def album(self, album_id: str) -> dict:
+        m = SPOTIFY_BROWSE_ID.fullmatch(album_id) if isinstance(album_id, str) else None
+        if m and m.group(1) == "album":
+            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/album/{m.group(2)}")
+            for t in wanted:
+                if t.artists:
+                    t.artists = outside._artists(t.artists[0])
+            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
+            if not artists and tracks:
+                artists = list(tracks[0].get("artists") or [])[:3]
+            cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
+            return {"album_id": album_id, "title": name or "Spotify album", "year": None,
+                    "artists": artists, "cover": cover, "tracks": self._catalog(tracks)}
         a = self.ytm.album(album_id)
         return {"album_id": album_id, "title": a.get("title"), "year": a.get("year"),
                 "artists": [x["name"] for x in a.get("artists") or [] if isinstance(x, dict) and x.get("name")],
@@ -702,6 +792,29 @@ class Deck:
                 "tracks": self._catalog(self.ytm.album_tracks(album_id))}
 
     def artist(self, artist_id: str) -> dict:
+        m = SPOTIFY_BROWSE_ID.fullmatch(artist_id) if isinstance(artist_id, str) else None
+        if m and m.group(1) == "artist":
+            out_src = self.runtime.shared_outside()
+            try:
+                wanted = out_src.artist_radio_by_id(m.group(2))
+            except (requests.RequestException, ValueError) as e:
+                logger.warning("Spotify artist radio unavailable for %s: %s", artist_id, config.scrub_proxy_secrets(str(e)))
+                raise Unreachable(spotify.DOWN) from e
+            if not wanted:
+                raise NotFound("Spotify artist not found")
+            tracks = self._resolve_tracks_parallel(wanted, limit=20)
+            meta_fn = getattr(out_src, "artist_meta_by_id", None)
+            canon_name, canon_cover = meta_fn(m.group(2)) if callable(meta_fn) else (None, None)
+            counts: dict[str, int] = {}
+            for t in wanted:
+                for a in (t.artists or []):
+                    counts[a] = counts.get(a, 0) + 1
+            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else (
+                (tracks[0].get("artists") or ["Spotify Artist"])[0] if tracks else "Spotify Artist"
+            ))
+            cover = canon_cover or next((t.get("cover") for t in tracks if t.get("cover")), None)
+            return {"artist_id": artist_id, "name": name, "cover": cover,
+                    "songs": self._catalog(tracks), "albums": [], "singles": [], "related": []}
         a = self.ytm.artist(artist_id)
 
         def cards(key):
@@ -716,12 +829,94 @@ class Deck:
                 "related": related}
 
     def playlist(self, playlist_id: str) -> dict:
+        m = SPOTIFY_BROWSE_ID.fullmatch(playlist_id) if isinstance(playlist_id, str) else None
+        if m and m.group(1) == "playlist":
+            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
+            for t in wanted:
+                if t.artists:
+                    t.artists = outside._artists(t.artists[0])
+            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
+            return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
+                    "tracks": self._catalog(tracks)}
         p, tracks = self.ytm.playlist_tracks(playlist_id)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
                 "tracks": self._catalog(tracks)}
 
     def radio(self, video_id: str) -> list[dict]:
-        return self._catalog(self.ytm.radio(check_video_id(video_id), 50))
+        """Song radio: Spotify's anonymous `inspiredby-mix` first (matched to playable YTM audio),
+        followed by YouTube Music's own radio, silently falling back to YTM if Spotify is unavailable."""
+        video_id = check_video_id(video_id)
+        try:
+            seed = self.ytm.song(video_id).to_dict()
+        except Exception as e:
+            if not (isinstance(e, (LookupError, OSError, requests.RequestException))
+                    or type(e).__module__.startswith("ytmusicapi")):
+                raise
+            seed = {}
+        pool = self.runtime.io_pool()
+        yt = pool.submit(self.ytm.radio, video_id, 50)
+        out = pool.submit(self.runtime.shared_outside().similar, seed) if seed else None
+        try:
+            yt_tracks = [t.to_dict() for t in yt.result()]
+        except Exception:
+            if out:
+                out.cancel()
+            raise
+        try:
+            votes = out.result() if out else {}
+        except Exception:  # noqa: BLE001 - outside recommender failure must not break YTM radio
+            logger.warning("Spotify radio unavailable for %s; using YouTube Music radio alone", video_id)
+            votes = {}
+        sp_raw = votes.get("spotify") or []
+        if not sp_raw:
+            return self._catalog(yt_tracks)
+
+        seed_key = _song_key(seed) if seed.get("title") else ""
+        yt_by_key = {_song_key(t): t for t in yt_tracks if t.get("video_id")}
+        chosen_sp: list[dict] = []
+        to_resolve: list[dict] = []
+        seen_sp_keys: set[str] = set()
+        for t in sp_raw:
+            k = _song_key(t)
+            parts = k.split("|")
+            if len(parts) < 2 or not parts[0] or not parts[1] or k == seed_key or k in seen_sp_keys:
+                continue
+            seen_sp_keys.add(k)
+            chosen_sp.append(t)
+            if k not in yt_by_key and len(to_resolve) < 12:
+                to_resolve.append(t)
+            if len(chosen_sp) >= 15:
+                break
+
+        resolved_pairs = self._resolve_tracks_pairs(to_resolve, limit=12)
+        resolved_by_key: dict[str, dict] = {}
+        for src_t, hit_t in resolved_pairs:
+            resolved_by_key[_song_key(src_t)] = hit_t
+            resolved_by_key[_song_key(hit_t)] = hit_t
+        merged: list[dict] = []
+        seen_vids: set[str] = {video_id}
+        seen_keys: set[str] = {seed_key} if seed_key else set()
+        for t in chosen_sp:
+            k = _song_key(t)
+            hit = yt_by_key.get(k) or resolved_by_key.get(k)
+            if not hit or not hit.get("video_id") or hit["video_id"] in seen_vids or _song_key(hit) in seen_keys:
+                continue
+            seen_vids.add(hit["video_id"])
+            seen_keys.add(_song_key(hit))
+            merged.append(hit)
+        if not merged:
+            return self._catalog(yt_tracks)
+        for t in yt_tracks:
+            vid = t.get("video_id")
+            k = _song_key(t)
+            if not vid or vid in seen_vids or (k and k in seen_keys):
+                continue
+            seen_vids.add(vid)
+            if k:
+                seen_keys.add(k)
+            merged.append(t)
+        return self._catalog(merged)
 
     def track(self, video_id: str) -> dict:
         return self._catalog([self.ytm.song(check_video_id(video_id))])[0]
@@ -995,6 +1190,11 @@ class Deck:
         removed = self.store.delete_history(entry_id)
         if entry_id is not None and not removed:
             raise NotFound("no such history entry")
+        if entry_id is None:
+            self.store.clear_outside_cache()
+            out_src = self.runtime.shared_outside()
+            if hasattr(out_src, "clear_cache"):
+                out_src.clear_cache()
         self.runtime.feeds.forget(self.account)  # rebuild from what's left
         return removed
 
@@ -1345,6 +1545,10 @@ class Deck:
     def reset_taste(self) -> dict:
         self._owner_only("taste reset")
         removed = self.store.reset_taste()
+        self.store.clear_outside_cache()
+        out_src = self.runtime.shared_outside()
+        if hasattr(out_src, "clear_cache"):
+            out_src.clear_cache()
         visitor_reset = False
         if self.admin:
             self.runtime.reset_visitor(wipe_file=True)

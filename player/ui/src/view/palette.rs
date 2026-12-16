@@ -5,7 +5,7 @@
 use super::{El, bare_field};
 use crate::app::{App, Load, Message, palette_input_id};
 use crate::covers::{PX_LARGE, PX_SMALL};
-use crate::palette::{self, Filter, PItem};
+use crate::palette::{self, Filter, PItem, SearchSource};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
@@ -86,6 +86,32 @@ impl App {
                 st.placeholder = th::fade(st.placeholder, a);
                 st
             });
+        let src_seg = container(
+            row(SearchSource::ALL.iter().map(|&src| {
+                let on = self.search_source == src;
+                button(w::t(src.label(), th::LABEL, th::fade(if on { th::TEXT } else { th::TEXT_2 }, a)))
+                    .padding([th::SEGMENT_PAD_Y, th::S8])
+                    .style(move |_, st| iced::widget::button::Style {
+                        background: if on {
+                            Some(th::fade(th::FILL_3, a).into())
+                        } else if matches!(st, iced::widget::button::Status::Hovered) {
+                            Some(th::fade(th::FILL_1, a).into())
+                        } else {
+                            None
+                        },
+                        border: th::radius(th::R_SEGMENT),
+                        ..Default::default()
+                    })
+                    .on_press(Message::SearchSource(src))
+                    .into()
+            })),
+        )
+        .padding(th::S2)
+        .style(move |_| container::Style {
+            background: Some(th::fade(th::FILL_1, a).into()),
+            border: th::border(th::fade(th::LINE, a), th::R_ICON_BUTTON),
+            ..Default::default()
+        });
         let seg = container(
             row(Filter::ALL.iter().map(|&f| {
                 let on = self.palette.filter == f;
@@ -112,8 +138,21 @@ impl App {
             border: th::border(th::fade(th::LINE, a), th::R_ICON_BUTTON),
             ..Default::default()
         });
+        if self.narrow() {
+            return container(
+                column![
+                    row![w::ico(icon::SEARCH, th::ICON_PANE_SEARCH, th::fade(th::TEXT_3, a)), input]
+                        .spacing(th::S8)
+                        .align_y(iced::Center),
+                    row![src_seg, seg].spacing(th::S8).align_y(iced::Center),
+                ]
+                .spacing(th::S8),
+            )
+            .padding(Padding { top: th::S12, right: th::S16, bottom: th::S12, left: th::S20 })
+            .into();
+        }
         container(
-            row![w::ico(icon::SEARCH, th::ICON_PANE_SEARCH, th::fade(th::TEXT_3, a)), input, seg].spacing(th::S12).align_y(iced::Center),
+            row![w::ico(icon::SEARCH, th::ICON_PANE_SEARCH, th::fade(th::TEXT_3, a)), input, src_seg, seg].spacing(th::S8).align_y(iced::Center),
         )
         .padding(Padding { top: 0.0, right: th::S16, bottom: 0.0, left: th::S20 })
         .center_y(th::PANE_FIELD - 1.0)

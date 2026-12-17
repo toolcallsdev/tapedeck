@@ -49,19 +49,26 @@ private struct TabFrame: View {
 /// About 90 pt of clear-to-page-colour gradient under the tab bar and mini player. Drawn once per tab, above every page
 /// and pushed page in it, so no row has to know about the bar.
 struct BottomScrim: View {
-    @Environment(Player.self) private var player
     @Environment(Router.self) private var router
 
     var body: some View {
-        LinearGradient(stops: [.init(color: DS.bg.opacity(0), location: 0), .init(color: DS.bg.opacity(0.75), location: 0.3),
-                               .init(color: DS.bg.opacity(0.96), location: 0.6), .init(color: DS.bg, location: 1)],
-                       startPoint: .top, endPoint: .bottom)
-            .frame(height: (player.current == nil ? 100 : 160))   // taller with the mini player above the bar
-            .ignoresSafeArea(edges: .bottom)
-            .opacity(router.scrimHidden ? 0 : 1)
-            .animation(.easeOut(duration: 0.18), value: router.scrimHidden)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        // Spotify keeps the page fully readable down to the bars: the page only darkens in a short 40 pt blend just
+        // above them and stays dark underneath them. The tab view's bottom safe area already ends above the bar and
+        // the mini player, so the dark part is pushed down into it.
+        GeometryReader { g in
+            let under = g.safeAreaInsets.bottom
+            VStack(spacing: 0) {
+                LinearGradient(colors: [DS.bg.opacity(0), DS.bg.opacity(0.88)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 40)
+                DS.bg.opacity(0.88).frame(height: under)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .offset(y: under)
+        }
+        .opacity(router.scrimHidden ? 0 : 1)
+        .animation(.easeOut(duration: 0.18), value: router.scrimHidden)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

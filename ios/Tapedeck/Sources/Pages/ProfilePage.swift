@@ -34,9 +34,7 @@ struct ProfilePage: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, minHeight: geo.size.height)
                     } else {
-                        ProfileUI.SkeletonRows()
-                            .padding(.top, Th.titleTop390)
-                            .padding(.horizontal, Th.pageInset390)
+                        LoadingDots().padding(.top, 80)
                     }
                 }
                 .refreshable { await load() }
@@ -49,99 +47,117 @@ struct ProfilePage: View {
     private func page(_ p: Profile) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             head(p)
-                .padding(.top, Th.titleTop390)
-                .padding(.horizontal, Th.pageInset390)
+                .padding(.top, DS.inset)
+                .padding(.horizontal, DS.inset)
             if let notice {
-                ProfileUI.Notice(message: notice).padding(.top, Th.s16).padding(.horizontal, Th.pageInset390)
+                ProfileUI.Notice(message: notice).padding(.top, DS.inset).padding(.horizontal, DS.inset)
             }
             if let backrooms, backrooms.status != nil {
                 BackroomsSection(link: backrooms)
-                    .padding(.top, Th.s24)
-                    .padding(.horizontal, Th.pageInset390)
+                    .padding(.top, 28)
+                    .padding(.horizontal, DS.inset)
             }
+            section("Your listening", "").padding(.top, 28)
             stats(p.stats)
-                .padding(.top, Th.s24)
-                .padding(.horizontal, Th.pageInset390)
+                .padding(.horizontal, DS.inset)
 
             periodPicker
-                .padding(.top, Th.s24)
-                .padding(.horizontal, Th.pageInset390 - Th.s4)
+                .padding(.top, 20)
             recapCard(p.stats)
-                .padding(.top, Th.s12)
-                .padding(.horizontal, Th.pageInset390)
+                .padding(.top, 4)
+                .padding(.horizontal, DS.inset)
 
             // Until the recap answers, this month's tops come from the profile.
             let label = recap?.label ?? period.label
-            section("Top artists", label).padding(.top, Th.s28)
+            section("Top artists", label).padding(.top, 28)
             topArtists(recap?.topArtists ?? (period == .month ? p.topArtists : []), label: label)
-            section("Top songs", label).padding(.top, Th.s24)
+            section("Top songs", label).padding(.top, 28)
             playedRows(recap?.topPlayed ?? (period == .month ? p.topSongs : []), ranked: true)
-            section("Your playlists", PlayedWhen.plural(p.playlists.count, "playlist")).padding(.top, Th.s24).id("playlists")
+            section("Your playlists", PlayedWhen.plural(p.playlists.count, "playlist")).padding(.top, 28).id("playlists")
             playlistCards(p.playlists)
-            section("Recently played", "").padding(.top, Th.s24)
+            section("Recently played", "").padding(.top, 28)
             playedRows(p.recent, ranked: false)
 
-            Color.clear.frame(height: Th.s24)
+            Color.clear.frame(height: 24)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: who you are
 
+    /// Spotify's profile header: a big round avatar, the name at 28 bold, one plain line of numbers, an "Edit" pill.
     private func head(_ p: Profile) -> some View {
-        HStack(alignment: .center, spacing: Th.profileHeadGap) {
-            Text(Self.initial(p.displayName))
-                .style(Th.avatarLgT, Th.accentInk)
-                .frame(width: Th.avatarLg, height: Th.avatarLg)
-                .background(Th.accent, in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 0) {
-                if let name = nameEdit {
-                    nameEditor(name)
-                } else {
-                    Text(p.displayName).style(Th.pageTitle390).lineLimit(2).accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("profile-name")
-                    Text(Self.subtitle(p)).style(Th.body, Th.text2).fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, Th.s6)
-                    ProfileUI.PillButton(icon: .pencil, label: "Edit profile") {
-                        nameEdit = p.displayName
-                        nameFocused = true
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 16) {
+                Text(Self.initial(p.displayName))
+                    .font(.system(size: 40, weight: .bold)).foregroundStyle(DS.onAccent)
+                    .frame(width: Th.avatarLg, height: Th.avatarLg)
+                    .background(DS.accent, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let name = nameEdit {
+                        nameEditor(name)
+                    } else {
+                        Text(p.displayName).font(DS.font(28, .bold, relativeTo: .title1)).foregroundStyle(DS.text)
+                            .lineLimit(2).minimumScaleFactor(0.7)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("profile-name")
+                        Text(Self.numbersLine(p.stats)).font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        OutlinePill(label: "Edit") {
+                            nameEdit = p.displayName
+                            nameFocused = true
+                        }
+                        .padding(.vertical, -6)
+                        .accessibilityIdentifier("profile-edit")
                     }
-                    .padding(.top, Th.s14 - (Th.minTap - Th.buttonH) / 2)
-                    .accessibilityIdentifier("profile-edit")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if nameEdit == nil {
+                Text(Self.subtitle(p)).font(DS.caption).foregroundStyle(DS.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
     private func nameEditor(_ name: String) -> some View {
         let binding = Binding(get: { nameEdit ?? "" }, set: { nameEdit = $0 })
         let canSave = !name.trimmingCharacters(in: .whitespaces).isEmpty && !saving
-        return VStack(alignment: .leading, spacing: 0) {
-            TextField("", text: binding, prompt: Text("Display name").foregroundStyle(Th.text3))
-                .font(Th.font(Th.body))
-                .foregroundStyle(Th.text)
+        return VStack(alignment: .leading, spacing: 8) {
+            TextField("", text: binding, prompt: Text("Display name").foregroundStyle(DS.text3))
+                .font(DS.font(17, .regular, relativeTo: .body))
+                .foregroundStyle(DS.text)
                 .focused($nameFocused)
                 .submitLabel(.done)
                 .onSubmit { saveName() }
-                .padding(.horizontal, Th.s12)
-                .frame(minHeight: Th.minTap)
-                .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-                .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(nameFocused ? Th.text : Th.line2, lineWidth: Th.lineW))
+                .padding(.horizontal, 12)
+                .frame(height: 48)
+                .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(nameFocused ? DS.text : .clear, lineWidth: 1))
                 .accessibilityLabel("Display name")
                 .accessibilityIdentifier("profile-name-field")
-            HStack(spacing: Th.s8) {
-                ProfileUI.PillButton(label: "Save", kind: .primary, action: canSave ? { saveName() } : nil)
-                ProfileUI.PillButton(label: "Cancel") { nameEdit = nil }
+            HStack(spacing: 8) {
+                Button("Save") { saveName() }
+                    .buttonStyle(MintPill(fullWidth: false, height: 36))
+                    .disabled(!canSave)
+                    .accessibilityIdentifier("profile-name-save")
+                OutlinePill(label: "Cancel") { nameEdit = nil }
+                    .accessibilityIdentifier("profile-name-cancel")
             }
-            .padding(.top, Th.s8 - (Th.minTap - Th.buttonH) / 2)
         }
     }
 
     /// The person's initial, as the Mac's account button and Profile page show it.
     static func initial(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? ""
+    }
+
+    /// "606 minutes this week · 10 day streak": plain words under the name.
+    static func numbersLine(_ s: ProfileStats) -> String {
+        var line = "\(s.minutesWeek.formatted()) \(s.minutesWeek == 1 ? "minute" : "minutes") this week"
+        if s.streakDays > 0 { line += " · \(s.streakDays) day streak" }
+        return line
     }
 
     /// "Owner of this Tapedeck · signed in on 1 other device · signs in as rowan".
@@ -159,70 +175,63 @@ struct ProfilePage: View {
 
     // MARK: this week's numbers
 
-    /// Four numbers in one box, split by hairlines.
+    /// Four cards of big bold numbers, two by two, like the cards of a listening recap.
     private func stats(_ s: ProfileStats) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                stat(s.minutesWeek, "Minutes this week")
-                Th.line.frame(width: Th.lineW)
-                stat(s.streakDays, s.streakDays == 1 ? "Day in a row" : "Days in a row")
+        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+            GridRow {
+                stat("clock.fill", s.minutesWeek, "Minutes this week")
+                stat("flame.fill", s.streakDays, s.streakDays == 1 ? "Day in a row" : "Days in a row")
             }
-            .fixedSize(horizontal: false, vertical: true)
-            Th.line.frame(height: Th.lineW)
-            HStack(spacing: 0) {
-                stat(s.playsWeek, "Songs played this week")
-                Th.line.frame(width: Th.lineW)
-                stat(s.downloads, "Songs downloaded")
+            GridRow {
+                stat("play.fill", s.playsWeek, "Songs played this week")
+                stat("arrow.down.circle.fill", s.downloads, "Songs downloaded")
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
-        .background(Th.fill1)
-        .clipShape(RoundedRectangle(cornerRadius: Th.rBox))
-        .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line, lineWidth: Th.lineW))
     }
 
-    private func stat(_ value: Int, _ label: String) -> some View {
-        VStack(alignment: .leading, spacing: Th.s4) {
-            Text(String(value)).style(Th.statT).lineLimit(1).minimumScaleFactor(0.6)
-            Text(label).style(Th.label, Th.text2).fixedSize(horizontal: false, vertical: true)
+    private func stat(_ symbol: String, _ value: Int, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.accent)
+            Text(value.formatted()).font(DS.font(34, .heavy, relativeTo: .largeTitle)).foregroundStyle(DS.text)
+                .lineLimit(1).minimumScaleFactor(0.6).padding(.top, 10)
+            Text(label).font(DS.caption).foregroundStyle(DS.text2).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
         }
-        .padding(.vertical, Th.s16)
-        .padding(.horizontal, Th.statPadX)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(DS.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 
     // MARK: sections
 
-    /// "Top artists  This month": a section title with its quiet subtitle, 12 below.
+    /// "Top artists  This month": a 22 bold section title with its grey subtitle.
     private func section(_ title: String, _ sub: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Th.shelfTitleGap) {
-            Text(title).style(Th.section).accessibilityAddTraits(.isHeader)
-            if !sub.isEmpty { Text(sub).style(Th.secondary, Th.text2).lineLimit(1) }
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(DS.sectionTitle).foregroundStyle(DS.text).accessibilityAddTraits(.isHeader)
+            if !sub.isEmpty { Text(sub).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1) }
         }
-        .padding(.horizontal, Th.pageInset390)
-        .padding(.bottom, Th.s12)
+        .padding(.horizontal, DS.inset)
+        .padding(.bottom, 12)
     }
 
     // MARK: the recap
 
-    /// This week, this month, this year (the Mac's period chips).
+    /// This week, this month, this year (the Mac's period chips): Spotify's filter capsules, the picked one mint.
     private var periodPicker: some View {
-        HStack(spacing: Th.s8) {
+        HStack(spacing: 8) {
             ForEach(RecapPeriod.allCases, id: \.self) { p in
-                Button {
+                FilterChip(label: p.label, selected: period == p) {
                     guard period != p else { return }
                     period = p
                     recap = nil
                     recapError = nil
                     Task { await loadRecap() }
-                } label: { ChoicePill(label: p.label, on: period == p) }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(period == p ? .isSelected : [])
+                }
                 .accessibilityIdentifier("recap-\(p.rawValue)")
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, DS.inset)
     }
 
     /// The period's minutes as one big number, and a line that says what it means (the Mac's `wrap_card`).
@@ -259,73 +268,73 @@ struct ProfilePage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Th.s20)
-        .background(Th.accent, in: RoundedRectangle(cornerRadius: Th.rBox))
+        .background(Th.accent, in: RoundedRectangle(cornerRadius: DS.rSheet, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("recap-card")
     }
 
     @ViewBuilder private func topArtists(_ artists: [TopArtist], label: String) -> some View {
         if artists.isEmpty {
-            ProfileUI.Empty(icon: .musicNotes, title: "No plays yet", line: "Artists you play most \(label.lowercased()) show here.")
-                .padding(.vertical, Th.s12)
+            DSEmpty(symbol: "music.mic", title: "No plays yet", message: "Artists you play most \(label.lowercased()) show here.")
+                .padding(.vertical, 12)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: Th.s12) {
+                HStack(alignment: .top, spacing: 16) {
                     ForEach(artists, id: \.self) { a in
                         VStack(spacing: 0) {
                             Cover(url: a.cover, px: 320, size: Th.profileArtist, radius: Th.profileArtist / 2)
-                            Text(a.name).style(Th.label).lineLimit(1).padding(.top, Th.s8)
-                            Text(PlayedWhen.plural(a.plays, "play")).style(Th.secondarySm, Th.text2).lineLimit(1)
+                            Text(a.name).font(DS.font(14, .bold, relativeTo: .subheadline)).foregroundStyle(DS.text).lineLimit(1).padding(.top, 8)
+                            Text(PlayedWhen.plural(a.plays, "play")).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
                         }
                         .frame(width: Th.profileArtist)
                         .accessibilityElement(children: .combine)
                     }
                 }
             }
-            .contentMargins(.horizontal, Th.pageInset390, for: .scrollContent)
+            .contentMargins(.horizontal, DS.inset, for: .scrollContent)
         }
     }
 
     @ViewBuilder private func playlistCards(_ lists: [PlaylistCard]) -> some View {
         if lists.isEmpty {
-            ProfileUI.Empty(icon: .listChecks, title: "No playlists yet", line: "Playlists you make or import show here.")
-                .padding(.vertical, Th.s12)
+            DSEmpty(symbol: "music.note.list", title: "No playlists yet", message: "Playlists you make or import show here.")
+                .padding(.vertical, 12)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: Th.s12) {
+                HStack(alignment: .top, spacing: 16) {
                     ForEach(lists) { p in
                         VStack(alignment: .leading, spacing: 0) {
                             Mosaic(covers: p.covers, size: Th.profilePlaylist)
-                            Text(p.name).style(Th.title).lineLimit(1).padding(.top, Th.captionGap)
-                            Text(PlayedWhen.plural(p.count, "song")).style(Th.secondary, Th.text2).lineLimit(1)
+                            Text(p.name).font(DS.font(14, .bold, relativeTo: .subheadline)).foregroundStyle(DS.text).lineLimit(1).padding(.top, 8)
+                            Text(PlayedWhen.plural(p.count, "song")).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
                         }
                         .frame(width: Th.profilePlaylist, alignment: .leading)
                         .accessibilityElement(children: .combine)
                     }
                 }
             }
-            .contentMargins(.horizontal, Th.pageInset390, for: .scrollContent)
+            .contentMargins(.horizontal, DS.inset, for: .scrollContent)
         }
     }
 
     /// Top songs (with a number and plays) or recently played (with when).
     @ViewBuilder private func playedRows(_ songs: [PlayedTrack], ranked: Bool) -> some View {
         if songs.isEmpty {
-            Text(ranked ? "Songs you play most show here." : "Nothing played yet.").style(Th.secondary, Th.text2)
-                .padding(.horizontal, Th.pageInset390)
+            Text(ranked ? "Songs you play most show here." : "Nothing played yet.").font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                .padding(.horizontal, DS.inset)
         } else {
             let now = Date().timeIntervalSince1970
             VStack(spacing: 0) {
                 ForEach(Array(songs.enumerated()), id: \.offset) { i, s in
-                    HStack(spacing: Th.s12) {
-                        if ranked { Text(String(i + 1)).style(Th.num, Th.text2).frame(width: Th.s16, alignment: .leading) }
+                    HStack(spacing: 12) {
+                        if ranked { Text(String(i + 1)).font(DS.font(16, .bold)).foregroundStyle(DS.text2).frame(width: 20, alignment: .leading) }
                         ProfileUI.PlayedRow(cover: s.track.cover, title: s.track.title, artist: s.track.artistLine,
                                             playing: s.track.videoId != nil && player.current?.videoId == s.track.videoId) {
                             Text(ranked ? PlayedWhen.plural(s.plays, "play") : PlayedWhen.agoLabel(now - s.ts))
-                                .style(Th.secondary, Th.text2).lineLimit(1)
+                                .font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
                         }
                     }
-                    .padding(.horizontal, Th.pageInset390)
+                    .padding(.horizontal, DS.inset)
                     .accessibilityElement(children: .combine)
                     .playsOnTap(ShelfQueue.playable(s.track)) { play(songs, at: i) }
                 }
@@ -441,68 +450,77 @@ private struct Mosaic: View {
     }
 }
 
-/// The account's Backrooms link: who it shares as, with "Pause sharing" and "Disconnect", or the pairing code field.
+/// The account's Backrooms link, as a settings group: who it shares as, with "Pause sharing" and "Disconnect" as rows
+/// (Disconnect in red, after asking), or the pairing code field and a Connect row.
 private struct BackroomsSection: View {
     let link: BackroomsLink
     @Environment(\.openURL) private var openURL
     @FocusState private var codeFocused: Bool
+    @State private var disconnectConfirm = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Th.s8 - (Th.minTap - Th.buttonH) / 2) {
-            VStack(alignment: .leading, spacing: Th.s4) {
-                Text("Backrooms").style(Th.title).accessibilityAddTraits(.isHeader)
-                Text(caption).style(Th.secondary, Th.text2).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("backrooms-caption")
-            }
-            if let name = link.status?.username, link.status?.connected == true {
-                connected(name)
-            } else {
-                pairing.padding(.top, (Th.minTap - Th.buttonH) / 2)
+        SettingsSection(title: "Backrooms", line: footer) {
+            SettingsBox {
+                if let name = link.status?.username, link.status?.connected == true {
+                    connected(name)
+                } else {
+                    pairing
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, -28)
+        .confirmationDialog("Disconnect Backrooms?", isPresented: $disconnectConfirm, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { link.disconnect() }
+        } message: {
+            Text("Tapedeck stops sharing what you play. You can connect again with a new code.")
+        }
+    }
+
+    private var footer: String? {
+        link.status?.connected == true ? nil : "Get a code in Backrooms: Settings, Privacy, Connected Apps."
     }
 
     private var caption: String {
-        guard let s = link.status, s.connected, let name = s.username else {
-            return "Get a code in Backrooms → Settings → Privacy → Connected Apps."
-        }
+        guard let s = link.status, s.connected, let name = s.username else { return "Not connected" }
         // The Mac app pauses the whole account. This iPhone can pause only what it plays itself.
         let suffix = s.paused ? " · Sharing paused in the Mac app" : link.pausedHere ? " · Sharing paused" : ""
         return "Connected as @\(name)\(suffix)"
     }
 
     private func connected(_ name: String) -> some View {
-        HStack(spacing: Th.s8) {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsRow(symbol: "person.2.fill", title: caption)
+                .accessibilityIdentifier("backrooms-caption")
             if link.status?.paused != true {
-                ProfileUI.PillButton(label: link.pausedHere ? "Resume sharing" : "Pause sharing") { link.togglePause() }
+                SettingsRule(inset: DS.inset)
+                SettingsAction(title: link.pausedHere ? "Resume sharing" : "Pause sharing") { link.togglePause() }
                     .accessibilityIdentifier("backrooms-pause")
             }
-            ProfileUI.PillButton(label: "Disconnect", kind: .ghostDanger, action: link.busy ? nil : { link.disconnect() })
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: "Disconnect", kind: .destructive) { disconnectConfirm = true }
+                .disabled(link.busy)
                 .accessibilityIdentifier("backrooms-disconnect")
         }
     }
 
     private var pairing: some View {
         @Bindable var link = link
-        return HStack(spacing: Th.s8) {
-            TextField("", text: $link.code, prompt: Text("Pairing code").foregroundStyle(Th.text3))
-                .font(Th.font(Th.body))
-                .foregroundStyle(Th.text)
+        return VStack(alignment: .leading, spacing: 0) {
+            TextField("", text: $link.code, prompt: Text("Pairing code").foregroundStyle(DS.text3))
+                .font(DS.font(17, .regular, relativeTo: .body))
+                .foregroundStyle(DS.text)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($codeFocused)
                 .submitLabel(.go)
                 .onSubmit { connect() }
-                .padding(.horizontal, Th.s8)
-                .frame(width: Th.pairCodeW)
-                .frame(minHeight: Th.minTap)
-                .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-                .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(codeFocused ? Th.text : Th.line2, lineWidth: Th.lineW))
+                .padding(.horizontal, DS.inset)
+                .frame(minHeight: SettingsMetrics.row)
                 .accessibilityLabel("Pairing code")
                 .accessibilityIdentifier("backrooms-code")
-            ProfileUI.PillButton(label: link.pairing ? "Connecting…" : "Connect", kind: .primary, small: true,
-                                 action: link.pairing ? nil : { connect() })
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: link.pairing ? "Connecting…" : "Connect", busy: link.pairing, action: connect)
+                .disabled(link.pairing)
                 .accessibilityIdentifier("backrooms-connect")
         }
     }

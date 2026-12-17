@@ -16,21 +16,23 @@ struct TasteStep: View {
                     Button {
                         Task { await model.advance(skip: true) }
                     } label: {
-                        Text("Skip for now").font(Th.font(Th.secondary))
+                        Text("Skip for now").font(DS.font(14, .bold, relativeTo: .subheadline))
                     }
                     .buttonStyle(OnboardQuiet())
                     .accessibilityIdentifier("onboarding-skip")
                 }
-                AccentTitle([("What do you ", false), ("listen", true), (" to?", false)], Th.pageTitle390)
+                Text("Choose artists you like")
+                    .font(DS.font(28, .heavy, relativeTo: .title1)).foregroundStyle(DS.text)
+                    .accessibilityAddTraits(.isHeader)
                     .padding(.top, Th.s8)
-                Text("Pick a few artists. Genius uses them to build your first Discover page.")
-                    .style(Th.body, Th.text2)
+                Text("Pick a few. Tapedeck uses them to build your first Home page.")
+                    .font(DS.rowSubtitle).foregroundStyle(DS.text2)
                     .padding(.top, Th.s8)
                 if !model.taste.picks.isEmpty {
                     chips.padding(.top, Th.s24)
                 }
                 field.padding(.top, model.taste.picks.isEmpty ? Th.s24 : Th.s18)
-                Text(model.taste.picksLine).style(Th.secondary, Th.text2).padding(.top, Th.s14)
+                Text(model.taste.picksLine).font(DS.caption).foregroundStyle(DS.text2).padding(.top, Th.s14)
                 grid.padding(.top, Th.s24).padding(.bottom, Th.s24)
             }
             .padding(.horizontal, Th.pageInset390)
@@ -53,13 +55,13 @@ struct TasteStep: View {
                     model.taste.unpick(p.artistId)
                 } label: {
                     HStack(spacing: Th.s6) {
-                        Text(p.name).style(Th.button, Th.inverse).lineLimit(1)
-                        Glyph(icon: .close, size: Th.iconXs, color: Th.inverse.opacity(Th.autoplayRow))
+                        Text(p.name).font(DS.chipLabel).foregroundStyle(DS.text).lineLimit(1)
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(DS.text2)
                     }
-                    .padding(.horizontal, Th.navPillPad)
-                    .frame(minHeight: Th.navPill)
-                    .background(Th.text, in: Capsule())
-                    .tapReach(y: (Th.minTap - Th.navPill) / 2)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: DS.chipH)
+                    .background(DS.chip, in: Capsule())
+                    .tapReach(y: (DS.minTap - DS.chipH) / 2)
                 }
                 .buttonStyle(BareButton())
                 .accessibilityLabel("Remove \(p.name)")
@@ -67,14 +69,14 @@ struct TasteStep: View {
         }
     }
 
-    /// "Find another artist": `fill-1`, a `line-2` border that turns `fill-3` with the keyboard in it.
+    /// "Find another artist": Spotify's search field, `#2A2A2A` with a white border while it has the keyboard.
     private var field: some View {
         HStack(spacing: Th.searchGap) {
-            Glyph(icon: .search, size: Th.iconSearch, color: Th.text3)
+            Image(systemName: "magnifyingglass").font(.system(size: 16, weight: .semibold)).foregroundStyle(DS.text3)
             TextField("", text: Binding(get: { model.taste.query }, set: { model.query($0) }),
                       prompt: Text("Find another artist").foregroundStyle(Th.text3))
-                .font(Th.font(Th.body))
-                .foregroundStyle(Th.text)
+                .font(DS.font(16))
+                .foregroundStyle(DS.text)
                 .textInputAutocapitalization(.words)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
@@ -84,9 +86,9 @@ struct TasteStep: View {
                 .accessibilityIdentifier("onboarding-find-artist")
         }
         .padding(.horizontal, Th.s12)
-        .frame(minHeight: Th.minTap)
-        .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-        .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(typing ? Th.fill3 : Th.line2, lineWidth: Th.lineW))
+        .frame(minHeight: 48)
+        .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(typing ? DS.text : .clear, lineWidth: 1.5))
         .contentShape(Rectangle())
         .onTapGesture { typing = true }
     }
@@ -108,7 +110,7 @@ struct TasteStep: View {
     }
 
     private func note(_ s: String) -> some View {
-        Text(s).style(Th.secondary, Th.text2).multilineTextAlignment(.center)
+        Text(s).font(DS.rowSubtitle).foregroundStyle(DS.text2).multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .padding(.vertical, Th.s24)
     }
@@ -162,7 +164,7 @@ private struct ArtistTile: View {
                             .padding(Th.pickHalo - Th.pickRing)
                     }
                 }
-                Text(artist.title).style(Th.label, dim ? Th.text2 : Th.text).lineLimit(1)
+                Text(artist.title).font(DS.font(14, .bold, relativeTo: .subheadline)).foregroundStyle(dim ? DS.text2 : DS.text).lineLimit(1)
             }
             .frame(width: Th.pickTileW)
             .contentShape(Rectangle())

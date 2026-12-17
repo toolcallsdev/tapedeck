@@ -41,6 +41,7 @@
 		5449F190168493A96BB6166D /* Theme+Search.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1727C91CF39C4DB6C4052806 /* Theme+Search.swift */; };
 		5BCF196276BA30E9E8020206 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C06F4F4EE1EA121E45AD872 /* LibraryViews.swift */; };
 		5CB0849D4E19816DAA6A746A /* BackgroundDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1B52EFAA8EC7362C6327F86 /* BackgroundDownloader.swift */; };
+		5CE82C8D599A2BDABA75C939 /* AccountParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D5303B37CD7336B7853FC81 /* AccountParts.swift */; };
 		5F214A5A23B48C758E62107D /* PlaylistImportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB9146C58EBA01BB795F1098 /* PlaylistImportView.swift */; };
 		604F5DC9BA5F9AE2FAF11D33 /* TapedeckApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04897002D99B7EBB5DF0E00C /* TapedeckApp.swift */; };
 		61B3A182DBAF2DB5BCDEBA0A /* NowPlayingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 086E6275B18BC17FA21B724C /* NowPlayingPage.swift */; };
@@ -116,6 +117,7 @@
 		2011F56171F6809E6EAC8972 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2878F330552BB0D5F70B932F /* PlaylistDetailPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistDetailPage.swift; sourceTree = "<group>"; };
 		2CB0D8FF2F22B6304628D470 /* DownloadsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsPage.swift; sourceTree = "<group>"; };
+		2D5303B37CD7336B7853FC81 /* AccountParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountParts.swift; sourceTree = "<group>"; };
 		2EBB624A342F243ED9A7BD58 /* SharedViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedViews.swift; sourceTree = "<group>"; };
 		31ADDC5024B58E77C2AE3BC0 /* GeistMono-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Medium.ttf"; sourceTree = "<group>"; };
 		32BCE44614251622CE4D04AF /* NowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlaying.swift; sourceTree = "<group>"; };
@@ -251,6 +253,7 @@
 				3B442B7A9E82A0CE53356C2E /* Theme+Profile.swift */,
 				1727C91CF39C4DB6C4052806 /* Theme+Search.swift */,
 				52CEE4073A564C5CEF8C2838 /* Theme+System.swift */,
+				943F4D2E0B591ADE2EAA287F /* Account */,
 				3BAC93C7E46ABCD971DD9C8E /* CarPlay */,
 				D222A99020861878CEB97999 /* Design */,
 				539ACE6FE36816840CEB0204 /* Detail */,
@@ -351,6 +354,14 @@
 				1B89DD89F99656672989B505 /* Tapedeck.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		943F4D2E0B591ADE2EAA287F /* Account */ = {
+			isa = PBXGroup;
+			children = (
+				2D5303B37CD7336B7853FC81 /* AccountParts.swift */,
+			);
+			path = Account;
 			sourceTree = "<group>";
 		};
 		A2BACDF04FE92C10172FFB9E /* Packages */ = {
@@ -537,6 +548,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5CE82C8D599A2BDABA75C939 /* AccountParts.swift in Sources */,
 				6B47AA887CA36BB86FB97BE6 /* ActivityPage.swift in Sources */,
 				7CCDEF21C82698F82E510B29 /* AddToPlaylist.swift in Sources */,
 				2A97755DD725800E2CFA8833 /* AgentPermissions.swift in Sources */,

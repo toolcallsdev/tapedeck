@@ -103,7 +103,7 @@ final class LibraryStore {
                 }
             }
             if !who.isEmpty {
-                let key = t.artistId ?? who
+                let key = who.lowercased()
                 if artistRows[key] == nil {
                     artistOrder.append(key)
                     artistRows[key] = LibraryEntry(id: "artist-\(key)", kind: .artist, title: who, subtitle: "Artist",

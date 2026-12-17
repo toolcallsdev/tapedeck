@@ -117,7 +117,7 @@ struct LibraryPage: View {
 
     @ViewBuilder private func destination(_ route: LibraryRoute) -> some View {
         switch route {
-        case .likes: LikesPage().navigationTitle("Liked Songs").navigationBarTitleDisplayMode(.inline)
+        case .likes: LikesPage().navigationTitle("").navigationBarTitleDisplayMode(.inline)
         case .history: HistoryPage().navigationTitle("Recently played").navigationBarTitleDisplayMode(.inline)
         case .activity: ActivityPage().navigationTitle("Download activity").navigationBarTitleDisplayMode(.inline)
         case .downloads: DownloadsPage().navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)

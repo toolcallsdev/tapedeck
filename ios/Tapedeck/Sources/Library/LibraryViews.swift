@@ -149,7 +149,7 @@ struct LibraryCreateSheet: View {
         .padding(.horizontal, 8)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(DS.elevated.ignoresSafeArea())
-        .presentationDetents([.height(320)])
+        .presentationDetents([.height(300)])
         .presentationDragIndicator(.visible)
         .presentationBackground(DS.elevated)
         .presentationCornerRadius(DS.rSheet)

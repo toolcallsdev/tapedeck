@@ -89,9 +89,9 @@ struct ActivityPage: View {
         switch job.status {
         case "running": parts = ["\(job.done) of \(job.total)"]
         case "queued": parts.append("Waiting")
-        case "failed": parts.append(job.failed > 0 ? "\(job.failed) couldn't be found" : "Failed")
+        case "failed": parts.append(job.failed > 0 ? "\(job.failed) not found" : "Failed")
         case "undone": parts.append("Undone")
-        default: if job.failed > 0 { parts.append("\(job.failed) couldn't be found") }
+        default: if job.failed > 0 { parts.append("\(job.failed) not found") }
         }
         if let at = job.created.flatMap(LibraryText.parseISO) {
             parts.append(Date(timeIntervalSince1970: at).formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))

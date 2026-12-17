@@ -392,6 +392,57 @@ pub struct Status {
     /// The library folder on the server (owner only).
     #[serde(default)]
     pub library: Option<String>,
+    /// Outbound proxy status (owner-admin only).
+    #[serde(default)]
+    pub proxy_configured: Option<bool>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+/// `GET/PUT /api/privacy/settings` and `POST /api/privacy/visitor/reset`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct PrivacySettings {
+    #[serde(default = "default_true")]
+    pub visitor_reporting: bool,
+    #[serde(default)]
+    pub has_visitor_id: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /api/privacy/reset-taste`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ResetTasteResult {
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default)]
+    pub visitor_reset: bool,
+}
+
+/// `GET/PUT /api/proxy`: server's outbound HTTP/SOCKS5 proxy (password masked).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ProxyInfo {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub scheme: Option<String>,
+}
+
+/// `POST /api/proxy/test`: live YouTube reachability probe through a candidate proxy.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ProxyTestResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// `GET /api/health`: answers without a token, so the login screen can check an address.

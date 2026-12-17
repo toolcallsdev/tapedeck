@@ -107,6 +107,15 @@ class CoverCache:
                     self._http = s
         return self._http
 
+    def reset_http(self) -> None:
+        """Close and clear the shared HTTP session so proxy changes apply to /api/cover and /api/stream immediately."""
+        with self._http_lock:
+            old = self._http
+            self._http = None
+        if old is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                old.close()
+
     def http_get(self, url: str, **kwargs):
         if self._http_get_override is not None:
             return self._http_get_override(url, **kwargs)

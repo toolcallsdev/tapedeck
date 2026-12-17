@@ -332,4 +332,32 @@ final class TastePicksTests: XCTestCase {
         XCTAssertEqual(o.grid, .failed)
         XCTAssertTrue(o.cards.isEmpty)
     }
+
+    func testPrivacySettingsAndProxyModelsDecode() throws {
+        let ps = try Client.decoder.decode(PrivacySettings.self, from: Data(#"{"visitor_reporting":false,"has_visitor_id":true}"#.utf8))
+        XCTAssertEqual(ps, PrivacySettings(visitorReporting: false, hasVisitorId: true))
+        let rt = try Client.decoder.decode(ResetTasteResult.self, from: Data(#"{"removed":14,"visitor_reset":true}"#.utf8))
+        XCTAssertEqual(rt, ResetTasteResult(removed: 14, visitorReset: true))
+        let px = try Client.decoder.decode(ProxyInfo.self, from: Data(#"{"configured":true,"url":"socks5://u:••••@127.0.0.1:1080","has_password":true,"scheme":"socks5"}"#.utf8))
+        XCTAssertEqual(px, ProxyInfo(configured: true, url: "socks5://u:••••@127.0.0.1:1080", hasPassword: true, scheme: "socks5"))
+        let pt = try Client.decoder.decode(ProxyTestResult.self, from: Data(#"{"ok":true,"detail":"YouTube Music reachable via proxy","url":"socks5://127.0.0.1:1080"}"#.utf8))
+        XCTAssertEqual(pt, ProxyTestResult(ok: true, detail: "YouTube Music reachable via proxy", url: "socks5://127.0.0.1:1080"))
+    }
+}
+
+final class ProxyClientSerializationTests: XCTestCase {
+    func testSetProxyNilExplicitlyEncodesNullUrl() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
+        StubProtocol.seen = []
+        StubProtocol.answer = (200, #"{"configured":false,"url":null,"has_password":false,"scheme":null}"#)
+        let res = try await client.setProxy(nil)
+        XCTAssertFalse(res.configured)
+        let req = try XCTUnwrap(StubProtocol.seen.last)
+        let raw = try XCTUnwrap(req.httpBody)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        XCTAssertTrue(obj.keys.contains("url"), "PUT /api/proxy must include explicit null url key when clearing")
+        XCTAssertTrue(obj["url"] is NSNull)
+    }
 }

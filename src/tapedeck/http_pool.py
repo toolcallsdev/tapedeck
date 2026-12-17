@@ -1,4 +1,5 @@
 """Shared in-process TTL cache (monotonic, LRU + expired-first, single-flight) and per-thread HTTP session pools."""
+import contextlib
 import threading
 import time
 from collections import OrderedDict
@@ -11,6 +12,8 @@ from requests.adapters import HTTPAdapter
 
 _MISSING = object()
 _local = threading.local()
+_SESSION_EPOCH = 0
+_EPOCH_LOCK = threading.Lock()
 
 
 class _Flight:
@@ -163,6 +166,15 @@ def thread_session(
     headers: dict[str, str] | None = None,
 ) -> requests.Session:
     """Return a per-thread pooled `requests.Session` (cookie-less by default to keep callers anonymous)."""
+    epoch = _SESSION_EPOCH
+    if getattr(_local, "epoch", None) != epoch:
+        old_sessions: dict[tuple[str, bool], requests.Session] | None = getattr(_local, "sessions", None)
+        if isinstance(old_sessions, dict):
+            for old in old_sessions.values():
+                with contextlib.suppress(OSError, RuntimeError):
+                    old.close()
+            old_sessions.clear()
+        _local.epoch = epoch
     sessions: dict[tuple[str, bool], requests.Session] | None = getattr(_local, "sessions", None)
     if sessions is None:
         sessions = {}
@@ -183,6 +195,20 @@ def thread_session(
         for k, v in headers.items():
             s.headers.setdefault(k, v)
     return s
+
+
+def reset_all_thread_sessions() -> None:
+    """Advance the session epoch so every thread recreates its pooled HTTP sessions (for example after proxy changes)."""
+    global _SESSION_EPOCH
+    with _EPOCH_LOCK:
+        _SESSION_EPOCH += 1
+    old_sessions: dict[tuple[str, bool], requests.Session] | None = getattr(_local, "sessions", None)
+    if isinstance(old_sessions, dict):
+        for old in old_sessions.values():
+            with contextlib.suppress(OSError, RuntimeError):
+                old.close()
+        old_sessions.clear()
+    _local.epoch = _SESSION_EPOCH
 
 
 def reset_thread_session(name: str, *, cookies: bool = False) -> None:

@@ -83,6 +83,50 @@ def _session() -> requests.Session:
     return s
 
 
+def force_reset_fast() -> None:
+    """Unthrottled reset used when network settings (such as TAPEDECK_PROXY) change."""
+    global _visitor_flight
+    with _fast_lock:
+        _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
+        _fast["gen"] += 1
+        _fast["reset_at"] = 0.0
+        _visitor_flight = None
+
+
+def test_proxy_connection(proxy_url: str | None, video_id: str = "dQw4w9WgXcQ") -> tuple[bool, str]:
+    """Check whether YouTube Music audio is reachable through `proxy_url` (or directly if None) without touching global state."""
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    label = "via proxy" if proxy_url else "directly"
+    s = requests.Session()
+    try:
+        r = s.get("https://music.youtube.com/", headers={"User-Agent": config.UA}, timeout=12, proxies=proxies)
+        r.raise_for_status()
+        m = re.search(r'"VISITOR_DATA":"([^"]+)"', r.text)
+        if not m:
+            return False, f"Connected {label}, but YouTube Music returned an unexpected page"
+        vd = m.group(1)
+        body = {"context": {"client": {**_VISION, "visitorData": vd}}, "videoId": video_id,
+                "contentCheckOk": True, "racyCheckOk": True}
+        headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
+                   "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
+        pr = s.post(PLAYER_URL, json=body, headers=headers, timeout=12, proxies=proxies)
+        pr.raise_for_status()
+        j = pr.json()
+        status = j.get("playabilityStatus") if isinstance(j, dict) else {}
+        if not isinstance(status, dict) or status.get("status") != "OK":
+            reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages")) if isinstance(status, dict) else ""
+            if "not a bot" in reason or "Sign in to confirm" in reason:
+                return False, "YouTube blocked this exit — try another proxy or VPN location"
+            why = (reason.strip() or (status.get("status") if isinstance(status, dict) else None) or "unplayable")
+            return False, f"YouTube refused playback {label}: {why[:120]}"
+        return True, f"YouTube Music reachable {label}"
+    except (requests.RequestException, ValueError, OSError) as e:
+        msg = config.scrub_proxy_secrets(str(e), extra_url=proxy_url)
+        return False, f"Connection failed {label}: {msg[:200]}"
+    finally:
+        s.close()
+
+
 def reset_fast() -> None:
     """Forget the cached session and visitor id. 2026-12-12: a long-running server got only the first ~1 MB of every
     song while a fresh process on the same machine played in full, so a re-resolve after a refusal starts clean.

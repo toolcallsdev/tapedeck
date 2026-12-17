@@ -1416,6 +1416,185 @@ async function pollBusy(force = false) {
   } catch { /* the badge is best-effort */ }
 }
 
+async function downloadExport() {
+  try {
+    const res = await fetch("/api/export", { headers: { Authorization: `Bearer ${TOKEN}` }, cache: "no-store" });
+    if (res.status === 401) { signOut(); return; }
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `HTTP ${res.status}`); }
+    const blob = await res.blob();
+    const disp = res.headers.get("content-disposition") || "";
+    const m = disp.match(/filename="([^"]+)"/);
+    const filename = m ? m[1] : "tapedeck-export.json";
+    const url = URL.createObjectURL(blob);
+    const a = h("a", { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Exported your data");
+  } catch (err) { toast(err.message, true); }
+}
+
+function twoClickButton(label, confirmLabel, cls, iconName, onConfirm) {
+  let armed = false, timer = null;
+  const btn = h("button", { type: "button", class: cls, onclick: async () => {
+    if (!armed) {
+      armed = true;
+      btn.lastChild.textContent = confirmLabel;
+      timer = setTimeout(() => { armed = false; btn.lastChild.textContent = label; }, 5000);
+      return;
+    }
+    clearTimeout(timer);
+    armed = false;
+    btn.disabled = true;
+    try { await onConfirm(); }
+    finally { btn.disabled = false; btn.lastChild.textContent = label; }
+  } }, icon(iconName), h("span", { text: label }));
+  return btn;
+}
+
+function dropFeedCache() {
+  SWR.delete("feed");
+  try { localStorage.removeItem("tapedeck.swr.feed"); } catch {}
+}
+
+function dataPrivacySections(phone, pset, st, onRefresh) {
+  const sections = [];
+  const isAdmin = Boolean(pset && !(pset instanceof Error));
+  const expBtn = h("button", { type: "button", class: phone ? "p-btn" : "btn", onclick: downloadExport }, icon("download-simple"), "Export my data (JSON)");
+  const clearBtn = twoClickButton("Clear listening history", "Click again to clear", phone ? "p-btn" : "btn", "trash", async () => {
+    try {
+      const r = await api("/api/history", { method: "DELETE" });
+      dropFeedCache();
+      toast(r.removed === 1 ? "Cleared 1 play" : `Cleared ${r.removed || 0} plays`);
+      onRefresh();
+    } catch (err) { toast(err.message, true); }
+  });
+  const resetLabel = isAdmin ? "Reset taste & YouTube ID" : "Reset taste";
+  const resetTasteBtn = twoClickButton(resetLabel, "Click again to reset", phone ? "p-btn" : "btn", "arrow-counter-clockwise", async () => {
+    try {
+      const r = await api("/api/privacy/reset-taste", { method: "POST" });
+      dropFeedCache();
+      toast(`Reset taste (${r.removed || 0} items removed; library & playlists kept)`);
+      onRefresh();
+    } catch (err) { toast(err.message, true); }
+  });
+  if (phone) {
+    sections.push(...pCap("Your data", "Instant export and instant erase — downloaded files and playlists are never deleted."));
+    sections.push(h("div", { class: "p-box pad" },
+      h("div", { class: "p-acts", style: "display:flex;flex-direction:column;gap:8px" }, expBtn, clearBtn, resetTasteBtn)));
+  } else {
+    sections.push(h("div", { class: "panel" }, h("h2", { text: "Your data" }),
+      h("p", { text: "Download a copy of your listening history, likes, playlists and rules right away, or erase your history and taste instantly. Downloaded .m4a files and playlists stay untouched." }),
+      h("div", { class: "form-row", style: "gap:8px;flex-wrap:wrap" }, expBtn, clearBtn, resetTasteBtn)));
+  }
+
+  if (pset && !(pset instanceof Error)) {
+    const toggleReport = async (next) => {
+      try {
+        await api("/api/privacy/settings", { method: "PUT", body: { visitor_reporting: next } });
+        dropFeedCache();
+        toast(next ? "YouTube personalized shelves enabled" : "YouTube play reporting paused (local-only Genius)");
+        onRefresh();
+      } catch (err) { toast(err.message, true); onRefresh(); }
+    };
+    const resetVisitor = h("button", { type: "button", class: phone ? "p-btn" : "btn", disabled: !pset.has_visitor_id, onclick: async () => {
+      resetVisitor.disabled = true;
+      try {
+        await api("/api/privacy/visitor/reset", { method: "POST" });
+        dropFeedCache();
+        toast("Anonymous YouTube ID wiped");
+        onRefresh();
+      } catch (err) { toast(err.message, true); resetVisitor.disabled = false; }
+    } }, icon("trash"), pset.has_visitor_id ? "Reset YouTube ID" : "No YouTube ID saved");
+
+    if (phone) {
+      const sw = h("button", { class: "p-tog", role: "switch", "aria-checked": pset.visitor_reporting ? "true" : "false",
+        "aria-label": "YouTube Music personalized shelves", onclick: () => toggleReport(sw.getAttribute("aria-checked") !== "true") });
+      sections.push(...pCap("YouTube Music personalization", "Plays are reported under one anonymous ID with no Google account. Turn off for local-only Genius."));
+      sections.push(h("div", { class: "p-box" },
+        h("div", { class: "p-set", ...tap((e) => { if (e.target !== sw) sw.click(); }) },
+          h("div", { class: "p-t" }, h("b", { text: "Anonymous YouTube shelves" }), h("span", { text: pset.visitor_reporting ? "On · tunes YouTube home shelves" : "Off · nothing reported to YouTube" })), sw),
+        h("div", { class: "p-set" },
+          h("div", { class: "p-t" }, h("b", { text: "Anonymous YouTube ID" }), h("span", { text: pset.has_visitor_id ? "Saved locally on server" : "None saved" })), resetVisitor)));
+    } else {
+      sections.push(h("div", { class: "panel" }, h("h2", { text: "YouTube Music personalization" }),
+        h("p", { text: "By default, public owner plays tune an anonymous YouTube Music visitor ID (no Google account) for YouTube home shelves. Turn this off to run local-only Genius without reporting plays, or wipe the saved ID anytime." }),
+        h("div", { class: "toggles" }, h("label", { class: "toggle" },
+          h("input", { type: "checkbox", checked: pset.visitor_reporting ? true : null, onchange: (e) => toggleReport(e.target.checked) }),
+          h("span", { text: "Tune anonymous YouTube Music shelves (visitor_id)" }))),
+        h("div", { class: "form-row", style: "margin-top:10px;align-items:center;gap:12px" },
+          resetVisitor, h("span", { class: "muted", text: pset.has_visitor_id ? "Saved on server" : "No ID saved" }))));
+    }
+  }
+
+  if (st && !(st instanceof Error) && typeof st.proxy_configured === "boolean") {
+    const label = st.proxy_configured ? `Proxy active: ${st.proxy_url}` : "Direct (uses system VPN like Proton VPN automatically)";
+    if (phone) {
+      sections.push(...pCap("Network & proxy"));
+      sections.push(h("a", { class: "p-box", href: "#/system", style: "display:block;text-decoration:none;color:inherit" },
+        h("div", { class: "p-set" },
+          h("div", { class: "p-t" }, h("b", { text: "Outbound proxy" }), h("span", { text: label })),
+          h("i", { class: "ph ph-caret-right p-go" }))));
+    } else {
+      sections.push(h("div", { class: "panel" }, h("h2", { text: "Network & proxy" }),
+        h("p", { text: label }),
+        h("a", { class: "btn", href: "#/system" }, icon("gear"), "Configure in System")));
+    }
+  }
+  return sections;
+}
+
+function proxyPanel(phone, pinfo, onRefresh) {
+  if (!pinfo || pinfo instanceof Error) return null;
+  const input = h("input", {
+    class: phone ? "p-inp" : "",
+    type: "text",
+    value: pinfo.url || "",
+    placeholder: "socks5://127.0.0.1:1080 or http://user:pass@host:8080",
+    autocapitalize: "none",
+    autocomplete: "off",
+    spellcheck: "false",
+    "aria-label": "Proxy URL",
+    style: phone ? "" : "min-width:340px;flex:1",
+  });
+  const result = h("p", { class: "muted", text: pinfo.configured ? `Active: ${pinfo.url}` : "Direct connection · if Proton VPN (or another VPN) is running on this machine, Tapedeck routes through it automatically." });
+  const testBtn = h("button", { type: "button", class: phone ? "p-btn" : "btn", onclick: async () => {
+    testBtn.disabled = true;
+    testBtn.lastChild.textContent = "Testing…";
+    try {
+      const r = await api("/api/proxy/test", { method: "POST", body: { url: input.value.trim() || null } });
+      result.textContent = r.detail;
+      toast(r.detail, !r.ok);
+    } catch (err) { result.textContent = err.message; toast(err.message, true); }
+    finally { testBtn.disabled = false; testBtn.lastChild.textContent = "Test connection"; }
+  } }, icon("wifi-high"), h("span", { text: "Test connection" }));
+  const saveBtn = h("button", { type: "submit", class: phone ? "p-btn pri" : "btn primary" }, icon("check"), "Save proxy");
+  const clearBtn = pinfo.configured ? h("button", { type: "button", class: phone ? "p-btn" : "btn", onclick: async () => {
+    try { await api("/api/proxy", { method: "PUT", body: { url: "" } }); dropFeedCache(); toast("Proxy cleared — using direct / system VPN"); onRefresh(); }
+    catch (err) { toast(err.message, true); }
+  } }, icon("x"), "Clear") : null;
+  const form = h("form", {
+    class: phone ? "" : "form-row",
+    style: phone ? "display:flex;flex-direction:column;gap:8px" : "gap:8px;flex-wrap:wrap;align-items:center",
+    onsubmit: async (e) => {
+      e.preventDefault();
+      saveBtn.disabled = true;
+      try {
+        const saved = await api("/api/proxy", { method: "PUT", body: { url: input.value.trim() || null } });
+        dropFeedCache();
+        toast(saved.configured ? "Proxy saved and applied" : "Proxy cleared");
+        onRefresh();
+      } catch (err) { toast(err.message, true); }
+      finally { saveBtn.disabled = false; }
+    },
+  }, input, testBtn, saveBtn, clearBtn);
+  return h("div", { class: phone ? "p-box pad" : "panel" },
+    phone ? h("h4", {}, icon("shield-check"), "Proxy & VPN") : h("h2", {}, icon("shield-check"), " Proxy & VPN"),
+    h("p", { text: "Route YouTube Music, Spotify catalog, and cover art through an HTTP or SOCKS5 proxy. Changes apply live with no restart. Leave blank to use your system VPN (such as Proton VPN)." }),
+    form, result);
+}
+
 async function vPrivacy() {
   const live = fresh();
   const kind = h("select", { "aria-label": "Kind" }, ["artist", "song", "album"].map((k) => h("option", { value: k, text: k[0].toUpperCase() + k.slice(1) })));
@@ -1447,25 +1626,29 @@ async function vPrivacy() {
     try { await api("/api/permissions", { method: "PUT", body: change }); toast("Saved"); }
     catch (err) { toast(err.message, true); vPrivacy(); }
   }
-  try {
-    const rules = await api("/api/private");
-    if (!live()) return;
-    const list = rules.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, ["Kind", "Hidden", "Since", ""].map((c) => h("th", { text: c })))),
-      h("tbody", {}, rules.map((r) => h("tr", {}, h("td", { text: r.kind }), h("td", { text: r.label || r.key }),
-        h("td", { class: "muted", text: new Date(r.created * 1000).toLocaleDateString() }),
-        h("td", {}, h("button", { class: "btn", onclick: async () => { await api(`/api/private/${r.id}`, { method: "DELETE" }); toast(`Agents can see ${r.label || r.key} again`); vPrivacy(); } }, icon("trash"), "Unhide"))))))
-      : empty("shield-check", "Nothing hidden. Agents see your listening, minus file paths and play times.");
-    view.replaceChildren(page("Privacy"), perms, explain, list);
-  } catch (err) { if (live()) view.replaceChildren(page("Privacy"), failed(err, vPrivacy)); }
+  const [rules, pset, st] = await Promise.all(["/api/private", "/api/privacy/settings", "/api/status"].map((u) => api(u).catch((err) => err)));
+  if (!live()) return;
+  const dataSections = dataPrivacySections(false, pset, st, vPrivacy);
+  if (rules instanceof Error) {
+    view.replaceChildren(page("Privacy"), ...dataSections, rules.status === 403 ? null : failed(rules, vPrivacy));
+    return;
+  }
+  const list = rules.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, ["Kind", "Hidden", "Since", ""].map((c) => h("th", { text: c })))),
+    h("tbody", {}, rules.map((r) => h("tr", {}, h("td", { text: r.kind }), h("td", { text: r.label || r.key }),
+      h("td", { class: "muted", text: new Date(r.created * 1000).toLocaleDateString() }),
+      h("td", {}, h("button", { class: "btn", onclick: async () => { await api(`/api/private/${r.id}`, { method: "DELETE" }); toast(`Agents can see ${r.label || r.key} again`); vPrivacy(); } }, icon("trash"), "Unhide"))))))
+    : empty("shield-check", "Nothing hidden. Agents see your listening, minus file paths and play times.");
+  view.replaceChildren(page("Privacy"), ...dataSections, perms, explain, list);
 }
 
 async function vSystem() {
   const live = fresh();
   try {
-    const s = await api("/api/status");
+    const [s, pinfo] = await Promise.all([api("/api/status"), api("/api/proxy").catch((err) => err)]);
     if (!live()) return;
     const rows = [["tapedeck", s.version], ["yt-dlp", s.yt_dlp], ["Downloads", s.downloads], ["Queue", s.queue], ["Navidrome rescans", s.navidrome ? "on" : "off"],
       ["YouTube audio", s.youtube.youtube == null ? "not checked yet" : `${s.youtube.youtube ? "reachable" : "BLOCKED"} (${s.youtube.detail})`],
+      ...(typeof s.proxy_configured === "boolean" ? [["Proxy", s.proxy_configured ? s.proxy_url : "direct / system VPN"]] : []),
       ["Listening events", s.events], ["Privacy rules", s.private_rules], ["Feed age", s.feed_age == null ? "not built yet" : `${Math.round(s.feed_age / 60)} min`], ["Library folder", s.library]];
     const mcp = `${location.origin}/mcp`;
     const check = h("button", { class: "btn", onclick: async () => {
@@ -1476,6 +1659,7 @@ async function vSystem() {
     } }, icon("arrow-clockwise"), "Check YouTube");
     view.replaceChildren(page("System", check, h("button", { class: "btn", onclick: signOut }, "Sign out")),
       h("div", { class: "panel" }, h("h2", { text: "Status" }), h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono", text: v ?? "" })]))),
+      proxyPanel(false, pinfo, vSystem),
       h("div", { class: "panel" }, h("h2", {}, icon("wifi-high"), " Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "btn", href: "#/anywhere" }, "How it works")),
@@ -2587,12 +2771,12 @@ function pChoose(options, current, onPick) {
 }
 async function pPrivacy() {
   const live = fresh(), nav = pNav("#/library");
-  const title = pTitle("Privacy", "Agents never see what you hide here, your file paths or your play times.");
+  const title = pTitle("Privacy", "Control your data, YouTube personalization, and what agents see.");
   view.replaceChildren(nav, title, pSkeleton());
-  const [rules, perms] = await Promise.all(["/api/private", "/api/permissions"].map((u) => api(u).catch((err) => err)));
+  const [rules, perms, pset, st] = await Promise.all(["/api/private", "/api/permissions", "/api/privacy/settings", "/api/status"].map((u) => api(u).catch((err) => err)));
   if (!live()) return;
   view.classList.add("p-pg");
-  const parts = [nav, title, ...pCap("Hidden from agents")];
+  const parts = [nav, title, ...dataPrivacySections(true, pset, st, pPrivacy), ...pCap("Hidden from agents")];
   if (rules instanceof Error) parts.push(pFailed("Could not load the rules", rules, pPrivacy));
   else parts.push(h("div", { class: "p-box" }, rules.length ? rules.map((r) => h("div", { class: "p-set" },
     h("div", { class: "p-t" }, h("b", { class: "p-one", text: r.label || r.key }), h("span", { text: `${r.kind[0].toUpperCase()}${r.kind.slice(1)} · hidden since ${new Date(r.created * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` })),
@@ -2650,7 +2834,7 @@ async function pSystem() {
   const nav = pNav("#/library", check), title = pTitle("System");
   view.replaceChildren(nav, title, pSkeleton());
   try {
-    const st = await api("/api/status");
+    const [st, pinfo] = await Promise.all([api("/api/status"), api("/api/proxy").catch((err) => err)]);
     if (!live()) return;
     view.classList.add("p-pg");
     const yt = st.youtube || {};
@@ -2659,8 +2843,10 @@ async function pSystem() {
     view.replaceChildren(nav, title,
       h("div", { class: "p-box" }, kv("tapedeck", st.version), kv("yt-dlp", st.yt_dlp),
         kv("YouTube audio", yt.youtube == null ? "not checked yet" : h("span", { class: `p-chip${yt.youtube ? "" : " bad"}`, title: yt.detail || "", text: yt.youtube ? "Reachable" : "Blocked" })),
+        typeof st.proxy_configured === "boolean" ? kv("Proxy", st.proxy_configured ? st.proxy_url : "direct / system VPN") : null,
         kv("Downloads", st.downloads), kv("Queue", st.queue), kv("Navidrome rescans", st.navidrome ? "on" : "off"),
         kv("Feed age", st.feed_age == null ? "not built yet" : `${Math.round(st.feed_age / 60)} min`)),
+      proxyPanel(true, pinfo, pSystem),
       h("div", { class: "p-box pad" }, h("h4", {}, icon("wifi-high"), "Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "p-btn", href: "#/anywhere" }, icon("caret-right"), "How it works")),

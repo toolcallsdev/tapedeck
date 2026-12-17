@@ -34,9 +34,13 @@ public struct Status: Decodable, Sendable {
     public var events: Int?
     /// The library folder on the server.
     public var library: String?
+    /// Outbound proxy status (owner-admin only).
+    public var proxyConfigured: Bool?
+    public var proxyUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case version, ytDlp, downloads, queue, navidrome, feedAge, youtube, permissions, privateRules, events, library
+        case proxyConfigured, proxyUrl
     }
 
     public init(from d: Decoder) throws {
@@ -52,6 +56,58 @@ public struct Status: Decodable, Sendable {
         privateRules = try c.decodeIfPresent(Int.self, forKey: .privateRules)
         events = try c.decodeIfPresent(Int.self, forKey: .events)
         library = try c.decodeIfPresent(String.self, forKey: .library)
+        proxyConfigured = try c.decodeIfPresent(Bool.self, forKey: .proxyConfigured)
+        proxyUrl = try c.decodeIfPresent(String.self, forKey: .proxyUrl)
+    }
+}
+
+/// `GET/PUT /api/privacy/settings` and `POST /api/privacy/visitor/reset`.
+public struct PrivacySettings: Codable, Equatable, Sendable {
+    public var visitorReporting: Bool
+    public var hasVisitorId: Bool
+
+    public init(visitorReporting: Bool = true, hasVisitorId: Bool = false) {
+        self.visitorReporting = visitorReporting
+        self.hasVisitorId = hasVisitorId
+    }
+}
+
+/// `POST /api/privacy/reset-taste`.
+public struct ResetTasteResult: Codable, Equatable, Sendable {
+    public var removed: Int
+    public var visitorReset: Bool
+
+    public init(removed: Int = 0, visitorReset: Bool = false) {
+        self.removed = removed
+        self.visitorReset = visitorReset
+    }
+}
+
+/// `GET/PUT /api/proxy`: server's outbound HTTP/SOCKS5 proxy (password masked).
+public struct ProxyInfo: Codable, Equatable, Sendable {
+    public var configured: Bool
+    public var url: String?
+    public var hasPassword: Bool
+    public var scheme: String?
+
+    public init(configured: Bool = false, url: String? = nil, hasPassword: Bool = false, scheme: String? = nil) {
+        self.configured = configured
+        self.url = url
+        self.hasPassword = hasPassword
+        self.scheme = scheme
+    }
+}
+
+/// `POST /api/proxy/test`: live YouTube reachability probe through a candidate proxy.
+public struct ProxyTestResult: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var detail: String
+    public var url: String?
+
+    public init(ok: Bool = false, detail: String = "", url: String? = nil) {
+        self.ok = ok
+        self.detail = detail
+        self.url = url
     }
 }
 

@@ -17,9 +17,17 @@ struct BrowseTileSpec: Identifiable {
 
 enum BrowseTiles {
     /// Spotify's saturated tile colours, handed out in turn.
-    static let palette: [Color] = [0xE13300, 0x8D67AB, 0x1E3264, 0x477D95, 0xBA5D07, 0x148A08, 0xE91429, 0x0D73EC,
-                                   0xDC148C, 0x006450, 0x8C1932, 0x7358FF, 0xAF2896, 0x608108, 0x509BF5, 0xB49BC8].map {
-        Color(.sRGB, red: Double(($0 >> 16) & 0xFF) / 255, green: Double(($0 >> 8) & 0xFF) / 255, blue: Double($0 & 0xFF) / 255)
+    private static let hexes: [UInt32] = [
+        0xE13300, 0x8D67AB, 0x1E3264, 0x477D95, 0xBA5D07, 0x148A08, 0xE91429, 0x0D73EC,
+        0xDC148C, 0x006450, 0x8C1932, 0x7358FF, 0xAF2896, 0x608108, 0x509BF5, 0xB49BC8,
+    ]
+    static let palette: [Color] = hexes.map { rgb(for: $0) }
+
+    private static func rgb(for v: UInt32) -> Color {
+        let r = Double((v >> 16) & 0xFF) / 255
+        let g = Double((v >> 8) & 0xFF) / 255
+        let b = Double(v & 0xFF) / 255
+        return Color(.sRGB, red: r, green: g, blue: b)
     }
 
     /// The small 2x2 block: the user's own pages.

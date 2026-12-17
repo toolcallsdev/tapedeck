@@ -64,8 +64,7 @@ struct OnboardingView: View {
 
     var body: some View {
         ZStack {
-            Th.base.ignoresSafeArea()
-            Th.window().ignoresSafeArea()
+            DS.bg.ignoresSafeArea()
             switch model.step {
             case .taste: TasteStep(model: model)
             case .done: DoneStep(model: model, finish: finish)
@@ -98,21 +97,6 @@ struct AccentTitle: View {
     }
 }
 
-/// The white button of a step (Continue, Open Tapedeck): a `text` pill, moving toward `base` while pressed.
-/// The Mac draws it 40 pt high; here it is the 44 pt tap target.
-struct OnboardPrimary: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, Th.pillPadLg)
-            .frame(maxWidth: .infinity, minHeight: max(Th.buttonLgH, Th.minTap))
-            .background(Th.text, in: Capsule())
-            .overlay(Th.base.opacity(configuration.isPressed ? Th.pressedMix : 0), in: Capsule())
-            .opacity(enabled ? 1 : Th.disabled)
-    }
-}
-
 /// A quiet text button ("Skip for now"): `text-2`, `text` while pressed.
 struct OnboardQuiet: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -123,28 +107,7 @@ struct OnboardQuiet: ButtonStyle {
     }
 }
 
-/// The progress capsules under the button: done, current (wide, accent) and to come, then "1 of 2".
-struct OnboardDots: View {
-    let step: OnboardStep
-
-    var body: some View {
-        let steps = OnboardStep.allCases
-        HStack(spacing: Th.s12) {
-            HStack(spacing: Th.dotGap) {
-                ForEach(steps, id: \.self) { s in
-                    Capsule()
-                        .fill(s == step ? Th.accent : (s.index < step.index ? Th.text3 : Th.fill3))
-                        .frame(width: s == step ? Th.dotCurrentW : Th.dot, height: Th.dot)
-                }
-            }
-            Text("\(step.index + 1) of \(steps.count)").style(Th.caption, Th.text2)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \(step.index + 1) of \(steps.count)")
-    }
-}
-
-/// The bottom of a step: the white button and the dots, on `solid` with a rule above (the Mac's left pane).
+/// The bottom of a step: Spotify's mint pill ("Done", "Open Tapedeck") pinned over a fade of the page.
 struct OnboardFooter: View {
     let label: String
     let step: OnboardStep
@@ -153,17 +116,23 @@ struct OnboardFooter: View {
     var body: some View {
         VStack(spacing: 0) {
             Button(action: action) {
-                Text(label).style(Th.button, Th.inverse)
+                Text(label)
             }
-            .buttonStyle(OnboardPrimary())
+            .buttonStyle(MintPill(fullWidth: false, height: 52))
+            .frame(maxWidth: 360)
+            .frame(maxWidth: .infinity)
             .accessibilityIdentifier("onboarding-continue")
-            OnboardDots(step: step).padding(.top, Th.dotsPadY).padding(.bottom, Th.s12)
         }
-        .padding(.horizontal, Th.pageInset390)
-        .padding(.top, Th.s12)
+        .padding(.horizontal, DS.inset)
+        .padding(.top, 24)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
-        .background(Th.solid)
-        .overlay(alignment: .top) { Th.line.frame(height: Th.lineW) }
+        .background {
+            LinearGradient(colors: [DS.bg.opacity(0), DS.bg.opacity(0.96), DS.bg], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .accessibilityLabel(Text("Step \(step.index + 1) of \(OnboardStep.allCases.count)"))
+        .accessibilityElement(children: .contain)
     }
 }
 

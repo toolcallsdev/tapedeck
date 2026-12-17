@@ -179,7 +179,7 @@ enum ProfileUI {
         var body: some View {
             HStack(alignment: .center, spacing: Th.bannerGap) {
                 Ico(.warning, size: Th.icon, color: Th.warn)
-                Text(message).style(Th.button, Th.warn).frame(maxWidth: .infinity, alignment: .leading)
+                Text(message).font(DS.font(14, .medium)).foregroundStyle(Th.warn).frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, Th.bannerPadL).padding(.trailing, Th.bannerPadR).padding(.vertical, Th.s12)
             .frame(minHeight: Th.bannerH)
@@ -231,16 +231,16 @@ enum ProfileUI {
         @ViewBuilder let right: Right
 
         var body: some View {
-            HStack(spacing: Th.s12) {
-                Cover(url: cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
+            HStack(spacing: 12) {
+                Cover(url: cover, px: 96, size: DS.rowArt, radius: DS.rArt)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
-                    if !artist.isEmpty { Text(artist).style(Th.secondary, Th.text2).lineLimit(1) }
+                    Text(title).font(DS.rowTitle).foregroundStyle(playing ? DS.accent : DS.text).lineLimit(1)
+                    if !artist.isEmpty { Text(artist).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 right
             }
-            .frame(minHeight: Th.quickRow390)
+            .frame(minHeight: DS.rowPitch)
             .contentShape(Rectangle())
         }
     }

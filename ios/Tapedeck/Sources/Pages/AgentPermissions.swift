@@ -20,51 +20,62 @@ struct AgentPermissions: View {
     @State private var saves = 0
 
     private struct Row: Identifiable {
-        let glyph: Character
+        let symbol: String
         let title: String
         let line: String
         let which: Permission
         var id: String { which.key }
     }
 
-    /// The five permission rows: icon, title, line.
+    /// The five permission rows: symbol, title, line.
     private static let rows = [
-        Row(glyph: LibraryIcon.musicNotes, title: "Read the library", line: "Agents can list downloaded songs", which: .library),
-        Row(glyph: SettingsIcon.sparkle, title: "Read the Genius feed", line: "Agents can see your home shelves", which: .feed),
-        Row(glyph: Icon.heart.rawValue, title: "Read likes", line: "Agents can see liked songs and top artists", which: .likes),
-        Row(glyph: Icon.download.rawValue, title: "Start downloads", line: "Downloads an agent starts are labelled", which: .download),
-        Row(glyph: SettingsIcon.listChecks, title: "See download jobs", line: "Agents can read the Activity list", which: .jobs),
+        Row(symbol: "music.note.list", title: "Read the library", line: "Agents can list downloaded songs", which: .library),
+        Row(symbol: "sparkles", title: "Read your home shelves", line: "Agents can see what Home recommends", which: .feed),
+        Row(symbol: "heart.fill", title: "Read likes", line: "Agents can see liked songs and top artists", which: .likes),
+        Row(symbol: "arrow.down.circle.fill", title: "Start downloads", line: "Downloads an agent starts are labelled", which: .download),
+        Row(symbol: "list.bullet.rectangle", title: "See download jobs", line: "Agents can read the Activity list", which: .jobs),
     ]
 
     var body: some View {
-        SettingsSection(title: "Agent permissions", line: "Applies to every agent that connects with the agent token.") {
+        SettingsSection(title: "Agent permissions", line: "Applies to every AI agent connected to this Tapedeck.") {
             if let perms {
                 SettingsBox {
                     ForEach(Self.rows) { row in
-                        SettingsRow(glyph: row.glyph, title: row.title, line: row.line) {
+                        SettingsRow(symbol: row.symbol, title: row.title, line: row.line) {
                             Toggle(row.title, isOn: Binding(get: { perms.get(row.which) }, set: { set(row.which, $0) }))
                                 .labelsHidden()
-                                .toggleStyle(Tog())
+                                .tint(DS.accent)
                                 .accessibilityIdentifier("permission-\(row.which.key)")
                         }
                         SettingsRule()
                     }
-                    SettingsRow(glyph: LibraryIcon.undo, title: "Undo downloads", line: "Which jobs an agent may undo") {
-                        Seg(labels: UndoScope.allCases.map(\.label),
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            SettingsTile(symbol: "arrow.uturn.backward")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Undo downloads").font(DS.font(17, .regular, relativeTo: .body)).foregroundStyle(DS.text)
+                                Text("Which downloads an agent may undo").font(DS.caption).foregroundStyle(DS.text2)
+                            }
+                        }
+                        Picker("Undo downloads", selection: Binding(
                             // A value this app doesn't know shows as Off, as on the Mac.
-                            chosen: UndoScope.allCases.firstIndex(where: { $0.rawValue == perms.undo }) ?? 0,
-                            pick: { setUndo(UndoScope.allCases[$0]) })
-                            .accessibilityIdentifier("permission-undo")
+                            get: { UndoScope(rawValue: perms.undo) ?? .off },
+                            set: { setUndo($0) })) {
+                            ForEach(UndoScope.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("permission-undo")
                     }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, DS.inset)
                 }
                 .disabled(!owner)
             } else if let error {
                 SettingsBox {
-                    SettingsRow(glyph: Icon.warning.rawValue, title: "Couldn't load the permissions", line: error)
+                    SettingsRow(symbol: "exclamationmark.triangle.fill", title: "Couldn't load the permissions", line: error)
                 }
             } else {
-                // The skeleton brings the page's inset; this section has it already.
-                LibrarySkeleton().padding(.leading, -Th.pageInset390)
+                LoadingDots()
             }
         }
         .task(id: reload) { await load() }
@@ -92,6 +103,7 @@ struct AgentPermissions: View {
     private func set(_ which: Permission, _ on: Bool) {
         guard owner, var p = perms, p.get(which) != on else { return }
         let before = p
+        Haptic.selection()
         p.set(which, on)
         perms = p
         save(before) { try await $0.setPermission(which, on) }

@@ -21,12 +21,13 @@ struct SystemPage: View {
     @State private var now = Date().timeIntervalSince1970
     /// Why a check or a change failed: one line that shows for a moment (the Mac's toast).
     @State private var toast: String?
+    @State private var signOutConfirm = false
+    @State private var clearProxyConfirm = false
 
     var body: some View {
         GeometryReader { geo in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    head
                     if let status {
                         sections(status)
                     } else if let error {
@@ -37,81 +38,77 @@ struct SystemPage: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, minHeight: geo.size.height * 0.7)
                     } else {
-                        LibrarySkeleton()
+                        LoadingDots()
                     }
                 }
             }
             .defaultScrollAnchor(startAnchor)
             .refreshable { await load() }
         }
+        .background(DS.bg)
         .libraryToast($toast)
+        .confirmationDialog("Sign out of Tapedeck?", isPresented: $signOutConfirm, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) { Task { await session.signOut() } }
+        } message: {
+            Text("You can sign back in with your username and password.")
+        }
+        .confirmationDialog("Remove the proxy?", isPresented: $clearProxyConfirm, titleVisibility: .visible) {
+            Button("Remove proxy", role: .destructive) { clearProxy() }
+        } message: {
+            Text("Tapedeck goes back to connecting directly, or through the server's VPN.")
+        }
         .task { await load() }
         .accessibilityIdentifier("system-page")
     }
 
-    /// `.hd`: the page title with its line 4 pt under it, as on Privacy and Downloads.
-    private var head: some View {
-        VStack(alignment: .leading, spacing: Th.s4) {
-            Text("System").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-            Text("Your tapedeck server").style(Th.bodySm, Th.text3).fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, Th.titleTop390)
-        .padding(.bottom, Th.titleGap390)
-        .padding(.horizontal, Th.pageInset390)
-    }
-
     private func sections(_ s: Status) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingsSection(title: "Server") { server(s) }
-            SettingsSection(title: "Library") { library(s) }
-            SettingsSection(title: "YouTube audio") { youtube(s) }
+            SettingsSection(title: "Server", line: "Tapedeck plays from this server. It keeps your music, history and recommendations.") { server(s) }
+            SettingsSection(title: "Account") { account }
+            SettingsSection(title: "Music library") { library(s) }
+            SettingsSection(title: "Audio source", line: "Songs you haven't downloaded stream from YouTube through your server. To update the downloader, update Tapedeck on the server.") { youtube(s) }
             if proxyInfo != nil || s.proxyConfigured != nil {
-                SettingsSection(title: "Proxy & VPN", line: "Applies live with no restart. Supports HTTP, HTTPS, and SOCKS5.") {
+                SettingsSection(title: "Proxy and VPN", line: "Changes apply straight away, with no restart. HTTP, HTTPS and SOCKS5 proxies work. If the server already uses a VPN, leave this blank.") {
                     proxySection(s)
                 }
             }
-            SettingsSection(title: "Genius") { genius(s) }
+            SettingsSection(title: "Recommendations", line: "The home feed rebuilds after 3 new plays, or every 30 minutes.") { recommendations(s) }
             AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
-            Color.clear.frame(height: max(0, Th.s24 - Th.sectionGap))
         }
-        .padding(.horizontal, Th.pageInset390)
+        .padding(.horizontal, DS.inset)
+        .padding(.top, 8)
+        .padding(.bottom, 24)
     }
 
     private func server(_ s: Status) -> some View {
         SettingsBox {
-            SettingsRow(glyph: SettingsIcon.link, title: "Address") {
-                Text(address).style(Th.monoBody, Th.text2).lineLimit(2)
-            }
+            SettingsRow(symbol: "link", title: "Address", line: address)
             SettingsRule()
-            SettingsRow(glyph: Icon.vinyl.rawValue, title: "Version", line: "tapedeck") { SettingsValue(s.version) }
-            SettingsRule()
-            SettingsRow(glyph: SettingsIcon.userCircle, title: "Signed in as", line: who.map { "\(SystemText.capitalize($0.scope)) scope" }) {
-                HStack(spacing: Th.s6) {
-                    SettingsValue(who.map { $0.username ?? $0.account } ?? "…")
-                    // The Profile page's pill ("Edit profile"): 32 pt high in a 44 pt tap target that doesn't make
-                    // the row taller.
-                    ProfileUI.PillButton(label: "Sign out") { Task { await session.signOut() } }
-                        .padding(.vertical, -(Th.minTap - Th.buttonH) / 2)
-                        .accessibilityIdentifier("system-sign-out")
-                }
+            SettingsRow(symbol: "opticaldisc.fill", title: "Version") { SettingsValue(s.version) }
+        }
+    }
+
+    private var account: some View {
+        SettingsBox {
+            SettingsRow(symbol: "person.crop.circle.fill", title: "Signed in as",
+                        line: who.map { "\(SystemText.capitalize($0.scope)) access" }) {
+                SettingsValue(who.map { $0.username ?? $0.account } ?? "…")
             }
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: "Sign out", kind: .destructive) { signOutConfirm = true }
+                .accessibilityIdentifier("system-sign-out")
         }
     }
 
     private func library(_ s: Status) -> some View {
         SettingsBox {
-            SettingsRow(glyph: LibraryIcon.musicNotes, title: "Downloaded songs") { SettingsValue(SystemText.count(s.downloads)) }
+            SettingsRow(symbol: "music.note.list", title: "Downloaded songs") { SettingsValue(SystemText.count(s.downloads)) }
             SettingsRule()
-            SettingsRow(glyph: Icon.disc.rawValue, title: "Navidrome", line: "Rescans after each download and undo") {
-                if s.navidrome {
-                    Chip(icon: .check, label: "Connected", ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha))
-                } else {
-                    Chip(icon: .warning, label: "Not connected", ink: Th.danger, fill: Th.danger.opacity(Th.chipAlpha))
-                }
+            SettingsRow(symbol: "arrow.triangle.2.circlepath", title: "Library sync", line: "Keeps your music app up to date after each download") {
+                SettingsStatus(text: s.navidrome ? "Connected" : "Not connected", tone: s.navidrome ? .good : .bad)
             }
             SettingsRule()
-            SettingsRow(glyph: SettingsIcon.shieldCheck, title: "Private rules") { SettingsValue(SystemText.count(s.privateRules)) }
+            SettingsRow(symbol: "eye.slash.fill", title: "Hidden from agents") { SettingsValue(SystemText.count(s.privateRules)) }
         }
     }
 
@@ -120,101 +117,71 @@ struct SystemPage: View {
         // Before the jobs load (or when they can't), the status says how many wait.
         let queue = counts ?? QueueCounts(running: 0, queued: s.queue)
         return SettingsBox {
-            SettingsRow(glyph: Icon.radio.rawValue, title: "Reachable from this server", line: reach.line) {
-                HStack(spacing: Th.s6) {
-                    switch reach.state {
-                    case .reachable: Chip(icon: .check, label: "Reachable", ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha))
-                    case .blocked: Chip(icon: .warning, label: "Blocked", ink: Th.danger, fill: Th.danger.opacity(Th.chipAlpha))
-                    case .notChecked: Chip(icon: nil, label: "Not checked", ink: Th.text2, fill: Th.fill2)
-                    }
-                    Button(action: check) {
-                        Text(checking ? "Checking…" : "Check now").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill())
-                    .disabled(checking)
-                    .accessibilityIdentifier("system-check-now")
+            SettingsRow(symbol: "dot.radiowaves.left.and.right", title: "Can reach YouTube", line: reach.line) {
+                switch reach.state {
+                case .reachable: SettingsStatus(text: "Reachable", tone: .good)
+                case .blocked: SettingsStatus(text: "Blocked", tone: .bad)
+                case .notChecked: SettingsStatus(text: "Not checked")
                 }
             }
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: checking ? "Checking…" : "Check now", busy: checking, action: check)
+                .disabled(checking)
+                .accessibilityIdentifier("system-check-now")
             SettingsRule()
-            SettingsRow(glyph: Icon.download.rawValue, title: "yt-dlp", line: "Keep it current with uv tool upgrade tapedeck") {
-                SettingsValue(s.ytDlp ?? "—")
-            }
+            SettingsRow(symbol: "arrow.down.circle.fill", title: "Downloader") { SettingsValue(s.ytDlp ?? "—") }
             SettingsRule()
-            SettingsRow(glyph: SettingsIcon.listChecks, title: "Download queue") { SettingsValue(queue.line) }
+            SettingsRow(symbol: "list.number", title: "Download queue") { SettingsValue(queue.line) }
         }
     }
 
     private func proxySection(_ s: Status) -> some View {
         let configured = proxyInfo?.configured ?? s.proxyConfigured ?? false
-        let line = configured
-            ? (proxyInfo?.url ?? s.proxyUrl ?? "Proxy active")
-            : "Using Proton VPN or another VPN on the server? Tapedeck routes through it automatically — leave Proxy blank."
         return SettingsBox {
-            SettingsRow(glyph: SettingsIcon.shieldCheck, title: "Outbound proxy", line: line) {
-                if configured {
-                    Chip(icon: .check, label: "Proxy active", ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha))
-                } else {
-                    Chip(icon: nil, label: "Direct / VPN", ink: Th.text2, fill: Th.fill2)
-                }
+            SettingsRow(symbol: "network", title: "Outbound proxy", line: configured ? (proxyInfo?.url ?? s.proxyUrl ?? "Proxy active") : nil) {
+                SettingsStatus(text: configured ? "On" : "Direct", tone: configured ? .good : .quiet)
             }
-            SettingsRule()
-            VStack(alignment: .leading, spacing: Th.s8) {
-                TextField("socks5://127.0.0.1:1080 or http://host:8080", text: $proxyInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .font(.system(size: Th.monoBody.size, design: .monospaced))
-                    .foregroundStyle(Th.text)
-                    .padding(.horizontal, Th.s12)
-                    .padding(.vertical, Th.s8)
-                    .background(Th.fill2, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                    .accessibilityIdentifier("system-proxy-input")
-                HStack(spacing: Th.s8) {
-                    Button(action: testProxy) {
-                        Text(proxyBusy ? "Testing…" : "Test").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill())
+            SettingsRule(inset: DS.inset)
+            TextField("", text: $proxyInput, prompt: Text("Proxy address").foregroundStyle(DS.text3))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .font(DS.font(17, .regular, relativeTo: .body))
+                .foregroundStyle(DS.text)
+                .padding(.horizontal, DS.inset)
+                .frame(minHeight: SettingsMetrics.row)
+                .accessibilityIdentifier("system-proxy-input")
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: proxyBusy ? "Testing…" : "Test connection", busy: proxyBusy, action: testProxy)
+                .disabled(proxyBusy)
+                .accessibilityIdentifier("system-proxy-test")
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: "Save", action: saveProxy)
+                .disabled(proxyBusy)
+                .accessibilityIdentifier("system-proxy-save")
+            if configured {
+                SettingsRule(inset: DS.inset)
+                SettingsAction(title: "Remove proxy", kind: .destructive) { clearProxyConfirm = true }
                     .disabled(proxyBusy)
-                    .accessibilityIdentifier("system-proxy-test")
-                    Button(action: saveProxy) {
-                        Text("Save").style(Th.buttonSm, Th.accent)
-                    }
-                    .buttonStyle(SmallPill())
-                    .disabled(proxyBusy)
-                    .accessibilityIdentifier("system-proxy-save")
-                    if configured {
-                        Button(action: clearProxy) {
-                            Text("Clear").style(Th.buttonSm, Th.text2)
-                        }
-                        .buttonStyle(SmallPill(kind: .ghost))
-                        .disabled(proxyBusy)
-                        .accessibilityIdentifier("system-proxy-clear")
-                    }
-                }
-                if let note = proxyNote {
-                    Text(note.text).style(Th.secondary, note.ok ? Th.accent : Th.danger)
-                }
+                    .accessibilityIdentifier("system-proxy-clear")
             }
-            .padding(.vertical, Th.settingsPadY)
-            .padding(.horizontal, Th.settingsPadX)
+            if let note = proxyNote {
+                SettingsRule(inset: DS.inset)
+                Text(note.text).font(DS.caption).foregroundStyle(note.ok ? DS.accent : DS.danger)
+                    .padding(.horizontal, DS.inset).padding(.vertical, 10)
+            }
         }
     }
 
-    private func genius(_ s: Status) -> some View {
+    private func recommendations(_ s: Status) -> some View {
         SettingsBox {
-            SettingsRow(glyph: SettingsIcon.sparkle, title: "Home feed", line: "Rebuilds after 3 new plays, or every 30 min") {
-                HStack(spacing: Th.s6) {
-                    SettingsValue(SystemText.feedAge(s.feedAge))
-                    Button(action: refresh) {
-                        Text("Refresh").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill())
-                    .disabled(refreshing)
-                    .accessibilityIdentifier("system-refresh-feed")
-                }
-            }
+            SettingsRow(symbol: "sparkles", title: "Home feed") { SettingsValue(SystemText.feedAge(s.feedAge)) }
+            SettingsRule(inset: DS.inset)
+            SettingsAction(title: refreshing ? "Refreshing…" : "Refresh now", busy: refreshing, action: refresh)
+                .disabled(refreshing)
+                .accessibilityIdentifier("system-refresh-feed")
             SettingsRule()
-            SettingsRow(glyph: LibraryIcon.clockBack, title: "Listening events") { SettingsValue(SystemText.count(s.events)) }
+            SettingsRow(symbol: "clock.arrow.circlepath", title: "Plays recorded") { SettingsValue(SystemText.count(s.events)) }
         }
     }
 

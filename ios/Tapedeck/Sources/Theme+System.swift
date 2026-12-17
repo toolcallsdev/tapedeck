@@ -24,7 +24,7 @@ extension Th {
     static let iconPager: CGFloat = 13
     /// The artist grid: a 104 pt tile with an 84 pt photo; a picked photo has a 2 pt accent ring inside a 5 pt halo
     /// and a 22 pt check. Photos that aren't picked dim once something is.
-    static let pickTileW: CGFloat = 104, pickPhoto: CGFloat = 84, pickRing: CGFloat = 2, pickHalo: CGFloat = 5
+    static let pickTileW: CGFloat = 112, pickPhoto: CGFloat = 96, pickRing: CGFloat = 2, pickHalo: CGFloat = 5
     static let pickCheck: CGFloat = 22, pickColGap: CGFloat = 8, pickRowGap: CGFloat = 22
     static let pickDim = 0.78
     static let accentHalo = Color(.sRGB, red: 0x5F / 255, green: 0xD4 / 255, blue: 0xA8 / 255, opacity: 0.18)

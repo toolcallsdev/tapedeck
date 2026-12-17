@@ -5,12 +5,12 @@ extension Th {
     // Profile.
     static let avatarLg: CGFloat = 96
     static let avatarLgT = TypeStyle(size: 40, line: 40, cut: .semibold)
-    static let statT = TypeStyle(size: 26, line: 31, cut: .monoMedium)
+    static let statT = TypeStyle(size: 34, line: 38, cut: .semibold)
     /// The recap card's minutes (the Mac's `WRAP_NUM`, sized for a phone).
-    static let recapNum = TypeStyle(size: 56, line: 60, cut: .monoMedium)
+    static let recapNum = TypeStyle(size: 64, line: 68, cut: .semibold)
     static let statPadX: CGFloat = 20
-    static let profileArtist: CGFloat = 88
-    static let profilePlaylist: CGFloat = 117
+    static let profileArtist: CGFloat = 112
+    static let profilePlaylist: CGFloat = 140
     static let profileHeadGap: CGFloat = 22
     static let profilePlaysW: CGFloat = 60
     static let pairCodeW: CGFloat = 148

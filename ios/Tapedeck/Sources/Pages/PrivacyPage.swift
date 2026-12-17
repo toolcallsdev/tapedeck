@@ -31,35 +31,44 @@ struct PrivacyPage: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ProfileUI.PageHead(title: "Privacy", sub: owner
-                        ? "Control your data, YouTube personalization, and what AI agents can see and do."
-                        : "Control your data, and see what AI agents can access.") { EmptyView() }
                     if let notice {
-                        ProfileUI.Notice(message: notice).padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s16)
+                        ProfileUI.Notice(message: notice).padding(.bottom, DS.inset)
                     }
-                    VStack(alignment: .leading, spacing: 0) {
-                        yourDataSection
-                        if let ps = privacySettings {
-                            youtubePersonalizationSection(ps)
-                        }
-                        if let st = proxyStatus, let configured = st.proxyConfigured {
-                            networkProxySection(configured: configured, url: st.proxyUrl)
-                        }
-                        AgentPermissions(owner: owner, reload: reloads, demo: demoPermissions) { notice = $0 }
-                        SettingsSection(title: "Hidden from agents", line: "Agents never see these in your library, feed, likes, taste or jobs.") {
-                            ruleRows
-                        }
-                        .id("rules")
+                    yourDataSection
+                    eraseSection
+                    if let ps = privacySettings {
+                        youtubePersonalizationSection(ps)
                     }
-                    .padding(.horizontal, Th.pageInset390)
-                    Color.clear.frame(height: max(0, Th.s24 - Th.sectionGap))
+                    if let st = proxyStatus, let configured = st.proxyConfigured {
+                        networkProxySection(configured: configured, url: st.proxyUrl)
+                    }
+                    AgentPermissions(owner: owner, reload: reloads, demo: demoPermissions) { notice = $0 }
+                    SettingsSection(title: "Hidden from agents", line: "Agents never see these in your library, home shelves, likes, taste or downloads.") {
+                        ruleRows
+                    }
+                    .id("rules")
                 }
+                .padding(.horizontal, DS.inset)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
             .refreshable {
                 reloads += 1
                 await load()
             }
             .onChange(of: rules == nil) { _, _ in scrollForScreenshot(proxy) }
+        }
+        .background(DS.bg)
+        .confirmationDialog("Clear your listening history?", isPresented: $clearConfirm, titleVisibility: .visible) {
+            Button("Clear history", role: .destructive) { clearHistory() }
+        } message: {
+            Text("Your plays are wiped right away. Downloaded files and playlists stay.")
+        }
+        .confirmationDialog(privacySettings != nil ? "Reset taste and YouTube ID?" : "Reset your taste?",
+                            isPresented: $resetConfirm, titleVisibility: .visible) {
+            Button(privacySettings != nil ? "Reset taste and ID" : "Reset taste", role: .destructive) { resetTaste() }
+        } message: {
+            Text("Recommendations start over. Your library and playlists stay.")
         }
         .sheet(isPresented: Binding(get: { exportURL != nil }, set: {
             if !$0 {
@@ -77,40 +86,32 @@ struct PrivacyPage: View {
     // MARK: your data, YouTube visitor & proxy status
 
     private var yourDataSection: some View {
-        let isAdmin = privacySettings != nil
-        let resetTitle = isAdmin ? "Reset taste & YouTube ID" : "Reset taste"
-        let resetLine = isAdmin
-            ? "Clears history, dislikes, picks and anonymous YouTube ID; keeps library"
-            : "Clears history, dislikes and picks; keeps library and playlists"
-        let resetLabel = isAdmin ? "Reset taste & ID" : "Reset taste"
-        return SettingsSection(title: "Your data", line: "Everything lives locally in SQLite. Export or erase in zero seconds.") {
+        SettingsSection(title: "Your data", line: "Your history, likes, playlists and rules are kept on your own server. A copy is one tap away.") {
             SettingsBox {
-                SettingsRow(glyph: Icon.download.rawValue, title: "Export my data", line: "Instant JSON copy of your history, likes, playlists and rules") {
-                    Button(action: exportData) {
-                        Text(exporting ? "Exporting…" : "Export JSON").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill())
+                SettingsAction(symbol: "square.and.arrow.up", title: exporting ? "Preparing your copy…" : "Export my data", kind: .plain,
+                               busy: exporting, action: exportData)
                     .disabled(!owner || exporting)
                     .accessibilityIdentifier("privacy-export-data")
-                }
-                SettingsRule()
-                SettingsRow(glyph: ProfileIcon.trash.rawValue, title: "Clear listening history", line: "Wipes plays immediately; keeps downloaded files and playlists") {
-                    Button(action: clearHistory) {
-                        Text(clearConfirm ? "Tap again to clear" : "Clear history").style(Th.buttonSm, Th.danger)
-                    }
-                    .buttonStyle(SmallPill(kind: .ghost))
+            }
+        }
+    }
+
+    private var eraseSection: some View {
+        let isAdmin = privacySettings != nil
+        return SettingsSection(
+            title: "Erase",
+            line: isAdmin
+                ? "Resetting clears your history, dislikes, picks and anonymous YouTube ID. Your library stays."
+                : "Resetting clears your history, dislikes and picks. Your library and playlists stay."
+        ) {
+            SettingsBox {
+                SettingsAction(title: "Clear listening history", kind: .destructive) { clearConfirm = true }
                     .disabled(!owner)
                     .accessibilityIdentifier("privacy-clear-history")
-                }
-                SettingsRule()
-                SettingsRow(glyph: LibraryIcon.undo, title: resetTitle, line: resetLine) {
-                    Button(action: resetTaste) {
-                        Text(resetConfirm ? "Tap again to reset" : resetLabel).style(Th.buttonSm, Th.danger)
-                    }
-                    .buttonStyle(SmallPill(kind: .ghost))
+                SettingsRule(inset: DS.inset)
+                SettingsAction(title: isAdmin ? "Reset taste and YouTube ID" : "Reset taste", kind: .destructive) { resetConfirm = true }
                     .disabled(!owner)
                     .accessibilityIdentifier("privacy-reset-taste")
-                }
             }
         }
     }
@@ -119,6 +120,7 @@ struct PrivacyPage: View {
         let reporting = Binding<Bool>(
             get: { privacySettings?.visitorReporting ?? true },
             set: { next in
+                Haptic.selection()
                 let previous = privacySettings?.visitorReporting ?? true
                 privacySettings?.visitorReporting = next
                 change("Not saved") { client in
@@ -133,52 +135,41 @@ struct PrivacyPage: View {
             }
         )
         return SettingsSection(
-            title: "YouTube Music personalization",
-            line: "Turn off to stop reporting plays; toggling off keeps your ID until you reset it."
+            title: "YouTube Music",
+            line: ps.visitorReporting
+                ? "Your plays shape the recommendations through an anonymous ID, with no Google account. Turn it off to stop sharing plays; the ID stays until you reset it."
+                : "Recommendations come only from your own listening. Nothing is shared with YouTube."
         ) {
             SettingsBox {
-                SettingsRow(
-                    glyph: Icon.radio.rawValue,
-                    title: "Anonymous YouTube shelves",
-                    line: ps.visitorReporting
-                        ? "On · public plays tune one anonymous visitor ID (no Google account)"
-                        : "Off · local-only Genius, nothing reported to YouTube"
-                ) {
-                    Toggle("Anonymous YouTube shelves", isOn: reporting)
+                SettingsRow(symbol: "waveform", title: "Personalised recommendations") {
+                    Toggle("Personalised recommendations", isOn: reporting)
                         .labelsHidden()
-                        .toggleStyle(Tog())
+                        .tint(DS.accent)
                         .disabled(!owner)
                         .accessibilityIdentifier("privacy-visitor-toggle")
                 }
                 SettingsRule()
-                SettingsRow(
-                    glyph: SettingsIcon.shieldCheck,
-                    title: "Anonymous YouTube ID",
-                    line: ps.hasVisitorId ? "Saved locally on server" : "None saved"
-                ) {
-                    Button(action: resetVisitorId) {
-                        Text(ps.hasVisitorId ? "Reset YouTube ID" : "No ID saved").style(Th.buttonSm)
-                    }
-                    .buttonStyle(SmallPill())
+                SettingsAction(symbol: "person.fill.questionmark", title: ps.hasVisitorId ? "Reset anonymous ID" : "No anonymous ID saved",
+                               kind: ps.hasVisitorId ? .accent : .plain, action: resetVisitorId)
                     .disabled(!owner || !ps.hasVisitorId)
                     .accessibilityIdentifier("privacy-visitor-reset")
-                }
             }
         }
     }
 
     private func networkProxySection(configured: Bool, url: String?) -> some View {
-        SettingsSection(title: "Network & proxy") {
+        SettingsSection(title: "Network") {
             SettingsBox {
                 SettingsRow(
-                    glyph: SettingsIcon.link,
+                    symbol: "network",
                     title: "Outbound proxy",
-                    line: configured ? (url ?? "Proxy active") : "Direct (uses Proton VPN or system VPN automatically)"
+                    line: configured ? (url ?? "Proxy active") : "Direct. A VPN on the server is used automatically."
                 ) {
                     Button { router.account = .system } label: {
-                        Text("Configure").style(Th.buttonSm)
+                        Text("Configure").font(DS.link).foregroundStyle(DS.accent)
+                            .frame(minHeight: DS.minTap).contentShape(Rectangle())
                     }
-                    .buttonStyle(SmallPill())
+                    .buttonStyle(PressScale())
                     .accessibilityIdentifier("privacy-configure-proxy")
                 }
             }
@@ -190,7 +181,7 @@ struct PrivacyPage: View {
     @ViewBuilder private var ruleRows: some View {
         if let rules, rules.isEmpty {
             SettingsBox {
-                ProfileUI.SetRow(icon: .shieldCheck, title: "Nothing hidden", line: "Agents see your whole library.") { EmptyView() }
+                SettingsRow(symbol: "checkmark.shield.fill", title: "Nothing hidden", line: "Agents can see your whole library.")
             }
         } else if let rules {
             SettingsBox {
@@ -203,37 +194,34 @@ struct PrivacyPage: View {
             SettingsBox {
                 switch rulesError {
                 case .ownerOnly:
-                    ProfileUI.SetRow(icon: .eyeSlash, title: "Only the owner can see these", line: "Agents can't read the rules, by design.") { EmptyView() }
+                    SettingsRow(symbol: "eye.slash.fill", title: "Only the owner can see these", line: "Agents can't read the rules, by design.")
                 case .other(let why):
-                    ProfileUI.SetRow(icon: .warning, title: "Couldn't load the rules", line: why) { EmptyView() }
+                    SettingsRow(symbol: "exclamationmark.triangle.fill", title: "Couldn't load the rules", line: why)
                 }
             }
         } else {
-            ProfileUI.SkeletonRows(count: 3)
+            LoadingDots()
         }
     }
 
     private func ruleRow(_ rule: PrivateRule) -> some View {
-        let (icon, kind, line): (ProfileIcon, String, String) = switch rule.kind {
-        case "artist": (.user, "Artist", "Every song by this artist")
-        case "album": (.disc, "Album", "Every song on this album")
-        default: (.note, "Song", "This song")
+        let (symbol, line): (String, String) = switch rule.kind {
+        case "artist": ("person.fill", "Artist · every song by them")
+        case "album": ("opticaldisc.fill", "Album · every song on it")
+        default: ("music.note", "Song")
         }
-        return ProfileUI.SetRow(icon: icon, title: rule.title, line: line) {
-            HStack(spacing: Th.s8 - (Th.minTap - Th.icon) / 2) {
-                ProfileUI.ToneChip(label: kind)
-                Button { remove(rule) } label: {
-                    ProfileUI.Ico(.close, size: Th.icon, color: Th.text2)
-                        .frame(width: Th.minTap, height: Th.minTap)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!owner)
-                .opacity(owner ? 1 : Th.disabled)
-                .accessibilityLabel("Stop hiding \(rule.title)")
-                .accessibilityIdentifier("rule-remove-\(rule.id)")
+        return SettingsRow(symbol: symbol, title: rule.title, line: line) {
+            Button { remove(rule) } label: {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundStyle(DS.text3)
+                    .frame(width: DS.minTap, height: DS.minTap)
+                    .contentShape(Rectangle())
             }
-            .padding(.trailing, -(Th.minTap - Th.icon) / 2)
+            .buttonStyle(PressScale())
+            .padding(.trailing, -12)
+            .disabled(!owner)
+            .opacity(owner ? 1 : 0.4)
+            .accessibilityLabel("Stop hiding \(rule.title)")
+            .accessibilityIdentifier("rule-remove-\(rule.id)")
         }
     }
 
@@ -317,11 +305,6 @@ struct PrivacyPage: View {
     }
 
     private func clearHistory() {
-        if !clearConfirm {
-            clearConfirm = true
-            return
-        }
-        clearConfirm = false
         change("History not cleared") { client in
             try await client.removeHistory(id: nil)
             notice = "Listening history cleared."
@@ -329,11 +312,6 @@ struct PrivacyPage: View {
     }
 
     private func resetTaste() {
-        if !resetConfirm {
-            resetConfirm = true
-            return
-        }
-        resetConfirm = false
         change("Reset failed") { client in
             let res = try await client.resetTaste()
             if res.visitorReset { privacySettings?.hasVisitorId = false }

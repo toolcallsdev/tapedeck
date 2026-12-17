@@ -2,38 +2,86 @@ import SwiftUI
 import UIKit
 import TapeDeckKit
 
-/// A song's "more" sheet (the `sheet` of `quick_row_390`, laid out as the web player's `.p-mh` sheet): the song, then
-/// what can be done with it: Play next, Add to queue and Copy link.
+/// Spotify's song "…" sheet (`spotify-spec.md` §12): the song's cover, title and artist, a hairline, then 56 pt rows of
+/// an icon and a label. A tap runs the action, closes the sheet and, where it helps, says what happened.
 struct SongSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     let track: Track
+    @State private var liked: Bool?
+    @State private var addingToPlaylist = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Th.s12) {
-                Cover(url: track.cover, px: 96, size: Th.sheetCover, radius: Th.rCoverMd)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(track.title).style(Th.emptyTitle).lineLimit(1)
-                    if !track.artistLine.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
-                }
-                Spacer(minLength: 0)
+        Group {
+            if addingToPlaylist {
+                AddToPlaylistSheet(track: track).playlistActions()
+            } else {
+                actions
             }
-            .padding(.horizontal, Th.rowPadX)
-            .accessibilityElement(children: .combine)
-            Th.line.frame(height: Th.lineW).padding(.vertical, Th.s12)
-            row(.list, "Play next", id: "song-play-next") { enqueue(next: true) }
-            row(.plus, "Add to queue", id: "song-add-to-queue") { enqueue(next: false) }
-            row(.export, "Copy link", id: "song-copy-link") { UIPasteboard.general.string = track.songLink }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Th.s12)
-        .padding(.top, Th.s28)
-        .presentationDetents([.height(Th.sheetH)])
+        .presentationDetents(addingToPlaylist ? [.large] : [.medium, .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(Th.solid)
-        .presentationCornerRadius(Th.rSheet)
+        .presentationBackground(DS.elevated)
+        .presentationCornerRadius(DS.rSheet)
+        .preferredColorScheme(.dark)
+    }
+
+    private var actions: some View {
+        let isLiked = liked ?? track.liked
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    Cover(url: track.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title).font(DS.font(16, .bold)).foregroundStyle(DS.text).lineLimit(1)
+                        Text(track.rowSubtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, DS.inset)
+                .padding(.top, 28)
+                .padding(.bottom, 12)
+                .accessibilityElement(children: .combine)
+                DS.divider.frame(height: 1)
+                    .padding(.bottom, 4)
+                if track.kind == .song {
+                    row(isLiked ? "heart.fill" : "heart", isLiked ? "Remove from Liked Songs" : "Add to Liked Songs",
+                        tint: isLiked ? DS.accent : DS.text, id: "song-like", stays: true) {
+                        Haptic.light()
+                        liked = !isLiked
+                        guard session.demoFeed == nil, let client = session.client else { return }
+                        Task { try? await client.event(track, isLiked ? .unlike : .like) }
+                    }
+                    if ShelfQueue.playable(track) {
+                        row("plus.circle", "Add to playlist", id: "song-add-to-playlist", stays: true) {
+                            withAnimation(.snappy) { addingToPlaylist = true }
+                        }
+                    }
+                }
+                row("text.line.first.and.arrowtriangle.forward", "Play next", id: "song-play-next") {
+                    enqueue(next: true)
+                    player.showNotice("Playing next: \(track.title)", seconds: 3)
+                }
+                row("text.badge.plus", "Add to queue", id: "song-add-to-queue") {
+                    enqueue(next: false)
+                    player.showNotice("Added to queue", seconds: 3)
+                }
+                if let link = track.songLink, let url = URL(string: link) {
+                    ShareLink(item: url) {
+                        rowLabel("square.and.arrow.up", "Share", tint: DS.text)
+                    }
+                    .buttonStyle(SheetRow())
+                    .accessibilityIdentifier("song-share")
+                }
+                row("link", "Copy link", id: "song-copy-link") {
+                    UIPasteboard.general.string = track.songLink
+                    player.showNotice("Link copied", seconds: 2)
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func enqueue(next: Bool) {
@@ -41,23 +89,36 @@ struct SongSheet: View {
         player.enqueue(track, next: next, client: client)
     }
 
-    /// One row of the sheet: a glyph and a label; a tap runs `action` and closes the sheet.
-    private func row(_ icon: Icon, _ label: String, id: String, action: @escaping () -> Void) -> some View {
+    /// One 56 pt row: a 24 pt symbol and a 16 pt label. A tap runs `action` and, unless `stays`, closes the sheet.
+    private func row(_ symbol: String, _ label: String, tint: Color = DS.text, id: String, stays: Bool = false,
+                     action: @escaping () -> Void) -> some View {
         Button {
             action()
-            dismiss()
+            if !stays { Haptic.light(); dismiss() }
         } label: {
-            HStack(spacing: Th.paneRowGap) {
-                Glyph(icon: icon, size: Th.iconSm, color: Th.text2)
-                Text(label).style(Th.bodySm)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, Th.rowPadX)
-            .frame(minHeight: Th.minTap)
-            .contentShape(Rectangle())
+            rowLabel(symbol, label, tint: tint)
         }
-        .buttonStyle(MenuRow())
+        .buttonStyle(SheetRow())
         .accessibilityIdentifier(id)
+    }
+
+    private func rowLabel(_ symbol: String, _ label: String, tint: Color) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: symbol).font(.system(size: 21, weight: .regular)).foregroundStyle(tint)
+                .frame(width: 26)
+            Text(label).font(DS.rowTitle).foregroundStyle(DS.text)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DS.inset + 2)
+        .frame(minHeight: 56)
+        .contentShape(Rectangle())
+    }
+}
+
+/// A sheet row while pressed: a faint fill, as Spotify's.
+struct SheetRow: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(configuration.isPressed ? Color.white.opacity(0.06) : .clear)
     }
 }
 

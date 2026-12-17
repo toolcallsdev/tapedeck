@@ -305,12 +305,8 @@ private struct LibraryToast: ViewModifier {
         content
             .overlay(alignment: .bottom) {
                 if let text {
-                    Text(text).style(Th.bodySm).multilineTextAlignment(.center)
-                        .padding(.horizontal, Th.toastPadL)
-                        .padding(.vertical, Th.s8)
-                        .frame(minHeight: Th.toastH)
-                        .glass(RoundedRectangle(cornerRadius: Th.rBox))
-                        .padding(.horizontal, Th.pageInset390)
+                    // Spotify's toast: a white bar with black text, floating just above the player.
+                    DSToast(text: text)
                         .padding(.bottom, Th.capsuleBottom390 + Th.capsuleH390 + Th.s12)
                         .transition(.opacity.combined(with: .offset(y: Th.toastRise)))
                         .accessibilityIdentifier("toast")

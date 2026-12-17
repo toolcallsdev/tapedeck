@@ -54,61 +54,51 @@ struct BrowseBackground: View {
     }
 }
 
-/// A pushed page (`detail_page`): loads its data, and shows the skeleton, the failure with Retry, or the page.
-/// Its top row is the playlist page's (`PlaylistNav`): the round back button, and a "more" button when the page has
-/// a menu.
-struct BrowseDetail<T, Content: View, More: View>: View {
+/// A pushed page (`detail_page`): loads its data, then shows the page in the shared detail frame (`DetailScaffold`:
+/// glass back circle and trailing pill, a tint from the cover or a photo, a title that fades into the bar).
+struct BrowseDetail<T, Content: View, Trailing: View>: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var actions = BrowseActions()
     @State private var state: BrowseLoad<T> = .loading
-    /// The size of the hero art the skeleton stands in for, and whether it is round (an artist).
-    let art: CGFloat
-    let round: Bool
+    let look: DetailLook
+    let fadeFrom: CGFloat
+    let cover: (T) -> String?
+    let title: (T) -> String
     let load: (Browse) async throws -> T
-    /// The rows of the "more" menu, once the page has loaded.
-    let more: (T, BrowseActions) -> More
-    let content: (T) -> Content
+    /// The buttons of the bar's glass pill, once the page has loaded.
+    let trailing: (T, BrowseActions) -> Trailing
+    let content: (T, CGFloat) -> Content
 
-    init(art: CGFloat, round: Bool = false, load: @escaping (Browse) async throws -> T,
-         @ViewBuilder more: @escaping (T, BrowseActions) -> More, @ViewBuilder content: @escaping (T) -> Content) {
-        self.art = art
-        self.round = round
-        self.load = load
-        self.more = more
-        self.content = content
+    init(look: DetailLook, fadeFrom: CGFloat, cover: @escaping (T) -> String?, title: @escaping (T) -> String,
+         load: @escaping (Browse) async throws -> T,
+         @ViewBuilder trailing: @escaping (T, BrowseActions) -> Trailing,
+         @ViewBuilder content: @escaping (T, CGFloat) -> Content) {
+        self.look = look; self.fadeFrom = fadeFrom; self.cover = cover; self.title = title; self.load = load
+        self.trailing = trailing; self.content = content
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PlaylistNav(back: { dismiss() }) {
-                if More.self != EmptyView.self, let value = state.value {
-                    Menu { more(value, actions) } label: { PlaylistRound(glyph: Icon.more.rawValue) }
-                        .accessibilityLabel("More")
-                        .accessibilityIdentifier("detail-more")
-                }
+        DetailScaffold(look: look, cover: state.value.flatMap(cover), title: state.value.map(title) ?? "",
+                       fadeFrom: fadeFrom, back: { dismiss() }, trailing: {
+            if Trailing.self != EmptyView.self, let value = state.value {
+                DetailPill { trailing(value, actions) }
             }
-            GeometryReader { geo in
-                ScrollView {
-                    switch state {
-                    case .ready(let value):
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            content(value)
-                            Color.clear.frame(height: Th.s24)
-                        }
-                    case .failed(let message):
-                        Failure(message: message) { Task { await run() } }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                    default:
-                        BrowseSkeleton(art: art, round: round)
-                    }
-                }
+        }, content: { top in
+            switch state {
+            case .ready(let value):
+                content(value, top)
+            case .failed(let message):
+                Failure(message: message) { Task { await run() } }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 500)
+                    .padding(.top, top + 52)
+            default:
+                LoadingDots().padding(.top, top + 200)
             }
-        }
-        .background(BrowseBackground())
-        .toolbar(.hidden, for: .navigationBar)
+        })
         .browseHost(actions)
+        .playlistActions()
         .task { if state.value == nil { await run() } }
     }
 
@@ -121,14 +111,6 @@ struct BrowseDetail<T, Content: View, More: View>: View {
         } catch {
             state = .failed(Browse.message(error))
         }
-    }
-}
-
-extension BrowseDetail where More == EmptyView {
-    /// A page with no "more" menu.
-    init(art: CGFloat, round: Bool = false, load: @escaping (Browse) async throws -> T,
-         @ViewBuilder content: @escaping (T) -> Content) {
-        self.init(art: art, round: round, load: load, more: { _, _ in EmptyView() }, content: content)
     }
 }
 
@@ -227,25 +209,19 @@ struct BrowseRowStyle: ButtonStyle {
 
 /// The row's "more" menu (`row_menu`): what applies to this song and has a page or a player call on the iPhone.
 struct BrowseMore: View {
-    @Environment(BrowseActions.self) private var actions
-    @Environment(Session.self) private var session
-    @Environment(Player.self) private var player
     let track: Track
     var here: Track.Page? = nil
+    /// Offer "Add to playlist" (for pages with `.playlistActions()`).
+    var playlists = false
 
     var body: some View {
-        let radio = track.kind == .song ? track.videoId : nil
         let album = track.kind == .album ? nil : track.albumId.map(Track.Page.album).flatMap { $0 == here ? nil : $0 }
         let artist = track.artistId.map(Track.Page.artist).flatMap { $0 == here ? nil : $0 }
-        let queueable = QueueController.playable(track)
-        if radio == nil && album == nil && artist == nil && !queueable {
+        if (track.kind != .song || track.videoId == nil) && album == nil && artist == nil && !QueueController.playable(track) {
             Color.clear.frame(width: Th.minTap, height: Th.minTap)
         } else {
             Menu {
-                if queueable { QueueMenuItems(track: track) }
-                if let radio { Button("Start radio") { actions.radio(from: radio, session: session, player: player) } }
-                if let album { Button("Go to album") { actions.open(album) } }
-                if let artist { Button("Go to artist") { actions.open(artist) } }
+                BrowseMenuItems(track: track, here: here, playlists: playlists)
             } label: {
                 LibraryMore()
             }
@@ -280,7 +256,7 @@ struct BrowseSectionHead<Tool: View>: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: Th.s12) {
-            Text(title).style(Th.section).accessibilityAddTraits(.isHeader)
+            Text(title).font(DS.sectionTitle).foregroundStyle(DS.text).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
             tool
         }
@@ -298,6 +274,7 @@ struct BrowseShelf: View {
     let title: String
     let items: [Track]
     var sub: String? = nil
+    var size: CGFloat = Th.coverShelf390
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -305,7 +282,7 @@ struct BrowseShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Th.shelfGap390) {
                     ForEach(Array(items.enumerated()), id: \.offset) { _, t in
-                        BrowseCard(track: t, size: Th.coverShelf390, sub: sub)
+                        BrowseCard(track: t, size: size, sub: sub)
                     }
                 }
                 .scrollTargetLayout()

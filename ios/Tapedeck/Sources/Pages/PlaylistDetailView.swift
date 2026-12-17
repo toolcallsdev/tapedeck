@@ -18,21 +18,22 @@ struct PlaylistDetailView: View {
     init(model: PlaylistsModel) { self.model = model }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PlaylistNav(back: { model.close() }) {
-                if model.page.ready != nil { more }
-            }
+        DetailScaffold(look: .tinted, cover: model.page.ready?.tracks.first?.cover, title: model.page.ready?.name ?? "",
+                       fadeFrom: 288, back: { model.close() },
+                       refresh: model.page.ready == nil ? nil : { await model.reloadPage() }, trailing: {
+            if model.page.ready != nil { DetailPill { more } }
+        }, content: { top in
             switch model.page {
             case .idle, .loading:
-                loading
+                LoadingDots().padding(.top, top + 200)
             case .failed(let words):
                 Failure(message: words) { Task { await model.reloadPage() } }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 500)
+                    .padding(.top, top + 52)
             case .ready(let p):
-                ScrollView { content(p) }
-                    .refreshable { await model.reloadPage() }
+                content(p, top)
             }
-        }
+        })
         .confirmationDialog("Delete \(model.page.ready?.name ?? "")?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { Task { await model.deleteOpen() } }
             Button("Cancel", role: .cancel) {}
@@ -51,37 +52,29 @@ struct PlaylistDetailView: View {
             Button("Rename") { if let p = model.page.ready { beginRename(p) } }
             Button("Delete", role: .destructive) { confirmDelete = true }
         } label: {
-            PlaylistRound(glyph: Icon.more.rawValue)
+            DetailPillIcon(symbol: "ellipsis")
         }
         .accessibilityLabel("More")
         .accessibilityIdentifier("playlist-more")
     }
 
-    private func content(_ p: MyPlaylist) -> some View {
+    private func content(_ p: MyPlaylist, _ top: CGFloat) -> some View {
         let tracks = p.tracks
-        return LazyVStack(spacing: 0) {
-            hero(p, tracks)
+        let label = PlaylistText.sourceLabel(p.source)
+        return Group {
+            DetailHero(covers: tracks.compactMap(\.cover), topInset: top, byline: label == "Playlist" ? nil : label,
+                       meta: "Playlist \u{00B7} " + DetailText.short(tracks)) { title(p) }
             buttons(tracks)
             notes(p)
+            Divider().overlay(DS.divider).padding(.leading, 16)
             ForEach(Array(p.items.enumerated()), id: \.element.id) { i, item in
                 row(tracks, i, item)
             }
+            if !tracks.isEmpty {
+                Text(DetailText.count(tracks)).font(DS.font(15)).foregroundStyle(DS.text2)
+                    .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 12)
+            }
         }
-    }
-
-    // MARK: hero
-
-    private func hero(_ p: MyPlaylist, _ tracks: [Track]) -> some View {
-        VStack(spacing: 0) {
-            Cover(url: tracks.first?.cover, px: 640, size: Th.coverHero, radius: Th.rHero)
-                .shadow(color: .black.opacity(Th.shadowHeroAlpha), radius: Th.shadowHeroBlur / 2, y: Th.shadowHeroY)
-            Text(PlaylistText.sourceLabel(p.source)).style(Th.label, Th.text2).padding(.top, Th.s16)
-            title(p).padding(.top, Th.heroTop)
-            Text(BrowseText.songsAndTime(tracks)).style(Th.body, Th.text2).lineLimit(1).padding(.top, Th.heroTitleGap)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, Th.heroTop)
-        .padding(.horizontal, Th.s24)
     }
 
     @ViewBuilder private func title(_ p: MyPlaylist) -> some View {
@@ -105,8 +98,7 @@ struct PlaylistDetailView: View {
                     .accessibilityIdentifier("playlist-save")
             }
         } else {
-            Text(p.name).style(Th.fullTitle).multilineTextAlignment(.center).lineLimit(3)
-                .accessibilityAddTraits(.isHeader)
+            DetailTitle(text: p.name)
         }
     }
 
@@ -126,9 +118,9 @@ struct PlaylistDetailView: View {
 
     private func buttons(_ tracks: [Track]) -> some View {
         let first = tracks.firstIndex(where: { ShelfQueue.playable($0) })
-        return PlayShufflePair(enabled: first != nil,
-                               play: { if let first { play(tracks, at: first) } },
-                               shuffle: { play(tracks.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) })
+        return DetailActions(enabled: first != nil,
+                             play: { if let first { play(tracks, at: first) } },
+                             shuffle: { play(tracks.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) })
     }
 
     private func play(_ tracks: [Track], at i: Int) {
@@ -212,48 +204,41 @@ struct PlaylistDetailView: View {
     /// A song: a tap plays the playlist from it; the "more" button adds it to another playlist or takes it out.
     private func row(_ tracks: [Track], _ i: Int, _ item: MyPlaylistItem) -> some View {
         let t = item.track
-        let playing = t.videoId != nil && player.current?.videoId == t.videoId
+        let playing = player.isCurrent(t)
         return HStack(spacing: 0) {
-            HStack(spacing: Th.s12) {
-                Cover(url: t.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(t.title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
-                    Text(t.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
+            HStack(spacing: 12) {
+                Cover(url: t.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        if playing { EqualizerGlyph(playing: player.isPlaying, size: 12) }
+                        Text(t.title).font(DS.font(17)).foregroundStyle(playing ? DS.accent : DS.text).lineLimit(1)
+                    }
+                    Text(t.rowSubtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
                 }
                 Spacer(minLength: Th.s8)
-                if let d = t.duration { Text(BrowseText.time(d)).style(Th.num, Th.text3) }
             }
-            .frame(minHeight: Th.quickRow390)
+            .frame(minHeight: 56)
             .accessibilityElement(children: .combine)
             .playsOnTap(ShelfQueue.playable(t)) { play(tracks, at: i) }
             Menu {
-                AddToPlaylistMenu(track: t)
-                Button("Remove from playlist", role: .destructive) { Task { await model.remove(item: item.id) } }
+                rowMenu(item)
             } label: {
-                Glyph(icon: .more, size: Th.icon390, color: Th.text2)
-                    .frame(width: Th.minTap, height: Th.minTap)
+                Image(systemName: "ellipsis").font(.system(size: 16, weight: .bold)).foregroundStyle(DS.text2)
+                    .frame(width: DS.minTap, height: DS.minTap)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("More for \(t.title)")
             .accessibilityIdentifier("playlist-song-more")
         }
-        .padding(.leading, Th.pageInset390)
-        // The glyph sits at the page inset; its 44 pt tap target reaches past it.
-        .padding(.trailing, Th.pageInset390 - (Th.minTap - Th.icon390) / 2)
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .overlay(alignment: .bottom) { DS.divider.frame(height: 0.5).padding(.leading, 76).padding(.trailing, 16) }
+        .contextMenu { rowMenu(item) }
     }
 
-    // MARK: loading
-
-    private var loading: some View {
-        VStack(spacing: 0) {
-            Skel(w: Th.coverHero, h: Th.coverHero, r: Th.rHero)
-            Skel(w: Th.skelTitleW, h: Th.skelTitleH).padding(.top, Th.s24)
-            Skel(w: Th.skelLine2, h: Th.skelLine2H).padding(.top, Th.s12)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, Th.heroTop)
-        .accessibilityElement()
-        .accessibilityLabel("Loading")
+    @ViewBuilder private func rowMenu(_ item: MyPlaylistItem) -> some View {
+        if QueueController.playable(item.track) { QueueMenuItems(track: item.track) }
+        AddToPlaylistMenu(track: item.track)
+        Button("Remove from playlist", role: .destructive) { Task { await model.remove(item: item.id) } }
     }
 }

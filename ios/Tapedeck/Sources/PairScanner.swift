@@ -24,7 +24,7 @@ struct PairScanner: View {
 
     var body: some View {
         ZStack {
-            Th.window().ignoresSafeArea()
+            DS.bg.ignoresSafeArea()
             if camera == .live {
                 CameraPreview(capture: reader.capture).ignoresSafeArea().accessibilityHidden(true)
                 RoundedRectangle(cornerRadius: Th.rHero).strokeBorder(Th.text, lineWidth: 2)
@@ -54,34 +54,38 @@ struct PairScanner: View {
 
     private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Pair a phone").style(Th.loginTitle).accessibilityAddTraits(.isHeader)
-            Text("Point your phone's camera at the code.").style(Th.bodySm, Th.text2).padding(.top, Th.s6)
-            Text("On the Mac, open System and choose Pair a phone.").style(Th.bodySm, Th.text3).padding(.top, Th.s6)
+            Text("Scan to sign in").font(DS.font(24, .bold, relativeTo: .title2)).foregroundStyle(DS.text).accessibilityAddTraits(.isHeader)
+            Text("Point the camera at the code on your Mac.").font(DS.rowSubtitle).foregroundStyle(DS.text2).padding(.top, 6)
+            Text("On the Mac, open System and choose Pair a phone.").font(DS.caption).foregroundStyle(DS.text3).padding(.top, 4)
             if let signingIn {
-                Text("Signing in…").style(Th.button, Th.text).padding(.top, Th.s16).accessibilityIdentifier("scan-busy")
-                Text(signingIn).style(Th.num, Th.text2).lineLimit(1).minimumScaleFactor(0.8).padding(.top, Th.s6)
-            } else if let line = error ?? cameraLine {
-                HStack(alignment: .firstTextBaseline, spacing: Th.s8) {
-                    Glyph(icon: .warning, size: Th.iconSm, color: Th.danger)
-                    Text(line).style(Th.secondary, Th.danger).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Signing in…").font(DS.font(16, .bold)).foregroundStyle(DS.text)
                 }
-                .padding(.top, Th.s16)
+                .padding(.top, 16).accessibilityElement(children: .combine).accessibilityIdentifier("scan-busy")
+                Text(signingIn).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1).minimumScaleFactor(0.8).padding(.top, 4)
+            } else if let line = error ?? cameraLine {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(DS.danger)
+                    Text(line).font(DS.rowSubtitle).foregroundStyle(DS.danger).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 16)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("scan-error")
                 if camera == .denied {
                     Button {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     } label: {
-                        Text("Open Settings").style(Th.button, Th.text)
+                        Text("Open Settings")
                     }
-                    .buttonStyle(PillButton())
-                    .padding(.top, Th.s8)
+                    .buttonStyle(MintPill(fullWidth: false, height: 44))
+                    .padding(.top, 12)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(EdgeInsets(top: Th.loginPad, leading: Th.loginPad, bottom: Th.loginPadBottom, trailing: Th.loginPad))
-        .glass(RoundedRectangle(cornerRadius: Th.rPanel))
+        .padding(20)
+        .background(DS.elevated, in: RoundedRectangle(cornerRadius: DS.rSheet, style: .continuous))
     }
 
     private var cameraLine: String? {

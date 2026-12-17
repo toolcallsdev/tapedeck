@@ -1,10 +1,11 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Search (the Mac app's `search_view`, at phone width): the field at the top, then the kind filter. "All" shows the
-/// top result, the first four songs, then Albums and Artists shelves; a kind shows that kind only, songs as rows,
-/// albums or artists as cards two to a line. A pasted Spotify link lists that link's songs. Albums, artists and
-/// playlists open as pushed pages.
+/// Search, laid out as Spotify's (`searchlanding-*`, `searchresults-*`). At rest: the "Search" title, a white 44 pt field
+/// that stays at the top while the page scrolls, recent searches, and a grid of colour tiles. Focused or typing: the
+/// title goes, the field turns dark with "Cancel", and the one chip row (All, Songs, Albums, Artists, Playlists) sits
+/// under it. Results arrive per keystroke after a short pause. A pasted Spotify link shows as a link card, and a search
+/// that finds nothing is tried again on the Spotify catalog by itself.
 struct SearchPage: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -12,259 +13,279 @@ struct SearchPage: View {
     /// What the field holds, and what was last asked for (trimmed; typing settles into it after a pause).
     @State private var text: String
     @State private var query: String
-    @State private var filter: SearchFilter
-    @State private var source: SearchSource = .youtube
+    @State private var chip: SearchChip
     @State private var results: BrowseLoad<SearchAll> = .idle
     /// The question `results` answers.
     @State private var shown: Ask?
+    @State private var viaSpotify = false
     @State private var spotify: BrowseLoad<SpotifyImport> = .idle
+    @State private var recents = RecentSearches.load()
     @State private var started = false
+    @State private var more: MoreTarget?
+    @State private var allShelf: String?
     @FocusState private var focused: Bool
+    @Environment(Router.self) private var router
 
     private struct Ask: Hashable {
         var query: String
-        var filter: SearchFilter
-        var source: SearchSource
+        var chip: SearchChip
     }
-
-    /// Songs under the top result.
-    private static let topSongs = 4
 
     init() {
         var q = ""
-        var f = SearchFilter.all
+        var c = SearchChip.all
         #if DEBUG
-        // Screenshots: `-TapedeckQuery <word>` and `-TapedeckFilter Songs|Albums|Artists` start with results on screen.
+        // Screenshots: `-TapedeckQuery <word>` and `-TapedeckFilter Songs|Albums|Artists|Playlists` start with results on screen.
         q = BrowseDemo.argument("-TapedeckQuery") ?? ""
-        f = BrowseDemo.argument("-TapedeckFilter").flatMap { SearchFilter(rawValue: $0.lowercased()) } ?? .all
+        c = BrowseDemo.argument("-TapedeckFilter").flatMap { SearchChip(rawValue: $0.lowercased()) } ?? .all
         #endif
         _text = State(initialValue: q)
         _query = State(initialValue: q)
-        _filter = State(initialValue: f)
+        _chip = State(initialValue: c)
     }
 
-    private var isLink: Bool { BrowseText.spotifyLink(query) != nil }
+    private var typed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isLink: Bool { BrowseText.spotifyLink(typed) != nil }
+    /// The field is in use: focused, or holding words.
+    private var searching: Bool { focused || !text.isEmpty }
+    private var feed: Feed? { session.demoFeed ?? HomeFeedCache.cached(session) }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                field
-                if !isLink {
-                    SearchSources(source: $source)
-                        .padding(.horizontal, Th.pageInset390)
-                        .padding(.top, Th.s8)
-                }
-                if !query.isEmpty && !isLink {
-                    SearchKinds(filter: $filter)
-                        .padding(.horizontal, Th.pageInset390)
-                        // The pills are 36 pt in a 44 pt tap target: they sit under the source toggle.
-                        .padding(.top, Th.s4)
-                }
-                GeometryReader { geo in
-                    ScrollView {
-                        page(width: geo.size.width, height: geo.size.height)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    if !searching { TabHeader("Search") }
+                    Section {
+                        content
+                    } header: {
+                        pinnedBar
                     }
-                    .scrollDismissesKeyboard(.immediately)
                 }
             }
-            .background(BrowseBackground())
+            .scrollDismissesKeyboard(.immediately)
+            .background(DS.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .browseHost(actions)
+            .navigationDestination(isPresented: Binding(get: { allShelf != nil }, set: { if !$0 { allShelf = nil } })) {
+                if let shelf = feed?.shelves.first(where: { $0.id == allShelf }) { ShelfGridPage(shelf: shelf, actions: actions) }
+            }
+            .sheet(item: $more) { SongSheet(track: $0.track) }
         }
-        .tint(Th.text)
+        .tint(DS.text)
         .task(id: text) { await settle() }
-        .task(id: Ask(query: query, filter: filter, source: source)) { await load() }
+        .task(id: Ask(query: query, chip: chip)) { await load() }
         .task { start() }
     }
 
-    /// The field (`fill-1`, a `line-2` border that turns `text` with the keyboard in it, as on the sign-in screen):
-    /// the search glyph, the words, and a clear button once there are words.
+    // MARK: the pinned field and chips
+
+    private var pinnedBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                field
+                if searching {
+                    Button("Cancel") { cancel() }
+                        .font(DS.font(14)).foregroundStyle(DS.text)
+                        .buttonStyle(PressFade())
+                        .frame(minHeight: DS.minTap)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .accessibilityIdentifier("search-cancel")
+                }
+            }
+            .padding(.horizontal, DS.inset)
+            .padding(.vertical, 8)
+            if !typed.isEmpty && !isLink { chips }
+        }
+        .background(DS.bg)
+        .animation(.easeOut(duration: 0.25), value: searching)
+    }
+
+    /// White and 44 pt at rest (Spotify's signature), dark `#2A2A2A` and 40 pt once it is in use.
     private var field: some View {
-        HStack(spacing: Th.searchGap) {
-            Glyph(icon: .search, size: Th.iconPaneSearch, color: Th.text2)
-            TextField("Search", text: $text, prompt: Text("Songs, albums, artists, or a link").foregroundStyle(Th.text3))
-                .font(Th.font(Th.fullSub))
-                .foregroundStyle(Th.text)
-                .tint(Th.accent)
+        let on = searching
+        return HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").font(.system(size: on ? 17 : 20, weight: .medium))
+                .foregroundStyle(on ? DS.text2 : .black)
+            TextField("", text: $text, prompt: Text("Songs, albums, artists, or a link")
+                .font(DS.font(16, .semibold)).foregroundColor(on ? DS.text2 : Color(white: 0.07)))
+                .font(DS.font(16)).foregroundStyle(DS.text)
+                .tint(DS.accent)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .focused($focused)
                 .onSubmit(submit)
-                .frame(minHeight: Th.minTap)
                 .accessibilityIdentifier("search-field")
             if !text.isEmpty {
-                Button {
-                    text = ""
-                    focused = true
-                } label: {
-                    BrowseGlyph(icon: .xCircle, size: Th.iconPaneSearch, fill: true, color: Th.text2)
-                        .frame(width: Th.minTap, height: Th.minTap)
-                        .contentShape(Rectangle())
+                Button { text = ""; focused = true } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 18)).foregroundStyle(DS.text2)
+                        .frame(width: DS.minTap, height: DS.minTap).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, -12)
                 .accessibilityLabel("Clear search")
                 .accessibilityIdentifier("search-clear")
             }
         }
-        .padding(.leading, Th.searchPadL)
-        .padding(.trailing, text.isEmpty ? Th.searchPadL : 0)
-        .glass(RoundedRectangle(cornerRadius: Th.rField), interactive: true)
-        .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(focused ? Th.text : .clear, lineWidth: Th.lineW))
+        .padding(.horizontal, 12)
+        .frame(height: on ? 40 : 44)
+        .background(on ? DS.card : .white, in: RoundedRectangle(cornerRadius: on ? 6 : DS.rCard))
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
-        .padding(.horizontal, Th.pageInset390)
-        .padding(.top, Th.s8)
     }
 
-    @ViewBuilder private func page(width: CGFloat, height: CGFloat) -> some View {
-        if query.isEmpty {
-            BrowseEmpty(
-                icon: .search,
-                title: "Search",
-                line: source == .spotify ? "Results from Spotify (played via YouTube Music)" : "Results from YouTube Music"
-            )
-            .frame(maxWidth: .infinity, minHeight: height)
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SearchChip.allCases, id: \.self) { c in
+                    FilterChip(label: c.label, selected: chip == c) { withAnimation(.snappy(duration: 0.2)) { chip = c } }
+                        .accessibilityIdentifier("search-kind-\(c.rawValue)")
+                }
+            }
+            .padding(.horizontal, DS.inset)
+        }
+    }
+
+    // MARK: the page under the field
+
+    @ViewBuilder private var content: some View {
+        if !searching {
+            SearchLanding(feed: feed, recents: recents, pickRecent: choose, removeRecent: { recents = RecentSearches.remove($0) }, go: go)
+        } else if typed.isEmpty {
+            recentList
         } else if isLink {
             switch spotify {
-            case .ready(let list): spotifyList(list)
-            case .failed(let message): failure(message, height: height)
-            default: BrowseSkeleton().padding(.top, Th.s12)
+            case .ready(let list): SpotifyLinkResult(list: list, find: find)
+            case .failed(let message): failure(message)
+            default: LoadingDots().padding(.top, 48)
             }
         } else {
-            switch results {
-            case .ready(let found) where found.isEmpty:
-                BrowseEmpty(icon: .search, title: "No results for \(shown?.query ?? query)", line: "Check the spelling, or paste a link")
-                    .frame(maxWidth: .infinity, minHeight: height)
-            case .ready(let found):
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    switch filter {
-                    case .all: everything(found)
-                    case .songs: songs(found.songs, first: found.songs.count)
-                    case .albums: BrowseGrid(items: found.albums, width: width)
-                    case .artists: BrowseGrid(items: found.artists, width: width)
-                    }
-                    Color.clear.frame(height: Th.s24)
+            let words = suggestions
+            if shown?.query != typed && !words.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(words, id: \.self) { w in SearchWordRow(symbol: "magnifyingglass", text: w, typed: typed) { choose(w) } }
                 }
-                .padding(.top, Th.s12)
-            case .failed(let message): failure(message, height: height)
-            default: DiscoverSkeleton().padding(.top, Th.s18)
+                .padding(.top, 4)
+            } else {
+                resultsBody
             }
         }
     }
 
-    /// "All" (`search_all`): the top result, the first four songs with "Show all", then the Albums and Artists shelves.
-    @ViewBuilder private func everything(_ found: SearchAll) -> some View {
-        if let top = found.topResult {
-            BrowseSectionHead(title: "Top result")
-            SearchTopResult(track: top)
-                .padding(.horizontal, Th.pageInset390)
-                .padding(.top, Th.s12)
-                .padding(.bottom, Th.searchBlockGap)
-        }
-        if !found.songs.isEmpty {
-            BrowseSectionHead(title: "Songs") {
-                Button { filter = .songs } label: {
-                    Text("Show all").style(Th.label, Th.text2)
-                        .frame(minHeight: Th.minTap)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("search-show-all")
+    @ViewBuilder private var resultsBody: some View {
+        switch results {
+        case .ready(let found) where found.isEmpty:
+            DSEmpty(symbol: "magnifyingglass", title: "No results for \"\(shown?.query ?? query)\"",
+                    message: "Check the spelling, or paste a link.")
+                .padding(.top, 64)
+        case .ready(let found):
+            SearchResultsList(found: found, chip: chip, showAll: { c in withAnimation(.snappy(duration: 0.2)) { chip = c } },
+                              remember: { recents = RecentSearches.add(query) }, more: $more)
+            if viaSpotify {
+                Text("Nothing on YouTube Music, so these come from the Spotify catalog and play through YouTube Music.")
+                    .font(DS.caption).foregroundStyle(DS.text2).padding(.horizontal, DS.inset).padding(.bottom, 24)
             }
-            // The 44 pt tap target of "Show all" must not push the rows away from the 24 pt title line.
-            .padding(.vertical, -(Th.minTap - Th.section.line) / 2)
-            songs(found.songs, first: Self.topSongs)
-                .padding(.top, Th.s12)
-                .padding(.bottom, Th.searchBlockGap)
-        }
-        if !found.albums.isEmpty { BrowseShelf(title: "Albums", items: found.albums) }
-        if !found.artists.isEmpty { BrowseShelf(title: "Artists", items: found.artists) }
-        if !found.playlists.isEmpty { BrowseShelf(title: "Playlists", items: found.playlists) }
-    }
-
-    /// The first `first` songs as rows. A tap plays that song by itself: search results aren't a playlist, so the
-    /// other results (often songs with the same name) don't follow it, and Autoplay adds songs like it instead, as
-    /// the web player does (`trackTable` with `alone`).
-    private func songs(_ list: [Track], first: Int) -> some View {
-        VStack(spacing: 0) {
-            ForEach(Array(list.prefix(first).enumerated()), id: \.offset) { _, t in
-                BrowseSongRow(track: t, sub: t.artistLine, showsTime: true) {
-                    actions.play([t], at: 0, session: session, player: player)
-                }
-            }
+        case .failed(let message): failure(message)
+        default: LoadingDots().padding(.top, 48)
         }
     }
 
-    /// A pasted Spotify link: the list's name, how many tracks it has, and the tracks. Spotify's tracks carry no
-    /// audio, so a tap searches for that song.
-    private func spotifyList(_ list: SpotifyImport) -> some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Th.s4) {
-                Text(list.name).style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-                Text("\(list.tracks.count) tracks from Spotify" + (list.truncated ? " · Spotify shows the first 100" : ""))
-                    .style(Th.secondary, Th.text2)
-            }
-            .padding(.horizontal, Th.pageInset390)
-            .padding(.top, Th.titleTop390)
-            .padding(.bottom, Th.titleGap390)
-            ForEach(Array(list.tracks.enumerated()), id: \.offset) { _, t in
-                Button { find(t) } label: {
-                    HStack(spacing: Th.s12) {
-                        Cover(url: t.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(t.title).style(Th.title).lineLimit(1)
-                            if !t.artists.isEmpty { Text(t.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
-                        }
-                        Spacer(minLength: 0)
-                        if let d = t.duration { Text(BrowseText.time(d)).style(Th.num, Th.text3) }
-                        Glyph(icon: .search, size: Th.iconSm, color: Th.text2).frame(width: Th.touch)
-                    }
-                    .padding(.leading, Th.s8)
-                    .frame(minHeight: Th.quickRow390)
-                    .contentShape(Rectangle())
+    /// Focused with nothing typed: the recent searches, and a way to clear them.
+    @ViewBuilder private var recentList: some View {
+        if recents.isEmpty {
+            DSEmpty(symbol: "magnifyingglass", title: "Search your music", message: "Type a song, an album or an artist, or paste a link.")
+                .padding(.top, 64)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(recents, id: \.self) { r in
+                    SearchWordRow(symbol: "clock", text: r, onRemove: { recents = RecentSearches.remove(r) }) { choose(r) }
                 }
-                .buttonStyle(BrowseRowStyle())
-                .padding(.horizontal, Th.pageInset390 - Th.s8)
-                .accessibilityHint("Searches for this song")
+                Button { Haptic.selection(); recents = RecentSearches.clear() } label: {
+                    Text("Clear recent searches").font(DS.link).foregroundStyle(DS.accent)
+                        .padding(.horizontal, DS.inset).frame(minHeight: DS.minTap)
+                }
+                .buttonStyle(PressFade())
+                .padding(.top, 8)
+                .accessibilityIdentifier("search-clear-recents")
             }
-            Color.clear.frame(height: Th.s24)
+            .padding(.top, 4)
         }
     }
 
-    private func failure(_ message: String, height: CGFloat) -> some View {
+    private func failure(_ message: String) -> some View {
         Failure(message: message) { Task { await load() } }
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: height)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 48)
     }
 
-    // MARK: asking
+    /// Instant completions while typing: recent searches, then the titles and names the feed already holds.
+    private var suggestions: [String] {
+        let q = typed.lowercased()
+        guard q.count >= 1 else { return [] }
+        let pool = recents + (feed?.shelves.flatMap(\.items) ?? []).flatMap { [$0.title] + $0.artists }
+        var seen = Set<String>()
+        var out: [String] = []
+        // Words that start with what was typed come first.
+        for starts in [true, false] {
+            for w in pool {
+                let lw = w.lowercased()
+                guard lw != q, starts ? lw.hasPrefix(q) : (lw.contains(q) && !lw.hasPrefix(q)), seen.insert(lw).inserted else { continue }
+                out.append(w)
+                if out.count == 5 { return out }
+            }
+        }
+        return out
+    }
 
-    /// Once, when the page first shows: the keyboard goes into the empty field.
+    // MARK: acting
+
+    /// Once, when the page first shows. The field is not focused: the landing is the page.
     private func start() {
         guard !started else { return }
         started = true
         #if DEBUG
         // Screenshots: `-TapedeckPush album|artist|playlist` opens that page at launch.
-        if let page = BrowseDemo.push {
-            actions.open(page)
-            return
-        }
+        if let page = BrowseDemo.push { actions.open(page) }
         #endif
-        if query.isEmpty { focused = true }
+    }
+
+    private func cancel() {
+        text = ""
+        query = ""
+        focused = false
     }
 
     private func submit() {
-        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        query = typed
+        recents = RecentSearches.add(typed)
         focused = false
+    }
+
+    /// A recent search, a completion or a mood tile: ask for it now.
+    private func choose(_ words: String) {
+        text = words
+        query = words
+        recents = RecentSearches.add(words)
+        focused = false
+    }
+
+    private func go(_ target: BrowseTileSpec.Go) {
+        switch target {
+        case .search(let words): choose(words)
+        case .page(let page): actions.open(page)
+        case .section(let s): router.section = s; router.open(.library)
+        case .account(let a): router.account = a
+        case .shelf(let id): allShelf = id
+        }
     }
 
     /// Typing: the words become the query once they have stayed the same for a moment. An emptied field clears at once.
     private func settle() async {
-        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = typed
         guard q != query else { return }
         if !q.isEmpty {
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: .milliseconds(250))
             if Task.isCancelled { return }
         }
         query = q
@@ -274,39 +295,44 @@ struct SearchPage: View {
     private func find(_ track: Track) {
         text = track.searchText
         query = text
-        filter = .songs
+        chip = .songs
         focused = false
     }
 
-    /// Asks for the query, filter and source on screen. A newer question cancels this one, and a cancelled answer is dropped.
+    // MARK: asking
+
+    /// Asks for the query and chip on screen. A newer question cancels this one, and a cancelled answer is dropped.
     private func load() async {
-        let ask = Ask(query: query, filter: filter, source: source)
+        let ask = Ask(query: query, chip: chip)
         guard !ask.query.isEmpty else {
             results = .idle
             spotify = .idle
             shown = nil
+            viaSpotify = false
             return
         }
         let link = BrowseText.spotifyLink(ask.query)
-        let browse = Browse(session: session)
         do {
             if let link {
                 results = .idle
                 shown = nil
                 spotify = .loading
-                let list = try await browse.spotify(link)
+                let list = try await Browse(session: session).spotify(link)
                 if !Task.isCancelled { spotify = .ready(list) }
             } else {
                 spotify = .idle
-                // The last results stay up while more words are typed, and "All" stands in for a kind until that
-                // kind's own list arrives. Switching source always loads fresh results.
-                let sameSource = shown?.source == ask.source
-                let keep = sameSource && results.value != nil
-                    && (shown?.filter == ask.filter || shown == Ask(query: ask.query, filter: .all, source: ask.source))
-                if !keep { results = .loading }
-                let found = try await browse.search(ask.query, filter: ask.filter, source: ask.source)
+                // The last results stay up while more words are typed or the chip changes; the dots show only when
+                // there is nothing to show.
+                if results.value == nil { results = .loading }
+                var found = try await fetch(ask, source: .youtube)
+                var spotifyUsed = false
+                if found.isEmpty, let alt = try? await fetch(ask, source: .spotify), !alt.isEmpty {
+                    found = alt
+                    spotifyUsed = true
+                }
                 if !Task.isCancelled {
                     results = .ready(found)
+                    viaSpotify = spotifyUsed
                     shown = ask
                 }
             }
@@ -317,73 +343,12 @@ struct SearchPage: View {
             if link != nil { spotify = .failed(Browse.message(error)) } else { results = .failed(Browse.message(error)) }
         }
     }
-}
 
-/// The catalog source filter: YouTube or Spotify (anonymous catalog search played via YouTube Music audio).
-private struct SearchSources: View {
-    @Binding var source: SearchSource
-
-    var body: some View {
-        HStack(spacing: Th.s4) {
-            ForEach(SearchSource.allCases, id: \.self) { src in
-                let on = src == source
-                Button { source = src } label: { ChoicePill(label: src.label, on: on) }
-                    .buttonStyle(PressFade())
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                    .accessibilityIdentifier("search-source-\(src.rawValue)")
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-/// The kind filter: All, Songs, Albums, Artists as the Library tab's pills (`ChoicePill`), the chosen one white.
-private struct SearchKinds: View {
-    @Binding var filter: SearchFilter
-
-    var body: some View {
-        HStack(spacing: Th.s4) {
-            ForEach(SearchFilter.allCases, id: \.self) { kind in
-                let on = kind == filter
-                Button { filter = kind } label: { ChoicePill(label: kind.label, on: on) }
-                    .buttonStyle(PressFade())
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                    .accessibilityIdentifier("search-kind-\(kind.rawValue)")
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-/// The top result (`top_result`): the first artist, or the first album, in a box: an 84 pt photo (round for an
-/// artist), the name, and its kind. A tap opens it.
-private struct SearchTopResult: View {
-    @Environment(BrowseActions.self) private var actions
-    let track: Track
-
-    var body: some View {
-        let round = track.kind == .artist
-        Button {
-            if let page = track.page { actions.open(page) }
-        } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                Cover(url: track.cover, px: 320, size: Th.topResultPhoto, radius: round ? Th.topResultPhoto / 2 : Th.rShelfCover)
-                Text(track.title).style(Th.topResult).lineLimit(1).padding(.top, Th.s12)
-                Text(round ? "Artist" : "Album").style(Th.secondary, Th.text2)
-            }
-            .padding(Th.s20)
-            .frame(maxWidth: .infinity, minHeight: Th.topResultH, alignment: .topLeading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(SearchTopResultStyle())
-        .accessibilityIdentifier("search-top-result")
-    }
-}
-
-private struct SearchTopResultStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(configuration.isPressed ? Th.fill2 : Th.fill1, in: RoundedRectangle(cornerRadius: Th.rBox))
-            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line, lineWidth: Th.lineW))
+    private func fetch(_ ask: Ask, source: SearchSource) async throws -> SearchAll {
+        let browse = Browse(session: session)
+        guard ask.chip == .playlists else { return try await browse.search(ask.query, filter: ask.chip.filter, source: source) }
+        if session.demoFeed != nil { return SearchAll(playlists: try await browse.search(ask.query, filter: .all, source: source).playlists) }
+        guard let client = session.client else { throw ClientError.unauthorized }
+        return SearchAll(playlists: try await client.search(ask.query, kind: "playlists", limit: 20, source: source))
     }
 }

@@ -105,6 +105,15 @@ final class BrowseActions {
         player.play(tracks, at: index, client: client)
     }
 
+    /// "Play next" / "Add to queue" for a whole album or playlist. With nothing playing, it just plays them.
+    func enqueue(_ tracks: [Track], next: Bool, session: Session, player: Player) {
+        guard let client = session.client else { return }
+        let list = tracks.filter(QueueController.playable)
+        guard !list.isEmpty else { return }
+        if player.current == nil { player.play(list, at: 0, client: client); return }
+        for t in (next ? list.reversed() : list) { player.enqueue(t, next: next, client: client) }
+    }
+
     /// "Start radio": asks the server for songs that follow from this one and plays them.
     func radio(from videoId: String, session: Session, player: Player) {
         Task {

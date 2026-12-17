@@ -7,15 +7,15 @@ import UIKit
 // so those commands are switched off here and the queue lane can turn shuffle and repeat back on.
 
 extension Player {
-    /// Fetches the current song's cover through the server and puts it on the lock screen.
+    /// Puts the current song's cover on the lock screen. It is the same 600 px URL the mini player and Now Playing
+    /// show, through the same `CoverLoader`, so it is fetched once and is usually already in memory.
     func loadArtwork() {
         guard let track = current, let id = track.videoId, artwork?.id != id else { return }
         artwork = nil
         guard let cover = track.cover, let client else { return }
-        let url = client.coverURL(cover, px: 600)
+        let url = client.coverURL(cover, px: NowPlayingModel.coverPx)
         Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url), let image = UIImage(data: data),
-                  current?.videoId == id else { return }
+            guard let image = await CoverLoader.shared.load(url), current?.videoId == id else { return }
             artwork = (id, Self.makeArtwork(image))
             updateNowPlaying()
         }

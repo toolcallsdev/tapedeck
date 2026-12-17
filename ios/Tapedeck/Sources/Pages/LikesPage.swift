@@ -1,83 +1,122 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Likes: the account's liked songs (the Mac app's `likes_view`). Play all and Download all, then song rows with
-/// the liked heart. A tap plays the song with the rest of the list after it; a tap on the heart unlikes it and the
-/// row fades out. A song that isn't in the library yet offers "Download to library".
+/// Liked Songs, in the album and playlist pages' template (tinted page, centred heart tile, title, facts, Play and
+/// Shuffle), then a find field with a sort menu and the songs. A tap plays the song with the rest
+/// after it; Unlike is in a row's "..." menu and the row fades out. A song not in the library offers "Download".
 struct LikesPage: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     @State private var rows: [Track]?
     @State private var failure: ClientError?
     @State private var toast: String?
+    @State private var find = ""
+    @State private var sort = Sort.added
     /// Video ids of rows that were just unliked and are fading out.
     @State private var leaving: Set<String> = []
 
+    private enum Sort: String, CaseIterable { case added = "Recently added", title = "Title", artist = "Artist" }
+
+    @Environment(\.dismiss) private var dismiss
+
+    /// The page's wash: the mint of Liked Songs' tile, as an album's page takes its cover's colour.
+    private static let tint = Color(hue: 0.44, saturation: 0.55, brightness: 0.36)
+
     var body: some View {
-        LibraryScroll(refresh: { await load() }) {
-            // The line holds its place while the list loads, so the buttons don't move when it arrives.
-            LibraryTitle(title: "Likes", sub: rows.map(LibraryText.songsAndTime) ?? " ")
-            tools
-            list
-        }
+        DetailScaffold(look: .tinted, cover: nil, title: "Liked Songs", fadeFrom: 288, back: { dismiss() },
+                       refresh: { await load() }, tintOverride: Self.tint, trailing: {
+            DetailPill { downloadAll }
+        }, content: { top in
+            header(top)
+            if let rows {
+                if rows.isEmpty { empty } else { list(shown(rows), all: rows) }
+            } else if let failure {
+                LibraryFailure(error: failure) { self.failure = nil; Task { await load() } }
+            } else {
+                LoadingDots().padding(.top, 48)
+            }
+        })
+        .scrollDismissesKeyboard(.immediately)
         .libraryToast($toast)
         .task { await load() }
     }
 
-    private var tools: some View {
-        let songs = rows ?? []
-        let items = songs.compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
-        return HStack(spacing: Th.s8) {
-            // The same Play all as Library's and Discover's, in the same place: first, at the page edge.
-            PlayAllPill { play(at: 0) }
-                .disabled(songs.isEmpty)
-                .accessibilityIdentifier("likes-play-all")
-            LibraryPill(icon: .download, title: "Download all") { download(items, "your likes") }
-                .disabled(items.isEmpty)
-                .accessibilityIdentifier("likes-download-all")
-            Spacer(minLength: 0)
-        }
-        .padding(.top, Th.s12)
-        .padding(.bottom, Th.s8)
-        .padding(.horizontal, Th.pageInset390)
+    // MARK: the head
+
+    private var downloadItems: [DownloadItem] {
+        (rows ?? []).compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
     }
 
-    @ViewBuilder private var list: some View {
-        if let rows {
-            if rows.isEmpty {
-                // The Mac's line names a keyboard shortcut; this one is the web player's phone page.
-                LibraryEmpty(glyph: Icon.heart.rawValue, title: "No likes yet", line: "Tap Like on a song and it shows up here.")
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { i, t in
-                        LibrarySongRow(track: t, playing: isPlaying(t)) { play(at: i) } trailing: {
-                            // The heart is drawn in the 20 pt state slot, where Library draws its check; its 44 pt
-                            // tap target reaches left over the row, not over the "…".
-                            Button { unlike(t) } label: {
-                                Glyph(icon: .heart, size: Th.iconSm, fill: true, color: Th.accent)
-                                    .frame(width: Th.stateSlot, height: Th.minTap)
-                                    .contentShape(Path(CGRect(x: Th.stateSlot - Th.minTap, y: 0, width: Th.minTap, height: Th.minTap)))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Unlike \(t.title)")
-                            LibraryRowMenu(track: t, toast: $toast) {
-                                if !t.owned, let item = DownloadItem(t) {
-                                    Button("Download to library") { download([item], t.title) }
-                                }
+    private var downloadAll: some View {
+        Button { Haptic.light(); download(downloadItems, "your liked songs") } label: {
+            DetailPillIcon(symbol: "arrow.down.circle")
+        }
+        .buttonStyle(.plain)
+        .disabled(downloadItems.isEmpty)
+        .accessibilityLabel("Download all")
+        .accessibilityIdentifier("likes-download-all")
+    }
+
+    /// The same template as an album or playlist: tinted page, centred 256 pt art, title, facts, Play and Shuffle.
+    @ViewBuilder private func header(_ top: CGFloat) -> some View {
+        let songs = rows ?? []
+        let first = songs.firstIndex(where: { ShelfQueue.playable($0) })
+        DetailHero(covers: [], customArt: AnyView(LikedTile(size: DetailArt.size, radius: 12)
+                    .shadow(color: .black.opacity(0.35), radius: 22, y: 12)),
+                   topInset: top, byline: session.account ?? "You", meta: rows.map { LibraryText.songsAndTime($0) } ?? " ") {
+            DetailTitle(text: "Liked Songs")
+        }
+        DetailActions(enabled: first != nil, play: { if let first { play(songs, at: first) } },
+                      shuffle: { play(songs.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) })
+        if !songs.isEmpty {
+            HStack(spacing: 8) {
+                LibraryFindField(prompt: "Find in Liked Songs", text: $find, id: "likes-find")
+                Menu {
+                    Picker("Sort by", selection: $sort) { ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                } label: {
+                    Text("Sort").font(DS.font(14, .semibold)).foregroundStyle(DS.text)
+                        .padding(.horizontal, 14).frame(height: 40).background(DS.card, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .accessibilityIdentifier("likes-sort")
+            }
+            .padding(.horizontal, DS.inset)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var empty: some View {
+        DSEmpty(symbol: "heart", title: "Songs you like appear here", message: "Tap the heart on a song to save it.")
+            .padding(.top, 40)
+    }
+
+    private func shown(_ rows: [Track]) -> [Track] {
+        var out = find.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? rows : LibraryText.filter(rows, find)
+        switch sort {
+        case .added: break
+        case .title: out.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .artist: out.sort { $0.artistLine.localizedCaseInsensitiveCompare($1.artistLine) == .orderedAscending }
+        }
+        return out
+    }
+
+    @ViewBuilder private func list(_ shown: [Track], all: [Track]) -> some View {
+        if shown.isEmpty {
+            DSEmpty(symbol: "magnifyingglass", title: "No songs match \u{201C}\(find)\u{201D}").padding(.top, 32)
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { i, t in
+                    LibrarySongRow(track: t, playing: isPlaying(t)) { play(shown, at: i) } trailing: {
+                        LibraryRowMenu(track: t, toast: $toast) {
+                            Button("Remove from Liked Songs") { unlike(t) }
+                            if !t.owned, let item = DownloadItem(t) {
+                                Button("Download to library") { download([item], t.title) }
                             }
                         }
-                        .opacity(leaving.contains(t.videoId ?? "") ? 0 : 1)
                     }
+                    .opacity(leaving.contains(t.videoId ?? "") ? 0 : 1)
                 }
-                Color.clear.frame(height: Th.s24)
             }
-        } else if let failure {
-            LibraryFailure(error: failure) {
-                self.failure = nil
-                Task { await load() }
-            }
-        } else {
-            LibrarySkeleton()
+            Color.clear.frame(height: 24)
         }
     }
 
@@ -86,9 +125,9 @@ struct LikesPage: View {
         return player.current?.videoId == id
     }
 
-    private func play(at i: Int) {
-        guard let client = session.client, let rows else { return }
-        player.play(rows, at: i, client: client)
+    private func play(_ list: [Track], at i: Int) {
+        guard let client = session.client, !list.isEmpty else { return }
+        player.play(list, at: i, client: client)
     }
 
     private func load() async {
@@ -115,7 +154,7 @@ struct LikesPage: View {
     private func unlike(_ t: Track) {
         guard let client = session.client, let id = t.videoId, !id.isEmpty, !leaving.contains(id) else { return }
         withAnimation(.easeOut(duration: Th.motionRowOut)) { _ = leaving.insert(id) }
-        toast = "Removed from Likes: \(t.title)"
+        toast = "Removed from Liked Songs: \(t.title)"
         Task {
             try? await Task.sleep(for: .seconds(Th.motionRowOut))
             rows?.removeAll { $0.videoId == id }

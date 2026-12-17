@@ -14,7 +14,6 @@ struct HistoryPage: View {
     @State private var notice: String?
     /// "Clear history" was tapped once; the second tap clears.
     @State private var confirming = false
-    @State private var disarm: Task<Void, Never>?
 
     private struct Row: Identifiable {
         let id: String
@@ -24,24 +23,34 @@ struct HistoryPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ProfileUI.PageHead(title: "History", titled: false, sub: "What you played. Genius learns from it.") {
-                ProfileUI.PillButton(icon: .trash, label: confirming ? "Tap again to clear" : "Clear history", kind: .ghostDanger,
-                                     small: true, action: list?.isEmpty == false ? { clear() } : nil)
-                    .padding(.vertical, -(Th.minTap - Th.buttonSmH) / 2)
-                    .accessibilityIdentifier("history-clear")
-            }
             if let notice {
-                ProfileUI.Notice(message: notice).padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s12)
+                ProfileUI.Notice(message: notice).padding(.horizontal, DS.inset).padding(.bottom, 12)
             }
             content
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Clear history", systemImage: "trash", role: .destructive) { confirming = true }
+                        .disabled(list?.isEmpty != false)
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 17, weight: .bold))
+                }
+                .accessibilityLabel("More")
+                .accessibilityIdentifier("history-more")
+            }
+        }
+        .confirmationDialog("Clear your listening history?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Clear history", role: .destructive) { clear() }
+        } message: {
+            Text("This also resets what your recommendations learned from it.")
         }
         .task { await load() }
     }
 
     @ViewBuilder private var content: some View {
         if let list, list.isEmpty {
-            ProfileUI.Empty(icon: .clockBack, title: "Nothing played yet", line: "Songs you play show up here, by day.")
-                .padding(.bottom, Th.emptyLift)
+            DSEmpty(symbol: "clock.arrow.circlepath", title: "Nothing played yet", message: "Songs you play show up here, by day.")
                 .frame(maxHeight: .infinity)
         } else if let list {
             rows(list)
@@ -52,7 +61,7 @@ struct HistoryPage: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ProfileUI.SkeletonRows().padding(.horizontal, Th.pageInset390)
+            LoadingDots().padding(.top, 48)
             Spacer(minLength: 0)
         }
     }
@@ -73,7 +82,7 @@ struct HistoryPage: View {
                         entryRow(e)
                     }
                 }
-                .listRowInsets(EdgeInsets(top: 0, leading: Th.pageInset390, bottom: 0, trailing: Th.pageInset390))
+                .listRowInsets(EdgeInsets(top: 0, leading: DS.inset, bottom: 0, trailing: DS.inset))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             }
@@ -85,46 +94,51 @@ struct HistoryPage: View {
         .refreshable { await load() }
     }
 
-    /// `.day`: 36 pt high, the label at the bottom with 8 pt under it.
+    /// A day's heading: 20 pt bold, as Spotify's section titles.
     private func dayLabel(_ day: String) -> some View {
-        Text(day).style(Th.label, Th.text3)
-            .padding(.bottom, Th.s8)
-            .frame(maxWidth: .infinity, minHeight: Th.dayLabel, alignment: .bottomLeading)
+        Text(day).font(DS.sectionTitle).foregroundStyle(DS.text)
+            .padding(.top, 16).padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityAddTraits(.isHeader)
     }
 
+    /// Two lines (title, then artist with a small mark for a like, dislike or skip), and the time at the right in 13 pt grey.
     private func entryRow(_ e: HistoryEntry) -> some View {
         let playing = e.videoId != nil && player.current?.videoId == e.videoId
-        let artist = e.artist ?? ""
-        let event = Text(e.chip.label).foregroundStyle(Self.ink(e.chip.tone))
-        let by = Text(artist.isEmpty ? "" : " \u{b7} \(artist)").foregroundStyle(Th.text2)
+        let mark = Self.mark(e.chip.tone)
         return Button { play(e) } label: {
-            HStack(spacing: Th.s12) {
-                Cover(url: e.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(e.title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
-                    Text("\(event)\(by)").font(Th.font(Th.secondary)).lineLimit(1)
+            HStack(spacing: 12) {
+                Cover(url: e.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(e.title).font(DS.rowTitle).foregroundStyle(playing ? DS.accent : DS.text).lineLimit(1)
+                    HStack(spacing: 5) {
+                        if let mark { Image(systemName: mark.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(mark.color) }
+                        Text((e.artist ?? "").isEmpty ? (e.album ?? "Song") : e.artist ?? "").font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(PlayedWhen.clock(e.ts, offset: PlayedWhen.utcOffset(e.ts))).style(Th.num, Th.text3)
+                Text(Self.time(e.ts)).font(DS.caption).foregroundStyle(DS.text2)
             }
-            .frame(minHeight: Th.quickRow390)
+            .frame(minHeight: DS.rowPitch)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScale(scale: 0.99))
         .accessibilityElement(children: .combine)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) { remove(e) } label: { Text("Remove") }
         }
     }
 
-    /// The colour the Mac's chip gives an event (`event_chip`).
-    private static func ink(_ tone: HistoryEntry.Tone) -> Color {
+    private static func time(_ ts: Double) -> String {
+        Date(timeIntervalSince1970: ts).formatted(date: .omitted, time: .shortened)
+    }
+
+    private static func mark(_ tone: HistoryEntry.Tone) -> (symbol: String, color: Color)? {
         switch tone {
-        case .plain: Th.text2
-        case .ok: Th.accent
-        case .bad: Th.danger
-        case .warn: Th.warn
+        case .ok: ("heart.fill", DS.accent)
+        case .bad: ("hand.thumbsdown.fill", DS.text2)
+        case .warn: ("forward.end.fill", DS.text2)
+        case .plain: nil
         }
     }
 
@@ -168,15 +182,6 @@ struct HistoryPage: View {
     }
 
     private func clear() {
-        disarm?.cancel()
-        guard confirming else {
-            confirming = true
-            disarm = Task {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                confirming = false
-            }
-            return
-        }
         confirming = false
         list = []
         change { try await $0.removeHistory() }

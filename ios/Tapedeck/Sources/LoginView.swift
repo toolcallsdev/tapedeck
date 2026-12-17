@@ -1,9 +1,10 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Typed sign-in, as the Mac app's login screen (`player/ui/src/view/login.rs`): the wordmark, then a card with the
-/// server address (checked with /api/health after typing stops; the answer is a chip inside the field), username,
-/// password, Sign in and the recovery hint. Fields and the button are 48 pt and type at 16 pt, for a phone.
+/// Sign in, in Spotify's sign-in layout: a dark page, our mark, a big bold "Sign in to Tapedeck", labelled 52 pt fields,
+/// one full-width mint "Sign in" pill and quiet links under it ("Scan a code", "Need help?"). The server address is
+/// checked with /api/health after typing stops; the answer is a small note inside the field. Setup help (including the
+/// server command) is behind "Need help?".
 struct LoginView: View {
     @Environment(Session.self) private var session
     @State private var address = ""
@@ -17,16 +18,10 @@ struct LoginView: View {
     @State private var busy = false
     /// The camera is open on the Mac's "Pair a phone" code.
     @State private var scanning = false
+    @State private var help = false
     @FocusState private var focus: Field?
-    /// The height of the wordmark and the card with no line under any field, and of the room the screen gives them
-    /// with the keyboard down. The form's distance from the top comes from these two only, so an error line, the
-    /// address warning or the keyboard never moves it.
-    @State private var formH: CGFloat = 0
-    @State private var roomH: CGFloat = 0
 
     private enum Field { case address, username, password }
-    /// The space between a field and the line about it that is wrong.
-    private static let errorTop = Th.captionGap
     /// The lower edge of the Sign in button: what must stay above the keyboard.
     private static let signInEdge = "sign-in-edge"
     /// What /api/health said about the typed address.
@@ -34,66 +29,38 @@ struct LoginView: View {
 
     var body: some View {
         ZStack {
-            Th.window().ignoresSafeArea()
-            GeometryReader { geo in
-                ScrollViewReader { proxy in
+            DS.bg.ignoresSafeArea()
+            ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: Th.brandGap) {
-                            Glyph(icon: .vinyl, size: Th.iconLogo)
-                            Text("tapedeck").style(Th.loginBrand)
-                        }
-                        .accessibilityElement(children: .combine)
-                        // With the keyboard up the form scrolls up to show Sign in; the wordmark fades out rather
-                        // than slide under the status bar. It keeps its space, so the card doesn't move.
-                        .opacity(focus == nil ? 1 : 0)
-                        .animation(.easeOut(duration: 0.2), value: focus == nil)
-                        .accessibilityHidden(focus != nil)
-                        .padding(.bottom, Th.loginBrandGap)
-                        card
-                    }
-                    .frame(maxWidth: Th.loginW)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                        if formH == 0 || plain { formH = h }
-                    }
-                    .padding(.horizontal, Th.pageInset390)
-                    .padding(.top, top)
-                    .padding(.bottom, Th.s16)
-                    // Its own height, whatever the screen offers: a fixed offer makes the stack cut long lines short.
-                    .fixedSize(horizontal: false, vertical: true)
-                    // Pinned at a fixed distance from the top: an error line under a field adds height below it, and
-                    // nothing above moves.
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .top)
-                }
-                // Nothing draws above the top safe area: what scrolls up fades out over the last 12 pt under the
-                // status bar and is cut there.
-                .mask {
                     VStack(spacing: 0) {
-                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Th.s12)
-                        Color.black
+                        AccountMark(size: 64).padding(.top, 40)
+                        Text("Sign in to Tapedeck")
+                            .font(DS.font(32, .heavy, relativeTo: .largeTitle)).foregroundStyle(DS.text)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 24)
+                            .accessibilityAddTraits(.isHeader)
+                        Text("Use the address and account of the server you run at home.")
+                            .font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 8).padding(.horizontal, 16)
+                        form.padding(.top, 32)
                     }
-                    .ignoresSafeArea(.container, edges: .bottom)
-                    .ignoresSafeArea(.keyboard, edges: .bottom)
+                    .frame(maxWidth: 420)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollBounceBehavior(.basedOnSize)
-                // With the keyboard up the card is taller than the room above it. From the address down to Sign in
-                // fits, so the button's lower edge goes to the top of the keyboard and the fields sit above it.
                 .onChange(of: focus) { _, field in
                     guard let field else { return }
                     clearStale(field)
                     reveal(proxy)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in reveal(proxy) }
-                }
-            }
-            // The room with the keyboard down: this measure reaches under the keyboard, so it doesn't shrink when the
-            // keyboard comes up.
-            .background {
-                Color.clear.ignoresSafeArea(.keyboard, edges: .bottom)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { roomH = $0 }
             }
         }
+        .preferredColorScheme(.dark)
         .onAppear {
             if address.isEmpty { address = session.lastAddress }
             #if DEBUG
@@ -102,34 +69,17 @@ struct LoginView: View {
             #endif
         }
         .fullScreenCover(isPresented: $scanning) { PairScanner().environment(session) }
+        .sheet(isPresented: $help) { LoginHelp() }
     }
 
-    /// The Mac centres the wordmark and card (`login.rs`: `center(Length::Fill)`). On a phone the empty form sits a
-    /// little above centre: 40% of the room it leaves is above it and 60% below, which puts the card's middle near the
-    /// screen's optical centre. It never comes closer to the top than the signed-in header's wordmark.
-    private var top: CGFloat {
-        guard formH > 0, roomH > formH else { return Th.loginTop390 }
-        return max(Th.loginTop390, ((roomH - formH - Th.s16) * Self.above).rounded())
-    }
-    /// The share of the free room above the empty form.
-    private static let above: CGFloat = 0.4
-
-    /// The form as it first shows: no line under any field and no address warning. Only this height places the form.
-    private var plain: Bool {
-        empty.isEmpty && error == nil && health != .failed && (try? Client(address: address))?.sendsPasswordInClear != true
-    }
-
-    private var card: some View {
+    private var form: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Connect to your server").style(Th.loginTitle).accessibilityAddTraits(.isHeader)
-            Text("Tapedeck plays from the server you run at home.").style(Th.bodySm, Th.text3).padding(.top, Th.s6)
-
             label("Server address")
             box(.address) {
-                HStack(spacing: Th.s8) {
+                HStack(spacing: 8) {
                     TextField("", text: $address)
-                        .font(Th.font(Th.monoInput))
-                        .background(alignment: .leading) { placeholder("http://192.168.1.20:4540", shown: address.isEmpty, Th.monoInput) }
+                        .font(DS.font(16))
+                        .background(alignment: .leading) { placeholder("192.168.1.20:4540", shown: address.isEmpty) }
                         .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.next)
                         .focused($focus, equals: .address)
@@ -137,10 +87,11 @@ struct LoginView: View {
                         .onChange(of: address) { empty.remove(.address); check() }
                         .accessibilityLabel("Server address")
                     switch health {
-                    case .ok(let version):
-                        Chip(icon: .check, label: version, ink: Th.accent, fill: Th.accent.opacity(Th.chipAlpha)).accessibilityIdentifier("login-health")
+                    case .ok:
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(DS.accent)
+                            .accessibilityLabel("Server found").accessibilityIdentifier("login-health")
                     case .checking:
-                        Chip(icon: nil, label: "Checking…", ink: Th.text2, fill: Th.fill2).accessibilityIdentifier("login-health")
+                        ProgressView().controlSize(.small).accessibilityLabel("Checking").accessibilityIdentifier("login-health")
                     case .idle, .failed: EmptyView()
                     }
                 }
@@ -148,18 +99,18 @@ struct LoginView: View {
             if empty.contains(.address) {
                 fieldError("Enter the server address", "login-address-error")
             } else if health == .failed {
-                fieldError("No tapedeck server at this address", "login-address-error")
+                fieldError("No Tapedeck server answers at this address", "login-address-error")
             }
             if (try? Client(address: address))?.sendsPasswordInClear == true {
-                Text("This address isn't encrypted and isn't on your home network. Your password would cross the internet in plain text. Use https or your Tailscale address.")
-                    .style(Th.secondary, Th.warn).padding(.top, Th.s6).accessibilityIdentifier("login-clear-warning")
+                Text("This address isn't encrypted and isn't on your home network, so your password would cross the internet in plain text. Use an https address or your Tailscale address.")
+                    .font(DS.caption).foregroundStyle(Th.warn).padding(.top, 6).accessibilityIdentifier("login-clear-warning")
             }
 
             label("Username")
             box(.username) {
                 TextField("", text: $username)
-                    .font(Th.font(Th.input))
-                    .background(alignment: .leading) { placeholder("owner", shown: username.isEmpty, Th.input) }
+                    .font(DS.font(16))
+                    .background(alignment: .leading) { placeholder("Username", shown: username.isEmpty) }
                     .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.next)
                     .focused($focus, equals: .username)
@@ -172,8 +123,8 @@ struct LoginView: View {
             label("Password")
             box(.password) {
                 SecureField("", text: $password)
-                    .font(Th.font(Th.input))
-                    .background(alignment: .leading) { placeholder("Password", shown: password.isEmpty, Th.input) }
+                    .font(DS.font(16))
+                    .background(alignment: .leading) { placeholder("Password", shown: password.isEmpty) }
                     .textContentType(.password)
                     .submitLabel(.go)
                     .focused($focus, equals: .password)
@@ -188,59 +139,58 @@ struct LoginView: View {
             }
 
             Button(action: submit) {
-                Text(busy ? "Signing in…" : "Sign in").style(Th.button, Th.inverse)
+                Text(busy ? "Signing in…" : "Sign in")
             }
-            .buttonStyle(PrimaryButton())
+            .buttonStyle(MintPill())
             // Always tappable, as on the Mac: with a field empty, the tap says which one instead of signing in.
             .disabled(busy)
             .accessibilityIdentifier("login-submit")
-            .padding(.top, Th.loginButtonGap)
-            .padding(.bottom, Th.s12)
+            .padding(.top, 28)
             .id(Self.signInEdge)
 
             // The Mac's System page: "Pair a phone", "Sign in on the phone app by scanning a code".
-            Button { focus = nil; scanning = true } label: {
-                Text("Scan a code").style(Th.button, Th.text)
+            VStack(spacing: 0) {
+                Button { focus = nil; scanning = true } label: {
+                    Text("Scan a code instead").font(DS.link).foregroundStyle(DS.text)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap).contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale())
+                .disabled(busy)
+                .accessibilityIdentifier("login-scan")
+                Button { focus = nil; help = true } label: {
+                    Text("Need help?").font(DS.font(14, .regular, relativeTo: .subheadline)).foregroundStyle(DS.text2)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap).contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("login-help")
             }
-            .buttonStyle(PillButton())
-            .frame(maxWidth: .infinity)
-            .disabled(busy)
-            .accessibilityIdentifier("login-scan")
-
-            // The command has a line of its own, so it never breaks in the middle and is easy to read out or copy.
-            Text("Forgot the password? On the server, run").style(Th.secondarySm, Th.text3).padding(.top, Th.loginHintGap - Th.s12)
-            Text("tapedeck account password owner").style(Th.num, Th.text2).lineLimit(1).minimumScaleFactor(0.8)
-                .textSelection(.enabled).padding(.top, Th.s8)
+            .padding(.top, 8)
         }
-        .padding(EdgeInsets(top: Th.loginPad, leading: Th.loginPad, bottom: Th.loginPadBottom, trailing: Th.loginPad))
-        // The web player's phone panel (`.p-glass`): `solid-2` at 90% over a blur, a `line-2` border and its two
-        // shadows, so the card stands off the window instead of sinking into it.
-        .glass(RoundedRectangle(cornerRadius: Th.rPanel))
     }
 
-    /// `label`: 12.5 / 500 `text-2`, 14 above and 6 below.
+    /// A field's label: 14 bold white, 20 above and 8 below.
     private func label(_ s: String) -> some View {
-        Text(s).style(Th.label, Th.text2).padding(.top, Th.labelTop).padding(.bottom, Th.labelGap).accessibilityHidden(true)
+        Text(s).font(DS.font(14, .bold, relativeTo: .subheadline)).foregroundStyle(DS.text)
+            .padding(.top, 20).padding(.bottom, 8).accessibilityHidden(true)
     }
 
-    /// A field, as the Mac's `field_style`: `fill-1` and a `line-2` border that turns `text` while the field has the
-    /// keyboard. Without the keyboard, the border is `danger` while the line under it says what is wrong. A tap
-    /// anywhere in it types.
+    /// A field: 52 pt on `#2A2A2A`, radius 8, a white border while it has the keyboard and a red one while the line
+    /// under it says what is wrong. A tap anywhere in it types.
     private func box(_ field: Field, @ViewBuilder _ content: () -> some View) -> some View {
-        let border = focus == field ? Th.text : wrong(field) ? Th.danger : Th.line2
+        let border = focus == field ? DS.text : wrong(field) ? DS.danger : Color.clear
         return content()
-            .foregroundStyle(Th.text)
-            .padding(.horizontal, Th.s12)
-            .frame(minHeight: Th.field390)
-            .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rField))
-            .overlay(RoundedRectangle(cornerRadius: Th.rField).strokeBorder(border, lineWidth: Th.lineW))
+            .foregroundStyle(DS.text)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 52)
+            .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(border, lineWidth: 1.5))
             .contentShape(Rectangle())
             .onTapGesture { focus = field }
     }
 
     /// A field that gets the keyboard drops its own line from the last Sign in tap ("Enter …", or the wrong password
-    /// under the password), since it is being fixed. "No tapedeck server at this address" stays: it is still true
-    /// until the address changes.
+    /// under the password), since it is being fixed. "No Tapedeck server" stays: it is still true until the address
+    /// changes.
     private func clearStale(_ field: Field) {
         empty.remove(field)
         if field == .password { error = nil }
@@ -255,15 +205,14 @@ struct LoginView: View {
         }
     }
 
-    /// The line under a field that says what is wrong: `secondary` in `danger`, 10 pt under the field.
+    /// The line under a field that says what is wrong: 13 pt red, 6 under the field.
     private func fieldError(_ s: String, _ id: String) -> some View {
-        Text(s).style(Th.secondary, Th.danger).padding(.top, Self.errorTop).accessibilityIdentifier(id)
+        Text(s).font(DS.caption).foregroundStyle(DS.danger).padding(.top, 6).accessibilityIdentifier(id)
     }
 
-    /// A field's placeholder, the Mac's words in `text-3`, so it doesn't read as something typed. All three share
-    /// this colour and the Regular cut; the address's is the mono Regular because its typed text is mono.
-    private func placeholder(_ s: String, shown: Bool, _ t: Th.TypeStyle) -> some View {
-        Text(s).style(t, Th.text3).lineLimit(1)
+    /// A field's placeholder in grey, so it doesn't read as something typed.
+    private func placeholder(_ s: String, shown: Bool) -> some View {
+        Text(s).font(DS.font(16)).foregroundStyle(DS.text3).lineLimit(1)
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -338,18 +287,48 @@ struct Chip: View {
     }
 }
 
-/// The white full-width button (Sign in): `text` fill with an `inverse` label, radius 10, moves toward `base` while
-/// pressed. Disabled, it is the same button at 40%: the label stays dark on the fill and is not dimmed a second time.
-struct PrimaryButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .environment(\.isEnabled, true)
-            .frame(maxWidth: .infinity, minHeight: Th.field390)
-            .background(Th.text, in: RoundedRectangle(cornerRadius: Th.rField))
-            .overlay(Th.base.opacity(configuration.isPressed ? Th.pressedMix : 0), in: RoundedRectangle(cornerRadius: Th.rField))
-            .compositingGroup()
-            .opacity(enabled ? 1 : Th.disabled)
+/// Setup help behind "Need help?": where the address comes from, and how to get a password back. The one place a
+/// server command appears, as a block that can be selected and copied.
+private struct LoginHelp: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    item("Where do I find the address?",
+                         "It is the address of the computer that runs Tapedeck, followed by the port, for example 192.168.1.20:4540. The Mac app shows it under System. Your phone must be on the same Wi-Fi, or connected through Tailscale.")
+                    item("Rather not type it?",
+                         "On the Mac, open System and choose Pair a phone. Then tap Scan a code here and point the camera at it.")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Forgot the password?").font(DS.font(17, .bold)).foregroundStyle(DS.text)
+                        Text("On the server, set a new one with this command.").font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                        Text("tapedeck account password owner")
+                            .font(.system(size: 14, design: .monospaced)).foregroundStyle(DS.text)
+                            .textSelection(.enabled)
+                            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(DS.inset)
+            }
+            .background(DS.elevated)
+            .navigationTitle("Need help?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() }.foregroundStyle(DS.text) }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationBackground(DS.elevated)
+        .preferredColorScheme(.dark)
+    }
+
+    private func item(_ title: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(DS.font(17, .bold)).foregroundStyle(DS.text)
+            Text(body).font(DS.rowSubtitle).foregroundStyle(DS.text2).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

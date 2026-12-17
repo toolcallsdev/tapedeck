@@ -1,12 +1,12 @@
 import SwiftUI
 
-// The settings parts of the Mac app (`player/ui/src/view/settings.rs` and the controls in `widgets.rs`): sections,
-// boxes of rows, the small pill button, the switch and the segmented control. The System page and the agent
-// permissions use them; a Privacy page can too.
+// Settings parts in Apple's inset-grouped style (the Settings app, Apple Music's settings): a small grey header, a
+// rounded group of rows, a grey footer that explains the setting in one plain sentence. Rows are 17 pt SF Pro with an
+// SF Symbol in a tinted rounded square; switches are the system's, tinted mint; destructive actions are red text rows
+// that ask first. Used by Privacy, System and the agent permissions.
 
 extension View {
-    /// Makes the tap target larger than the drawn control by `x` and `y` on each side, without moving anything:
-    /// the Mac draws these controls 22 to 32 pt high, and a finger needs 44.
+    /// Makes the tap target larger than the drawn control by `x` and `y` on each side, without moving anything.
     func tapReach(x: CGFloat = 0, y: CGFloat = 0) -> some View {
         padding(.horizontal, x).padding(.vertical, y)
             .contentShape(Rectangle())
@@ -14,7 +14,7 @@ extension View {
     }
 }
 
-/// `.sect`: section title (17 / 600), an optional line under it, then the body 12 pt below.
+/// A group: a grey header (optional), the box of rows, and a grey footer under it.
 struct SettingsSection<Content: View>: View {
     let title: String
     var line: String? = nil
@@ -22,187 +22,169 @@ struct SettingsSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(title).style(Th.section).accessibilityAddTraits(.isHeader)
-            if let line {
-                Text(line).style(Th.secondary, Th.text3).padding(.top, Th.sectLineGap)
+            if !title.isEmpty {
+                Text(title).font(DS.font(13, .semibold, relativeTo: .footnote)).foregroundStyle(DS.text2)
+                    .padding(.horizontal, DS.inset).padding(.bottom, 8)
+                    .accessibilityAddTraits(.isHeader)
             }
-            content().padding(.top, Th.s12)
+            content()
+            if let line {
+                Text(line).font(DS.caption).foregroundStyle(DS.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DS.inset).padding(.top, 8)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, Th.sectionGap)
+        .padding(.bottom, 28)
     }
 }
 
-/// `.box`: `fill-1` with a `line` border. Put a `SettingsRule` between its rows.
+/// The rounded group of rows (`insetGrouped`). Put a `SettingsRule` between its rows.
 struct SettingsBox<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content() }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rBox))
-            .overlay(RoundedRectangle(cornerRadius: Th.rBox).strokeBorder(Th.line, lineWidth: Th.lineW))
+            .background(DS.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
-/// The 1 pt rule between the rows of a box.
+/// The hairline between the rows of a group, starting under the row's words (after the symbol).
 struct SettingsRule: View {
+    var inset: CGFloat = DS.inset + SettingsMetrics.tile + 12
+
     var body: some View {
-        Th.line.frame(height: Th.lineW).frame(maxWidth: .infinity)
+        DS.divider.frame(height: 0.5).padding(.leading, inset)
     }
 }
 
-/// `.set`: 56 pt minimum, the icon (18, in a 20 pt column), the title and an optional line, the control on the
-/// right. On a phone the control goes under the words when the title and the control don't fit side by side.
+enum SettingsMetrics {
+    static let tile: CGFloat = 29
+    static let row: CGFloat = 48
+}
+
+/// An SF Symbol in a rounded square, as Apple's Settings draws its rows. `tone` is mint, or red for a destructive row.
+struct SettingsTile: View {
+    let symbol: String
+    var tint: Color = DS.accent
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: SettingsMetrics.tile, height: SettingsMetrics.tile)
+            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// One row: the symbol tile, a 17 pt title with an optional 13 pt grey line, the control on the right.
 struct SettingsRow<Control: View>: View {
-    let glyph: Character
+    let symbol: String
     let title: String
     var line: String? = nil
     @ViewBuilder let control: () -> Control
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: Th.s14) {
-                icon
-                words(beside: true)
-                control().fixedSize()
-            }
-            VStack(alignment: .leading, spacing: Th.s6) {
-                HStack(alignment: .center, spacing: Th.s14) {
-                    icon
-                    words(beside: false)
-                }
-                control().padding(.leading, Th.settingsIconW + Th.s14)
-            }
-        }
-        .padding(.vertical, Th.settingsPadY)
-        .padding(.horizontal, Th.settingsPadX)
-        .frame(maxWidth: .infinity, minHeight: Th.settingsRow, alignment: .leading)
-    }
-
-    private var icon: some View {
-        LibraryGlyph(code: glyph, size: Th.icon, color: Th.text2).frame(width: Th.settingsIconW)
-    }
-
-    /// The title and its line. Beside a control the title stays on one line and decides whether the row fits; the
-    /// line wraps in the room that is left (its own width doesn't count).
-    @ViewBuilder private func words(beside: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if beside {
-                Text(title).style(Th.title).lineLimit(1).fixedSize()
+        HStack(spacing: 12) {
+            SettingsTile(symbol: symbol)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(DS.font(17, .regular, relativeTo: .body)).foregroundStyle(DS.text).lineLimit(2)
                 if let line {
-                    Text(line).style(Th.secondary, Th.text3).lineLimit(4)
-                        .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                Text(title).style(Th.title)
-                if let line {
-                    Text(line).style(Th.secondary, Th.text3).lineLimit(4)
+                    Text(line).font(DS.caption).foregroundStyle(DS.text2).lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            control().layoutPriority(0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 9)
+        .padding(.horizontal, DS.inset)
+        .frame(maxWidth: .infinity, minHeight: SettingsMetrics.row, alignment: .leading)
     }
 }
 
 extension SettingsRow where Control == EmptyView {
     /// A row with nothing on the right.
-    init(glyph: Character, title: String, line: String? = nil) {
-        self.init(glyph: glyph, title: title, line: line) { EmptyView() }
+    init(symbol: String, title: String, line: String? = nil) {
+        self.init(symbol: symbol, title: title, line: line) { EmptyView() }
     }
 }
 
-/// A value on the right of a settings row (13.5, `text-2`).
+/// A value on the right of a row (17 pt grey), cut in the middle when it is long.
 struct SettingsValue: View {
     let text: String
 
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        Text(text).style(Th.bodySm, Th.text2).lineLimit(1)
+        Text(text).font(DS.font(17, .regular, relativeTo: .body)).foregroundStyle(DS.text2)
+            .lineLimit(1).truncationMode(.middle)
     }
 }
 
-/// The small pill button (`.btn.sm`): 28 pt high on `fill-2`, or no fill with a `line-2` border (ghost). `fill-3`
-/// while pressed, 40% when it can't be pressed. The tap target is 44 pt high; the layout keeps the 28.
-struct SmallPill: ButtonStyle {
-    enum Kind { case secondary, ghost }
-    var kind = Kind.secondary
+/// A status on the right of a row: a mint check or a red mark and the word, in grey.
+struct SettingsStatus: View {
+    enum Tone { case good, bad, quiet }
+    let text: String
+    var tone = Tone.quiet
+
+    var body: some View {
+        HStack(spacing: 6) {
+            switch tone {
+            case .good: Image(systemName: "checkmark.circle.fill").foregroundStyle(DS.accent)
+            case .bad: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(DS.danger)
+            case .quiet: EmptyView()
+            }
+            Text(text).font(DS.font(17, .regular, relativeTo: .body)).foregroundStyle(DS.text2).lineLimit(1)
+        }
+        .font(.system(size: 15))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A row that is a button: mint text for an action, red for a destructive one (which the caller confirms first).
+struct SettingsAction: View {
+    enum Kind { case plain, accent, destructive }
+    var symbol: String? = nil
+    let title: String
+    var kind = Kind.accent
+    var busy = false
+    let action: () -> Void
     @Environment(\.isEnabled) private var enabled
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, Th.pillPadSm)
-            .frame(minHeight: Th.buttonSmH)
-            .background(fill(configuration.isPressed), in: Capsule())
-            .overlay(Capsule().strokeBorder(kind == .ghost ? Th.line2 : Color.clear, lineWidth: Th.lineW))
-            .opacity(enabled ? 1 : Th.disabled)
-            .tapReach(y: (Th.minTap - Th.buttonSmH) / 2)
+    var body: some View {
+        let ink: Color = kind == .destructive ? DS.danger : kind == .accent ? DS.accent : DS.text
+        Button {
+            Haptic.light()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                if let symbol { SettingsTile(symbol: symbol, tint: kind == .destructive ? DS.danger : DS.accent) }
+                Text(title).font(DS.font(17, .regular, relativeTo: .body)).foregroundStyle(ink)
+                Spacer(minLength: 0)
+                if busy { ProgressView().controlSize(.small) }
+            }
+            .padding(.vertical, 9)
+            .padding(.horizontal, DS.inset)
+            .frame(maxWidth: .infinity, minHeight: SettingsMetrics.row, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SettingsRowPress())
+        .opacity(enabled ? 1 : 0.4)
     }
+}
 
-    private func fill(_ pressed: Bool) -> Color {
-        if pressed { return Th.fill3 }
-        return kind == .secondary ? Th.fill2 : Color.clear
+/// A row while pressed: a soft lighter fill, like a list row's highlight.
+struct SettingsRowPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(configuration.isPressed ? Color.white.opacity(0.08) : .clear)
     }
 }
 
 /// A button that draws its label and nothing else.
 struct BareButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
-}
-
-/// 36 × 22 switch (`.tog`): accent track and white knob when on, `fill-3` when off, 40% when it is read-only.
-/// The tap target is 44 pt; the layout keeps the 36 × 22.
-struct Tog: ToggleStyle {
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            Capsule().fill(configuration.isOn ? Th.accent : Th.fill3)
-                .frame(width: Th.toggleW, height: Th.toggleH)
-                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle().fill(configuration.isOn ? Th.knobOn : Th.text)
-                        .frame(width: Th.toggleKnob, height: Th.toggleKnob)
-                        .padding((Th.toggleH - Th.toggleKnob) / 2)
-                }
-                .opacity(enabled ? 1 : Th.disabled)
-                .tapReach(x: (Th.minTap - Th.toggleW) / 2, y: (Th.minTap - Th.toggleH) / 2)
-        }
-        .buttonStyle(BareButton())
-        .animation(.easeOut(duration: Th.motionHover), value: configuration.isOn)
-        .accessibilityRepresentation {
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-        }
-    }
-}
-
-/// Segmented control (`.seg`): a `fill-1` box with the chosen option on `fill-3`. Each option's tap target is 44 pt
-/// high; the layout keeps the box's own height.
-struct Seg: View {
-    let labels: [String]
-    let chosen: Int
-    let pick: (Int) -> Void
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(labels.enumerated()), id: \.offset) { i, label in
-                Button {
-                    pick(i)
-                } label: {
-                    Text(label).style(Th.buttonSm, i == chosen ? Th.text : Th.text2).lineLimit(1)
-                        .padding(.vertical, Th.segmentPadY)
-                        .padding(.horizontal, Th.s12)
-                        .background(i == chosen ? Th.fill3 : Color.clear, in: RoundedRectangle(cornerRadius: Th.rSegment))
-                        .tapReach(y: (Th.minTap - Th.buttonSmH) / 2)
-                }
-                .buttonStyle(BareButton())
-                .accessibilityAddTraits(i == chosen ? .isSelected : [])
-            }
-        }
-        .padding(Th.s2)
-        .background(Th.fill1, in: RoundedRectangle(cornerRadius: Th.rIconButton))
-        .overlay(RoundedRectangle(cornerRadius: Th.rIconButton).strokeBorder(Th.line, lineWidth: Th.lineW))
-    }
 }

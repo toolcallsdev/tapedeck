@@ -15,16 +15,17 @@ struct DoneStep: View {
                     .lineLimit(3)
                     .minimumScaleFactor(0.7)
                     .padding(.horizontal, Th.pageInset390)
-                Text("Your first Discover shelf is ready. It changes as you play.")
-                    .style(Th.body, Th.text2)
+                Text("Your first Home shelf is ready. It changes as you play.")
+                    .font(DS.rowSubtitle).foregroundStyle(DS.text2)
                     .multilineTextAlignment(.center)
                     .padding(.top, Th.captionGap)
                     .padding(.horizontal, Th.pageInset390)
                 middle.padding(.top, Th.s28)
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, Th.doneTop)
-            .padding(.bottom, Th.s24)
+            .padding(.vertical, Th.s24)
+            // As tall as the room under the top: the title, the line and the shelf sit in the middle of it.
+            .containerRelativeFrame(.vertical, alignment: .center)
         }
         .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -42,7 +43,7 @@ struct DoneStep: View {
     @ViewBuilder private var middle: some View {
         VStack(alignment: .leading, spacing: Th.s12) {
             if model.seedFailed {
-                Text("Your picks didn't save. Discover starts from YouTube Music's home until you play a few songs.")
+                Text("Your picks didn't save. Home starts from YouTube Music's recommendations until you play a few songs.")
                     .style(Th.secondary, Th.warn)
                     .padding(.horizontal, Th.pageInset390)
             }
@@ -52,7 +53,7 @@ struct DoneStep: View {
                     ForEach(Array(first.items.enumerated()), id: \.offset) { _, t in CoverTile(track: t) }
                 }
             } else if model.feedFailed || model.feed != nil {
-                Text("Discover fills in as soon as Tapedeck reaches YouTube Music.")
+                Text("Home fills in as soon as Tapedeck reaches YouTube Music.")
                     .style(Th.secondary, Th.text2)
                     .padding(.horizontal, Th.pageInset390)
             } else {
@@ -74,8 +75,8 @@ struct DoneStep: View {
 
     /// The shelf's title with its line beside it, or under it when the two don't fit.
     private func shelfHead(_ title: String, _ sub: String) -> some View {
-        let name = Text(title).style(Th.section).lineLimit(1)
-        let line = Text(sub).style(Th.secondary, Th.text2).lineLimit(1)
+        let name = Text(title).font(DS.sectionTitle).foregroundStyle(DS.text).lineLimit(1)
+        let line = Text(sub).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: Th.shelfTitleGap) {
                 name.fixedSize()

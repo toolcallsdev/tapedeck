@@ -50,6 +50,10 @@ final class Player {
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
     @ObservationIgnored private var resumeAfterInterruption = false
+    /// The audio session must be (re)activated before the next play: at launch, after `stop()` and after an
+    /// interruption or a media-services reset (Selfstream's `needsSessionActivation`). Activating talks to the audio
+    /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
+    @ObservationIgnored private var needsSessionActivation = true
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     /// The lock screen's cover, and the song it belongs to.
     @ObservationIgnored var artwork: (id: String, art: MPMediaItemArtwork)?
@@ -65,6 +69,9 @@ final class Player {
             let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
             let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init) ?? []
             MainActor.assumeIsolated { self?.interrupted(type, options) }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.needsSessionActivation = true }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init)
@@ -89,9 +96,8 @@ final class Player {
         let start = tracks[..<index].filter(QueueController.playable).count
         queue.replace(with: tracks.filter(QueueController.playable), startAt: start, client: client)
         skipsInARow = 0   // a song you picked gets its own three tries
-        activateAudioSession()
         loadCurrent()
-        resume()
+        resume()   // activates the audio session if it needs it
     }
 
     /// "Play next" or "Add to queue" from a song's menu. With nothing playing, the song just plays.
@@ -119,9 +125,17 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// Activates the audio session once; again only after `stop()`, an interruption or a media-services reset.
     private func activateAudioSession() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        guard needsSessionActivation else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        do {
+            try session.setActive(true)
+            needsSessionActivation = false
+        } catch {
+            // Another app holds the audio: try again on the next play.
+        }
     }
 
     /// Loads the queue's current song into the engine. It keeps playing if the player was playing.
@@ -321,6 +335,7 @@ final class Player {
         artwork = nil
         clearNowPlaying()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        needsSessionActivation = true
     }
 
     // MARK: Interruptions
@@ -328,6 +343,7 @@ final class Player {
     /// A call or Siri pauses; when it ends and iOS says to, the song carries on.
     private func interrupted(_ type: AVAudioSession.InterruptionType?, _ options: AVAudioSession.InterruptionOptions) {
         guard current != nil else { return }
+        if type == .began { needsSessionActivation = true }
         if type == .began, isPlaying { pause(); resumeAfterInterruption = true }
         if type == .ended, resumeAfterInterruption, options.contains(.shouldResume) { resume() }
         if type == .ended { resumeAfterInterruption = false }

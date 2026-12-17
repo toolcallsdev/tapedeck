@@ -4,7 +4,8 @@ import TapeDeckKit
 import UIKit
 
 /// What the Now Playing page keeps while it is closed, as the Mac app keeps it in `App` (`player/ui/src/app.rs`):
-/// the chosen panel, the playing song's lyrics, the window tint from its cover, hearts tapped here, and the sleep timer.
+/// the chosen panel, the playing song's lyrics, the background colours from its cover, hearts tapped here, and the sleep
+/// timer.
 @MainActor @Observable
 final class NowPlayingModel {
     static let shared = NowPlayingModel()
@@ -12,10 +13,10 @@ final class NowPlayingModel {
     /// What fills the middle of the page: the big cover, or the lyrics or the queue under a small cover.
     enum Tab { case cover, lyrics, upNext }
 
-    /// What the page draws.
+    /// What the page draws. The position is left out on purpose: it moves twice a second, so only the small views that
+    /// show it (the scrubber, the times, the lyrics) read it, through `clock`, and the page itself never redraws for it.
     struct Now {
         var track: Track?
-        var time = 0.0
         var duration = 0.0
         var isPlaying = false
         /// The songs after `track`, in play order.
@@ -25,13 +26,13 @@ final class NowPlayingModel {
     var tab = Tab.cover
     /// The song the lyrics belong to, and what is known about them.
     private(set) var lyrics: (id: String, load: LyricsLoad)?
-    /// The two colours of the window gradient (`Th.window`).
-    private(set) var tint = (a: Th.fallbackA, b: Th.fallbackB)
+    /// The background mesh: 3 x 3 colours sampled from the cover where they sit on it, darkened and desaturated.
+    private(set) var palette = NowPlayingModel.fallbackPalette
     private(set) var sleep: SleepTimer?
     /// Hearts changed here, by video id; they win over the song's own `liked` (the Mac app's `liked` map).
     private var likes: [String: Bool] = [:]
 
-    /// The cover the tint belongs to, so a late answer for an old song is dropped.
+    /// The cover the palette belongs to, so a late answer for an old song is dropped.
     @ObservationIgnored private var tintCover: String?
     /// The song the page shows.
     @ObservationIgnored private var songID: String?
@@ -55,6 +56,7 @@ final class NowPlayingModel {
     init() {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TapedeckUpNext") { tab = .upNext }
+        if ProcessInfo.processInfo.arguments.contains("-TapedeckLyrics") { tab = .lyrics }
         #endif
     }
 
@@ -64,12 +66,31 @@ final class NowPlayingModel {
         #if DEBUG
         if player.current == nil, let songs = session.demoFeed?.shelves.first?.items.filter({ ShelfQueue.playable($0) }),
            let first = songs.first {
-            return Now(track: first, time: 2, duration: Double(first.duration ?? 0), isPlaying: true,
+            return Now(track: first, duration: Double(first.duration ?? 0), isPlaying: true,
                        upcoming: Array(songs.dropFirst()))
         }
         #endif
-        return Now(track: player.current, time: player.time, duration: player.duration, isPlaying: player.isPlaying,
+        return Now(track: player.current, duration: player.duration, isPlaying: player.isPlaying,
                    upcoming: player.upcoming)
+    }
+
+    /// The song, its length and whether it plays, without the queue: what the transport and the cover read.
+    func song(session: Session, player: Player) -> (track: Track?, duration: Double, isPlaying: Bool) {
+        #if DEBUG
+        if player.current == nil, session.demoFeed != nil {
+            let now = now(session: session, player: player)
+            return (now.track, now.duration, now.isPlaying)
+        }
+        #endif
+        return (player.current, player.duration, player.isPlaying)
+    }
+
+    /// Seconds into the song. Only leaf views call this (the scrubber, the times, the lyrics): it moves twice a second.
+    func clock(session: Session, player: Player) -> Double {
+        #if DEBUG
+        if player.current == nil, session.demoFeed != nil { return 2 }
+        #endif
+        return player.time
     }
 
     /// The page appeared, or its song changed: tint the window from the cover and ask for the lyrics.
@@ -87,45 +108,57 @@ final class NowPlayingModel {
         songID = track?.videoId
         retint(track?.cover)
         loadLyrics()
+        prefetchNext(player)
     }
 
-    // MARK: Tint
+    /// The next song's cover, at the size the mini player and the big cover share, so a skip shows it at once.
+    private func prefetchNext(_ player: Player) {
+        guard let cover = player.upcoming.first?.cover, let url = coverURL(cover) else { return }
+        CoverLoader.shared.prefetch([url])
+    }
 
-    /// Fetches the 64 px cover and works out its tint off the main thread (the Mac app's `retint`). The old tint
-    /// stays until the new one is known.
+    // MARK: Background colours
+
+    /// The size every view of the current song asks for (mini player, big cover, header, lock screen, these colours),
+    /// so the cover is fetched once and is already in memory when the page opens.
+    static let coverPx = 600
+
+    /// A dark, cool grey mesh for a song without a cover.
+    static let fallbackPalette: [Color] = [0.20, 0.17, 0.15, 0.17, 0.14, 0.12, 0.12, 0.10, 0.09].map {
+        Color(.sRGB, red: $0, green: $0 * 1.04, blue: $0 * 1.08)
+    }
+
+    /// Loads the cover through `CoverLoader` (usually already in memory) and works out the mesh colours off the main
+    /// thread. The old colours stay until the new ones are known.
     private func retint(_ cover: String?) {
         guard cover != tintCover else { return }
         tintCover = cover
-        guard let cover, let url = coverURL(cover, px: 64) else { setTint(nil); return }
+        guard let cover, let url = coverURL(cover) else { setPalette(nil); return }
         Task {
-            let found = await Self.tint(of: url)
+            let image = await CoverLoader.shared.load(url)
             guard tintCover == cover else { return }
-            setTint(found)
+            guard let cg = image?.cgImage else { setPalette(nil); return }
+            let found = await Task.detached(priority: .userInitiated) { Self.palette(of: cg) }.value
+            guard tintCover == cover else { return }
+            setPalette(found)
         }
     }
 
-    /// nil: the fallback tint (no cover, a greyscale one, or one that would not load).
-    private func setTint(_ found: (a: Tint.RGB, b: Tint.RGB)?) {
-        let to = found.map { (a: Self.color($0.a), b: Self.color($0.b)) } ?? (a: Th.fallbackA, b: Th.fallbackB)
-        withAnimation(.easeOut(duration: Th.motionTint)) { tint = to }
-    }
-
-    private static func color(_ c: Tint.RGB) -> Color {
-        Color(.sRGB, red: Double(c.r), green: Double(c.g), blue: Double(c.b))
+    private func setPalette(_ found: [Color]?) {
+        withAnimation(.easeInOut(duration: 0.8)) { palette = found ?? Self.fallbackPalette }
     }
 
     /// Covers come through the server; demo mode has none and loads them from their source.
-    private func coverURL(_ cover: String, px: Int) -> URL? {
+    func coverURL(_ cover: String) -> URL? {
         guard let session else { return nil }
-        return session.demoFeed != nil ? URL(string: cover) : session.client?.coverURL(cover, px: px)
+        return session.demoFeed != nil ? URL(string: cover) : session.client?.coverURL(cover, px: Self.coverPx)
     }
 
-    /// Downloads a cover, scales it to 16 x 16 and extracts its tint (`tint.rs` `from_rgba`).
-    nonisolated private static func tint(of url: URL) async -> (a: Tint.RGB, b: Tint.RGB)? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
-              ((response as? HTTPURLResponse)?.statusCode ?? 200) < 400,
-              let image = UIImage(data: data)?.cgImage else { return nil }
-        let side = 16
+    /// The cover scaled to 12 x 12, averaged in 4 x 4 blocks into a 3 x 3 grid that keeps each colour where it sits
+    /// on the cover, then desaturated by a fifth and darkened to Apple Music's 20-45 % brightness, the bottom row
+    /// darker still so the controls read.
+    nonisolated private static func palette(of image: CGImage) -> [Color]? {
+        let side = 12
         var bytes = [UInt8](repeating: 0, count: side * side * 4)
         let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
             guard let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
@@ -136,8 +169,25 @@ final class NowPlayingModel {
             return true
         }
         guard drawn else { return nil }
-        let pixels = stride(from: 0, to: bytes.count, by: 4).map { Tint.Pixel(bytes[$0], bytes[$0 + 1], bytes[$0 + 2]) }
-        return Tint.extract(pixels)
+        var colors: [Color] = []
+        for gy in 0..<3 {
+            for gx in 0..<3 {
+                var r = 0.0, g = 0.0, b = 0.0
+                for y in gy * 4..<gy * 4 + 4 {
+                    for x in gx * 4..<gx * 4 + 4 {
+                        let i = (y * side + x) * 4
+                        r += Double(bytes[i]); g += Double(bytes[i + 1]); b += Double(bytes[i + 2])
+                    }
+                }
+                let ui = UIColor(red: r / 4080, green: g / 4080, blue: b / 4080, alpha: 1)
+                var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0, a: CGFloat = 0
+                ui.getHue(&h, saturation: &s, brightness: &v, alpha: &a)
+                let floor = gy == 2 ? 0.14 : 0.2
+                let span = gy == 2 ? 0.2 : 0.26
+                colors.append(Color(hue: h, saturation: s * 0.8, brightness: floor + span * v))
+            }
+        }
+        return colors
     }
 
     // MARK: Lyrics
@@ -169,21 +219,12 @@ final class NowPlayingModel {
 
     private func fetchLyrics(_ id: String) async throws -> Lyrics? {
         #if DEBUG
-        if session?.demoFeed != nil { return try Self.demoLyrics() }
+        if session?.demoFeed != nil { return Lyrics.demo }
         #endif
         guard let client = session?.client else { return nil }
         return try await client.lyrics(id)
     }
 
-    #if DEBUG
-    /// Demo mode has no server: the Mac app's recorded lyrics, read in place like `Session.demoFeed`.
-    private static func demoLyrics() throws -> Lyrics {
-        var repo = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { repo.deleteLastPathComponent() }
-        let data = try Data(contentsOf: repo.appendingPathComponent("player/core/tests/fixtures/lyrics_public.json"))
-        return try Client.decoder.decode(Lyrics.self, from: data)
-    }
-    #endif
 
     /// An answer for a song whose lyrics are no longer shown is dropped; one that found less than what is shown
     /// changes nothing. A weak answer is asked for once more after a wait.

@@ -156,7 +156,7 @@ struct ProfilePage: View {
     /// "606 minutes this week · 10 day streak": plain words under the name.
     static func numbersLine(_ s: ProfileStats) -> String {
         var line = "\(s.minutesWeek.formatted()) \(s.minutesWeek == 1 ? "minute" : "minutes") this week"
-        if s.streakDays > 0 { line += " · \(s.streakDays) day streak" }
+        if s.streakDays > 0 { line += " · \(s.streakDays)\u{00A0}day\u{00A0}streak" }
         return line
     }
 

@@ -40,7 +40,7 @@ struct TasteStep: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            OnboardFooter(label: "Continue", step: .taste) {
+            OnboardFooter(label: "Done", step: .taste) {
                 typing = false
                 Task { await model.advance(skip: false) }
             }

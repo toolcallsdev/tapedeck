@@ -82,7 +82,7 @@ struct SystemPage: View {
 
     private func server(_ s: Status) -> some View {
         SettingsBox {
-            SettingsRow(symbol: "link", title: "Address") { SettingsValue(address) }
+            SettingsRow(symbol: "link", title: "Address", line: address)
             SettingsRule()
             SettingsRow(symbol: "opticaldisc.fill", title: "Version") { SettingsValue(s.version) }
         }

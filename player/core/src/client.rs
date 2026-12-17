@@ -181,14 +181,30 @@ impl Client {
     }
 
     pub async fn search(&self, q: &str, limit: u32) -> Result<SearchAll, Error> {
-        let limit = limit.to_string();
-        self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit)]).await
+        self.search_with_source(q, limit, "youtube").await
     }
 
-    /// One kind only (`songs`, `albums` or `artists`): the server answers a plain list.
-    pub async fn search_kind(&self, q: &str, kind: &str, limit: u32) -> Result<Vec<Track>, Error> {
+    pub async fn search_with_source(&self, q: &str, limit: u32, source: &str) -> Result<SearchAll, Error> {
         let limit = limit.to_string();
-        self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit)]).await
+        if source == "youtube" {
+            self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit)]).await
+        } else {
+            self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit), ("source", source)]).await
+        }
+    }
+
+    /// One kind only (`songs`, `albums`, `artists` or `playlists`): the server answers a plain list.
+    pub async fn search_kind(&self, q: &str, kind: &str, limit: u32) -> Result<Vec<Track>, Error> {
+        self.search_kind_with_source(q, kind, limit, "youtube").await
+    }
+
+    pub async fn search_kind_with_source(&self, q: &str, kind: &str, limit: u32, source: &str) -> Result<Vec<Track>, Error> {
+        let limit = limit.to_string();
+        if source == "youtube" {
+            self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit)]).await
+        } else {
+            self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit), ("source", source)]).await
+        }
     }
 
     pub async fn album(&self, id: &str) -> Result<Album, Error> {

@@ -253,7 +253,8 @@ pub enum Message {
     FeedLoaded(u64, u64, Result<Feed, String>),
     RefreshFeed,
     SearchInput(String),
-    SearchFire(u64, String, Option<&'static str>),
+    SearchSource(palette::SearchSource),
+    SearchFire(u64, String, Option<&'static str>, &'static str),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(u64, Result<Album, String>),
     ArtistLoaded(u64, Result<Artist, String>),
@@ -602,6 +603,7 @@ fn needs_server(m: &Message) -> bool {
             | Message::DownloadMany(..)
             | Message::Radio(_)
             | Message::SearchInput(_)
+            | Message::SearchSource(_)
             | Message::ImportLink(..)
             | Message::ImportPrompt
             | Message::NewPlaylist(_)
@@ -800,6 +802,7 @@ pub struct App {
     pub(crate) discover_view: (f32, f32),
     pub(crate) list_view: (f32, f32),
     pub(crate) search_q: String,
+    pub(crate) search_source: palette::SearchSource,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
     pub(crate) album: Load<Album>,
@@ -1154,6 +1157,7 @@ impl App {
             discover_view: (0.0, 900.0),
             list_view: (0.0, 900.0),
             search_q: String::new(),
+            search_source: palette::SearchSource::YouTube,
             search: Load::Idle,
             search_seq: 0,
             album: Load::Idle,
@@ -2255,8 +2259,9 @@ impl App {
             self.search = Load::Loading;
         }
         let kind = self.palette.filter.kind();
+        let source = self.search_source.api_value();
         // Debounce: wait 150 ms before issuing the HTTP request; SearchFire drops stale keystrokes.
-        Task::perform(sleep(Duration::from_millis(150)), move |_| Message::SearchFire(seq, q.clone(), kind))
+        Task::perform(sleep(Duration::from_millis(150)), move |_| Message::SearchFire(seq, q.clone(), kind, source))
     }
 
     /// Run a pane action on an item; returns the follow-up task.
@@ -2615,7 +2620,15 @@ impl App {
                 self.search_q = q;
                 self.search()
             }
-            Message::SearchFire(seq, q, kind) => {
+            Message::SearchSource(src) => {
+                if self.search_source == src {
+                    return Task::none();
+                }
+                self.search_source = src;
+                self.search = Load::Idle;
+                self.search()
+            }
+            Message::SearchFire(seq, q, kind, source) => {
                 if seq != self.search_seq {
                     return Task::none();
                 }
@@ -2623,10 +2636,11 @@ impl App {
                 Task::perform(
                     async move {
                         match kind {
-                            None => c.search(&q, 12).await.map_err(err),
-                            Some(k) => c.search_kind(&q, k, 20).await.map_err(err).map(|v| match k {
+                            None => c.search_with_source(&q, 12, source).await.map_err(err),
+                            Some(k) => c.search_kind_with_source(&q, k, 20, source).await.map_err(err).map(|v| match k {
                                 "songs" => SearchAll { songs: v, ..Default::default() },
                                 "albums" => SearchAll { albums: v, ..Default::default() },
+                                "playlists" => SearchAll { playlists: v, ..Default::default() },
                                 _ => SearchAll { artists: v, ..Default::default() },
                             }),
                         }
@@ -2640,7 +2654,7 @@ impl App {
                 }
                 match r {
                     Ok(s) => {
-                        let all: Vec<Track> = s.songs.iter().chain(&s.albums).chain(&s.artists).take(24).cloned().collect();
+                        let all: Vec<Track> = s.songs.iter().chain(&s.albums).chain(&s.artists).chain(&s.playlists).take(24).cloned().collect();
                         self.search = Load::Ready(s);
                         // Start on the first song (↵ plays it), as in the design; otherwise the first row.
                         let items = palette::items(self);
@@ -4380,11 +4394,19 @@ impl App {
         self.history_rows = rows;
     }
 
-    /// Covers the Search page shows: song rows, then the top result and the album and artist shelves.
+    /// Covers the Search page shows: song rows, then the top result and the album, artist and playlist shelves.
     fn want_search_covers(&mut self) -> Task<Message> {
         let Some(s) = self.search.ready() else { return Task::none() };
         let songs: Vec<Track> = s.songs.clone();
-        let shelf: Vec<Track> = s.artists.iter().take(1).chain(s.albums.iter().take(8)).chain(s.artists.iter().take(8)).cloned().collect();
+        let shelf: Vec<Track> = s
+            .artists
+            .iter()
+            .take(1)
+            .chain(s.albums.iter().take(8))
+            .chain(s.artists.iter().take(8))
+            .chain(s.playlists.iter().take(8))
+            .cloned()
+            .collect();
         Task::batch([self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelf.iter(), PX_SHELF, true)])
     }
 
@@ -4395,6 +4417,7 @@ impl App {
         match key {
             "search-albums" => s.map_or(&[], |s| s.albums.as_slice()),
             "search-artists" => s.map_or(&[], |s| s.artists.as_slice()),
+            "search-playlists" => s.map_or(&[], |s| s.playlists.as_slice()),
             "artist-albums" => a.map_or(&[], |a| a.albums.as_slice()),
             "artist-singles" => a.map_or(&[], |a| a.singles.as_slice()),
             "artist-related" => a.map_or(&[], |a| a.related.as_slice()),
@@ -6002,7 +6025,12 @@ mod tests {
     fn search_result() -> SearchAll {
         let artist = Track { title: "Don Toliver".into(), kind: Kind::Artist, artist_id: Some("UCd".into()), ..Default::default() };
         let album = Track { title: "Love Sick".into(), kind: Kind::Album, album_id: Some("MPREa".into()), ..Default::default() };
-        SearchAll { songs: (0..6).map(|i| song(&format!("s{i}"), "c")).collect(), albums: vec![album; 9], artists: vec![artist; 3] }
+        SearchAll {
+            songs: (0..6).map(|i| song(&format!("s{i}"), "c")).collect(),
+            albums: vec![album; 9],
+            artists: vec![artist; 3],
+            playlists: vec![],
+        }
     }
 
     #[test]
@@ -6027,6 +6055,24 @@ mod tests {
             app.palette.filter = f;
             let _ = app.view();
         }
+        // Switching to Spotify source clears stale results and renders playlists shelf cleanly.
+        app.palette.filter = Filter::All;
+        let _ = app.update(Message::SearchSource(palette::SearchSource::Spotify));
+        assert_eq!(app.search_source, palette::SearchSource::Spotify);
+        let pl = Track {
+            title: "Late Night Vibes".into(),
+            kind: Kind::Playlist,
+            playlist_id: Some("spotify:playlist:4444444444444444444444".into()),
+            ..Default::default()
+        };
+        let mut with_pl = search_result();
+        with_pl.playlists = vec![pl.clone()];
+        let seq = app.search_seq;
+        let _ = app.update(Message::SearchDone(seq, Ok(with_pl)));
+        assert_eq!(app.strip_items("search-playlists").len(), 1);
+        assert!(palette::items(&app).contains(&PItem::Playlist(0)));
+        assert_eq!(pl.share_link().as_deref(), Some("https://open.spotify.com/playlist/4444444444444444444444"));
+        let _ = app.view();
         // No results.
         let _ = app.update(Message::SearchInput("zzzz".into()));
         let _ = app.update(Message::SearchDone(2, Ok(SearchAll::default())));

@@ -231,4 +231,19 @@ final class BrowseClientTests: XCTestCase {
         do { _ = try await client.search("x", filter: .all); XCTFail("searched while signed out") }
         catch { XCTAssertEqual(error, .unauthorized) }
     }
+
+    func testSpotifySourceSendsSourceParamAndDecodesPlaylists() async throws {
+        StubProtocol.answer = (200, """
+        {"songs":[{"title":"Spot Track","video_id":"v1","kind":"song"}],
+         "albums":[{"title":"Spot LP","album_id":"spotify:album:2222222222222222222222","kind":"album"}],
+         "artists":[{"title":"Spot Singer","artist_id":"spotify:artist:3333333333333333333333","kind":"artist"}],
+         "playlists":[{"title":"Late Night","playlist_id":"spotify:playlist:4444444444444444444444","kind":"playlist"}]}
+        """)
+        let found = try await client.search("lofi", filter: .all, source: .spotify)
+        XCTAssertEqual(try seenURL(), "http://h:4540/api/search?q=lofi&kind=all&limit=12&source=spotify")
+        XCTAssertEqual(found.playlists.count, 1)
+        XCTAssertEqual(found.playlists[0].page, .playlist("spotify:playlist:4444444444444444444444"))
+        XCTAssertEqual(found.albums[0].page, .album("spotify:album:2222222222222222222222"))
+        XCTAssertEqual(found.artists[0].page, .artist("spotify:artist:3333333333333333333333"))
+    }
 }

@@ -7,6 +7,31 @@ use crate::widgets::Cap;
 use tapedeck_core::{Kind, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSource {
+    #[default]
+    YouTube,
+    Spotify,
+}
+
+impl SearchSource {
+    pub const ALL: [SearchSource; 2] = [SearchSource::YouTube, SearchSource::Spotify];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchSource::YouTube => "YouTube",
+            SearchSource::Spotify => "Spotify",
+        }
+    }
+
+    pub fn api_value(self) -> &'static str {
+        match self {
+            SearchSource::YouTube => "youtube",
+            SearchSource::Spotify => "spotify",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Filter {
     #[default]
     All,
@@ -92,6 +117,7 @@ pub enum PItem {
     Song(usize),
     Album(usize),
     Artist(usize),
+    Playlist(usize),
     /// A queue track (index into the queue): "Now playing" or "Up next".
     Queued(usize),
     Nav(Nav),
@@ -116,6 +142,7 @@ impl PItem {
             PItem::Song(i) => s?.songs.get(i),
             PItem::Album(i) => s?.albums.get(i),
             PItem::Artist(i) => s?.artists.get(i),
+            PItem::Playlist(i) => s?.playlists.get(i),
             PItem::Queued(i) => app.queue.tracks().get(i),
             PItem::SpotifyTrack(i) => spotify(app)?.tracks.get(i),
             _ => None,
@@ -136,6 +163,7 @@ impl PItem {
             PItem::Song(_) => "Songs",
             PItem::Album(_) => "Albums",
             PItem::Artist(_) => "Artists",
+            PItem::Playlist(_) => "Playlists",
             PItem::Queued(i) if app.queue.current_index() == Some(*i) => "Now playing",
             PItem::Queued(_) => "Up next",
             PItem::Nav(_) => "Go to",
@@ -201,6 +229,9 @@ pub fn items(app: &App) -> Vec<PItem> {
         }
         if matches!(f, Filter::All | Filter::Albums) {
             out.extend((0..s.albums.len().min(al)).map(PItem::Album));
+        }
+        if f == Filter::All {
+            out.extend((0..s.playlists.len().min(2)).map(PItem::Playlist));
         }
         out.push(PItem::ShowAll);
     }
@@ -285,6 +316,11 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         PItem::Artist(_) => vec![
             row(icon::USER, "Open artist", RET, Action::Open),
             row(icon::EYE_SLASH, "Hide from agents", &[Cap::Shift, Cap::Cmd, Cap::K("P")], Action::Hide),
+        ],
+        PItem::Playlist(_) => vec![
+            row(icon::PLAYLIST, "Open playlist", RET, Action::Open),
+            row(icon::DOWNLOAD, "Download to library", &[Cap::Cmd, Cap::K("D")], Action::Download),
+            row(icon::EXPORT, "Copy link", &[], Action::CopyLink),
         ],
         PItem::Nav(n) => vec![ActionRow { glyph: n.glyph(), label: "Open", caps: RET, action: Action::Go(n.route()) }],
         PItem::ShowAll => vec![row(icon::SEARCH, "Show all results", RET, Action::Go(Route::Search))],

@@ -13,6 +13,7 @@ struct SearchPage: View {
     @State private var text: String
     @State private var query: String
     @State private var filter: SearchFilter
+    @State private var source: SearchSource = .youtube
     @State private var results: BrowseLoad<SearchAll> = .idle
     /// The question `results` answers.
     @State private var shown: Ask?
@@ -23,6 +24,7 @@ struct SearchPage: View {
     private struct Ask: Hashable {
         var query: String
         var filter: SearchFilter
+        var source: SearchSource
     }
 
     /// Songs under the top result.
@@ -47,11 +49,16 @@ struct SearchPage: View {
         NavigationStack {
             VStack(spacing: 0) {
                 field
+                if !isLink {
+                    SearchSources(source: $source)
+                        .padding(.horizontal, Th.pageInset390)
+                        .padding(.top, Th.s8)
+                }
                 if !query.isEmpty && !isLink {
                     SearchKinds(filter: $filter)
                         .padding(.horizontal, Th.pageInset390)
-                        // The pills are 36 pt in a 44 pt tap target: they sit 12 pt under the field.
-                        .padding(.top, Th.s8)
+                        // The pills are 36 pt in a 44 pt tap target: they sit under the source toggle.
+                        .padding(.top, Th.s4)
                 }
                 GeometryReader { geo in
                     ScrollView {
@@ -66,7 +73,7 @@ struct SearchPage: View {
         }
         .tint(Th.text)
         .task(id: text) { await settle() }
-        .task(id: Ask(query: query, filter: filter)) { await load() }
+        .task(id: Ask(query: query, filter: filter, source: source)) { await load() }
         .task { start() }
     }
 
@@ -112,8 +119,12 @@ struct SearchPage: View {
 
     @ViewBuilder private func page(width: CGFloat, height: CGFloat) -> some View {
         if query.isEmpty {
-            BrowseEmpty(icon: .search, title: "Search", line: "Results from YouTube Music")
-                .frame(maxWidth: .infinity, minHeight: height)
+            BrowseEmpty(
+                icon: .search,
+                title: "Search",
+                line: source == .spotify ? "Results from Spotify (played via YouTube Music)" : "Results from YouTube Music"
+            )
+            .frame(maxWidth: .infinity, minHeight: height)
         } else if isLink {
             switch spotify {
             case .ready(let list): spotifyList(list)
@@ -169,6 +180,7 @@ struct SearchPage: View {
         }
         if !found.albums.isEmpty { BrowseShelf(title: "Albums", items: found.albums) }
         if !found.artists.isEmpty { BrowseShelf(title: "Artists", items: found.artists) }
+        if !found.playlists.isEmpty { BrowseShelf(title: "Playlists", items: found.playlists) }
     }
 
     /// The first `first` songs as rows. A tap plays that song by itself: search results aren't a playlist, so the
@@ -266,9 +278,9 @@ struct SearchPage: View {
         focused = false
     }
 
-    /// Asks for the query and filter on screen. A newer question cancels this one, and a cancelled answer is dropped.
+    /// Asks for the query, filter and source on screen. A newer question cancels this one, and a cancelled answer is dropped.
     private func load() async {
-        let ask = Ask(query: query, filter: filter)
+        let ask = Ask(query: query, filter: filter, source: source)
         guard !ask.query.isEmpty else {
             results = .idle
             spotify = .idle
@@ -287,10 +299,12 @@ struct SearchPage: View {
             } else {
                 spotify = .idle
                 // The last results stay up while more words are typed, and "All" stands in for a kind until that
-                // kind's own list arrives. Anything else shows the skeleton.
-                let keep = results.value != nil && (shown?.filter == ask.filter || shown == Ask(query: ask.query, filter: .all))
+                // kind's own list arrives. Switching source always loads fresh results.
+                let sameSource = shown?.source == ask.source
+                let keep = sameSource && results.value != nil
+                    && (shown?.filter == ask.filter || shown == Ask(query: ask.query, filter: .all, source: ask.source))
                 if !keep { results = .loading }
-                let found = try await browse.search(ask.query, filter: ask.filter)
+                let found = try await browse.search(ask.query, filter: ask.filter, source: ask.source)
                 if !Task.isCancelled {
                     results = .ready(found)
                     shown = ask
@@ -301,6 +315,24 @@ struct SearchPage: View {
         } catch {
             if Task.isCancelled { return }
             if link != nil { spotify = .failed(Browse.message(error)) } else { results = .failed(Browse.message(error)) }
+        }
+    }
+}
+
+/// The catalog source filter: YouTube or Spotify (anonymous catalog search played via YouTube Music audio).
+private struct SearchSources: View {
+    @Binding var source: SearchSource
+
+    var body: some View {
+        HStack(spacing: Th.s4) {
+            ForEach(SearchSource.allCases, id: \.self) { src in
+                let on = src == source
+                Button { source = src } label: { ChoicePill(label: src.label, on: on) }
+                    .buttonStyle(PressFade())
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .accessibilityIdentifier("search-source-\(src.rawValue)")
+            }
+            Spacer(minLength: 0)
         }
     }
 }

@@ -21,18 +21,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from . import config, spotify
+from . import config, covers, spotify
 from .http_pool import TTLCache, thread_session
 from .match import best
 from .models import Track
 
 logger = logging.getLogger("tapedeck")
 TIMEOUT = 10
-# How much each service's vote counts. SoundCloud's related tracks mix in fan re-uploads, so it counts less.
-SOURCE_WEIGHT = {"youtube": 1.0, "spotify": 1.0, "soundcloud": 0.6}
+# How much each service's vote counts. Spotify's billion-dollar co-listening radio leads consensus;
+# SoundCloud's related tracks mix in fan re-uploads, so it counts less.
+SOURCE_WEIGHT = {"spotify": 1.35, "youtube": 1.0, "soundcloud": 0.6}
 # A song's radio on Spotify and its related tracks on SoundCloud change slowly, and asking again costs 3-5 requests
-# (1-2 s) on every autoplay and feed build. Ranking against your history happens afterwards, so a kept answer is fine.
+# (1-2 s) on every autoplay and feed build. Persisted in SQLite for 7 days so restarts stay warm.
 CACHE_TTL = 6 * 3600
+DISK_CACHE_TTL = 7 * 86400
 CACHE_MAX = 500
 
 
@@ -78,7 +80,7 @@ class SpotifyRadio(_Http):
         self._lock = threading.Lock()
         self._hash_lock = threading.Lock()
         self._token: tuple[str | None, float] = (None, 0.0)
-        self._hash: str | None = None
+        self._hashes: dict[str, str] = {}
 
     def token(self) -> str:
         with self._lock:
@@ -100,14 +102,17 @@ class SpotifyRadio(_Http):
             if self._token[0] == bad_token:
                 self._token = (None, 0.0)
 
-    def search_hash(self, fresh: bool = False, *, prev: str | None = None) -> str:
-        """The persisted-query hash of the web player's track search. It changes with web player releases, so it
-        is read from the player's own code: main bundle -> chunk name hash -> `xpui-routes-search` chunk."""
-        if self._hash and not fresh:
-            return self._hash
+    def _op_hash(self, op_name: str, fresh: bool = False, *, prev: str | None = None) -> str:
+        """Persisted-query hash of a Spotify WebPlayer search operation (`searchTracks`, `searchDesktop`).
+        Changes with web player releases, so it is read from the player's own code: main bundle -> chunk name hash
+        -> `xpui-routes-search` chunk (capturing both hashes in a single fetch)."""
+        cached = self._hashes.get(op_name)
+        if cached and not fresh:
+            return cached
         with self._hash_lock:
-            if self._hash and (not fresh or (prev is not None and self._hash != prev)):
-                return self._hash
+            cached = self._hashes.get(op_name)
+            if cached and (not fresh or (prev is not None and cached != prev)):
+                return cached
             home_r = self.get(self.HOME)
             home_r.raise_for_status()
             home = home_r.text
@@ -121,19 +126,32 @@ class SpotifyRadio(_Http):
                     continue
                 for h in re.findall(rf'{cid.group(1)}:"([0-9a-f]{{8}})"', main):  # a JS and a CSS chunk share the id
                     chunk = self.get(f"{self.CDN}xpui-routes-search.{h}.js")
-                    m = chunk.ok and re.search(r'"searchTracks","query","([0-9a-f]{64})"', chunk.text)
-                    if m:
-                        self._hash = m.group(1)
-                        return self._hash
-            raise ValueError("couldn't find Spotify's track search in the web player code")
+                    if not chunk.ok:
+                        continue
+                    found: dict[str, str] = {}
+                    for op in ("searchTracks", "searchDesktop"):
+                        m = re.search(rf'"{op}","query","([0-9a-f]{{64}})"', chunk.text)
+                        if m:
+                            found[op] = m.group(1)
+                    if found:
+                        self._hashes.update(found)
+                    if op_name in found:
+                        return found[op_name]
+            raise ValueError(f"couldn't find Spotify's {op_name} query in the web player code")
 
-    def _search_pairs(self, query: str, limit: int = 5) -> list[tuple[Track, str | None]]:
-        body = lambda h: {"operationName": "searchTracks", "variables": {
-            "searchTerm": query, "offset": 0, "limit": limit, "numberOfTopResults": limit,
-            "includeAudiobooks": False, "includePreReleases": False},
-            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": h}}}
+    def search_hash(self, fresh: bool = False, *, prev: str | None = None) -> str:
+        return self._op_hash("searchTracks", fresh=fresh, prev=prev)
+
+    def _query(self, op_name: str, variables: dict) -> dict:
+        def body(h: str) -> dict:
+            return {
+                "operationName": op_name,
+                "variables": variables,
+                "extensions": {"persistedQuery": {"version": 1, "sha256Hash": h}},
+            }
+
         tok = self.token()
-        h = self.search_hash()
+        h = self._op_hash(op_name)
         r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         if r.status_code == 401:  # token revoked early
             self._invalidate_token(tok)
@@ -141,10 +159,31 @@ class SpotifyRadio(_Http):
             r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         stale = r.status_code in (400, 412) or (r.ok and "PersistedQueryNotFound" in r.text)
         if stale:  # "Invalid query hash": a new web player release; read it again once
-            h = self.search_hash(fresh=True, prev=h)
+            h = self._op_hash(op_name, fresh=True, prev=h)
             r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         r.raise_for_status()
-        return parse_search_with_artists(r.json())
+        return r.json()
+
+    def _search_pairs(self, query: str, limit: int = 5) -> list[tuple[Track, str | None]]:
+        data = self._query("searchTracks", {
+            "searchTerm": query, "offset": 0, "limit": limit, "numberOfTopResults": limit,
+            "includeAudiobooks": False, "includePreReleases": False,
+        })
+        return parse_search_with_artists(data)
+
+    def search_catalog(self, query: str, limit: int = 12) -> dict[str, list[Track]]:
+        """Anonymous Spotify WebPlayer catalog search returning songs, albums, artists, and playlists."""
+        data = self._query("searchDesktop", {
+            "searchTerm": query,
+            "offset": 0,
+            "limit": limit,
+            "numberOfTopResults": limit,
+            "includeAudiobooks": False,
+            "includeArtistHasConcertsField": False,
+            "includePreReleases": False,
+            "includeAuthors": False,
+        })
+        return parse_search_catalog(data)
 
     def search(self, query: str, limit: int = 5) -> list[Track]:
         return [t for t, _ in self._search_pairs(query, limit)]
@@ -183,10 +222,47 @@ class SpotifyRadio(_Http):
         hit, _ = self._find_with_artist(seed)
         return self.radio(f"spotify:track:{hit.spotify_id}") if hit and hit.spotify_id else []
 
+    def artist_meta(self, spotify_artist_id: str) -> tuple[str | None, str | None]:
+        """Best-effort canonical artist name & portrait from Spotify's public artist embed page."""
+        if not _SPOTIFY_ID_RE.fullmatch(spotify_artist_id):
+            return None, None
+        try:
+            r = self.get(f"https://open.spotify.com/embed/artist/{spotify_artist_id}")
+            if not r.ok:
+                return None, None
+            m = spotify.NEXT_DATA.search(r.text)
+            if not m:
+                return None, None
+            import json
+            entity = (((json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}).get("state") or {}).get("data", {}).get("entity") or {}
+            name = entity.get("name") or entity.get("title")
+            imgs = ((entity.get("visualIdentity") or {}).get("image") or [])
+            cover = _pick_cover(imgs)
+            return (name if isinstance(name, str) and name.strip() else None), cover
+        except Exception:  # noqa: BLE001 - best-effort enrichment
+            return None, None
+
     def artist_similar(self, seed: Track) -> list[Track]:
         """The radio of the seed song's lead artist: that artist with the artists Spotify's listeners pair them with."""
         _, artist = self._find_with_artist(seed)
         return self.radio(artist) if artist else []
+
+
+_SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
+
+
+def _pick_cover(sources) -> str | None:
+    if not isinstance(sources, list):
+        return None
+    valid = [
+        s for s in sources
+        if isinstance(s, dict) and isinstance(s.get("url"), str) and covers.COVER_HOSTS.match(s["url"])
+    ]
+    if not valid:
+        return None
+    medium = [s for s in valid if isinstance(s.get("width"), int) and 200 <= s["width"] <= 640]
+    chosen = medium[0] if medium else valid[0]
+    return chosen["url"]
 
 
 def parse_search_with_artists(data: dict) -> list[tuple[Track, str | None]]:
@@ -203,14 +279,77 @@ def parse_search_with_artists(data: dict) -> list[tuple[Track, str | None]]:
         artists = [(a.get("profile") or {}).get("name") for a in artist_items if (a.get("profile") or {}).get("name")]
         lead_uri = next((a.get("uri") for a in artist_items
                          if isinstance(a.get("uri"), str) and a["uri"].startswith("spotify:artist:")), None)
+        alb = d.get("albumOfTrack") or {}
+        cover = _pick_cover((alb.get("coverArt") or {}).get("sources")) if isinstance(alb, dict) else None
         out.append((Track(title=name, spotify_id=uri.rsplit(":", 1)[-1], artists=artists,
-                          album=(d.get("albumOfTrack") or {}).get("name"),
+                          album=alb.get("name") if isinstance(alb, dict) else None,
+                          cover=cover,
                           duration=round(ms / 1000) if ms else None), lead_uri))
     return out
 
 
 def parse_search(data: dict) -> list[Track]:
     return [t for t, _ in parse_search_with_artists(data)]
+
+
+def parse_search_catalog(data: dict) -> dict[str, list[Track]]:
+    """Parse Spotify WebPlayer `searchDesktop` payload into songs, albums, artists, and playlists."""
+    sv2 = ((data.get("data") or {}).get("searchV2") or {}) if isinstance(data, dict) else {}
+    songs = parse_search(data)
+
+    albums: list[Track] = []
+    for item in ((sv2.get("albumsV2") or {}).get("items") or []):
+        d = (item or {}).get("data") or {}
+        if not isinstance(d, dict):
+            continue
+        uri, name = d.get("uri") or "", d.get("name")
+        if not name or not isinstance(uri, str) or not uri.startswith("spotify:album:"):
+            continue
+        sid = uri.rsplit(":", 1)[-1]
+        if not _SPOTIFY_ID_RE.fullmatch(sid):
+            continue
+        artists = [
+            (a.get("profile") or {}).get("name")
+            for a in ((d.get("artists") or {}).get("items") or [])
+            if isinstance(a, dict) and (a.get("profile") or {}).get("name")
+        ]
+        cover = _pick_cover((d.get("coverArt") or {}).get("sources"))
+        albums.append(Track(title=name, artists=artists, album=name, album_id=f"spotify:album:{sid}",
+                            cover=cover, kind="album"))
+
+    artists: list[Track] = []
+    for item in ((sv2.get("artists") or {}).get("items") or []):
+        d = (item or {}).get("data") or {}
+        if not isinstance(d, dict):
+            continue
+        uri = d.get("uri") or ""
+        name = (d.get("profile") or {}).get("name")
+        if not name or not isinstance(uri, str) or not uri.startswith("spotify:artist:"):
+            continue
+        sid = uri.rsplit(":", 1)[-1]
+        if not _SPOTIFY_ID_RE.fullmatch(sid):
+            continue
+        cover = _pick_cover(((d.get("visuals") or {}).get("avatarImage") or {}).get("sources"))
+        artists.append(Track(title=name, artists=[], artist_id=f"spotify:artist:{sid}", cover=cover, kind="artist"))
+
+    playlists: list[Track] = []
+    for item in ((sv2.get("playlists") or {}).get("items") or []):
+        d = (item or {}).get("data") or {}
+        if not isinstance(d, dict):
+            continue
+        uri, name = d.get("uri") or "", d.get("name")
+        if not name or not isinstance(uri, str) or ":playlist:" not in uri:
+            continue
+        sid = uri.rsplit(":", 1)[-1]
+        if not _SPOTIFY_ID_RE.fullmatch(sid):
+            continue
+        owner = ((d.get("ownerV2") or {}).get("data") or {}).get("name")
+        img_items = ((d.get("images") or {}).get("items") or [])
+        cover = _pick_cover((img_items[0] or {}).get("sources")) if img_items and isinstance(img_items[0], dict) else None
+        playlists.append(Track(title=name, artists=[owner] if isinstance(owner, str) and owner else [],
+                               playlist_id=f"spotify:playlist:{sid}", cover=cover, kind="playlist"))
+
+    return {"songs": songs, "albums": albums, "artists": artists, "playlists": playlists}
 
 
 class SoundCloudRelated(_Http):
@@ -273,10 +412,15 @@ def parse_sc(t: dict) -> Track:
 class Sources:
     """Asks every outside service at once; one that fails or is slow just doesn't vote."""
 
-    def __init__(self, sources=None, budget: float = 12.0, ttl: float = CACHE_TTL):
+    def __init__(self, sources=None, budget: float = 12.0, ttl: float = CACHE_TTL,
+                 db_get=None, db_set=None, disk_ttl: float = DISK_CACHE_TTL):
         self.sources = sources if sources is not None else [SpotifyRadio(), SoundCloudRelated()]
-        self.budget, self.ttl = budget, ttl
+        self.budget, self.ttl, self.disk_ttl = budget, ttl, disk_ttl
+        self._db_get = db_get
+        self._db_set = db_set
         # Per-provider pools isolate slow/stalling providers (e.g. SoundCloud 403 scraping) from fast ones (Spotify).
+        self._pools_lock = threading.Lock()
+        self._closed = False
         self._pools: dict[str, ThreadPoolExecutor] = {
             s.name: ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}") for s in self.sources
         }
@@ -285,10 +429,15 @@ class Sources:
 
     def close(self) -> None:
         """Shut down per-provider thread pools when replacing or closing this Sources instance."""
-        pools = list(self._pools.values())
-        self._pools.clear()
+        with self._pools_lock:
+            self._closed = True
+            pools = list(self._pools.values())
+            self._pools.clear()
         for pool in pools:
             pool.shutdown(wait=False, cancel_futures=True)
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
 
     def similar(self, seed: dict) -> dict[str, list[dict]]:
         """Songs like this song, from every service."""
@@ -298,22 +447,86 @@ class Sources:
         """Songs for an artist mix seeded by this song's artist, from the services that have artist radio."""
         return self._ask(seed, "artist_similar")
 
+    def search_catalog(self, query: str, limit: int = 12) -> dict[str, list[Track]]:
+        """Search Spotify's public catalog anonymously (songs, albums, artists, playlists)."""
+        sp = next((s for s in self.sources if hasattr(s, "search_catalog")), None)
+        if sp is None:
+            return {"songs": [], "albums": [], "artists": [], "playlists": []}
+        k = ("catalog", query.casefold().strip(), int(limit))
+        return self._cache.get_or_load(
+            k,
+            300.0,
+            lambda: sp.search_catalog(query, limit=limit),
+            cache_if=lambda res: any(res.values()),
+            copy=lambda res: {kind: [Track.from_dict(t.to_dict()) for t in items] for kind, items in res.items()},
+        )
+
+    def artist_radio_by_id(self, spotify_artist_id: str) -> list[Track]:
+        """Spotify artist radio directly by Spotify artist ID (used when opening `spotify:artist:<id>`)."""
+        sp = next((s for s in self.sources if hasattr(s, "radio")), None)
+        if sp is None or not _SPOTIFY_ID_RE.fullmatch(spotify_artist_id):
+            return []
+        k = ("artist_radio_id", spotify_artist_id)
+        disk_key = f"artist_radio_id|{spotify_artist_id}"
+
+        def load() -> list[dict]:
+            if self._db_get is not None:
+                try:
+                    cached = self._db_get(disk_key, self.disk_ttl)
+                    if cached and isinstance(cached.get("spotify"), list):
+                        return cached["spotify"]
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("outside disk cache read failed: %s", e)
+            tracks = [t.to_dict() for t in sp.radio(f"spotify:artist:{spotify_artist_id}")]
+            if self._db_set is not None and tracks:
+                try:
+                    self._db_set(disk_key, {"spotify": tracks})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("outside disk cache write failed: %s", e)
+            return tracks
+
+        rows = self._cache.get_or_load(
+            k,
+            self.ttl,
+            load,
+            cache_if=bool,
+            copy=lambda items: [{key_: list(val) if isinstance(val, list) else val for key_, val in t.items()} for t in items],
+        )
+        return [Track.from_dict(t) for t in rows]
+
+    def artist_meta_by_id(self, spotify_artist_id: str) -> tuple[str | None, str | None]:
+        sp = next((s for s in self.sources if hasattr(s, "artist_meta")), None)
+        if sp is None:
+            return None, None
+        return sp.artist_meta(spotify_artist_id)
+
     def _ask(self, seed: dict, method: str) -> dict[str, list[dict]]:
         want = Track.from_dict(seed)
         if not want.title or not want.artists:
             return {}
         k = (method, want.title.casefold().strip(), want.artists[0].casefold().strip())
+        disk_key = f"{k[0]}|{k[1]}|{k[2]}"
 
         def load() -> tuple[bool, dict[str, list[dict]]]:
+            if self._db_get is not None:
+                try:
+                    cached = self._db_get(disk_key, self.disk_ttl)
+                    if cached:
+                        return True, cached
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("outside disk cache read failed: %s", e)
             jobs = {}
-            for s in self.sources:
-                if not hasattr(s, method):
-                    continue
-                pool = self._pools.get(s.name)
-                if pool is None:
-                    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}")
-                    self._pools[s.name] = pool
-                jobs[s.name] = pool.submit(getattr(s, method), want)
+            with self._pools_lock:
+                if self._closed:
+                    return False, {}
+                for s in self.sources:
+                    if not hasattr(s, method):
+                        continue
+                    pool = self._pools.get(s.name)
+                    if pool is None:
+                        pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}")
+                        self._pools[s.name] = pool
+                    jobs[s.name] = pool.submit(getattr(s, method), want)
             out, deadline, complete = {}, time.monotonic() + self.budget, True
             for name, job in jobs.items():
                 try:
@@ -323,6 +536,11 @@ class Sources:
                     job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
                     logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__,
                                    config.scrub_proxy_secrets(str(e)))
+            if complete and self._db_set is not None and any(out.values()):
+                try:
+                    self._db_set(disk_key, out)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("outside disk cache write failed: %s", e)
             return complete, out
 
         _, result = self._cache.get_or_load(

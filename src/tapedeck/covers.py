@@ -28,7 +28,7 @@ logger = logging.getLogger("tapedeck")
 
 COVER_HOSTS = re.compile(
     r"^https://(lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|yt3\.ggpht\.com|"
-    r"i\.ytimg\.com|i\d?\.ytimg\.com|image-cdn-[a-z0-9-]+\.spotifycdn\.com|i\.scdn\.co)/"
+    r"i\.ytimg\.com|i\d?\.ytimg\.com|[a-z0-9-]+\.spotifycdn\.com|[a-z0-9-]+\.scdn\.co)/"
 )
 COVER_MAX_BYTES = 5 * 1024 * 1024
 COVERS_KEPT = 400

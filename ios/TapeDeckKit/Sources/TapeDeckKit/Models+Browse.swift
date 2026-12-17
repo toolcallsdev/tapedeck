@@ -7,24 +7,38 @@ public struct SearchAll: Codable, Equatable, Sendable {
     public var songs: [Track]
     public var albums: [Track]
     public var artists: [Track]
+    public var playlists: [Track]
 
-    public init(songs: [Track] = [], albums: [Track] = [], artists: [Track] = []) {
-        self.songs = songs; self.albums = albums; self.artists = artists
+    public init(songs: [Track] = [], albums: [Track] = [], artists: [Track] = [], playlists: [Track] = []) {
+        self.songs = songs; self.albums = albums; self.artists = artists; self.playlists = playlists
     }
 
-    enum CodingKeys: String, CodingKey { case songs, albums, artists }
+    enum CodingKeys: String, CodingKey { case songs, albums, artists, playlists }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         songs = try c.decodeIfPresent([Track].self, forKey: .songs) ?? []
         albums = try c.decodeIfPresent([Track].self, forKey: .albums) ?? []
         artists = try c.decodeIfPresent([Track].self, forKey: .artists) ?? []
+        playlists = try c.decodeIfPresent([Track].self, forKey: .playlists) ?? []
     }
 
-    public var isEmpty: Bool { songs.isEmpty && albums.isEmpty && artists.isEmpty }
+    public var isEmpty: Bool { songs.isEmpty && albums.isEmpty && artists.isEmpty && playlists.isEmpty }
 
     /// What the Search page shows as "Top result": the first artist, or the first album when there is no artist.
     public var topResult: Track? { artists.first ?? albums.first }
+}
+
+/// Which anonymous catalog Search queries (`source=` query parameter on `/api/search`).
+public enum SearchSource: String, CaseIterable, Hashable, Sendable {
+    case youtube, spotify
+
+    public var label: String {
+        switch self {
+        case .youtube: "YouTube"
+        case .spotify: "Spotify"
+        }
+    }
 }
 
 /// The Search page's kind filter (the Mac app's `palette::Filter`).

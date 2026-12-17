@@ -31,12 +31,19 @@ ARTIST_MIXES = 3
 EXPLORE_SHARE = 0.2          # of Quick picks, from artists you have never played
 CHURN_DECAY = 0.7            # score kept per earlier impression you didn't act on
 LISTEN_AGAIN_AFTER = 3 * 86400
-OUTSIDE_SEEDS = 3            # seeds whose Spotify/SoundCloud recommendations also vote
-OUTSIDE_NEW_PER_SEED = 6     # songs only another service suggested, matched to YouTube Music, per seed and service
+OUTSIDE_SEEDS = SEEDS        # ask Spotify/SoundCloud for every seed so their co-listening graph leads
+OUTSIDE_NEW_PER_SEED = 15    # songs only another service suggested, matched to YouTube Music, per seed and service
 FOLLOW_AFFINITY = 0.5        # an artist you followed elsewhere, as if you had played them a little
-OUTSIDE_BUDGET = 20.0        # seconds a feed build may spend on other services; later seeds go YouTube-only
+OUTSIDE_BUDGET = 35.0        # seconds a cold feed build may spend on other services; warm SQLite cache is instant
+RECENT_WINDOW = 7 * 86400    # artists played in the last 7 days get a recency boost in _Ranker
 WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
+
+_VIDEO_UPLOAD_RE = re.compile(
+    r"\b(official\s+(music\s+)?video|lyric\s+video|music\s+video|visuali[sz]er|m/v|(?:video|song|mv)\s+reaction)\b"
+    r"|[\(\[\|]\s*(?:reaction|interview)\b",
+    re.IGNORECASE,
+)
 
 _song_key = song_key  # backward-compatible re-export (preserves variants via match.song_key)
 
@@ -149,15 +156,19 @@ class _Pool:
 
 
 class _Ranker:
-    """Stage 2, ranking: one score per candidate from sources, your artist history and impressions."""
+    """Stage 2, ranking: one score per candidate from sources, your artist history, recency, and impressions."""
 
-    def __init__(self, pool: _Pool, affinity: dict[str, float], hist: dict, shown: dict[str, float]):
+    def __init__(self, pool: _Pool, affinity: dict[str, float], hist: dict, shown: dict[str, float],
+                 recent_artists: set[str] | None = None):
+        recent = recent_artists or set()
         self.score: dict[str, float] = {}
         for v, e in pool.c.items():
             t, src = e["track"], e["sources"]
             lead = _lead(t)
             s = sum(src.values()) + 0.5 * (len(src) - 1)                       # nominated by more, ranked higher
             s += 0.2 * max(min(affinity.get(lead, 0.0), 5.0), -5.0)            # your history with the artist
+            if lead and lead in recent:
+                s += 0.35                                                       # recent 7-day taste boost
             stats = hist["artists"].get(t.get("artist_id")) or hist["artists"].get(lead)
             s -= 1.5 * _artist_skip_rate(stats)                                 # ...and how often you skip them
             if s > 0:                                                           # shown before, not played:
@@ -183,18 +194,62 @@ class _Used:
             self.ids.add(t["video_id"])
             self.keys.add(_song_key(t))
 
+    @staticmethod
+    def _is_playable_song(t: dict) -> bool:
+        """Accept album tracks and legitimate non-album singles, while still rejecting raw music-video uploads."""
+        if t.get("album"):
+            return True
+        title = (t.get("title") or "").strip()
+        return bool(title and (t.get("artists") or []) and not _VIDEO_UPLOAD_RE.search(title))
+
     def take(self, tracks, n: int, per_artist: int = 3) -> list[dict]:
-        """Up to n free album tracks, at most `per_artist` per lead artist. An upload with no album is a video or a
-        fan re-upload; its song version, when there is one, is in the radios too."""
+        """Up to n free songs, at most `per_artist` per lead artist."""
         out, artists = [], collections.Counter()
         for t in tracks:
             if len(out) >= n:
                 break
-            if self.free(t) and t.get("album") and artists[_lead(t)] < per_artist:
+            if self.free(t) and self._is_playable_song(t) and artists[_lead(t)] < per_artist:
                 artists[_lead(t)] += 1
                 self.mark(t)
                 out.append(t)
         return out
+
+
+def _cluster_seeds(seed_neighbors: dict[str, set[str]], seeds: list[dict]) -> list[list[dict]]:
+    """Group seeds whose Spotify/YTM radios share neighbor artists/tracks into cohesive vibe clusters."""
+    by_id = {s["track"]["video_id"]: s for s in seeds if s["track"].get("video_id")}
+    ids = list(by_id)
+    adj: dict[str, set[str]] = {vid: set() for vid in ids}
+    for i, a in enumerate(ids):
+        na = seed_neighbors.get(a) or set()
+        if not na:
+            continue
+        for b in ids[i + 1:]:
+            nb = seed_neighbors.get(b) or set()
+            if not nb:
+                continue
+            overlap = len(na & nb)
+            # Share at least 2 distinct neighbors (beyond any universal track) or >= 20% overlap.
+            if overlap >= 2 and (overlap / min(len(na), len(nb))) >= 0.2:
+                adj[a].add(b)
+                adj[b].add(a)
+    seen: set[str] = set()
+    clusters: list[list[dict]] = []
+    for vid in ids:
+        if vid in seen:
+            continue
+        comp, stack = [], [vid]
+        seen.add(vid)
+        while stack:
+            cur = stack.pop()
+            comp.append(by_id[cur])
+            for nxt in adj[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        clusters.append(comp)
+    clusters.sort(key=lambda c: (-len(c), -sum(x["score"] for x in c)))
+    return clusters
 
 
 def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None) -> list[dict]:
@@ -319,6 +374,37 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 if k:
                     known_artists.add(k)
         seeds += picked
+    # Day-1 imported Spotify history seeding: top songs from imported listening history seed Genius immediately.
+    if len(seeds) < SEEDS and resolve and hasattr(store, "top_outside_tracks"):
+        taken_artists = {_lead(s["track"]) for s in seeds} - {""}
+        taken_vids = {s["track"]["video_id"] for s in seeds if s["track"].get("video_id")}
+        for imp in store.top_outside_tracks(max(SEEDS * 4, 24)):
+            if len(seeds) >= SEEDS:
+                break
+            if exclude and exclude(imp):
+                continue
+            lead_k = _lead(imp)
+            if not lead_k or lead_k in taken_artists:
+                continue
+            matched = resolve(imp)
+            if not matched or not matched.get("video_id") or (exclude and exclude(matched)):
+                continue
+            vid = matched["video_id"]
+            matched_lead = _lead(matched)
+            if vid in banned or vid in taken_vids or _song_key(matched) in known_keys:
+                continue
+            if matched_lead and matched_lead in taken_artists:
+                continue
+            taken_artists.add(lead_k)
+            if matched_lead:
+                taken_artists.add(matched_lead)
+            taken_vids.add(vid)
+            score_val = min(3.0, 0.8 + 0.2 * (imp.get("plays") or 1))
+            seeds.append({"score": score_val, "track": matched})
+            for a in matched.get("artists") or []:
+                k = _add_affinity(affinity, a, score_val)
+                if k:
+                    known_artists.add(k)
     shelves: list[dict] = []
     used = _Used(banned, known_keys)
     from .ytm import cover_url  # local import keeps genius testable with a fake ytm
@@ -380,21 +466,27 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
         # Overlap outside seed lookups with YTM song radios so cold outside calls don't serialize behind YTM.
         seed_pairs = [(s, _song_seed(ytm, s["track"], exclude)) for s in seeds]
+        seed_tracks: dict[str, list[dict]] = {}
+        seed_neighbors: dict[str, set[str]] = {}
         outside_pool = (ThreadPoolExecutor(max_workers=OUTSIDE_SEEDS, thread_name_prefix="genius-outside")
                         if outside and seed_pairs else None)
-        outside_futs: list[tuple[dict, str, float, object]] = []
+        outside_futs: list[tuple[dict, str, str, float, object]] = []
         try:
             if outside_pool is not None:
                 for s, seed in seed_pairs[:OUTSIDE_SEEDS]:
+                    vid = s["track"]["video_id"]
                     weight = max(s["score"], 0.1) ** 0.5
-                    outside_futs.append((seed, f"radio:{s['track']['video_id']}", weight, outside_pool.submit(outside, seed)))
+                    outside_futs.append((seed, vid, f"radio:{vid}", weight, outside_pool.submit(outside, seed)))
 
             for s, seed in seed_pairs:
-                tracks = radio_for(s, f"radio:{s['track']['video_id']}", resolved_seed=seed)
+                vid = s["track"]["video_id"]
+                tracks = radio_for(s, f"radio:{vid}", resolved_seed=seed)
                 if tracks:
                     radios.append((s, tracks))
+                    seed_tracks.setdefault(vid, []).extend(tracks)
+                    seed_neighbors.setdefault(vid, set()).update(_lead(t) for t in tracks if _lead(t))
 
-            for seed, source, weight, fut in outside_futs:
+            for seed, vid, source, weight, fut in outside_futs:
                 remaining = outside_deadline - time.monotonic()
                 if remaining <= 0:
                     fut.cancel()
@@ -405,7 +497,11 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     logger.exception("outside recommendations for %s failed", seed.get("video_id"))
                     fut.cancel()
                     continue
-                vote_outside(seed, source, weight, votes=votes)
+                joined = vote_outside(seed, source, weight, votes=votes)
+                if joined:
+                    seed_tracks.setdefault(vid, []).extend(joined)
+                    # Prefer outside Spotify/SoundCloud neighbors for vibe clustering (less noise than generic YTM).
+                    seed_neighbors[vid] = {_song_key(t) for t in joined} | {_lead(t) for t in joined if _lead(t)}
         finally:
             if outside_pool is not None:
                 outside_pool.shutdown(wait=False, cancel_futures=True)
@@ -509,7 +605,12 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                         logger.exception("unreadable song row on artist %s; skipped", r.get("browseId"))
             pool.add("explore", explore, 0.7)
 
-        rank = _Ranker(pool, affinity, hist, shown)
+        recent_artists = {
+            _lead(scores[v]["track"])
+            for v, ts in hist["last"].items()
+            if now - ts <= RECENT_WINDOW and v in scores and _lead(scores[v]["track"])
+        }
+        rank = _Ranker(pool, affinity, hist, shown, recent_artists=recent_artists)
 
         # Quick picks: the top of the ranking, with a fixed share for artists you've never played.
         ranked = rank.order([e["track"] for e in pool.c.values()])
@@ -539,6 +640,24 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         if again:
             shelves.append({"id": "listen-again", "title": "Listen again", "subtitle": "Favourites you haven't played lately",
                             "owner_only": True, "items": again})
+
+        # Vibe-clustered mixes: keep distinct multi-seed moods/genres in separate shelves instead of one blended pool.
+        clusters = [c for c in _cluster_seeds(seed_neighbors, seeds) if len(c) >= 2]
+        if len(clusters) >= 2:
+            for ci, cluster in enumerate(clusters[:3], start=1):
+                cands = [t for s in cluster for t in seed_tracks.get(s["track"]["video_id"], [])]
+                items = used.take(rank.order(cands), SHELF_SIZE, per_artist=3)
+                if len(items) < 3:
+                    continue
+                names = [(s["track"].get("artists") or [""])[0] for s in cluster if (s["track"].get("artists") or [""])[0]]
+                label = " & ".join(names[:2]) if names else f"Vibe {ci}"
+                shelves.append({
+                    "id": f"vibe-{ci}",
+                    "title": f"{label} Vibe",
+                    "subtitle": "Cohesive mix from Spotify & YouTube radios",
+                    "seeds": [s["track"] for s in cluster],
+                    "items": items,
+                })
 
         for s, tracks in artist_mixes:
             name = (s["track"].get("artists") or ["This artist"])[0]

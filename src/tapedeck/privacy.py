@@ -170,10 +170,11 @@ class Filter:
     def feed(self, shelves: list[dict]) -> list[dict]:
         out = []
         for s in shelves:
-            if not self.owner and (s.get("owner_only") or (s.get("seed") and self.hidden(s["seed"]))):
+            hidden_seeds = any(self.hidden(t) for t in (s.get("seeds") or []))
+            if not self.owner and (s.get("owner_only") or (s.get("seed") and self.hidden(s["seed"])) or hidden_seeds):
                 continue  # a shelf built from a private song would reveal it ("Because you played …")
             items = self.tracks(s.get("items") or [])
             if items:
-                shelf = {k: v for k, v in s.items() if k not in ("items", "seed")}
+                shelf = {k: v for k, v in s.items() if k not in ("items", "seed", "seeds")}
                 out.append({**shelf, "items": items})
         return out

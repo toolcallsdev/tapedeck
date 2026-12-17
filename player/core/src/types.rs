@@ -41,18 +41,30 @@ impl Track {
     }
 
     /// A link friends can open without Tapedeck: a song goes through song.link (it opens in Spotify, Apple Music
-    /// or YouTube), albums, playlists and artists go to YouTube Music. Same links as the web app's Share.
+    /// or YouTube), Spotify catalog items go to open.spotify.com, and YouTube Music items go to YouTube Music.
     pub fn share_link(&self) -> Option<String> {
         const YTM: &str = "https://music.youtube.com";
+        fn spotify_web_url(raw: &str, expected_kind: &str) -> Option<String> {
+            let rest = raw.strip_prefix("spotify:")?;
+            let (kind, id) = rest.split_once(':')?;
+            if kind == expected_kind && id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                Some(format!("https://open.spotify.com/{kind}/{id}"))
+            } else {
+                None
+            }
+        }
         match self.kind {
             Kind::Song => self.video_id.as_ref().map(|v| format!("https://song.link/y/{v}")),
-            Kind::Album => self.album_id.as_ref().map(|a| format!("{YTM}/browse/{a}")),
+            Kind::Album => self.album_id.as_ref().map(|a| spotify_web_url(a, "album").unwrap_or_else(|| format!("{YTM}/browse/{a}"))),
             // Tapedeck's own playlists ("td-") live only on this server: there is no public link.
             Kind::Playlist => {
                 let id = self.playlist_id.as_deref().filter(|id| !id.starts_with("td-"))?;
-                Some(format!("{YTM}/playlist?list={}", id.strip_prefix("VL").unwrap_or(id)))
+                Some(
+                    spotify_web_url(id, "playlist")
+                        .unwrap_or_else(|| format!("{YTM}/playlist?list={}", id.strip_prefix("VL").unwrap_or(id))),
+                )
             }
-            Kind::Artist => self.artist_id.as_ref().map(|a| format!("{YTM}/channel/{a}")),
+            Kind::Artist => self.artist_id.as_ref().map(|a| spotify_web_url(a, "artist").unwrap_or_else(|| format!("{YTM}/channel/{a}"))),
         }
     }
 
@@ -114,6 +126,8 @@ pub struct SearchAll {
     pub albums: Vec<Track>,
     #[serde(default)]
     pub artists: Vec<Track>,
+    #[serde(default)]
+    pub playlists: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

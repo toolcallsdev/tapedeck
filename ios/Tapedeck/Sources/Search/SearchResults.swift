@@ -40,7 +40,7 @@ struct SearchResultsList: View {
             }
             Color.clear.frame(height: 24)
         }
-        .padding(.top, 4)
+        .padding(.top, 12)
     }
 
     @ViewBuilder private var everything: some View {

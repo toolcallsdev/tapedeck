@@ -86,7 +86,7 @@ struct BrowseTile: View {
                 .overlay(alignment: .topLeading) {
                     Text(spec.title).font(DS.font(16, .bold, relativeTo: .headline)).foregroundStyle(.white)
                         .lineLimit(compact ? 2 : 3).multilineTextAlignment(.leading)
-                        .padding(12).padding(.trailing, compact ? 36 : 0)
+                        .padding(12)
                 }
                 .overlay(alignment: .bottomTrailing) {
                     Group {
@@ -190,6 +190,7 @@ struct SearchLanding: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: 12)
             if !recents.isEmpty {
                 HomeSectionHeader(title: "Recent searches")
                 VStack(spacing: 0) {

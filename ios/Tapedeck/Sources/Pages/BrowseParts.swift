@@ -10,16 +10,18 @@ import TapeDeckKit
 extension View {
     /// Gives a page's rows their `BrowseActions`, pushes the album, artist or playlist page a row opens, and shows
     /// a failed action's reason. The page must be inside a `NavigationStack`.
-    func browseHost(_ actions: BrowseActions) -> some View { modifier(BrowseHost(actions: actions)) }
+    func browseHost(_ actions: BrowseActions, pushes: Bool = true) -> some View { modifier(BrowseHost(actions: actions, pushes: pushes)) }
 }
 
 private struct BrowseHost: ViewModifier {
     @Bindable var actions: BrowseActions
+    /// false: the page pushes `actions.page` through its own path (Your Library), so this registers no destination.
+    var pushes = true
 
     func body(content: Content) -> some View {
         content
             .environment(actions)
-            .navigationDestination(item: $actions.page) { BrowsePage(page: $0) }
+            .navigationDestination(item: pushes ? $actions.page : .constant(nil)) { BrowsePage(page: $0) }
             .alert(actions.notice ?? "", isPresented: Binding(get: { actions.notice != nil }, set: { if !$0 { actions.notice = nil } })) {
                 Button("OK", role: .cancel) {}
             }

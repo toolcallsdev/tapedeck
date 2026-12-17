@@ -114,6 +114,7 @@ final class Session {
 
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
     func signedOut() {
+        HomeFeedCache.clear()
         Keychain.delete()
         client = nil
         Outbox.app.setAccount(nil, sender: nil)

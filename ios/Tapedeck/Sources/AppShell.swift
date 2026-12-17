@@ -79,7 +79,7 @@ struct AppShell: View {
         .overlay {
             Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.rootToastLift).allowsHitTesting(false)
         }
-        .sheet(isPresented: $router.accountOpen) {
+        .sheet(isPresented: $router.accountOpen, onDismiss: { router.accountPath.removeAll() }) {
             AccountSheet()
                 .environment(session).environment(player).environment(router).environment(link)
         }
@@ -252,7 +252,7 @@ struct Dock: View {
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
     }
 
-    private func onTab(_ t: Router.Tab) -> Bool { router.account == nil && router.tab == t }
+    private func onTab(_ t: Router.Tab) -> Bool { router.tab == t }
 
     /// `.p-tabs a`: a 22 pt icon over an 11 pt label; the current tab is `text` on `fill-2` with the filled icon.
     private func tab(_ t: Router.Tab, _ icon: Icon) -> some View {
@@ -275,6 +275,7 @@ struct Dock: View {
 /// The floating mini player (the web's `.p-capsule`, the Mac's `capsule_390`): cover, title and artists, play or
 /// pause, next, and a 2 pt line of how far the song is.
 struct MiniCapsule: View {
+    @Environment(\.nowPlayingZoom) private var zoom
     @Environment(Player.self) private var player
     @Environment(Router.self) private var router
 
@@ -284,7 +285,8 @@ struct MiniCapsule: View {
         HStack(spacing: Th.pCapsuleItemGap) {
             Button { router.nowPlayingOpen = true } label: {
                 HStack(spacing: Th.pCapsuleTextGap) {
-                    Cover(url: player.current?.cover, px: 96, size: Th.coverCapsule390, radius: Th.rShelfCover)
+                    Cover(url: player.current?.cover, px: 600, size: Th.coverCapsule390, radius: Th.rShelfCover)
+                        .nowPlayingSource(zoom)
                     // `.p-t`: flex 1, so the title and artists use every point up to the buttons before they cut.
                     VStack(alignment: .leading, spacing: 0) {
                         Text(player.current?.title ?? "").style(Th.title).lineLimit(1)

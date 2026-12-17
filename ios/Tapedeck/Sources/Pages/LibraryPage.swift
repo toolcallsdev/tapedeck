@@ -76,7 +76,9 @@ struct LibraryPage: View {
                         withAnimation(.snappy(duration: 0.2)) { searching.toggle() }
                         if !searching { query = "" }
                     }
-                    HeaderTool(symbol: "plus", label: "Create", id: "library-create") { creating = true }
+                    if !model.forbidden {
+                        HeaderTool(symbol: "plus", label: "Create", id: "library-create") { creating = true }
+                    }
                 }
                 if searching {
                     LibraryFindField(prompt: "Find in Your Library", text: $query)
@@ -99,7 +101,7 @@ struct LibraryPage: View {
             }
             .background(DS.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
-            .browseHost(actions)
+            .browseHost(actions, pushes: false)
             .navigationDestination(for: LibraryRoute.self) { route in
                 destination(route)
                     .background(DS.bg.ignoresSafeArea())
@@ -107,6 +109,7 @@ struct LibraryPage: View {
                     .toolbarColorScheme(.dark, for: .navigationBar)
             }
             .onChange(of: actions.page) { _, p in if let p { actions.page = nil; path.append(.page(p)) } }
+            .onChange(of: router.section) { _, s in go(s) }
         }
         .tint(DS.text)
     }
@@ -233,6 +236,10 @@ struct LibraryPage: View {
         switch model.lists {
         case .failed(let words) where !model.forbidden:
             Banner(message: words).padding(.horizontal, DS.inset).padding(.vertical, 8)
+        case .failed(let words) where filter == .playlists || entries.isEmpty:
+            // This sign-in may not use playlists (an agent token): say so instead of offering ones it can't make.
+            DSEmpty(symbol: "lock", title: "Playlists aren't available here", message: words)
+                .padding(.top, 48)
         case .idle, .loading:
             if entries.isEmpty { LoadingDots() }
         default:
@@ -345,17 +352,24 @@ struct LibraryPage: View {
         }
     }
 
+    /// Opens a place in Your Library (a Search tile, or `-TapedeckOpen`), then forgets it, so the next visit to the
+    /// tab opens on the library itself.
+    private func go(_ section: Router.Section) {
+        switch section {
+        case .likes: path = [.likes]
+        case .history: path = [.history]
+        case .activity: path = [.activity]
+        case .playlists: path = []; filter = .playlists
+        case .library: return
+        }
+        router.section = .library
+    }
+
     /// `-TapedeckOpen Likes|Playlists|History|Activity|Library` still work: each lands on its place in this layout.
     private func applyLaunch() {
         guard !launched else { return }
         launched = true
-        switch router.section {
-        case .likes: path = [.likes]
-        case .history: path = [.history]
-        case .activity: path = [.activity]
-        case .playlists: filter = .playlists
-        case .library: break
-        }
+        go(router.section)
         #if DEBUG
         switch BrowseDemo.argument("-TapedeckLibrary") {
         case "grid": grid = true

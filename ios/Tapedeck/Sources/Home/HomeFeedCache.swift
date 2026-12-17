@@ -6,6 +6,8 @@ import TapeDeckKit
 @MainActor
 enum HomeFeedCache {
     private static var memory: [String: Feed] = [:]
+    /// Keys with no saved file, so a page that asks on every render reads the disk once, not every time.
+    private static var misses: Set<String> = []
 
     /// nil in demo mode (the recorded feed is already on hand) and when nobody is signed in.
     private static func key(_ session: Session) -> String? {
@@ -26,7 +28,11 @@ enum HomeFeedCache {
     static func cached(_ session: Session) -> Feed? {
         guard let key = key(session) else { return nil }
         if let feed = memory[key] { return feed }
-        guard let data = try? Data(contentsOf: file(key)), let feed = try? Client.decoder.decode(Feed.self, from: data) else { return nil }
+        if misses.contains(key) { return nil }
+        guard let data = try? Data(contentsOf: file(key)), let feed = try? Client.decoder.decode(Feed.self, from: data) else {
+            misses.insert(key)
+            return nil
+        }
         memory[key] = feed
         return feed
     }
@@ -35,11 +41,20 @@ enum HomeFeedCache {
     static func save(_ feed: Feed, for session: Session) {
         guard let key = key(session) else { return }
         memory[key] = feed
+        misses.remove(key)
         let url = file(key)
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(feed) else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
+    }
+
+    /// Forgets every saved feed (sign-out), so the next account never opens on this one's Home.
+    static func clear() {
+        memory.removeAll()
+        misses.removeAll()
+        let dir = file("").deletingLastPathComponent()
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
     }
 }

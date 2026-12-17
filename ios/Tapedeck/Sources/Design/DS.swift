@@ -44,20 +44,20 @@ enum DS {
         .system(size: UIFontMetrics(forTextStyle: style).scaledValue(for: size), weight: weight)
     }
     /// Spotify's page titles ("Your Library", "Search") and section titles ("Start listening").
-    static let pageTitle = font(24, .bold, relativeTo: .title2)
-    static let sectionTitle = font(22, .bold, relativeTo: .title2)
+    static var pageTitle: Font { font(24, .bold, relativeTo: .title2) }
+    static var sectionTitle: Font { font(22, .bold, relativeTo: .title2) }
     /// Apple Music's album and playlist title (centred under the art).
-    static let collectionTitle = font(22, .bold, relativeTo: .title2)
+    static var collectionTitle: Font { font(22, .bold, relativeTo: .title2) }
     /// Spotify's artist name over the hero photo.
-    static let heroTitle = font(48, .heavy, relativeTo: .largeTitle)
-    static let rowTitle = font(16, .regular, relativeTo: .body)
-    static let rowSubtitle = font(14, .regular, relativeTo: .subheadline)
-    static let cardTitle = font(14, .bold, relativeTo: .subheadline)
-    static let caption = font(13, .regular, relativeTo: .footnote)
-    static let chipLabel = font(14, .medium, relativeTo: .subheadline)
-    static let link = font(14, .bold, relativeTo: .subheadline)
-    static let button = font(16, .bold, relativeTo: .headline)
-    static let small = font(12, .regular, relativeTo: .caption1)
+    static var heroTitle: Font { font(48, .heavy, relativeTo: .largeTitle) }
+    static var rowTitle: Font { font(16, .regular, relativeTo: .body) }
+    static var rowSubtitle: Font { font(14, .regular, relativeTo: .subheadline) }
+    static var cardTitle: Font { font(14, .bold, relativeTo: .subheadline) }
+    static var caption: Font { font(13, .regular, relativeTo: .footnote) }
+    static var chipLabel: Font { font(14, .medium, relativeTo: .subheadline) }
+    static var link: Font { font(14, .bold, relativeTo: .subheadline) }
+    static var button: Font { font(16, .bold, relativeTo: .headline) }
+    static var small: Font { font(12, .regular, relativeTo: .caption1) }
 
     // MARK: size and space
     static let inset: CGFloat = 16

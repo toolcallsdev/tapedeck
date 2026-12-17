@@ -53,19 +53,21 @@ struct SongSheet: View {
                         guard session.demoFeed == nil, let client = session.client else { return }
                         Task { try? await client.event(track, isLiked ? .unlike : .like) }
                     }
-                    if ShelfQueue.playable(track) {
+                    if ShelfQueue.playable(track) && !PlaylistsModel.shared.forbidden {
                         row("plus.circle", "Add to playlist", id: "song-add-to-playlist", stays: true) {
                             withAnimation(.snappy) { addingToPlaylist = true }
                         }
                     }
                 }
-                row("text.line.first.and.arrowtriangle.forward", "Play next", id: "song-play-next") {
-                    enqueue(next: true)
-                    player.showNotice("Playing next: \(track.title)", seconds: 3)
-                }
-                row("text.badge.plus", "Add to queue", id: "song-add-to-queue") {
-                    enqueue(next: false)
-                    player.showNotice("Added to queue", seconds: 3)
+                if ShelfQueue.playable(track) {
+                    row("text.line.first.and.arrowtriangle.forward", "Play next", id: "song-play-next") {
+                        enqueue(next: true)
+                        player.showNotice("Playing next: \(track.title)", seconds: 3)
+                    }
+                    row("text.badge.plus", "Add to queue", id: "song-add-to-queue") {
+                        enqueue(next: false)
+                        player.showNotice("Added to queue", seconds: 3)
+                    }
                 }
                 if let link = track.songLink, let url = URL(string: link) {
                     ShareLink(item: url) {
@@ -74,9 +76,11 @@ struct SongSheet: View {
                     .buttonStyle(SheetRow())
                     .accessibilityIdentifier("song-share")
                 }
-                row("link", "Copy link", id: "song-copy-link") {
-                    UIPasteboard.general.string = track.songLink
-                    player.showNotice("Link copied", seconds: 2)
+                if let link = track.songLink {
+                    row("link", "Copy link", id: "song-copy-link") {
+                        UIPasteboard.general.string = link
+                        player.showNotice("Link copied", seconds: 2)
+                    }
                 }
             }
             .padding(.bottom, 24)
@@ -160,13 +164,16 @@ final class CoverLoader {
                 // phone network must not leave a grey square until the row scrolls away and back.
                 for attempt in 0..<3 {
                     if Task.isCancelled { return nil }
-                    if let (data, resp) = try? await sess.data(from: url),
-                       (resp as? HTTPURLResponse)?.statusCode == 200,
-                       let img = UIImage(data: data) {
-                        // Decode here, off the main thread, so the first draw of a cover never stalls a scroll.
-                        return await img.byPreparingForDisplay() ?? img
+                    if let (data, resp) = try? await sess.data(from: url) {
+                        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        if status == 200, let img = UIImage(data: data) {
+                            // Decode here, off the main thread, so the first draw of a cover never stalls a scroll.
+                            return await img.byPreparingForDisplay() ?? img
+                        }
+                        // The server answered and the cover isn't there (404, 403…): trying again won't change that.
+                        if (400..<500).contains(status) { return nil }
                     }
-                    try? await Task.sleep(for: .seconds(Double(attempt + 1)))
+                    if attempt < 2 { try? await Task.sleep(for: .seconds(Double(attempt + 1))) }
                 }
                 return nil
             }.value

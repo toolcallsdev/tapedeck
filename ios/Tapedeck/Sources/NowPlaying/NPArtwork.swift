@@ -34,7 +34,9 @@ struct NPArtwork: View {
             .task(id: url) {
                 guard let url else { shown = nil; return }
                 if let hit = CoverLoader.shared.cached(url) { shown = hit; return }
-                guard let loaded = await CoverLoader.shared.load(url), !Task.isCancelled else { return }
+                let loaded = await CoverLoader.shared.load(url)
+                guard !Task.isCancelled else { return }
+                // A cover that can't load shows the note, never the previous song's cover.
                 withAnimation(.easeInOut(duration: 0.35)) { shown = loaded }
             }
     }

@@ -24,12 +24,20 @@ struct DownloadsPage: View {
         let entries = store.index.entries
         Group {
             if entries.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    title(nil)
-                    empty.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                empty.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 list(entries)
+            }
+        }
+        .toolbar {
+            if !entries.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Remove all downloads", systemImage: "trash", role: .destructive) { confirmRemoveAll = true }
+                    } label: { Image(systemName: "ellipsis").font(.system(size: 17, weight: .bold)) }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("downloads-remove-all")
+                }
             }
         }
         .task {
@@ -76,36 +84,20 @@ struct DownloadsPage: View {
         }
     }
 
-    /// The page title and, with downloads, the count line and the page's buttons (the Mac's `page_head`).
-    private func title(_ index: OfflineIndex?) -> some View {
-        let pillLift = (Th.minTap - Th.buttonH) / 2
-        return VStack(alignment: .leading, spacing: Th.s4) {
-            Text("Downloads").style(Th.pageTitle390).lineLimit(1).accessibilityAddTraits(.isHeader)
-            if let index {
-                Text(countLine(index)).style(Th.secondary, Th.text3)
-                HStack(spacing: Th.s8) {
-                    let canPlay = !index.done.isEmpty
-                    Button(action: playAll) {
-                        HStack(spacing: Th.hintGap) {
-                            Glyph(icon: .play, size: Th.iconXs, fill: true)
-                            Text("Play all").style(Th.button)
-                        }
-                    }
-                    .buttonStyle(PillButton())
-                    .disabled(!canPlay)
-                    .opacity(canPlay ? 1 : Th.disabled)
+    /// With downloads: the count line and the mint play button. (The page's title is the navigation bar's.)
+    @ViewBuilder private func title(_ index: OfflineIndex?) -> some View {
+        if let index {
+            HStack {
+                Text(countLine(index)).font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                Spacer()
+                PlayCircleButton(size: 48) { playAll() }
+                    .disabled(index.done.isEmpty)
+                    .opacity(index.done.isEmpty ? 0.4 : 1)
                     .accessibilityIdentifier("downloads-play-all")
-                    Button { confirmRemoveAll = true } label: { Text("Remove all").style(Th.button) }
-                        .buttonStyle(PillButton())
-                        .accessibilityIdentifier("downloads-remove-all")
-                }
-                .padding(.top, Th.s12 - pillLift)
             }
+            .padding(.horizontal, DS.inset)
+            .padding(.vertical, 8)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, Th.titleTop390)
-        .padding(.bottom, index == nil ? Th.titleGap390 : Th.titleGap390 - pillLift)
-        .padding(.horizontal, Th.pageInset390)
     }
 
     /// "11 songs · 46 MB", and how many are still on their way.
@@ -114,18 +106,10 @@ struct DownloadsPage: View {
         return waiting == 0 ? index.summary : "\(index.summary) · \(waiting) downloading"
     }
 
-    /// The Mac's `.empty` layout: glyph, title, one line.
     private var empty: some View {
-        VStack(spacing: 0) {
-            Glyph(icon: .download, size: Th.iconEmpty, color: Th.text3)
-            Text("Nothing downloaded yet").style(Th.emptyTitle).padding(.top, Th.emptyIconGap)
-            Text("Touch and hold a song, album or playlist, then choose Download to iPhone. Downloads play with no signal.")
-                .style(Th.bodySm, Th.text3).multilineTextAlignment(.center)
-                .frame(maxWidth: Th.emptyLineW).padding(.top, Th.emptyGap)
-        }
-        .padding(.horizontal, Th.pageInset390)
-        .padding(.bottom, Th.emptyLift)
-        .accessibilityElement(children: .combine)
+        DSEmpty(symbol: "arrow.down.circle", title: "Nothing downloaded yet",
+                message: "Touch and hold a song, album or playlist, then choose Download to iPhone. Downloads play with no signal.")
+            .padding(.bottom, 48)
     }
 
     private func playAll() {
@@ -157,23 +141,23 @@ struct DownloadRow: View {
     let expected: Int64?
 
     var body: some View {
-        HStack(spacing: Th.s12) {
-            Cover(url: entry.track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(entry.track.title).style(Th.title).lineLimit(1)
-                if !entry.track.artistLine.isEmpty {
-                    Text(entry.track.artistLine).style(Th.secondary, Th.text2).lineLimit(1)
-                }
+        HStack(spacing: 12) {
+            Cover(url: entry.track.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.track.title).font(DS.rowTitle).foregroundStyle(DS.text).lineLimit(1)
+                Text(entry.track.rowSubtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
             }
-            Spacer(minLength: Th.s8)
+            Spacer(minLength: 8)
             switch entry.state {
-            case .done: Text(OfflineSize.text(entry.bytes)).style(Th.num, Th.text3)
-            case .waiting: Text(progress).style(Th.num, Th.text3)
-            case .failed: Text("Couldn't download").style(Th.secondary, Th.danger)
+            case .done:
+                Image(systemName: "arrow.down.circle.fill").font(.system(size: 20)).foregroundStyle(DS.accent)
+                    .accessibilityLabel(OfflineSize.text(entry.bytes))
+            case .waiting: Text(progress).font(DS.caption).foregroundStyle(DS.text2)
+            case .failed: Text("Couldn't download").font(DS.caption).foregroundStyle(DS.danger)
             }
         }
-        .frame(minHeight: Th.quickRow390)
-        .padding(.horizontal, Th.pageInset390)
+        .frame(minHeight: DS.rowPitch)
+        .padding(.horizontal, DS.inset)
         .accessibilityElement(children: .combine)
     }
 

@@ -9,10 +9,8 @@ final class Router {
     /// `-TapedeckOpen` takes.)
     enum Tab: String { case discover = "Discover", library = "Library", search = "Search" }
     /// The pages of the Library tab.
-    enum Section: String, CaseIterable, Identifiable {
-        case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity"
-        var id: Self { self }
-    }
+    /// Names `-TapedeckOpen` takes; Your Library maps each to its place (Liked Songs and history push, Playlists is a chip).
+    enum Section: String { case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity" }
     /// The pages of the account sheet (the avatar at the top left of every tab opens it, as Spotify's).
     enum Account: String, CaseIterable, Hashable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
 
@@ -120,14 +118,10 @@ struct AppShell: View {
     }
 }
 
-/// The Library tab's top: "Your Library" and its page pills. (The Library lane replaces this with Spotify's chips.)
+/// Your Library draws its own top row (`TabHeader`, chips, sort row) inside its navigation stack, so nothing sits
+/// above it. (Kept so the tab frames compile unchanged.)
 struct LibraryTop: View {
-    var body: some View {
-        VStack(spacing: 0) {
-            TabHeader("Your Library")
-            SectionPills()
-        }
-    }
+    var body: some View { EmptyView() }
 }
 
 // MARK: Now Playing's zoom out of the mini player (Apple Music, iOS 18 and later)
@@ -170,13 +164,7 @@ struct ShellPages: View {
                     .accessibilityHidden(!onHome)
             }
             if current == .library {
-                switch router.section {
-                case .library: LibraryPage()
-                case .likes: LikesPage()
-                case .playlists: PlaylistsPage()
-                case .history: HistoryPage()
-                case .activity: ActivityPage()
-                }
+                LibraryPage()
             } else if current == .search {
                 SearchPage()
             }
@@ -186,62 +174,8 @@ struct ShellPages: View {
 }
 
 
-/// The Library tab's pages in one sideways row (the Mac frame's page pills: 36 pt high, the current one white).
-struct SectionPills: View {
-    @Environment(Router.self) private var router
-    /// Where the row shows its pills (the first one's left edge to the last one's right edge), and the width the
-    /// row shows.
-    @State private var pills: CGRect = .zero
-    @State private var rowW: CGFloat = 0
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Th.s4) {
-                    ForEach(Router.Section.allCases) { s in
-                        let on = s == router.section
-                        Button { router.section = s } label: { ChoicePill(label: s.rawValue, on: on) }
-                        .buttonStyle(PressFade())
-                        .accessibilityAddTraits(on ? .isSelected : [])
-                        .accessibilityIdentifier("section-\(s.rawValue.lowercased())")
-                        .id(s)
-                    }
-                }
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { pills = $0 }
-            }
-            // The first pill starts at the 16 pt page margin, as the page's text does, and the row keeps 16 pt of
-            // slack after the last pill, so scrolled to its end the last pill stops 16 pt from the edge.
-            .contentMargins(.horizontal, Th.pageInset390, for: .scrollContent)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowW = $0 }
-            // While the row (its pills and the 16 pt after the last one) is wider than the screen, its last 28 pt
-            // fade out, so the row reads as more to scroll to. 28 reaches into the last pill's label; 16 would fade
-            // only the empty margin. Scrolled to its end, or with every pill and its margin on screen, no fade.
-            // Scrolled away from its start, the first 16 pt fade the same way, so a pill cut by the left edge reads
-            // as more to scroll back to.
-            .mask {
-                HStack(spacing: 0) {
-                    LinearGradient(colors: [.black.opacity(clippedLeft ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: Th.s16)
-                    Color.black
-                    LinearGradient(colors: [.black, .black.opacity(overflows ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: Th.s28)
-                }
-            }
-            .onChange(of: router.section) { _, s in withAnimation { proxy.scrollTo(s, anchor: .center) } }
-            .onAppear { proxy.scrollTo(router.section, anchor: .center) }
-        }
-    }
-
-    /// The row runs past the right edge of the screen: the last pill or the margin after it is off screen.
-    private var overflows: Bool { rowW > 0 && pills.maxX + Th.pageInset390 > rowW + Self.slop }
-    /// The first pill has scrolled past the left edge of the screen.
-    private var clippedLeft: Bool { rowW > 0 && pills.minX < -Self.slop }
-    /// Layout rounding, so a row that fits exactly doesn't flicker the fade on.
-    private static let slop: CGFloat = 0.5
-}
-
 /// One pill of a row of choices (the Mac frame's page pills): 36 pt high in a 44 pt tap target, the chosen one
-/// white. The Library tab's pages and the Search kinds are rows of these.
+/// white. The Search kinds are rows of these.
 struct ChoicePill: View {
     let label: String
     let on: Bool

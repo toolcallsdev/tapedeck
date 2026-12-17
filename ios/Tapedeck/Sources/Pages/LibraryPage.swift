@@ -1,134 +1,393 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Library: the songs downloaded into the server's Navidrome library, newest first (the Mac app's `library_view`).
-/// A filter over the title, artists and album, Play all, then song rows with the owned check. A tap plays the song
-/// with the rest of the list after it. A row the signed-in person may undo offers "Undo this download".
+/// Your Library, as Spotify's: the avatar, "Your Library", search and "+"; filter chips that collapse to one; a sort
+/// row with a list or grid toggle; then Liked Songs and Recently played pinned over the playlists, albums and artists.
+/// Playlists open on the Playlists model's own screens (`PlaylistDetailView`, `PlaylistImportView`); Liked Songs,
+/// history, activity and downloads push inside this tab's stack.
 struct LibraryPage: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
-    @State private var rows: [Track]?
-    @State private var failure: ClientError?
-    @State private var filter = ""
+    @Environment(Router.self) private var router
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var model = PlaylistsModel.shared
+    @State private var store = LibraryStore()
+    @State private var actions = BrowseActions()
+    @State private var path: [LibraryRoute] = []
+    @State private var filter: LibraryFilter?
+    @AppStorage("library.sort") private var sortName = LibrarySort.recents.rawValue
+    @AppStorage("library.grid") private var grid = false
+    @State private var searching = false
+    @State private var query = ""
+    @State private var creating = false
+    @State private var bringing = false
+    @State private var linkFirst = false
+    @State private var gridWidth: CGFloat = 393
     @State private var toast: String?
-    /// The download job whose Undo waits for the confirmation.
     @State private var undoJob = 0
     @State private var askUndo = false
+    @State private var launched = false
+
+    private var sort: LibrarySort { LibrarySort(rawValue: sortName) ?? .recents }
+    private var demo: Bool { session.demoFeed != nil }
+
+    private enum Screen { case list, playlist, bring }
+    private var screen: Screen { bringing ? .bring : model.openID != nil ? .playlist : .list }
 
     var body: some View {
-        let shown = LibraryText.filter(rows ?? [], filter)
-        LibraryScroll(refresh: { await load() }) {
-            LibraryTitle(title: "Library", sub: "Downloaded to Navidrome, newest first")
-            tools(shown)
-            list(shown)
+        ZStack {
+            stack.opacity(screen == .list ? 1 : 0).allowsHitTesting(screen == .list)
+            switch screen {
+            case .list: EmptyView()
+            case .playlist:
+                PlaylistDetailView(model: model).background(DS.bg.ignoresSafeArea()).transition(.move(edge: .trailing))
+            case .bring:
+                PlaylistImportView(model: model, linkFirst: linkFirst) { bringing = false }
+                    .background(DS.bg.ignoresSafeArea()).transition(.move(edge: .trailing))
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .playlistToast(model.toast)
         .libraryToast($toast)
-        // The Mac undoes at once. On a phone a tap is easy to make by accident and this deletes files, so it asks
-        // first, in the web player's words.
+        .animation(reduceMotion ? nil : .easeOut(duration: Th.motionPush), value: screen)
+        .sheet(isPresented: $creating) {
+            LibraryCreateSheet(
+                newPlaylist: { creating = false; Task { await model.newPlaylist() } },
+                importLink: { creating = false; linkFirst = true; bringing = true },
+                bring: { creating = false; linkFirst = false; bringing = true })
+        }
         .confirmationDialog("Delete the files download #\(undoJob) added to your library?", isPresented: $askUndo, titleVisibility: .visible) {
             Button("Undo", role: .destructive) { Task { await undo(undoJob) } }
         }
-        .task { await load() }
+        .task(id: session.client?.token) { await run() }
+        .task(id: coverKey) { await store.loadCovers(model.lists.ready ?? [], client: session.client, demo: demo) }
+        .onAppear { applyLaunch() }
     }
 
-    /// Play all, then the filter field (it looks like the Mac's search pill). Play all leads, at the page edge, as it
-    /// does on Likes and on the web player's phone song lists (`.p-btns`); the field fills the rest of the row at the
-    /// pill's height.
-    private func tools(_ shown: [Track]) -> some View {
-        HStack(spacing: Th.s8) {
-            PlayAllPill { play(shown, at: 0) }
-                .disabled(shown.isEmpty)
-                .accessibilityIdentifier("library-play-all")
-            HStack(spacing: Th.searchGap) {
-                Glyph(icon: .search, size: Th.iconSearch, color: Th.text3)
-                TextField("", text: $filter, prompt: Text("Filter").foregroundStyle(Th.text3))
-                    .font(Th.font(Th.bodySm))
-                    .foregroundStyle(Th.text)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .accessibilityIdentifier("library-filter")
+    private var coverKey: String { (model.lists.ready ?? []).map { "\($0.id)\($0.count)" }.joined(separator: ",") }
+
+    // MARK: the stack
+
+    private var stack: some View {
+        NavigationStack(path: $path) {
+            VStack(spacing: 0) {
+                TabHeader("Your Library") {
+                    HeaderTool(symbol: "magnifyingglass", label: "Search your library", id: "library-search") {
+                        withAnimation(.snappy(duration: 0.2)) { searching.toggle() }
+                        if !searching { query = "" }
+                    }
+                    HeaderTool(symbol: "plus", label: "Create", id: "library-create") { creating = true }
+                }
+                if searching {
+                    LibraryFindField(prompt: "Find in Your Library", text: $query)
+                        .padding(.horizontal, DS.inset).padding(.bottom, 8)
+                        .transition(.opacity)
+                }
+                ChipRow(items: LibraryFilter.allCases, label: { $0.rawValue }, selection: $filter, collapses: true)
+                    .frame(height: DS.minTap)
+                if filter != .downloaded {
+                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: gridBinding)
+                        .padding(.top, 4)
+                }
+                ScrollView {
+                    content
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+                    Color.clear.frame(height: 24)
+                }
+                .refreshable { await reload() }
+                .scrollDismissesKeyboard(.immediately)
             }
-            .padding(.leading, Th.searchPadL)
-            .padding(.trailing, Th.searchPadR)
-            .frame(maxWidth: .infinity, minHeight: Th.buttonH)
-            .background(Th.fill1, in: Capsule())
-            .overlay(Capsule().strokeBorder(Th.line, lineWidth: Th.lineW))
-            .frame(minHeight: Th.minTap)
+            .background(DS.bg.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .browseHost(actions)
+            .navigationDestination(for: LibraryRoute.self) { route in
+                destination(route)
+                    .background(DS.bg.ignoresSafeArea())
+                    .toolbarBackground(DS.bg, for: .navigationBar)
+                    .toolbarColorScheme(.dark, for: .navigationBar)
+            }
+            .onChange(of: actions.page) { _, p in if let p { actions.page = nil; path.append(.page(p)) } }
         }
-        .padding(.top, Th.s12)
-        .padding(.bottom, Th.s8)
-        .padding(.horizontal, Th.pageInset390)
+        .tint(DS.text)
     }
 
-    @ViewBuilder private func list(_ shown: [Track]) -> some View {
-        if let rows {
-            if rows.isEmpty {
-                LibraryEmpty(glyph: LibraryIcon.musicNotes, title: "Nothing downloaded yet",
-                             line: "Songs you download land in your Navidrome folder and show up here.")
-            } else if shown.isEmpty {
-                LibraryEmpty(glyph: Icon.search.rawValue, title: "No songs match \(filter.trimmingCharacters(in: .whitespacesAndNewlines))",
-                             line: "Filter looks at the title, artist and album.")
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(shown.enumerated()), id: \.offset) { i, t in
-                        LibrarySongRow(track: t, playing: isPlaying(t)) { play(shown, at: i) } trailing: {
-                            LibraryGlyph(code: LibraryIcon.checkCircle, size: Th.iconSm, color: Th.accent)
-                                .frame(width: Th.stateSlot, height: Th.minTap)
-                            // The Mac's row menu (`row_menu`): Copy link, then Undo this download for a job's row.
-                            LibraryRowMenu(track: t, toast: $toast) {
-                                if let job = t.job {
-                                    Button("Undo this download", role: .destructive) {
-                                        undoJob = job
-                                        askUndo = true
-                                    }
-                                }
+    private var gridBinding: Binding<Bool> {
+        Binding(get: { grid && filter != .songs }, set: { grid = $0 })
+    }
+
+    @ViewBuilder private func destination(_ route: LibraryRoute) -> some View {
+        switch route {
+        case .likes: LikesPage().navigationTitle("Liked Songs").navigationBarTitleDisplayMode(.inline)
+        case .history: HistoryPage().navigationTitle("Recently played").navigationBarTitleDisplayMode(.inline)
+        case .activity: ActivityPage().navigationTitle("Download activity").navigationBarTitleDisplayMode(.inline)
+        case .downloads: DownloadsPage().navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
+        case .page(let page): BrowsePage(page: page)
+        }
+    }
+
+    // MARK: the list
+
+    private var q: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func matches(_ e: LibraryEntry) -> Bool {
+        q.isEmpty || e.title.localizedCaseInsensitiveContains(q) || e.creator.localizedCaseInsensitiveContains(q)
+    }
+
+    private var entries: [LibraryEntry] {
+        let playlists = store.playlistEntries(model.lists.ready ?? []).filter(matches)
+        let albums = store.albums.filter(matches), artists = store.artists.filter(matches)
+        switch filter {
+        case .playlists: return playlists.sorted(by: sort)
+        case .albums: return albums.sorted(by: sort)
+        case .artists: return artists.sorted(by: sort)
+        default:
+            if sort == .recents || sort == .added { return playlists.sorted(by: sort) + albums.sorted(by: sort) + artists.sorted(by: sort) }
+            return (playlists + albums + artists).sorted(by: sort)
+        }
+    }
+
+    private var showsPinned: Bool { (filter == nil || filter == .playlists) && (q.isEmpty || "liked songs".contains(q.lowercased())) }
+    private var showsHistory: Bool { filter == nil && (q.isEmpty || "recently played".contains(q.lowercased())) }
+
+    private var likedSubtitle: String {
+        guard let n = store.likes?.count else { return "Playlist" }
+        return "Playlist \u{2022} \(n) \(n == 1 ? "song" : "songs")"
+    }
+
+    @ViewBuilder private var content: some View {
+        switch filter {
+        case .songs: songs
+        case .downloaded: downloaded
+        default:
+            if grid { gridContent } else { listContent }
+        }
+    }
+
+    private var listContent: some View {
+        LazyVStack(spacing: 0) {
+            if showsPinned {
+                Button { path.append(.likes) } label: {
+                    LibraryListRow(title: "Liked Songs", subtitle: likedSubtitle, pinned: true) { LikedTile(size: DS.libraryArt) }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("library-liked")
+            }
+            if showsHistory {
+                Button { path.append(.history) } label: {
+                    LibraryListRow(title: "Recently played", subtitle: "History \u{2022} what you listened to") {
+                        SymbolTile(symbol: "clock.arrow.circlepath", size: DS.libraryArt)
+                    }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("library-history")
+            }
+            ForEach(entries) { e in
+                Button { open(e) } label: {
+                    LibraryListRow(title: e.title, subtitle: e.subtitle, busy: e.playlist?.state == "importing", failed: e.playlist?.state == "failed") {
+                        LibraryArt(covers: e.covers, size: DS.libraryArt, round: e.kind == .artist)
+                    }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("library-entry")
+            }
+            tail
+        }
+    }
+
+    private var side: CGFloat { max(80, (gridWidth - 2 * DS.inset - 2 * DS.inset) / 3) }
+
+    private var gridContent: some View {
+        let cols = Array(repeating: GridItem(.fixed(side), spacing: DS.inset, alignment: .top), count: 3)
+        return LazyVGrid(columns: cols, spacing: 24) {
+            if showsPinned {
+                Button { path.append(.likes) } label: {
+                    LibraryGridCell(title: "Liked Songs", subtitle: likedSubtitle, pinned: true, side: side) { LikedTile(size: side) }
+                }.buttonStyle(PressScale(scale: 0.97))
+            }
+            if showsHistory {
+                Button { path.append(.history) } label: {
+                    LibraryGridCell(title: "Recently played", subtitle: "History", side: side) { SymbolTile(symbol: "clock.arrow.circlepath", size: side) }
+                }.buttonStyle(PressScale(scale: 0.97))
+            }
+            ForEach(entries) { e in
+                Button { open(e) } label: {
+                    LibraryGridCell(title: e.title, subtitle: e.subtitle, busy: e.playlist?.state == "importing", side: side) {
+                        LibraryArt(covers: e.covers, size: side, round: e.kind == .artist)
+                    }
+                }.buttonStyle(PressScale(scale: 0.97))
+                .accessibilityIdentifier("library-entry")
+            }
+            if filter == nil || filter == .playlists {
+                Button { creating = true } label: { LibraryPlaceholderTile(symbol: "plus", label: "Add a playlist", side: side) }
+                    .buttonStyle(PressScale(scale: 0.97))
+                Button { linkFirst = false; bringing = true } label: { LibraryPlaceholderTile(symbol: "square.and.arrow.down", label: "Import your music", side: side) }
+                    .buttonStyle(PressScale(scale: 0.97))
+            }
+        }
+        .padding(.horizontal, DS.inset)
+        .padding(.top, 8)
+    }
+
+    /// Under the list: a banner when the playlists can't load, dots while they do, and the empty state.
+    @ViewBuilder private var tail: some View {
+        switch model.lists {
+        case .failed(let words) where !model.forbidden:
+            Banner(message: words).padding(.horizontal, DS.inset).padding(.vertical, 8)
+        case .idle, .loading:
+            if entries.isEmpty { LoadingDots() }
+        default:
+            if entries.isEmpty && !showsPinned && !q.isEmpty {
+                DSEmpty(symbol: "magnifyingglass", title: "Nothing matches \u{201C}\(q)\u{201D}", message: "Try another name.")
+                    .padding(.top, 48)
+            } else if entries.isEmpty && filter == .playlists && q.isEmpty {
+                DSEmpty(symbol: "music.note.list", title: "Make your first playlist", message: "Collect songs you love in one place.",
+                        action: (label: "New playlist", run: { Task { await model.newPlaylist() } }))
+                    .padding(.top, 32)
+            } else if entries.isEmpty && (filter == .albums || filter == .artists) {
+                DSEmpty(symbol: filter == .albums ? "square.stack" : "person.2", title: filter == .albums ? "No albums yet" : "No artists yet",
+                        message: "Like or download songs and they show up here.")
+                    .padding(.top, 48)
+            }
+        }
+    }
+
+    private func open(_ e: LibraryEntry) {
+        Haptic.selection()
+        if let p = e.playlist {
+            Task { await model.open(p.id) }
+        } else if let page = e.page {
+            path.append(.page(page))
+        } else {
+            // No page id for it: show its songs.
+            query = e.title
+            searching = true
+            withAnimation { filter = .songs }
+        }
+    }
+
+    // MARK: songs and downloads
+
+    private var shownSongs: [Track] {
+        let all = (store.songs ?? [])
+        return q.isEmpty ? all : LibraryText.filter(all, q)
+    }
+
+    @ViewBuilder private var songs: some View {
+        if store.songs == nil {
+            if let f = store.failure { LibraryFailure(error: f) { Task { await reload() } } } else { LoadingDots() }
+        } else if shownSongs.isEmpty {
+            DSEmpty(symbol: "music.note", title: q.isEmpty ? "No songs yet" : "No songs match \u{201C}\(q)\u{201D}",
+                    message: q.isEmpty ? "Songs you download into your library show up here." : nil)
+                .padding(.top, 48)
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(shownSongs.enumerated()), id: \.offset) { i, t in
+                    LibrarySongRow(track: t, playing: player.current?.videoId == t.videoId && t.videoId != nil) { play(shownSongs, at: i) } trailing: {
+                        LibraryRowMenu(track: t, toast: $toast) {
+                            if let job = t.job {
+                                Button("Undo this download", role: .destructive) { undoJob = job; askUndo = true }
                             }
                         }
                     }
                 }
-                Color.clear.frame(height: Th.s24)
             }
-        } else if let failure {
-            LibraryFailure(error: failure) {
-                self.failure = nil
-                Task { await load() }
-            }
-        } else {
-            LibrarySkeleton()
         }
     }
 
-    private func isPlaying(_ t: Track) -> Bool {
-        guard let id = t.videoId, !id.isEmpty else { return false }
-        return player.current?.videoId == id
+    private var downloaded: some View {
+        let count = DownloadStore.shared.index.entries.count
+        return VStack(spacing: 0) {
+            Button { path.append(.downloads) } label: {
+                LibraryListRow(title: "Downloads", subtitle: count == 0 ? "On this iPhone" : "\(count) \(count == 1 ? "song" : "songs") \u{2022} On this iPhone") {
+                    SymbolTile(symbol: "arrow.down.circle.fill", size: DS.libraryArt)
+                }
+            }
+            .buttonStyle(PressScale(scale: 0.98))
+            .accessibilityIdentifier("library-downloads")
+            Button { path.append(.activity) } label: {
+                LibraryListRow(title: "Download activity", subtitle: "Jobs sent to your library") {
+                    SymbolTile(symbol: "arrow.triangle.2.circlepath", size: DS.libraryArt)
+                }
+            }
+            .buttonStyle(PressScale(scale: 0.98))
+            .accessibilityIdentifier("library-activity")
+        }
     }
+
+    // MARK: loading
 
     private func play(_ list: [Track], at i: Int) {
         guard let client = session.client else { return }
         player.play(list, at: i, client: client)
     }
 
-    private func load() async {
+    private func reload() async {
+        await model.loadLists()
+        await store.load(client: session.client, demoFeed: session.demoFeed) { session.signedOut() }
+    }
+
+    /// Load, then reload every 1.5 s what an import is still filling in, for as long as this page is on screen.
+    private func run() async {
+        model.attach(session.client, demo: demo) { session.signedOut() }
+        await model.loadLists()
+        await store.load(client: session.client, demoFeed: session.demoFeed) { session.signedOut() }
         #if DEBUG
-        if session.demoFeed != nil {
-            rows = LibraryDemo.library
-            return
-        }
+        await openForScreenshot()
         #endif
-        guard let client = session.client else { return }
-        do {
-            rows = try await client.library()
-            failure = nil
-        } catch ClientError.unauthorized {
-            session.signedOut()
-        } catch {
-            guard !Task.isCancelled else { return }
-            // A list already on screen stays; the reason it couldn't reload shows as a toast.
-            let e = libraryError(error)
-            if rows == nil { failure = e } else { toast = e.errorDescription }
+        await model.loadImport()
+        while true {
+            do { try await Task.sleep(for: .milliseconds(Th.playlistPollMs)) } catch { return }
+            await model.poll()
+            if model.importRunning {
+                await model.loadImport()
+                if !model.importRunning { await model.loadLists() }
+            }
         }
     }
+
+    /// `-TapedeckOpen Likes|Playlists|History|Activity|Library` still work: each lands on its place in this layout.
+    private func applyLaunch() {
+        guard !launched else { return }
+        launched = true
+        switch router.section {
+        case .likes: path = [.likes]
+        case .history: path = [.history]
+        case .activity: path = [.activity]
+        case .playlists: filter = .playlists
+        case .library: break
+        }
+        #if DEBUG
+        switch BrowseDemo.argument("-TapedeckLibrary") {
+        case "grid": grid = true
+        case "songs": filter = .songs
+        case "albums": filter = .albums
+        case "artists": filter = .artists
+        case "downloaded": filter = .downloaded
+        case "create": creating = true
+        case "search": searching = true
+        case "alpha": sortName = LibrarySort.alpha.rawValue
+        case "list": grid = false
+        default: break
+        }
+        #endif
+    }
+
+    #if DEBUG
+    /// Screenshots: `-TapedeckPlaylists <screen>` opens one of the screens behind the list, with demo data.
+    private func openForScreenshot() async {
+        let rows = model.lists.ready ?? []
+        switch BrowseDemo.argument("-TapedeckPlaylists") {
+        case "playlist":
+            if let p = rows.first(where: { $0.state == "ready" && $0.count > 0 }) ?? rows.first { await model.open(p.id) }
+        case "importing":
+            if let p = rows.first(where: { $0.state == "importing" }) { await model.open(p.id) }
+        case "import": bringing = true
+        case "import-running": model.showDemoImport(running: true); bringing = true
+        case "import-done": model.showDemoImport(running: false); bringing = true
+        default: break
+        }
+    }
+    #endif
 
     /// Removes the files of the job that wrote a row, then reloads. The words are the Mac app's.
     private func undo(_ job: Int) async {
@@ -136,7 +395,7 @@ struct LibraryPage: View {
         do {
             let removed = try await client.undoJob(job)
             toast = LibraryText.removed(removed)
-            await load()
+            await store.load(client: client, demoFeed: session.demoFeed) { session.signedOut() }
         } catch ClientError.unauthorized {
             session.signedOut()
         } catch ClientError.status(409) {

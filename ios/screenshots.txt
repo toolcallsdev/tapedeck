@@ -12,6 +12,12 @@ album -TapedeckDemo -TapedeckOpen Search -TapedeckPush album
 artist -TapedeckDemo -TapedeckOpen Search -TapedeckPush artist
 playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
 library -TapedeckDemo -TapedeckOpen Library
+library-grid -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary grid
+library-albums -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary albums
+library-songs -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary songs
+library-downloaded -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary downloaded
+library-create -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary create
+library-search -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary search
 likes -TapedeckDemo -TapedeckOpen Likes
 activity -TapedeckDemo -TapedeckOpen Activity
 downloads -TapedeckDemo -TapedeckOpen Downloads

@@ -28,6 +28,7 @@ onboarding-taste -TapedeckDemo -TapedeckOnboard Taste
 onboarding-done -TapedeckDemo -TapedeckOnboard Done
 nowplaying -TapedeckDemo -TapedeckOpen NowPlaying
 nowplaying-upnext -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckUpNext
+nowplaying-lyrics -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckLyrics
 playlists -TapedeckDemo -TapedeckOpen Playlists
 playlists-open -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists playlist
 playlists-importing -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists importing

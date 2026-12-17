@@ -6,6 +6,7 @@ search -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame
 search-songs -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Songs
 search-albums -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Albums
 search-artists -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Artists
+search-playlists -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Playlists
 search-empty -TapedeckDemo -TapedeckOpen Search
 search-spotify -TapedeckDemo -TapedeckOpen Search -TapedeckQuery https://open.spotify.com/album/79dL7FLiJFOO0EoehUHQBv
 album -TapedeckDemo -TapedeckOpen Search -TapedeckPush album

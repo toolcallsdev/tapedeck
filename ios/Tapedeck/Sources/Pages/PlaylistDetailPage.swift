@@ -50,7 +50,7 @@ private struct PlaylistBody: View {
             DetailTitle(text: playlist.title)
         }
         DetailActions(enabled: first != nil, play: { if let first { play(first) } }, shuffle: shuffle)
-        Divider().overlay(DS.divider).padding(.leading, 16)
+        Divider().overlay(DS.divider).padding(.leading, 20)
         ForEach(Array(playlist.tracks.enumerated()), id: \.offset) { i, t in
             DetailTrackRow(track: t, lead: .art, sub: t.rowSubtitle) { play(i) }
         }

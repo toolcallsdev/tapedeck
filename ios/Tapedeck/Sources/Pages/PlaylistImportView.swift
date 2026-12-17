@@ -16,6 +16,7 @@ struct PlaylistImportView: View {
     @State private var linkError: String?
     @State private var linkBusy = false
     @State private var choosing = false
+    @State private var openGuides: Set<String> = []
     @FocusState private var linkFocused: Bool
 
     init(model: PlaylistsModel, linkFirst: Bool, onBack: @escaping () -> Void) {
@@ -31,7 +32,7 @@ struct PlaylistImportView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Bring your library").font(DS.pageTitle).foregroundStyle(DS.text).accessibilityAddTraits(.isHeader)
-                        Text("Playlists, liked songs and artists from another service").font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                        Text("From Spotify, Apple Music or YouTube Music").font(DS.rowSubtitle).foregroundStyle(DS.text2)
                             .padding(.top, 4)
                             .padding(.bottom, Th.s24)
                         linkSection
@@ -39,8 +40,10 @@ struct PlaylistImportView: View {
                         // as on the web player's phone page.
                         if !model.importRunning { exportSection }
                         VStack(spacing: 0) { status }.id(Self.statusID)
-                        VStack(spacing: 0) {
-                            ForEach(Self.guides, id: \.name) { g in guide(g) }
+                        sect("Get your export") {
+                            VStack(spacing: 0) {
+                                ForEach(Self.guides, id: \.name) { g in guide(g) }
+                            }
                         }
                         .id(Self.guidesID)
                     }
@@ -54,6 +57,7 @@ struct PlaylistImportView: View {
                 // Screenshots: `-TapedeckBottom` starts at the import's result, or at the guides when there is none.
                 .task {
                     guard ProcessInfo.processInfo.arguments.contains("-TapedeckBottom") else { return }
+                    openGuides = ["Spotify"]
                     do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
                     proxy.scrollTo(model.importJob == nil ? Self.guidesID : Self.statusID, anchor: .top)
                 }
@@ -94,7 +98,7 @@ struct PlaylistImportView: View {
                     .accessibilityIdentifier("import-link")
                 if let linkError { problem(linkError) }
                 Button(action: importLink) { Text("Import").lineLimit(1) }
-                    .buttonStyle(ImportPill())
+                    .buttonStyle(MintPill(height: 48))
                     .disabled(linkBusy || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("import-link-go")
             }
@@ -127,24 +131,28 @@ struct PlaylistImportView: View {
 
     private var exportSection: some View {
         sect("Your export") {
-            VStack(spacing: 0) {
-                Glyph(icon: .download, size: Th.iconEmpty, color: Th.text2)
-                Text("Choose your export").font(DS.font(20, .bold)).foregroundStyle(DS.text).padding(.top, Th.s12)
-                Text("Leaving Spotify, Apple Music or YouTube Music? Ask the service for a copy of your data, then choose it here. Tapedeck reads only your playlists, liked songs and followed artists.")
-                    .style(Th.bodySm, Th.text3).multilineTextAlignment(.center)
-                    .frame(maxWidth: Th.emptyLineW)
-                    .padding(.top, Th.s6)
-                Button { choosing = true } label: { Text("Choose file or folder\u{2026}").lineLimit(1) }
-                    .buttonStyle(ImportPill())
-                    .disabled(model.importSending)
-                    .padding(.top, Th.s16)
-                    .accessibilityIdentifier("import-choose")
+            VStack(alignment: .leading, spacing: 0) {
+                Button { choosing = true } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "square.and.arrow.down").font(.system(size: 20, weight: .semibold)).foregroundStyle(DS.accent)
+                            .frame(width: 44, height: 44).background(DS.accent.opacity(0.14), in: Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Choose file or folder").font(DS.button).foregroundStyle(DS.text).lineLimit(1)
+                            Text("The zip or file your service sent you").font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.text3)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 14)
+                    .frame(maxWidth: .infinity)
+                    .background(DS.surface, in: RoundedRectangle(cornerRadius: DS.rCard))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .disabled(model.importSending)
+                .accessibilityIdentifier("import-choose")
                 exportNote
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, Th.s24)
-            .padding(.horizontal, Th.s16)
-            .background(DS.surface, in: RoundedRectangle(cornerRadius: DS.rCard))
         }
     }
 
@@ -248,31 +256,51 @@ struct PlaylistImportView: View {
     ]
 
     private func guide(_ g: Guide) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Th.s8) {
-                PhGlyph(g.glyph, size: Th.icon)
-                Text(g.name).style(Th.title)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: Th.s6) {
-                ForEach(Array(g.steps.enumerated()), id: \.offset) { i, step in
-                    HStack(alignment: .firstTextBaseline, spacing: Th.s6) {
-                        Text("\(i + 1).").style(Th.bodySm, Th.text3).frame(minWidth: Th.s20, alignment: .leading)
-                        Text(step).style(Th.bodySm, Th.text2).frame(maxWidth: .infinity, alignment: .leading)
-                    }
+        let open = openGuides.contains(g.name)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptic.selection()
+                withAnimation(.snappy(duration: 0.22)) {
+                    if open { openGuides.remove(g.name) } else { openGuides.insert(g.name) }
                 }
+            } label: {
+                HStack(spacing: 14) {
+                    PhGlyph(g.glyph, size: Th.icon, color: DS.text)
+                        .frame(width: 44, height: 44).background(DS.card, in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(g.name).font(DS.button).foregroundStyle(DS.text).lineLimit(1)
+                        Text("How to get your export").font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.text3)
+                        .rotationEffect(.degrees(open ? 180 : 0))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .contentShape(Rectangle())
             }
-            .padding(.top, Th.s12)
-            Button { if let url = URL(string: g.link) { openURL(url) } } label: {
-                PlaylistPillLabel(glyph: Icon.link.rawValue, text: g.linkLabel, kind: .ghost)
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(open ? "Expanded" : "Collapsed")
+            if open {
+                VStack(alignment: .leading, spacing: Th.s6) {
+                    ForEach(Array(g.steps.enumerated()), id: \.offset) { i, step in
+                        HStack(alignment: .firstTextBaseline, spacing: Th.s6) {
+                            Text("\(i + 1).").style(Th.bodySm, Th.text3).frame(minWidth: Th.s20, alignment: .leading)
+                            Text(step).style(Th.bodySm, Th.text2).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    Button { if let url = URL(string: g.link) { openURL(url) } } label: {
+                        PlaylistPillLabel(glyph: Icon.link.rawValue, text: g.linkLabel, kind: .ghost)
+                    }
+                    .buttonStyle(PlaylistPill(kind: .ghost))
+                    .padding(.top, Th.s6)
+                }
+                .padding(.horizontal, 14).padding(.bottom, 12).padding(.leading, 58)
+                .transition(.opacity)
             }
-            .buttonStyle(PlaylistPill(kind: .ghost))
-            .padding(.top, Th.s14 - (Th.minTap - Th.buttonH) / 2)
-            .padding(.bottom, -(Th.minTap - Th.buttonH) / 2)
         }
-        .playlistPanel()
-        .padding(.bottom, Th.s12)
+        .background(DS.surface, in: RoundedRectangle(cornerRadius: DS.rCard))
+        .padding(.bottom, Th.s8)
     }
 
     // MARK: parts
@@ -326,21 +354,5 @@ extension View {
         padding(.vertical, Th.s16).padding(.horizontal, Th.settingsPadX)
             .frame(maxWidth: .infinity, alignment: .leading)
             .playlistBox()
-    }
-}
-
-/// Spotify's sheet button (`addplaylist-1` "New playlist"): a white capsule, black 16 pt bold label, 44 pt high.
-private struct ImportPill: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(DS.button).foregroundStyle(.black)
-            .padding(.horizontal, 28)
-            .frame(minHeight: 44)
-            .frame(maxWidth: .infinity)
-            .background(.white, in: Capsule())
-            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
     }
 }

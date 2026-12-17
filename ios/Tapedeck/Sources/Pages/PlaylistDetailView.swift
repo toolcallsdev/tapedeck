@@ -66,7 +66,7 @@ struct PlaylistDetailView: View {
                        meta: "Playlist \u{00B7} " + DetailText.short(tracks)) { title(p) }
             buttons(tracks)
             notes(p)
-            Divider().overlay(DS.divider).padding(.leading, 16)
+            Divider().overlay(DS.divider).padding(.leading, 20)
             ForEach(Array(p.items.enumerated()), id: \.element.id) { i, item in
                 row(tracks, i, item)
             }

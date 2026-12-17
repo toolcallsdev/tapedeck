@@ -102,7 +102,7 @@ struct HistoryPage: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    /// Two lines (title, artist), the time at the right in 13 pt grey, and a small mark only for a like or a skip.
+    /// Two lines (title, then artist with a small mark for a like, dislike or skip), and the time at the right in 13 pt grey.
     private func entryRow(_ e: HistoryEntry) -> some View {
         let playing = e.videoId != nil && player.current?.videoId == e.videoId
         let mark = Self.mark(e.chip.tone)
@@ -111,10 +111,12 @@ struct HistoryPage: View {
                 Cover(url: e.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(e.title).font(DS.rowTitle).foregroundStyle(playing ? DS.accent : DS.text).lineLimit(1)
-                    Text((e.artist ?? "").isEmpty ? (e.album ?? "Song") : e.artist ?? "").font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
+                    HStack(spacing: 5) {
+                        if let mark { Image(systemName: mark.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(mark.color) }
+                        Text((e.artist ?? "").isEmpty ? (e.album ?? "Song") : e.artist ?? "").font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if let mark { Image(systemName: mark.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(mark.color) }
                 Text(Self.time(e.ts)).font(DS.caption).foregroundStyle(DS.text2)
             }
             .frame(minHeight: DS.rowPitch)
@@ -134,7 +136,7 @@ struct HistoryPage: View {
     private static func mark(_ tone: HistoryEntry.Tone) -> (symbol: String, color: Color)? {
         switch tone {
         case .ok: ("heart.fill", DS.accent)
-        case .bad: ("hand.thumbsdown.fill", DS.danger)
+        case .bad: ("hand.thumbsdown.fill", DS.text2)
         case .warn: ("forward.end.fill", DS.text2)
         case .plain: nil
         }

@@ -1,8 +1,8 @@
 import SwiftUI
 import TapeDeckKit
 
-/// A song row of the album, playlist and artist pages. Three looks: a track number (album, 52 pt, separators
-/// inset to the title), art (playlist, 56 pt), a rank and art (an artist's Popular, 64 pt). The playing song's
+/// A song row of the album, playlist and artist pages. Three looks: a track number (album, 56 pt, separators
+/// inset to the title), art (playlist, 56 pt, the same pitch and separators), a rank and art (an artist's Popular, 64 pt). The playing song's
 /// number or rank gives way to the equaliser and its title turns mint. A long press opens the same actions as "...".
 struct DetailTrackRow: View {
     enum Lead { case number(Int), art, rank(Int) }
@@ -70,7 +70,7 @@ struct DetailTrackRow: View {
         switch lead { case .number: 14; case .art: 16; case .rank: 12 }
     }
     private var height: CGFloat {
-        switch lead { case .number: 52; case .art: 56; case .rank: 64 }
+        switch lead { case .number, .art: 56; case .rank: 64 }
     }
     private var titleFont: Font {
         switch lead { case .number, .art: DS.font(17); case .rank: DS.rowTitle }

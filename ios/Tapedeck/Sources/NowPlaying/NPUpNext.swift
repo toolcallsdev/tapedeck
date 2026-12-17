@@ -23,15 +23,21 @@ struct NPUpNext: View {
         let q = player.editableQueue
         VStack(alignment: .leading, spacing: 0) {
             modes(q, now).padding(.horizontal, NP.inset)
+            if let track = now.track {
+                Text("Playing").font(NP.section).foregroundStyle(.white)
+                    .padding(.horizontal, NP.inset).padding(.top, 20).padding(.bottom, 4)
+                    .accessibilityAddTraits(.isHeader)
+                NPQueueRow(track: track, playing: true, isPlaying: now.isPlaying)
+                    .padding(.leading, NP.inset).padding(.trailing, NP.inset - 8).frame(height: NP.rowH)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text("Continue Playing").font(NP.section).foregroundStyle(.white)
-                if !now.upcoming.isEmpty {
-                    Text(now.upcoming.count == 1 ? "1 song" : "\(now.upcoming.count) songs")
-                        .font(NP.rowArtist).foregroundStyle(NP.secondary)
-                }
+                    .accessibilityAddTraits(.isHeader)
+                Text(continueLine(now.upcoming.count, autoplay: q?.autoplay ?? true))
+                    .font(NP.rowArtist).foregroundStyle(NP.secondary).lineLimit(1)
             }
             .padding(.horizontal, NP.inset)
-            .padding(.top, 20)
+            .padding(.top, 16)
             .padding(.bottom, 4)
             if now.upcoming.isEmpty {
                 NPEmpty(symbol: "music.note.list", title: "Nothing Up Next",
@@ -55,6 +61,12 @@ struct NPUpNext: View {
             try? await Task.sleep(for: .seconds(3))
             if !Task.isCancelled { hint = nil }
         }
+    }
+
+    /// "3 songs · Autoplay on": what is queued and what happens after it (it stays above the list, clear of the fade).
+    private func continueLine(_ count: Int, autoplay: Bool) -> String {
+        let songs = count == 0 ? "No songs" : count == 1 ? "1 song" : "\(count) songs"
+        return "\(songs) \u{00B7} Autoplay \(autoplay ? "on" : "off")"
     }
 
     // MARK: The four toggles
@@ -184,25 +196,6 @@ struct NPUpNext: View {
                 q?.moveUpcoming(from: f, to: to > f ? to - 1 : to)
             }
             .onDelete { rows in rows.sorted(by: >).forEach { q?.removeUpcoming($0) } }
-            // A short queue says what happens after it, so the space under it isn't just empty.
-            if entries.count < 6, let q {
-                HStack(spacing: 12) {
-                    Image(systemName: "infinity").font(.system(size: 17, weight: .semibold))
-                        .frame(width: NP.rowArt)
-                    Text(q.autoplay ? "Autoplay adds songs like these when the queue ends."
-                                    : "Turn on Autoplay to keep the music going after these.")
-                        .font(NP.rowArtist)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .foregroundStyle(NP.secondary)
-                .padding(.vertical, 12)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 0, leading: NP.inset, bottom: 0, trailing: NP.inset))
-                .deleteDisabled(true)
-                .moveDisabled(true)
-                .accessibilityIdentifier("queue-footer")
-            }
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, NP.rowH)
@@ -243,20 +236,27 @@ struct NPQueueEntry: Identifiable {
 /// A queue row: 48 pt cover, title over artist, and the handle that says it can be dragged.
 private struct NPQueueRow: View {
     let track: Track
+    /// The song that plays now: no handle, a mint equaliser and title.
+    var playing = false
+    var isPlaying = false
 
     var body: some View {
         HStack(spacing: 12) {
             Cover(url: track.cover, px: 144, size: NP.rowArt, radius: NP.rowRadius)
             VStack(alignment: .leading, spacing: 1) {
-                Text(track.title).font(NP.rowTitle).foregroundStyle(.white).lineLimit(1)
+                Text(track.title).font(NP.rowTitle).foregroundStyle(playing ? DS.accent : .white).lineLimit(1)
                 Text(track.rowSubtitle).font(NP.rowArtist).foregroundStyle(NP.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(NP.handleInk)
-                .frame(width: 30, height: DS.minTap)
-                .accessibilityHidden(true)
+            if playing {
+                EqualizerGlyph(playing: isPlaying, size: 14).frame(width: 30, height: DS.minTap)
+            } else {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(NP.handleInk)
+                    .frame(width: 30, height: DS.minTap)
+                    .accessibilityHidden(true)
+            }
         }
         .accessibilityElement(children: .combine)
     }

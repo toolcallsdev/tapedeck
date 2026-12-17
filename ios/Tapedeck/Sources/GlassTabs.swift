@@ -41,6 +41,27 @@ private struct TabFrame: View {
             ShellPages(tab: tab)
         }
         .background(DS.bg.ignoresSafeArea())
+        // Spotify's bottom fade: content melts into the page colour behind the glass bar and the mini player.
+        .overlay(alignment: .bottom) { BottomScrim() }
+    }
+}
+
+/// About 90 pt of clear-to-page-colour gradient under the tab bar and mini player. Drawn once per tab, above every page
+/// and pushed page in it, so no row has to know about the bar.
+struct BottomScrim: View {
+    @Environment(Player.self) private var player
+    @Environment(Router.self) private var router
+
+    var body: some View {
+        LinearGradient(stops: [.init(color: DS.bg.opacity(0), location: 0), .init(color: DS.bg.opacity(0.75), location: 0.3),
+                               .init(color: DS.bg.opacity(0.96), location: 0.6), .init(color: DS.bg, location: 1)],
+                       startPoint: .top, endPoint: .bottom)
+            .frame(height: (player.current == nil ? 100 : 160))   // taller with the mini player above the bar
+            .ignoresSafeArea(edges: .bottom)
+            .opacity(router.scrimHidden ? 0 : 1)
+            .animation(.easeOut(duration: 0.18), value: router.scrimHidden)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -60,12 +81,12 @@ private struct AccessoryPlayer: View {
         HStack(spacing: 10) {
             Button { Haptic.light(); router.nowPlayingOpen = true } label: {
                 HStack(spacing: 10) {
-                    Cover(url: player.current?.cover, px: 600, size: inline ? 26 : 34, radius: 6)
+                    Cover(url: player.current?.cover, px: 600, size: inline ? 26 : 30, radius: 5)
                         .nowPlayingSource(zoom)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(player.current?.title ?? "").font(DS.font(15, .semibold)).foregroundStyle(DS.text).lineLimit(1)
                         if !inline, !artists.isEmpty {
-                            Text(artists).font(DS.font(13)).foregroundStyle(DS.text2).lineLimit(1)
+                            Text(artists).font(DS.font(12)).foregroundStyle(DS.text2).lineLimit(1)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -43,3 +43,6 @@ import -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import
 import-running -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-running
 import-done -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import-done -TapedeckBottom
 import-guides -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import -TapedeckBottom
+home-playing -TapedeckDemo -TapedeckPlaying
+library-playing -TapedeckDemo -TapedeckPlaying -TapedeckOpen Library
+album-playing -TapedeckDemo -TapedeckPlaying album -TapedeckOpen Search -TapedeckPush album

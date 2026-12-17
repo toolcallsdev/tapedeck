@@ -50,12 +50,19 @@ struct LibraryPage: View {
         .playlistToast(model.toast)
         .libraryToast($toast)
         .animation(reduceMotion ? nil : .easeOut(duration: Th.motionPush), value: screen)
-        .sheet(isPresented: $creating) {
-            LibraryCreateSheet(
-                newPlaylist: { creating = false; Task { await model.newPlaylist() } },
-                importLink: { creating = false; linkFirst = true; bringing = true },
-                bring: { creating = false; linkFirst = false; bringing = true })
+        .overlay {
+            if creating {
+                LibraryCreateSheet(
+                    close: { creating = false },
+                    newPlaylist: { creating = false; Task { await model.newPlaylist() } },
+                    importLink: { creating = false; linkFirst = true; bringing = true },
+                    bring: { creating = false; linkFirst = false; bringing = true })
+                .transition(.opacity)
+            }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: creating)
+        .onChange(of: creating) { _, on in router.scrimHidden = on }
+        .onDisappear { router.scrimHidden = false }
         .confirmationDialog("Delete the files download #\(undoJob) added to your library?", isPresented: $askUndo, titleVisibility: .visible) {
             Button("Undo", role: .destructive) { Task { await undo(undoJob) } }
         }
@@ -152,6 +159,13 @@ struct LibraryPage: View {
     private var showsPinned: Bool { (filter == nil || filter == .playlists) && (q.isEmpty || "liked songs".contains(q.lowercased())) }
     private var showsHistory: Bool { filter == nil && (q.isEmpty || "recently played".contains(q.lowercased())) }
 
+    /// A grid cell is about 100 pt wide: its second line is the kind alone ("Playlist", "Album", "Artist"), or the state.
+    private func gridSubtitle(_ e: LibraryEntry) -> String {
+        if e.subtitle.contains("Importing") { return "Importing" }
+        if e.subtitle.contains("Couldn") { return "Failed" }
+        return e.subtitle.components(separatedBy: " \u{2022} ").first ?? e.subtitle
+    }
+
     private var likedSubtitle: String {
         guard let n = store.likes?.count else { return "Playlist" }
         return "Playlist \u{2022} \(n) \(n == 1 ? "song" : "songs")"
@@ -204,7 +218,7 @@ struct LibraryPage: View {
         return LazyVGrid(columns: cols, spacing: 24) {
             if showsPinned {
                 Button { path.append(.likes) } label: {
-                    LibraryGridCell(title: "Liked Songs", subtitle: likedSubtitle, pinned: true, side: side) { LikedTile(size: side) }
+                    LibraryGridCell(title: "Liked Songs", subtitle: "Playlist", pinned: true, side: side) { LikedTile(size: side) }
                 }.buttonStyle(PressScale(scale: 0.97))
             }
             if showsHistory {
@@ -214,7 +228,7 @@ struct LibraryPage: View {
             }
             ForEach(entries) { e in
                 Button { open(e) } label: {
-                    LibraryGridCell(title: e.title, subtitle: e.subtitle, busy: e.playlist?.state == "importing", side: side) {
+                    LibraryGridCell(title: e.title, subtitle: gridSubtitle(e), busy: e.playlist?.state == "importing", side: side) {
                         LibraryArt(covers: e.covers, size: side, round: e.kind == .artist)
                     }
                 }.buttonStyle(PressScale(scale: 0.97))

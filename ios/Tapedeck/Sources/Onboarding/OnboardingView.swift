@@ -127,8 +127,11 @@ struct OnboardFooter: View {
         .padding(.top, 24)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
-        .background {
-            LinearGradient(colors: [DS.bg.opacity(0), DS.bg.opacity(0.96), DS.bg], startPoint: .top, endPoint: .bottom)
+        .background(alignment: .bottom) {
+            // Taller than the footer: the page melts away well above the pill, so names never show through it.
+            LinearGradient(stops: [.init(color: DS.bg.opacity(0), location: 0), .init(color: DS.bg.opacity(0.92), location: 0.45),
+                                   .init(color: DS.bg, location: 0.7)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 170)
                 .ignoresSafeArea(edges: .bottom)
         }
         .accessibilityLabel(Text("Step \(step.index + 1) of \(OnboardStep.allCases.count)"))

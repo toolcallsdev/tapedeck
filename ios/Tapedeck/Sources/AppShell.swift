@@ -21,6 +21,8 @@ final class Router {
     var accountPath: [Account] = []
     /// Set by a tap on the mini player. Now Playing presents itself from this, zooming out of the mini player's cover.
     var nowPlayingOpen = false
+    /// A card over the page (the Library's create card) asks the bottom fade to step aside, so it is not faded itself.
+    var scrimHidden = false
 
     /// Opens an account page in the account sheet (a page that links to another pushes it).
     var account: Account? {
@@ -89,6 +91,19 @@ struct AppShell: View {
         }
         .environment(router)
         .environment(\.nowPlayingZoom, zoom)
+        #if DEBUG
+        // `-TapedeckPlaying` (with `-TapedeckDemo`): the first demo shelf is queued and playing, so the mini player and the
+        // playing row's equaliser can be photographed without opening Now Playing.
+        .task {
+            guard DebugLaunch.has("-TapedeckPlaying"), player.current == nil, let client = session.client else { return }
+            // `-TapedeckPlaying album` plays the recorded album from its second song, so its page shows a playing row.
+            if DebugLaunch.value("-TapedeckPlaying") == "album", let album: Album = try? BrowseDemo.fixture("album.json") {
+                player.play(album.tracks, at: min(1, album.tracks.count - 1), client: client)
+            } else if let songs = session.demoFeed?.shelves.first?.items.filter({ ShelfQueue.playable($0) }), !songs.isEmpty {
+                player.play(songs, at: 0, client: client)
+            }
+        }
+        #endif
     }
 
     /// Before iOS 26: the web player's dock, drawn by the app.
@@ -435,7 +450,7 @@ struct AccountSheet: View {
         }
         .tint(DS.text)
         .preferredColorScheme(.dark)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(DS.elevated)
         .task { who = await session.whoami() }
     }

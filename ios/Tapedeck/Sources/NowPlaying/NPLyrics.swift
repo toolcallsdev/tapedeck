@@ -58,7 +58,8 @@ private struct NPLyricLines: View, Equatable {
         }
         .mask {
             VStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 72)   // no ghost line under the header
+                LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .clear, location: 0.3), .init(color: .black, location: 1)],
+                               startPoint: .top, endPoint: .bottom).frame(height: 96)   // nothing ghosts under the header
                 Color.black
                 LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: NP.fade)
             }

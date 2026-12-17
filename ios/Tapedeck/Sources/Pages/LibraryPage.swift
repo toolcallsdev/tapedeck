@@ -61,6 +61,8 @@ struct LibraryPage: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: creating)
+        .onChange(of: creating) { _, on in router.scrimHidden = on }
+        .onDisappear { router.scrimHidden = false }
         .confirmationDialog("Delete the files download #\(undoJob) added to your library?", isPresented: $askUndo, titleVisibility: .visible) {
             Button("Undo", role: .destructive) { Task { await undo(undoJob) } }
         }

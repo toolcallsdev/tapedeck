@@ -21,6 +21,8 @@ final class Router {
     var accountPath: [Account] = []
     /// Set by a tap on the mini player. Now Playing presents itself from this, zooming out of the mini player's cover.
     var nowPlayingOpen = false
+    /// A card over the page (the Library's create card) asks the bottom fade to step aside, so it is not faded itself.
+    var scrimHidden = false
 
     /// Opens an account page in the account sheet (a page that links to another pushes it).
     var account: Account? {

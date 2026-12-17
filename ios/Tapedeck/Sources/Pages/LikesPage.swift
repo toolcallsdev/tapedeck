@@ -63,7 +63,7 @@ struct LikesPage: View {
         let first = songs.firstIndex(where: { ShelfQueue.playable($0) })
         DetailHero(covers: [], customArt: AnyView(LikedTile(size: DetailArt.size, radius: 12)
                     .shadow(color: .black.opacity(0.35), radius: 22, y: 12)),
-                   topInset: top, meta: rows.map { LibraryText.songsAndTime($0) } ?? " ") {
+                   topInset: top, byline: session.account ?? "You", meta: rows.map { LibraryText.songsAndTime($0) } ?? " ") {
             DetailTitle(text: "Liked Songs")
         }
         DetailActions(enabled: first != nil, play: { if let first { play(songs, at: first) } },

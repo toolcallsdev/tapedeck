@@ -103,7 +103,7 @@ struct ProfilePage: View {
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("profile-name")
                         Text(Self.numbersLine(p.stats)).font(DS.rowSubtitle).foregroundStyle(DS.text2)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(1).minimumScaleFactor(0.85)
                         OutlinePill(label: "Edit") {
                             nameEdit = p.displayName
                             nameFocused = true
@@ -153,9 +153,9 @@ struct ProfilePage: View {
         name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? ""
     }
 
-    /// "606 minutes this week · 10 day streak": plain words under the name.
+    /// "606 min · 10 day streak": plain words under the name.
     static func numbersLine(_ s: ProfileStats) -> String {
-        var line = "\(s.minutesWeek.formatted()) \(s.minutesWeek == 1 ? "minute" : "minutes") this week"
+        var line = "\(s.minutesWeek.formatted())\u{00A0}min"
         if s.streakDays > 0 { line += " · \(s.streakDays)\u{00A0}day\u{00A0}streak" }
         return line
     }
@@ -179,12 +179,12 @@ struct ProfilePage: View {
     private func stats(_ s: ProfileStats) -> some View {
         Grid(horizontalSpacing: 8, verticalSpacing: 8) {
             GridRow {
-                stat("clock.fill", s.minutesWeek, "Minutes this week")
-                stat("flame.fill", s.streakDays, s.streakDays == 1 ? "Day in a row" : "Days in a row")
+                stat("clock.fill", s.minutesWeek, "Minutes")
+                stat("flame.fill", s.streakDays, "Day streak")
             }
             GridRow {
-                stat("play.fill", s.playsWeek, "Songs played this week")
-                stat("arrow.down.circle.fill", s.downloads, "Songs downloaded")
+                stat("play.fill", s.playsWeek, "Plays")
+                stat("arrow.down.circle.fill", s.downloads, "Downloads")
             }
         }
     }
@@ -194,7 +194,7 @@ struct ProfilePage: View {
             Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.accent)
             Text(value.formatted()).font(DS.font(34, .heavy, relativeTo: .largeTitle)).foregroundStyle(DS.text)
                 .lineLimit(1).minimumScaleFactor(0.6).padding(.top, 10)
-            Text(label).font(DS.caption).foregroundStyle(DS.text2).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+            Text(label).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1).padding(.top, 2)
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

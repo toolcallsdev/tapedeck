@@ -1,8 +1,8 @@
 import SwiftUI
 import TapeDeckKit
 
-/// Liked Songs, as a Spotify playlist page: the gradient heart tile, the title, "N songs", a row of download, shuffle
-/// and the big mint play button, a find field with a sort menu, then the songs. A tap plays the song with the rest
+/// Liked Songs, in the album and playlist pages' template (tinted page, centred heart tile, title, facts, Play and
+/// Shuffle), then a find field with a sort menu and the songs. A tap plays the song with the rest
 /// after it; Unlike is in a row's "..." menu and the row fades out. A song not in the library offers "Download".
 struct LikesPage: View {
     @Environment(Session.self) private var session
@@ -17,85 +17,71 @@ struct LikesPage: View {
 
     private enum Sort: String, CaseIterable { case added = "Recently added", title = "Title", artist = "Artist" }
 
+    @Environment(\.dismiss) private var dismiss
+
+    /// The page's wash: the mint of Liked Songs' tile, as an album's page takes its cover's colour.
+    private static let tint = Color(hue: 0.44, saturation: 0.55, brightness: 0.36)
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                header
-                if let rows {
-                    if rows.isEmpty { empty } else { list(shown(rows), all: rows) }
-                } else if let failure {
-                    LibraryFailure(error: failure) { self.failure = nil; Task { await load() } }
-                } else {
-                    LoadingDots().padding(.top, 48)
-                }
+        DetailScaffold(look: .tinted, cover: nil, title: "Liked Songs", fadeFrom: 288, back: { dismiss() },
+                       refresh: { await load() }, tintOverride: Self.tint, trailing: {
+            DetailPill { downloadAll }
+        }, content: { top in
+            header(top)
+            if let rows {
+                if rows.isEmpty { empty } else { list(shown(rows), all: rows) }
+            } else if let failure {
+                LibraryFailure(error: failure) { self.failure = nil; Task { await load() } }
+            } else {
+                LoadingDots().padding(.top, 48)
             }
-        }
-        .refreshable { await load() }
+        })
         .scrollDismissesKeyboard(.immediately)
-        .toolbarBackground(.hidden, for: .navigationBar)
         .libraryToast($toast)
         .task { await load() }
     }
 
     // MARK: the head
 
-    private var header: some View {
-        let songs = rows ?? []
-        let playing = player.current.map { c in songs.contains { $0.videoId == c.videoId } } == true && player.isPlaying
-        let items = songs.compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
-        return VStack(alignment: .leading, spacing: 0) {
-            LikedTile(size: 232, radius: 6)
-                .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 8)
-            Text("Liked Songs").font(DS.pageTitle).foregroundStyle(DS.text).padding(.top, 20)
-                .accessibilityAddTraits(.isHeader)
-            HStack(spacing: 6) {
-                Image(systemName: "heart.fill").font(.system(size: 12)).foregroundStyle(DS.accent)
-                Text(rows.map { LibraryText.songsAndTime($0) } ?? " ").font(DS.rowSubtitle).foregroundStyle(DS.text2)
-            }
-            .padding(.top, 4)
-            HStack(spacing: 8) {
-                Button { Haptic.light(); download(items, "your liked songs") } label: {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 26)).foregroundStyle(DS.text2)
-                        .frame(width: DS.minTap, height: DS.minTap).contentShape(Rectangle())
-                }
-                .buttonStyle(PressScale())
-                .disabled(items.isEmpty)
-                .accessibilityLabel("Download all")
-                .accessibilityIdentifier("likes-download-all")
-                Spacer()
-                Button { Haptic.light(); play(songs.shuffled(), at: 0) } label: {
-                    Image(systemName: "shuffle").font(.system(size: 22, weight: .semibold)).foregroundStyle(DS.text2)
-                        .frame(width: DS.minTap, height: DS.minTap).contentShape(Rectangle())
-                }
-                .buttonStyle(PressScale())
-                .disabled(songs.isEmpty)
-                .accessibilityLabel("Shuffle")
-                .accessibilityIdentifier("likes-shuffle")
-                PlayCircleButton(playing: playing, size: 56) {
-                    if playing { player.toggle() } else { play(songs, at: 0) }
-                }
-                .disabled(songs.isEmpty)
-                .accessibilityIdentifier("likes-play-all")
-            }
-            .padding(.top, 8)
-            if !songs.isEmpty {
-                HStack(spacing: 8) {
-                    LibraryFindField(prompt: "Find in Liked Songs", text: $find, id: "likes-find")
-                    Menu {
-                        Picker("Sort by", selection: $sort) { ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-                    } label: {
-                        Text("Sort").font(DS.font(14, .semibold)).foregroundStyle(DS.text)
-                            .padding(.horizontal, 14).frame(height: 40).background(DS.card, in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .accessibilityIdentifier("likes-sort")
-                }
-                .padding(.top, 12)
-            }
+    private var downloadItems: [DownloadItem] {
+        (rows ?? []).compactMap(\.videoId).filter { !$0.isEmpty }.map(DownloadItem.videoId)
+    }
+
+    private var downloadAll: some View {
+        Button { Haptic.light(); download(downloadItems, "your liked songs") } label: {
+            DetailPillIcon(symbol: "arrow.down.circle")
         }
-        .padding(.horizontal, DS.inset)
-        .padding(.bottom, 8)
+        .buttonStyle(.plain)
+        .disabled(downloadItems.isEmpty)
+        .accessibilityLabel("Download all")
+        .accessibilityIdentifier("likes-download-all")
+    }
+
+    /// The same template as an album or playlist: tinted page, centred 256 pt art, title, facts, Play and Shuffle.
+    @ViewBuilder private func header(_ top: CGFloat) -> some View {
+        let songs = rows ?? []
+        let first = songs.firstIndex(where: { ShelfQueue.playable($0) })
+        DetailHero(covers: [], customArt: AnyView(LikedTile(size: DetailArt.size, radius: 12)
+                    .shadow(color: .black.opacity(0.35), radius: 22, y: 12)),
+                   topInset: top, meta: rows.map { LibraryText.songsAndTime($0) } ?? " ") {
+            DetailTitle(text: "Liked Songs")
+        }
+        DetailActions(enabled: first != nil, play: { if let first { play(songs, at: first) } },
+                      shuffle: { play(songs.filter { ShelfQueue.playable($0) }.shuffled(), at: 0) })
+        if !songs.isEmpty {
+            HStack(spacing: 8) {
+                LibraryFindField(prompt: "Find in Liked Songs", text: $find, id: "likes-find")
+                Menu {
+                    Picker("Sort by", selection: $sort) { ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                } label: {
+                    Text("Sort").font(DS.font(14, .semibold)).foregroundStyle(DS.text)
+                        .padding(.horizontal, 14).frame(height: 40).background(DS.card, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .accessibilityIdentifier("likes-sort")
+            }
+            .padding(.horizontal, DS.inset)
+            .padding(.bottom, 8)
+        }
     }
 
     private var empty: some View {

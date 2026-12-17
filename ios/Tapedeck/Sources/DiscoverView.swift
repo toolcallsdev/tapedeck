@@ -63,7 +63,7 @@ struct DiscoverView: View {
                 Banner(message: error).padding(.horizontal, DS.inset).padding(.bottom, 16)
             }
             if !picks.isEmpty {
-                ShortcutGrid(picks: picks).padding(.top, 4).padding(.bottom, 28)
+                ShortcutGrid(picks: picks).padding(.top, 4).padding(.bottom, 16)
             }
             if shelves.isEmpty {
                 DSEmpty(symbol: "music.note.list", title: "Nothing here yet", message: "Nothing in your feed matches this filter.")

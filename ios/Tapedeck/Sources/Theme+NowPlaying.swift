@@ -61,11 +61,11 @@ enum NP {
     static let fade: CGFloat = 40
 
     // MARK: lyrics
-    static let lyricSize: CGFloat = 32
+    static let lyricSize: CGFloat = 34
     static let lyricGap: CGFloat = 18
     static let lyricRest = 0.35
-    /// The sung line sits about a third of the way down the lyrics.
-    static let lyricAnchor = UnitPoint(x: 0, y: 0.3)
+    /// The sung line sits about 35 % of the way down the lyrics.
+    static let lyricAnchor = UnitPoint(x: 0, y: 0.35)
     /// After a hand scroll the lyrics wait this long before they follow the song again.
     static let lyricHandHold: TimeInterval = 3
 

@@ -85,6 +85,8 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
     let fadeFrom: CGFloat
     let back: () -> Void
     var refresh: (() async -> Void)? = nil
+    /// A fixed page colour (Liked Songs' mint) in place of one taken from the cover.
+    var tintOverride: Color? = nil
     let trailing: Trailing
     /// Gets the height of the status bar area the content must start below (or, for a photo, run under).
     let content: (CGFloat) -> Content
@@ -92,17 +94,18 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
     @State private var tint = DetailTint.neutral
 
     init(look: DetailLook, cover: String?, title: String, fadeFrom: CGFloat, back: @escaping () -> Void,
-         refresh: (() async -> Void)? = nil, @ViewBuilder trailing: () -> Trailing,
+         refresh: (() async -> Void)? = nil, tintOverride: Color? = nil, @ViewBuilder trailing: () -> Trailing,
          @ViewBuilder content: @escaping (CGFloat) -> Content) {
         self.look = look; self.cover = cover; self.title = title; self.fadeFrom = fadeFrom; self.back = back
-        self.refresh = refresh; self.trailing = trailing(); self.content = content
+        self.tintOverride = tintOverride; self.refresh = refresh; self.trailing = trailing(); self.content = content
     }
 
     var body: some View {
         GeometryReader { geo in
             let top = geo.safeAreaInsets.top
+            let page = tintOverride ?? tint
             ZStack(alignment: .top) {
-                DetailWash(probe: probe, tint: look == .tinted ? tint : DS.bg)
+                DetailWash(probe: probe, tint: look == .tinted ? page : DS.bg)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         content(top)
@@ -113,7 +116,7 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
                 .trackScroll(probe)
                 .refreshIf(refresh)
                 .ignoresSafeArea(edges: .top)
-                DetailBar(probe: probe, title: title, fill: look == .tinted ? tint : DS.bg,
+                DetailBar(probe: probe, title: title, fill: look == .tinted ? page : DS.bg,
                           fadeFrom: fadeFrom, back: back) { trailing }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -242,6 +245,8 @@ struct DetailArt: View {
 /// Art, title, the artist or owner in mint (a button when it goes somewhere), and the grey facts line.
 struct DetailHero<Title: View>: View {
     let covers: [String]
+    /// Art that is not a cover (Liked Songs' heart tile), in the same 256 pt place.
+    var customArt: AnyView? = nil
     let topInset: CGFloat
     var byline: String? = nil
     var onByline: (() -> Void)? = nil
@@ -250,7 +255,10 @@ struct DetailHero<Title: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            DetailArt(covers: covers).padding(.top, topInset + 52 + 8)
+            Group {
+                if let customArt { customArt } else { DetailArt(covers: covers) }
+            }
+            .padding(.top, topInset + 52 + 8)
             title.padding(.top, 20)
             if let byline, !byline.isEmpty {
                 if let onByline {
@@ -263,6 +271,10 @@ struct DetailHero<Title: View>: View {
             }
             Text(meta).font(DS.font(13, .semibold)).foregroundStyle(DS.text2).multilineTextAlignment(.center)
                 .padding(.top, 2)
+            if byline?.isEmpty != false {
+                // No artist or owner line: keep its height so Play and Shuffle sit at the same place on every page.
+                Color.clear.frame(height: 28)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24)

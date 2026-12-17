@@ -41,6 +41,22 @@ private struct TabFrame: View {
             ShellPages(tab: tab)
         }
         .background(DS.bg.ignoresSafeArea())
+        // Spotify's bottom fade: content melts into the page colour behind the glass bar and the mini player.
+        .overlay(alignment: .bottom) { BottomScrim() }
+    }
+}
+
+/// About 90 pt of clear-to-page-colour gradient under the tab bar and mini player. Drawn once per tab, above every page
+/// and pushed page in it, so no row has to know about the bar.
+struct BottomScrim: View {
+    @Environment(Player.self) private var player
+
+    var body: some View {
+        LinearGradient(colors: [DS.bg.opacity(0), DS.bg.opacity(0.85), DS.bg], startPoint: .top, endPoint: .bottom)
+            .frame(height: player.current == nil ? 90 : 150)   // taller with the mini player floating above the bar
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 

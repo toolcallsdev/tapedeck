@@ -16,10 +16,11 @@ struct BrowseTileSpec: Identifiable {
 }
 
 enum BrowseTiles {
-    /// Spotify's saturated tile colours, handed out in turn.
+    /// Our own tile colours, handed out in turn: muted shades that sit with the mint accent (deep teal, indigo, plum,
+    /// slate blue, amber, rose, forest), each dark enough for white text at 4.5:1 or better.
     private static let hexes: [UInt32] = [
-        0xE13300, 0x8D67AB, 0x1E3264, 0x477D95, 0xBA5D07, 0x148A08, 0xE91429, 0x0D73EC,
-        0xDC148C, 0x006450, 0x8C1932, 0x7358FF, 0xAF2896, 0x608108, 0x509BF5, 0xB49BC8,
+        0x0F5C57, 0x3B3F8F, 0x6B3A6E, 0x3A5878, 0x9A5B12, 0x9B3A55, 0x2D6A3E, 0x2F6B73,
+        0x5A4A8C, 0x7A4A2E, 0x4A5568, 0x8A3F3F, 0x1F5F7A, 0x7A3F63, 0x4D6B2F, 0x55508F,
     ]
     static let palette: [Color] = hexes.map { rgb(for: $0) }
 

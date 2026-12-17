@@ -103,7 +103,7 @@ struct LibraryGridCell<Art: View>: View {
             art().frame(width: side, height: side)
                 .overlay { if busy { ZStack { RoundedRectangle(cornerRadius: DS.rArt).fill(.black.opacity(0.55)); ProgressView().tint(DS.accent) } } }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(DS.cardTitle).foregroundStyle(DS.text).lineLimit(2).multilineTextAlignment(.leading)
+                Text(title).font(DS.cardTitle).foregroundStyle(DS.text).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 HStack(spacing: 4) {
                     if pinned { Image(systemName: "pin.fill").font(.system(size: 10)).foregroundStyle(DS.accent).rotationEffect(.degrees(45)) }
                     Text(subtitle).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
@@ -126,49 +126,58 @@ struct LibraryPlaceholderTile: View {
             Image(systemName: symbol).font(.system(size: 40, weight: .light)).foregroundStyle(DS.text2)
                 .frame(width: side, height: side)
                 .background(DS.card.opacity(0.6), in: RoundedRectangle(cornerRadius: DS.rArt))
-            Text(label).font(DS.caption).foregroundStyle(DS.text).lineLimit(2).multilineTextAlignment(.leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(DS.cardTitle).foregroundStyle(DS.text).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
+                Text(" ").font(DS.caption)
+            }
         }
         .frame(width: side, alignment: .leading)
         .contentShape(Rectangle())
     }
 }
 
-/// "+" in the header (`createmenu-1`): a card of rows, each a 56 pt circle, a bold title and a grey line.
+/// "+" in the header (Spotify's `createmenu-1`): a card of rows over a heavy scrim, hugging its rows and anchored just
+/// above the tab bar. A tap on the scrim closes it.
 struct LibraryCreateSheet: View {
+    let close: () -> Void
     let newPlaylist: () -> Void
     let importLink: () -> Void
     let bring: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            row("music.note.list", "New playlist", "Make a playlist and add songs to it", "create-playlist", newPlaylist)
-            row("link", "Import from a link", "Bring in a playlist or album from a link", "create-import-link", importLink)
-            row("square.and.arrow.down", "Bring your library", "Import your music from another service", "create-bring", bring)
+        ZStack(alignment: .bottom) {
+            Color(red: 3 / 255, green: 3 / 255, blue: 3 / 255).opacity(0.88)
+                .ignoresSafeArea()
+                .onTapGesture { close() }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("create-scrim")
+            VStack(spacing: 0) {
+                row("music.note.list", "New playlist", "Make a playlist and add songs", "create-playlist", newPlaylist)
+                row("link", "Import from a link", "Bring in a playlist or album", "create-import-link", importLink)
+                row("square.and.arrow.down", "Bring your library", "Import music from another service", "create-bring", bring)
+            }
+            .padding(.vertical, 8)
+            .background(DS.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
         }
-        .padding(.top, 24)
-        .padding(.horizontal, 8)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(DS.elevated.ignoresSafeArea())
-        .presentationDetents([.height(300)])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(DS.elevated)
-        .presentationCornerRadius(DS.rSheet)
         .preferredColorScheme(.dark)
     }
 
     private func row(_ symbol: String, _ title: String, _ sub: String, _ id: String, _ action: @escaping () -> Void) -> some View {
         Button { Haptic.light(); action() } label: {
             HStack(spacing: 16) {
-                Image(systemName: symbol).font(.system(size: 24)).foregroundStyle(DS.text)
-                    .frame(width: 56, height: 56).background(Color(white: 0.23), in: Circle())
+                Image(systemName: symbol).font(.system(size: 22)).foregroundStyle(DS.text)
+                    .frame(width: 52, height: 52).background(Color(white: 0.28), in: Circle())
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(DS.button).foregroundStyle(DS.text)
-                    Text(sub).font(DS.caption).foregroundStyle(DS.text2).lineLimit(2)
+                    Text(sub).font(DS.caption).foregroundStyle(DS.text2).lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 88)
+            .padding(.horizontal, 12)
+            .frame(height: 72)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressScale(scale: 0.98))

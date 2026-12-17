@@ -23,8 +23,9 @@ struct DoneStep: View {
                 middle.padding(.top, Th.s28)
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, Th.doneTop)
-            .padding(.bottom, Th.s24)
+            .padding(.vertical, Th.s24)
+            // As tall as the room under the top: the title, the line and the shelf sit in the middle of it.
+            .containerRelativeFrame(.vertical, alignment: .center)
         }
         .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {

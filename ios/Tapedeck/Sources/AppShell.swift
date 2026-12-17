@@ -89,6 +89,19 @@ struct AppShell: View {
         }
         .environment(router)
         .environment(\.nowPlayingZoom, zoom)
+        #if DEBUG
+        // `-TapedeckPlaying` (with `-TapedeckDemo`): the first demo shelf is queued and playing, so the mini player and the
+        // playing row's equaliser can be photographed without opening Now Playing.
+        .task {
+            guard DebugLaunch.has("-TapedeckPlaying"), player.current == nil, let client = session.client else { return }
+            // `-TapedeckPlaying album` plays the recorded album from its second song, so its page shows a playing row.
+            if DebugLaunch.value("-TapedeckPlaying") == "album", let album: Album = try? BrowseDemo.fixture("album.json") {
+                player.play(album.tracks, at: min(1, album.tracks.count - 1), client: client)
+            } else if let songs = session.demoFeed?.shelves.first?.items.filter({ ShelfQueue.playable($0) }), !songs.isEmpty {
+                player.play(songs, at: 0, client: client)
+            }
+        }
+        #endif
     }
 
     /// Before iOS 26: the web player's dock, drawn by the app.
@@ -435,7 +448,7 @@ struct AccountSheet: View {
         }
         .tint(DS.text)
         .preferredColorScheme(.dark)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(DS.elevated)
         .task { who = await session.whoami() }
     }

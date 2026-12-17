@@ -14,10 +14,11 @@ struct ActivityPage: View {
     @State private var askUndo = false
 
     var body: some View {
-        LibraryScroll(refresh: { await load(quiet: false) }) {
-            LibraryTitle(title: "Activity", sub: "Downloads into your Navidrome library")
-            list
+        ScrollView {
+            VStack(spacing: 0) { list }
+                .frame(maxWidth: .infinity, alignment: .top)
         }
+        .refreshable { await load(quiet: false) }
         .libraryToast($toast)
         // The Mac undoes at once. On a phone a tap is easy to make by accident and this deletes files, so it asks
         // first, in the web player's words.
@@ -40,14 +41,15 @@ struct ActivityPage: View {
     @ViewBuilder private var list: some View {
         if let jobs {
             if jobs.isEmpty {
-                LibraryEmpty(glyph: Icon.download.rawValue, title: "No downloads yet", line: "Downloads you or an agent start show up here.")
+                DSEmpty(symbol: "arrow.down.circle", title: "No downloads yet", message: "Downloads you or an agent start show up here.")
+                    .padding(.top, 80)
             } else {
                 let now = Date().timeIntervalSince1970
                 LazyVStack(spacing: 0) {
                     ForEach(jobs) { job in row(job, now: now) }
                 }
-                .padding(.top, Th.s12)
-                Color.clear.frame(height: Th.s24)
+                .padding(.top, 8)
+                Color.clear.frame(height: 24)
             }
         } else if let failure {
             LibraryFailure(error: failure) {
@@ -55,85 +57,75 @@ struct ActivityPage: View {
                 Task { await load(quiet: false) }
             }
         } else {
-            LibrarySkeleton().padding(.top, Th.s12)
+            LoadingDots().padding(.top, 48)
         }
     }
 
-    /// One job (`job_row`): the glyph, then the label, who started it and how many songs, then the status and time.
+    /// One job: a 48 pt tile with its state, the label, then "N songs" and when, and a progress ring or state mark.
+    /// Undo is in the "..." menu.
     private func row(_ job: Job, now: Double) -> some View {
-        HStack(spacing: Th.s12) {
-            glyph(job.status).frame(width: Th.stateSlot)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(job.title).style(Th.title).lineLimit(1)
-                HStack(spacing: Th.chipGap) {
-                    if job.byAgent { LibraryGlyph(code: LibraryIcon.robot, size: Th.iconChip, color: Th.text2) }
-                    Text(job.startedLine).style(Th.secondary, Th.text2).lineLimit(1)
-                }
-                // The time sits at the end of the status line; at a text size where it doesn't fit, under it.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Th.s8) {
-                        status(job).layoutPriority(1)
-                        Spacer(minLength: 0)
-                        time(job, now)
-                    }
-                    VStack(alignment: .leading, spacing: Th.s4) {
-                        status(job)
-                        time(job, now)
-                    }
-                }
-                .padding(.top, Th.s6)
+        HStack(spacing: 12) {
+            SymbolTile(symbol: symbol(job.status), size: DS.rowArt, tint: tint(job.status))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.title).font(DS.rowTitle).foregroundStyle(DS.text).lineLimit(1)
+                Text(subtitle(job, now: now)).font(DS.rowSubtitle).foregroundStyle(job.status == "failed" ? DS.danger : DS.text2).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            // Undo for finished jobs; the server refuses it (409) while a job runs.
+            if job.status == "running" { ring(job) }
             if job.canUndo {
-                LibraryPill(title: "Undo", kind: .ghost, small: true) {
-                    undoJob = job
-                    askUndo = true
-                }
+                Menu {
+                    Button("Undo this download", systemImage: "arrow.uturn.backward", role: .destructive) { undoJob = job; askUndo = true }
+                } label: { MoreDots() }
                 .accessibilityIdentifier("job-undo-\(job.id)")
             }
         }
-        .frame(minHeight: Th.activityRow)
-        .padding(.vertical, Th.s6)
-        .padding(.horizontal, Th.pageInset390)
+        .padding(.leading, DS.inset)
+        .padding(.trailing, job.canUndo ? DS.inset - (DS.minTap - 22) / 2 : DS.inset)
+        .frame(minHeight: DS.rowPitch)
     }
 
-    /// The status glyph and its colour (`status_glyph`).
-    @ViewBuilder private func glyph(_ status: String) -> some View {
+    private func subtitle(_ job: Job, now: Double) -> String {
+        var parts = ["\(job.total) \(job.total == 1 ? "song" : "songs")"]
+        switch job.status {
+        case "running": parts = ["\(job.done) of \(job.total)"]
+        case "queued": parts.append("Waiting")
+        case "failed": parts.append(job.failed > 0 ? "\(job.failed) not found" : "Failed")
+        case "undone": parts.append("Undone")
+        default: if job.failed > 0 { parts.append("\(job.failed) not found") }
+        }
+        if let at = job.created.flatMap(LibraryText.parseISO) {
+            parts.append(Date(timeIntervalSince1970: at).formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
+        }
+        return parts.joined(separator: " \u{2022} ")
+    }
+
+    private func symbol(_ status: String) -> String {
         switch status {
-        case "running": Glyph(icon: .refresh, size: Th.iconSm, color: Th.text3)
-        case "done": LibraryGlyph(code: LibraryIcon.checkCircle, size: Th.iconSm, color: Th.accent)
-        case "failed": Glyph(icon: .warning, size: Th.iconSm, color: Th.danger)
-        case "undone": LibraryGlyph(code: LibraryIcon.undo, size: Th.iconSm, color: Th.text3)
-        default: LibraryGlyph(code: LibraryIcon.clockBack, size: Th.iconSm, color: Th.text3)
+        case "running": "arrow.triangle.2.circlepath"
+        case "done": "checkmark.circle.fill"
+        case "failed": "exclamationmark.triangle.fill"
+        case "undone": "arrow.uturn.backward"
+        default: "clock"
         }
     }
 
-    /// A running job: the progress bar and "7 / 20". Any other: its status chip, and "2 failed" when some failed.
-    @ViewBuilder private func status(_ job: Job) -> some View {
-        if let chip = job.chip {
-            HStack(spacing: Th.s6) {
-                LibraryChip(label: chip.label, tone: chip.tone)
-                if let failed = job.failedChip { LibraryChip(label: failed, tone: .bad) }
-            }
-        } else {
-            HStack(spacing: Th.capsuleGap) {
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Th.rail)
-                    GeometryReader { bar in
-                        Capsule().fill(Th.accent).frame(width: bar.size.width * job.progress)
-                    }
-                }
-                .frame(height: Th.seekH)
-                .frame(minWidth: Th.s24, maxWidth: Th.progressW)
-                .accessibilityHidden(true)
-                Text(job.countLine).style(Th.num, Th.text3).lineLimit(1).fixedSize()
-            }
+    private func tint(_ status: String) -> Color {
+        switch status {
+        case "failed": DS.danger
+        case "undone", "queued": DS.text2
+        default: DS.accent
         }
     }
 
-    private func time(_ job: Job, _ now: Double) -> some View {
-        Text(job.timeLine(now: now)).style(Th.secondary, Th.text3).lineLimit(1).fixedSize()
+    /// A running job: a 28 pt mint ring that fills.
+    private func ring(_ job: Job) -> some View {
+        ZStack {
+            Circle().stroke(DS.track, lineWidth: 3)
+            Circle().trim(from: 0, to: max(0.02, job.progress)).stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 24, height: 24)
+        .accessibilityLabel("\(Int(job.progress * 100)) percent")
     }
 
     private func load(quiet: Bool) async {

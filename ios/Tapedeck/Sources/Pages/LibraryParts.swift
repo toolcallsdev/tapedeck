@@ -133,34 +133,25 @@ struct LibrarySongRow<Trailing: View>: View {
     var body: some View {
         HStack(spacing: 0) {
             Button(action: play) {
-                HStack(spacing: Th.s12) {
-                    Cover(url: track.cover, px: 96, size: Th.coverRow390, radius: Th.rCoverMd)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(track.title).style(Th.title, playing ? Th.accent : Th.text).lineLimit(1)
-                        // A song with no artist keeps its title in the middle of the row.
-                        if !track.artists.isEmpty { Text(track.artistLine).style(Th.secondary, Th.text2).lineLimit(1) }
+                HStack(spacing: 12) {
+                    Cover(url: track.cover, px: 144, size: DS.rowArt, radius: DS.rArt)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if playing { EqualizerGlyph(playing: true, size: 12) }
+                            Text(track.title).font(DS.rowTitle).foregroundStyle(playing ? DS.accent : DS.text).lineLimit(1)
+                        }
+                        Text(track.rowSubtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(minHeight: Th.quickRow390)
-                .padding(.leading, Th.s8)
+                .frame(minHeight: DS.rowPitch)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(Press())
+            .buttonStyle(PressScale(scale: 0.99))
             trailing
         }
-        // The row is 8 pt wider than its content on the left, as the Mac's rows are, so the pressed fill has room.
-        .padding(.leading, Th.pageInset390 - Th.s8)
-        // The "…" sits where Discover's does: its right dot on the 16 pt page edge.
-        .padding(.trailing, LibraryMore.edgePad)
-    }
-
-    /// The Mac's hovered row: `fill-1` with the row radius, here while the finger is down.
-    private struct Press: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .background(configuration.isPressed ? Th.fill1 : Color.clear, in: RoundedRectangle(cornerRadius: Th.rRow))
-        }
+        .padding(.leading, DS.inset)
+        .padding(.trailing, DS.inset - (DS.minTap - 22) / 2)
     }
 }
 
@@ -263,10 +254,10 @@ struct LibraryEmpty<Action: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            LibraryGlyph(code: glyph, size: Th.iconEmpty, color: Th.text3)
-            Text(title).style(Th.emptyTitle).multilineTextAlignment(.center).padding(.top, Th.emptyIconGap)
-            Text(line).style(Th.bodySm, Th.text3).multilineTextAlignment(.center)
-                .frame(maxWidth: Th.emptyLineW).padding(.top, Th.emptyGap)
+            LibraryGlyph(code: glyph, size: 56, color: DS.text2)
+            Text(title).font(DS.font(20, .bold)).foregroundStyle(DS.text).multilineTextAlignment(.center).padding(.top, 16)
+            Text(line).font(DS.rowSubtitle).foregroundStyle(DS.text2).multilineTextAlignment(.center)
+                .frame(maxWidth: 280).padding(.top, 8)
             action
         }
         .padding(.horizontal, Th.pageInset390)
@@ -301,34 +292,9 @@ struct LibraryFailure: View {
     }
 }
 
-/// Loading: six rows of blocks where the song rows will be. They pulse 1 → 0.6 → 1.
+/// Loading: three pulsing dots (no skeleton shimmer).
 struct LibrarySkeleton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var low = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<Th.skelRows, id: \.self) { k in
-                HStack(spacing: Th.s12) {
-                    Skel(w: Th.coverRow390, h: Th.coverRow390, r: Th.rCoverMd)
-                    VStack(alignment: .leading, spacing: Th.s6) {
-                        Skel(w: Th.skelLine1 - CGFloat(k % 3) * Th.skelLineStep, h: Th.skelLine1H)
-                        Skel(w: Th.skelLine2, h: Th.skelLine2H)
-                    }
-                }
-                .frame(height: Th.quickRow390)
-            }
-        }
-        .padding(.leading, Th.pageInset390)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(low ? Th.skeletonLow : 1)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: Th.motionSkeleton).repeatForever(autoreverses: true)) { low = true }
-        }
-        .accessibilityElement()
-        .accessibilityLabel("Loading")
-    }
+    var body: some View { LoadingDots().padding(.top, DS.sectionGap) }
 }
 
 /// The Mac app's toast: one line on `solid-2`, just above where the capsule floats. It leaves by itself.

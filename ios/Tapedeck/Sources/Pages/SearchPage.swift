@@ -48,6 +48,7 @@ struct SearchPage: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                TabHeader("Search")
                 field
                 if !isLink {
                     SearchSources(source: $source)

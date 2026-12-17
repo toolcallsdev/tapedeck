@@ -1,10 +1,9 @@
 import SwiftUI
 import TapeDeckKit
 
-/// iOS 26.1 and later (the accessory that hides while nothing plays is 26.1): the bottom of the app is the system tab bar, in Liquid Glass, as in Veil Messenger
-/// (`ChatListView`, a `TabView` of tabs). Discover and Library are tabs; Search is the search tab, which the system
-/// sets apart as its own round button. What plays sits in the bar's accessory, over the tabs, and the bar shrinks
-/// while a page scrolls down. The keyboard covers the bar instead of pushing it up the screen.
+/// iOS 26.1 and later: Apple Music's bottom. The system tab bar in Liquid Glass (Home, Your Library, and Search as the
+/// separate round search button), with the mini player floating in the bar's accessory above it. The bar shrinks
+/// while a page scrolls down, and the mini player rides beside it, as Apple Music's does.
 @available(iOS 26.1, *)
 struct GlassTabs: View {
     @Environment(Router.self) private var router
@@ -12,16 +11,17 @@ struct GlassTabs: View {
 
     var body: some View {
         TabView(selection: Binding(get: { router.tab }, set: { router.open($0) })) {
-            Tab("Discover", systemImage: "sparkles", value: Router.Tab.discover) {
+            Tab("Home", systemImage: "house.fill", value: Router.Tab.discover) {
                 TabFrame(tab: .discover)
             }
-            Tab("Library", systemImage: "music.note", value: Router.Tab.library) {
+            Tab("Your Library", systemImage: "books.vertical.fill", value: Router.Tab.library) {
                 TabFrame(tab: .library)
             }
             Tab(value: Router.Tab.search, role: .search) {
                 TabFrame(tab: .search)
             }
         }
+        .tint(DS.accent)
         .tabViewBottomAccessory(isEnabled: player.current != nil) {
             AccessoryPlayer()
         }
@@ -29,45 +29,44 @@ struct GlassTabs: View {
     }
 }
 
-/// One tab's page under the shell's header: the header, then the Library pills on Library, or the back row while a
-/// page from the account menu is open.
+/// One tab's page. Each page draws its own top row (`TabHeader`); the Library tab's is drawn here until its page
+/// takes it over.
 @available(iOS 26.1, *)
 private struct TabFrame: View {
-    @Environment(Router.self) private var router
     let tab: Router.Tab
 
     var body: some View {
         VStack(spacing: 0) {
-            ShellHeader()
-            if router.account != nil {
-                BackRow()
-            } else if tab == .library {
-                SectionPills()
-            }
+            if tab == .library { LibraryTop() }
             ShellPages(tab: tab)
         }
-        .background(Th.window().ignoresSafeArea())
+        .background(DS.bg.ignoresSafeArea())
     }
 }
 
-/// The mini player in the tab bar's accessory. The system draws its glass. Expanded it shows the cover, the title
-/// and artists, play or pause, and next; inline, beside the shrunk bar, it keeps the title and play or pause.
+/// The mini player in the tab bar's accessory (Apple Music's floating capsule). The system draws its glass.
+/// Expanded: cover, title over artist, play or pause, next. Inline beside the shrunk bar: cover, title, play or pause.
+/// A tap opens Now Playing, which zooms out of the cover; a sideways swipe skips, as Selfstream's mini player does.
 @available(iOS 26.1, *)
 private struct AccessoryPlayer: View {
     @Environment(Player.self) private var player
     @Environment(Router.self) private var router
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @Environment(\.nowPlayingZoom) private var zoom
 
     var body: some View {
         let inline = placement == .inline
         let artists = player.current?.artistLine ?? ""
-        HStack(spacing: Th.s8) {
-            Button { router.nowPlayingOpen = true } label: {
-                HStack(spacing: Th.s8) {
-                    Cover(url: player.current?.cover, px: 96, size: Th.accessoryCover, radius: Th.rShelfCover)
+        HStack(spacing: 10) {
+            Button { Haptic.light(); router.nowPlayingOpen = true } label: {
+                HStack(spacing: 10) {
+                    Cover(url: player.current?.cover, px: 600, size: inline ? 26 : 34, radius: 6)
+                        .nowPlayingSource(zoom)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(player.current?.title ?? "").style(Th.title).lineLimit(1)
-                        if !inline, !artists.isEmpty { Text(artists).style(Th.secondary, Th.text2).lineLimit(1) }
+                        Text(player.current?.title ?? "").font(DS.font(15, .semibold)).foregroundStyle(DS.text).lineLimit(1)
+                        if !inline, !artists.isEmpty {
+                            Text(artists).font(DS.font(13)).foregroundStyle(DS.text2).lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -77,25 +76,37 @@ private struct AccessoryPlayer: View {
             .accessibilityElement(children: .combine)
             .accessibilityHint("Opens Now Playing")
             .accessibilityIdentifier("capsule")
-            Button { player.toggle() } label: {
-                Glyph(icon: player.isPlaying ? .pause : .play, size: Th.iconCapsule390)
-                    .frame(width: Th.minTap, height: Th.minTap)
+            Button { Haptic.soft(); player.toggle() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(DS.text)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 40, height: DS.minTap)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScale(scale: 0.85))
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("capsule-toggle")
             if !inline {
-                Button { player.next() } label: {
-                    Glyph(icon: .skipForward, size: Th.iconCapsule390)
-                        .frame(width: Th.minTap, height: Th.minTap)
+                Button { Haptic.light(); player.next() } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(player.hasNext ? DS.text : DS.text3)
+                        .frame(width: 40, height: DS.minTap)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScale(scale: 0.85))
                 .accessibilityLabel("Next")
                 .accessibilityIdentifier("capsule-next")
             }
         }
-        .padding(.leading, Th.s8)
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24).onEnded { g in
+                guard abs(g.translation.width) > 60, abs(g.translation.width) > abs(g.translation.height) * 1.5 else { return }
+                Haptic.light()
+                if g.translation.width < 0 { player.next() } else { player.previous() }
+            }
+        )
     }
 }

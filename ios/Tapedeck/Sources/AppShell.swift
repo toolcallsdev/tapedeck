@@ -2,25 +2,35 @@ import SwiftUI
 import UIKit
 import TapeDeckKit
 
-/// Where the signed-in app is: which tab, which page of the Library tab, and any page opened from the account menu.
+/// Where the signed-in app is: which tab, which page of the Library tab, and the account sheet's pages.
 @MainActor @Observable
 final class Router {
+    /// The three tabs, as Spotify's: Home, Search, Your Library. (`discover` is Home; the raw values are the names
+    /// `-TapedeckOpen` takes.)
     enum Tab: String { case discover = "Discover", library = "Library", search = "Search" }
-    /// The pages of the Library tab, in the pill row's order.
+    /// The pages of the Library tab.
     enum Section: String, CaseIterable, Identifiable {
         case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity"
         var id: Self { self }
     }
-    /// The pages behind the account menu.
-    enum Account: String, CaseIterable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
+    /// The pages of the account sheet (the avatar at the top left of every tab opens it, as Spotify's).
+    enum Account: String, CaseIterable, Hashable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
 
     var tab = Tab.discover
     var section = Section.library
-    /// A page opened from the account menu. It covers the tab's page until Back.
-    var account: Account?
-    var menuOpen = false
-    /// Set by a tap on the capsule. The Now Playing screen presents itself from this.
+    /// The account sheet is up, and the pages pushed in it.
+    var accountOpen = false
+    var accountPath: [Account] = []
+    /// Set by a tap on the mini player. Now Playing presents itself from this, zooming out of the mini player's cover.
     var nowPlayingOpen = false
+
+    /// Opens an account page in the account sheet (a page that links to another pushes it).
+    var account: Account? {
+        get { accountPath.last }
+        set {
+            if let newValue { accountPath.append(newValue); accountOpen = true } else { accountPath.removeAll() }
+        }
+    }
 
     init() {
         #if DEBUG
@@ -29,57 +39,58 @@ final class Router {
         if let i = args.firstIndex(of: "-TapedeckOpen"), args.indices.contains(i + 1) {
             let name = args[i + 1]
             if let s = Section(rawValue: name) { tab = .library; section = s }
-            else if let a = Account(rawValue: name) { account = a }
+            else if let a = Account(rawValue: name) { accountPath = [a]; accountOpen = true }
             else if let t = Tab(rawValue: name) { tab = t }
         }
         #endif
     }
 
     func open(_ tab: Tab) {
-        account = nil
-        menuOpen = false
+        accountOpen = false
         self.tab = tab
     }
 }
 
-/// Signed in. The header and the pages are the Mac app's 390 px frame (`shell_390`); the bottom of the screen is the
-/// web player's phone dock (`src/tapedeck/web/index.html`, `#dock`): the mini-player capsule over a glass pill of tabs
-/// and a round Search button. The page pills of the Mac frame are the Library tab's own row.
+/// Signed in. iOS 26.1 and later: the system's Liquid Glass tab bar with the mini player in its accessory (Apple
+/// Music's floating glass player). Before that: the web player's dock. Every tab draws its own top row (`TabHeader`:
+/// avatar, title, tools), as Spotify's tabs do; there is no brand header on the phone.
 struct AppShell: View {
     @State private var router = Router()
     @State private var dockHeight: CGFloat = 0
     /// The keyboard is up: the dock is hidden, so it never rides up over the page.
     @State private var keyboardUp = false
+    @Namespace private var zoom
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     @Environment(BackroomsLink.self) private var link
 
     var body: some View {
         Group {
-            // iOS 26.1 and later: the system tab bar, in Liquid Glass, as Veil Messenger's (`TabView` with tabs).
             if #available(iOS 26.1, *) {
                 GlassTabs()
             } else {
                 dockShell
             }
         }
-        .overlay(alignment: .topTrailing) {
-            if router.menuOpen { AccountMenu() }
-        }
-        .background(Th.window().ignoresSafeArea())
-        .animation(.easeOut(duration: 0.12), value: router.menuOpen)
+        .background(DS.bg.ignoresSafeArea())
         // Backrooms' questions are asked from the app's root, under this cover: close it so they show.
         .onChange(of: link.confirm != nil || link.ask != nil) { _, asking in
-            if asking { router.nowPlayingOpen = false }
+            if asking { router.nowPlayingOpen = false; router.accountOpen = false }
         }
         // The player's notices ("Playing next: …", a song that failed and was skipped) over every page, above the dock.
         .overlay {
             Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.rootToastLift).allowsHitTesting(false)
         }
+        .sheet(isPresented: $router.accountOpen) {
+            AccountSheet()
+                .environment(session).environment(player).environment(router).environment(link)
+        }
         .fullScreenCover(isPresented: $router.nowPlayingOpen) {
-            NowPlayingPage().environment(session).environment(player)
+            NowPlayingPage().environment(session).environment(player).environment(router)
+                .nowPlayingZoom(in: zoom)
         }
         .environment(router)
+        .environment(\.nowPlayingZoom, zoom)
     }
 
     /// Before iOS 26: the web player's dock, drawn by the app.
@@ -89,20 +100,13 @@ struct AppShell: View {
             let under = max(geo.safeAreaInsets.bottom - Th.pDockLift, Th.pDockLift)
             ZStack(alignment: .bottom) {
                 VStack(spacing: 0) {
-                    ShellHeader()
-                    if router.account != nil {
-                        BackRow()
-                    } else if router.tab == .library {
-                        SectionPills()
-                    }
+                    if router.tab == .library { LibraryTop() }
                     ShellPages(tab: nil)
                 }
                 // Every page scrolls, and centres what it centres, clear of the bar and the capsule.
                 .safeAreaPadding(.bottom, keyboardUp ? 0 : max(0, dockHeight - Th.pDockTop + Th.s8))
-                // With the keyboard up the safe area ends at the keyboard, so the dock would sit on top of it, over
-                // the page. It leaves until the keyboard is down again.
                 if !keyboardUp {
-                    Dock(under: under, fadesOut: router.account != nil)
+                    Dock(under: under, fadesOut: false)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
                         .transition(.opacity)
                 }
@@ -111,36 +115,61 @@ struct AppShell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .ignoresSafeArea(.container, edges: .bottom)
         }
-        // Back once the keyboard is fully down: the safe area is the screen's own again by then.
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in keyboardUp = false }
     }
 }
 
-/// The page under the header. `tab` nil: the dock's single frame, which shows whichever tab is current and keeps
-/// Discover loaded under the other pages. A tab: that tab's own page (the system tab view keeps each tab alive).
+/// The Library tab's top: "Your Library" and its page pills. (The Library lane replaces this with Spotify's chips.)
+struct LibraryTop: View {
+    var body: some View {
+        VStack(spacing: 0) {
+            TabHeader("Your Library")
+            SectionPills()
+        }
+    }
+}
+
+// MARK: Now Playing's zoom out of the mini player (Apple Music, iOS 18 and later)
+
+private struct NowPlayingZoomKey: EnvironmentKey { static let defaultValue: Namespace.ID? = nil }
+extension EnvironmentValues {
+    /// The namespace the mini player's cover and Now Playing share, so Now Playing grows out of the cover.
+    var nowPlayingZoom: Namespace.ID? {
+        get { self[NowPlayingZoomKey.self] }
+        set { self[NowPlayingZoomKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// On the presented Now Playing: zoom from the mini player's cover, and back into it on a swipe down.
+    @ViewBuilder func nowPlayingZoom(in ns: Namespace.ID) -> some View {
+        if #available(iOS 18, *) { navigationTransition(.zoom(sourceID: "now-playing", in: ns)) } else { self }
+    }
+
+    /// On the mini player's cover: where Now Playing zooms from.
+    @ViewBuilder func nowPlayingSource(_ ns: Namespace.ID?) -> some View {
+        if #available(iOS 18, *), let ns { matchedTransitionSource(id: "now-playing", in: ns) } else { self }
+    }
+}
+
+/// The page under a tab. `tab` nil: the dock's single frame, which shows whichever tab is current and keeps Home
+/// loaded under the other pages. A tab: that tab's own page (the system tab view keeps each tab alive).
 struct ShellPages: View {
     @Environment(Router.self) private var router
     let tab: Router.Tab?
 
     var body: some View {
         let current = tab ?? router.tab
-        let onDiscover = router.account == nil && current == .discover
+        let onHome = current == .discover
         return ZStack {
             if tab == nil || tab == .discover {
                 DiscoverView()
-                    .opacity(onDiscover ? 1 : 0)
-                    .allowsHitTesting(onDiscover)
-                    .accessibilityHidden(!onDiscover)
+                    .opacity(onHome ? 1 : 0)
+                    .allowsHitTesting(onHome)
+                    .accessibilityHidden(!onHome)
             }
-            if let account = router.account {
-                switch account {
-                case .profile: ProfilePage()
-                case .privacy: PrivacyPage()
-                case .downloads: DownloadsPage()
-                case .system: SystemPage()
-                }
-            } else if current == .library {
+            if current == .library {
                 switch router.section {
                 case .library: LibraryPage()
                 case .likes: LikesPage()
@@ -156,42 +185,6 @@ struct ShellPages: View {
     }
 }
 
-/// The header of the 390 px frame: logo and wordmark on the left, the account button on the right. Search is the
-/// round button in the bottom bar, so the header has no second way in.
-struct ShellHeader: View {
-    @Environment(Router.self) private var router
-
-    var body: some View {
-        HStack(spacing: 0) {
-            HStack(spacing: Th.brandGap) {
-                Glyph(icon: .vinyl, size: Th.iconLogo)
-                Text("tapedeck").style(Th.brand)
-            }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: Th.s12)
-            // The web player's `.p-avatar`: a 36 pt circle on `fill-2` with a `line-2` ring and an 18 pt icon, in a
-            // 44 pt tap target. The ring sits 16 pt from the screen edge, as the logo does on the left.
-            Button {
-                // The menu covers the page, so a keyboard still up for a field under it goes away.
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                router.menuOpen.toggle()
-            } label: {
-                Glyph(icon: .user, size: Th.icon, color: router.menuOpen ? Th.text : Th.text2)
-                    .frame(width: Th.pRoundButton, height: Th.pRoundButton)
-                    .glass(Circle(), interactive: true)
-                    .frame(width: Th.minTap, height: Th.minTap)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Account")
-            .accessibilityAddTraits(router.menuOpen ? .isSelected : [])
-            .accessibilityIdentifier("account-menu")
-        }
-        .frame(minHeight: Th.header390)
-        .padding(.leading, Th.headerPadL390)
-        .padding(.trailing, Th.headerPadL390 - (Th.minTap - Th.pRoundButton) / 2)
-    }
-}
 
 /// The Library tab's pages in one sideways row (the Mac frame's page pills: 36 pt high, the current one white).
 struct SectionPills: View {
@@ -260,29 +253,6 @@ struct ChoicePill: View {
             .background(on ? Th.text : .clear, in: Capsule())
             .frame(minHeight: Th.minTap)
             .contentShape(Rectangle())
-    }
-}
-
-/// Above a page opened from the account menu: the web player's round back button (`.p-nav`, `.p-rb`).
-struct BackRow: View {
-    @Environment(Router.self) private var router
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Button { router.account = nil } label: {
-                Glyph(icon: .caretLeft, size: Th.pRoundButtonIcon)
-                    .frame(width: Th.pRoundButton, height: Th.pRoundButton)
-                    .glass(Circle(), interactive: true)
-                    .frame(width: Th.minTap, height: Th.minTap)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Back")
-            .accessibilityIdentifier("page-back")
-            Spacer(minLength: 0)
-        }
-        .frame(minHeight: Th.pNavH)
-        .padding(.horizontal, Th.pageInset390 - (Th.minTap - Th.pRoundButton) / 2)
     }
 }
 
@@ -458,55 +428,79 @@ struct RoundPlay: ButtonStyle {
     }
 }
 
-// MARK: the account menu
+// MARK: the account sheet
 
-/// The Mac's account menu (`account_menu`): who is signed in, then Profile, Privacy, Downloads, System and, under a
-/// line, Sign out in `danger`. It hangs under the account button over a `scrim`; a tap on the scrim closes it.
-struct AccountMenu: View {
+/// Spotify's account drawer, as a sheet: who is signed in and the server, then Profile, Privacy, Downloads, System and
+/// Sign out. Each page pushes inside the sheet with an inline title.
+struct AccountSheet: View {
     @Environment(Session.self) private var session
     @Environment(Router.self) private var router
     @State private var who: WhoAmI?
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Th.scrim.ignoresSafeArea().contentShape(Rectangle())
-                .onTapGesture { router.menuOpen = false }
-                .accessibilityLabel("Close menu")
-                .accessibilityAddTraits(.isButton)
-            VStack(alignment: .leading, spacing: 0) {
-                // The Mac's head (`account_menu`): the name in `title`, a `secondary` line in `text-3` under it, 3 pt
-                // apart, 8 pt above and below. The line is the server this app is signed in to, cut in the middle so
-                // both the scheme and the port stay readable.
-                VStack(alignment: .leading, spacing: Th.lineGap) {
-                    Text(who?.username ?? who?.account ?? session.account ?? "Account").style(Th.title).lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                    if let server { Text(server).style(Th.secondary, Th.text3).lineLimit(1).truncationMode(.middle) }
+        @Bindable var router = router
+        NavigationStack(path: $router.accountPath) {
+            List {
+                Section {
+                    Button { router.accountPath.append(.profile) } label: {
+                        HStack(spacing: 14) {
+                            Text(String((who?.username ?? session.account ?? "T").prefix(1)).uppercased())
+                                .font(.system(size: 22, weight: .bold)).foregroundStyle(DS.onAccent)
+                                .frame(width: 52, height: 52).background(DS.accent, in: Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(who?.username ?? who?.account ?? session.account ?? "Account")
+                                    .font(DS.font(20, .bold)).foregroundStyle(DS.text).lineLimit(1)
+                                Text("View profile").font(DS.rowSubtitle).foregroundStyle(DS.text2)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .accessibilityIdentifier("profile")
                 }
-                .padding(.horizontal, Th.rowPadX)
-                .padding(.vertical, Th.s8)
-                .accessibilityElement(children: .combine)
-                divider
-                // The Mac's Profile row draws `USER_CIRCLE`, which here reads as the account button it hangs from
-                // (`USER` in a ring); identification-card tells the two apart.
-                row(.idCard, "Profile") { open(.profile) }
-                row(.shieldCheck, "Privacy") { open(.privacy) }
-                row(.download, "Downloads") { open(.downloads) }
-                row(.hardDrives, "System") { open(.system) }
-                divider
-                row(.signOut, "Sign out", ink: Th.danger) {
-                    router.menuOpen = false
-                    Task { await session.signOut() }
+                Section {
+                    row("lock.shield", "Privacy", .privacy)
+                    row("arrow.down.circle", "Downloads", .downloads)
+                    row("externaldrive", "System", .system)
+                } footer: {
+                    if let server { Text(server).font(DS.small).foregroundStyle(DS.text3).lineLimit(1).truncationMode(.middle) }
+                }
+                Section {
+                    Button(role: .destructive) {
+                        router.accountOpen = false
+                        Task { await session.signOut() }
+                    } label: {
+                        Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right").foregroundStyle(DS.danger)
+                    }
+                    .accessibilityIdentifier("sign-out")
                 }
             }
-            .padding(Th.s6)
-            .frame(width: Th.menuW)
-            .glass(RoundedRectangle(cornerRadius: Th.rBox))
-            // Under the account button: its right edge lines up with the circle's, its top 4 pt below the circle.
-            .padding(.top, (Th.header390 + Th.pRoundButton) / 2 + Th.s4)
-            .padding(.trailing, Th.headerPadL390)
-            .accessibilityAddTraits(.isModal)
+            .scrollContentBackground(.hidden)
+            .background(DS.elevated)
+            .navigationTitle("Account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { router.accountOpen = false }.font(DS.button).foregroundStyle(DS.text)
+                }
+            }
+            .navigationDestination(for: Router.Account.self) { page in
+                Group {
+                    switch page {
+                    case .profile: ProfilePage()
+                    case .privacy: PrivacyPage()
+                    case .downloads: DownloadsPage()
+                    case .system: SystemPage()
+                    }
+                }
+                .background(DS.bg.ignoresSafeArea())
+                .navigationTitle(page.rawValue)
+                .navigationBarTitleDisplayMode(.inline)
+            }
         }
-        .transition(.opacity)
+        .tint(DS.text)
+        .preferredColorScheme(.dark)
+        .presentationDragIndicator(.visible)
+        .presentationBackground(DS.elevated)
         .task { who = await session.whoami() }
     }
 
@@ -516,32 +510,19 @@ struct AccountMenu: View {
         return s.hasSuffix("/") ? String(s.dropLast()) : s
     }
 
-    /// `line`, 1 pt, with 4 pt above and below.
-    private var divider: some View {
-        Th.line.frame(height: Th.lineW).padding(.vertical, Th.s4)
-    }
-
-    private func open(_ page: Router.Account) {
-        router.menuOpen = false
-        router.account = page
-    }
-
-    /// `menu_row`: a 16 pt icon and the label. 34 pt on the Mac; 44 here, for a finger.
-    private func row(_ icon: Icon, _ label: String, ink: Color? = nil, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: Th.paneRowGap) {
-                Glyph(icon: icon, size: Th.iconSm, color: ink ?? Th.text2)
-                Text(label).style(Th.bodySm, ink ?? Th.text).lineLimit(1)
-                Spacer(minLength: 0)
+    private func row(_ symbol: String, _ label: String, _ page: Router.Account) -> some View {
+        Button { router.accountPath.append(page) } label: {
+            Label {
+                Text(label).font(DS.rowTitle).foregroundStyle(DS.text)
+            } icon: {
+                Image(systemName: symbol).foregroundStyle(DS.text)
             }
-            .padding(.horizontal, Th.rowPadX)
-            .frame(minHeight: Th.minTap)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(MenuRow())
-        .accessibilityIdentifier(label.lowercased().replacingOccurrences(of: " ", with: "-"))
+        .listRowBackground(DS.card.opacity(0.6))
+        .accessibilityIdentifier(label.lowercased())
     }
 }
+
 
 /// A menu row while pressed: `fill-2`, radius 8 (`row_style`).
 struct MenuRow: ButtonStyle {

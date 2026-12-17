@@ -5,10 +5,11 @@ import UIKit
 /// copy here. Values are copied, not approximated.
 enum Th {
     // MARK: colours
-    static let base = hex(0x0C0E0F)
+    /// iPhone: Spotify's near-black page (`#121212`), not the Mac's blue-black (ios-parity design, `Design/DS.swift`).
+    static let base = hex(0x121212)
     /// Window tint with no cover art.
-    static let fallbackA = hex(0x1B2427)
-    static let fallbackB = hex(0x0F1416)
+    static let fallbackA = hex(0x121212)
+    static let fallbackB = hex(0x121212)
     static let panel = Color(.sRGB, red: 8 / 255, green: 10 / 255, blue: 11 / 255, opacity: 0.62)
     static let solid = hex(0x17191A)
     static let solid2 = hex(0x1F2223)
@@ -19,7 +20,7 @@ enum Th {
     static let line2 = white(0.12)
     static let scrim = Color(.sRGB, red: 4 / 255, green: 6 / 255, blue: 7 / 255, opacity: 0.56)
     static let text = hex(0xF5F6F6)
-    static let text2 = text.opacity(0.66)
+    static let text2 = hex(0xA7A7A7)
     /// Only inside a panel, pane or capsule (about 4.5:1 there).
     static let text3 = text.opacity(0.50)
     static let inverse = base
@@ -167,12 +168,23 @@ enum Th {
     static let minTap: CGFloat = 44
     /// The font of a row of the type table. It grows with the Dynamic Type setting; at the default setting it is
     /// the Mac app's size.
-    static func font(_ t: TypeStyle) -> Font { .custom(t.cut.rawValue, size: t.size, relativeTo: .body) }
+    /// iPhone: SF Pro (SF Mono for numbers) at the type table's size, grown with Dynamic Type. The phone follows
+    /// Spotify's and Apple Music's system type now, not the Mac app's Geist (owner, 2026-12-17).
+    static func font(_ t: TypeStyle) -> Font {
+        let size = UIFontMetrics(forTextStyle: .body).scaledValue(for: t.size)
+        switch t.cut {
+        case .regular: return .system(size: size, weight: .regular)
+        case .medium: return .system(size: size, weight: .medium)
+        case .semibold: return .system(size: size, weight: .bold)
+        case .mono: return .system(size: size, weight: .regular).monospacedDigit()
+        case .monoMedium: return .system(size: size, weight: .medium).monospacedDigit()
+        }
+    }
     /// How much taller one line of `t` draws here than the Mac's line height, on each side. Geist's own line is 1.3
     /// of its size (ascender 1005, descender 295 per 1000), so a 28 pt title draws 36.4 pt high where the Mac's line
     /// is 31. Padding less this much puts the text where the Mac puts it.
     static func lineTrim(_ t: TypeStyle) -> CGFloat {
-        guard let f = UIFont(name: t.cut.rawValue, size: t.size) else { return 0 }
+        let f = UIFont.systemFont(ofSize: t.size)
         return max(0, (f.lineHeight - t.line) / 2)
     }
 

@@ -119,10 +119,16 @@ struct PrivacyPage: View {
         let reporting = Binding<Bool>(
             get: { privacySettings?.visitorReporting ?? true },
             set: { next in
+                let previous = privacySettings?.visitorReporting ?? true
                 privacySettings?.visitorReporting = next
                 change("Not saved") { client in
-                    let updated = try await client.setVisitorReporting(next)
-                    privacySettings = updated
+                    do {
+                        let updated = try await client.setVisitorReporting(next)
+                        privacySettings = updated
+                    } catch {
+                        privacySettings?.visitorReporting = previous
+                        throw error
+                    }
                 }
             }
         )

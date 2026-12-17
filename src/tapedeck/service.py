@@ -1334,8 +1334,7 @@ class Deck:
     def reset_visitor_id(self) -> dict:
         self._owner_only("privacy settings")
         self._admin_only("privacy settings")
-        self.runtime.reset_visitor()
-        (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+        self.runtime.reset_visitor(wipe_file=True)
         self.runtime.feeds.forget(self.account)
         return self.privacy_settings()
 
@@ -1348,8 +1347,7 @@ class Deck:
         removed = self.store.reset_taste()
         visitor_reset = False
         if self.admin:
-            self.runtime.reset_visitor()
-            (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+            self.runtime.reset_visitor(wipe_file=True)
             visitor_reset = True
         self.runtime.feeds.forget(self.account)
         return {"removed": removed, "visitor_reset": visitor_reset}

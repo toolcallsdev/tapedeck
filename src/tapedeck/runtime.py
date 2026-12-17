@@ -66,6 +66,7 @@ class Runtime:
         self._ytm_lock = threading.Lock()
         self._visitor_lock = threading.Lock()
         self._visitor_gen = 0
+        self._visitor_wipe_gen = 0
         self._visitor_inflight: threading.Event | None = None
         self._report_worker_lock = threading.Lock()
         self._visitor_q: queue.Queue[str | None] = queue.Queue()
@@ -127,6 +128,7 @@ class Runtime:
                     wait_ev = threading.Event()
                     self._visitor_inflight = wait_ev
                     gen = self._visitor_gen
+                    wipe_gen = self._visitor_wipe_gen
                     break
             wait_ev.wait(timeout=30)
         try:
@@ -144,7 +146,8 @@ class Runtime:
         with self._visitor_lock:
             stale = self._visitor_gen != gen
             if stale:
-                (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+                if self._visitor_wipe_gen != wipe_gen:
+                    (config.data_dir() / "visitor_id").unlink(missing_ok=True)
                 res = v
             elif self._visitor_override is not None:
                 existing = self._visitor_override()
@@ -235,13 +238,19 @@ class Runtime:
                 self._outside_setter(None)
         if old_outside is not None and hasattr(old_outside, "close"):
             old_outside.close()
-        self.reset_visitor()
+        self.reset_visitor(wipe_file=False, drain_queue=False)
         self.streams.reset()
 
-    def reset_visitor(self) -> None:
-        """Forget the cached anonymous YouTube Music visitor and advance generation so in-flight loads cannot resurrect it."""
-        self.drain_visitor_queue()
+    def reset_visitor(self, *, wipe_file: bool = True, drain_queue: bool = True) -> None:
+        """Forget the cached anonymous YouTube Music visitor and advance generation so in-flight loads cannot resurrect it.
+        When `wipe_file=True`, deletes `visitor_id` under `_visitor_lock` before advancing generation so concurrent
+        play reports cannot reload the old ID from disk."""
+        if drain_queue:
+            self.drain_visitor_queue()
         with self._visitor_lock:
+            if wipe_file:
+                (config.data_dir() / "visitor_id").unlink(missing_ok=True)
+                self._visitor_wipe_gen += 1
             self._visitor_gen += 1
             self._visitor = None
             if self._visitor_setter is not None:

@@ -276,4 +276,36 @@ def test_review_regressions_secret_scrubbing_disliked_resurrection_and_mask_foot
     assert ok_res is False and "country" in detail.lower()
 
 
+def test_reset_network_preserves_visitor_id_while_reset_visitor_wipes_atomically(deck_env):
+    import threading
+
+    from tapedeck.runtime import Runtime
+
+    vf = config.data_dir() / "visitor_id"
+    vf.write_text("keep-me-id\n", encoding="utf-8")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_visitor():
+        started.set()
+        release.wait(timeout=5)
+        return object()
+
+    rt = Runtime(visitor_factory=slow_visitor)
+    t = threading.Thread(target=rt.shared_visitor)
+    t.start()
+    assert started.wait(timeout=5)
+    # Changing proxy via reset_network must NOT delete visitor_id even while shared_visitor is inflight
+    rt.reset_network()
+    release.set()
+    t.join(timeout=5)
+    assert vf.exists() and vf.read_text(encoding="utf-8").strip() == "keep-me-id"
+
+    # Explicit wipe deletes the file under lock
+    rt.reset_visitor(wipe_file=True)
+    assert not vf.exists()
+    rt.close()
+
+
 

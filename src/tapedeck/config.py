@@ -114,10 +114,10 @@ def scrub_proxy_secrets(text: str, extra_url: str | None = None) -> str:
         if raw != masked:
             out = out.replace(raw, masked)
         pw = urlsplit(raw).password
-        if pw:
+        if pw and len(pw) >= 4:
             out = out.replace(pw, PROXY_MASK)
             dec = unquote(pw)
-            if dec and dec != pw:
+            if dec and dec != pw and len(dec) >= 4:
                 out = out.replace(dec, PROXY_MASK)
     return out
 

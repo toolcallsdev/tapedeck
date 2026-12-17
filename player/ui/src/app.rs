@@ -395,7 +395,7 @@ pub enum Message {
     PrivacySettingsLoaded(u64, Result<PrivacySettings, String>),
     SetVisitorReporting(bool),
     ResetVisitorId,
-    PrivacySettingsSaved(u64, bool, Result<PrivacySettings, String>),
+    PrivacySettingsSaved(u64, bool, Option<bool>, Result<PrivacySettings, String>),
     ExportData,
     DataExported(u64, Result<String, String>),
     ResetTaste,
@@ -3208,24 +3208,29 @@ impl App {
                 }),
             },
             Message::SetVisitorReporting(on) => {
-                if let Load::Ready(p) = &mut self.privacy_settings {
-                    p.visitor_reporting = on;
-                }
+                let prev = match &mut self.privacy_settings {
+                    Load::Ready(p) => {
+                        let old = p.visitor_reporting;
+                        p.visitor_reporting = on;
+                        Some(old)
+                    }
+                    _ => None,
+                };
                 let (c, session) = (self.client.clone(), self.session_gen);
                 Task::perform(
                     async move { c.set_visitor_reporting(on).await.map_err(err) },
-                    move |r| Message::PrivacySettingsSaved(session, false, r),
+                    move |r| Message::PrivacySettingsSaved(session, false, prev, r),
                 )
             }
             Message::ResetVisitorId => {
                 let (c, session) = (self.client.clone(), self.session_gen);
                 Task::perform(
                     async move { c.reset_visitor_id().await.map_err(err) },
-                    move |r| Message::PrivacySettingsSaved(session, true, r),
+                    move |r| Message::PrivacySettingsSaved(session, true, None, r),
                 )
             }
-            Message::PrivacySettingsSaved(session, _, _) if session != self.session_gen => Task::none(),
-            Message::PrivacySettingsSaved(_, is_reset, r) => match r {
+            Message::PrivacySettingsSaved(session, _, _, _) if session != self.session_gen => Task::none(),
+            Message::PrivacySettingsSaved(_, is_reset, prev, r) => match r {
                 Ok(p) => {
                     let msg = if is_reset {
                         "Anonymous YouTube ID wiped".to_owned()
@@ -3239,9 +3244,14 @@ impl App {
                     clear_cached_feed(&self.login.0);
                     self.toast(msg)
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| {
-                    let _ = a.toast(format!("Not changed: {e}"));
-                }),
+                Err(e) => {
+                    if let (Some(old), Load::Ready(p)) = (prev, &mut self.privacy_settings) {
+                        p.visitor_reporting = old;
+                    }
+                    self.failed_or_signed_out(e, |a, e| {
+                        let _ = a.toast(format!("Not changed: {e}"));
+                    })
+                }
             },
             Message::ExportData => {
                 if self.exporting_data {
@@ -6297,9 +6307,20 @@ mod tests {
         let _ = app.update(Message::PrivacySettingsSaved(
             app.session_gen,
             false,
+            Some(true),
             Ok(PrivacySettings { visitor_reporting: false, has_visitor_id: false }),
         ));
         assert!(app.toast.as_ref().is_some_and(|(_, m, _)| m.contains("paused")));
+        // A failed toggle must revert the optimistic UI switch back to its previous value.
+        let _ = app.update(Message::SetVisitorReporting(true));
+        assert_eq!(app.privacy_settings.ready().map(|p| p.visitor_reporting), Some(true));
+        let _ = app.update(Message::PrivacySettingsSaved(
+            app.session_gen,
+            false,
+            Some(false),
+            Err("network down".into()),
+        ));
+        assert_eq!(app.privacy_settings.ready().map(|p| p.visitor_reporting), Some(false));
 
         let _ = app.update(Message::Go(Route::System));
         let _ = app.update(Message::ProxyLoaded(

@@ -184,6 +184,25 @@ struct NPUpNext: View {
                 q?.moveUpcoming(from: f, to: to > f ? to - 1 : to)
             }
             .onDelete { rows in rows.sorted(by: >).forEach { q?.removeUpcoming($0) } }
+            // A short queue says what happens after it, so the space under it isn't just empty.
+            if entries.count < 6, let q {
+                HStack(spacing: 12) {
+                    Image(systemName: "infinity").font(.system(size: 17, weight: .semibold))
+                        .frame(width: NP.rowArt)
+                    Text(q.autoplay ? "Autoplay adds songs like these when the queue ends."
+                                    : "Turn on Autoplay to keep the music going after these.")
+                        .font(NP.rowArtist)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .foregroundStyle(NP.secondary)
+                .padding(.vertical, 12)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 0, leading: NP.inset, bottom: 0, trailing: NP.inset))
+                .deleteDisabled(true)
+                .moveDisabled(true)
+                .accessibilityIdentifier("queue-footer")
+            }
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, NP.rowH)

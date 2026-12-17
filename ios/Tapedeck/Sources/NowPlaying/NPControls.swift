@@ -40,7 +40,7 @@ struct NPScrubber: View {
                     .clipShape(Capsule())
                     .frame(height: active ? NP.scrubHActive : NP.scrubH)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -10))   // a 44 pt target round the 24 pt row
                     .gesture(drag(width: geo.size.width, length: length, from: shown))
             }
             .frame(height: 24)
@@ -183,7 +183,7 @@ struct NPVolume: View {
                     .clipShape(Capsule())
                     .frame(height: active ? NP.volumeHActive : NP.volumeH)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -10))
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .updating($touching) { _, state, _ in state = true }

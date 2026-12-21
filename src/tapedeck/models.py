@@ -13,6 +13,7 @@ class Track:
     kind: str = "song"  # "song", "album", "artist" or "playlist" (search/feed results)
     cover: str | None = None  # remote image URL; clients fetch it through /api/cover
     artist_id: str | None = None  # YouTube Music channel id of the first artist (or of an artist result)
+    artist_ids: list[str | None] = field(default_factory=list)  # channel ids aligned with `artists`
     playlist_id: str | None = None
 
     @property
@@ -20,7 +21,7 @@ class Track:
         return ", ".join(self.artists)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "title": self.title,
             "artists": list(self.artists),
             "duration": self.duration,
@@ -33,6 +34,9 @@ class Track:
             "artist_id": self.artist_id,
             "playlist_id": self.playlist_id,
         }
+        if self.artist_ids:
+            out["artist_ids"] = list(self.artist_ids)
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "Track":

@@ -351,7 +351,11 @@ class StreamManager:
         try:
             if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
                 (self._reset_fast_fn or stream.reset_fast)()
-            url = (self._resolve_fn or stream.resolve)(video_id)
+            resolver = self._resolve_fn or stream.resolve
+            if fresh and getattr(resolver, "_supports_use_fast", False):
+                url = resolver(video_id, use_fast=False)
+            else:
+                url = resolver(video_id)
             exp_raw = parse_qs(urlparse(url).query).get("expire", [None])[0]
             try:
                 exp_ts = float(exp_raw) if exp_raw is not None else None

@@ -141,6 +141,7 @@ final class Player {
     /// Loads the queue's current song into the engine. It keeps playing if the player was playing.
     private func loadCurrent() {
         guard let track = queue.current, let song = deckSong(track, playing: true) else { stop(); return }
+        queueRevision += 1
         songChanged(to: track)
         music.start(song, at: 0)
         if isPlaying { music.play() }
@@ -210,6 +211,7 @@ final class Player {
     /// The deck moved on to the queued song by itself (gapless or a crossfade).
     private func songAdvanced(to id: String) {
         queue.finished()
+        queueRevision += 1
         guard let track = queue.current, track.videoId == id else { loadCurrent(); return }   // the queue disagrees: play its song
         _ = cache.file(for: id)   // a kept copy reached this way was only peeked at when queued; playing it counts
         songChanged(to: track)

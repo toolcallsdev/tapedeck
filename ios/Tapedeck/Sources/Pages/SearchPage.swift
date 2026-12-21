@@ -25,10 +25,12 @@ struct SearchPage: View {
     @State private var allShelf: String?
     @FocusState private var focused: Bool
     @Environment(Router.self) private var router
+    @AppStorage(SearchSettings.includeVideoSongs) private var includeVideoSongs = false
 
     private struct Ask: Hashable {
         var query: String
         var chip: SearchChip
+        var includeVideos: Bool
     }
 
     init() {
@@ -73,7 +75,7 @@ struct SearchPage: View {
         }
         .tint(DS.text)
         .task(id: text) { await settle() }
-        .task(id: Ask(query: query, chip: chip)) { await load() }
+        .task(id: Ask(query: query, chip: chip, includeVideos: includeVideoSongs)) { await load() }
         .task { start() }
     }
 
@@ -179,7 +181,7 @@ struct SearchPage: View {
                     message: "Check the spelling, or paste a link.")
                 .padding(.top, 64)
         case .ready(let found):
-            SearchResultsList(found: found, chip: chip, showAll: { c in withAnimation(.snappy(duration: 0.2)) { chip = c } },
+            SearchResultsList(found: found, query: shown?.query ?? query, chip: chip, showAll: { c in withAnimation(.snappy(duration: 0.2)) { chip = c } },
                               remember: { recents = RecentSearches.add(query) }, more: $more)
             if viaSpotify {
                 Text("Nothing on YouTube Music, so these come from the Spotify catalog and play through YouTube Music.")
@@ -303,7 +305,7 @@ struct SearchPage: View {
 
     /// Asks for the query and chip on screen. A newer question cancels this one, and a cancelled answer is dropped.
     private func load() async {
-        let ask = Ask(query: query, chip: chip)
+        let ask = Ask(query: query, chip: chip, includeVideos: includeVideoSongs)
         guard !ask.query.isEmpty else {
             results = .idle
             spotify = .idle
@@ -346,7 +348,9 @@ struct SearchPage: View {
 
     private func fetch(_ ask: Ask, source: SearchSource) async throws -> SearchAll {
         let browse = Browse(session: session)
-        guard ask.chip == .playlists else { return try await browse.search(ask.query, filter: ask.chip.filter, source: source) }
+        guard ask.chip == .playlists else {
+            return try await browse.search(ask.query, filter: ask.chip.filter, source: source, includeVideos: ask.includeVideos)
+        }
         if session.demoFeed != nil { return SearchAll(playlists: try await browse.search(ask.query, filter: .all, source: source).playlists) }
         guard let client = session.client else { throw ClientError.unauthorized }
         return SearchAll(playlists: try await client.search(ask.query, kind: "playlists", limit: 20, source: source))

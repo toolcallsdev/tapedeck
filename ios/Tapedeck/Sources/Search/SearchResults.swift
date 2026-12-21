@@ -24,6 +24,7 @@ struct SearchResultsList: View {
     @Environment(Player.self) private var player
     @Environment(BrowseActions.self) private var actions
     let found: SearchAll
+    let query: String
     let chip: SearchChip
     let showAll: (SearchChip) -> Void
     let remember: () -> Void
@@ -44,7 +45,7 @@ struct SearchResultsList: View {
     }
 
     @ViewBuilder private var everything: some View {
-        let top = found.topResult ?? found.songs.first
+        let top = bestTopResult
         if let top {
             HomeSectionHeader(title: "Top result").padding(.bottom, 4)
             row(top)
@@ -53,6 +54,19 @@ struct SearchResultsList: View {
         section("Albums", .albums, found.albums.filter { $0 != top }, limit: 3)
         section("Artists", .artists, found.artists.filter { $0 != top }, limit: 3)
         section("Playlists", .playlists, found.playlists.filter { $0 != top }, limit: 3)
+    }
+
+    /// Promotes the top song over an artist/album when the song matches more words of a multi-word query.
+    private var bestTopResult: Track? {
+        guard let fallback = found.topResult else { return found.songs.first }
+        guard let song = found.songs.first else { return fallback }
+        let words = query.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        guard words.count >= 2 else { return fallback }
+        let songHay = "\(song.title) \(song.artistLine)".lowercased()
+        let fallbackHay = "\(fallback.title) \(fallback.artistLine)".lowercased()
+        let songHits = words.filter { songHay.contains($0) }.count
+        let fallbackHits = words.filter { fallbackHay.contains($0) }.count
+        return songHits > fallbackHits ? song : fallback
     }
 
     @ViewBuilder private func section(_ title: String, _ target: SearchChip, _ list: [Track], limit: Int) -> some View {

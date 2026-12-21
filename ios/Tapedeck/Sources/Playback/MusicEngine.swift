@@ -65,6 +65,8 @@ final class QueueDeck: MusicDeck {
     private let player = AVQueuePlayer()
     private struct Entry {
         let item: AVPlayerItem; let id: String; let end: Double?; let status: NSKeyValueObservation
+        /// Reported to `onItemEnd` already: an item can advance via `didPlayToEndTimeNotification` and `currentItem` KVO.
+        var ended = false
         /// Reported to `onFailed` already: an item can fail through its status and through the failed-to-end notification.
         var failed = false
     }
@@ -72,8 +74,11 @@ final class QueueDeck: MusicDeck {
     /// The item whose end the engine is hearing about right now. The player may or may not have moved past it yet, so the
     /// deck reports its queue without it: the same view an already-advanced AVQueuePlayer gives.
     private var finishing: ObjectIdentifier?
+    /// True while `load`/`clear` intentionally swaps items so `currentItem` KVO doesn't treat manual replacement as an end.
+    private var manualChange = false
     private var timeObserver: Any?
     private var boundaryObserver: Any?
+    private var itemObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
 
@@ -94,10 +99,19 @@ final class QueueDeck: MusicDeck {
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             let ended = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
-                guard let self, let ended, let entry = self.entries[ended] else { return }
-                self.finishing = ended
-                self.onItemEnd?(entry.id)
-                self.finishing = nil
+                guard let self, let ended else { return }
+                self.reportEnd(ended)
+            }
+        }
+        // Catch silent gapless advances (e.g. background playback or forwardPlaybackEndTime on HTTP streams where
+        // didPlayToEndTimeNotification can be delayed or missed) the instant AVQueuePlayer moves to the next item.
+        itemObserver = player.observe(\.currentItem, options: [.old, .new]) { [weak self] _, change in
+            let oldKey = (change.oldValue ?? nil).map(ObjectIdentifier.init)
+            let newKey = (change.newValue ?? nil).map(ObjectIdentifier.init)
+            guard let oldKey, oldKey != newKey else { return }
+            Task { @MainActor in
+                guard let self, !self.manualChange else { return }
+                self.reportEnd(oldKey)
             }
         }
         failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
@@ -154,6 +168,15 @@ final class QueueDeck: MusicDeck {
         return item
     }
 
+    /// Tells `onItemEnd` about an item once, whether it came from `didPlayToEndTimeNotification` or `currentItem` KVO.
+    private func reportEnd(_ key: ObjectIdentifier) {
+        guard let entry = entries[key], !entry.ended else { return }
+        entries[key]?.ended = true
+        finishing = key
+        onItemEnd?(entry.id)
+        finishing = nil
+    }
+
     /// Tells `onFailed` about an item once, however many ways it failed.
     private func reportFailure(_ key: ObjectIdentifier) {
         guard let entry = entries[key], !entry.failed else { return }
@@ -168,10 +191,12 @@ final class QueueDeck: MusicDeck {
     }
 
     func load(_ song: DeckSong) {
+        manualChange = true
         player.pause()
         player.removeAllItems()
         entries.removeAll()
         player.insert(item(song), after: nil)
+        manualChange = false
     }
 
     func enqueue(_ song: DeckSong) {
@@ -194,10 +219,12 @@ final class QueueDeck: MusicDeck {
     }
 
     func clear() {
+        manualChange = true
         player.pause()
         player.removeAllItems()
         entries.removeAll()
         setBoundary(at: nil)
+        manualChange = false
     }
 }
 

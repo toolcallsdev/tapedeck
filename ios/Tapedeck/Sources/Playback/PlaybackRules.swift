@@ -16,6 +16,12 @@ enum PlaybackSettings {
     static func cacheLimit(_ d: UserDefaults) -> Int { d.object(forKey: cacheLimitMB) as? Int ?? CacheRules.defaultLimitMB }
 }
 
+/// Search preferences kept on this device.
+enum SearchSettings {
+    static let includeVideoSongs = "searchIncludeVideoSongs"
+    static func includesVideos(_ d: UserDefaults = .standard) -> Bool { d.bool(forKey: includeVideoSongs) }
+}
+
 /// Why the song is changing. Only a song reaching its own end may fade into the next one.
 enum TransitionTrigger: Equatable, Sendable { case naturalEnd, next, previous, jump, newContext, seek }
 

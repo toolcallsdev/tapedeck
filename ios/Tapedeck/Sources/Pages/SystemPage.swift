@@ -23,6 +23,7 @@ struct SystemPage: View {
     @State private var toast: String?
     @State private var signOutConfirm = false
     @State private var clearProxyConfirm = false
+    @AppStorage(SearchSettings.includeVideoSongs) private var includeVideoSongs = false
 
     var body: some View {
         GeometryReader { geo in
@@ -72,6 +73,7 @@ struct SystemPage: View {
                     proxySection(s)
                 }
             }
+            SettingsSection(title: "Search", line: "Include user-uploaded tracks, live versions and unreleased songs from YouTube Music videos in search results.") { searchSettings }
             SettingsSection(title: "Recommendations", line: "The home feed rebuilds after 3 new plays, or every 30 minutes.") { recommendations(s) }
             AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
         }
@@ -169,6 +171,18 @@ struct SystemPage: View {
                 SettingsRule(inset: DS.inset)
                 Text(note.text).font(DS.caption).foregroundStyle(note.ok ? DS.accent : DS.danger)
                     .padding(.horizontal, DS.inset).padding(.vertical, 10)
+            }
+        }
+    }
+
+    private var searchSettings: some View {
+        SettingsBox {
+            SettingsRow(symbol: "play.rectangle.fill", title: "Include video songs", line: "Show YouTube Music video uploads alongside official songs") {
+                Toggle("Include video songs", isOn: $includeVideoSongs)
+                    .labelsHidden()
+                    .tint(DS.accent)
+                    .onChange(of: includeVideoSongs) { _, _ in Haptic.selection() }
+                    .accessibilityIdentifier("system-include-video-songs")
             }
         }
     }

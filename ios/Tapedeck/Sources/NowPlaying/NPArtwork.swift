@@ -10,13 +10,13 @@ struct NPArtwork: View {
     let cover: String?
     var radius: CGFloat = NP.artRadius
     var note: CGFloat = 44
-    @State private var shown: UIImage?
+    @State private var shown: (url: URL, image: UIImage?)?
 
     var body: some View {
         let url = cover.flatMap { c in
             session.demoFeed != nil ? URL(string: c) : session.client?.coverURL(c, px: NowPlayingModel.coverPx)
         }
-        let image = url.flatMap { CoverLoader.shared.cached($0) } ?? shown
+        let image = url.flatMap { CoverLoader.shared.cached($0) } ?? (shown?.url == url ? shown?.image : nil)
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         Color.white.opacity(0.08)
             .overlay {
@@ -33,11 +33,11 @@ struct NPArtwork: View {
             .accessibilityHidden(true)
             .task(id: url) {
                 guard let url else { shown = nil; return }
-                if let hit = CoverLoader.shared.cached(url) { shown = hit; return }
+                if let hit = CoverLoader.shared.cached(url) { shown = (url, hit); return }
                 let loaded = await CoverLoader.shared.load(url)
                 guard !Task.isCancelled else { return }
                 // A cover that can't load shows the note, never the previous song's cover.
-                withAnimation(.easeInOut(duration: 0.35)) { shown = loaded }
+                withAnimation(.easeInOut(duration: 0.35)) { shown = (url, loaded) }
             }
     }
 }

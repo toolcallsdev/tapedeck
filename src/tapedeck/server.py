@@ -297,11 +297,13 @@ def ok(data, status: int = 200) -> JSONResponse:
 # ---- catalog -------------------------------------------------------------------------------
 def r_search(request):
     q = request.query_params
+    include_videos = str(q.get("videos", "")).strip().lower() in ("1", "true", "yes", "on")
     return ok(deck(request).search(
         q.get("q", ""),
         q.get("kind", "songs"),
         min(int(q.get("limit", 20)), 50),
         source=q.get("source", "youtube"),
+        include_videos=include_videos,
     ))
 
 

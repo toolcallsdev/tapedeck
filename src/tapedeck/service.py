@@ -820,7 +820,16 @@ class Deck:
         def cards(key):
             return [t.to_dict() for t in (_item(r) for r in (a.get(key) or {}).get("results") or []) if t]
 
-        songs = [_track(r) for r in (a.get("songs") or {}).get("results") or [] if r.get("videoId")]
+        songs_section = a.get("songs") or {}
+        songs = [_track(r) for r in songs_section.get("results") or [] if r.get("videoId")]
+        songs_browse = songs_section.get("browseId")
+        if songs_browse:
+            try:
+                _, full_songs = self.ytm.playlist_tracks(songs_browse)
+                if full_songs:
+                    songs = full_songs
+            except Exception:  # noqa: BLE001 - fall back to preview songs if full playlist fetch fails
+                logger.warning("artist full songs fetch failed for %s (%s); using preview songs", artist_id, songs_browse)
         related = [{"title": r.get("title") or "", "kind": "artist", "artist_id": r.get("browseId"),
                     "cover": cover_url(r.get("thumbnails")), "artists": []}
                    for r in (a.get("related") or {}).get("results") or [] if r.get("browseId")]

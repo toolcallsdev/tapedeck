@@ -96,9 +96,10 @@ def cover_url(thumbs: list | None, size: int = 544) -> str | None:
     return url
 
 
-def _artists(r: dict) -> tuple[list[str], str | None]:
+def _artists(r: dict) -> tuple[list[str], str | None, list[str | None]]:
     arts = [a for a in r.get("artists") or [] if isinstance(a, dict) and a.get("name")]
-    return [a["name"] for a in arts], next((a.get("id") for a in arts if a.get("id")), None)
+    ids = [a.get("id") or None for a in arts]
+    return [a["name"] for a in arts], next((aid for aid in ids if aid), None), ids
 
 
 def _track(r: dict, album: dict | None = None) -> Track:
@@ -107,7 +108,7 @@ def _track(r: dict, album: dict | None = None) -> Track:
         alb = {"name": alb}
     elif not isinstance(alb, dict):
         alb = {}
-    names, aid = _artists(r)
+    names, aid, aids = _artists(r)
     return Track(
         title=r.get("title") or "",
         artists=names,
@@ -117,6 +118,7 @@ def _track(r: dict, album: dict | None = None) -> Track:
         album_id=alb.get("id"),
         cover=cover_url(r.get("thumbnails") or r.get("thumbnail") or (album or {}).get("thumbnails")),
         artist_id=aid,
+        artist_ids=aids if any(aids) else [],
     )
 
 
@@ -126,7 +128,7 @@ def _item(r: dict) -> Track | None:
         return None
     if r.get("videoId"):
         return _track(r)
-    names, aid = _artists(r)
+    names, aid, aids = _artists(r)
     cover = cover_url(r.get("thumbnails"))
     bid = str(r.get("browseId") or "")
     title = r.get("title") or ""
@@ -134,7 +136,7 @@ def _item(r: dict) -> Track | None:
         if not title:
             return None
         return Track(title=title, artists=names, album=title, album_id=bid, kind="album",
-                     cover=cover, artist_id=aid)
+                     cover=cover, artist_id=aid, artist_ids=aids if any(aids) else [])
     if bid.startswith("UC"):
         return Track(title=title or r.get("artist") or "", kind="artist", artist_id=bid, cover=cover)
     if r.get("playlistId"):

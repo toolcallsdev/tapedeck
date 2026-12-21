@@ -230,16 +230,17 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
     return None  # signed (cipher) URLs or no m4a: yt-dlp knows how to handle those
 
 
-def resolve(video_id: str) -> str:
+def resolve(video_id: str, *, use_fast: bool = True) -> str:
     """URL is bound to this machine's IP and expires after ~6 h; resolve where you play or proxy."""
-    try:
-        hit = fast_resolve(video_id)
-        if hit:
-            return hit[0]
-    except (Blocked, Gone):
-        raise
-    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
-        logger.info("fast resolve of %s failed; using yt-dlp", video_id, exc_info=True)
+    if use_fast:
+        try:
+            hit = fast_resolve(video_id)
+            if hit:
+                return hit[0]
+        except (Blocked, Gone):
+            raise
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+            logger.info("fast resolve of %s failed; using yt-dlp", video_id, exc_info=True)
     import yt_dlp
     try:
         with yt_dlp.YoutubeDL(config.ytdl_opts(format=FORMAT)) as y:
@@ -253,6 +254,9 @@ def resolve(video_id: str) -> str:
     if not isinstance(url, str) or not url:
         raise Unreachable(f"YouTube didn't return an audio URL for {video_id}")
     return url
+
+
+resolve._supports_use_fast = True
 
 
 def play(url: str, title: str = "") -> int:

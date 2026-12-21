@@ -16,6 +16,8 @@ public struct Track: Codable, Hashable, Sendable {
     public var videoId: String?
     public var albumId: String?
     public var artistId: String?
+    /// Channel ids aligned with `artists`, when the server sends them.
+    public var artistIds: [String?]
     public var playlistId: String?
     public var spotifyId: String?
     /// Library rows carry no kind; they are songs.
@@ -27,15 +29,17 @@ public struct Track: Codable, Hashable, Sendable {
     public var job: Int?
 
     public init(title: String, artists: [String] = [], duration: Int? = nil, album: String? = nil, videoId: String? = nil,
-                albumId: String? = nil, artistId: String? = nil, playlistId: String? = nil, spotifyId: String? = nil,
-                kind: Kind = .song, cover: String? = nil, owned: Bool = false, liked: Bool = false, job: Int? = nil) {
+                albumId: String? = nil, artistId: String? = nil, artistIds: [String?] = [], playlistId: String? = nil,
+                spotifyId: String? = nil, kind: Kind = .song, cover: String? = nil, owned: Bool = false,
+                liked: Bool = false, job: Int? = nil) {
         self.title = title; self.artists = artists; self.duration = duration; self.album = album; self.videoId = videoId
-        self.albumId = albumId; self.artistId = artistId; self.playlistId = playlistId; self.spotifyId = spotifyId
-        self.kind = kind; self.cover = cover; self.owned = owned; self.liked = liked; self.job = job
+        self.albumId = albumId; self.artistId = artistId; self.artistIds = artistIds; self.playlistId = playlistId
+        self.spotifyId = spotifyId; self.kind = kind; self.cover = cover; self.owned = owned; self.liked = liked
+        self.job = job
     }
 
     enum CodingKeys: String, CodingKey {
-        case title, artists, duration, album, videoId, albumId, artistId, playlistId, spotifyId, kind, cover, owned, liked, job
+        case title, artists, duration, album, videoId, albumId, artistId, artistIds, playlistId, spotifyId, kind, cover, owned, liked, job
     }
 
     public init(from d: Decoder) throws {
@@ -47,6 +51,7 @@ public struct Track: Codable, Hashable, Sendable {
         videoId = try c.decodeIfPresent(String.self, forKey: .videoId)
         albumId = try c.decodeIfPresent(String.self, forKey: .albumId)
         artistId = try c.decodeIfPresent(String.self, forKey: .artistId)
+        artistIds = try c.decodeIfPresent([String?].self, forKey: .artistIds) ?? []
         playlistId = try c.decodeIfPresent(String.self, forKey: .playlistId)
         spotifyId = try c.decodeIfPresent(String.self, forKey: .spotifyId)
         kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .song
@@ -66,12 +71,19 @@ public struct Track: Codable, Hashable, Sendable {
         try c.encodeIfPresent(videoId, forKey: .videoId)
         try c.encodeIfPresent(albumId, forKey: .albumId)
         try c.encodeIfPresent(artistId, forKey: .artistId)
+        if !artistIds.isEmpty { try c.encode(artistIds, forKey: .artistIds) }
         try c.encodeIfPresent(playlistId, forKey: .playlistId)
         try c.encodeIfPresent(spotifyId, forKey: .spotifyId)
         try c.encode(kind, forKey: .kind)
         try c.encodeIfPresent(cover, forKey: .cover)
         try c.encode(owned, forKey: .owned)
         try c.encode(liked, forKey: .liked)
+    }
+
+    /// Channel id for `artists[index]`, falling back to `artistId` for the first artist.
+    public func artistId(at index: Int) -> String? {
+        if artistIds.indices.contains(index), let id = artistIds[index], !id.isEmpty { return id }
+        return index == 0 ? artistId : nil
     }
 
     public var artistLine: String { artists.joined(separator: ", ") }

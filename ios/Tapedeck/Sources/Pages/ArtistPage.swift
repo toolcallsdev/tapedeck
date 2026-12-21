@@ -22,9 +22,10 @@ private struct ArtistHero: View {
 
     var body: some View {
         let pull = max(0, -probe.y)
+        let scale = 1 + pull / Self.height
         GeometryReader { g in
-            Cover(url: artist.cover, px: 1200, size: max(g.size.width, Self.height + pull), radius: 0)
-                .frame(width: g.size.width, height: Self.height + pull, alignment: .top)
+            Cover(url: artist.cover, px: 1200, size: max(g.size.width, Self.height), radius: 0)
+                .frame(width: g.size.width, height: Self.height, alignment: .top)
                 .clipped()
                 .overlay {
                     ZStack {
@@ -33,9 +34,11 @@ private struct ArtistHero: View {
                                        startPoint: .top, endPoint: .bottom)
                     }
                 }
-                .offset(y: -pull)
+                .scaleEffect(scale, anchor: .bottom)
+                .offset(y: -pull / 2)
         }
         .frame(height: Self.height)
+        .allowsHitTesting(false)
         .overlay(alignment: .bottomLeading) {
             Text(artist.name).font(DS.heroTitle).tracking(-1).foregroundStyle(DS.text)
                 .lineLimit(2).minimumScaleFactor(0.6)
@@ -58,6 +61,7 @@ private struct ArtistBody: View {
     var body: some View {
         let first = artist.songs.firstIndex(where: ShelfQueue.playable)
         let here = artist.songs.contains { player.isCurrent($0) } && player.isPlaying
+        VStack(alignment: .leading, spacing: 0) {
         ArtistHero(artist: artist)
         if let stats = stats {
             Text(stats).font(DS.rowSubtitle).foregroundStyle(DS.text2).padding(.horizontal, DS.inset).padding(.top, 10)
@@ -113,6 +117,7 @@ private struct ArtistBody: View {
         if !artist.albums.isEmpty { BrowseShelf(title: "Albums", items: artist.albums, sub: "Album", size: DS.shelfArt) }
         if !artist.singles.isEmpty { BrowseShelf(title: "Singles", items: artist.singles, sub: "Single", size: DS.shelfArt) }
         if !artist.related.isEmpty { BrowseShelf(title: "Fans also like", items: artist.related, size: DS.shelfArt) }
+        }
     }
 
     /// Only what the server told us: how many releases and popular songs there are.

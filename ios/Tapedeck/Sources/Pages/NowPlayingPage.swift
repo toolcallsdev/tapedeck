@@ -156,16 +156,61 @@ struct NowPlayingPage: View {
         }
     }
 
-    /// The artist (or album) line. It opens the artist's page, else the album's; without either it is plain text.
+    /// The artist (or album) line. Multi-artist songs give each artist its own tap target so tapping a featured
+    /// artist opens that artist instead of always opening the first one.
     @ViewBuilder private func subtitle(_ track: Track?, _ text: String, font: Font) -> some View {
-        let label = Text(text).font(font).foregroundStyle(NP.secondary).lineLimit(1)
-        if let page = track.flatMap({ t in t.artistId.map(Track.Page.artist) ?? t.albumId.map(Track.Page.album) }) {
-            Button { opened = OpenedPage(page: page) } label: { label }
-                .buttonStyle(.plain)
-                .accessibilityHint(track?.artistId != nil ? "Opens the artist" : "Opens the album")
-                .accessibilityIdentifier("now-playing-artist")
+        if let track, track.artists.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(Array(track.artists.enumerated()), id: \.offset) { index, name in
+                        if index > 0 {
+                            Text(", ").font(font).foregroundStyle(NP.secondary)
+                        }
+                        Button { openArtist(track, at: index) } label: {
+                            Text(name).font(font).foregroundStyle(NP.secondary).lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens \(name)")
+                        .accessibilityIdentifier(index == 0 ? "now-playing-artist" : "now-playing-artist-\(index)")
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
         } else {
-            label
+            let label = Text(text).font(font).foregroundStyle(NP.secondary).lineLimit(1)
+            if let page = track.flatMap({ t in t.artistId.map(Track.Page.artist) ?? t.albumId.map(Track.Page.album) }) {
+                Button { opened = OpenedPage(page: page) } label: { label }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(track?.artistId != nil ? "Opens the artist" : "Opens the album")
+                    .accessibilityIdentifier("now-playing-artist")
+            } else {
+                label
+            }
+        }
+    }
+
+    /// Opens the tapped artist's page directly when its channel id is known, else resolves it by name via artist search.
+    private func openArtist(_ track: Track, at index: Int) {
+        if let id = track.artistId(at: index) {
+            opened = OpenedPage(page: .artist(id))
+            return
+        }
+        guard track.artists.indices.contains(index) else { return }
+        let name = track.artists[index]
+        Task {
+            do {
+                let res = try await Browse(session: session).search(name, filter: .artists)
+                let match = res.artists.first { $0.title.caseInsensitiveCompare(name) == .orderedSame } ?? res.artists.first
+                if let id = match?.artistId {
+                    opened = OpenedPage(page: .artist(id))
+                } else {
+                    player.showNotice("Couldn't find \(name)")
+                }
+            } catch ClientError.unauthorized {
+                session.signedOut()
+            } catch {
+                player.showNotice("Couldn't open \(name)")
+            }
         }
     }
 
@@ -236,7 +281,13 @@ struct NowPlayingPage: View {
         if let album = track.albumId {
             Button("Go to Album", systemImage: "square.stack") { opened = OpenedPage(page: .album(album)) }
         }
-        if let artist = track.artistId {
+        if track.artists.count > 1 {
+            Menu("Go to Artist", systemImage: "music.microphone") {
+                ForEach(Array(track.artists.enumerated()), id: \.offset) { index, name in
+                    Button(name) { openArtist(track, at: index) }
+                }
+            }
+        } else if let artist = track.artistId {
             Button("Go to Artist", systemImage: "music.microphone") { opened = OpenedPage(page: .artist(artist)) }
         }
         if let link = track.songLink {

@@ -61,7 +61,6 @@ private struct ArtistBody: View {
     var body: some View {
         let first = artist.songs.firstIndex(where: ShelfQueue.playable)
         let here = artist.songs.contains { player.isCurrent($0) } && player.isPlaying
-        VStack(alignment: .leading, spacing: 0) {
         ArtistHero(artist: artist)
         if let stats = stats {
             Text(stats).font(DS.rowSubtitle).foregroundStyle(DS.text2).padding(.horizontal, DS.inset).padding(.top, 10)
@@ -117,7 +116,6 @@ private struct ArtistBody: View {
         if !artist.albums.isEmpty { BrowseShelf(title: "Albums", items: artist.albums, sub: "Album", size: DS.shelfArt) }
         if !artist.singles.isEmpty { BrowseShelf(title: "Singles", items: artist.singles, sub: "Single", size: DS.shelfArt) }
         if !artist.related.isEmpty { BrowseShelf(title: "Fans also like", items: artist.related, size: DS.shelfArt) }
-        }
     }
 
     /// Only what the server told us: how many releases and popular songs there are.

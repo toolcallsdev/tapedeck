@@ -105,7 +105,6 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
             let top = geo.safeAreaInsets.top
             let page = tintOverride ?? tint
             ZStack(alignment: .top) {
-                DetailWash(probe: probe, tint: look == .tinted ? page : DS.bg)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         content(top)
@@ -121,7 +120,8 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
                 DetailBar(probe: probe, title: title, fill: look == .tinted ? page : DS.bg,
                           fadeFrom: fadeFrom, back: back) { trailing }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .background { DetailWash(probe: probe, tint: look == .tinted ? page : DS.bg) }
         }
         .background(DS.bg.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
@@ -137,21 +137,24 @@ struct DetailScaffold<Content: View, Trailing: View>: View {
 }
 
 /// The page colour: the cover's tint at the top fading to the app's dark, moving with the content.
+/// Laid out as an overlay on `Color.clear` so its 960 pt gradient never expands the parent container's height.
 private struct DetailWash: View {
     let probe: ScrollProbe
     let tint: Color
 
     var body: some View {
-        VStack(spacing: 0) {
-            tint.frame(height: 400)
-            LinearGradient(colors: [tint, DS.bg], startPoint: .top, endPoint: .bottom).frame(height: 560)
-            DS.bg
-        }
-        .offset(y: -400 - max(probe.y, 0))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .clipped()
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
+        Color.clear
+            .overlay(alignment: .top) {
+                VStack(spacing: 0) {
+                    tint.frame(height: 400)
+                    LinearGradient(colors: [tint, DS.bg], startPoint: .top, endPoint: .bottom).frame(height: 560)
+                    DS.bg
+                }
+                .offset(y: -400 - max(probe.y, 0))
+            }
+            .clipped()
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
     }
 }
 

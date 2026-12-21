@@ -38,16 +38,18 @@ pub enum Filter {
     Songs,
     Albums,
     Artists,
+    Playlists,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 4] = [Filter::All, Filter::Songs, Filter::Albums, Filter::Artists];
+    pub const ALL: [Filter; 5] = [Filter::All, Filter::Songs, Filter::Albums, Filter::Artists, Filter::Playlists];
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::Songs => "Songs",
             Filter::Albums => "Albums",
             Filter::Artists => "Artists",
+            Filter::Playlists => "Playlists",
         }
     }
     /// `kind=` for `/api/search`; `None` = all kinds in one call.
@@ -57,13 +59,14 @@ impl Filter {
             Filter::Songs => Some("songs"),
             Filter::Albums => Some("albums"),
             Filter::Artists => Some("artists"),
+            Filter::Playlists => Some("playlists"),
         }
     }
     pub fn next(self) -> Filter {
-        Filter::ALL[(self as usize + 1) % 4]
+        Filter::ALL[(self as usize + 1) % Filter::ALL.len()]
     }
     pub fn prev(self) -> Filter {
-        Filter::ALL[(self as usize + 3) % 4]
+        Filter::ALL[(self as usize + Filter::ALL.len() - 1) % Filter::ALL.len()]
     }
 }
 
@@ -230,8 +233,8 @@ pub fn items(app: &App) -> Vec<PItem> {
         if matches!(f, Filter::All | Filter::Albums) {
             out.extend((0..s.albums.len().min(al)).map(PItem::Album));
         }
-        if f == Filter::All {
-            out.extend((0..s.playlists.len().min(2)).map(PItem::Playlist));
+        if matches!(f, Filter::All | Filter::Playlists) {
+            out.extend((0..s.playlists.len().min(if f == Filter::All { 2 } else { 11 })).map(PItem::Playlist));
         }
         out.push(PItem::ShowAll);
     }
@@ -526,9 +529,10 @@ mod tests {
     #[test]
     fn filter_cycles_both_ways() {
         assert_eq!(Filter::All.next(), Filter::Songs);
-        assert_eq!(Filter::Artists.next(), Filter::All);
-        assert_eq!(Filter::All.prev(), Filter::Artists);
+        assert_eq!(Filter::Playlists.next(), Filter::All);
+        assert_eq!(Filter::All.prev(), Filter::Playlists);
         assert_eq!(Filter::Songs.kind(), Some("songs"));
+        assert_eq!(Filter::Playlists.kind(), Some("playlists"));
         assert_eq!(Filter::All.kind(), None);
     }
 

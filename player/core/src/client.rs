@@ -185,12 +185,19 @@ impl Client {
     }
 
     pub async fn search_with_source(&self, q: &str, limit: u32, source: &str) -> Result<SearchAll, Error> {
+        self.search_with_options(q, limit, source, false).await
+    }
+
+    pub async fn search_with_options(&self, q: &str, limit: u32, source: &str, include_videos: bool) -> Result<SearchAll, Error> {
         let limit = limit.to_string();
-        if source == "youtube" {
-            self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit)]).await
-        } else {
-            self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit), ("source", source)]).await
+        let mut params = vec![("q", q), ("kind", "all"), ("limit", limit.as_str())];
+        if source != "youtube" {
+            params.push(("source", source));
         }
+        if include_videos {
+            params.push(("videos", "1"));
+        }
+        self.get("api/search", &params).await
     }
 
     /// One kind only (`songs`, `albums`, `artists` or `playlists`): the server answers a plain list.
@@ -199,12 +206,19 @@ impl Client {
     }
 
     pub async fn search_kind_with_source(&self, q: &str, kind: &str, limit: u32, source: &str) -> Result<Vec<Track>, Error> {
+        self.search_kind_with_options(q, kind, limit, source, false).await
+    }
+
+    pub async fn search_kind_with_options(&self, q: &str, kind: &str, limit: u32, source: &str, include_videos: bool) -> Result<Vec<Track>, Error> {
         let limit = limit.to_string();
-        if source == "youtube" {
-            self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit)]).await
-        } else {
-            self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit), ("source", source)]).await
+        let mut params = vec![("q", q), ("kind", kind), ("limit", limit.as_str())];
+        if source != "youtube" {
+            params.push(("source", source));
         }
+        if include_videos {
+            params.push(("videos", "1"));
+        }
+        self.get("api/search", &params).await
     }
 
     pub async fn album(&self, id: &str) -> Result<Album, Error> {

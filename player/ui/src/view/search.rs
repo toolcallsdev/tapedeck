@@ -47,6 +47,7 @@ impl App {
                 }
                 Filter::Albums => self.cover_grid(&s.albums),
                 Filter::Artists => self.cover_grid(&s.artists),
+                Filter::Playlists => self.cover_grid(&s.playlists),
             },
             Load::Failed(e) => self.failure(e, Message::SearchInput(q.to_owned())),
             _ => column![self.skeleton_rows(TOP_SONGS), Space::new().height(th::SECTION_GAP), self.skeleton_shelf()].into(),

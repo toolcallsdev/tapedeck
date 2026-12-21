@@ -2176,6 +2176,12 @@ impl SessionStore for DesktopStore {
     fn save_shortcuts_shown(&self) {
         self.inner.save_shortcuts_shown()
     }
+    fn include_videos(&self) -> bool {
+        self.inner.include_videos()
+    }
+    fn save_include_videos(&self, on: bool) {
+        self.inner.save_include_videos(on)
+    }
 }
 
 #[cfg(test)]

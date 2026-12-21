@@ -1285,14 +1285,13 @@ function vSearch() {
         if (searchState.source === src) return;
         searchState.q = input.value.trim();
         searchState.source = src;
-        if (src === "youtube" && searchState.kind === "playlists") searchState.kind = "songs";
         drawKinds();
         run();
       },
     }, src === "spotify" ? icon("spotify-logo") : null, label)));
   const tabs = h("div", { class: "tabs" });
   function drawKinds() {
-    const kinds = searchState.source === "spotify" ? ["songs", "albums", "artists", "playlists"] : ["songs", "albums", "artists"];
+    const kinds = ["songs", "albums", "artists", "playlists"];
     tabs.replaceChildren(...kinds.map((k) =>
       h("button", { type: "button", class: searchState.kind === k ? "on" : "", onclick: () => { searchState.q = input.value.trim(); searchState.kind = k; run(); } }, k[0].toUpperCase() + k.slice(1))));
   }
@@ -1332,7 +1331,7 @@ function vSearch() {
           trackTable(sp.tracks, { numbers: true }));
         return;
       }
-      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30&source=${searchState.source}`, { signal });
+      const items = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${searchState.kind}&limit=30&source=${searchState.source}${includeVideos() ? "&videos=1" : ""}`, { signal });
       if (!items.length) return results.replaceChildren(empty("magnifying-glass", `Nothing found for "${q}".`));
       results.replaceChildren(searchState.kind === "songs" ? trackTable(items, { alone: true }) : h("div", { class: "row", style: "grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" }, items.map((t) => card(t, items))));
     } catch (err) { if (!err || err.name !== "AbortError") results.replaceChildren(failed(err, run)); }
@@ -1690,6 +1689,31 @@ async function vPrivacy() {
   view.replaceChildren(page("Privacy"), ...dataSections, perms, explain, list);
 }
 
+const INCLUDE_VIDEOS_KEY = "tapedeck_include_videos";
+function includeVideos() {
+  try { return localStorage.getItem(INCLUDE_VIDEOS_KEY) === "1"; } catch { return false; }
+}
+function setIncludeVideos(on) {
+  try { localStorage.setItem(INCLUDE_VIDEOS_KEY, on ? "1" : "0"); } catch {}
+}
+function searchSettingsPanel(phone, redraw) {
+  const on = includeVideos();
+  const toggle = () => { setIncludeVideos(!on); toast(!on ? "Video songs included in search" : "Official songs only in search"); redraw(); };
+  if (phone) {
+    return h("div", { class: "p-box pad" },
+      h("h4", {}, icon("play-circle"), "Search"),
+      h("p", { text: "Include user-uploaded tracks and unreleased songs from YouTube videos in search results." }),
+      h("div", { class: "p-set" },
+        h("div", { class: "p-t" }, h("b", { text: "Include video songs" }), h("span", { text: on ? "Showing official songs and YouTube video uploads" : "Official YouTube Music songs only" })),
+        h("button", { class: `p-btn${on ? " pri" : ""}`, onclick: toggle }, on ? "On" : "Off")));
+  }
+  return h("div", { class: "panel" },
+    h("h2", {}, icon("play-circle"), " Search"),
+    h("p", { text: "Include user-uploaded tracks, live versions and unreleased songs from YouTube videos alongside official YouTube Music songs." }),
+    h("div", { class: "form-row" },
+      h("button", { class: `btn${on ? " primary" : ""}`, onclick: toggle }, icon("play-circle"), on ? "Include video songs: On" : "Include video songs: Off")));
+}
+
 async function vSystem() {
   const live = fresh();
   try {
@@ -1709,6 +1733,7 @@ async function vSystem() {
     view.replaceChildren(page("System", check, h("button", { class: "btn", onclick: signOut }, "Sign out")),
       h("div", { class: "panel" }, h("h2", { text: "Status" }), h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono", text: v ?? "" })]))),
       proxyPanel(false, pinfo, vSystem),
+      searchSettingsPanel(false, vSystem),
       h("div", { class: "panel" }, h("h2", {}, icon("wifi-high"), " Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "btn", href: "#/anywhere" }, "How it works")),
@@ -2463,7 +2488,6 @@ function pSourceTabs() {
         const typed = ($("#p-q") && $("#p-q").value || "").trim();
         if (typed) PS.q = typed;
         PS.source = src;
-        if (src === "youtube" && PS.scope === "playlists") PS.scope = "all";
         pSearch();
       },
     }, label)));
@@ -2538,9 +2562,7 @@ async function pResults(live) {
     } catch (err) { if (live()) box.replaceChildren(pFailed("Could not read that Spotify link", err, pSearch)); }
     return;
   }
-  const scopeDefs = PS.source === "spotify"
-    ? [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"], ["playlists", "Playlists"]]
-    : [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"]];
+  const scopeDefs = [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"], ["playlists", "Playlists"]];
   const scopes = h("div", { class: "p-scopes", role: "tablist" }, scopeDefs.map(([k, label]) =>
     h("button", { class: PS.scope === k ? "on" : "", role: "tab", "aria-selected": PS.scope === k ? "true" : "false", onclick: () => { PS.scope = k; pSearch(); } }, label)));
   view.replaceChildren(pSourceTabs(), scopes, box);
@@ -2548,7 +2570,7 @@ async function pResults(live) {
   pSearchAbort = new AbortController();
   const { signal } = pSearchAbort;
   try {
-    const res = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${PS.scope}&limit=30&source=${PS.source}`, { signal });
+    const res = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${PS.scope}&limit=30&source=${PS.source}${includeVideos() ? "&videos=1" : ""}`, { signal });
     if (!live()) return;
     let items = res;
     if (PS.scope === "all") {
@@ -2922,6 +2944,7 @@ async function pSystem() {
         kv("Downloads", st.downloads), kv("Queue", st.queue), kv("Navidrome rescans", st.navidrome ? "on" : "off"),
         kv("Feed age", st.feed_age == null ? "not built yet" : `${Math.round(st.feed_age / 60)} min`)),
       proxyPanel(true, pinfo, pSystem),
+      searchSettingsPanel(true, pSystem),
       h("div", { class: "p-box pad" }, h("h4", {}, icon("wifi-high"), "Listen anywhere"),
         h("p", { text: "Play Tapedeck on your phone away from home, through Tailscale." }),
         h("a", { class: "p-btn", href: "#/anywhere" }, icon("caret-right"), "How it works")),

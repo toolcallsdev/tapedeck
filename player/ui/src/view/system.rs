@@ -123,10 +123,17 @@ impl App {
             Some("From Spotify, Apple Music or YouTube Music".to_owned()),
             w::pill(None, "Open", &[], Pill::Secondary, true, Some(Message::Go(Route::Import))),
         )]);
+        let search = boxed(vec![set_row(
+            icon::SEARCH,
+            "Include video songs",
+            Some("Show user-uploaded tracks and unreleased songs from YouTube videos in search".to_owned()),
+            w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
+        )]);
         let mut sections = vec![sect("YouTube audio", None, youtube)];
         if let Some(proxy_sect) = self.proxy_section(s) {
             sections.push(proxy_sect);
         }
+        sections.push(sect("Search", None, search));
         sections.push(sect("Genius", None, genius));
         sections.push(sect("Move to Tapedeck", None, import));
         sections

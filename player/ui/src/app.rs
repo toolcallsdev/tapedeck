@@ -77,6 +77,11 @@ pub trait SessionStore {
         false
     }
     fn save_shortcuts_shown(&self) {}
+    /// Whether search includes user-uploaded YouTube video songs alongside official songs.
+    fn include_videos(&self) -> bool {
+        false
+    }
+    fn save_include_videos(&self, _: bool) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -254,7 +259,8 @@ pub enum Message {
     RefreshFeed,
     SearchInput(String),
     SearchSource(palette::SearchSource),
-    SearchFire(u64, String, Option<&'static str>, &'static str),
+    SetIncludeVideos(bool),
+    SearchFire(u64, String, Option<&'static str>, &'static str, bool),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(u64, Result<Album, String>),
     ArtistLoaded(u64, Result<Artist, String>),
@@ -604,6 +610,7 @@ fn needs_server(m: &Message) -> bool {
             | Message::Radio(_)
             | Message::SearchInput(_)
             | Message::SearchSource(_)
+            | Message::SetIncludeVideos(_)
             | Message::ImportLink(..)
             | Message::ImportPrompt
             | Message::NewPlaylist(_)
@@ -803,6 +810,7 @@ pub struct App {
     pub(crate) list_view: (f32, f32),
     pub(crate) search_q: String,
     pub(crate) search_source: palette::SearchSource,
+    pub(crate) include_videos: bool,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
     pub(crate) album: Load<Album>,
@@ -1125,6 +1133,7 @@ impl App {
         }
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
+        let include_videos = store.include_videos();
         let mut app = Self {
             backrooms: None,
             following: None,
@@ -1158,6 +1167,7 @@ impl App {
             list_view: (0.0, 900.0),
             search_q: String::new(),
             search_source: palette::SearchSource::YouTube,
+            include_videos,
             search: Load::Idle,
             search_seq: 0,
             album: Load::Idle,
@@ -2260,8 +2270,9 @@ impl App {
         }
         let kind = self.palette.filter.kind();
         let source = self.search_source.api_value();
+        let include_videos = self.include_videos;
         // Debounce: wait 150 ms before issuing the HTTP request; SearchFire drops stale keystrokes.
-        Task::perform(sleep(Duration::from_millis(150)), move |_| Message::SearchFire(seq, q.clone(), kind, source))
+        Task::perform(sleep(Duration::from_millis(150)), move |_| Message::SearchFire(seq, q.clone(), kind, source, include_videos))
     }
 
     /// Run a pane action on an item; returns the follow-up task.
@@ -2628,7 +2639,20 @@ impl App {
                 self.search = Load::Idle;
                 self.search()
             }
-            Message::SearchFire(seq, q, kind, source) => {
+            Message::SetIncludeVideos(on) => {
+                if self.include_videos == on {
+                    return Task::none();
+                }
+                self.include_videos = on;
+                self.store.save_include_videos(on);
+                self.search = Load::Idle;
+                if !self.search_q.trim().is_empty() {
+                    self.search()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SearchFire(seq, q, kind, source, include_videos) => {
                 if seq != self.search_seq {
                     return Task::none();
                 }
@@ -2636,8 +2660,8 @@ impl App {
                 Task::perform(
                     async move {
                         match kind {
-                            None => c.search_with_source(&q, 12, source).await.map_err(err),
-                            Some(k) => c.search_kind_with_source(&q, k, 20, source).await.map_err(err).map(|v| match k {
+                            None => c.search_with_options(&q, 12, source, include_videos).await.map_err(err),
+                            Some(k) => c.search_kind_with_options(&q, k, 20, source, include_videos).await.map_err(err).map(|v| match k {
                                 "songs" => SearchAll { songs: v, ..Default::default() },
                                 "albums" => SearchAll { albums: v, ..Default::default() },
                                 "playlists" => SearchAll { playlists: v, ..Default::default() },

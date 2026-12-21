@@ -720,7 +720,14 @@ class Deck:
         return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit)]
 
     # catalog: public, same for everyone, never filtered (see privacy.py)
-    def search(self, q: str, kind: str = "songs", limit: int = 20, source: str = "youtube") -> list[dict] | dict[str, list[dict]]:
+    def search(
+        self,
+        q: str,
+        kind: str = "songs",
+        limit: int = 20,
+        source: str = "youtube",
+        include_videos: bool = False,
+    ) -> list[dict] | dict[str, list[dict]]:
         if not isinstance(q, str) or not q.strip():
             raise ValueError("empty search")
         if source not in ("youtube", "spotify"):
@@ -752,13 +759,24 @@ class Deck:
                 self._prefetch_ids([t["video_id"] for t in songs if t.get("video_id")][:3])
             return found
         if kind == "all":  # one upstream call for the app's merged list
-            found = {k: self._catalog(v[:lim]) for k, v in self.ytm.search_all(q).items()}
+            raw = self.ytm.search_all(q, include_videos=include_videos) if include_videos else self.ytm.search_all(q)
+            found = {k: self._catalog(v[:lim]) for k, v in raw.items()}
             if self.scope == "owner":
                 self._prefetch_ids([t["video_id"] for t in found["songs"] if t.get("video_id")][:3])
             return found
-        fn = {"songs": self.ytm.search, "albums": self.ytm.search_albums, "artists": self.ytm.search_artists}.get(kind)
+        if kind == "songs":
+            rows = self.ytm.search(q, lim, include_videos=include_videos) if include_videos else self.ytm.search(q, lim)
+            results = self._catalog(rows)
+            if self.scope == "owner":
+                self._prefetch_ids([t["video_id"] for t in results if t.get("video_id")][:3])
+            return results
+        fn = {
+            "albums": self.ytm.search_albums,
+            "artists": self.ytm.search_artists,
+            "playlists": self.ytm.search_playlists,
+        }.get(kind)
         if not fn:
-            raise ValueError("kind must be songs, albums, artists or all")
+            raise ValueError("kind must be songs, albums, artists, playlists or all")
         results = self._catalog(fn(q, lim))
         if self.scope == "owner":
             self._prefetch_ids([t["video_id"] for t in results if t.get("video_id")][:3])

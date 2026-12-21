@@ -122,6 +122,16 @@ def _track(r: dict, album: dict | None = None) -> Track:
     )
 
 
+def _playlist_author(r: dict) -> str:
+    author = r.get("author")
+    if isinstance(author, str):
+        return author.strip()
+    if isinstance(author, list):
+        parts = [a.get("name", "").strip() if isinstance(a, dict) else str(a).strip() for a in author]
+        return ", ".join(p for p in parts if p)
+    return ""
+
+
 def _item(r: dict) -> Track | None:
     """A home/feed/search card: song, album, playlist or artist. Anything else is skipped."""
     if not isinstance(r, dict):
@@ -139,12 +149,13 @@ def _item(r: dict) -> Track | None:
                      cover=cover, artist_id=aid, artist_ids=aids if any(aids) else [])
     if bid.startswith("UC"):
         return Track(title=title or r.get("artist") or "", kind="artist", artist_id=bid, cover=cover)
-    if r.get("playlistId"):
+    pid = r.get("playlistId") or (bid[2:] if bid.startswith("VL") and len(bid) > 2 else None)
+    if pid:
         if not title:
             return None
-        sub = r.get("description") or ", ".join(names)
+        sub = r.get("description") or _playlist_author(r) or ", ".join(names)
         return Track(title=title, artists=[sub] if sub else [], kind="playlist",
-                     playlist_id=r["playlistId"], cover=cover)
+                     playlist_id=pid, cover=cover)
     return None
 
 
@@ -302,32 +313,72 @@ class YTM:
                         del self._cache[k]
         return val
 
-    def search(self, query: str, limit: int = 10) -> list[Track]:
+    def search(self, query: str, limit: int = 10, include_videos: bool = False) -> list[Track]:
         res = self._cached(("search", query, limit), 600, lambda: self.api.search(query, filter="songs", limit=limit))
+        songs = [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
+        if not include_videos:
+            return songs
+        videos = self.search_videos(query, limit=limit)
+        seen = {t.video_id for t in songs if t.video_id}
+        merged: list[Track] = []
+        # Interleave official songs and video uploads so user-released tracks surface near the top.
+        extra = [v for v in videos if v.video_id and v.video_id not in seen]
+        si = vi = 0
+        while len(merged) < limit and (si < len(songs) or vi < len(extra)):
+            for _ in range(2):
+                if si < len(songs) and len(merged) < limit:
+                    merged.append(songs[si])
+                    si += 1
+            if vi < len(extra) and len(merged) < limit:
+                merged.append(extra[vi])
+                vi += 1
+        return merged
+
+    def search_videos(self, query: str, limit: int = 10) -> list[Track]:
+        res = self._cached(("videos", query, limit), 600, lambda: self.api.search(query, filter="videos", limit=limit))
         return [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
 
-    def search_all(self, query: str) -> dict[str, list[Track]]:
-        """Songs, albums and artists from ONE unfiltered search (about 5-8 songs, 3 albums, 6 artists). Three filtered
-        searches cost three paced upstream calls (~1.3 s); this is one (~0.5 s)."""
+    def search_playlists(self, query: str, limit: int = 10) -> list[Track]:
+        res = self._cached(
+            ("playlists", query, limit), 600, lambda: self.api.search(query, filter="community_playlists", limit=limit)
+        )
+        out = [t for t in (_item(r) for r in (res or [])[:limit]) if t and t.playlist_id]
+        return out[:limit]
+
+    def search_all(self, query: str, include_videos: bool = False) -> dict[str, list[Track]]:
+        """Songs, albums, artists and user playlists from ONE unfiltered search. When `include_videos` is set,
+        YouTube Music video uploads are included alongside songs."""
         res = self._cached(("all", query), 600, lambda: self.api.search(query))
-        out: dict[str, list[Track]] = {"songs": [], "albums": [], "artists": []}
+        out: dict[str, list[Track]] = {"songs": [], "albums": [], "artists": [], "playlists": []}
         seen: set[str] = set()
+        kind_map = {"song": "songs", "album": "albums", "artist": "artists", "playlist": "playlists"}
+        if include_videos:
+            kind_map["video"] = "songs"
+        video_hits = 0
         for r in res or []:
             if not isinstance(r, dict):
                 continue
-            kind = {"song": "songs", "album": "albums", "artist": "artists"}.get(r.get("resultType"))
+            rt = r.get("resultType")
+            kind = kind_map.get(rt)
             if kind == "artists" and not r.get("browseId") and r.get("artists"):  # the top-result card
                 first = r["artists"][0]
                 if isinstance(first, dict):
                     r = {**r, "browseId": first.get("id"), "artist": first.get("name")}
             t = _item(r) if kind else None
-            ident = t and (t.video_id or t.album_id or t.artist_id)
+            ident = t and (t.video_id or t.album_id or t.artist_id or t.playlist_id)
             if not t or not ident or ident in seen or (kind == "songs" and not t.video_id):
                 continue
             seen.add(ident)
             if kind == "artists":
                 t.title = r.get("artist") or t.title
+            if rt == "video":
+                video_hits += 1
             out[kind].append(t)
+        if include_videos and video_hits < 3:
+            for v in self.search_videos(query, limit=6):
+                if v.video_id and v.video_id not in seen:
+                    seen.add(v.video_id)
+                    out["songs"].append(v)
         return out
 
     def search_albums(self, query: str, limit: int = 10) -> list[Track]:

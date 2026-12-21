@@ -181,7 +181,7 @@ struct SearchPage: View {
                     message: "Check the spelling, or paste a link.")
                 .padding(.top, 64)
         case .ready(let found):
-            SearchResultsList(found: found, chip: chip, showAll: { c in withAnimation(.snappy(duration: 0.2)) { chip = c } },
+            SearchResultsList(found: found, query: shown?.query ?? query, chip: chip, showAll: { c in withAnimation(.snappy(duration: 0.2)) { chip = c } },
                               remember: { recents = RecentSearches.add(query) }, more: $more)
             if viaSpotify {
                 Text("Nothing on YouTube Music, so these come from the Spotify catalog and play through YouTube Music.")

@@ -122,6 +122,79 @@ def _track(r: dict, album: dict | None = None) -> Track:
     )
 
 
+_YT_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+_YT_WEB_CLIENT = {"clientName": "WEB", "clientVersion": "2.20261201.00.00", "hl": "en", "gl": "US"}
+
+
+def _yt_video_tracks(payload: object, limit: int) -> list[Track]:
+    """Extract playable video tracks (skipping live streams) from YouTube's WEB innertube search payload."""
+    out: list[Track] = []
+    seen: set[str] = set()
+    stack: list[object] = [payload]
+    while stack and len(out) < limit:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for item in reversed(cur):
+                stack.append(item)
+        elif isinstance(cur, dict):
+            vr = cur.get("videoRenderer")
+            if isinstance(vr, dict):
+                vid = vr.get("videoId")
+                length_text = (vr.get("lengthText") or {}).get("simpleText")
+                if isinstance(vid, str) and vid and vid not in seen and length_text:
+                    title = "".join(r.get("text", "") for r in ((vr.get("title") or {}).get("runs") or []) if isinstance(r, dict)).strip()
+                    owner_runs = (vr.get("ownerText") or vr.get("longBylineText") or {}).get("runs") or []
+                    owner = "".join(r.get("text", "") for r in owner_runs if isinstance(r, dict)).strip()
+                    cid = None
+                    for r in owner_runs:
+                        if isinstance(r, dict):
+                            bid = ((r.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId")
+                            if isinstance(bid, str) and bid.startswith("UC"):
+                                cid = bid
+                                break
+                    if title:
+                        seen.add(vid)
+                        thumbs = (vr.get("thumbnail") or {}).get("thumbnails")
+                        out.append(Track(
+                            title=title,
+                            artists=[owner] if owner else [],
+                            duration=_secs(length_text),
+                            video_id=vid,
+                            cover=cover_url(thumbs) or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                            artist_id=cid,
+                            artist_ids=[cid] if cid else [],
+                        ))
+                continue
+            for val in reversed(list(cur.values())):
+                if isinstance(val, (dict, list)):
+                    stack.append(val)
+    return out
+
+
+def _merge_with_videos(query: str, songs: list[Track], videos: list[Track], limit: int) -> list[Track]:
+    """Combine official YTM songs and YouTube video uploads ranked by query-word overlap (official songs win ties)."""
+    words = [w for w in re.findall(r"[a-z0-9]+", norm(query)) if len(w) >= 2 or w in ("z", "x")]
+
+    def score(t: Track, is_official: bool, rank: int) -> tuple[int, float, int]:
+        hay = norm(f"{t.title} {' '.join(t.artists)}")
+        hits = sum(1 for w in words if w in hay) if words else 0
+        # Official songs win ties when matching just as many words; videos win when they match the query better.
+        return (hits, 0.5 if is_official else 0.0, -rank)
+
+    candidates: list[tuple[tuple[int, float, int], Track]] = []
+    seen: set[str] = set()
+    for i, t in enumerate(songs):
+        if t.video_id and t.video_id not in seen:
+            seen.add(t.video_id)
+            candidates.append((score(t, True, i), t))
+    for i, t in enumerate(videos):
+        if t.video_id and t.video_id not in seen:
+            seen.add(t.video_id)
+            candidates.append((score(t, False, i), t))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return [t for _, t in candidates[:limit]]
+
+
 def _playlist_author(r: dict) -> str:
     author = r.get("author")
     if isinstance(author, str):
@@ -319,24 +392,28 @@ class YTM:
         if not include_videos:
             return songs
         videos = self.search_videos(query, limit=limit)
-        seen = {t.video_id for t in songs if t.video_id}
-        merged: list[Track] = []
-        # Interleave official songs and video uploads so user-released tracks surface near the top.
-        extra = [v for v in videos if v.video_id and v.video_id not in seen]
-        si = vi = 0
-        while len(merged) < limit and (si < len(songs) or vi < len(extra)):
-            for _ in range(2):
-                if si < len(songs) and len(merged) < limit:
-                    merged.append(songs[si])
-                    si += 1
-            if vi < len(extra) and len(merged) < limit:
-                merged.append(extra[vi])
-                vi += 1
-        return merged
+        return _merge_with_videos(query, songs, videos, limit)
 
     def search_videos(self, query: str, limit: int = 10) -> list[Track]:
-        res = self._cached(("videos", query, limit), 600, lambda: self.api.search(query, filter="videos", limit=limit))
-        return [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
+        def fetch() -> list[Track]:
+            try:
+                resp = thread_session("ytm", cookies=False).post(
+                    _YT_SEARCH_URL,
+                    json={"context": {"client": _YT_WEB_CLIENT}, "query": query},
+                    headers={"User-Agent": config.UA},
+                    timeout=10,
+                    proxies=config.proxies(),
+                )
+                if resp.status_code == 200:
+                    tracks = _yt_video_tracks(resp.json(), limit)
+                    if tracks:
+                        return tracks
+            except (requests.RequestException, ValueError, OSError):
+                pass
+            res = self.api.search(query, filter="videos", limit=limit)
+            return [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
+
+        return self._cached(("yt_videos", query, limit), 600, fetch)
 
     def search_playlists(self, query: str, limit: int = 10) -> list[Track]:
         res = self._cached(
@@ -347,14 +424,11 @@ class YTM:
 
     def search_all(self, query: str, include_videos: bool = False) -> dict[str, list[Track]]:
         """Songs, albums, artists and user playlists from ONE unfiltered search. When `include_videos` is set,
-        YouTube Music video uploads are included alongside songs."""
+        YouTube video uploads (unreleased tracks, leaks, live versions) are merged and ranked alongside songs."""
         res = self._cached(("all", query), 600, lambda: self.api.search(query))
         out: dict[str, list[Track]] = {"songs": [], "albums": [], "artists": [], "playlists": []}
         seen: set[str] = set()
         kind_map = {"song": "songs", "album": "albums", "artist": "artists", "playlist": "playlists"}
-        if include_videos:
-            kind_map["video"] = "songs"
-        video_hits = 0
         for r in res or []:
             if not isinstance(r, dict):
                 continue
@@ -371,14 +445,10 @@ class YTM:
             seen.add(ident)
             if kind == "artists":
                 t.title = r.get("artist") or t.title
-            if rt == "video":
-                video_hits += 1
             out[kind].append(t)
-        if include_videos and video_hits < 3:
-            for v in self.search_videos(query, limit=6):
-                if v.video_id and v.video_id not in seen:
-                    seen.add(v.video_id)
-                    out["songs"].append(v)
+        if include_videos:
+            videos = self.search_videos(query, limit=12)
+            out["songs"] = _merge_with_videos(query, out["songs"], videos, max(len(out["songs"]) + len(videos), 12))
         return out
 
     def search_albums(self, query: str, limit: int = 10) -> list[Track]:

@@ -134,8 +134,7 @@ def _yt_video_tracks(payload: object, limit: int) -> list[Track]:
     while stack and len(out) < limit:
         cur = stack.pop()
         if isinstance(cur, list):
-            for item in reversed(cur):
-                stack.append(item)
+            stack.extend(reversed(cur))
         elif isinstance(cur, dict):
             vr = cur.get("videoRenderer")
             if isinstance(vr, dict):

@@ -117,6 +117,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
 | POST | `/api/check-stream` | owner: test that YouTube audio is reachable from the server's network now → `{youtube, detail}` |
+| GET | `/api/update` | `{version}`: the released version when it is newer than this server and the server was set up by `chromebook.sh`, else `null` |
 | GET | `/api/status` | version, yt_dlp, downloads, queue, navidrome, feed_age, permissions, `youtube: {youtube, at, detail}` (owner also gets private_rules, events, library, vpn_switch_requested, and `sources`, see [Feed sources](#feed-sources)) |
 | GET | `/api/feed[?refresh=1][&tz=]` | `{generated, cold_start, shelves:[{id, title, subtitle?, source, items:[Track]}]}`. `tz` is minutes behind UTC (JavaScript's `getTimezoneOffset()`), as for the recap; the last one sent is kept per account and names the time-of-day row. `source`: `genius` (ranked from your plays), `history` (your own plays), `youtube-visitor` (your anonymous YouTube Music visitor), `youtube` (the same for everyone) |
 | GET | `/api/search?q=&kind=songs\|albums\|artists&limit=` | `[Track]` |

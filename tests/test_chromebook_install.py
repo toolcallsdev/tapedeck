@@ -254,6 +254,7 @@ esac
         unit_text = unit.read_text(encoding="utf-8")
         assert f"--host 0.0.0.0 --port {port}" in unit_text
         assert "TAPEDECK_SETUP=open" in unit_text
+        assert "TAPEDECK_INSTALL=chromebook" in unit_text and "TAPEDECK_INSTALL=chromebook" in launcher.read_text(encoding="utf-8")
         assert "After=network-online.target" not in unit_text
 
         # Prove the exact PATH written to the systemd unit resolves deno in the venv (not a fallback)

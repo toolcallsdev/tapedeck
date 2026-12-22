@@ -2645,7 +2645,8 @@ impl App {
                     self.covers.want(rows, true);
                 }
                 let cover = self.queue.current().and_then(|t| t.cover.clone());
-                Task::batch([self.load_lyrics(), self.want_cover(cover, PX_LARGE)])
+                self.covers.want(cover.map(|c| (c, PX_LARGE)), true);
+                Task::batch([self.load_lyrics(), self.pump_covers()])
             }
             // Opening the login page checks the address in the form at once.
             Route::Login => self.update(Message::CheckHealth(self.health_seq)),

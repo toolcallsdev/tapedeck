@@ -117,6 +117,21 @@ def test_a_refresh_waiting_on_a_build_that_promotes_doesnt_deadlock(deck_env, mo
         _idle()
 
 
+def test_a_refresh_after_an_hour_away_is_instant_too(deck_env, monkeypatch):
+    """What was built ahead is an hour old by then, and nobody has seen it."""
+    with _app() as c:
+        c.get("/api/feed", headers=H)
+        spare = _ready_spare()
+        for feed in (service._feeds["owner"], *service._spares["owner"]):
+            feed["generated"] -= 3600
+        gate, real = threading.Event(), service.build
+        monkeypatch.setattr(service, "build", lambda *a, **k: (gate.wait(3), real(*a, **k))[1])
+        got = c.get("/api/feed?refresh=1", headers=H).json()
+        gate.set()
+        assert got["generated"] == spare["generated"]
+        _idle()
+
+
 def test_a_spare_built_while_history_was_cleared_is_dropped(deck_env, monkeypatch):
     with _app() as c:
         c.get("/api/feed", headers=H)

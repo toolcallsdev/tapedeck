@@ -18,6 +18,7 @@ from .store import OWNER
 logger = logging.getLogger("tapedeck")
 
 FEED_TTL = 1800
+SPARE_KEEPS = 12 * 3600  # how old a feed built ahead may be when somebody asks for a new one: they have not seen it
 SPARE_DEPTH = 2  # two ready, so pulling twice in a row is instant too (owner pulls 2-3 times)
 SPARE_QUIET = 20  # seconds without a new play or verdict before the feed built ahead is redone
 FEED_REBUILD_AFTER = 3  # new listening events since the last build before Genius rebuilds itself
@@ -221,7 +222,7 @@ class FeedCache:
                         epoch = self._reset_epoch
                         gen = self._spare_gen.get(deck.key, 0)
                     shown = impressions(base) if base and not must else {}
-                    spare = self.take_spare(deck, sig) if (refresh or expired) and not must else None
+                    spare = self.take_spare(deck, sig, refresh) if (refresh or expired) and not must else None
                     new = spare or deck._build(shown)
                     if base and not must and len(new["shelves"]) < len(base["shelves"]) // 2:
                         # YouTube Music failing mid-build (rate limit, outage) yields a near-empty feed: keep the
@@ -281,11 +282,12 @@ class FeedCache:
             self.keep_spare_ready(deck, make_deck=make_deck)
         return deck._serve(base)
 
-    def take_spare(self, deck, sig: str) -> dict | None:
+    def take_spare(self, deck, sig: str, refresh: bool = False) -> dict | None:
         """The feed built ahead, if it still fits: same privacy rules, under the TTL, and not from before a history
-        clear. Songs disliked or skipped since it was built are taken out of it, so a verdict shows on this
-        refresh without a wait. Waits only when none is ready and one is being built right now."""
-        ttl = _val(self._ttl)
+        clear. A refresh takes an older one too: it is new to them, and it is here now. Songs disliked or skipped
+        since it was built are taken out of it, so a verdict shows on this refresh without a wait. Waits only when
+        none is ready and one is being built right now."""
+        ttl = SPARE_KEEPS if refresh else _val(self._ttl)
         building = self.spare_lock(deck.key)
         with self._spares_guard:
             spare = self._pop_spare(deck.key)

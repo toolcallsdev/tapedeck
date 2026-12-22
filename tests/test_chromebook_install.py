@@ -1202,6 +1202,7 @@ var audio = {
   addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
 };
 const event = () => {};
+const jam = { on: false, align() {} };
 const current = () => null;
 const sleepTick = () => {};
 const pProgress = () => {};

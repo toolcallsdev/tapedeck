@@ -136,3 +136,124 @@ YouTube sometimes refuses audio to some networks (403). tapedeck tracks this (`/
 
 ## Autoplay (Spotify-style "keep playing")
 When the queue runs out, call `/api/autoplay/{last song}` with `exclude` = the ids already played or queued in this session, append the results, and call it again when those run low. Spotify's own recommendation endpoints are closed to new apps (2024-11-27), so the candidates are YouTube Music's Up Next; the ranking is yours (Genius).
+
+## Friends, shared playlists and jams
+All of these are for a signed-in person; the agent token gets 403. They work between the accounts of one server. The owner account, once linked to the Backrooms, also reaches friends who run their own server; until the Backrooms has the routes for it, those calls say `unsupported` (502) and the rest keeps working. Nobody sees what you play until you turn that on.
+
+### Shapes
+
+`Person` `{"name": "Sara", "username": "sara"|null, "avatar": "<url>"|null}`. `avatar` null: draw the first letter. Backrooms photos are encrypted to its members, so Backrooms people always have `avatar: null`.
+
+`Track` is the normal Track object (docs/api.md), without file paths. In lists of songs it carries `owned`/`liked` for **you**, never for the other person.
+
+### Friends are listening to
+
+`GET /api/social/friends`
+```json
+{"friends": [
+   {"id": "server:sara", "source": "server", "name": "Sara", "username": "sara", "avatar": null,
+    "playing": true, "track": {Track}, "position_ms": 61000, "duration_ms": 214000, "at": 1797900000.0,
+    "listen_along": false, "invite": "K7QMZ2XH4PNA"}],
+ "sharing": {"server": true, "backrooms": false},
+ "people": 2,
+ "backrooms": "ok"}
+```
+- Order: playing first, then newest. `at` is unix seconds: when the song started (playing) or was last played. Show "2 hr" from it. A paused song counts as last played.
+- `position_ms` is right at the moment of the answer. Only when `playing`.
+- `source` is `server` or `backrooms`; ids are `backrooms:<username>` there.
+- `invite`: a jam code when this person has invited you to the jam they are in, else null.
+- `listen_along`: a Backrooms friend you may follow live: `POST /api/social/follow {"id": "backrooms:alice"}` → `{"host", "token", "origin"}`, the same three values as the existing `#/listen-along/<host>?token=&origin=` link. 404 when they stopped playing, 403 when they don't allow it.
+- `sharing.server`: your own switch. `sharing.backrooms`: linked and not paused. **Pausing the Backrooms link on the owner account hides that person on the server too.**
+- `people`: how many other accounts this server has. `backrooms`: `ok` | `not_linked` | `in_app` | `unsupported` | `unreachable`.
+- Poll every 30 s while the list is on screen. The server caches the Backrooms part for 15 s.
+
+Empty state (`friends: []`), in this order: `people == 0` and `backrooms == "not_linked"` → "No friends here yet", offer to connect the Backrooms. Otherwise "Nobody is sharing what they play right now".
+
+`GET|PUT /api/social/settings` → `{"share_listening": false}`. PUT takes the same body.
+
+`POST /api/social/now {"now": Now|null}` → `{"shared": bool}`. Says what this device plays, for people on this server. `Now` is the body of `/api/backrooms/now`: `{video_id, title, artist, album, cover?, position_ms, duration_ms, paused}`. Send it on start, pause, resume, seek and stop, **not** on a timer: the server counts the position on by itself until the song ends.
+- **The web player keeps sending `/api/backrooms/now`**, which now feeds both. The desktop app publishes to Backrooms by itself, so it must send **`/api/social/now`**, or the song would be published twice.
+
+Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, the song is treated as private. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
+
+`GET /api/social/people` → `[{"id": "sara", ...Person}]`: the other accounts on this server, to share with or invite.
+
+### Sharing a playlist
+
+Only Tapedeck's own playlists (`td-…`), only by their owner.
+
+`GET /api/social/playlists/{pid}/share` (owner)
+```json
+{"link": {"code": "…22 chars…", "path": "/#/shared/<code>"}|null,
+ "invite": {"code": "…", "path": "/#/shared/<code>", "expires": 1798500000.0}|null,
+ "people": [{"id": "sara", ...Person, "role": "editor"|"viewer"}],
+ "backrooms": {"state": "ok"|"not_linked"|"in_app", "url": "https://thebackrooms.app/listen/playlist/<code>"|null, "friends": ["alice"]|null},
+ "left_out": 1}
+```
+`left_out`: songs hidden by your privacy rules. They are left out for everybody else. Say so.
+
+| Call | Does |
+|---|---|
+| `POST …/share {"role": "viewer"}` | Makes (or returns) the link: open, play, save a copy. Lives until you stop sharing |
+| `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule) |
+| `POST …/share {"to": "backrooms", "friends": ["alice"]\|null}` | Sends a copy of the list to Backrooms. `null`: anyone in your Backrooms with the link. The server sends the new version when the list changes. 409 not linked, 502 not supported yet or no answer |
+| `PUT …/people/{id} {"role": …}` / `DELETE …/people/{id}` | Share with, change or remove one person on this server |
+| `DELETE …/share` | **Stop sharing**: every link dies, everyone loses it, the Backrooms copy is deleted. Copies people saved stay theirs |
+
+All of them answer the share object above. `backrooms.state` says whether you are linked; whether the Backrooms can take it yet is `backrooms` in `GET /api/social/friends` (`unsupported`: hide the button). Build a full link as `<server address the person uses>` + `path`.
+
+**The other side.** A code that starts with `br-` came through the Backrooms; the routes are the same.
+- `GET /api/social/shared/{code}` → `{"code", "playlist_id"|null, "name", "by": Person, "role": "viewer"|"editor", "mine": bool, "joined": bool, "count", "tracks": [Track], "source"}`. 404 `This playlist is no longer shared` for a wrong, stopped or expired code (all three look the same).
+- `POST /api/social/shared/{code}/copy` → 201 `{"id", "name"}`: your own copy. Later changes do not reach it.
+- `POST /api/social/shared/{code}/join` → `{"playlist_id", "role"}`: keeps the live playlist in your library (and, with an editor code, lets you edit). 409 for `br-` codes: save a copy instead.
+- `POST /api/social/playlists/{pid}/copy` → 201 `{"id", "name"}`: the same for a playlist already in your library.
+- `DELETE /api/social/playlists/{pid}/membership`: take a playlist shared with you out of your library.
+
+`GET /api/social/playlists` → `{"with_me": [{"id"|null, "code"|null, "name", "count", "by": Person, "role", "source", "covers": [url]}]}`. Rows with an `id` open at `/api/my/playlists/{id}`; rows from the Backrooms have only a `code` and open at `/api/social/shared/{code}`.
+
+**A joined playlist uses the routes you already have**: `GET /api/my/playlists/{pid}` works for members and adds `"role": "owner"|"editor"|"viewer"`, `"by": Person`, `"shared": bool`, and on each item `"added_by": Person|null` (null: the owner, or before sharing). Editors may `POST /api/playlists/{pid}/items`, and `PUT`/`DELETE …/items/{id}` (add, reorder, remove). Rename, delete and share stay with the owner: 404. A viewer's edit is 403.
+
+### Jams
+
+Up to **32** people. **The source of truth is the Tapedeck server the host is signed in to.** It holds the queue, whose turn it is and the clock, and moves to the next song by itself. Clients only play what it says.
+
+```json
+{"id": "jam-…", "rev": 12, "state": "live", "reason": null, "source": "server",
+ "name": "Sara's Jam", "me": "p2", "role": "guest", "can_control": true, "guest_control": true,
+ "people": [{"id": "p1", ...Person, "role": "host", "connected": true}],
+ "queue": [{"id": 7, "track": {Track}, "added_by": {"id": "p1", ...Person}|null}],
+ "index": 0, "paused": false, "position_ms": 61000, "server_now_ms": 1797900000000,
+ "host_away": false,
+ "invite": {"code": "K7QMZ2XH4PNA", "path": "/#/jam/K7QMZ2XH4PNA", "url": null}}
+```
+`index` is -1 with an empty queue. `added_by: null` means Autoplay added it. `invite.url` is the Backrooms link, once made.
+
+| Call | |
+|---|---|
+| `GET /api/jams` | `{"jam": State\|null, "invites": [{"code", "name", "host": Person, "people": 3}]}`. Ask at start and every 30 s: a jam survives a reload and a server restart. If this device plays something else, ask before switching to a jam begun on another device |
+| `POST /api/jams {"queue": [Track], "index", "position_ms", "paused"}` | 201 State. Your current queue becomes the jam's. Songs you hide from agents stay out: `left_out` in this one answer says how many, and a hidden song that is playing makes way for the next. 409 if you are already in one. The song you are playing is the one that plays: don't reload it |
+| `POST /api/jams/join {"code"}` | State. 404 over or wrong code, 409 full or you are in another jam |
+| `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row |
+| `POST /api/jams/{id}/invite {"to": "backrooms"}` | Opens the jam to Backrooms friends; the State then has `invite.url`. 409 not linked, 502 not supported yet |
+| `GET /api/jams/{id}?rev=12&wait=25` | Long poll: answers at once when `rev` differs, else after `wait` s (max 25). **This is also your heartbeat.** 404 you are not in it |
+| `POST /api/jams/{id}/act {"type": …}` | State after the change |
+| `POST /api/jams/{id}/leave` | `{"ended": bool}`. **When the host leaves, the jam ends for everyone** (Spotify's rule) |
+
+Actions: `add {"tracks": [Track], "next": false}`, `remove {"item"}`, `move {"item", "to"}`, `play {"item"}`, `play_now {"tracks": [Track]}`, `pause`, `resume`, `seek {"position_ms"}`, `next`, `previous`, `ended {"item"}`, and host only: `guest_control {"on": bool}`, `kick {"person": "p2"}`.
+- `guest_control` is Spotify's "Let others change what's playing", on by default. Off: guests can only `add` (without `next`), and `remove` songs they added. Anything else is 403.
+- Adding only songs you hide from agents: 400 with a sentence. In a longer list they are skipped.
+- `item` is the queue item's `id`, never a position, so two people pressing Next at once skip one song: send `next {"item": <the one playing>}`; an item that is no longer playing is ignored.
+- Send `ended {"item"}` when your audio element ends. The first one moves everybody on. Without it the server moves on 1.5 s after the song's length.
+- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host.
+
+**Staying in sync.** `position_ms` is right at `server_now_ms`. Keep the smallest `local clock - server_now_ms` you have seen; target = `position_ms + (now - offset - server_now_ms)` while not paused. Compare each second:
+- off by more than 2.5 s (the existing Listen Along limit), or just loaded, or resumed: seek to the target;
+- off by 0.25 to 2.5 s: play at 1.04× or 0.96× until within 0.08 s, then 1×. A client that cannot change speed seeks above 1 s;
+- less: leave it.
+
+**When things drop.**
+- A client that stops polling for 40 s shows `connected: false`; after 5 min it is taken out. Poll again within that time and nothing is lost.
+- Host not polling for 40 s: `host_away: true`, music goes on. After 5 min: `state: "ended", reason: "host_lost"`.
+- Ended jams answer `state: "ended"` with `reason` `host_left` | `host_lost` | `removed` for 10 min, then 404. Someone removed gets that and nothing else: empty `queue` and `people`, `invite: null`. On ended: stop following, keep the song playing locally, say why once.
+- No answer from the server, or a 502 (a jam from the Backrooms, just after your server started): keep playing the queue you have, retry with 1, 2, 4… 15 s, then follow the State again.
+- Server restart: jams are stored; they carry on where they were.

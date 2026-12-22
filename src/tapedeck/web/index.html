@@ -19,8 +19,11 @@
   <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2" crossorigin>
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="social.css">
   <script src="handoff.js" defer></script>
   <script src="people.js" defer></script>
+  <script src="jam.js" defer></script>
+  <script src="social.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -151,6 +154,7 @@
   </section>
   <aside id="queue" class="queue" aria-label="Queue" hidden>
     <div class="queue-head"><h2>Queue</h2><span id="queue-count" class="muted"></span><button id="queue-close" class="icon" title="Close queue" aria-label="Close queue"><i class="ph ph-x"></i></button></div>
+    <div id="queue-jam" class="queue-jam"></div>
     <ol id="queue-list" class="queue-list"></ol>
   </aside>
   <div id="menu" class="menu" hidden></div>
@@ -159,6 +163,7 @@
     <i class="ph ph-music-notes"></i><span id="follow-label"></span>
     <button id="follow-leave" type="button" class="btn">Leave</button>
   </aside>
+  <aside id="jam-bar" aria-live="polite" hidden></aside>
   <div id="play-prompt" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <audio id="audio" preload="auto"></audio>

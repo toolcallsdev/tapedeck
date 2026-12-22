@@ -27,8 +27,14 @@ def const(name: str) -> str:
     return m.group(0)
 
 
+# The rest of the page these functions speak to: nobody is in a jam and no sheet is open.
+PAGE = """
+Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, stopSocial() {}, closeSheet: () => false });
+"""
+
+
 def run(js: str):
-    out = subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=20, check=False)
+    out = subprocess.run([NODE, "-e", PAGE + js], capture_output=True, text=True, timeout=20, check=False)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 

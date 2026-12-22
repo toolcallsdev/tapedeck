@@ -1,0 +1,130 @@
+"""What people on this server are listening to, for the ones who allow it.
+
+A device says what it plays when something changes (start, pause, seek, stop), never on a timer: the position counts
+on by itself until the song ends. When nothing plays, a person's last song stands in, from their own history.
+"""
+import logging
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
+
+from .. import backrooms
+from ..models import Track
+from ..service import Deck
+from . import db, people
+
+logger = logging.getLogger("tapedeck")
+
+UNKNOWN_LENGTH_MS = 600_000  # a song whose length no one told us is taken down after this
+LOOK_BACK = 5  # how many of a person's last songs may be checked for one that can be shown
+RETRY = 60.0  # a song that could not be checked is private, and asked about again after this many seconds
+
+
+class Listening:
+    def __init__(self, now: Callable[[], float]):
+        self._now = now
+        self._lock = threading.Lock()
+        self._playing: dict[str, dict] = {}  # account -> {track, position_ms, duration_ms, at}
+        self._verdicts: OrderedDict[tuple, tuple[bool, float]] = OrderedDict()  # (account, song, rules) -> private?, when
+
+    def settings(self, account: str) -> dict:
+        return {"share_listening": db.sharing_since(db.open_store(account)) is not None}
+
+    def set_settings(self, account: str, data: dict) -> dict:
+        on = data.get("share_listening")
+        if not isinstance(on, bool):
+            raise ValueError("share_listening must be true or false")  # noqa: TRY004  (400 to the client)
+        store = db.open_store(account)
+        if on != (db.sharing_since(store) is not None):
+            db.set_sharing(store, self._now() if on else None)
+        return self.settings(account)
+
+    def restart(self, account: str) -> None:
+        db.restart_sharing(db.open_store(account), self._now())
+
+    def report(self, account: str, now) -> dict:
+        playing = None
+        if now is not None:
+            song = backrooms._song(now)  # the same checks as the Backrooms report, so both take one body
+            if not song["paused"]:
+                playing = {"track": _track(now, song), "position_ms": song["positionMs"],
+                           "duration_ms": song["durationMs"], "at": self._now()}
+        with self._lock:
+            before = self._playing.get(account)
+            if playing:
+                self._playing[account] = playing
+            elif before and (now is None or now["video_id"] == before["track"]["video_id"]):  # not another device's song
+                del self._playing[account]
+        return {"shared": playing is not None and self._shares(account)}
+
+    def friends(self, account: str) -> list[dict]:
+        rows = [row for other in people.others(account) if (row := self._row(other))]
+        return sorted(rows, key=lambda r: (not r["playing"], -r["at"]))
+
+    def _since(self, account: str) -> float | None:
+        """When this account began sharing here; None while it doesn't. Pausing the Backrooms link pauses this too."""
+        store = db.open_store(account)
+        link = store.backrooms()
+        return None if link and link["paused"] else db.sharing_since(store)
+
+    def _shares(self, account: str) -> bool:
+        return self._since(account) is not None
+
+    def _row(self, account: str) -> dict | None:
+        since = self._since(account)
+        if since is None:
+            return None
+        recent = [s for s in db.open_store(account).recent_songs(LOOK_BACK) if s["ts"] >= since]
+        what = self._current(account, since, recent) or self._last(account, recent)
+        return what and {"id": f"server:{account}", "source": "server", **people.person(account), **what}
+
+    def _current(self, account: str, since: float, recent: list[dict]) -> dict | None:
+        with self._lock:
+            p = self._playing.get(account)
+        if not p or p["at"] < since:
+            return None
+        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
+        if position >= (p["duration_ms"] or UNKNOWN_LENGTH_MS) or self._private(account, p["track"]["video_id"]):
+            return None
+        # The history knows the song better (every artist, album id) than the one line a device reports.
+        track = next((_song(s) for s in recent if s["video_id"] == p["track"]["video_id"]), p["track"])
+        return {"playing": True, "track": track, "position_ms": position, "duration_ms": p["duration_ms"],
+                "at": self._now() - position / 1000}
+
+    def _last(self, account: str, recent: list[dict]) -> dict | None:
+        song = next((s for s in recent if not self._private(account, s["video_id"])), None)
+        return song and {"playing": False, "track": _song(song), "at": song["ts"]}
+
+    def _private(self, account: str, video_id: str) -> bool:
+        """Asked on every read, so a rule added while a song plays takes it down. The catalog lookup behind it is
+        kept for as long as the rules stay the same."""
+        rules = db.open_store(account).rules()
+        if not rules:
+            return False
+        key = (account, video_id, repr(sorted((r["kind"], r["key"], r["ref"] or "") for r in rules)))
+        with self._lock:
+            known = self._verdicts.get(key)
+        if known and (not known[0] or self._now() - known[1] < RETRY):
+            return known[0]
+        try:
+            private = Deck("owner", account=account).private_check(video_id)
+        except Exception:  # a doubt is private: never show what we couldn't check
+            logger.warning("privacy check failed", exc_info=True)
+            private = True
+        with self._lock:
+            self._verdicts[key] = (private, self._now())
+            while len(self._verdicts) > 500:
+                self._verdicts.popitem(last=False)
+        return private
+
+
+def _song(event: dict) -> dict:
+    return {k: v for k, v in event.items() if k != "ts"}
+
+
+def _track(now: dict, song: dict) -> dict:
+    cover = now.get("cover")
+    duration = song["durationMs"]
+    return Track(title=song["title"], artists=[song["subtitle"]] if song["subtitle"] else [], album=song["detail"],
+                 video_id=song["itemId"], duration=duration // 1000 if duration else None,
+                 cover=cover if isinstance(cover, str) and cover.startswith("https://") else None).to_dict()

@@ -1034,13 +1034,24 @@ class Deck:
             raise ValueError("bad playlist id")
         return pid
 
+    def _list(self, pid, *, edit: bool = False) -> tuple[Store, str]:
+        """Where playlist `pid` lives and this account's role in it: a list shared with them is in its owner's store."""
+        from .social import sharing  # it builds on this module
+        return sharing.access(self.store, self._playlist_id(pid), edit=edit)
+
     def playlist_items(self, pid: str) -> list[dict]:
-        items = self.store.playlist_items(self._playlist_id(pid))
+        from .social import sharing
+        store, _ = self._list(pid)
+        items = store.playlist_items(pid)
+        if store.account != self.account:
+            items = sharing.visible(store, items)
+        who = sharing.added_by(store, pid)
         marked = self._catalog([i["track"] for i in items])  # owned/liked marks, like any song list
-        return [{**i, "track": t} for i, t in zip(items, marked, strict=True)]
+        return [{**i, "track": t, "added_by": who.get(i["id"])} for i, t in zip(items, marked, strict=True)]
 
     def add_playlist_item(self, pid: str, track, slot) -> dict:
-        pid = self._playlist_id(pid)
+        from .social import sharing
+        store, _ = self._list(pid, edit=True)
         if not isinstance(track, dict) or not isinstance(track.get("title"), str):
             raise BadRequest("track needs a title and video_id")
         check_video_id(track.get("video_id"))
@@ -1048,16 +1059,28 @@ class Deck:
             raise ValueError("slot must be a number >= 0")
         clean = Track.from_dict(track).to_dict()
         clean["kind"] = "song"
-        return {"id": self.store.add_playlist_item(pid, clean, slot)}
+        if not (isinstance(clean.get("cover"), str) and clean["cover"].startswith("https://")):
+            clean["cover"] = None  # other people's apps draw it: only a web picture, never a path or another scheme
+        held = store.has_playlist_song(pid, clean["video_id"])
+        item = store.add_playlist_item(pid, clean, slot)
+        if store.account != self.account and not held:
+            sharing.note_added(store, item, self.account)
+        return {"id": item}
 
     def remove_playlist_item(self, pid: str, item_id: int) -> bool:
-        return self.store.remove_playlist_item(self._playlist_id(pid), item_id)
+        store, _ = self._list(pid, edit=True)
+        return self._shows(store, pid, item_id) and store.remove_playlist_item(pid, item_id)
 
     def move_playlist_item(self, pid: str, item_id: int, slot) -> bool:
-        pid = self._playlist_id(pid)
+        store, _ = self._list(pid, edit=True)
         if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
             raise ValueError("slot must be a number >= 0")
-        return self.store.move_playlist_item(pid, item_id, slot)
+        return self._shows(store, pid, item_id) and store.move_playlist_item(pid, item_id, slot)
+
+    def _shows(self, store: Store, pid: str, item_id: int) -> bool:
+        """A song the list's owner hides is, for everyone else, not in it."""
+        from .social import sharing
+        return store.account == self.account or any(i["id"] == item_id for i in sharing.visible(store, store.playlist_items(pid)))
 
     def drop_playlist(self, pid: str) -> int:
         return self.store.drop_playlist(self._playlist_id(pid))
@@ -1073,10 +1096,14 @@ class Deck:
         return {"id": self.store.create_playlist(name), "name": name}
 
     def my_playlist(self, pid: str) -> dict:
-        meta = self.store.playlist_meta(self._playlist_id(pid))
+        from .social import sharing
+        store, role = self._list(pid)
+        meta = store.playlist_meta(pid)
         if not meta:
             raise LookupError("no such playlist")
-        return {**meta, "items": self.playlist_items(pid)}
+        if role != "owner":  # where it was imported from, and what wasn't found (it can be a song they hide), is theirs
+            meta |= {"source_url": None, "missed": []}
+        return {**meta, "role": role, **sharing.page_extras(store, pid), "items": self.playlist_items(pid)}
 
     def rename_playlist(self, pid: str, name) -> bool:
         return self.store.rename_playlist(self._playlist_id(pid), _playlist_name(name))

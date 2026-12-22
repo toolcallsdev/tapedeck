@@ -618,6 +618,10 @@ class Store:
     def _is_off(db: sqlite3.Connection, account: str) -> bool:
         return db.execute("SELECT 1 FROM people WHERE account=? AND disabled IS NOT NULL", (account,)).fetchone() is not None
 
+    def is_off(self, account: str) -> bool:
+        """This account is turned off (Admin): it can't sign in, and others don't see it."""
+        return self._is_off(self.db, account)
+
     def accounts(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT a.name, a.created, l.username FROM accounts a LEFT JOIN logins l ON l.account=a.name ORDER BY a.name")]
@@ -682,14 +686,20 @@ class Store:
             db.execute(f'SELECT 1 FROM "{t}" WHERE account=? LIMIT 1', (name,)).fetchone()
             for t in self._account_tables(db)
         ) or bool(db.execute(f"SELECT 1 FROM settings WHERE {self._SETTING_OF} LIMIT 1", (name,)).fetchone()) or bool(
-            self._has_jobs(db) and db.execute("SELECT 1 FROM jobs WHERE actor=? LIMIT 1", (name,)).fetchone())
+            self._has_jobs(db) and db.execute("SELECT 1 FROM jobs WHERE actor=? LIMIT 1", (name,)).fetchone()) or bool(
+            self._has_table(db, "social_jams")  # a jam knows its people by name until it is over
+            and db.execute("SELECT 1 FROM social_jams WHERE instr(data, ?) LIMIT 1", (f'"server:{name}"',)).fetchone())
 
     _SETTING_OF = "instr(key, ':') > 0 AND substr(key, instr(key, ':') + 1)=?"  # "profile:sara" is sara's
 
     @staticmethod
-    def _has_jobs(db: sqlite3.Connection) -> bool:
+    def _has_table(db: sqlite3.Connection, name: str) -> bool:
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    @classmethod
+    def _has_jobs(cls, db: sqlite3.Connection) -> bool:
         """library.Log makes the jobs table in this same database, the first time it is used."""
-        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone() is not None
+        return cls._has_table(db, "jobs")
 
     def update_person(self, account: str, username: str | None = None, display_name: str | None = None,
                       role: str | None = None, disabled: bool | None = None) -> None:
@@ -989,6 +999,10 @@ class Store:
         rows = self.db.execute("SELECT id, slot, track, added FROM playlist_items WHERE account=? AND playlist_id=?"
                                " ORDER BY slot, id", (self.account, playlist_id))
         return [{"id": r["id"], "slot": r["slot"], "added": r["added"], "track": json.loads(r["track"])} for r in rows]
+
+    def has_playlist_song(self, playlist_id: str, video_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND video_id=?",
+                               (self.account, playlist_id, video_id)).fetchone() is not None
 
     def add_playlist_item(self, playlist_id: str, track: dict, slot: float) -> int:
         slot_f = _check_slot(slot)

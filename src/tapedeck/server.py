@@ -47,6 +47,7 @@ from .covers import cover_url as _cover_url
 from .live import Live
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
+from .social import Social
 from .store import OWNER, AccountDisabled, Store, UsernameTaken, close_all_thread_conns
 
 logger = logging.getLogger("tapedeck")
@@ -597,18 +598,34 @@ async def r_backrooms(request):
     if request.method == "GET":
         return ok(await _thread(lambda: backrooms.status(account)))
     if request.method == "DELETE":
-        return ok(await _thread(lambda: backrooms.forget(account)))
+        def forget():
+            if backrooms.status(account)["paused"]:  # without a link there is no pause
+                request.app.state.social.listening.restart(account)
+            return backrooms.forget(account)
+        return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
     data = await body(request)
-    return ok(await _thread(lambda: backrooms.adopt(account, data)))
+
+    def adopt():
+        paused = backrooms.status(account)["paused"]
+        out = backrooms.adopt(account, data)
+        if paused and not out["paused"]:
+            request.app.state.social.listening.restart(account)
+        return out
+    return ok(await _thread(adopt))
 
 
 async def r_backrooms_now(request):
     account = _owner_scope(request)
     data = await body(request)
-    return ok(await _thread(lambda: backrooms.report(account, data.get("now"))))
+
+    def report():
+        # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
+        request.app.state.social.listening.report(account, data.get("now"))
+        return backrooms.report(account, data.get("now"))
+    return ok(await _thread(report))
 
 
 def r_private_check(request):
@@ -1457,7 +1474,8 @@ class _LazyMCP:
 
 
 def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
-               runtime: service.Runtime | None = None) -> Auth:
+               runtime: service.Runtime | None = None, social: Social | None = None) -> Auth:
+    from .social.routes import ROUTES as social_routes  # it uses this module's helpers
     toks = toks or tokens()
     rt = runtime if runtime is not None else service.default_runtime()
     lazy_mcp = _LazyMCP(runtime=rt)
@@ -1487,7 +1505,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        upkeep = [backrooms.start_keepalive(stop)]  # a phone's page can sleep while its song plays on
+        upkeep = [backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
+                  app.state.social.start(stop)]
         mcp_shutdown = anyio.Event()
         try:
             async with anyio.create_task_group() as tg:
@@ -1576,6 +1595,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/jobs/{id:int}/undo", r_undo, methods=["POST"]),
         Route("/api/stream/{id}", r_stream, methods=get),
         Route("/api/cover", r_cover, methods=get),
+        *social_routes,
         Route("/mcp", lazy_mcp),
     ]
     app = Starlette(routes=routes, lifespan=lifespan,
@@ -1586,6 +1606,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         requests.RequestException: _upstream})
     app.state.runtime = rt
     app.state.live = Live()
+    app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
     return Auth(_SelectiveGZip(app), toks)
 

@@ -1,0 +1,166 @@
+{
+  "friends": {
+    "serverNowMs": 1797908272962,
+    "friends": [
+      {
+        "username": "host1_vqyprwzj",
+        "activity": {
+          "appSlug": "tapedeck",
+          "showOnProfile": true,
+          "showAsStatus": true,
+          "allowListenAlong": false,
+          "kind": "listening",
+          "title": "Night Train",
+          "subtitle": "Oscar Peterson",
+          "detail": null,
+          "itemId": "Abcdef_2345",
+          "sessionId": "c1934267-7dde-44f7-91ef-8140dd26c4ac",
+          "positionMs": 24035,
+          "durationMs": 212000,
+          "paused": false,
+          "startedAt": "2026-12-22T02:57:52.926Z",
+          "updatedAt": "2026-12-22T02:57:52.926Z",
+          "expiresAt": "2026-12-22T03:00:52.926Z",
+          "serverNowMs": 1797908272961,
+          "listenerCount": 0
+        },
+        "last": null
+      }
+    ]
+  },
+  "friendsLast": {
+    "serverNowMs": 1797908273022,
+    "friends": [
+      {
+        "username": "host1_vqyprwzj",
+        "activity": null,
+        "last": {
+          "itemId": "Abcdef_2345",
+          "title": "Night Train",
+          "subtitle": "Oscar Peterson",
+          "atMs": 1797908272926.245
+        }
+      }
+    ]
+  },
+  "ticket": {
+    "token": "ticket",
+    "origin": "https://thebackrooms.app",
+    "expiresAt": "2026-12-22T03:12:53.000Z"
+  },
+  "putShare": {
+    "code": "2D9x5t-pGr_MvAli1KJZGg",
+    "friends": [
+      "pal2_vqyprwzj"
+    ],
+    "url": "https://thebackrooms.app/listen/playlist/2D9x5t-pGr_MvAli1KJZGg"
+  },
+  "share": {
+    "title": "Road trip",
+    "from": "host1_vqyprwzj",
+    "songs": [
+      {
+        "album": null,
+        "title": "Night Train",
+        "itemId": "Abcdef_2345",
+        "artists": [
+          "Oscar Peterson"
+        ],
+        "durationMs": 212000
+      },
+      {
+        "album": null,
+        "title": "Round Midnight",
+        "itemId": "0123456789_",
+        "artists": [
+          "Oscar Peterson"
+        ],
+        "durationMs": 212000
+      }
+    ]
+  },
+  "shares": {
+    "shares": [
+      {
+        "code": "2D9x5t-pGr_MvAli1KJZGg",
+        "title": "Road trip",
+        "from": "host1_vqyprwzj",
+        "count": 2,
+        "cover": "Abcdef_2345"
+      }
+    ]
+  },
+  "openJam": {
+    "code": "8L58DPAHFV65",
+    "url": "https://thebackrooms.app/listen/jam/8L58DPAHFV65"
+  },
+  "readJam": {
+    "state": {
+      "rev": 1,
+      "name": "Host's Jam",
+      "guestControl": true,
+      "index": 0,
+      "paused": false,
+      "positionMs": 1000,
+      "ended": null,
+      "people": [
+        {
+          "id": "p1",
+          "name": "Host",
+          "from": null,
+          "connected": true,
+          "out": null
+        }
+      ],
+      "queue": [
+        {
+          "id": 1,
+          "by": null,
+          "song": {
+            "itemId": "Abcdef_2345",
+            "title": "Night Train",
+            "artists": [
+              "Oscar Peterson"
+            ],
+            "album": null,
+            "durationMs": 212000
+          }
+        }
+      ]
+    },
+    "ageMs": 52,
+    "hostAgeMs": 52
+  },
+  "syncJam": {
+    "actions": [
+      {
+        "seq": 1,
+        "username": "pal2_vqyprwzj",
+        "action": {
+          "type": "join"
+        }
+      },
+      {
+        "seq": 2,
+        "username": "pal2_vqyprwzj",
+        "action": {
+          "type": "add",
+          "songs": [
+            {
+              "itemId": "0123456789_",
+              "title": "Round Midnight",
+              "artists": [
+                "Oscar Peterson"
+              ],
+              "album": null,
+              "durationMs": 212000
+            }
+          ]
+        }
+      }
+    ],
+    "people": [
+      "pal2_vqyprwzj"
+    ]
+  }
+}

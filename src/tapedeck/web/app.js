@@ -147,6 +147,7 @@ function toast(msg, isError = false, action = null, ms = 3200) {
 // ---------- auth ----------
 function signOut() {
   handoff.detach();
+  stopSocial();
   const tok = TOKEN;
   if (tok) {
     // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.
@@ -245,8 +246,11 @@ function reportNow() {
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {
     video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
+    cover: t.cover || null,
     position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
   } : null;
+  if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
+  reportNow.said = !!now;
   api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
 }
 
@@ -287,6 +291,24 @@ window.addEventListener("pagehide", () => { if (!audio.paused) clearNow(); });
 window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reportNow(); });
 
+// A jam: the server decides what plays; this page follows (jam.js) and passes the buttons on.
+const jam = createJam({
+  audio, api,
+  load(tracks, i) {
+    P.queue = tracks;
+    P.from = jam.state.name;
+    P.auto = new Set();
+    load(i, false);
+    const upNext = tracks.slice(i + 1, i + 3).map((t) => t.video_id);
+    if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
+  },
+  queue(tracks, i) { P.queue = tracks; P.i = i; renderQueue(); },
+  changed: () => jamChanged(),
+  blocked: () => jamChanged(),
+  over: (reason) => jamOver(reason),
+  has: (t) => !!current() && !!audio.src && !audio.ended && current().video_id === t.video_id,
+});
+
 function leaveCurrent() {
   handoff.detach();
   recordSkip();
@@ -301,6 +323,7 @@ function recordSkip() {
 
 // from: what the list is called ("Quick picks", an album title); the phone's Now Playing shows it.
 function playList(tracks, i = 0, from = "") {
+  if (jam.on) return jamPlay(tracks, i);
   handoff.detach();
   setList(tracks, i, from, true);
 }
@@ -318,7 +341,7 @@ function setList(tracks, i, from, autoplay) {
 }
 // Autoplay: with two songs or fewer left, ask tapedeck what follows the last one (Up Next re-ranked by your taste).
 function topUp(thenPlay = false) {
-  if (handoff.following) return;
+  if (handoff.following || jam.on) return;
   if (REPEAT === "all") return;  // the queue loops on itself: nothing is added, and next() wraps to the first song
   const last = P.queue[P.queue.length - 1];
   // A request already in flight plays its first new track when it lands, so Next at the end never goes nowhere.
@@ -364,6 +387,7 @@ function topUp(thenPlay = false) {
 }
 function enqueue(t, next = false) {
   if (!t.video_id) return;
+  if (jam.on) return jamAdd([t], next);
   if (P.i < 0) return playList([t]);
   if (next) {
     if (current().video_id === t.video_id) return toast(`Already playing: ${t.title}`);
@@ -382,12 +406,18 @@ function enqueue(t, next = false) {
 // Queue editing. `to` is the final index after the move; P.i follows the track that is playing.
 function moveInQueue(from, to) {
   if (from === to || from < 0 || to < 0 || from >= P.queue.length || to >= P.queue.length) return;
+  if (jam.on) return jamDo(jam.move(from, to));
   const [t] = P.queue.splice(from, 1);
   P.queue.splice(to, 0, t);
   if (P.i === from) P.i = to;
   else if (from < P.i && to >= P.i) P.i--;
   else if (from > P.i && to <= P.i) P.i++;
   renderQueue();
+}
+function playAt(k) {
+  if (jam.on) return jamDo(jam.playAt(k));
+  leaveCurrent();
+  load(k);
 }
 function playNext(from) {
   if (from === P.i || from < 0 || from >= P.queue.length) return;
@@ -397,6 +427,7 @@ function playNext(from) {
 }
 function removeFromQueue(k) {
   if (k < 0 || k >= P.queue.length) return;
+  if (jam.on) return jamDo(jam.remove(k));
   if (k !== P.i) { P.queue.splice(k, 1); if (k < P.i) P.i--; renderQueue(); return; }
   const playing = !audio.paused;
   leaveCurrent();
@@ -491,12 +522,14 @@ function setPlayIcon(playing, loading = false) {
   }
 }
 function next() {
+  if (jam.on) return jamDo(jam.next());
   leaveCurrent();
   if (P.i + 1 < P.queue.length) load(P.i + 1);
   else if (REPEAT === "all" && P.queue.length) load(0);  // after the last song, the first
   else topUp(true);
 }
 function prev() {
+  if (jam.on) return jamDo(jam.previous());
   handoff.detach();
   P.playWhenFetched = false;
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
@@ -518,6 +551,7 @@ function renderRepeat() {
   }
 }
 function cycleRepeat() {
+  if (jam.on) return toast("Repeat waits until the jam is over");
   REPEAT = REPEAT_MODES[(REPEAT_MODES.indexOf(REPEAT) + 1) % REPEAT_MODES.length];
   try { localStorage.setItem(REPEAT_KEY, REPEAT); } catch (e) { /* private mode */ }
   renderRepeat();
@@ -557,7 +591,7 @@ audio.addEventListener("playing", () => {
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
   reportNow();
 });
-audio.addEventListener("pause", () => { setPlayIcon(false, false); syncPosition(); reportNow(); });
+audio.addEventListener("pause", () => { jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
 function updateProgressDisplay() {
   const d = Number.isFinite(audio.duration) ? audio.duration : 0, c = audio.currentTime || 0;
   const isPhone = PHONE();
@@ -577,6 +611,7 @@ function updateProgressDisplay() {
   return { c, d };
 }
 audio.addEventListener("loadedmetadata", updateProgressDisplay);
+audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
@@ -585,7 +620,8 @@ audio.addEventListener("timeupdate", () => {
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
-  if (SLEEP.endOfSong) { handoff.detach(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  if (SLEEP.endOfSong) { handoff.detach(); jam.hold(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
+  if (jam.on) return jamDo(jam.ended());
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
   if (REPEAT === "one") {  // the same song again, counted as a new listen
@@ -618,11 +654,15 @@ audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false
 let seeking = false;
 for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("input", () => { handoff.detach(); seeking = true; });
-  $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
+  $(id).addEventListener("change", (e) => {
+    const to = (e.target.value / 1000) * audio.duration;
+    seeking = false;
+    if (jam.on) { if (to >= 0) jamDo(jam.seek(to)); } else if (audio.duration) audio.currentTime = to;
+  });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
+const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play(); };
 $("#toggle").addEventListener("click", togglePlay);
 $("#fs-toggle").addEventListener("click", togglePlay);
 $("#next").addEventListener("click", next);
@@ -667,9 +707,9 @@ if ("mediaSession" in navigator) {
   set("previoustrack", prev);
   set("play", () => { if (audio.paused) togglePlay(); });
   set("pause", () => { if (!audio.paused) togglePlay(); });
-  set("seekto", (d) => { handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
+  set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
@@ -743,8 +783,9 @@ function queueRow(t, k) {
   if (t.cover) thumb.addEventListener("error", () => thumb.replaceWith(h("div", { class: "q-thumb" })));
   return h("li", { class: `q-row${k === P.i ? " now" : ""}`, "data-k": k },
     grip, thumb,
-    h("button", { class: "q-text", title: "Play this track", onclick: () => { if (k !== P.i) { leaveCurrent(); load(k); } else togglePlay(); } },
+    h("button", { class: "q-text", title: "Play this track", onclick: () => { if (k !== P.i) playAt(k); else togglePlay(); } },
       h("div", { class: "ttl", text: t.title }), h("div", { class: "sub", text: artistsOf(t) })),
+    addedBy(k),
     k === P.i ? h("span", { class: "pill done", text: "Now" })
       : h("button", { class: "icon", title: "Play next", "aria-label": `Play ${t.title} next`, disabled: k === P.i + 1, onclick: () => playNext(k) }, icon("skip-forward")),
     h("button", { class: "icon", title: "Remove from queue", "aria-label": `Remove ${t.title}`, onclick: () => removeFromQueue(k) }, icon("x")));
@@ -814,6 +855,7 @@ $("#fs-close").addEventListener("click", closeFs);
 // Escape closes the top layer only: an open menu, then the queue (also when it is open over the full-screen
 // player), then the full-screen player. Focus goes back to the button that opened the queue.
 function onEscape() {
+  if (closeSheet()) return;
   if (!$("#menu").hidden) return closeMenu();
   if (PHONE() && pEscape()) return;
   if (!queuePanel.hidden) {
@@ -878,7 +920,7 @@ function openMenu(anchor, t, extra = []) {
   const artist = t.kind === "artist" ? t.title : (t.artists || [])[0];
   if (artist) m.append(item("eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })));
   if (t.kind === "playlist" && t.playlist_id) m.append(item("export", "Share playlist", () => share(t)));
-  if (t === current()) m.append(h("hr"), item("timer", sleepLabel(), () => openSleepMenu(anchor)));
+  if (t === current()) m.append(h("hr"), item("users-three", jam.on ? "Open the jam" : "Start a jam", jam.on ? openJamSheet : startJam), item("timer", sleepLabel(), () => openSleepMenu(anchor)));
   if (extra.length) m.append(h("hr"), ...extra.map(([ic, label, fn]) => item(ic, label, fn)));
   placeMenu(anchor);
 }
@@ -1026,7 +1068,7 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
 async function loadPlaylists() {
   const asked = TOKEN;
   try {
-    const list = await api("/api/my/playlists");
+    const [list] = await Promise.all([api("/api/my/playlists"), loadWithMe()]);
     if (TOKEN !== asked) return;
     MINE.list = list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
     MINE.off = false;
@@ -1044,7 +1086,7 @@ function renderSidePlaylists() {
   box.replaceChildren(
     h("div", { class: "side-h", text: "Playlists" }),
     ...shownPlaylists().map((p) => h("a", { href: `#/my/${p.id}`, "data-pl": p.id, title: p.name, class: p.id === openPlaylistId() ? "active" : null }, icon("music-notes"), h("span", { text: p.name }))),
-    h("button", { type: "button", class: "side-new", onclick: () => newPlaylist() }, icon("plus"), "New playlist"));
+    h("button", { type: "button", class: "side-new", onclick: () => newPlaylist() }, icon("plus"), "New playlist"), ...withMeLinks());
 }
 function markSidePlaylist() {
   document.querySelectorAll("[data-pl]").forEach((a) => a.classList.toggle("active", a.dataset.pl === openPlaylistId()));
@@ -1071,7 +1113,7 @@ async function newPlaylist(t = null) {
 function openAddMenu(anchor, t) {
   const item = (ic, label, fn, pid) => h("button", { "data-pid": pid || "", onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), h("span", { text: label }));
   const here = openPlaylistId();
-  const lists = shownPlaylists().filter((p) => p.id !== here).slice(0, 8);
+  const lists = [...shownPlaylists(), ...SOCIAL.withMe.filter((p) => p.id && p.role === "editor")].filter((p) => p.id !== here).slice(0, 8);
   const m = $("#menu");
   m.dataset.addFor = t.video_id || "";
   // Tick the playlists that already hold the song once the server says which (?has=); picking one then says so.
@@ -1186,7 +1228,8 @@ function shelf(s) {
 }
 // alone: search results aren't a playlist, so a song plays by itself and Autoplay picks what matches it.
 // extra(t, i): more menu items for a row, as [icon, label, fn].
-function trackTable(tracks, { numbers = false, alone = false, extra = null } = {}) {
+// by(i): who added a row, for a playlist people edit together.
+function trackTable(tracks, { numbers = false, alone = false, extra = null, by = null } = {}) {
   const playAt = (i) => alone ? playList([tracks[i]]) : playList(tracks, i);
   if (!tracks.length) return empty("music-notes", "No songs here.");
   return h("table", { class: "tracks" }, h("tbody", {}, tracks.map((t, i) => {
@@ -1200,7 +1243,7 @@ function trackTable(tracks, { numbers = false, alone = false, extra = null } = {
       h("td", {}, h("div", { class: "ttl", text: t.title }), h("div", { class: "sub", text: artistsOf(t) })),
       h("td", { class: "sub hide-sm", text: t.album || "" }),
       h("td", { class: "dur mono", text: fmt(t.duration) }),
-      h("td", {}, dl, t.video_id ? addButton(t) : null, menuBtn));
+      h("td", {}, by ? face(by(i), "small", `Added by ${by(i).name}`) : null, dl, t.video_id ? addButton(t) : null, menuBtn));
   })));
 }
 function empty(ic, msg, ...extra) { return h("div", { class: "empty" }, icon(ic), h("div", { text: msg }), ...extra); }
@@ -1242,6 +1285,7 @@ async function vDiscover(refresh = false) {
   const draw = (feed) => {
     const intro = feed.cold_start ? h("p", { class: "muted", text: COLD_START }) : null;
     view.replaceChildren(...[page("Discover", btn), intro, ...feed.shelves.map(shelf)].filter(Boolean));
+    placeFriends();
     markPlaying();
   };
   const cached = !refresh ? swrRead("feed", true) : null;
@@ -1390,19 +1434,32 @@ async function vMyPlaylist(id, quiet = false) {
       try { await api(`/api/playlists/${encodeURIComponent(id)}/items/${item.id}`, { method: "DELETE" }); toast(`Removed from ${d.name}`); redraw(); } catch (err) { toast(err.message, true); }
     };
     const first = tracks.find((t) => t.cover);
+    const mine = !d.role || d.role === "owner", canEdit = d.role !== "viewer";
+    const again = () => { if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500); };
+    if (PHONE()) {
+      pPlaylist({ title: d.name, by: mine ? null : d.by, tracks, note: d.state === "importing" ? "Still bringing in songs…" : "Playlist",
+        buttons: [mine ? ["export", d.shared ? "Shared" : "Share", () => openShare(id, d.name)] : ["copy", "Save a copy", () => copyJoined(d)]],
+        more: [...(tracks.length > 1 ? [["play", "Shuffle", () => playList(shuffled(), 0, d.name)]] : []),
+          ...(mine ? [["playlist", "Rename", rename], ["trash", "Delete playlist", () => deletePlaylist({ id, name: d.name })]] : [["x", "Remove from your library", () => leavePlaylist(d)]])],
+        extra: canEdit ? (i) => [["trash", "Remove from playlist", dropItem(d.items[i])]] : null, added: d.shared ? (i) => d.items[i].added_by || d.by : null,
+        hint: canEdit ? "Press + on any song to add it here." : "" });
+      again();
+      return;
+    }
     view.replaceChildren(
       h("div", { class: "hero playlist" }, first ? h("img", { src: cover(first, 400), alt: "" }) : h("div"),
-        h("div", {}, h("div", { class: "muted", text: "Playlist" }), h("h1", { text: d.name }), h("div", { class: "muted", text: `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}` }),
+        h("div", {}, h("div", { class: "muted", text: "Playlist" }), h("h1", { text: d.name }), mine ? null : byLine(d.by), h("div", { class: "muted", text: `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}` }),
           h("div", { class: "actions" },
             tracks.length ? h("button", { class: "btn primary", onclick: () => playList(tracks, 0, d.name) }, icon("play"), "Play") : null,
             tracks.length > 1 ? h("button", { class: "btn", onclick: () => playList(shuffled(), 0, d.name) }, "Shuffle") : null,
-            h("button", { class: "btn", onclick: rename }, "Rename"),
-            deleteControl({ id, name: d.name })))),
+            ...sharedActions({ ...d, role: d.role || "owner" }),
+            mine ? h("button", { class: "btn", onclick: rename }, "Rename") : null,
+            mine ? deleteControl({ id, name: d.name }) : null))),
       ...(d.state === "importing" ? [h("p", { class: "muted", text: "Still bringing in songs…" })] : []),
-      tracks.length ? trackTable(tracks, { extra: (t, i) => [["trash", "Remove from playlist", dropItem(d.items[i])]] })
+      tracks.length ? trackTable(tracks, { extra: (t, i) => canEdit ? [["trash", "Remove from playlist", dropItem(d.items[i])]] : [], by: d.shared ? (i) => d.items[i].added_by || d.by : null })
         : empty("music-notes", "No songs yet. Press + on any song, or right-click it, to add it here."));
     markPlaying();
-    if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500);
+    again();
   } catch (err) { if (live()) view.replaceChildren(failed(err, () => vMyPlaylist(id))); }
 }
 
@@ -1520,6 +1577,7 @@ function dataPrivacySections(phone, pset, st, onRefresh) {
       onRefresh();
     } catch (err) { toast(err.message, true); }
   });
+  sections.push(...sharingPanel(phone));
   const resetLabel = isAdmin ? "Reset taste & YouTube ID" : "Reset taste";
   const resetTasteBtn = twoClickButton(resetLabel, "Click again to reset", phone ? "p-btn" : "btn", "arrow-counter-clockwise", async () => {
     try {
@@ -1680,7 +1738,7 @@ async function vPrivacy() {
   if (!live()) return;
   const dataSections = dataPrivacySections(false, pset, st, vPrivacy);
   if (rules instanceof Error) {
-    view.replaceChildren(page("Privacy"), ...dataSections, rules.status === 403 ? null : failed(rules, vPrivacy));
+    view.replaceChildren(page("Privacy"), ...dataSections, rules.status === 403 ? "" : failed(rules, vPrivacy));
     return;
   }
   const list = rules.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, ["Kind", "Hidden", "Since", ""].map((c) => h("th", { text: c })))),
@@ -2125,6 +2183,7 @@ async function pDiscover(refresh = false) {
     }
     if (parts.length === 1) parts.push(pEmpty("sparkle", "Nothing here yet", "Discover fills in once YouTube Music answers. Pull down to try again."));
     view.replaceChildren(...parts);
+    placeFriends();
     markPlaying();
   };
   const cached = !refresh ? swrRead("feed", true) : null;
@@ -2388,17 +2447,18 @@ function pRenderQueue() {
   const box = $("#ps-queue");
   if (psheet.hidden || box.hidden) return;
   const t = current();
-  if (!t) { box.replaceChildren(pEmpty("queue", "Nothing queued", "Play a song, or use Play next from a song's menu.")); return; }
+  const jamBox = h("div", { class: "p-jam" }, jamHead());
+  if (!t) { box.replaceChildren(jamBox, pEmpty("queue", "Nothing queued", "Play a song, or use Play next from a song's menu.")); return; }
   const base = P.i + 1, rest = P.queue.slice(base);
   const list = h("ol", { class: "p-qrows" });
   list.append(...rest.map((x, j) => pQueueRow(x, base + j, list, base)));
-  box.replaceChildren(
+  box.replaceChildren(jamBox,
     h("div", { class: "p-qcap", text: "Now playing" }),
-    h("div", { class: "p-q cur" }, pArt(t, 80), h("div", { class: "p-t" }, h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: artistsOf(t) })),
+    h("div", { class: "p-q cur" }, pArt(t, 80, "", true), h("div", { class: "p-t" }, h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: artistsOf(t) })),
       h("span", { class: "p-ib sp" }, ficon("speaker-high"))),
     h("div", { class: "p-qcap" }, P.from ? `Next from ${P.from}` : "Up next", h("span", { text: `${rest.length} song${rest.length === 1 ? "" : "s"}` })),
     list,
-    h("div", { class: "p-qcap", text: REPEAT === "all" ? "Then back to the first song" : "Then Autoplay keeps going with songs like these" }));
+    h("div", { class: "p-qcap", text: REPEAT === "all" && !jam.on ? "Then back to the first song" : "Then Autoplay keeps going with songs like these" }));
 }
 function pQueueRow(t, k, list, base) {
   const grip = h("button", { class: "p-ib grip", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));
@@ -2410,9 +2470,10 @@ function pQueueRow(t, k, list, base) {
     moveInQueue(k, to);
   });
   return h("li", { class: "p-q", "data-k": k },
-    pArt(t, 80),
-    h("button", { class: "p-t", "aria-label": `Play ${t.title}`, onclick: () => { leaveCurrent(); load(k); } },
+    pArt(t, 80, "", true),  // eager: the cover queue only watches the page, and this sheet lies over it
+    h("button", { class: "p-t", "aria-label": `Play ${t.title}`, onclick: () => playAt(k) },
       h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: artistsOf(t) })),
+    addedBy(k),
     h("button", { class: "p-ib", "aria-label": `Remove ${t.title}`, onclick: () => removeFromQueue(k) }, icon("x")),
     grip);
 }
@@ -2641,6 +2702,7 @@ async function pLibrary() {
     li("heart", "Liked songs", "#/library/likes", count(likes)),
     li("clock-counter-clockwise", "History", "#/library/history"),
     li("microphone-stage", "Artists", "#/library/artists", count(taste)),
+    ...(SOCIAL.withMe.length ? [li("users-three", "Shared with you", "#/shared", SOCIAL.withMe.length)] : []),
     pActivityRow(Array.isArray(jobs) ? jobs : []),
     li("arrow-circle-down", "Bring your library", "#/import"))];
   if (Array.isArray(lib) && lib.length) {
@@ -3192,7 +3254,8 @@ async function drawRecap(r) {
 function route() {
   if (!TOKEN) return;
   if (pendingLink) {
-    handoff.open(pendingLink);
+    if (jam.on) toast("Leave the jam first", true);
+    else handoff.open(pendingLink);
     pendingLink = null;
   }
   fresh();  // every page change makes earlier in-flight views stale, desktop pages included
@@ -3211,6 +3274,7 @@ function route() {
     discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, recap: () => vRecap(), import: vImport, anywhere: vAnywhere,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id), my: () => vMyPlaylist(id),
     profile: vProfile, admin: () => vAdmin(id, sub),
+    shared: () => vShared(id), jam: () => vJam(id),
   }[name] || vDiscover)();
 }
 window.addEventListener("hashchange", route);
@@ -3224,6 +3288,7 @@ function start() {
   resetPlaylists();
   route();
   loadPlaylists();
+  startSocial();
   pollBusy(true);
   if (PHONE()) pLoadLikes();
 }

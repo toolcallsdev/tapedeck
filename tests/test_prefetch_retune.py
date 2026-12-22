@@ -54,6 +54,27 @@ def test_prefetch_route_and_search_warm_the_cache(resolved):
         assert {"ccccccccccc", "searchAAAAA", "searchBBBBB"} <= set(resolved)
 
 
+def test_a_feed_built_ahead_between_two_listens_does_not_keep_the_old_one_up(resolved):
+    """The next feed is built in the background and can count a listen the one on screen never saw."""
+    with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)) as c:
+        first = c.get("/api/feed", headers=H(OWNER)).json()["generated"]
+        t = {"video_id": "likedSong01", "title": "Liked", "artists": ["Fav"], "artist_id": "UCfav"}
+        for _ in range(2):
+            c.post("/api/events", headers=H(OWNER), json={"track": t, "event": "play"})
+        for _ in range(200):
+            if service._spares.get("owner"):
+                break
+            time.sleep(0.02)
+        for ahead in service._spares["owner"]:
+            ahead["events"] = 2
+        c.post("/api/events", headers=H(OWNER), json={"track": t, "event": "play"})
+        for _ in range(200):
+            if service._feeds["owner"]["generated"] != first:
+                break
+            time.sleep(0.02)
+        assert service._feeds["owner"]["generated"] != first
+
+
 def test_genius_rebuilds_itself_after_three_new_listens(resolved):
     with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)) as c:
         first = c.get("/api/feed", headers=H(OWNER)).json()["generated"]

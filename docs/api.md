@@ -3,7 +3,7 @@
 Base URL: `http://<your-server>:4540` (the default port; change it with `tapedeck serve --port` or `TAPEDECK_PORT`). Plain JSON over HTTP; no HTTP/2, websockets or WebP anywhere, so an iOS 13 client works too.
 
 ## Auth and scope
-- **Sign in with a username and password** (like Sonarr/Radarr): `POST /api/login {username, password}` → `{token, account, username}`. The token is this device's session; send it like any other token. `POST /api/logout` ends it. 401 = wrong pair, 429 = 8 wrong tries from one address in 10 minutes. Set logins on the server: `tapedeck account add NAME` (asks for a password), `tapedeck account password NAME [--username U]` (NAME can be `owner`; a new password signs that account's devices out). `whoami` also returns `username`.
+- **Sign in with a username and password** (like Sonarr/Radarr): `POST /api/login {username, password}` → `{token, account, username}`. The token is this device's session; send it like any other token. `POST /api/logout` ends it. 401 = wrong pair, 403 = right, but an admin turned the account off, 429 = 8 wrong tries from one address in 10 minutes. Set logins on the server: `tapedeck account add NAME` (asks for a password), `tapedeck account password NAME [--username U]` (NAME can be `owner`; a new password signs that account's devices out). `whoami` also returns `username`.
 - **Pair a phone with a QR code** (no password typed on the phone):
   - `POST /api/pair` (signed in; agent tokens get 403) → `{code, expires_in, expires_at}`. `code` is 12 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; it works once and expires after `expires_in` seconds (300). The server keeps only its SHA-256, and one waiting code per account: a new code, a new password or removing the account voids the old one. Show it as `XXXX-XXXX-XXXX` and as a QR code holding `tapedeck://pair-login?server=<URL-encoded server address>&code=<code>`. The link never holds a token or a password.
   - `POST /api/pair/claim {code}` (no token) → `{token, account, username}`, exactly like `/api/login`: a new session for the account that made the code, with the rights a password sign-in gives. Dashes, spaces and lowercase in `code` are ignored. 400 = no code, 401 = wrong, used or expired code (all three look the same), 429 = 8 wrong tries from one address in 10 minutes (shared with wrong passwords). `username` is null when the account has no username and password (an owner signed in with the env token).
@@ -25,8 +25,36 @@ Errors are `{"error": "..."}` with:
 - 401: no or wrong token;
 - 403: owner-only, or a permission the owner turned off;
 - 404: not found;
-- 409: undo of a job that is still running;
+- 409: undo of a job that is still running, or a username that is taken;
+- 413, 415: a picture that is too large, or in another format;
 - 502: YouTube or Spotify upstream, including "YouTube refused the audio".
+
+## Admin
+`/api/admin/*` is for the owner and the people the owner makes admins; a person or an agent token gets 403. You can act only on accounts below your own rank (`owner` > `admin` > `person`), give only a role below your own, and never disable, delete, re-role or password-reset yourself. Answers carry `Cache-Control: no-store`. Times are Unix seconds, sizes are bytes, `null` means not known.
+
+| Method | Path | Returns |
+|---|---|---|
+| GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week`, `downloads`, `playlists`, and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
+| POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
+| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled}`, all or nothing. Disabling signs them out everywhere and keeps their data |
+| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays |
+| POST | `/api/admin/users/{account}/password` | body `{password}` → `{ok, signed_out}`; ends every session, pairing code and old account token |
+| GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
+| DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
+| GET | `/api/admin/overview` | `{server, storage, counts, navidrome, youtube, jobs, now_playing, activity}` for a dashboard; answers in about 2 s even when Navidrome or the music drive doesn't |
+| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device |
+| GET | `/api/admin/activity?kind=all\|plays\|downloads\|people&limit=&before=` | `{activity:[{at, kind, what, text, user, private, track}], next}`; pass `next` back as `before` for older entries |
+| GET | `/api/admin/jobs?limit=` | `{jobs}`: everyone's downloads and library imports, unfinished first |
+| POST | `/api/admin/library/scan` | asks Navidrome to rescan and measures the music folder again → 202 `{navidrome, measuring}`. Deletes nothing |
+
+A song the owner marked private reads `private: true, track: null` for every other admin.
+
+## Profile pictures
+| Method | Path | Returns |
+|---|---|---|
+| PUT | `/api/profile/avatar` | the raw bytes of a JPEG, PNG or WebP (10 MB at most) → `{avatar}`. The server crops the middle square and draws it again as a 512 px JPEG, so no EXIF or location is kept. 413 too large, 415 another format, 400 unreadable |
+| DELETE | `/api/profile/avatar` | `{avatar: null}` |
+| GET | `/api/avatars/{account}?v=…` | the JPEG, for any signed-in person. Use the `avatar` address as given; it changes with the picture, so it can be cached for good |
 
 ## Track object
 Search results, feed items and album tracks all have this shape:
@@ -45,7 +73,7 @@ Search results, feed items and album tracks all have this shape:
 | Method | Path | Returns |
 |---|---|---|
 | GET | `/api/health` | `{ok, name:"tapedeck", version}`. No token needed; use it to detect the server. |
-| GET | `/api/whoami` | `{scope, account, permissions}` |
+| GET | `/api/whoami` | `{scope, account, username, permissions, role, display_name, avatar}`; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
 | POST | `/api/check-stream` | owner: test that YouTube audio is reachable from the server's network now → `{youtube, detail}` |

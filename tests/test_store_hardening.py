@@ -82,6 +82,61 @@ def test_store_context_manager_and_close_thread_conns(tmp_path):
     assert [a["name"] for a in Store(db_path).accounts()] == ["bob"]
 
 
+def test_shutdown_leaves_every_running_thread_its_connection(deck_env):
+    """A feed being rebuilt, a download, an import: any of them may be reading when the server stops."""
+    import threading
+
+    from tapedeck.store import close_all_thread_conns
+    reading, closed, got = threading.Event(), threading.Event(), {}
+
+    def work():
+        got["db"] = db = Store().db
+        reading.set()
+        closed.wait(5)
+        got["answer"] = db.execute("SELECT 1").fetchone()[0]
+    thread = threading.Thread(target=work)
+    thread.start()
+    mine = Store().db
+    assert reading.wait(5)
+    close_all_thread_conns()
+    closed.set()
+    thread.join(5)
+    assert got.get("answer") == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        mine.execute("SELECT 1")
+    close_all_thread_conns()  # the thread has ended: now its connection goes too
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        got["db"].execute("SELECT 1")
+
+
+def test_shutdown_never_closes_a_connection_the_background_is_reading(deck_env, monkeypatch):
+    """Closing it from outside crashed the whole process inside SQLite (seen in CI, 2026-12-22)."""
+    import threading
+
+    from tapedeck import backrooms
+    from tapedeck.store import close_all_thread_conns
+    reading, closed, stop, got = threading.Event(), threading.Event(), threading.Event(), {}
+
+    def tick():
+        got["db"] = db = Store().db
+        reading.set()
+        closed.wait(5)
+        try:
+            got["answer"] = db.execute("SELECT 1").fetchone()[0]
+        except sqlite3.ProgrammingError as e:
+            got["answer"] = str(e)
+        stop.set()
+    monkeypatch.setattr(backrooms, "tick", tick)
+    thread = backrooms.start_keepalive(stop, every=0.01)
+    assert reading.wait(5)
+    close_all_thread_conns()
+    closed.set()
+    thread.join(5)
+    assert got["answer"] == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):  # and it cleans up after itself
+        got["db"].execute("SELECT 1")
+
+
 # ---- Slice 2: BEGIN IMMEDIATE transactions, multi-process safe migrations, 7 missing indexes ---------------------
 def _index_columns(db: sqlite3.Connection, table: str) -> set[tuple[str, ...]]:
     out = set()

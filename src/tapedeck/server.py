@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -32,7 +33,8 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, backrooms, config, exports, service, spotify, stream
+from . import __version__, avatar, backrooms, config, exports, service, spotify, stream
+from .admin import Admin, device_name
 from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     CARD_PX,
     COVER_DISK_MAX,
@@ -42,9 +44,10 @@ from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     COVERS_KEPT,
 )
 from .covers import cover_url as _cover_url
+from .live import Live
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
-from .store import OWNER, Store, close_all_thread_conns
+from .store import OWNER, AccountDisabled, Store, UsernameTaken, close_all_thread_conns
 
 logger = logging.getLogger("tapedeck")
 
@@ -164,6 +167,7 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     return _env_who(given, toks) or _db_who(given)
 
 
+SEEN_EVERY = 60.0
 OPEN_PATHS = ("/api/health", "/api/login", "/api/setup", "/api/pair/claim")
 LOOPBACK = ("127.0.0.1", "::1")
 
@@ -241,6 +245,21 @@ class Auth:
 
     def __init__(self, app, toks: dict[str, str]):
         self.app, self.toks = app, toks
+        self._seen: OrderedDict[int, float] = OrderedDict()  # token -> when it was last written down as used
+
+    async def _touch(self, account: str, given: str, ua: str) -> None:
+        """Remember that this account and device were here, at most once a minute each."""
+        now, k = time.time(), hash(given)
+        if now - self._seen.get(k, 0.0) < SEEN_EVERY:
+            return
+        self._seen[k] = now
+        self._seen.move_to_end(k)
+        while len(self._seen) > 1000:
+            self._seen.popitem(last=False)
+        try:
+            await _thread(lambda: Store().touch(account, given, device_name(ua), now))
+        except sqlite3.Error:  # a busy database must not fail the request over a "last seen" time
+            logger.warning("could not record a last-seen time", exc_info=True)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -264,6 +283,8 @@ class Auth:
                 state = scope.setdefault("state", {})
                 state["scope"] = "agent" if is_mcp else w[0]
                 state["account"] = OWNER if is_mcp else w[1]
+                if state["scope"] == "owner":
+                    await self._touch(w[1], given, Headers(scope=scope).get("user-agent", ""))
                 if path.startswith("/api/"):
                     _note_remote(scope)  # signed in: a scanner on a public address doesn't count as your phone
         await self.app(scope, receive, send)
@@ -276,7 +297,18 @@ def _rt(request: Request) -> service.Runtime:
     return rt if rt is not None else service.default_runtime()
 
 
+class SignedOut(Exception):
+    """The caller's access ended after the request came in: while its body was still arriving, say."""
+
+
 def deck(request: Request) -> Deck:
+    """The caller's Deck. Built after the body is read, so a request that changes something asks once more whether the
+    person still has access: an admin may have turned the account off, deleted it or reset its password meanwhile."""
+    account = request.state.account
+    if account != OWNER and request.method not in ("GET", "HEAD"):
+        given = _extract_token(request.headers, request.query_params)
+        if Store().account_for_token(given) != account:
+            raise SignedOut
     return Deck(request.state.scope, account=request.state.account, runtime=_rt(request))
 
 
@@ -491,6 +523,29 @@ async def r_profile(request):
     return ok(await _thread(lambda: deck(request).set_profile(data)))
 
 
+async def r_my_avatar(request):
+    """PUT the raw bytes of a picture to make it yours; DELETE takes it away."""
+    _owner_scope(request)
+    if request.method == "DELETE":
+        return ok(await _thread(lambda: deck(request).set_avatar(None)))
+    raw = bytearray()
+    async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
+        raw += chunk
+        if len(raw) > avatar.MAX_BYTES:
+            raise avatar.TooBig(f"That picture is larger than {avatar.MAX_BYTES // 1024 ** 2} MB")
+    return ok(await _thread(lambda: deck(request).set_avatar(bytes(raw))))
+
+
+def r_avatar(request):
+    """A person's picture, for anyone signed in (never an agent)."""
+    jpeg, ver = deck(request).avatar_of(request.path_params["account"])
+    headers = {"ETag": f'"{ver}"', "Cache-Control": "private, max-age=31536000, immutable",
+               "X-Content-Type-Options": "nosniff"}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(jpeg, media_type="image/jpeg", headers=headers)
+
+
 def r_history(request):
     if request.method == "DELETE":
         return ok({"removed": deck(request).clear_history()})
@@ -523,7 +578,10 @@ def r_autoplay(request):
 async def r_event(request):
     data = await body(request)
     _note(request)
-    await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
+    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
+    request.app.state.live.heard(Store.session_key(_extract_token(request.headers, request.query_params)),
+                                 request.state.account, device_name(request.headers.get("user-agent", "")), track,
+                                 data["event"])
     return ok({"ok": True})
 
 
@@ -659,9 +717,91 @@ def r_status(request):
 
 
 def r_whoami(request):
-    return ok({"scope": request.state.scope, "account": request.state.account,
-               "username": Store().login_for(request.state.account) if request.state.scope == "owner" else None,
-               "permissions": deck(request).permissions()})
+    d = deck(request)
+    out = {"scope": request.state.scope, "account": request.state.account, "username": None,
+           "permissions": d.permissions(), "role": "agent", "display_name": None, "avatar": None}
+    if request.state.scope == "owner":
+        out.update(username=d.store.login_for(d.account), role=d.store.role(d.account), display_name=d.store.shown_name(),
+                   avatar=avatar.url(d.account, d.store.avatar_version()))
+    return ok(out)
+
+
+# ---- admin: /api/admin/* -------------------------------------------------------------------------
+def _admin(request) -> Admin:
+    """The caller as an admin; raises PermissionError (403) for a person or an agent. Every admin route starts here."""
+    return Admin(deck(request), request.app.state.live, _extract_token(request.headers, request.query_params))
+
+
+def _private(data, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status, headers={"Cache-Control": "no-store"})
+
+
+async def r_admin_users(request):
+    if request.method == "GET":
+        return _private({"users": await _thread(lambda: _admin(request).users())})
+    await _thread(lambda: _admin(request))  # refuse before reading what they sent
+    data = await body(request)
+    return _private(await _thread(lambda: _admin(request).create(data)), 201)
+
+
+async def r_admin_user(request):
+    account = request.path_params["account"]
+    if request.method == "GET":
+        return _private(await _thread(lambda: _admin(request).user(account)))
+    if request.method == "DELETE":
+        return _private(await _thread(lambda: _admin(request).delete(account)))
+    await _thread(lambda: _admin(request))
+    data = await body(request)
+    return _private(await _thread(lambda: _admin(request).update(account, data)))
+
+
+async def r_admin_password(request):
+    await _thread(lambda: _admin(request))
+    data = await body(request)
+    return _private(await _thread(lambda: _admin(request).set_password(request.path_params["account"], data)))
+
+
+def r_admin_overview(request):
+    return _private(_admin(request).overview())
+
+
+def r_admin_now_playing(request):
+    return _private({"now_playing": _admin(request).now_playing()})
+
+
+def r_admin_activity(request):
+    q = request.query_params
+    return _private(_admin(request).activity(q.get("kind", "all"), _whole(q.get("limit", "50"), "limit"), q.get("before")))
+
+
+def r_admin_jobs(request):
+    return _private({"jobs": _admin(request).jobs(_whole(request.query_params.get("limit", "50"), "limit"))})
+
+
+def r_admin_scan(request):
+    return _private(_admin(request).scan(), 202)
+
+
+def _whole(given: str, name: str) -> int:
+    try:
+        return int(given)
+    except ValueError as e:
+        raise ValueError(f"{name} must be a whole number") from e
+
+
+def r_admin_avatar(request):
+    return _private(_admin(request).remove_avatar(request.path_params["account"]))
+
+
+def r_admin_sessions(request):
+    a, account = _admin(request), request.path_params["account"]
+    if request.method == "DELETE":
+        return _private(a.end_sessions(account))
+    return _private({"sessions": a.sessions(account)})
+
+
+def r_admin_session(request):
+    return _private(_admin(request).end_sessions(request.path_params["account"], request.path_params["id"]))
 
 
 # Wrong passwords: 8 per client address per 10 minutes, then 429 until the window passes.
@@ -695,6 +835,32 @@ def _recent_fails(ip: str, now: float) -> list[float]:
     return _recent(_login_fails, ip, now, LOGIN_WINDOW)
 
 
+def _name_session(request, account: str, token: str) -> None:
+    """List a new session under the name of the device this request came from, and log the sign-in."""
+    store, device = Store(), device_name(request.headers.get("user-agent", ""))
+    try:
+        store.touch(account, token, device)
+    except sqlite3.Error:  # it gives up quickly on a busy database; the person is signed in all the same
+        logger.warning("could not record a new session's device", exc_info=True)
+    store.note("sign_in", account, detail=device)
+
+
+def _session_after_password(request, account: str, stamp: str | None) -> str | None:
+    """A token for someone whose password was right. `stamp` is Store.login_stamp from before the check: when it has
+    changed since, the password was reset or the account deleted meanwhile, and there is no session."""
+    store = Store()
+    try:
+        token = store.new_session(account)
+    except AccountDisabled:
+        store.note("sign_in_blocked", account)
+        raise
+    if store.login_stamp(account) != stamp:
+        store.end_session(token)
+        return None
+    _name_session(request, account, token)
+    return token
+
+
 async def r_login(request):
     """Username + password -> a session token for this device. 401 on a wrong pair, 429 when rate-limited."""
     data = await body(request)
@@ -705,6 +871,8 @@ async def r_login(request):
     # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
     # a correct password gives its slot back.
     has_user = await _thread(lambda: Store().has_username(username))
+    owner_of = await _thread(lambda: Store().account_for_username(username))
+    stamp = await _thread(lambda: Store().login_stamp(owner_of))
     account = username.strip().lower()[:64]
     names = _account_fails if has_user else _unknown_fails
     with _login_lock:
@@ -720,12 +888,16 @@ async def r_login(request):
         tries.append(slot)
     name = await _thread(lambda: Store().check_login(username, password))  # scrypt: off the event loop
     if not name:
+        if has_user:  # what was typed is never kept: it may be a password in the wrong box
+            await _thread(lambda: Store().note("sign_in_failed", owner_of))
         return JSONResponse({"error": "wrong username or password"}, 401)
     with _login_lock:
         for table, key in ((_login_fails, ip), (names, account)):
             with contextlib.suppress(ValueError):
                 table.get(key, []).remove(slot)
-    token = await _thread(lambda: Store().new_session(name))
+    token = await _thread(lambda: _session_after_password(request, name, stamp))
+    if not token:
+        return JSONResponse({"error": "wrong username or password"}, 401)
     return ok({"token": token, "account": name, "username": username.strip().lower()})
 
 
@@ -764,13 +936,15 @@ async def r_pair_claim(request):
         slot = time.time()
         fails.append(slot)
     store = Store()
-    account = store.claim_pair_code(given, _now())
-    if not account:
+    claimed = store.claim_session(given, _now())
+    if not claimed:
         return JSONResponse({"error": "this pairing code is wrong, used or expired. Show a new code on the device "
                                       "that is signed in, and scan it again"}, 401)
     with _login_lock, contextlib.suppress(ValueError):
         _login_fails.get(ip, []).remove(slot)
-    return ok({"token": store.new_session(account), "account": account, "username": store.login_for(account)})
+    account, token = claimed
+    _name_session(request, account, token)
+    return ok({"token": token, "account": account, "username": store.login_for(account)})
 
 
 def r_remote(request):
@@ -894,7 +1068,9 @@ async def r_setup(request):
             store.set_login(OWNER, username, password)  # ValueError (bad name, short password) -> 400
             with contextlib.suppress(OSError):  # one use only; a file that won't go is removed at the next start
                 path.unlink(missing_ok=True)
-        return store.new_session(OWNER)
+        token = store.new_session(OWNER)
+        _name_session(request, OWNER, token)
+        return token
 
     result = await run_in_threadpool(claim)  # scrypt: off the event loop
     if result == "closed":
@@ -907,7 +1083,9 @@ async def r_setup(request):
 
 def r_logout(request):
     """Ends the session the request was made with (env tokens can't be ended this way)."""
-    return ok({"ended": Store().end_session(_extract_token(request.headers, request.query_params))})
+    token = _extract_token(request.headers, request.query_params)
+    request.app.state.live.forget_device(Store.session_key(token))
+    return ok({"ended": Store().end_session(token)})
 
 
 def r_health(request):
@@ -1166,6 +1344,14 @@ def _err(status):
     return handler
 
 
+def _signed_out(request, exc):
+    return JSONResponse({"error": "missing or wrong token"}, 401, headers={"WWW-Authenticate": "Bearer"})
+
+
+def _refused_picture(request, exc):
+    return JSONResponse({"error": str(exc)}, exc.status)
+
+
 def _upstream(request, exc):
     """Never a class name: people read this in an alert (owner saw "upstream: DownloadError" and read "download")."""
     logger.warning("upstream failure on %s: %s", request.url.path, config.scrub_proxy_secrets(str(exc))[:300])
@@ -1301,7 +1487,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        backrooms.start_keepalive(stop)  # a phone's page can sleep while its song plays on
+        upkeep = [backrooms.start_keepalive(stop)]  # a phone's page can sleep while its song plays on
         mcp_shutdown = anyio.Event()
         try:
             async with anyio.create_task_group() as tg:
@@ -1313,6 +1499,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         finally:
             lazy_mcp.detach()
             stop.set()
+            for thread in upkeep:
+                thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()
 
     get = ["GET"]
@@ -1325,6 +1513,17 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/pair", r_pair, methods=["POST"]),
         Route("/api/pair/claim", r_pair_claim, methods=["POST"]),
         Route("/api/whoami", r_whoami, methods=get),
+        Route("/api/admin/overview", r_admin_overview, methods=get),
+        Route("/api/admin/now-playing", r_admin_now_playing, methods=get),
+        Route("/api/admin/activity", r_admin_activity, methods=get),
+        Route("/api/admin/jobs", r_admin_jobs, methods=get),
+        Route("/api/admin/library/scan", r_admin_scan, methods=["POST"]),
+        Route("/api/admin/users", r_admin_users, methods=["GET", "POST"]),
+        Route("/api/admin/users/{account}", r_admin_user, methods=["GET", "PATCH", "DELETE"]),
+        Route("/api/admin/users/{account}/password", r_admin_password, methods=["POST"]),
+        Route("/api/admin/users/{account}/avatar", r_admin_avatar, methods=["DELETE"]),
+        Route("/api/admin/users/{account}/sessions", r_admin_sessions, methods=["GET", "DELETE"]),
+        Route("/api/admin/users/{account}/sessions/{id}", r_admin_session, methods=["DELETE"]),
         Route("/api/status", r_status, methods=get),
         Route("/api/listeners", r_listeners, methods=get),
         Route("/api/remote", r_remote, methods=get),
@@ -1350,6 +1549,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/taste/suggest", r_taste_suggest, methods=get),
         Route("/api/taste/seed", r_taste_seed, methods=["POST"]),
         Route("/api/profile", r_profile, methods=["GET", "PUT"]),
+        Route("/api/profile/avatar", r_my_avatar, methods=["PUT", "DELETE"]),
+        Route("/api/avatars/{account}", r_avatar, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
         Route("/api/history/{id:int}", r_history_entry, methods=["DELETE"]),
         Route("/api/recap", r_recap, methods=get),
@@ -1381,9 +1582,10 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                     middleware=[Middleware(_YtDlpErrorMiddleware)],
                     exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        SignedOut: _signed_out, avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.state.runtime = rt
+    app.state.live = Live()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
     return Auth(_SelectiveGZip(app), toks)
 

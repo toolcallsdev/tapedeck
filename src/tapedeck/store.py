@@ -14,7 +14,9 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
@@ -165,12 +167,30 @@ def close_thread_conns() -> None:
     _close_pool_entries(conns, lock)
 
 
+def upkeep_thread(name: str, run: Callable[[], None]) -> threading.Thread:
+    """Start a thread that works by itself while the server runs, and closes its own connections when it ends."""
+    def whole():
+        try:
+            run()
+        finally:
+            close_thread_conns()
+    thread = threading.Thread(target=whole, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
 def close_all_thread_conns() -> None:
-    """Run PRAGMA optimize and close every pooled SQLite connection across all threads (for shutdown)."""
+    """Run PRAGMA optimize and close the pooled SQLite connections at shutdown: this thread's, those of threads that have
+    ended, and those of the threads that answer requests, which rest by then. A background thread (a feed, a download,
+    an import) may still be reading: closed from here, its connection crashes the whole process inside SQLite. It keeps
+    it, and the end of the process closes it safely."""
+    close_thread_conns()
     with _POOLS_LOCK:
         pools = list(_ALL_POOLS)
-    for _, conns, lock in pools:
-        _close_pool_entries(conns, lock)
+    for owner, conns, lock in pools:
+        thread = owner()
+        if thread is not None and thread.name.startswith("AnyIO worker"):
+            _close_pool_entries(conns, lock)
     _reap_dead_pools()
 
 
@@ -199,7 +219,44 @@ def _label(want: dict, state: str = "miss") -> str:
 
 
 OWNER = "owner"
+ROLES = ("person", "admin")  # what an account can be given; the owner account is the owner, always and only
 ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+
+
+class AccountDisabled(PermissionError):
+    """The right password, for an account an admin turned off."""
+
+    def __init__(self):
+        super().__init__("This account is turned off. Ask the person who runs this server.")
+
+
+class UsernameTaken(ValueError):
+    """Someone else signs in with this username."""
+
+
+def clean_username(name) -> str:
+    username = name.strip().lower() if isinstance(name, str) else ""
+    if not ACCOUNT_NAME.match(username):
+        raise ValueError("usernames are 1-32 lowercase letters, digits, - or _")
+    return username
+
+
+def _printable(text: str) -> str:
+    """Without control characters and half characters (lone surrogates), which no JSON answer can carry."""
+    return "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cs"))
+
+
+def clean_display_name(name) -> str:
+    name = _printable(" ".join(name.split())).strip() if isinstance(name, str) else ""
+    if not name:
+        raise ValueError("a display name needs at least one letter")
+    return name[:40]
+
+
+def _check_password(password) -> str:
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN:
+        raise ValueError(f"passwords need at least {PASSWORD_MIN} characters")
+    return password
 
 
 def _check_slot(slot) -> float:
@@ -394,6 +451,22 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS outside_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts REAL NOT NULL)"
             ),
             "CREATE INDEX IF NOT EXISTS outside_cache_ts ON outside_cache(ts)",
+            # Beside `accounts` and `sessions`, not columns in them: an older Tapedeck opening this database (a rollback)
+            # inserts into those two by position, so a new column there would break signing in.
+            (
+                "CREATE TABLE IF NOT EXISTS people (account TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'person',"
+                " disabled REAL, last_seen REAL)"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS session_info (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL,"
+                " device TEXT, last_seen REAL)"
+            ),
+            (  # sign-ins and what admins did: `account` is who it was about, `actor` who did it (NULL: themselves)
+                "CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,"
+                " what TEXT NOT NULL, account TEXT, actor TEXT, detail TEXT)"
+            ),
+            "CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts)",
+            "CREATE TABLE IF NOT EXISTS avatars (account TEXT PRIMARY KEY, image BLOB NOT NULL, version TEXT NOT NULL)",
         )
         with self._write_tx() as db:
             for sql in stmts:
@@ -462,6 +535,7 @@ class Store:
                     db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
                 if "artists_json" not in cols:  # preserves exact artist list (e.g. "Tyler, The Creator")
                     db.execute("ALTER TABLE events ADD COLUMN artists_json TEXT")
+                db.execute("CREATE INDEX IF NOT EXISTS events_plays ON events(ts) WHERE event='play'")  # everyone's, by time
                 db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_vid_event ON events(account, video_id, event)")
@@ -521,6 +595,7 @@ class Store:
                 db.execute("INSERT INTO accounts VALUES (?,?,?)", (name, token_hash, time.time()))
             except sqlite3.IntegrityError as e:
                 raise ValueError(f"account {name!r} already exists") from e
+            db.execute("DELETE FROM people WHERE account=?", (name,))  # never inherit a removed account's role
         return token
 
     def account_for_token(self, token: str) -> str | None:
@@ -531,12 +606,17 @@ class Store:
         # costs ~26 us (a cache saved ~5 us, measured 2026-12-08).
         h = _hash(token)
         db = self.db
-        row = db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone()
-        name = row[0] if row else None
-        if not name:
-            row = db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
-            name = row[0] if row else None
-        return name
+        row = db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone() \
+            or db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
+        return row[0] if row and not self._is_off(db, row[0]) else None
+
+    @staticmethod
+    def _exists(db: sqlite3.Connection, account: str) -> bool:
+        return account == OWNER or db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone() is not None
+
+    @staticmethod
+    def _is_off(db: sqlite3.Connection, account: str) -> bool:
+        return db.execute("SELECT 1 FROM people WHERE account=? AND disabled IS NOT NULL", (account,)).fetchone() is not None
 
     def accounts(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
@@ -551,10 +631,265 @@ class Store:
             if cur.rowcount == 0:
                 return False
             db.execute("DELETE FROM logins WHERE account=?", (name,))
-            db.execute("DELETE FROM sessions WHERE account=?", (name,))
-            db.execute("DELETE FROM pair_codes WHERE account=?", (name,))
+            self._sign_out(db, name)
+            db.execute("DELETE FROM people WHERE account=?", (name,))
             db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{name}",))
             return True
+
+    # ---- people, for the admin pages ---------------------------------------------------------
+    def role(self, account: str) -> str:
+        """"owner", "admin" or "person"."""
+        if account == OWNER:
+            return OWNER
+        row = self.db.execute("SELECT role FROM people WHERE account=?", (account,)).fetchone()
+        return row[0] if row and row[0] in ROLES else "person"
+
+    def set_role(self, account: str, role: str) -> None:
+        if role not in ROLES or account == OWNER:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        with self._write_tx() as db:
+            db.execute("INSERT INTO people (account, role) VALUES (?,?)"
+                       " ON CONFLICT(account) DO UPDATE SET role=excluded.role", (account, role))
+
+    def create_person(self, username: str, password: str, role: str = "person", display_name: str | None = None) -> str:
+        """A new account with a login, all or nothing. Returns the account's permanent name: the username, or when an
+        earlier account had that name, the username with a number, so nobody lands in someone else's history."""
+        username = clean_username(username)
+        if username in (OWNER, "agent"):
+            raise ValueError(f'"{username}" is reserved; choose another username')
+        pw_hash = hash_password(_check_password(password))  # scrypt before the write lock
+        with self._write_tx() as db:
+            self._check_free(db, username, None)
+            name, n = username, 2
+            while self._ever_used(db, name):
+                name, n = f"{username[:26]}-{n}", n + 1
+            self.add_account(name)  # its token is dropped: this person signs in with a password
+            db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, name, pw_hash, time.time()))
+            self.set_role(name, role)
+            if display_name is not None:
+                self._put_display_name(db, name, display_name)
+        return name
+
+    @staticmethod
+    def _account_tables(db: sqlite3.Connection) -> list[str]:
+        """Every table with rows that belong to an account, read from the schema so a new table is never forgotten."""
+        return [r[0] for r in db.execute("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c"
+                                         " WHERE m.type='table' AND c.name='account' ORDER BY m.name")]
+
+    def _ever_used(self, db: sqlite3.Connection, name: str) -> bool:
+        """An account has or had this name: `tapedeck account remove` leaves a person's history, settings and downloads."""
+        return self._exists(db, name) or any(
+            db.execute(f'SELECT 1 FROM "{t}" WHERE account=? LIMIT 1', (name,)).fetchone()
+            for t in self._account_tables(db)
+        ) or bool(db.execute(f"SELECT 1 FROM settings WHERE {self._SETTING_OF} LIMIT 1", (name,)).fetchone()) or bool(
+            self._has_jobs(db) and db.execute("SELECT 1 FROM jobs WHERE actor=? LIMIT 1", (name,)).fetchone())
+
+    _SETTING_OF = "instr(key, ':') > 0 AND substr(key, instr(key, ':') + 1)=?"  # "profile:sara" is sara's
+
+    @staticmethod
+    def _has_jobs(db: sqlite3.Connection) -> bool:
+        """library.Log makes the jobs table in this same database, the first time it is used."""
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone() is not None
+
+    def update_person(self, account: str, username: str | None = None, display_name: str | None = None,
+                      role: str | None = None, disabled: bool | None = None) -> None:
+        """Change what is given, all or nothing. Turning an account off signs its devices out."""
+        with self._write_tx() as db:
+            if not self._exists(db, account):  # deleted meanwhile
+                raise LookupError("There is no such account")
+            if username is not None:
+                username = clean_username(username)
+                if username in (OWNER, "agent") and account != OWNER:
+                    raise ValueError(f'"{username}" is reserved; choose another username')
+                self._check_free(db, username, account)
+                if not db.execute("UPDATE logins SET username=? WHERE account=?", (username, account)).rowcount:
+                    raise ValueError("this account has no login yet; give it a password first")
+            if display_name is not None:
+                self._put_display_name(db, account, display_name)
+            if role is not None:
+                self.set_role(account, role)
+            if disabled is not None:
+                db.execute("INSERT INTO people (account, disabled) VALUES (?,?) ON CONFLICT(account) DO UPDATE SET"
+                           " disabled=excluded.disabled", (account, time.time() if disabled else None))
+                if disabled:
+                    self.sign_out(account)
+
+    def touch(self, account: str, token: str, device: str | None = None, now: float | None = None) -> None:
+        """This account, and the session behind `token` if it is one, was used just now."""
+        now = time.time() if now is None else now
+        h = _hash(token)
+        self.db.execute("PRAGMA busy_timeout=250")  # a request waits for this: on a busy database, skip it instead
+        try:
+            with self._write_tx() as db:  # only what still exists: a request racing a deletion must not bring rows back
+                db.execute("INSERT INTO people (account, last_seen) SELECT ?, ? WHERE ?='owner' OR EXISTS"
+                           " (SELECT 1 FROM accounts WHERE name=?)"
+                           " ON CONFLICT(account) DO UPDATE SET last_seen=excluded.last_seen", (account, now, account, account))
+                db.execute("INSERT INTO session_info (token_sha256, account, device, last_seen)"
+                           " SELECT token_sha256, account, ?, ? FROM sessions WHERE token_sha256=?"
+                           " ON CONFLICT(token_sha256) DO UPDATE SET last_seen=excluded.last_seen,"
+                           " device=COALESCE(session_info.device, excluded.device)", (device, now, h))
+        finally:
+            self.db.execute("PRAGMA busy_timeout=30000")  # what connect() sets
+
+    def faces(self) -> dict[str, dict]:
+        """account -> {account, display_name, avatar_version}: enough to show who someone is."""
+        db = self.db
+        named = {r[0][8:]: _printable(json.loads(r[1]).get("display_name") or "")
+                 for r in db.execute("SELECT key, value FROM settings WHERE key LIKE 'profile:%'")}
+        logins = dict(db.execute("SELECT account, username FROM logins").fetchall())
+        pictures = dict(db.execute("SELECT account, version FROM avatars").fetchall())
+        return {n: {"account": n, "display_name": named.get(n) or logins.get(n) or n, "avatar_version": pictures.get(n)}
+                for n in (OWNER, *(r[0] for r in db.execute("SELECT name FROM accounts")))}
+
+    def totals(self, now: float | None = None) -> dict:
+        """Counts over the whole server, for the dashboard."""
+        now = time.time() if now is None else now
+        r = self.db.execute(
+            "SELECT (SELECT COUNT(*) FROM accounts) + 1, (SELECT COUNT(*) FROM people WHERE disabled IS NOT NULL),"
+            " (SELECT COUNT(*) FROM playlists), (SELECT COUNT(*) FROM events WHERE event='play' AND ts>=?),"
+            " (SELECT COUNT(*) FROM events WHERE event='play' AND ts>=?),"
+            " (SELECT COUNT(*) FROM imports WHERE state='matching')", (now - 86400, now - 7 * 86400)).fetchone()
+        return dict(zip(("users", "disabled", "playlists", "plays_day", "plays_week", "importing"), r, strict=True))
+
+    def database_bytes(self) -> int:
+        """The database file and its write-ahead log."""
+        return sum(p.stat().st_size for p in (self._path, Path(f"{self._path}-wal")) if p.exists())
+
+    def people(self, now: float | None = None) -> list[dict]:
+        """Everyone with an account, the owner included, with their numbers."""
+        now = time.time() if now is None else now
+        db = self.db
+        rows = {OWNER: None, **{r["name"]: r["created"] for r in db.execute("SELECT name, created FROM accounts")}}
+        logins = {r["account"]: r for r in db.execute("SELECT account, username, created FROM logins")}
+        info = {r["account"]: r for r in db.execute("SELECT account, role, disabled, last_seen FROM people")}
+        faces = self.faces()
+
+        def count(table: str) -> dict[str, int]:
+            return {r[0]: r[1] for r in db.execute(f"SELECT account, COUNT(*) FROM {table} GROUP BY account")}
+        sessions, playlists = count("sessions"), count("playlists")
+        ever, week = self.listening_totals(now=now), self.listening_totals(now - 7 * 86400, now)
+        out = []
+        for name, created in rows.items():
+            login, i = logins.get(name), info.get(name)
+            username = login["username"] if login else None
+            out.append({
+                **faces[name], "username": username,
+                "role": OWNER if name == OWNER else i["role"] if i else "person",
+                "disabled": bool(i and i["disabled"]),
+                "created": created if created or not login else login["created"],
+                "last_seen": i["last_seen"] if i else None,
+                "sessions": sessions.get(name, 0),
+                "plays": ever.get(name, (0, 0))[0], "minutes": ever.get(name, (0, 0))[1],
+                "plays_week": week.get(name, (0, 0))[0], "minutes_week": week.get(name, (0, 0))[1],
+                "playlists": playlists.get(name, 0),
+            })
+        return out
+
+    def reset_password(self, account: str, password: str) -> int:
+        """A new password for an account, ending every way in there was: its sessions, a waiting QR code and an
+        old-style account token. Returns how many sessions ended."""
+        pw_hash = hash_password(_check_password(password))  # scrypt before the write lock
+        with self._write_tx() as db:
+            if not self._exists(db, account):  # deleted meanwhile
+                raise LookupError("There is no such account")
+            if not db.execute("UPDATE logins SET pw=? WHERE account=?", (pw_hash, account)).rowcount:
+                self._check_free(db, account, account)  # an old token-only account gets its own name as username
+                db.execute("INSERT INTO logins VALUES (?,?,?,?)", (account, account, pw_hash, time.time()))
+            return self.sign_out(account)
+
+    def sign_out(self, account: str, keep: str | None = None) -> int:
+        """End every session of an account and its old-style token; with `keep`, all but the device using that token."""
+        with self._write_tx() as db:
+            if keep is None:
+                db.execute("UPDATE accounts SET token_sha256=? WHERE name=?", (_hash(secrets.token_urlsafe(24)), account))
+            return self._sign_out(db, account, keep)
+
+    @staticmethod
+    def _session_id(token_sha256: str) -> str:
+        """A handle for one session that says nothing about its token, not even the stored hash."""
+        return _hash(f"tapedeck-session:{token_sha256}")[:16]
+
+    @classmethod
+    def session_key(cls, token: str) -> str:
+        """The handle `sessions()` lists for the device using this token."""
+        return cls._session_id(_hash(token))
+
+    def sessions(self, account: str, current: str = "") -> list[dict]:
+        """The devices signed in to an account, last used first. `current`: the token of the one asking."""
+        mine = _hash(current)
+        rows = self.db.execute("SELECT s.token_sha256, s.created, i.device, i.last_seen FROM sessions s"
+                               " LEFT JOIN session_info i ON i.token_sha256=s.token_sha256 WHERE s.account=?"
+                               " ORDER BY COALESCE(i.last_seen, s.created) DESC", (account,))
+        return [{"id": self._session_id(r["token_sha256"]), "device": r["device"] or "Unknown device",
+                 "created": r["created"], "last_seen": r["last_seen"], "current": r["token_sha256"] == mine} for r in rows]
+
+    def end_session_id(self, account: str, sid: str) -> str | None:
+        """Sign out the device `sessions()` lists as `sid`. Its name, or None when there is no such session."""
+        with self._write_tx() as db:
+            for h, device in db.execute("SELECT s.token_sha256, i.device FROM sessions s LEFT JOIN session_info i"
+                                        " ON i.token_sha256=s.token_sha256 WHERE s.account=?", (account,)).fetchall():
+                if self._session_id(h) == sid:
+                    db.execute("DELETE FROM session_info WHERE token_sha256=?", (h,))
+                    db.execute("DELETE FROM sessions WHERE token_sha256=?", (h,))
+                    return device or "Unknown device"
+        return None
+
+    # ---- the activity log ----------------------------------------------------------------------
+    ACTIVITY_KEPT = 2000
+
+    def note(self, what: str, account: str | None = None, actor: str | None = None, detail: str | None = None) -> None:
+        """Write one line in the activity log. Never pass anything a person typed as a password or a wrong username."""
+        with self._write_tx() as db:
+            cur = db.execute("INSERT INTO activity (ts, what, account, actor, detail) VALUES (?,?,?,?,?)",
+                             (time.time(), what, account, actor, detail))
+            db.execute("DELETE FROM activity WHERE id<=?", (cur.lastrowid - self.ACTIVITY_KEPT,))
+
+    def notes_before(self, ts: float, rowid: int, n: int) -> list[sqlite3.Row]:
+        """Log lines older than (ts, id), newest first."""
+        return self.db.execute("SELECT id, ts, what, account, actor, detail FROM activity WHERE ts<? OR (ts=? AND id<?)"
+                               " ORDER BY ts DESC, id DESC LIMIT ?", (ts, ts, rowid, n)).fetchall()
+
+    def plays_before(self, ts: float, rowid: int, n: int) -> list[dict]:
+        """Everyone's plays older than (ts, id), newest first: {id, ts, account, track}."""
+        rows = self.db.execute(
+            "SELECT rowid AS id, ts, account, video_id, title, artist, artists_json, album, album_id, artist_id, cover,"
+            " duration FROM events WHERE event='play' AND ts<=? AND (ts<? OR rowid<?) ORDER BY ts DESC, rowid DESC"
+            " LIMIT ?", (ts, ts, rowid, n))
+        return [{"id": r["id"], "ts": r["ts"], "account": r["account"], "track": _event_track(r)} for r in rows]
+
+    def all_imports(self, n: int) -> list[dict]:
+        """Libraries brought over from another service, by anyone, newest first."""
+        return [dict(r) for r in self.db.execute(
+            "SELECT i.id, i.account, i.service, i.state, i.error, i.created, i.updated, COUNT(t.seq) AS total,"
+            " COALESCE(SUM(t.state!='pending'), 0) AS done FROM (SELECT * FROM imports ORDER BY id DESC LIMIT ?) i"
+            " LEFT JOIN import_items t ON t.import_id=i.id GROUP BY i.id ORDER BY i.id DESC", (n,))]
+
+    def delete_account(self, name: str) -> bool:
+        """Remove a person and everything personal. Files they downloaded stay in the shared library, and those
+        download jobs say "name (deleted)", which no account can be called, so nobody inherits them."""
+        if name == OWNER:
+            return False
+        with self._write_tx() as db:
+            if not db.execute("DELETE FROM accounts WHERE name=?", (name,)).rowcount:
+                return False
+            db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=?)", (name,))
+            for table in self._account_tables(db):
+                db.execute(f'DELETE FROM "{table}" WHERE account=?', (name,))
+            db.execute(f"DELETE FROM settings WHERE {self._SETTING_OF}", (name,))
+            if self._has_jobs(db):
+                db.execute("UPDATE jobs SET actor=? WHERE actor=?", (f"{name} (deleted)", name))
+            db.execute("UPDATE activity SET actor=? WHERE actor=?", (f"{name} (deleted)", name))
+        return True
+
+    @staticmethod
+    def _sign_out(db: sqlite3.Connection, account: str, keep: str | None = None) -> int:
+        """End an account's sessions (but the one using token `keep`), and any QR code waiting to make one. How many
+        sessions ended."""
+        spare = _hash(keep) if keep else ""
+        n = db.execute("DELETE FROM sessions WHERE account=? AND token_sha256!=?", (account, spare)).rowcount
+        db.execute("DELETE FROM session_info WHERE account=? AND token_sha256!=?", (account, spare))
+        db.execute("DELETE FROM pair_codes WHERE account=?", (account,))
+        return n
 
     # ---- username + password sign-in (like Sonarr/Radarr) -----------------------------------
     def set_login(self, account: str, username: str, password: str) -> None:
@@ -562,30 +897,33 @@ class Store:
         Changing a password signs out that account's devices."""
         if account != OWNER and not self.db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone():
             raise LookupError(f"no account {account!r}")
-        username = (username or "").strip().lower()
-        if not ACCOUNT_NAME.match(username):
-            raise ValueError("usernames are 1-32 lowercase letters, digits, - or _")
-        if not isinstance(password, str) or len(password) < PASSWORD_MIN:
-            raise ValueError(f"passwords need at least {PASSWORD_MIN} characters")
+        username = clean_username(username)
         # Compute scrypt BEFORE acquiring the SQLite write lock so concurrent writers are never stalled.
-        pw_hash = hash_password(password)
+        pw_hash = hash_password(_check_password(password))
         with self._write_tx() as db:
             if account != OWNER and not db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone():
                 raise LookupError(f"no account {account!r}")
-            taken = db.execute("SELECT account FROM logins WHERE username=?", (username,)).fetchone()
-            if taken and taken[0] != account:
-                raise ValueError(f"username {username!r} is taken")
+            self._check_free(db, username, account)
             db.execute("DELETE FROM logins WHERE account=?", (account,))
             try:
                 db.execute("INSERT INTO logins VALUES (?,?,?,?)", (username, account, pw_hash, time.time()))
             except sqlite3.IntegrityError as e:
-                raise ValueError(f"username {username!r} is taken") from e
-            db.execute("DELETE FROM sessions WHERE account=?", (account,))
-            db.execute("DELETE FROM pair_codes WHERE account=?", (account,))  # nor may a waiting QR code
+                raise UsernameTaken(f"username {username!r} is taken") from e
+            self._sign_out(db, account)
+
+    @staticmethod
+    def _check_free(db: sqlite3.Connection, username: str, account: str | None) -> None:
+        taken = db.execute("SELECT account FROM logins WHERE username=?", (username,)).fetchone()
+        if taken and taken[0] != account:
+            raise UsernameTaken(f"username {username!r} is taken")
 
     def has_username(self, username: str) -> bool:
         return self.db.execute("SELECT 1 FROM logins WHERE username=?",
                                ((username or "").strip().lower(),)).fetchone() is not None
+
+    def account_for_username(self, username: str) -> str | None:
+        row = self.db.execute("SELECT account FROM logins WHERE username=?", ((username or "").strip().lower(),)).fetchone()
+        return row[0] if row else None
 
     def login_for(self, account: str) -> str | None:
         row = self.db.execute("SELECT username FROM logins WHERE account=?", (account,)).fetchone()
@@ -599,15 +937,23 @@ class Store:
         return row[0] if row and good else None
 
     def new_session(self, account: str) -> str:
+        """A new device's token. Raises AccountDisabled for an account that is turned off or gone."""
         token = secrets.token_urlsafe(32)
-        self.db.execute("INSERT INTO sessions VALUES (?,?,?)", (_hash(token), account, time.time()))
-        self.db.commit()
+        with self._write_tx() as db:
+            if self._is_off(db, account) or not self._exists(db, account):
+                raise AccountDisabled
+            db.execute("INSERT INTO sessions VALUES (?,?,?)", (_hash(token), account, time.time()))
         return token
 
+    def login_stamp(self, account: str | None) -> str | None:
+        """Changes whenever this account's password does, or the account goes. Compare it, never send it anywhere."""
+        row = self.db.execute("SELECT pw FROM logins WHERE account=?", (account,)).fetchone()
+        return _hash(row[0]) if row else None
+
     def end_session(self, token: str) -> bool:
-        cur = self.db.execute("DELETE FROM sessions WHERE token_sha256=?", (_hash(token),))
-        self.db.commit()
-        return cur.rowcount > 0
+        with self._write_tx() as db:
+            db.execute("DELETE FROM session_info WHERE token_sha256=?", (_hash(token),))
+            return db.execute("DELETE FROM sessions WHERE token_sha256=?", (_hash(token),)).rowcount > 0
 
     # ---- QR pairing: a signed-in device lets a phone sign in to the same account -------------
     def new_pair_code(self, account: str, code: str, expires: float, now: float | None = None) -> None:
@@ -628,6 +974,13 @@ class Store:
                 return None
             cur = db.execute("DELETE FROM pair_codes WHERE code_sha256=?", (h,))
         return row[0] if cur.rowcount == 1 and now < row[1] else None
+
+    def claim_session(self, code: str, now: float) -> tuple[str, str] | None:
+        """(account, token) for a live pairing code. One transaction, so a password reset or a deletion comes either
+        before it (and took the code) or after it (and takes the session)."""
+        with self._write_tx():
+            account = self.claim_pair_code(code, now)
+            return (account, self.new_session(account)) if account else None
 
     # ---- streamed songs inside Navidrome playlists -------------------------------------------
     # A Navidrome playlist stays the source of truth; its streamed (not downloaded) songs live here with the position
@@ -930,6 +1283,8 @@ class Store:
         twice: a song already in that playlist, a song you already have an opinion on, an artist already followed."""
         now = time.time()
         with self._write_tx() as db:
+            if not db.execute("SELECT 1 FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone():
+                return  # the account was deleted while its import ran: bring nothing back
             for item, hit in done:
                 added = 0
                 if hit and item["what"] == "song":
@@ -1351,22 +1706,25 @@ class Store:
     STREAK_DAYS_MAX = 400     # a streak is counted over at most this many days (bounded read)
     RECENT_DAYS = 90          # "Recently played" looks this far back
 
-    def profile_stats(self, now: float | None = None) -> dict:
-        """This week's minutes and plays, and the run of days (server local time) with at least one play.
+    def listening_totals(self, since: float = 0.0, now: float | None = None,
+                         account: str | None = None) -> dict[str, tuple[int, int]]:
+        """account -> (plays, minutes) between `since` and `now`, for everyone or one account.
 
         Minutes are estimated from the event stream: a play lasts until the next play, finish or skip, at most the
         song's length (10 minutes when unknown) and at most 30 minutes."""
+        now = time.time() if now is None else now
+        rows = self.db.execute(
+            "SELECT account, COUNT(*), SUM(MAX(0, MIN(until - ts, COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
+            " SELECT account, event, ts, duration, LEAD(ts, 1, ?) OVER (PARTITION BY account ORDER BY ts, rowid) AS until"
+            " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')"
+            + (" AND account=?" if account else "") + ") WHERE event='play' GROUP BY account",
+            (self.UNKNOWN_LENGTH, self.LONGEST_PLAY, now, since, now, *([account] if account else [])))
+        return {r[0]: (r[1], round(r[2] / 60)) for r in rows}
+
+    def profile_stats(self, now: float | None = None) -> dict:
+        """This week's minutes and plays, and the run of days (server local time) with at least one play."""
         now = now or time.time()
-        rows = self.db.execute("SELECT ts, event, duration FROM events WHERE account=? AND ts>=? AND ts<=?"
-                               " AND event IN ('play','finish','skip') ORDER BY ts, rowid",
-                               (self.account, now - 7 * 86400, now)).fetchall()
-        seconds, plays = 0.0, 0
-        for i, r in enumerate(rows):
-            if r["event"] != "play":
-                continue
-            plays += 1
-            end = rows[i + 1]["ts"] if i + 1 < len(rows) else now
-            seconds += max(0.0, min(end - r["ts"], r["duration"] or self.UNKNOWN_LENGTH, self.LONGEST_PLAY))
+        plays, minutes = self.listening_totals(now - 7 * 86400, now, self.account).get(self.account, (0, 0))
         days = {
             datetime.date.fromisoformat(r[0]).toordinal()
             for r in self.db.execute(
@@ -1383,7 +1741,7 @@ class Store:
         while day in days:
             streak += 1
             day -= 1
-        return {"minutes_week": round(seconds / 60), "streak_days": streak, "plays_week": plays}
+        return {"minutes_week": minutes, "streak_days": streak, "plays_week": plays}
 
     def _plays_since(self, since: float):
         return self.db.execute(
@@ -1475,10 +1833,37 @@ class Store:
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"profile:{self.account}",)).fetchone()
         return json.loads(row[0]).get("display_name") if row else None
 
+    def shown_name(self) -> str:
+        """What to call this person: their display name, or else their username, or else the account."""
+        return self.display_name() or self.login_for(self.account) or self.account
+
     def set_display_name(self, name: str) -> None:
-        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
-                        (f"profile:{self.account}", json.dumps({"display_name": name})))
-        self.db.commit()
+        with self._write_tx() as db:
+            self._put_display_name(db, self.account, name)
+
+    @staticmethod
+    def _put_display_name(db: sqlite3.Connection, account: str, name: str) -> None:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                   (f"profile:{account}", json.dumps({"display_name": name})))
+
+    # ---- profile picture ---------------------------------------------------------------------
+    def set_avatar(self, jpeg: bytes | None, version: str = "") -> None:
+        """Keep this account's picture (already cleaned by avatar.clean), or with None remove it."""
+        with self._write_tx() as db:
+            if not self._exists(db, self.account):  # deleted while the picture was being cleaned
+                raise LookupError("this account is gone")
+            db.execute("DELETE FROM avatars WHERE account=?", (self.account,))
+            if jpeg is not None:
+                db.execute("INSERT INTO avatars (account, image, version) VALUES (?,?,?)", (self.account, jpeg, version))
+
+    def avatar(self) -> tuple[bytes, str] | None:
+        """(JPEG, version), or None."""
+        row = self.db.execute("SELECT image, version FROM avatars WHERE account=?", (self.account,)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def avatar_version(self) -> str | None:
+        row = self.db.execute("SELECT version FROM avatars WHERE account=?", (self.account,)).fetchone()
+        return row[0] if row else None
 
     # ---- Backrooms link (one per account, shared by every device on it) ------------------------
     def backrooms(self) -> dict | None:

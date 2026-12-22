@@ -217,7 +217,7 @@ claude mcp add --transport http tapedeck http://<your-server>:4540/mcp \
 | `tapedeck undo JOB` | Delete every file a download job wrote. |
 | `tapedeck serve [--host] [--port]` | Run the web UI, HTTP API, and MCP endpoint (default port `4540`). |
 | `tapedeck token --init \| --show owner\|agent` | Create or print API tokens. |
-| `tapedeck account add\|password\|list\|remove NAME` | Manage logins for people in your home. |
+| `tapedeck account add\|password\|list\|remove NAME` | Manage logins for people in your home. The web app does this too, under **Admin**. |
 | `tapedeck hide\|unhide\|private` | Manage songs, artists, and albums hidden from agents. |
 | `tapedeck check-stream` | Exit `0` if YouTube audio is reachable from this network. |
 

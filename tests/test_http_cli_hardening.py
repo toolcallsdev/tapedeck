@@ -275,7 +275,7 @@ def test_stream_resolve_maps_missing_url_and_nondict_json_to_unreachable_502(dec
             return ListResp()
 
     monkeypatch.setattr(stream, "_session", lambda: FakeSession())
-    assert stream.fast_resolve("aaaaaaaaaaa") is None
+    assert stream.fast_resolve("noUrlAtAll1") is None
 
     # Missing "url" from yt-dlp extract_info -> Unreachable -> HTTP 502 (never 500)
     class FakeYDL:
@@ -293,11 +293,11 @@ def test_stream_resolve_maps_missing_url_and_nondict_json_to_unreachable_502(dec
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
     with pytest.raises(Unreachable):
-        stream.resolve("aaaaaaaaaaa")
+        stream.resolve("noUrlAtAll1")
 
     app = create_app({"owner": "owner-token-0123456789", "agent": "agent-token-0123456789"}, prewarm=False)
     with TestClient(app) as c:
-        r = c.get("/api/stream/aaaaaaaaaaa", headers={"Authorization": "Bearer owner-token-0123456789"})
+        r = c.get("/api/stream/noUrlAtAll1", headers={"Authorization": "Bearer owner-token-0123456789"})
         assert r.status_code == 502
 
 

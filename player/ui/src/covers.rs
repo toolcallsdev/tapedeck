@@ -152,6 +152,11 @@ impl Covers {
         self.in_flight.remove(key);
     }
 
+    #[cfg(test)]
+    pub fn is_wanted(&self, key: &Key) -> bool {
+        self.pending.contains(key) || self.in_flight.contains(key) || self.disk_in_flight.contains(key) || self.ready.contains(key)
+    }
+
     pub fn is_in_flight(&self, key: &Key) -> bool {
         self.in_flight.contains(key)
     }

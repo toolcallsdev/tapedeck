@@ -23,6 +23,7 @@ const RECAP = {
   "2026-11": { period: "2026-11", label: "November 2026", plays: 40, songs: 12, artists: 3, minutes: 120, untimed: 0, top_songs: [], top_artists: [{ name: "M83", plays: 20 }], busiest_day: { date: "2026-11-02", plays: 9 } },
   "2026-10": { period: "2026-10", label: "October 2026", plays: 0, songs: 0, artists: 0, minutes: 0, untimed: 0, top_songs: [], top_artists: [], busiest_day: null },
 };
+let linked = false;  // whether this account is connected to the Backrooms
 const send = (res, code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
@@ -39,6 +40,7 @@ const server = http.createServer((req, res) => {
     }
     if (p === "/api/my/playlists") return send(res, 200, [{ id: "td-1", name: "Road trip", created: 1, count: 1 }]);
     if (p === "/api/my/playlists/td-1") return send(res, 200, { id: "td-1", name: "Road trip", state: "ready", items: [{ id: 1, track: { video_id: "0".repeat(11), title: "Midnight City", artists: ["M83"], duration: 240 } }] });
+    if (p === "/api/backrooms") return send(res, 200, { connected: linked, username: linked ? "tess" : null, paused: false });
     if (p === "/api/feed") return send(res, 200, { shelves: [] });
     if (p === "/api/profile") return send(res, 200, { account: "owner", display_name: "Tess", role: "owner", avatar: null, stats: { streak_days: 3, downloads: 0 }, top_artists: [], playlists: [{ id: "td-1", name: "Road trip", count: 1, covers: [] }], recent: [] });
     return send(res, 200, p.startsWith("/api/jobs") ? [] : {});
@@ -122,12 +124,47 @@ const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: pa
       ok(await story.evaluate((el) => el.querySelector("canvas").offsetWidth === el.clientWidth && el.querySelector("canvas").offsetHeight === el.clientHeight), `card ${k + 1} fills its frame`);
     }
     await page.evaluate(() => { closeStory(); document.querySelectorAll(".story-card")[1].click(); });
+    same(await page.locator(".story-acts button").allTextContents(), ["Save picture"], "without the Backrooms there is one button");
     const [file] = await Promise.all([page.waitForEvent("download"), page.locator(".story-save").click()]);
-    ok(file.suggestedFilename() === "tapedeck-wrapped-2026-12-artist.png", "Save this story downloads the card that is up");
+    ok(file.suggestedFilename() === "tapedeck-wrapped-2026-12-artist.png", "Save picture downloads the card that is up");
+    await page.locator(".story-save", { hasText: "Saved to your downloads" }).waitFor();
+    await page.keyboard.press("ArrowRight");
+    same(await page.locator(".story-save").textContent(), "Save picture", "it says where it went, until the next card");
     const png = readFileSync(await file.path());
     same([png.readUInt32BE(16), png.readUInt32BE(20)], [1080, 1924], "as a picture 1080 wide");
     await page.keyboard.press("Escape");
     ok(!(await story.count()) && !(await page.evaluate(() => $("#app").hasAttribute("aria-hidden"))), "Escape closes the story");
+
+    // Connected to the Backrooms: the card goes to the clipboard as a picture, then the story page opens in a new tab.
+    linked = true;
+    const withRooms = await open({ width: 1280, height: 720 });
+    const ctx = withRooms.context();
+    await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+    await ctx.route("https://thebackrooms.app/**", (r) => r.fulfill({ contentType: "text/html", body: "<title>rooms</title>" }));
+    await withRooms.waitForFunction(() => SOCIAL.link && SOCIAL.link.connected);
+    await withRooms.locator(".story-card").nth(3).click();
+    const acts = withRooms.locator(".story-acts button");
+    same(await acts.allTextContents(), ["Save picture", "Add to Backrooms story"], "connected, there are two");
+    const line = await acts.evaluateAll((l) => { const c = document.querySelector(".story").getBoundingClientRect(), r = l.map((b) => b.getBoundingClientRect()); return [r[0].top === r[1].top, r[0].left > c.left && r[1].right < c.right]; });
+    same(line, [true, true], "side by side, inside the card");
+    const [rooms] = await Promise.all([ctx.waitForEvent("page"), acts.nth(1).click()]);
+    await rooms.waitForLoadState();
+    same(rooms.url(), "https://thebackrooms.app/?story=card", "the Backrooms' story page opens");
+    await withRooms.waitForTimeout(300);
+    same(ctx.pages().length, 2, "once");
+    ok(await rooms.evaluate(() => window.opener === null), "which can't reach back into this page");
+    await withRooms.locator("#toast", { hasText: "Copied. Press Paste in the Backrooms." }).waitFor();
+    await rooms.close();
+    await withRooms.bringToFront();
+    const pasted = await withRooms.evaluate(async () => { const [item] = await navigator.clipboard.read(), b = await item.getType("image/png"), i = await createImageBitmap(b); return [item.types, i.width, i.height]; });
+    same(pasted, [["image/png"], 1080, 1924], "with the card on the clipboard");
+    // Where the browser has no clipboard for pictures (plain http on the home network): the file, and words that fit.
+    await withRooms.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }));
+    const [saved, rooms2] = await Promise.all([withRooms.waitForEvent("download"), ctx.waitForEvent("page"), acts.nth(1).click()]);
+    ok(saved.suggestedFilename().endsWith("-songs.png") && rooms2.url().includes("thebackrooms.app"), "without one the picture is downloaded");
+    await withRooms.locator("#toast", { hasText: "it is in your downloads" }).waitFor();
+    await ctx.close();
+    linked = false;
 
     // Other periods: only the cards a period can fill; nothing played gets its own words.
     same(await menu("This month"), ["This month", "November", "October", "September", "August", "July", "June", "May", "April", "March", "February", "January"], "the month menu: this month, then this year's earlier months");

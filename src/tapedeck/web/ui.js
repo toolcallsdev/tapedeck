@@ -49,7 +49,7 @@ document.addEventListener("focusin", (e) => { if (HELD.length && heldPage().cont
 document.addEventListener("keydown", (e) => {
   const top = HELD.at(-1);
   if (e.key !== "Tab" || !top || e.target.closest("#menu, #toast, #play-prompt")) return;
-  const all = [...top.querySelectorAll("button, a[href], input, select, textarea, summary, [tabindex='0']")].filter((n) => !n.disabled && n.tabIndex >= 0 && n.checkVisibility({ visibilityProperty: true }));
+  const all = [...top.querySelectorAll("button, a[href], input, select, textarea, summary, [tabindex='0']")].filter((n) => !n.disabled && n.tabIndex >= 0 && (!n.checkVisibility || n.checkVisibility({ visibilityProperty: true })));
   if (!all.length) return;
   const k = all.indexOf(document.activeElement);  // every step is ours: Safari's own Tab skips buttons and would leave
   e.preventDefault();
@@ -164,6 +164,7 @@ function tabs(options, sel, pick, { look = "chips", key = "", label = "" } = {})
     if (!c || !c.offsetWidth) { placed = false; return; }
     const was = key && TAB_WAS.get(key);
     if (!placed && was) { x.snap(was[0]); w.snap(was[1]); placed = true; }
+    if (el.scrollWidth > el.clientWidth) el.scrollLeft = c.offsetLeft + c.offsetWidth / 2 - el.clientWidth / 2;  // more tabs than fit: the chosen one shows
     if (!placed) { x.snap(c.offsetLeft); w.snap(c.offsetWidth); placed = true; paint(); return; }
     x.to = c.offsetLeft; w.to = c.offsetWidth;
     move(run);

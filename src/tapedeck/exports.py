@@ -169,6 +169,21 @@ class Export:
             return cls({path.name: lambda: path.open("rb")})
         raise ValueError("Choose the zip file or folder your music service sent you")
 
+    @classmethod
+    def from_open(cls, f) -> "Export":
+        """The zip in an open file, which may have no name on disk."""
+        walk = _Walk()
+        try:
+            if not zipfile.is_zipfile(f):
+                raise ValueError("Choose the zip file or folder your music service sent you")
+            try:
+                return cls(_zip_files(walk.stack.enter_context(walk.open_zip(f)), "", 0, walk), walk.stack)
+            except _ARCHIVE_ERRORS as e:
+                raise _archive_error(e) from e
+        except BaseException:
+            walk.stack.close()
+            raise
+
     def names(self) -> list[str]:
         return list(self.files)
 

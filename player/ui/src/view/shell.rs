@@ -62,6 +62,9 @@ impl App {
         if let Some(m) = self.account_menu() {
             layers = layers.push(m);
         }
+        if let Some(m) = self.card_menu_overlay() {
+            layers = layers.push(m);
+        }
         if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }
@@ -199,11 +202,12 @@ impl App {
                 .fills(th::FILL_1, th::FILL_2, th::FILL_1, d / 2.0)
                 .grow(0.04);
             let menu = open.then(|| {
-                w::menu_box(vec![
-                    w::menu_row(icon::PLAYLIST, "New playlist", th::TEXT, Message::NewPlaylist(None)),
-                    w::menu_row(icon::LINK, "Import from a link", th::TEXT, Message::ImportPrompt),
-                    w::menu_row(icon::DOWNLOAD, "Bring your library", th::TEXT, Message::Go(Route::Import)),
-                ])
+                let mut rows = vec![w::menu_row(icon::PLAYLIST, "New playlist", th::TEXT, Message::NewPlaylist(None))];
+                if self.may().import {
+                    rows.push(w::menu_row(icon::LINK, "Import from a link", th::TEXT, Message::ImportPrompt));
+                    rows.push(w::menu_row(icon::DOWNLOAD, "Bring your library", th::TEXT, Message::Go(Route::Import)));
+                }
+                w::menu_box(rows)
             });
             let menu = w::popup(plus, menu, Message::OpenMenu(None));
             if rail { menu.left().into() } else { menu.into() }
@@ -317,7 +321,7 @@ impl App {
         let head = row![
             w::t("Your Library", th::PAGE_TITLE_390, th::TEXT),
             Space::new().width(Length::Fill),
-            w::icon_button(icon::LINK, th::ICON_390, th::TEXT_2, (!self.playlists_forbidden()).then_some(Message::ImportPrompt)),
+            w::icon_button(icon::LINK, th::ICON_390, th::TEXT_2, (!self.playlists_forbidden() && self.may().import).then_some(Message::ImportPrompt)),
             w::icon_button(icon::PLUS, th::ICON_390, th::TEXT_2, (!self.playlists_forbidden()).then_some(Message::NewPlaylist(None))),
         ]
         .align_y(iced::Center);

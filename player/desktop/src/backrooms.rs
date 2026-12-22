@@ -634,7 +634,7 @@ impl Bridge {
                 if let Some(profile) = &mut app.backrooms {
                     profile.asking = Some(question);
                 }
-                notice(app, "Backrooms: choose on your Profile page whether this server may keep your link.")
+                notice(app, "Backrooms: choose in Settings whether this server may keep your link.")
             }
         }
     }

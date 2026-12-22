@@ -142,6 +142,8 @@ impl App {
             Route::Likes => self.likes_view(),
             Route::History => self.history_view(),
             Route::Activity => self.activity_view(),
+            Route::Settings => self.settings_view(),
+            Route::TurnedDown => self.turned_down_view(),
             Route::Privacy => self.privacy_view(),
             Route::System => self.system_view(),
             Route::Profile => self.profile_view(),
@@ -170,7 +172,15 @@ impl App {
     /// Account menu under the top-bar button: who is signed in, and Sign out.
     fn account_menu(&self) -> Option<El<'_>> {
         let (name, sub) = match self.account.as_ref()? {
-            Load::Ready(w) => (w.username.clone().unwrap_or_else(|| w.account.clone()), format!("Signed in, {} scope", w.scope)),
+            Load::Ready(w) => {
+                let user = w.username.as_ref().unwrap_or(&w.account);
+                let role = match w.role.as_deref() {
+                    Some("owner") => " \u{b7} Owner",
+                    Some("admin") => " \u{b7} Admin",
+                    _ => "",
+                };
+                (w.display_name.clone().unwrap_or_else(|| user.clone()), format!("@{user}{role}"))
+            }
             Load::Failed(e) => ("Account".to_owned(), e.clone()),
             _ => ("Account".to_owned(), "Checking…".to_owned()),
         };
@@ -186,11 +196,10 @@ impl App {
             go(icon::CLOCK_BACK, "Listening history".to_owned(), Route::History),
             go(icon::DOWNLOAD, activity, Route::Activity),
             w::menu_divider(),
-            go(icon::SHIELD_CHECK, "Privacy".to_owned(), Route::Privacy),
-            go(icon::HARD_DRIVES, "Server".to_owned(), Route::System),
+            go(icon::GEAR, "Settings".to_owned(), Route::Settings),
         ];
-        if self.is_admin() {
-            rows.push(go(icon::USERS, "Admin dashboard".to_owned(), Route::Admin));
+        if let Some(r) = self.manage_route() {
+            rows.push(go(icon::HARD_DRIVES, "Manage server".to_owned(), r));
         }
         // Friends and the jam have their button in the top bar; the phone layout has only this menu.
         if self.has_social() && self.narrow() {

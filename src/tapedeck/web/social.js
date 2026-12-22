@@ -3,8 +3,8 @@
 "use strict";
 
 const BACKROOMS = "https://thebackrooms.app";
-const FRIENDS_EVERY = 30000;
-const SOCIAL = { friends: null, drawn: "", withMe: [], invites: [], elsewhere: null, turnedDown: new Set(), timer: null };
+const FRIENDS_EVERY = 30000, INVITES_EVERY = 10000;  // whoever invites you is waiting
+const SOCIAL = { link: null, friends: null, drawn: "", withMe: [], invites: [], elsewhere: null, turnedDown: new Set(), timer: null };
 
 // ---------- people ----------
 function faces(list, most = 5) {
@@ -94,6 +94,7 @@ async function listenAlong(f) {
 }
 // Friends and jams: the right panel on a wide window, a page on a phone. The jam (or how to start one) is on top.
 function friendsPanel() {
+  if (!allowed("social")) return [h("div", { class: "side-none" }, h("b", { text: "Jams and sharing are off for you" }), h("p", { text: "Ask the owner of this server to let you use them." }))];
   const d = SOCIAL.friends, out = [];
   if (jam.on) out.push(jamCard());
   else {
@@ -118,7 +119,7 @@ function friendRow(f) {
 }
 function vFriends() {
   fresh();
-  if (!PHONE()) { openRight("friends"); vHome(); return; }
+  if (!PHONE()) { openRight("friends"); location.replace("#/discover"); return; }
   view.replaceChildren(pageHead("Friends", { back: "#/discover" }), h("div", { id: "friends-page", class: "right-b friends-page" }));
   drawFriends();
   loadFriends();
@@ -127,12 +128,6 @@ function drawFriends() {
   if (R.what === "friends") drawRight();
   const p = $("#friends-page");
   if (p) p.replaceChildren(...friendsPanel());
-}
-// Privacy page: the switch behind "Share what I play".
-function sharingPanel() {
-  const row = h("div", { class: "box" }), all = sect("What people on this server see", "Show the others here the song you are playing, or your last one.", row);
-  api("/api/social/settings").then((s) => row.append(setRow("users", "Share what I play", "Songs you hide from agents never show", toggle(s.share_listening, "Share what I play", setSharing)))).catch(() => all.remove());
-  return all;
 }
 
 // ---------- shared playlists ----------
@@ -227,7 +222,7 @@ async function leavePlaylist(d) {
 
 // ---------- jams ----------
 const JAM_OVER = { host_left: "The host ended the jam", host_lost: "The jam ended: the host lost connection", removed: "The host removed you from the jam", lost: "You're no longer in the jam" };
-const jamDo = (p) => { if (p) p.catch((err) => toast(err.message, true)); };
+const jamDo = async (p) => { try { await p; } catch (err) { toast(err.message, true); return false; } };  // false: it did not happen
 function jamAdd(tracks, next = false) {
   const songs = tracks.filter((t) => t.video_id).slice(0, 200);
   if (songs.length) jamDo(jam.act("add", { tracks: songs, next: next && jam.state.can_control }).then(() => toast(songs.length === 1 ? `Added to the jam: ${songs[0].title}` : `Added ${songs.length} songs to the jam`)));
@@ -353,7 +348,7 @@ async function openJamSheet() {
         ask.map((p) => { const b = pillButton("Invite", () => {
           asked.add(p.id); invite({ people: [p.id] }).then(SOCIAL.drawSheet).catch((err) => { asked.delete(p.id); toast(err.message, true); SOCIAL.drawSheet(); });
         }); b.disabled = asked.has(p.id); return personRow(p, asked.has(p.id) ? "Invited" : null, b); }))),
-      host ? h("div", { class: "sheet-row" }, h("div", { class: "two" }, h("b", { text: "Guests can change what plays" })), toggle(s.guest_control, "Guests can change what plays", (on) => { jamDo(jam.act("guest_control", { on })); })) : s.can_control ? null : h("p", { class: "muted", text: "Only the host changes what's playing. You can add songs." }),
+      host ? h("div", { class: "sheet-row" }, h("div", { class: "two" }, h("b", { text: "Guests can change what plays" })), toggle(s.guest_control, "Guests can change what plays", (on) => jamDo(jam.act("guest_control", { on })))) : s.can_control ? null : h("p", { class: "muted", text: "Only the host changes what's playing. You can add songs." }),
       h("div", { class: "sheet-end" }, pillButton(host ? "End the jam for everyone" : "Leave the jam", leaveJam, "danger"))].filter(Boolean));
   };
   SOCIAL.drawSheet();
@@ -382,16 +377,20 @@ function startSocial() {
   stopSocial();
   loadJams(true);
   loadFriends();
+  loadBackrooms().catch(() => {});  // an older server, or an account that can't have a link: no Backrooms buttons
+  let last = Date.now();
   SOCIAL.timer = setInterval(() => {
     if (document.visibilityState !== "visible" || !TOKEN) return;
     if (!jam.on) loadJams();
+    if (Date.now() - last < FRIENDS_EVERY - 1000) return;
+    last = Date.now();
     if (["discover", "friends"].includes(routeName()) || R.what === "friends") loadFriends();
-  }, FRIENDS_EVERY);
+  }, INVITES_EVERY);
 }
 function stopSocial() {
   clearInterval(SOCIAL.timer);
   jam.stop();
-  Object.assign(SOCIAL, { friends: null, drawn: "", withMe: [], invites: [], elsewhere: null });
+  Object.assign(SOCIAL, { link: null, friends: null, drawn: "", withMe: [], invites: [], elsewhere: null });
   SOCIAL.turnedDown.clear();
   closeSheet();
   jamChanged();

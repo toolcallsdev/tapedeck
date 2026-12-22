@@ -3,7 +3,7 @@
 Base URL: `http://<your-server>:4540` (the default port; change it with `tapedeck serve --port` or `TAPEDECK_PORT`). Plain JSON over HTTP; no HTTP/2, websockets or WebP anywhere, so an iOS 13 client works too.
 
 ## Auth and scope
-- **Sign in with a username and password** (like Sonarr/Radarr): `POST /api/login {username, password}` → `{token, account, username}`. The token is this device's session; send it like any other token. `POST /api/logout` ends it. 401 = wrong pair, 403 = right, but an admin turned the account off, 429 = 8 wrong tries from one address in 10 minutes. Set logins on the server: `tapedeck account add NAME` (asks for a password), `tapedeck account password NAME [--username U]` (NAME can be `owner`; a new password signs that account's devices out). `whoami` also returns `username`.
+- **Sign in with a username and password** (like Sonarr/Radarr): `POST /api/login {username, password}` → `{token, account, username}`. The token is this device's session; send it like any other token. `POST /api/logout` ends it. 401 = wrong pair, 403 = right, but an admin turned the account off, 429 = 8 wrong tries from one address in 10 minutes. Set logins on the server: `tapedeck account add NAME` (asks for a password), `tapedeck account password NAME [--username U]` (NAME can be `owner`; a new password signs that account's devices out). `whoami` also returns `username` and `history_encrypted`.
 - **Pair a phone with a QR code** (no password typed on the phone):
   - `POST /api/pair` (signed in; agent tokens get 403) → `{code, expires_in, expires_at}`. `code` is 12 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; it works once and expires after `expires_in` seconds (300). The server keeps only its SHA-256, and one waiting code per account: a new code, a new password or removing the account voids the old one. Show it as `XXXX-XXXX-XXXX` and as a QR code holding `tapedeck://pair-login?server=<URL-encoded server address>&code=<code>`. The link never holds a token or a password.
   - `POST /api/pair/claim {code}` (no token) → `{token, account, username}`, exactly like `/api/login`: a new session for the account that made the code, with the rights a password sign-in gives. Dashes, spaces and lowercase in `code` are ignored. 400 = no code, 401 = wrong, used or expired code (all three look the same), 429 = 8 wrong tries from one address in 10 minutes (shared with wrong passwords). `username` is null when the account has no username and password (an owner signed in with the env token).
@@ -23,9 +23,9 @@ Base URL: `http://<your-server>:4540` (the default port; change it with `tapedec
 Errors are `{"error": "..."}` with:
 - 400: bad input;
 - 401: no or wrong token;
-- 403: owner-only, or a permission the owner turned off;
+- 403: owner-only, or something the owner doesn't let you do (the sentence says whom to ask);
 - 404: not found;
-- 409: undo of a job that is still running, or a username that is taken;
+- 409: undo of a job that is still running, a username that is taken, a setting that is fixed where the server is started, or something that would lose an encrypted history;
 - 413, 415: a picture that is too large, or in another format;
 - 502: YouTube or Spotify upstream, including "YouTube refused the audio".
 
@@ -34,11 +34,11 @@ Errors are `{"error": "..."}` with:
 
 | Method | Path | Returns |
 |---|---|---|
-| GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week`, `downloads`, `playlists`, and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
+| GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
 | POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
-| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled}`, all or nothing. Disabling signs them out everywhere and keeps their data |
+| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere and keeps their data |
 | DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays |
-| POST | `/api/admin/users/{account}/password` | body `{password}` → `{ok, signed_out}`; ends every session, pairing code and old account token |
+| POST | `/api/admin/users/{account}/password` | body `{password, forget_history?}` → `{ok, signed_out}`; ends every session, pairing code and old account token. For someone with an encrypted history: 409 `{error, needs: "forget_history"}` until the body has `forget_history: true`, which erases that history, their likes and dislikes, and starts a new one, still encrypted |
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
 | GET | `/api/admin/overview` | `{server, storage, counts, navidrome, youtube, jobs, now_playing, activity}` for a dashboard; answers in about 2 s even when Navidrome or the music drive doesn't |
@@ -47,7 +47,47 @@ Errors are `{"error": "..."}` with:
 | GET | `/api/admin/jobs?limit=` | `{jobs}`: everyone's downloads and library imports, unfinished first |
 | POST | `/api/admin/library/scan` | asks Navidrome to rescan and measures the music folder again → 202 `{navidrome, measuring}`. Deletes nothing |
 
-A song the owner marked private reads `private: true, track: null` for every other admin.
+A song the owner marked private reads `private: true, track: null` for every other admin. So does every song of someone with an encrypted history, for everyone; their plays are missing from the activity list and the counts.
+
+## Encrypted listening history
+Off by default, for each person apart. While it is on, only that person's password opens what they listened to: not the server's owner, not an agent, not someone with a copy of the server's files.
+
+| Method | Path | Returns |
+|---|---|---|
+| PUT | `/api/privacy/encryption` | body `{on, password}` → `{history_encrypted, signed_out}`. Turning it on encrypts what is there and signs out their other devices (`signed_out` of them); turning it off opens everything again and signs out nobody. 403 `That password isn't right` (counts for the sign-in limit, then 429). 409 for a fixed token (owner, agent or old account token), while an import is running, or when part of the history is damaged |
+| POST | `/api/profile/password` | body `{current, password}` → `{ok, signed_out}`: your own new password. This device stays signed in, the others don't, and an encrypted history stays readable. 403, 409 and 429 as above |
+
+- **What it protects:** the files, their copies and backups made later, and everything the server answers. Whoever runs the server could still change its program to catch the password at sign-in.
+- **A forgotten password is a lost history.** Nobody can reset it. An admin can only give a new password together with an empty history (`forget_history`).
+- The key is random. It is stored only wrapped: by the password (scrypt), by each signed-in device's token and by a waiting pairing code (HKDF-SHA256). The server keeps only hashes of tokens and codes. Rows are AES-256-GCM.
+- In memory, a key lives as long as the request that brought it or the work it started (building a feed, an import). The opened history is dropped 10 minutes after its last use, and at once when the last device signs out.
+- Encrypted: plays, skips, finishes, likes, dislikes, and plays and likes brought over from another service. Kept in memory only for that person: the feed, lookups at other services, pictures, and a jam they are in (a restart ends it). While anyone on the server has it on, the log names no song.
+- Not encrypted: playlists, downloads, followed artists, onboarding picks, privacy rules, how many events there are and in which order they came, and when each device was last seen. Backups made earlier are not changed.
+- A session token opens the history too, and `?t=<token>` puts it in an address: a proxy in front of the server must not log addresses.
+- With the fixed owner token, or as an agent, an encrypted owner's history, recap, likes, taste, profile, export and `POST /api/events` answer 403. The feed and Autoplay answer as for a new account.
+- `tapedeck account password NAME` asks for the password so far as well (with `--password-stdin`: the second line) and keeps the history; `--forget-history` does without it and erases the history. `tapedeck account add NAME --encrypt-history` starts out encrypted.
+- Sharing what you play with people here still works, live: they see what plays now and never what played last. Plays of an encrypted owner no longer tune the anonymous YouTube visitor.
+
+### What people may do
+`may: {download, import, social}` says what someone may do right now: download music, import playlists, use jams and sharing. `may_set` has the same three, each `true`, `false`, or `null` when they follow the server's own rule (`people` in the settings below; everything is allowed until someone changes it). Change it with PATCH `{"may": {"download": false}}`; `null` makes them follow the server again. You can set it for people below your own rank.
+- The owner and admins always may. Agents follow `/api/permissions` instead.
+- What someone may not do answers 403 with a sentence, such as "Ask the owner of this server to let you download music". That covers `/api/downloads` (songs still waiting in line too), `/api/my/playlists/import`, `/api/my/import`, and every `/api/social/*` and `/api/jams*` route.
+- `/api/social/now` and `/api/backrooms/now` answer `{"shared": false}` instead, because players report every song.
+- While someone may not use jams and sharing, others don't see them, and the playlists they shared are closed. Both come back when they may again.
+
+### Server settings
+| Method | Path | Returns |
+|---|---|---|
+| GET | `/api/admin/settings` | `{name, library, library_ok, library_locked, sleep: "3-8", sleep_locked, navidrome: {url, user, has_password, locked}, people: {download, import, social}}` |
+| PATCH | `/api/admin/settings` | any of `{name, library, sleep, navidrome: {url?, user?, password?}, people: {…}}`, all or nothing → the whole object. It works at once and stays after a restart |
+| POST | `/api/admin/settings/navidrome/test` | body like `navidrome`; what is missing is taken from the saved sign-in → `{ok, detail}`. Saves nothing |
+
+- `name`: what the server is called, 40 characters at most. An empty name makes it "Tapedeck" again. Everyone reads it as `server_name` in `whoami`.
+- `library`: the music folder. Only the owner can change it. It must be a full path to a folder that exists on the server and that Tapedeck can write to. System folders, hidden folders and Tapedeck's own data folder are refused. Files are never moved: songs in the old folder stay there and keep playing. `library_ok` is false when the folder is gone or can't be written to; `library` is `null` when none is set.
+- `sleep`: seconds to wait between downloads, "least-most", up to 600.
+- `navidrome`: `password` is never returned. A new address needs the password again (400), because the saved one is sent to the saved address only. An empty `url` turns Navidrome off.
+- `*_locked: true`: the value was set in the environment where the server is started (Docker's `-e`, a service file). That wins, so changing it here answers 409. Values in the settings file `~/.config/tapedeck/env` are not locked: that file is where these routes save the folder, the pause and the Navidrome sign-in.
+- The port, the tokens, the data folder and `TAPEDECK_ON_STREAM_BLOCKED` can't be changed over HTTP.
 
 ## Profile pictures
 | Method | Path | Returns |
@@ -73,7 +113,7 @@ Search results, feed items and album tracks all have this shape:
 | Method | Path | Returns |
 |---|---|---|
 | GET | `/api/health` | `{ok, name:"tapedeck", version}`. No token needed; use it to detect the server. |
-| GET | `/api/whoami` | `{scope, account, username, permissions, role, display_name, avatar}`; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
+| GET | `/api/whoami` | `{scope, account, username, permissions, may, server_name, role, display_name, avatar}`; `may` is [what you may do](#what-people-may-do), to hide the rest; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
 | POST | `/api/check-stream` | owner: test that YouTube audio is reachable from the server's network now → `{youtube, detail}` |
@@ -91,6 +131,8 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
 | GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`) |
 | GET | `/api/likes` | `[Track]` |
+| GET | `/api/dislikes?limit=200` | the songs you don't want recommended, the last one first: `[{at, track}]` (`at` in seconds, 1000 at most). Your own account only; the agent token gets 403 |
+| DELETE | `/api/dislikes/{video_id}` | take it back: the song may be recommended again, and it does not become liked → `{removed: 1}`, or 404 when it isn't on the list |
 | GET | `/api/taste` | top artists `[{name, artist_id, score?}]` |
 | GET | `/api/history?limit=` | your own events, newest first: `[{id, ts, video_id, title, artist, album, cover, event}]` (person tokens only) |
 | DELETE | `/api/history` | clear your listening history (plays, finishes, skips). Likes and dislikes stay. Genius rebuilds from what's left. → `{removed}` |
@@ -105,7 +147,8 @@ Search results, feed items and album tracks all have this shape:
 | GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
 | GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |
-| GET, PUT, DELETE | `/api/backrooms` | owner only. The account's Backrooms link. The Mac app PUTs `{base, token, username, paused}` after it pairs or pauses sharing, so every device on the account shows in Backrooms. Only the server's owner account may PUT (anyone who runs the server can read what it stores); a person's account gets 403. The Mac app sends it without asking only to this computer's own server. It asks first, once per server and account, for an HTTPS server or a home-network IP address over plain HTTP (private IPv4, Tailscale's 100.64/10, IPv6 fc00::/7); it never sends it over plain HTTP to a hostname or a public address. Pausing sharing on a server that is not this computer's own sends DELETE instead. At every start the server removes the links stored for accounts other than the owner's (links from before only the owner could PUT), and logs how many. GET returns `{connected, username, paused}`, never the token. |
+| PATCH | `/api/backrooms` | the owner account only. `{"paused": bool}` pauses or resumes sharing for an app that doesn't have the link's token; it does what a PUT with `paused` does → the same answer as GET. 409 when nothing is linked |
+| GET, PUT, DELETE | `/api/backrooms` | owner only. The account's Backrooms link. The Mac app PUTs `{base, token, username, paused}` after it pairs or pauses sharing, so every device on the account shows in Backrooms. Only the server's owner account may PUT (anyone who runs the server can read what it stores); a person's account gets 403. The Mac app sends it without asking only to this computer's own server. It asks first, once per server and account, for an HTTPS server or a home-network IP address over plain HTTP (private IPv4, Tailscale's 100.64/10, IPv6 fc00::/7); it never sends it over plain HTTP to a hostname or a public address. Pausing sharing on a server that is not this computer's own sends DELETE instead. At every start the server removes the links stored for accounts other than the owner's (links from before only the owner could PUT), and logs how many. GET returns `{connected, username, paused, can_pause: true}`, never the token. |
 | POST | `/api/backrooms/now` | owner only. Body `{"now": {video_id, title, artist?, album?, position_ms, duration_ms?, paused} \| null}`. What this device plays (`null`: nothing). The server checks privacy rules, passes on only changes, and keeps a playing song alive in Backrooms until its end. Returns `{"shared": bool}`. |
 | POST | `/api/my/import` | people only. Start a library import from an account export (Spotify, Apple Music, Google Takeout): the zip as the raw body with `Content-Type: application/zip` (4 GB cap), or JSON `{"files": {"path/in/export": "text"}, "raw"?: {"path": "base64"}, "zips"?: {"path/in/export.zip": "base64"}}` picked out of a folder (`raw` carries files whose exact bytes matter, such as the Music app's UTF-16 text export; `zips` carries zips inside an unpacked export, such as Apple's `Tracks.json.zip`). 201 with the import below; 400 when no library is found; 409 while one runs. Formats: `docs/import-formats.md`. |
 | GET | `/api/my/import` | people only. The latest import or `null`: `{id, service, state: matching\|done\|failed, error, total, done, playlists, songs, likes, artists: {total, done, matched, added}, history: {plays, added}, missed: [label], missed_count}` (`history`: listening-history plays read from a Spotify export and how many were new). An import survives a server restart; importing the same export again adds only what is new. |
@@ -124,7 +167,7 @@ Search results, feed items and album tracks all have this shape:
 - Send `play` when a song starts.
 - Send `skip` only when the listener moves on before **30 s** (Spotify's rule). A listen past 30 s is never a skip.
 - Send `finish` when it ends naturally, or after 90% of it.
-- Send `like`, `unlike` and `dislike` from the UI.
+- Send `like`, `unlike` and `dislike` from the UI. A `dislike` is "Don't recommend this": from the next answer on, the song and other uploads of it are left out of the feed, radio and Autoplay, and a liked song is no longer liked. It stays in playlists, search and history. The last word on a song counts for all its uploads.
 - Include the whole Track, so the feed can show titles and covers without another lookup.
 
 Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, or on `?refresh=1`.

@@ -4,7 +4,7 @@
 //! scroll in, and the loading / empty states.
 
 use super::El;
-use crate::app::{App, Hover, Menu, Message, Route, RowAct, download_item, list_id, open_route};
+use crate::app::{App, Hover, Menu, Message, Route, RowAct, list_id, open_route};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use crate::fx;
 use crate::theme::{self as th, icon};
@@ -217,7 +217,7 @@ impl App {
             Act::Heart => {
                 fx::heart(self.is_liked(t), t.video_id.is_some().then(|| Message::Like(t.clone())), th::ICON_SM, th::BUTTON_SM_H).into()
             }
-            Act::Download => small(icon::DOWNLOAD, download_item(t).map(|d| Message::Download(d, t.title.clone()))),
+            Act::Download => small(icon::DOWNLOAD, self.download_of(t).map(|d| Message::Download(d, t.title.clone()))),
             Act::AddTo => {
                 let open = self.menu == Some(Menu::AddTo(i));
                 let toggle = Message::OpenMenu(if open { None } else { Some(Menu::AddTo(i)) });
@@ -261,18 +261,69 @@ impl App {
         if t.artist_id.is_some() {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
-        if let Some(d) = download_item(t) {
+        if let Some(d) = self.download_of(t) {
             rows.push(w::menu_row(icon::DOWNLOAD, "Download", th::TEXT, Message::Download(d, t.title.clone())));
         }
         // Not in a playlist someone shared for listening only: the server would refuse.
         if matches!(self.route, Route::MyPlaylist(_)) && self.open_playlist().is_none_or(|p| p.role.as_deref() != Some("viewer")) {
             rows.push(w::menu_row(icon::TRASH, "Remove from playlist", th::DANGER, Message::RowAction(i, RowAct::Remove)));
         }
+        if self.can_turn_down(t) {
+            rows.push(item(icon::PROHIBIT, "Don't recommend this", RowAct::NotForMe));
+        }
         if self.is_owner() {
             rows.push(item(icon::EYE_SLASH, "Hide from agents", RowAct::Hide));
         }
         if let Some(job) = t.job.filter(|_| self.is_owner()) {
             rows.push(w::menu_row(icon::UNDO, "Undo this download", th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
+        }
+        w::menu_box(rows)
+    }
+
+    /// A song the app may be told to stop suggesting (one it can play, asked by a person).
+    pub(crate) fn can_turn_down(&self, t: &Track) -> bool {
+        t.kind == Kind::Song && t.video_id.is_some() && !self.playlists_forbidden()
+    }
+
+    /// The menu of a cover card, where it was pressed: kept inside the window, closed by a press anywhere else.
+    pub(crate) fn card_menu_overlay(&self) -> Option<El<'_>> {
+        let (t, at, add) = self.card_menu.as_ref()?;
+        let menu = if *add { self.add_to_menu(t) } else { self.card_rows(t) };
+        let rows = if *add { th::ADD_MENU_ROWS as f32 + 2.0 } else { 9.0 };
+        let (w_, h_) = (th::MENU_W + th::S8, rows * th::MENU_ROW + th::S8);
+        let x = at.x.min(self.window.width - w_ - th::S8).max(th::S8);
+        let y = at.y.min(self.window.height - h_ - th::S8).max(th::S8);
+        let scrim = iced::widget::mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CardMenu(None))
+            .on_right_press(Message::CardMenu(None));
+        let placed = container(iced::widget::opaque(menu)).padding(Padding { top: y, left: x, ..Padding::ZERO });
+        Some(iced::widget::stack![iced::widget::opaque(scrim), placed].into())
+    }
+
+    fn card_rows<'a>(&'a self, t: &'a Track) -> El<'a> {
+        let item = |g: char, label: &'a str, a: RowAct| w::menu_row(g, label, th::TEXT, Message::CardAction(a));
+        let mut rows = Vec::new();
+        if self.can_add_to_playlist(t) {
+            rows.push(item(icon::PLUS, "Add to playlist", RowAct::AddTo));
+        }
+        if t.kind == Kind::Song {
+            rows.push(item(icon::SKIP_FORWARD, "Play next", RowAct::PlayNext));
+            rows.push(item(icon::QUEUE, "Add to queue", RowAct::AddToQueue));
+            if t.video_id.is_some() {
+                rows.push(item(icon::RADIO, "Start radio", RowAct::Radio));
+            }
+        }
+        if t.album_id.is_some() {
+            rows.push(item(icon::DISC, if t.kind == Kind::Album { "Open album" } else { "Go to album" }, RowAct::GoAlbum));
+        }
+        if t.artist_id.is_some() {
+            rows.push(item(icon::USER, if t.kind == Kind::Artist { "Open artist" } else { "Go to artist" }, RowAct::GoArtist));
+        }
+        if t.share_link().is_some() {
+            rows.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
+        }
+        if self.can_turn_down(t) {
+            rows.push(item(icon::PROHIBIT, "Don't recommend this", RowAct::NotForMe));
         }
         w::menu_box(rows)
     }
@@ -332,7 +383,9 @@ impl App {
             Space::new().height(th::CAPTION_LINE_GAP),
             w::one(sub, th::SECONDARY, th::TEXT_2),
         ];
-        fx::card(self.cover_of(t, PX_SHELF, th::COVER_SHELF, r), caption.into(), th::COVER_SHELF, open, play, playing && self.audio.is_playing(), focused).into()
+        fx::card(self.cover_of(t, PX_SHELF, th::COVER_SHELF, r), caption.into(), th::COVER_SHELF, open, play, playing && self.audio.is_playing(), focused)
+            .on_right(move |at| Message::CardMenu(Some(Box::new((t.clone(), at)))))
+            .into()
     }
 
     /// A titled shelf of cards that scrolls sideways.

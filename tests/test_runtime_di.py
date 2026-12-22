@@ -475,9 +475,9 @@ def test_import_library_and_agent_mcp_inherit_explicit_runtime(tmp_path, monkeyp
     seen_rt = []
     orig_bulk = service._bulk_thread
 
-    def spy_bulk(iid, account, ytm=None, runtime=None):
+    def spy_bulk(iid, account, ytm=None, runtime=None, key=None):
         seen_rt.append(runtime)
-        return orig_bulk(iid, account, ytm=ytm, runtime=runtime)
+        return orig_bulk(iid, account, ytm=ytm, runtime=runtime, key=key)
 
     monkeypatch.setattr(service, "_bulk_thread", spy_bulk)
 

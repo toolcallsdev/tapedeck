@@ -17,6 +17,8 @@ tapedeck-audio-native = { path = "../audio-native" }
 iced = { version = "0.14", features = ["advanced", "image", "tokio"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# A Wrapped card on the clipboard, on its way to a Backrooms story (iced's own clipboard takes text only).
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 rfd = { version = "0.18", default-features = false }
 trash = "5"
 # Cover artwork for Now Playing, and self-update (blocking client, always on a worker thread).
@@ -70,5 +72,5 @@ objc2-foundation = { version = "0.2.2", default-features = false, features = ["s
 # Now Playing (Control Center, media keys, AirPods): MediaPlayer.framework through the objc2 0.6 crates muda
 # already builds (no MediaPlayer binding crate: `nowplaying.rs` sends the few messages it needs itself).
 objc2-06 = { package = "objc2", version = "0.6" }
-foundation-03 = { package = "objc2-foundation", version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSDictionary", "NSData", "NSGeometry", "NSObject"] }
+foundation-03 = { package = "objc2-foundation", version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSDictionary", "NSData", "NSGeometry", "NSObject", "NSNotification", "NSOperation", "block2"] }
 block2 = "0.6"

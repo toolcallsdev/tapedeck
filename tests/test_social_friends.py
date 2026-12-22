@@ -112,7 +112,13 @@ def test_a_song_that_cannot_be_checked_is_private(world, deck_env):
     assert friends(world.sara) == []
 
 
-def test_pausing_the_backrooms_link_hides_the_owner_here_too(world, monkeypatch):
+def _pause(world, link, how, on):
+    """Both ways to pause: the Mac app hands the link over again, any other app only says so."""
+    world.owner.ok(how, "/api/backrooms", {**link, "paused": on} if how == "PUT" else {"paused": on})
+
+
+@pytest.mark.parametrize("how", ["PUT", "PATCH"])
+def test_pausing_the_backrooms_link_hides_the_owner_here_too(world, monkeypatch, how):
     from tapedeck import backrooms
     monkeypatch.setattr(backrooms, "_send", lambda *a, **k: 200)
     link = {"base": "https://thebackrooms.app", "username": "alice", "paused": False,
@@ -121,7 +127,7 @@ def test_pausing_the_backrooms_link_hides_the_owner_here_too(world, monkeypatch)
     world.owner.ok("PUT", "/api/backrooms", link)
     world.owner.ok("POST", "/api/backrooms/now", now(A))
     assert friends(world.sara)[0]["track"]["title"] == "Song A", "the web player's Backrooms report counts here too"
-    world.owner.ok("PUT", "/api/backrooms", {**link, "paused": True})
+    _pause(world, link, how, True)
     assert friends(world.sara) == []
 
 
@@ -159,7 +165,8 @@ def test_a_removed_account_leaves_nothing_behind(world):
 
 
 # ---- found in review -------------------------------------------------------------------------
-def test_what_played_while_paused_stays_private_after_resuming(world, monkeypatch):
+@pytest.mark.parametrize("how", ["PUT", "PATCH"])
+def test_what_played_while_paused_stays_private_after_resuming(world, monkeypatch, how):
     from tapedeck import backrooms
     monkeypatch.setattr(backrooms, "_send", lambda *a, **k: 200)
     monkeypatch.setattr(backrooms, "_private", lambda *a: False)
@@ -171,7 +178,7 @@ def test_what_played_while_paused_stays_private_after_resuming(world, monkeypatc
     played(world, "owner", A, 50)
     world.owner.ok("POST", "/api/social/now", now(A))
     world.clock.tick(1)
-    world.owner.ok("PUT", "/api/backrooms", {**link, "paused": False})
+    _pause(world, link, how, False)
     assert friends(world.sara) == []
 
 

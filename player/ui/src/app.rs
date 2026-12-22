@@ -114,7 +114,13 @@ pub enum Route {
     Likes,
     History,
     Activity,
+    /// Everything a person can set, in one place.
+    Settings,
+    /// The songs this person asked not to be recommended.
+    TurnedDown,
+    /// What is hidden from AI agents and what they may do (opened from Settings).
     Privacy,
+    /// The server's own page, for one that has no admin pages yet.
     System,
     /// Friends as a page, in a window too narrow for the right panel.
     Friends,
@@ -242,10 +248,34 @@ pub enum RowAct {
     Undo(i64),
     /// Copy a link friends can open without Tapedeck.
     CopyLink,
+    /// "Don't recommend this".
+    NotForMe,
     /// Open the "Add to playlist" menu for this row.
     AddTo,
     /// Take this row out of the open playlist.
     Remove,
+}
+
+/// A picture as plain pixels, on its way to the clipboard.
+#[derive(PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({}x{})", self.width, self.height)
+    }
+}
+
+/// The question before the listening history is locked or opened.
+#[derive(Default)]
+pub struct LockForm {
+    pub on: bool,
+    pub password: String,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// One line of the History list: a day label, or entry `.0` of the loaded history.
@@ -449,6 +479,29 @@ pub enum Message {
     RowAction(usize, RowAct),
     /// A row menu action on item `.1` of feed shelf `.0` (narrow Quick picks).
     ShelfAction(usize, usize, RowAct),
+    /// A right press on a cover card: its menu, opened at that spot. `None` closes it.
+    CardMenu(Option<Box<(Track, iced::Point)>>),
+    CardAction(RowAct),
+    /// Keep this song out of everything the app suggests, and take that back.
+    NotForMe(Box<Track>),
+    NotForMeUndo,
+    /// What the server said to turning a song down, or to taking that back.
+    TurnedDown(u64, Box<Track>, Result<(), String>),
+    TakenBack(u64, Result<(), String>),
+    /// Settings: keep this computer awake while phones play from it (the desktop shell does it).
+    SetKeepOn(bool),
+    /// The songs turned down, for Settings and their own page.
+    TurnedDownLoaded(u64, Result<Vec<tapedeck_core::TurnedDown>, String>),
+    /// Recommend this one again.
+    TakeBack(Box<Track>),
+    /// Settings: lock (`true`) or open the listening history: asks for the password. `None` closes the question.
+    LockAsk(Option<bool>),
+    LockTyped(crate::admin::Secret),
+    LockGo,
+    LockDone(u64, bool, Result<u64, String>),
+    /// The story's card, for the desktop shell: put it on the clipboard and open the Backrooms.
+    StoryShare,
+    StoryToBackrooms(std::sync::Arc<Picture>),
     UndoJob(i64),
     Undone(Result<u64, String>),
     /// The Library filter field changed.
@@ -752,16 +805,20 @@ pub(crate) fn shuffled(rows: &[Track], mut seed: u64) -> Vec<Track> {
     out
 }
 
-/// Cut the story's card out of a picture of the window and write it to the Pictures folder.
-fn save_story(shot: &window::Screenshot, win: Size, card: Size, label: &str, k: usize) -> Result<std::path::PathBuf, String> {
+/// Where the story's card is in a picture of the window.
+fn card_in(shot: &window::Screenshot, win: Size, card: Size) -> iced::Rectangle<u32> {
     let s = shot.size.width as f32 / win.width.max(1.0);
-    let at = iced::Rectangle {
+    iced::Rectangle {
         x: ((win.width - card.width) / 2.0 * s).round().max(0.0) as u32,
         y: ((win.height - card.height) / 2.0 * s).round().max(0.0) as u32,
         width: (card.width * s).round() as u32,
         height: (card.height * s).round() as u32,
-    };
-    let cut = shot.crop(at).map_err(err)?;
+    }
+}
+
+/// Cut the story's card out of a picture of the window and write it to the Pictures folder.
+fn save_story(shot: &window::Screenshot, win: Size, card: Size, label: &str, k: usize) -> Result<std::path::PathBuf, String> {
+    let cut = shot.crop(card_in(shot, win, card)).map_err(err)?;
     let img = image::RgbaImage::from_raw(cut.size.width, cut.size.height, cut.rgba.to_vec()).ok_or("the picture came out empty")?;
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).ok_or("no home folder")?;
     let dir = std::path::PathBuf::from(home).join("Pictures").join("Tapedeck");
@@ -873,6 +930,14 @@ pub struct Bench {
     pub secs: f32,
     pub px_per_s: f32,
     pub done: bool,
+}
+
+/// What "Don't recommend this" took away, so Undo gives all of it back.
+struct TurnDown {
+    song: Track,
+    feed: Option<Feed>,
+    likes: Option<Vec<Track>>,
+    liked: bool,
 }
 
 #[derive(Default)]
@@ -1029,6 +1094,18 @@ pub struct App {
     pub(crate) story: Option<(usize, Instant)>,
     pub(crate) story_shot: bool,
     pub(crate) story_saved: bool,
+    /// The menu of a cover card: its item, where it opens, and whether it shows the playlists to add to.
+    pub(crate) card_menu: Option<(Track, iced::Point, bool)>,
+    /// The song last said no to, and Home as it was before, for Undo.
+    not_for_me: Option<TurnDown>,
+    /// Songs whose "Don't recommend" is on its way, and what to send after it if that was undone meanwhile.
+    turning: HashMap<String, Option<tapedeck_core::Event>>,
+    /// "Keep my music on" for a server on this computer; `None` where there is no such switch.
+    pub keep_on: Option<bool>,
+    pub(crate) turned_down: Load<Vec<tapedeck_core::TurnedDown>>,
+    pub(crate) lock: Option<LockForm>,
+    /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
+    story_share: bool,
     /// Which size of the huge page title fits, by title and width.
     pub(crate) title_fit: std::cell::RefCell<HashMap<(String, u32), usize>>,
     /// When the app started (skeleton pulse phase).
@@ -1407,6 +1484,13 @@ impl App {
             story: None,
             story_shot: false,
             story_saved: false,
+            card_menu: None,
+            not_for_me: None,
+            turning: HashMap::new(),
+            keep_on: None,
+            turned_down: Load::Idle,
+            lock: None,
+            story_share: false,
             started: now,
             toast: None,
             toast_seq: 0,
@@ -1672,6 +1756,16 @@ impl App {
     }
 
     /// Owner scope: hide-from-agents, privacy changes, history and undo are offered.
+    /// What this account may do here; a server without such a setting allows everything.
+    pub(crate) fn may(&self) -> tapedeck_core::May {
+        self.whoami.as_ref().and_then(|w| w.may).unwrap_or_default()
+    }
+
+    /// How to download this, where the person may.
+    pub(crate) fn download_of(&self, t: &Track) -> Option<DownloadItem> {
+        self.may().download.then(|| download_item(t)).flatten()
+    }
+
     pub(crate) fn is_owner(&self) -> bool {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
     }
@@ -2021,6 +2115,7 @@ impl App {
                 let c = self.client.clone();
                 Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
+            Route::TurnedDown => self.load_turned_down(),
             Route::Activity => self.load_jobs(),
             Route::System => {
                 let c = self.client.clone();
@@ -2030,7 +2125,7 @@ impl App {
                     Task::perform(async move { c.proxy_status().await.map_err(err) }, move |r| Message::ProxyLoaded(session, r)),
                 ])
             }
-            Route::Privacy => {
+            Route::Privacy | Route::Settings => {
                 let c = self.client.clone();
                 let c2 = c.clone();
                 let c3 = c.clone();
@@ -2039,6 +2134,7 @@ impl App {
                     Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                     Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
                     self.load_status(),
+                    self.load_turned_down(),
                 ])
             }
             Route::Profile => {
@@ -2257,12 +2353,22 @@ impl App {
     }
 
     pub fn toast(&mut self, text: String) -> Task<Message> {
+        self.toast_for(text, motion::TOAST_STAY)
+    }
+
+    /// One with a button stays as long as an error does: there has to be time to reach it.
+    fn toast_for(&mut self, text: String, stay: Duration) -> Task<Message> {
         self.toast_seq += 1;
         let id = self.toast_seq;
         self.toast = Some((id, text, Instant::now()));
         self.toast_retry = None;
         self.toast_action = None;
-        Task::perform(sleep(motion::TOAST_STAY), move |_| Message::ToastExpired(id))
+        Task::perform(sleep(stay), move |_| Message::ToastExpired(id))
+    }
+
+    /// A toast from the desktop shell.
+    pub fn say(&mut self, text: String) -> Task<Message> {
+        self.toast(text)
     }
 
     /// A toast with Retry and close that stays 6 s (states.png, Error).
@@ -2437,6 +2543,10 @@ impl App {
     fn enter(&mut self, route: Route) -> Task<Message> {
         self.hover = None;
         self.menu = None;
+        self.card_menu = None;
+        self.account = None;
+        self.lock = None; // no password stays behind on a page that was left
+        self.admin.forget_typed();
         if let Some(m) = &mut self.desktop_menu {
             m.open = false;
         }
@@ -2513,26 +2623,15 @@ impl App {
                 }
                 Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
+            Route::TurnedDown => self.load_turned_down(),
             Route::NowPlaying => self.load_lyrics(),
             // Opening the login page checks the address in the form at once.
             Route::Login => self.update(Message::CheckHealth(self.health_seq)),
             Route::Search => self.want_search_covers(),
-            Route::System => {
+            Route::System => self.enter_system(),
+            Route::Privacy | Route::Settings => {
                 let session = self.session_gen;
-                if !matches!(self.status, Load::Ready(_)) {
-                    self.status = Load::Loading;
-                }
-                if !matches!(self.proxy, Load::Ready(_)) {
-                    self.proxy = Load::Loading;
-                }
-                Task::batch([
-                    self.load_status(),
-                    self.load_jobs(),
-                    Task::perform(async move { c.proxy_status().await.map_err(err) }, move |r| Message::ProxyLoaded(session, r)),
-                ])
-            }
-            Route::Privacy => {
-                let session = self.session_gen;
+                self.lock = None;
                 self.reset_taste_confirm = false;
                 self.history_confirm = false;
                 if !matches!(self.permissions, Load::Ready(_)) {
@@ -2550,6 +2649,7 @@ impl App {
                     Task::perform(async move { c.permissions().await.map_err(err) }, move |r| Message::PermissionsLoaded(session, r)),
                     Task::perform(async move { c2.private_rules().await.map_err(err) }, move |r| Message::RulesLoaded(session, r)),
                     Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
+                    self.load_turned_down(),
                     self.load_status(),
                 ])
             }
@@ -2769,7 +2869,7 @@ impl App {
                 None => Task::none(),
             },
             Action::Download => match track {
-                Some(t) => match download_item(&t) {
+                Some(t) => match self.download_of(&t) {
                     Some(d) => self.update(Message::Download(d, t.title.clone())),
                     None => Task::none(),
                 },
@@ -2918,8 +3018,7 @@ impl App {
                 self.name_edit = None;
                 self.avatar_busy = false;
                 self.story = None;
-                (self.story_shot, self.story_saved) = (false, false);
-                self.lan = None;
+                (self.story_shot, self.story_saved, self.story_share) = (false, false, false);
                 self.import_session += 1;
                 self.session_gen += 1;
                 self.search_seq += 1;
@@ -2987,6 +3086,11 @@ impl App {
                 self.lyrics_retried.clear();
                 self.liked.clear();
                 self.whoami = None;
+                self.turned_down = Load::Idle;
+                self.lock = None;
+                self.not_for_me = None;
+                self.turning.clear();
+                self.card_menu = None;
                 self.admin = Default::default();
                 self.social = Default::default();
                 self.queue.unmirror();
@@ -3257,7 +3361,7 @@ impl App {
                 if let Some(m) = &mut self.desktop_menu {
                     m.open = false;
                 }
-                self.account = Some(Load::Loading);
+                self.account = Some(self.whoami.clone().map_or(Load::Loading, Load::Ready));
                 self.load_whoami()
             }
             Message::DesktopMenu(open) => {
@@ -3642,6 +3746,149 @@ impl App {
                 let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
                 Task::batch([Task::perform(async move { c.event(&t, ev).await.ok() }, |_| Message::Ignore), self.toast(msg), prune])
             }
+            Message::CardMenu(m) => {
+                self.menu = None;
+                self.card_menu = m.map(|b| (b.0, b.1, false));
+                Task::none()
+            }
+            Message::CardAction(RowAct::AddTo) => {
+                let Some((t, _, add)) = &mut self.card_menu else { return Task::none() };
+                *add = true;
+                let song = t.clone();
+                Task::batch([self.load_my_playlists(), self.playlists_with(Some(song))])
+            }
+            Message::CardAction(a) => {
+                let Some((t, _, _)) = self.card_menu.take() else { return Task::none() };
+                self.row_act(t, a)
+            }
+            Message::NotForMe(t) => {
+                let Some(v) = t.video_id.clone() else { return Task::none() };
+                let before = TurnDown { song: (*t).clone(), feed: self.feed.ready().cloned(), likes: self.likes.ready().cloned(), liked: self.is_liked(&t) };
+                if let Load::Ready(f) = &mut self.feed {
+                    for s in &mut f.shelves {
+                        s.items.retain(|x| x.video_id.as_ref() != Some(&v));
+                    }
+                    f.shelves.retain(|s| !s.items.is_empty());
+                    save_cached_feed(&self.login.0, f);
+                }
+                if let Load::Ready(l) = &mut self.likes {
+                    l.retain(|x| x.video_id.as_ref() != Some(&v));
+                }
+                self.liked.insert(v, false);
+                self.menu = None;
+                self.hover = None;
+                self.focus = None;
+                let (c, session) = (self.client.clone(), self.session_gen);
+                let song = (*t).clone();
+                self.not_for_me = Some(before);
+                let said = self.toast_for("We won't recommend this again".into(), motion::ERROR_TOAST_STAY);
+                self.toast_action = Some(("Undo", Message::NotForMeUndo));
+                // Said, undone and said again before the first answer: the one on its way does it.
+                if t.video_id.clone().is_some_and(|v| self.turning.insert(v, None).is_some()) {
+                    return said;
+                }
+                Task::batch([
+                    said,
+                    Task::perform(async move { c.event(&song, tapedeck_core::Event::Dislike).await.map(|_| ()).map_err(err) }, move |r| Message::TurnedDown(session, t.clone(), r)),
+                ])
+            }
+            Message::TurnedDown(s, _, Err(e)) | Message::TakenBack(s, Err(e)) | Message::TurnedDownLoaded(s, Err(e)) | Message::LockDone(s, _, Err(e))
+                if s == self.session_gen && signed_out(&e) =>
+            {
+                self.update(Message::SignOut)
+            }
+            Message::TurnedDown(session, _, _) if session != self.session_gen => Task::none(),
+            // Undone while it was on its way: the opinion that takes it back goes after it, never before.
+            Message::TurnedDown(_, t, Ok(())) => match t.video_id.as_ref().and_then(|v| self.turning.remove(v)).flatten() {
+                Some(event) => self.take_back(*t, event),
+                None => Task::none(),
+            },
+            // It was not saved: the song is back where it was, and the toast says so.
+            Message::TurnedDown(_, t, Err(e)) => {
+                if t.video_id.as_ref().and_then(|v| self.turning.remove(v)).flatten().is_some() {
+                    return Task::none(); // it was undone already, and never saved
+                }
+                if self.not_for_me.as_ref().is_some_and(|n| n.song.video_id == t.video_id) {
+                    self.turn_back_up();
+                }
+                self.error_toast(format!("Not saved: {e}"), Message::NotForMe(t))
+            }
+            Message::NotForMeUndo => {
+                let Some((t, liked)) = self.turn_back_up() else { return Task::none() };
+                self.toast = None;
+                self.toast_action = None;
+                // "Unlike" is the neutral word: neither liked nor turned down, on every server version.
+                let event = if liked { tapedeck_core::Event::Like } else { tapedeck_core::Event::Unlike };
+                if let Some(next) = t.video_id.as_ref().and_then(|v| self.turning.get_mut(v)) {
+                    *next = Some(event);
+                    return Task::none();
+                }
+                self.take_back(t, event)
+            }
+            Message::TakenBack(session, _) if session != self.session_gen => Task::none(),
+            Message::TakenBack(_, Ok(())) => Task::none(),
+            // The server still has it turned down: ask it what is true now.
+            Message::TakenBack(_, Err(e)) => {
+                let said = self.toast(format!("Not saved, it still isn't recommended: {e}"));
+                let c = self.client.clone();
+                let session = self.session_gen;
+                let likes = if matches!(self.likes, Load::Ready(_)) {
+                    Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
+                } else {
+                    Task::none()
+                };
+                Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
+            }
+            Message::SetKeepOn(_) | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
+            Message::TurnedDownLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::TurnedDownLoaded(_, r) => {
+                self.turned_down = r.map_or_else(Load::Failed, Load::Ready);
+                let covers: Vec<Track> = self.turned_down.ready().map_or(Vec::new(), |l| l.iter().map(|d| d.track.clone()).collect());
+                self.want_covers(covers.iter(), crate::covers::PX_SMALL, true)
+            }
+            Message::TakeBack(t) => {
+                if let Load::Ready(l) = &mut self.turned_down {
+                    l.retain(|d| d.track.video_id != t.video_id);
+                }
+                let said = self.toast(format!("{} can be recommended again", t.title));
+                Task::batch([said, self.take_back(*t, tapedeck_core::Event::Unlike)])
+            }
+            Message::LockAsk(on) => {
+                self.lock = on.map(|on| LockForm { on, ..Default::default() });
+                Task::none()
+            }
+            Message::LockTyped(p) => {
+                if let Some(l) = &mut self.lock {
+                    l.password = p.0;
+                    l.error = None;
+                }
+                Task::none()
+            }
+            Message::LockGo => {
+                let Some(l) = self.lock.as_mut().filter(|l| !l.busy && !l.password.is_empty()) else { return Task::none() };
+                l.busy = true;
+                let (c, session, on, p) = (self.client.clone(), self.session_gen, l.on, l.password.clone());
+                Task::perform(async move { c.encrypt_history(on, &p).await.map_err(err) }, move |r| Message::LockDone(session, on, r))
+            }
+            Message::LockDone(session, _, _) if session != self.session_gen => Task::none(),
+            Message::LockDone(_, on, Ok(n)) => {
+                self.lock = None;
+                if let Some(w) = &mut self.whoami {
+                    w.history_encrypted = Some(on);
+                }
+                let devices = match n {
+                    0 => String::new(),
+                    1 => ". 1 other device was signed out".to_owned(),
+                    n => format!(". {n} other devices were signed out"),
+                };
+                self.toast(format!("{}{devices}", if on { "Your listening history is encrypted" } else { "Your listening history is not encrypted any more" }))
+            }
+            Message::LockDone(_, _, Err(e)) => {
+                let Some(l) = &mut self.lock else { return self.toast(e) };
+                l.busy = false;
+                l.error = Some(e);
+                Task::none()
+            }
             Message::LikesPrune => {
                 let now = Instant::now();
                 let done: Vec<String> = self.unliked.iter().filter(|(_, s)| now.saturating_duration_since(**s) >= motion::ROW_OUT).map(|(v, _)| v.clone()).collect();
@@ -3846,6 +4093,10 @@ impl App {
                     self.history_list = Load::Ready(Vec::new());
                     self.layout_history();
                     self.feed = Load::Idle;
+                    self.not_for_me = None;
+                    if let Load::Ready(l) = &mut self.turned_down {
+                        l.clear();
+                    }
                     clear_cached_feed(&self.login.0);
                     if let Load::Ready(p) = &mut self.privacy_settings
                         && res.visitor_reset
@@ -4072,7 +4323,7 @@ impl App {
                 Task::none()
             }
             Message::RulesReload => {
-                if self.route != Route::Privacy {
+                if !matches!(self.route, Route::Privacy | Route::Settings) {
                     return Task::none();
                 }
                 let session = self.session_gen;
@@ -4290,6 +4541,7 @@ impl App {
             Message::Story(at) => {
                 self.story_saved = false;
                 self.story_shot = false;
+                self.story_share = false;
                 self.now = Instant::now();
                 self.story = at.map(|i| (i, Instant::now()));
                 let Some(r) = self.recap.ready() else { return Task::none() };
@@ -4305,6 +4557,10 @@ impl App {
                 // Past the last card the story closes; before the first it starts that card again.
                 self.update(Message::Story((next < n as i64).then_some(next.max(0) as usize)))
             }
+            Message::StoryShare => {
+                self.story_share = true;
+                self.update(Message::StorySave)
+            }
             Message::StorySave => {
                 // The card alone: its buttons hide for the one frame the picture is taken from, and it is shown finished.
                 self.story_shot = true;
@@ -4312,6 +4568,12 @@ impl App {
                     *since = since.checked_sub(Duration::from_secs(4)).unwrap_or(*since);
                 }
                 Task::perform(sleep(Duration::from_millis(80)), |_| ()).then(|()| window::latest().and_then(window::screenshot)).map(Message::StoryShot)
+            }
+            // Closed in the moment before the picture was taken: it would show whatever is there now.
+            Message::StoryShot(_) if self.story.is_none() => {
+                self.story_shot = false;
+                self.story_share = false;
+                Task::none()
             }
             Message::StoryShot(shot) => {
                 self.story_shot = false;
@@ -4323,6 +4585,13 @@ impl App {
                 let name = self.recap.ready().map_or("Wrapped".to_owned(), |r| r.label.clone());
                 let k = self.story.map_or(0, |(i, _)| i + 1);
                 let window = self.window;
+                if std::mem::take(&mut self.story_share) {
+                    let cut = tokio::task::spawn_blocking(move || {
+                        let c = shot.crop(card_in(&shot, window, card)).map_err(err)?;
+                        Ok::<_, String>(std::sync::Arc::new(Picture { width: c.size.width, height: c.size.height, rgba: c.rgba.to_vec() }))
+                    });
+                    return Task::perform(async move { cut.await.map_err(err)? }, |r| r.map_or_else(|e| Message::StorySaved(Err(e)), Message::StoryToBackrooms));
+                }
                 Task::perform(async move { tokio::task::spawn_blocking(move || save_story(&shot, window, card, &name, k)).await.map_err(err)? }, Message::StorySaved)
             }
             Message::StorySaved(r) => match r {
@@ -4330,7 +4599,7 @@ impl App {
                     self.story_saved = true;
                     Task::none()
                 }
-                Err(e) => self.toast(format!("Couldn't save the picture: {e}")),
+                Err(e) => self.toast(format!("Couldn't make the picture: {e}")),
             },
             Message::PagePlay => {
                 if self.page_plays() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
@@ -4507,13 +4776,7 @@ impl App {
                     Some(Menu::NowAddTo(_)) => self.queue.current().cloned(),
                     _ => None,
                 };
-                let Some(vid) = song.filter(|t| self.can_add_to_playlist(t)).and_then(|t| t.video_id) else { return Task::none() };
-                self.picker_has = None;
-                let c = self.client.clone();
-                Task::perform(async move { c.playlists_holding(&vid).await.map_err(err).map(|ids| (vid, ids)) }, |r| match r {
-                    Ok((vid, ids)) => Message::PickerHas(vid, Ok(ids)),
-                    Err(e) => Message::PickerHas(String::new(), Err(e)),
-                })
+                self.playlists_with(song)
             }
             Message::PickerHas(vid, r) => {
                 // No ticks when the server can't say: the picker still adds.
@@ -4522,6 +4785,7 @@ impl App {
             }
             Message::AlreadyIn(name) => {
                 self.menu = None;
+                self.card_menu = None;
                 self.toast(format!("Already in {name}"))
             }
             Message::RowAction(i, RowAct::AddTo) => self.update(Message::OpenMenu(Some(Menu::AddTo(i)))),
@@ -4639,6 +4903,7 @@ impl App {
             }
             Message::NewPlaylist(track) => {
                 self.menu = None;
+                self.card_menu = None;
                 let session = self.session_gen;
                 let c = self.client.clone();
                 let t2 = track.clone();
@@ -4849,6 +5114,7 @@ impl App {
             Message::ImportPrompt => Task::batch([self.open_palette(), Task::done(Message::PastePrompt)]),
             Message::AddToPlaylist(pid, t) => {
                 self.menu = None;
+                self.card_menu = None;
                 let name = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map_or_else(|| "playlist".to_owned(), |r| r.name.clone());
                 self.begin_edit();
                 let c = self.client.clone();
@@ -4933,7 +5199,7 @@ impl App {
             (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None }, 0)
         });
         self.pl_undo = Some(row);
-        let toast = self.toast(format!("Deleted {name}"));
+        let toast = self.toast_for(format!("Deleted {name}"), motion::UNDO_STAY);
         self.toast_action = Some(("Undo", Message::DeleteUndo));
         let page = self.leave_playlist(&id);
         let commit = Task::perform(sleep(motion::UNDO_STAY), move |_| Message::DeleteCommit(id.clone()));
@@ -4975,9 +5241,64 @@ impl App {
             RowAct::Hide => self.update(Message::Hide(t)),
             RowAct::Undo(job) => self.update(Message::UndoJob(job)),
             RowAct::CopyLink => self.update(Message::CopyLink(t)),
+            RowAct::NotForMe => self.update(Message::NotForMe(Box::new(t))),
             // Both need the row's index; `Message::RowAction` handles them.
             RowAct::AddTo | RowAct::Remove => Task::none(),
         }
+    }
+
+    /// Ask which playlists already hold this song, to tick them in a playlist picker.
+    fn playlists_with(&mut self, song: Option<Track>) -> Task<Message> {
+        let Some(vid) = song.filter(|t| self.can_add_to_playlist(t)).and_then(|t| t.video_id) else { return Task::none() };
+        self.picker_has = None;
+        let c = self.client.clone();
+        Task::perform(async move { c.playlists_holding(&vid).await.map_err(err).map(|ids| (vid, ids)) }, |r| match r {
+            Ok((vid, ids)) => Message::PickerHas(vid, Ok(ids)),
+            Err(e) => Message::PickerHas(String::new(), Err(e)),
+        })
+    }
+
+    /// What the server's own rows show: its state, its downloads, its proxy.
+    pub(crate) fn enter_system(&mut self) -> Task<Message> {
+        let c = self.client.clone();
+        let session = self.session_gen;
+        if !matches!(self.status, Load::Ready(_)) {
+            self.status = Load::Loading;
+        }
+        if !matches!(self.proxy, Load::Ready(_)) {
+            self.proxy = Load::Loading;
+        }
+        Task::batch([
+            self.load_status(),
+            self.load_jobs(),
+            Task::perform(async move { c.proxy_status().await.map_err(err) }, move |r| Message::ProxyLoaded(session, r)),
+        ])
+    }
+
+    /// Everything as it was before the last "Don't recommend this": the song, and whether it was liked.
+    fn turn_back_up(&mut self) -> Option<(Track, bool)> {
+        let was = self.not_for_me.take()?;
+        if let Some(f) = was.feed {
+            save_cached_feed(&self.login.0, &f);
+            self.feed = Load::Ready(f);
+        }
+        if let Some(l) = was.likes {
+            self.likes = Load::Ready(l);
+        }
+        if let Some(v) = &was.song.video_id {
+            self.liked.insert(v.clone(), was.liked);
+        }
+        Some((was.song, was.liked))
+    }
+
+    fn take_back(&self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.event(&t, event).await.map(|_| ()).map_err(err) }, move |r| Message::TakenBack(session, r))
+    }
+
+    fn load_turned_down(&self) -> Task<Message> {
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.dislikes().await.map_err(err) }, move |r| Message::TurnedDownLoaded(session, r))
     }
 
     /// Day labels between History entries, from each entry's local day.
@@ -5292,6 +5613,14 @@ impl App {
         self.mods = m;
         let cmd = m.command();
         let shift = m.shift();
+        // From field to field, on every page and form. (The command pane has one field, and keeps it.)
+        if key == K::Named(Named::Tab) && !self.palette.open {
+            return match (m - Modifiers::SHIFT).is_empty() {
+                true if shift => operation::focus_previous(),
+                true => operation::focus_next(),
+                false => Task::none(),
+            };
+        }
         // The onboarding owns the keyboard: ↵ (outside a field) is Continue; player shortcuts wait until it closes.
         if self.onboarding.is_some() {
             return match key.as_ref() {
@@ -5356,7 +5685,8 @@ impl App {
             K::Character("4") if cmd => self.go(Route::History),
             K::Character("5") if cmd => self.go(Route::Activity),
             K::Character("6") if cmd => self.go(Route::Privacy),
-            K::Character("7" | ",") if cmd => self.go(Route::System),
+            K::Character(",") if cmd => self.go(Route::Settings),
+            K::Character("7") if cmd => self.go(self.manage_route().unwrap_or(Route::Settings)),
             K::Character("u") if cmd => self.update(Message::ShowRight(RightPanel::Queue)),
             K::Character("[") if cmd => self.update(Message::Back),
             K::Character("]") if cmd => self.update(Message::Forward),
@@ -5370,7 +5700,7 @@ impl App {
                 Some((d, label)) => self.update(Message::Download(d, label)),
                 None => Task::none(),
             },
-            K::Character("d") if cmd => match self.focused_track().and_then(|t| download_item(&t).map(|d| (d, t.title))) {
+            K::Character("d") if cmd => match self.focused_track().and_then(|t| self.download_of(&t).map(|d| (d, t.title))) {
                 Some((d, label)) => self.update(Message::Download(d, label)),
                 None => Task::none(),
             },
@@ -5396,8 +5726,9 @@ impl App {
                 }
                 Task::none()
             }
-            K::Named(Named::Escape) if self.menu.is_some() => {
+            K::Named(Named::Escape) if self.menu.is_some() || self.card_menu.is_some() => {
                 self.menu = None;
+                self.card_menu = None;
                 Task::none()
             }
             K::Named(Named::Escape) if self.sleep_menu => {
@@ -5535,6 +5866,9 @@ impl App {
 
     /// What ⌘D downloads on an album or playlist page with nothing focused: the whole page.
     pub(crate) fn page_download(&self) -> Option<(DownloadItem, String)> {
+        if !self.may().download {
+            return None;
+        }
         match &self.route {
             Route::Album(_) => self.album.ready().map(|a| (DownloadItem::AlbumId(a.album_id.clone()), a.title.clone())),
             Route::Playlist(_) => self.playlist.ready().map(|p| (DownloadItem::PlaylistId(p.playlist_id.clone()), p.title.clone())),
@@ -5709,7 +6043,7 @@ impl App {
         if self.offline.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(Message::OfflineTick));
         }
-        if self.pairing.is_some() && self.route == Route::System {
+        if self.pairing.is_some() && matches!(self.route, Route::System | Route::Settings) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PairTick));
         }
         // The onboarding's playlist import: re-read it until every song is matched.
@@ -6751,6 +7085,25 @@ mod tests {
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("c"));
     }
 
+    /// A poll that was on its way when the jam was left must not bring it back; asking to join does.
+    #[test]
+    fn a_jam_just_left_is_not_entered_again_by_a_poll() {
+        use crate::social::Msg as So;
+        let so = |m: So| Message::Social(Box::new(m));
+        let (mut app, _) = test_app();
+        let polled = || So::Jams(Ok(tapedeck_core::Jams { jam: Some(jam_state(1, 0, true, 0.0)), invites: vec![] }));
+        let _ = app.update(so(polled()));
+        assert!(app.social.jam.is_some(), "another start of the app goes on with it");
+        let _ = app.update(so(So::Leave));
+        let _ = app.update(Message::QueueClear);
+        app.queue = Default::default();
+        let _ = app.update(so(polled()));
+        assert!(app.social.jam.is_none());
+        let _ = app.update(so(So::Join("CODE".into())));
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, true, 0.0)))));
+        assert!(app.social.jam.is_some());
+    }
+
     /// Review: the end of a song is said once, a sleeping app stays asleep, and a jam that was left stays left.
     #[test]
     fn a_jam_does_not_shout_wake_up_or_come_back() {
@@ -6787,6 +7140,20 @@ mod tests {
         assert!(app.social.jam.is_none() && app.route == Route::Login);
     }
 
+    /// A link copied beside this computer's own server started with 127.0.0.1: it opened nothing for whoever got it.
+    #[test]
+    fn a_copied_link_opens_on_other_devices() {
+        let (mut app, _) = test_app();
+        assert_eq!(app.link_to("/#/jam/K7QM"), ("http://127.0.0.1:9/#/jam/K7QM".to_owned(), false));
+        app.set_lan_address(Some("http://192.168.1.20:4540".into()));
+        assert_eq!(app.link_to("/#/jam/K7QM"), ("http://192.168.1.20:4540/#/jam/K7QM".to_owned(), true));
+        // This computer's address stays known for the next one who signs in, and is never another server's.
+        let _ = app.update(Message::SignOut);
+        assert!(app.link_to("/x").1);
+        app.client = Client::new("https://music.example.com", None).unwrap();
+        assert_eq!(app.link_to("/#/jam/K7QM"), ("https://music.example.com/#/jam/K7QM".to_owned(), true));
+    }
+
     /// Review: a jam refuses a whole list for one song without an id, or for being too long; a revoked session ends here
     /// too; and a link made for one playlist's card is not shown on another's.
     #[test]
@@ -6803,6 +7170,20 @@ mod tests {
         app.avatar_busy = true;
         let _ = app.update(so(So::Polled("jam-1".into(), Err("server said 401".into()))));
         assert!(app.route == Route::Login && app.story.is_none() && !app.avatar_busy);
+        // The same from every page this account's own requests answer to.
+        for k in 0..6 {
+            let (mut app, _) = test_app();
+            let no = || "signed out (401)".to_owned();
+            let _ = app.update(match k {
+                0 => Message::TurnedDown(0, Box::new(song("x", "c")), Err(no())),
+                1 => Message::TakenBack(0, Err(no())),
+                2 => Message::TurnedDownLoaded(0, Err(no())),
+                3 => Message::LockDone(0, true, Err(no())),
+                4 => Message::Admin(Box::new(crate::admin::Msg::Saved(&[], "Saved.", Err(no())))),
+                _ => Message::Admin(Box::new(crate::admin::Msg::Settings(Err(no())))),
+            });
+            assert_eq!(app.route, Route::Login, "answer {k}");
+        }
         let _ = app.update(Message::AvatarSaved(0, Ok(Some("/old".into()))));
         assert!(app.whoami.is_none());
     }
@@ -6905,6 +7286,7 @@ mod tests {
         use crate::social::Msg as So;
         use tapedeck_core::{Friends, Person, Share, ShareLink, SharedList};
         let (mut app, _) = test_app();
+        app.set_lan_address(Some("http://192.168.1.20:4540".into()));
         let _ = app.update(so(So::Friends(Ok(Friends { people: 1, ..Default::default() }))));
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 3)])));
         let _ = app.update(Message::Go(Route::MyPlaylist("td-1".into())));
@@ -7061,9 +7443,9 @@ mod tests {
             ("4", Route::History),
             ("5", Route::Activity),
             ("6", Route::Privacy),
-            ("7", Route::System),
+            ("7", Route::Settings), // nobody signed in who manages a server
             ("1", Route::Discover),
-            (",", Route::System),
+            (",", Route::Settings),
             ("2", Route::Library),
             ("3", Route::Likes),
         ] {
@@ -7572,6 +7954,19 @@ mod tests {
         let _ = app.update(Message::PairTick);
         assert!(app.pairing.is_none(), "an expired code leaves the screen");
         let _ = app.view();
+    }
+
+    #[test]
+    fn tab_moves_between_fields_but_stays_in_the_command_pane() {
+        let (mut app, _) = test_app();
+        let tab = |modifiers| {
+            let (key, modified_key) = (K::Named(Named::Tab), K::Named(Named::Tab));
+            let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+            Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers, text: None, repeat: false }, false)
+        };
+        assert_eq!([Modifiers::default(), Modifiers::SHIFT, Modifiers::CTRL].map(|m| app.update(tab(m)).units()), [1, 1, 0]);
+        let _ = app.update(Message::CommandPalette(true));
+        assert_eq!(app.update(tab(Modifiers::default())).units(), 0);
     }
 
     #[test]

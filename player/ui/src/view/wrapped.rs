@@ -538,7 +538,7 @@ impl App {
         .spacing(th::S4);
         let save = {
             let paper = if card.dark() { th::WRAP_DARK } else { th::WRAP_LIGHT };
-            let label = if self.story_saved { "Saved to Pictures" } else { "Save this story" };
+            let label = if self.story_saved { "Saved in your Pictures folder" } else { "Save picture" };
             fx::press(container(w::t(label, th::TILE, paper)).padding([0.0, th::S24]).center_y(th::BAR_FIELD_H), (!self.story_saved).then_some(Message::StorySave))
                 .look(move |_, _| Look { bg: Some(ink), border: th::radius(th::BAR_FIELD_H / 2.0), ..Look::default() })
                 .grow(0.03)
@@ -551,7 +551,17 @@ impl App {
         let mut layers = stack![art, taps];
         if !self.story_shot {
             layers = layers.push(container(bars).padding(th::S12));
-            layers = layers.push(container(save).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: th::S20, ..Padding::ZERO }));
+            let mut ends = column![save].spacing(th::S8).align_x(iced::Center);
+            // The Backrooms opens with the card on the clipboard: its picture never passes a server unlocked.
+            if self.backrooms.as_ref().is_some_and(|b| b.username.is_some() && b.asking.is_none()) {
+                let paper = if card.dark() { th::WRAP_DARK } else { th::WRAP_LIGHT };
+                ends = ends.push(
+                    fx::press(container(w::t("Add to Backrooms story", th::TILE, paper)).padding([0.0, th::S20]).center_y(th::BAR_FIELD_H), Some(Message::StoryShare))
+                        .look(move |_, _| Look { bg: Some(ink), border: th::radius(th::BAR_FIELD_H / 2.0), ..Look::default() })
+                        .grow(0.03),
+                );
+            }
+            layers = layers.push(container(ends).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: th::S20, ..Padding::ZERO }));
         }
         let framed = container(layers.width(size.width).height(size.height)).clip(true);
         let arrow = |g: char, on: Option<Message>| -> El<'_> {

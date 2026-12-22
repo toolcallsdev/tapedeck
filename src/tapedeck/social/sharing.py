@@ -54,8 +54,9 @@ def access(store: Store, pid: str, *, edit: bool = False) -> tuple[Store, str]:
     social = open_store(store.account)
     role = _role(social, pid)
     owner = _owner_of(social, pid) if role else None
-    if not owner or owner == store.account or social.is_off(owner):
+    if not owner or owner == store.account or not people.takes_part(owner):
         return store, "owner"
+    people.check(store.account)
     if edit and role != "editor":
         raise PermissionError("Only people invited to edit can change this playlist")
     return Store(account=owner), role
@@ -98,6 +99,7 @@ class Sharing:
 
     # ---- the owner's side ----------------------------------------------------------------
     def _mine(self, account: str, pid: str) -> Store:
+        people.check(account)
         store = open_store(account)
         if not store.playlist_meta(pid):
             raise LookupError("no such playlist")
@@ -167,6 +169,8 @@ class Sharing:
                     self._end(store, pid)
                 except (NotLinked, NoAnswer, Unsupported):
                     return  # next time
+                except Conflict:
+                    continue  # no room for this one there; the others still go
 
     def _end(self, store: Store, pid: str) -> None:
         with store._write_tx() as db:
@@ -213,7 +217,7 @@ class Sharing:
         row = open_store("owner").db.execute(
             "SELECT l.playlist_id, l.role, p.account FROM social_links l JOIN playlists p ON p.id=l.playlist_id"
             " WHERE l.code=? AND (l.expires IS NULL OR l.expires>?)", (code, self._now())).fetchone()
-        if not row or Store().is_off(row["account"]):
+        if not row or not people.takes_part(row["account"]):
             raise LookupError(GONE)
         return open_store(row["account"]), row["playlist_id"], row["role"]
 
@@ -229,6 +233,7 @@ class Sharing:
                 "mine": got["from"] == self._wire.username, "joined": False, "count": len(tracks), "tracks": tracks, "source": "backrooms"}
 
     def open(self, account: str, code: str) -> dict:
+        people.check(account)
         if code.startswith(ABROAD):
             return self._from_abroad(account, code)
         owner, pid, role = self._opened(code)
@@ -244,6 +249,7 @@ class Sharing:
 
     def copy(self, account: str, pid: str) -> dict:
         """A copy of a playlist already in this account's library (their own, or shared with them)."""
+        people.check(account)
         store, _ = access(open_store(account), pid)
         meta = store.playlist_meta(pid)
         if not meta:
@@ -252,6 +258,7 @@ class Sharing:
         return _save(account, meta["name"], [i["track"] for i in (items if store.account == account else visible(store, items))])
 
     def join(self, account: str, code: str) -> dict:
+        people.check(account)
         if code.startswith(ABROAD):
             raise Conflict("Save a copy to keep a playlist from the Backrooms")
         owner, pid, role = self._opened(code)
@@ -263,20 +270,22 @@ class Sharing:
         return {"playlist_id": pid, "role": role}
 
     def leave(self, account: str, pid: str) -> dict:
+        people.check(account)
         store = open_store(account)
         with store._write_tx() as db:
             db.execute("DELETE FROM social_members WHERE playlist_id=? AND account=?", (pid, account))
         return {"ok": True}
 
     def with_me(self, account: str) -> dict:
+        people.check(account)
         rows = open_store(account).db.execute(
             "SELECT m.playlist_id, m.role, p.name, p.account FROM social_members m JOIN playlists p ON p.id=m.playlist_id"
             " WHERE m.account=? ORDER BY m.added DESC", (account,)).fetchall()
         out = []
         for r in rows:
-            owner = open_store(r["account"])
-            if owner.is_off(r["account"]):
+            if not people.takes_part(r["account"]):
                 continue
+            owner = open_store(r["account"])
             tracks = [i["track"] for i in visible(owner, owner.playlist_items(r["playlist_id"]))]
             out.append({"id": r["playlist_id"], "code": None, "name": r["name"], "count": len(tracks), "role": r["role"],
                         "by": people.person(r["account"]), "source": "server",

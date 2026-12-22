@@ -1413,6 +1413,11 @@ impl Setup {
         !matches!(self.stage, Stage::Off)
     }
 
+    /// "Keep my music on", where this Mac is the server; `None`: no such switch here.
+    pub fn keep_on_choice(&self) -> Option<bool> {
+        (cfg!(target_os = "macos") && self.local()).then(|| self.keep_on == Some(true))
+    }
+
     /// True when this computer runs its own local server (for the Windows in-app menu).
     pub fn is_local(&self) -> bool {
         self.mode == Some(Mode::Local)

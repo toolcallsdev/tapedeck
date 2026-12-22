@@ -6,7 +6,7 @@
 use super::El;
 use super::field_style;
 use super::parts::{page, page_head};
-use super::settings::{boxed, sect, set_row, two_columns};
+use super::settings::{act, boxed, opt, sect, set_row, two_columns};
 use crate::app::{App, Load, Message, Pairing, Route};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill, Tone};
@@ -42,6 +42,13 @@ impl App {
             Load::Ready(s) => s,
             Load::Failed(e) => return page(head, self.failure(e, Message::Go(Route::System))),
             _ => return page(head, self.skeleton_rows(th::SKEL_ROWS)),
+        };
+        let old = self.whoami.as_ref().is_some_and(|w| w.role.is_none());
+        let head = if old {
+            let line = format!("This server runs {}. Update it to see the people on it, manage them and change how it works.", s.version);
+            column![head, Space::new().height(th::S16), w::banner(line, None)].into()
+        } else {
+            head
         };
         page(head, self.list_scroll(two_columns(self.system_left(s), self.system_right(s))))
     }
@@ -139,6 +146,54 @@ impl App {
         sections
     }
 
+    /// Whether YouTube lets this server play, for the server's settings.
+    pub(crate) fn youtube_rows<'a>(&'a self, s: &'a Status) -> Vec<El<'a>> {
+        let now = crate::when::now_secs();
+        let (chip, line) = match &s.youtube {
+            Some(y) if y.youtube == Some(true) => (w::chip(Some(icon::CHECK), "Works", Tone::Ok), y.at.map(|at| format!("Checked {}", crate::when::ago(now - at)))),
+            Some(y) if y.youtube == Some(false) => (w::chip(Some(icon::WARNING), "Refused", Tone::Bad), y.detail.clone()),
+            _ => (w::chip(None, "Not checked yet", Tone::Plain), None),
+        };
+        let line = line.unwrap_or_else(|| "Songs come from YouTube Music. It sometimes refuses a network for a while".to_owned());
+        let check = act(if self.checking { "Checking\u{2026}" } else { "Check now" }, (!self.checking).then_some(Message::CheckStream));
+        vec![
+            opt("Audio from YouTube", Some(line), row![chip, check].spacing(th::S8).align_y(iced::Center).into()),
+            opt("yt-dlp", Some("The tool that fetches the audio. It is updated together with the server".to_owned()), w::t(s.yt_dlp.as_deref().unwrap_or("Unknown"), th::BODY, th::TEXT_2).into()),
+        ]
+    }
+
+    /// The proxy, for the server's settings; `None` when this person may not see it.
+    pub(crate) fn proxy_rows<'a>(&'a self, s: &'a Status) -> Option<Vec<El<'a>>> {
+        let on = match &self.proxy {
+            Load::Ready(p) => p.configured,
+            Load::Failed(e) if e.contains("403") => return None,
+            _ => s.proxy_configured?,
+        };
+        let line = match &self.proxy {
+            Load::Ready(p) if p.configured => format!("On: {}", p.url.as_deref().unwrap_or("set")),
+            _ => "Off. A VPN on the server's own computer is used by itself".to_owned(),
+        };
+        let field = text_input("socks5://127.0.0.1:1080", &self.proxy_input)
+            .on_input(Message::ProxyInput)
+            .on_submit(Message::SaveProxy)
+            .padding([th::S8, th::S12])
+            .size(th::BODY.size)
+            .font(th::SANS)
+            .style(field_style)
+            .width(th::ADMIN_FIELD_W);
+        let free = !self.proxy_busy && !self.proxy_input.trim().is_empty();
+        let said: El<'a> = match &self.proxy_note {
+            Some((ok, m)) => w::t(m.as_str(), th::SECONDARY, if *ok { th::ACCENT } else { th::DANGER }).into(),
+            None => Space::new().into(),
+        };
+        let mut ends = row![container(said).width(Length::Fill)].spacing(th::S8).align_y(iced::Center);
+        if on {
+            ends = ends.push(w::pill(None, "Turn off", &[], Pill::Ghost, true, (!self.proxy_busy).then_some(Message::ClearProxy)));
+        }
+        ends = ends.push(act(if self.proxy_busy { "Testing\u{2026}" } else { "Test" }, free.then_some(Message::TestProxy))).push(act("Save", free.then_some(Message::SaveProxy)));
+        Some(vec![opt("Proxy for YouTube and Spotify", Some(line), field.into()), ends.into()])
+    }
+
     fn proxy_section<'a>(&'a self, s: &'a Status) -> Option<El<'a>> {
         let configured = match &self.proxy {
             Load::Ready(p) => p.configured,
@@ -199,7 +254,7 @@ impl App {
 }
 
 /// The pairing QR code, drawn like the onboarding's phone step, with the code as text and its countdown under it.
-fn pairing_card(p: &Pairing) -> El<'_> {
+pub(crate) fn pairing_card(p: &Pairing) -> El<'_> {
     let code = qr_code(&p.qr).total_size(th::QR_CODE).style(|_| qr_code::Style { cell: th::BASE, background: th::TEXT });
     let left = p.left(crate::when::now_secs());
     column![

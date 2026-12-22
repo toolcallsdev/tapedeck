@@ -78,6 +78,8 @@ class HttpWire:
             raise Gone
         if r.status_code == 403:
             raise PermissionError("The Backrooms says you can't open this")
+        if r.status_code == 409:  # only a new shared list gets this answer
+            raise Conflict("You share as many playlists there as the Backrooms keeps. Stop sharing one first")
         try:
             data = r.json()
         except ValueError as e:

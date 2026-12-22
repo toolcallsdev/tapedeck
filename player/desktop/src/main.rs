@@ -306,6 +306,8 @@ struct Desktop {
     drag: Option<(usize, f32)>,
     /// The Bring your library Open panel is up.
     picking: bool,
+    /// Kept while the app runs: on Linux what was copied lives in it.
+    clipboard: Option<arboard::Clipboard>,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
     /// The system's media panel, media keys and headphone buttons.
@@ -325,6 +327,8 @@ enum Msg {
     Link(Option<tapedeck_core::backrooms::DeepLink>),
     Backrooms(backrooms::Event),
     App(Message),
+    /// The window goes full screen (`true`), where it has no traffic lights, or comes back.
+    FullScreen(bool),
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
@@ -372,6 +376,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "activity" => Route::Activity,
         "privacy" => Route::Privacy,
         "system" => Route::System,
+        "settings" => Route::Settings,
         "admin" => Route::Admin,
         "import" => Route::Import,
         "queue" => Route::Queue,
@@ -569,6 +574,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     let dev = env("TAPEDECK_TOKEN").is_some();
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
     perf_mark("setup checked");
+    app.keep_on = setup.keep_on_choice();
     #[cfg(target_os = "windows")]
     {
         app.desktop_menu = Some(tapedeck_ui::DesktopMenu {
@@ -640,6 +646,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         seek,
         drag,
         picking: false,
+        clipboard: None,
         was_front,
         np,
         awaiting_first_frame,
@@ -764,6 +771,34 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         Msg::Setup(m) => {
             let t = d.setup.update(m, &mut d.app).map(Msg::Setup);
             sync_desktop_menu(&mut d.app, &d.setup);
+            d.app.keep_on = d.setup.keep_on_choice();
+            t
+        }
+        Msg::App(Message::StoryToBackrooms(p)) => {
+            let copied = (|| {
+                if d.clipboard.is_none() {
+                    d.clipboard = Some(arboard::Clipboard::new()?);
+                }
+                let bytes = std::borrow::Cow::Borrowed(p.rgba.as_slice());
+                d.clipboard.as_mut().expect("just made").set_image(arboard::ImageData { width: p.width as usize, height: p.height as usize, bytes })
+            })();
+            let said = match copied {
+                Ok(()) => match open_browser("https://thebackrooms.app/?story=card") {
+                    Ok(()) => "Copied. Press Paste card in the Backrooms.".to_owned(),
+                    Err(e) => format!("Copied, but the Backrooms couldn't be opened: {e}"),
+                },
+                Err(e) => format!("Couldn't copy the card: {e}"),
+            };
+            d.app.say(said).map(Msg::App)
+        }
+        Msg::FullScreen(on) => {
+            d.app.traffic_lights = !on;
+            // An idle app sleeps through the window's last new size: ask for it now.
+            window::latest().and_then(window::size).map(|s| Msg::App(Message::Resized(s)))
+        }
+        Msg::App(Message::SetKeepOn(on)) => {
+            let t = d.setup.update(setup::Msg::SetKeepOn(on), &mut d.app).map(Msg::Setup);
+            d.app.keep_on = d.setup.keep_on_choice();
             t
         }
         Msg::App(Message::DesktopAction(action)) => {
@@ -977,6 +1012,7 @@ fn subscription(d: &Desktop) -> Subscription<Msg> {
         d.updater.subscription().map(Msg::Update),
         nowplaying::commands().map(Msg::Remote),
         deeplink::links().map(Msg::Link),
+        Subscription::run(chrome::full_screen_changes).map(Msg::FullScreen),
     ];
     if d.awaiting_first_frame {
         subs.push(window::frames().map(|_| Msg::FirstFrame));
@@ -1080,12 +1116,80 @@ mod quiet {
 #[cfg(target_os = "macos")]
 mod chrome {
     use iced::window::raw_window_handle::RawWindowHandle;
-    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle};
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle};
     use objc2_foundation::MainThreadMarker;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The window has its toolbar whenever it is not full screen.
+    static BAR: AtomicBool = AtomicBool::new(false);
+    static FULL: AtomicBool = AtomicBool::new(false);
+
+    /// Where a change to or from full screen is told.
+    static TELL: std::sync::Mutex<Option<iced::futures::channel::mpsc::UnboundedSender<bool>>> = std::sync::Mutex::new(None);
+
+    fn tell() {
+        if let Some(tx) = &*TELL.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.unbounded_send(FULL.load(Ordering::Relaxed));
+        }
+    }
+
+    pub fn full_screen_changes() -> impl iced::futures::Stream<Item = bool> {
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        *TELL.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    fn set_bar(win: &NSWindow, bar: bool) {
+        let toolbar = bar.then(|| {
+            // SAFETY: a plain init on the main thread; the window retains the toolbar.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            unsafe { NSToolbar::init(mtm.alloc()) }
+        });
+        // SAFETY: main thread, live window, and a toolbar that shows nothing.
+        unsafe { win.setToolbar(toolbar.as_deref()) };
+    }
+
+    /// In full screen AppKit draws even an empty toolbar as a grey strip of its own over the top of the window, which
+    /// hid the player's whole top bar. So it goes before the window grows, and comes back once it has shrunk.
+    fn watch_full_screen() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // `later`: once AppKit is done with the change. A new toolbar in the middle of it swallowed the window's last
+            // new size, and the page stayed drawn for the old one.
+            let on = |name: &str, later: bool, then: fn(&NSWindow)| {
+                let block = block2::RcBlock::new(move |n: std::ptr::NonNull<foundation_03::NSNotification>| {
+                    // SAFETY: AppKit posts these on the main thread, with the window as their object.
+                    let Some(win) = (unsafe { n.as_ref() }).object() else { return };
+                    then(unsafe { &*objc2_06::rc::Retained::as_ptr(&win).cast::<NSWindow>() });
+                });
+                let centre = foundation_03::NSNotificationCenter::defaultCenter();
+                let queue = later.then(foundation_03::NSOperationQueue::mainQueue);
+                // SAFETY: both ways the block runs on the main thread. The observer lives as long as the app.
+                let seen = unsafe {
+                    centre.addObserverForName_object_queue_usingBlock(Some(&foundation_03::NSString::from_str(name)), None, queue.as_deref(), &block)
+                };
+                std::mem::forget(seen);
+            };
+            on("NSWindowWillEnterFullScreenNotification", false, |win| {
+                FULL.store(true, Ordering::Relaxed);
+                set_bar(win, false);
+                tell();
+            });
+            on("NSWindowDidEnterFullScreenNotification", true, |_| tell());
+            on("NSWindowWillExitFullScreenNotification", false, |_| {
+                FULL.store(false, Ordering::Relaxed);
+                tell();
+            });
+            on("NSWindowDidExitFullScreenNotification", true, |win| {
+                set_bar(win, BAR.load(Ordering::Relaxed));
+                tell();
+            });
+        });
+    }
 
     /// Content under a transparent titlebar with no title: the traffic lights sit over the page. `bar` gives the
     /// window an empty unified toolbar, so AppKit centres them in the player's 52 pt top bar (as Spotify and Music
-    /// have them) and keeps them there through resizes and full screen.
+    /// have them) and keeps them there through resizes.
     pub fn hidden_titlebar(w: &dyn iced::window::Window, bar: bool) {
         let Ok(h) = w.window_handle() else { return };
         let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
@@ -1098,23 +1202,23 @@ mod chrome {
         win.setStyleMask(mask);
         win.setTitlebarAppearsTransparent(true);
         win.setTitleVisibility(NSWindowTitleVisibility::NSWindowTitleHidden);
-        let toolbar = bar.then(|| {
-            // SAFETY: a plain init on the main thread; the window retains the toolbar.
-            let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            unsafe { NSToolbar::init(mtm.alloc()) }
-        });
-        // SAFETY: main thread, live window, and a toolbar that shows nothing.
+        // SAFETY: main thread and a live window.
         unsafe {
             win.setToolbarStyle(NSWindowToolbarStyle::Unified);
             win.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
-            win.setToolbar(toolbar.as_deref());
         }
+        watch_full_screen();
+        BAR.store(bar, Ordering::Relaxed);
+        set_bar(&win, bar && !FULL.load(Ordering::Relaxed));
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod chrome {
     pub fn hidden_titlebar(_: &dyn iced::window::Window, _: bool) {}
+    pub fn full_screen_changes() -> impl iced::futures::Stream<Item = bool> {
+        iced::futures::stream::pending()
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

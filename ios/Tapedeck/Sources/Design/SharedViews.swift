@@ -10,6 +10,7 @@ struct SongSheet: View {
     @Environment(Player.self) private var player
     let track: Track
     @State private var liked: Bool?
+    @State private var turning = false
     @State private var addingToPlaylist = false
 
     var body: some View {
@@ -67,6 +68,31 @@ struct SongSheet: View {
                     row("text.badge.plus", "Add to queue", id: "song-add-to-queue") {
                         enqueue(next: false)
                         player.showNotice("Added to queue", seconds: 3)
+                    }
+                }
+                if track.kind == .song, let id = track.videoId {
+                    let away = session.turnedDown[id] != nil
+                    row(away ? "arrow.uturn.backward.circle" : "minus.circle", away ? "Recommend this again" : "Don't recommend this",
+                        id: "song-turn-down", stays: true) {
+                        Haptic.light()
+                        guard !turning else { return }  // one at a time: the last tap has the last word
+                        let before = session.turnedDown[id], wasLiked = isLiked
+                        session.turnedDown[id] = away ? nil : wasLiked
+                        liked = away ? before : false
+                        player.showNotice(away ? "We can recommend this again" : "We won't recommend this again", seconds: 3)
+                        guard session.demoFeed == nil, let client = session.client else { return }
+                        turning = true
+                        Task {
+                            defer { turning = false }
+                            do {
+                                try await client.event(track, away ? (before == true ? .like : .unlike) : .dislike)
+                            } catch {
+                                guard session.client?.token == client.token else { return }  // someone else is signed in now
+                                session.turnedDown[id] = before
+                                liked = wasLiked
+                                player.showNotice("That wasn't saved. Try again", seconds: 3)
+                            }
+                        }
                     }
                 }
                 if let link = track.songLink, let url = URL(string: link) {

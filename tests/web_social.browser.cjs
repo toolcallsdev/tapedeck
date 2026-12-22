@@ -52,10 +52,10 @@ const until = async (what, fn, ms = 12000) => { const end = Date.now() + ms; let
     await omar.shot("01-friends-empty", ["desk"]);
     await omar.page.click("#right-close");
     await omar.page.setViewportSize(SIZES.desk);
-    await sara.go("#/privacy");
+    await sara.go("#/settings");
     await sara.page.getByRole("switch", { name: "Share what I play" }).click();
     await until("sharing is confirmed in words", async () => /see what you play from now on/.test(await sara.toast()));
-    await sara.shot("02-privacy-sharing", ["desk", "phone"]);
+    await sara.shot("02-settings-sharing", ["desk", "phone"]);
     await sara.go(`#/my/${list.id}`);
     await sara.page.locator("#view .band-bar .play").click();
     await until("Sara's song plays", async () => !(await sara.sound()).paused && (await sara.sound()).at > 0.5);
@@ -80,7 +80,7 @@ const until = async (what, fn, ms = 12000) => { const end = Date.now() + ms; let
     await omar.page.locator("#side-pl a", { hasText: "Late drive" }).click();
     await omar.page.locator("#view .by", { hasText: "Sara" }).waitFor();
     await omar.page.locator("#view .band-bar button[title^=\"More for\"]").click();
-    same(await omar.page.locator("#menu button").allTextContents(), ["Add all to the queue", "Download all", "Copy song list", "Remove from your library"], "an editor sees no Rename or Delete");
+    same(await omar.page.locator("#menu button").allTextContents(), ["Play", "Add all to the queue", "Download all", "Copy song list", "Remove from your library"], "an editor sees no Rename or Delete");
     ok(!(await omar.page.locator("#view .band-bar button[title=\"Share\"]").count()), "and no Share");
     await omar.page.keyboard.press("Escape");
     await omar.go("#/discover");

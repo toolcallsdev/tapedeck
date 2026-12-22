@@ -18,7 +18,7 @@ struct DiscoverView: View {
 
     var body: some View {
         // The feed on screen, else the one saved last time (read once, then kept in memory).
-        let shown = feed ?? session.demoFeed ?? HomeFeedCache.cached(session)
+        let shown = (feed ?? session.demoFeed ?? HomeFeedCache.cached(session))?.without(Set(session.turnedDown.keys))
         NavigationStack {
             GeometryReader { geo in
                 ScrollView {

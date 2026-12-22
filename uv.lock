@@ -1284,6 +1284,7 @@ name = "tapedeck"
 version = "0.5.2"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "mcp" },
     { name = "mutagen" },
     { name = "pillow" },
@@ -1304,6 +1305,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "mcp", specifier = ">=2.3" },
     { name = "mutagen", specifier = ">=1.47" },
     { name = "pillow", specifier = ">=11" },

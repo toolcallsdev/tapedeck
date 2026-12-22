@@ -1,10 +1,11 @@
 """Optional: ask Navidrome to rescan. Its file watcher normally picks new files up within ~5 s."""
 import hashlib
-import os
 import re
 import secrets
 
 import requests
+
+from . import config
 
 _SECRET_PARAM = re.compile(r"([?&](?:u|t|s))=[^&\s'\"<>]+")
 
@@ -13,15 +14,27 @@ def _scrub(text: str) -> str:
     return _SECRET_PARAM.sub(r"\1=REDACTED", text)
 
 
+KEYS = ("NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD")
+
+
+def login() -> tuple[str | None, str | None, str | None]:
+    """(address, user, password) as set right now. It can change while the server runs, so read it once per request."""
+    return config.values(*KEYS)
+
+
 def configured() -> bool:
-    return all(os.environ.get(k) for k in ("NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD"))
+    return all(login())
 
 
-def call(endpoint: str, **params) -> dict:
+def call(endpoint: str, *, to: tuple[str, str, str] | None = None, **params) -> dict:
+    """Ask Navidrome, or with `to` = (address, user, password) one that isn't saved."""
+    address, user, password = to or login()
+    if not (address and user and password):
+        raise RuntimeError("Navidrome is not set up")
     salt = secrets.token_hex(6)
-    token = hashlib.md5((os.environ["NAVIDROME_PASSWORD"] + salt).encode()).hexdigest()
-    q = {"u": os.environ["NAVIDROME_USER"], "t": token, "s": salt, "v": "1.16.1", "c": "tapedeck", "f": "json", **params}
-    url = f"{os.environ['NAVIDROME_URL'].rstrip('/')}/rest/{endpoint}"
+    token = hashlib.md5((password + salt).encode()).hexdigest()
+    q = {"u": user, "t": token, "s": salt, "v": "1.16.1", "c": "tapedeck", "f": "json", **params}
+    url = f"{address.rstrip('/')}/rest/{endpoint}"
     try:
         r = requests.get(url, params=q, timeout=(3, 10))
         r.raise_for_status()

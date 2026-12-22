@@ -493,16 +493,15 @@ impl App {
         self.want_covers(wall.iter(), PX_SHELF, true)
     }
 
-    /// The address a phone on this Wi-Fi opens: the desktop tells the App (local mode), else the server's own
-    /// address when it isn't this computer.
+    /// The address another device opens this server at: its own, or for a server on this computer the one on the
+    /// network, which the desktop tells the App.
     pub(crate) fn phone_address(&self) -> Option<String> {
-        if let Some(lan) = &self.lan {
-            return Some(lan.clone());
-        }
         let base = self.client.url("", &[]);
-        let host = base.host_str().unwrap_or("");
-        (!matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") && !host.is_empty())
-            .then(|| base.as_str().trim_end_matches('/').to_owned())
+        match base.host_str().unwrap_or("") {
+            "localhost" | "127.0.0.1" | "::1" | "[::1]" => self.lan.clone(),
+            "" => None,
+            _ => Some(base.as_str().trim_end_matches('/').to_owned()),
+        }
     }
 
     /// The QR code for the phone address, made once per address.

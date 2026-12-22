@@ -102,6 +102,17 @@ public struct Feed: Codable, Sendable {
         coldStart = try c.decodeIfPresent(Bool.self, forKey: .coldStart) ?? false
         shelves = try c.decode([Shelf].self, forKey: .shelves)
     }
+
+    /// Home without these songs, at once: the server leaves them out of the next feed ("Don't recommend this").
+    public func without(_ songs: Set<String>) -> Feed {
+        guard !songs.isEmpty else { return self }
+        var feed = self
+        for i in feed.shelves.indices {
+            feed.shelves[i].items.removeAll { $0.kind == .song && $0.videoId.map(songs.contains) == true }
+        }
+        feed.shelves.removeAll { $0.items.isEmpty }
+        return feed
+    }
 }
 
 public struct Shelf: Codable, Identifiable, Sendable {

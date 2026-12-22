@@ -28,9 +28,11 @@ class Listening:
         self._verdicts: OrderedDict[tuple, tuple[bool, float]] = OrderedDict()  # (account, song, rules) -> private?, when
 
     def settings(self, account: str) -> dict:
+        people.check(account)
         return {"share_listening": db.sharing_since(db.open_store(account)) is not None}
 
     def set_settings(self, account: str, data: dict) -> dict:
+        people.check(account)
         on = data.get("share_listening")
         if not isinstance(on, bool):
             raise ValueError("share_listening must be true or false")  # noqa: TRY004  (400 to the client)
@@ -41,6 +43,15 @@ class Listening:
 
     def restart(self, account: str) -> None:
         db.restart_sharing(db.open_store(account), self._now())
+
+    def after(self, change):
+        """`change()`, which can let people take part again. What they played while they might not stays private."""
+        out = [a for a in people.everyone() if not people.takes_part(a)]
+        result = change()
+        for account in out:
+            if people.takes_part(account):
+                self.restart(account)
+        return result
 
     def report(self, account: str, now) -> dict:
         playing = None
@@ -62,7 +73,10 @@ class Listening:
         return sorted(rows, key=lambda r: (not r["playing"], -r["at"]))
 
     def _since(self, account: str) -> float | None:
-        """When this account began sharing here; None while it doesn't. Pausing the Backrooms link pauses this too."""
+        """When this account began sharing here; None while it doesn't, or may not. Pausing the Backrooms link pauses
+        this too."""
+        if not people.takes_part(account):
+            return None
         store = db.open_store(account)
         link = store.backrooms()
         return None if link and link["paused"] else db.sharing_since(store)

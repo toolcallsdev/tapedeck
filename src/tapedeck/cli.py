@@ -288,37 +288,65 @@ def _read_password(a) -> str:
     return pw
 
 
+def _read_current(a) -> str | None:
+    """The password so far, which opens an encrypted history: the second line of stdin, or asked for."""
+    if a.password_stdin:
+        return sys.stdin.readline().rstrip("\n") or None
+    import getpass
+    return getpass.getpass("Their password so far (empty if nobody knows it): ") or None
+
+
 def cmd_account(a) -> None:
     """People with their own feed. Each signs in with a username and password, like Sonarr/Radarr."""
     if scope() != "owner":
         raise SystemExit("accounts are owner-only")
+    from . import sealed
     from .store import Store
     store = Store()
+
+    def encrypted(name: str) -> bool:
+        return Store(account=name).encrypted
     if a.action == "add":
         if not a.name:
             raise SystemExit("usage: tapedeck account add NAME")
         pw = _read_password(a)
         store.add_account(a.name)
         try:
-            store.set_login(a.name, a.username or a.name, pw)
+            store.set_login(a.name, a.username or a.name, pw, current=pw, forget_history=a.forget_history)
+            if a.encrypt_history:
+                sealed.turn_on(Store(account=a.name), pw, store.login_stamp(a.name))
+        except sealed.WrongPassword:
+            store.remove_account(a.name)
+            raise SystemExit(f"{a.name} was here before with an encrypted listening history. Add them with the password "
+                             "they had then, or give that history up with --forget-history") from None
         except (LookupError, ValueError):
             store.remove_account(a.name)  # no half-made account without a way to sign in
             raise
+        if encrypted(a.name):
+            print("Their listening history is encrypted: only that password opens it, and nobody can reset it.")
         print(f"{a.name} added. Sign in with username {store.login_for(a.name)!r} and that password.")
     elif a.action == "password":
         if not a.name:
             raise SystemExit("usage: tapedeck account password NAME [--username U]   (NAME can be owner)")
         user = a.username or store.login_for(a.name) or a.name
-        store.set_login(a.name, user, _read_password(a))
+        pw, current = _read_password(a), None
+        if encrypted(a.name) and not a.forget_history:
+            current = _read_current(a)
+            if current is None:
+                raise SystemExit(f"{a.name}'s listening history is encrypted with their password. Give the password so far "
+                                 "too (with --password-stdin: as the second line) to keep it, or erase that history and "
+                                 "their likes with --forget-history. Nothing was changed")
+        store.set_login(a.name, user, pw, current, a.forget_history)
         print(f"{a.name} signs in as {user!r}; their other devices were signed out")
     elif a.action == "remove":
         if not a.name or not store.remove_account(a.name):
             raise SystemExit(f"no account {a.name!r}")
         print(f"{a.name} removed; their login and devices no longer work")
     else:
-        print(f"  owner  (login: {store.login_for('owner') or 'none yet: tapedeck account password owner'})")
+        print(f"  owner  (login: {store.login_for('owner') or 'none yet: tapedeck account password owner'}"
+              f"{', encrypted history' if encrypted('owner') else ''})")
         for r in store.accounts():
-            print(f"  {r['name']}  (login: {r['username'] or 'none'})")
+            print(f"  {r['name']}  (login: {r['username'] or 'none'}{', encrypted history' if encrypted(r['name']) else ''})")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -380,6 +408,9 @@ def main(argv: list[str] | None = None) -> None:
     ac.add_argument("name", nargs="?")
     ac.add_argument("--username", help="sign-in name (default: the account name)")
     ac.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    ac.add_argument("--encrypt-history", action="store_true", help="add: encrypt their listening history with that password")
+    ac.add_argument("--forget-history", "--reset-history-key", action="store_true",
+                    help="set a password without the one so far: erases an encrypted listening history")
     ac.set_defaults(fn=cmd_account)
 
     config.load_env_file()

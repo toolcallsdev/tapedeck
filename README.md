@@ -129,7 +129,7 @@ Each desktop app bundles its own local server, so you install one app and start 
 </table>
 
 - **Native iPhone app.** Built in Swift with Liquid Glass on iOS 26.1+, synced lyrics, an Up next queue, offline downloads, and one-time QR code sign-in from the desktop app (**System > Phone > Pair a phone**). See the [iPhone build guide](ios/README.md).
-- **Installable web UI (PWA).** Plain HTML and JavaScript with no build step: Home, Search, Your Library, a full-screen player with lyrics, Wrapped, Friends, Privacy, and Server. Open your server in Safari or Chrome and add it to your Home Screen.
+- **Installable web UI (PWA).** Plain HTML and JavaScript with no build step: Home, Search, Your Library, a full-screen player with lyrics, Wrapped, Friends, Settings, and Manage server. Open your server in Safari or Chrome and add it to your Home Screen.
 - **Multi-user home accounts.** Each person gets their own login, listening history, likes, playlists, and Genius feed while sharing the downloaded library.
 - **Plain HTTP/1.1 API.** Build your own client apps, even for older devices like iOS 13. See [`docs/api.md`](docs/api.md).
 
@@ -197,7 +197,7 @@ claude mcp add --transport http tapedeck http://<your-server>:4540/mcp \
 ```
 
 - **Tools:** `search_music`, `genius_feed`, `taste`, `library`, `album`, `artist`, `radio`, `download`, `downloads_status`, `undo_download`, and `my_permissions`.
-- **Permissions and privacy:** Turn agent downloads, library access, and other capabilities on or off from the web UI's **Privacy** page. Hide any song, artist, or album and agents will not see it in your library, feed, likes, taste, download history, or autoplay results built from it. Public catalog search stays unfiltered so empty results do not leak what you hid.
+- **Permissions and privacy:** Turn agent downloads, library access, and other capabilities on or off from **Settings › What AI agents may do** in the web UI. Hide any song, artist, or album and agents will not see it in your library, feed, likes, taste, download history, or autoplay results built from it. Public catalog search stays unfiltered so empty results do not leak what you hid.
 - **Keep the owner token private.** Never give an agent `TAPEDECK_OWNER_TOKEN`.
 
 ## Reference
@@ -217,7 +217,7 @@ claude mcp add --transport http tapedeck http://<your-server>:4540/mcp \
 | `tapedeck undo JOB` | Delete every file a download job wrote. |
 | `tapedeck serve [--host] [--port]` | Run the web UI, HTTP API, and MCP endpoint (default port `4540`). |
 | `tapedeck token --init \| --show owner\|agent` | Create or print API tokens. |
-| `tapedeck account add\|password\|list\|remove NAME` | Manage logins for people in your home. The web app does this too, under **Admin**. |
+| `tapedeck account add\|password\|list\|remove NAME` | Manage logins for people in your home. The web app does this too, under **Manage server**. |
 | `tapedeck hide\|unhide\|private` | Manage songs, artists, and albums hidden from agents. |
 | `tapedeck check-stream` | Exit `0` if YouTube audio is reachable from this network. |
 

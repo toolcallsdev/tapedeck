@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tapedeck_core::{Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
 
 /// The friends list reloads this often while it can be seen.
-pub const POLL_MS: u64 = 30_000;
+pub const POLL_MS: u64 = 10_000;
+/// Invitations are looked for on every poll, because whoever invites is waiting; the rest on every third.
+const REST_EVERY: u32 = 3;
 /// Further from the jam's clock than this, the song jumps to it. This player can't change speed, so it corrects by
 /// seeking, and not for less than an ear notices.
 const DRIFT_S: f64 = 1.0;
@@ -85,6 +87,10 @@ pub struct Social {
     pub invites: Vec<JamCall>,
     /// Invites waved away: not offered again.
     waved: HashSet<String>,
+    /// The jam that was just left: an answer that was on its way must not bring it back.
+    left: Option<String>,
+    /// Polls so far (see `REST_EVERY`).
+    polls: u32,
     pub with_me: Vec<WithMe>,
     pub sharing: Option<Sharing>,
     /// A shared playlist opened by its code.
@@ -192,17 +198,22 @@ pub fn over(reason: Option<&str>, name: &str) -> String {
 impl App {
     /// This server has the social features and this is a person (agents and older servers don't).
     pub(crate) fn has_social(&self) -> bool {
-        matches!(self.social.friends, Load::Ready(_))
+        matches!(self.social.friends, Load::Ready(_)) && self.may().social
     }
 
     pub(crate) fn social_load(&self) -> Task<Message> {
         let s_ = self.session();
-        let (a, b, c) = (self.client().clone(), self.client().clone(), self.client().clone());
+        let (a, b) = (self.client().clone(), self.client().clone());
         Task::batch([
             Task::perform(async move { a.friends().await.map_err(words) }, move |r| back(s_, Msg::Friends(r))),
             Task::perform(async move { b.shared_with_me().await.map_err(words) }, move |r| back(s_, Msg::WithMe(r))),
-            Task::perform(async move { c.jams().await.map_err(words) }, move |r| back(s_, Msg::Jams(r))),
+            self.jams_load(),
         ])
+    }
+
+    fn jams_load(&self) -> Task<Message> {
+        let (s_, c) = (self.session(), self.client().clone());
+        Task::perform(async move { c.jams().await.map_err(words) }, move |r| back(s_, Msg::Jams(r)))
     }
 
     pub(crate) fn shared_enter(&mut self, code: String) -> Task<Message> {
@@ -459,7 +470,10 @@ impl App {
         let c = self.client().clone();
         match m {
             Msg::For(session, m) => if session == s_ { self.social_update(*m) } else { Task::none() },
-            Msg::Poll => self.social_load(),
+            Msg::Poll => {
+                self.social.polls = self.social.polls.wrapping_add(1);
+                if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
+            }
             Msg::Friends(Ok(f)) => {
                 let songs: Vec<Track> = f.friends.iter().map(|x| x.track.clone()).collect();
                 let faces: Vec<Track> = f.friends.iter().filter(|x| x.avatar.is_some()).map(|x| Track { cover: x.avatar.clone(), ..Default::default() }).collect();
@@ -595,7 +609,7 @@ impl App {
                 self.social.invites = j.invites.into_iter().filter(|i| !self.social.waved.contains(&i.code)).collect();
                 // A jam this account is in already (another start of the app): go on with it when nothing plays here.
                 match j.jam {
-                    Some(s) if self.social.jam.is_none() && !self.social.busy && self.current_track().is_none() && s.state != "ended" => self.social_update(Msg::Entered(false, Ok(s))),
+                    Some(s) if self.social.jam.is_none() && !self.social.busy && self.current_track().is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id) => self.social_update(Msg::Entered(false, Ok(s))),
                     _ => Task::none(),
                 }
             }
@@ -617,6 +631,7 @@ impl App {
                 if std::mem::replace(&mut self.social.busy, true) {
                     return Task::none();
                 }
+                self.social.left = None;
                 self.social.invites.retain(|i| i.code != code);
                 Task::perform(async move { c.join_jam(&code).await.map_err(words) }, move |r| back(s_, Msg::Entered(false, r)))
             }
@@ -685,6 +700,7 @@ impl App {
                 let Some(jam) = self.social.jam.take() else { return Task::none() };
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
+                self.social.left = Some(id.clone());
                 Task::perform(async move { c.leave_jam(&id).await.ok() }, move |_| back(s_, Msg::Left(host)))
             }
             Msg::Left(host) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
@@ -706,11 +722,19 @@ impl App {
         Task::perform(async move { work.await.map_err(words) }, move |r| back(s_, Msg::Shared(of.clone(), r)))
     }
 
-    /// Put `<this server's address><path>` on the clipboard.
+    /// The link to `path` for someone else. This computer's own server is asked over 127.0.0.1, which opens nothing
+    /// anywhere else: they get its address on the network. `false`: none is known, so it works here only.
+    pub(crate) fn link_to(&self, path: &str) -> (String, bool) {
+        let out = self.phone_address();
+        let base = out.clone().unwrap_or_else(|| self.client().url("", &[]).to_string());
+        (format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/')), out.is_some())
+    }
+
+    /// Put the link to `path` on the clipboard.
     fn copy_link(&mut self, path: &str, said: &str) -> Task<Message> {
-        let base = self.client().url("", &[]).to_string();
-        let full = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
-        Task::batch([iced::clipboard::write(full), self.toast(said.to_owned())])
+        let (link, out) = self.link_to(path);
+        let said = if out { said.to_owned() } else { "Copied, but this link only opens on this computer.".to_owned() };
+        Task::batch([iced::clipboard::write(link), self.toast(said)])
     }
 }
 

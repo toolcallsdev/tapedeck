@@ -134,7 +134,7 @@ code = [
 name = "Quiet developer runs and the hidden titlebar"
 not_on = ["windows", "linux"]
 why = "Developer captures are made on a Mac, and only a Mac window can draw under its titlebar; the others keep theirs."
-code = ["desktop/src/main.rs::quiet", "desktop/src/main.rs::chrome"]
+code = ["desktop/src/main.rs::quiet"]
 
 [[feature]]
 name = "A paused player lets the output go"
@@ -203,7 +203,7 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 "desktop/src/menu.rs" = 2
 "desktop/src/placement.rs" = 1
 "desktop/src/session.rs" = 3
-"desktop/src/setup.rs" = 9
+"desktop/src/setup.rs" = 10
 "desktop/src/update.rs" = 28
 "ui/src/onboard.rs" = 1
 "ui/src/when.rs" = 2

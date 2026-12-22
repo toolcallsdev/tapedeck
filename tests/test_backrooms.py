@@ -43,11 +43,11 @@ def now(c, song):
 
 
 def test_link_is_owner_only_and_the_token_never_comes_back(client, wire):
-    assert client.get("/api/backrooms", headers=H).json() == {"connected": False, "username": None, "paused": False}
+    assert client.get("/api/backrooms", headers=H).json() == {"connected": False, "username": None, "paused": False, "can_pause": True}
     assert client.put("/api/backrooms", headers=H, json={**LINK, "base": "https://evil.example"}).status_code == 400
     assert client.put("/api/backrooms", headers=H, json={**LINK, "token": "br_app_short"}).status_code == 400
     assert client.put("/api/backrooms", headers=H, json={**LINK, "username": "Bad Name"}).status_code == 400
-    assert client.put("/api/backrooms", headers=H, json=LINK).json() == {"connected": True, "username": "alice", "paused": False}
+    assert client.put("/api/backrooms", headers=H, json=LINK).json() == {"connected": True, "username": "alice", "paused": False, "can_pause": True}
     got = client.get("/api/backrooms", headers=H)
     assert TOKEN not in got.text and "token" not in got.json()
     agent = {"Authorization": f"Bearer {AGENT}"}
@@ -186,3 +186,33 @@ def test_removing_an_account_drops_its_link(wire):
     assert backrooms.status("ipad")["connected"]
     store.remove_account("ipad")
     assert not backrooms.status("ipad")["connected"]
+
+
+def test_sharing_is_paused_and_resumed_without_handing_over_the_link_again(client, wire):
+    """An app that doesn't hold the token (the web page, a second computer) can still pause."""
+    def pause(on, headers=H):
+        return client.patch("/api/backrooms", headers=headers, json={"paused": on})
+    refused = pause(True)
+    assert refused.status_code == 409 and refused.json()["error"], "nothing is linked yet"
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    got = pause(True)
+    assert (got.status_code, got.json()) == (200, {"connected": True, "username": "alice", "paused": True, "can_pause": True})
+    assert TOKEN not in got.text
+    assert [c[2] for c in wire.calls] == ["PUT", "DELETE"], "the song this server put up comes down"
+    assert now(client, SONG).json() == {"shared": False} and len(wire.calls) == 2
+    assert client.get("/api/backrooms", headers=H).json()["paused"] is True
+    assert pause(False).json()["paused"] is False
+    assert now(client, SONG).json() == {"shared": True}, "the same link works again"
+    assert wire.calls[-1][1] == TOKEN
+
+
+def test_only_the_owner_pauses_and_only_with_true_or_false(client, wire):
+    from tapedeck.store import Store
+    client.put("/api/backrooms", headers=H, json=LINK)
+    for token in (AGENT, Store().add_account("sara")):
+        r = client.patch("/api/backrooms", headers={"Authorization": f"Bearer {token}"}, json={"paused": True})
+        assert r.status_code == 403
+    for bad in ({}, {"paused": "yes"}, {"paused": None}, {"paused": True, "token": TOKEN}):
+        assert client.patch("/api/backrooms", headers=H, json=bad).status_code == 400
+    assert client.get("/api/backrooms", headers=H).json()["paused"] is False

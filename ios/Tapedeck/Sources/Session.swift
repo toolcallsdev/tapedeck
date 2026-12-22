@@ -9,6 +9,9 @@ import UIKit
 final class Session {
     private(set) var client: Client?
     private(set) var account: String?
+    /// Songs turned down on this phone since it opened ("Don't recommend this"): Home drops them at once.
+    /// Each with whether it was liked before, so taking it back gives the like back too.
+    var turnedDown: [String: Bool] = [:]
 
     static let addressKey = "server-address"
     static let accountKey = "account"
@@ -110,6 +113,7 @@ final class Session {
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil
+        turnedDown = [:]
     }
 
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
@@ -117,6 +121,7 @@ final class Session {
         HomeFeedCache.clear()
         Keychain.delete()
         client = nil
+        turnedDown = [:]
         Outbox.app.setAccount(nil, sender: nil)
     }
 

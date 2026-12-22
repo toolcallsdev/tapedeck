@@ -4,8 +4,8 @@
 use super::El;
 use super::detail::plain_scroll;
 use super::parts::empty;
-use super::settings::{boxed, sect, set_row};
-use crate::admin::{Ask, Field, KINDS, Msg, PASSWORD_MIN, Secret, Tab, bytes, can_create, up_for};
+use super::settings::{act, boxed, group, opt, sect, set_row};
+use crate::admin::{Ask, Field, KINDS, Msg, PASSWORD_MIN, Perm, Secret, Tab, Text, bytes, can_create, up_for};
 use crate::app::{App, Load, Message};
 use crate::covers::PX_SMALL;
 use crate::fx::{self, TabsLook};
@@ -49,8 +49,8 @@ fn stat<'a>(value: String, name: &'a str, line: String) -> El<'a> {
     container(body).padding(th::S16).width(Length::Fill).style(w::surface(th::FILL_1, None, th::R_CARD)).into()
 }
 
-fn field<'a>(hint: &'a str, value: &'a str, on: impl Fn(String) -> Message + 'a, secret: bool, submit: Message) -> El<'a> {
-    text_input(hint, value)
+fn field<'a>(hint: &str, value: impl AsRef<str>, on: impl Fn(String) -> Message + 'a, secret: bool, submit: Message) -> El<'a> {
+    text_input(hint, value.as_ref())
         .on_input(on)
         .on_submit(submit)
         .secure(secret)
@@ -69,7 +69,7 @@ impl App {
             Tab::ALL.iter().position(|&t| t == a.tab).unwrap_or(0),
             TabsLook::Chips,
         );
-        let mut head = column![w::t("Admin", th::PAGE_TITLE, th::TEXT), Space::new().height(th::S16), tabs];
+        let mut head = column![w::t(self.whoami.as_ref().and_then(|w| w.server_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Your server".to_owned()), th::PAGE_TITLE, th::TEXT), Space::new().height(th::S16), tabs];
         if let Some((bad, said)) = &a.note {
             let ink = if *bad { th::DANGER } else { th::ACCENT };
             let g = if *bad { icon::WARNING } else { icon::CHECK };
@@ -94,6 +94,7 @@ impl App {
                 Load::Failed(e) => return self.failure(e, go(Msg::Tab(Tab::Downloads))),
                 _ => self.skeleton_rows(th::SKEL_ROWS),
             },
+            Tab::Settings => self.admin_settings(),
         };
         plain_scroll(container(column![head, Space::new().height(th::S24), body, Space::new().height(self.list_bottom())]).padding(Padding {
             top: th::S24,
@@ -101,6 +102,94 @@ impl App {
             bottom: 0.0,
             left: th::PANEL_INSET_L,
         }))
+    }
+
+    // ------------------------------------------------------------ settings
+
+    /// The server's own settings, laid out as a person's are: headings, and rows with the control on the right.
+    fn admin_settings(&self) -> El<'_> {
+        let a = &self.admin;
+        let free = !a.busy;
+        let mut c = column![].max_width(th::SETTINGS_W);
+        match &a.settings {
+            Load::Ready(s) => {
+                let f = &a.form;
+                let text = |hint: &'static str, v: &'_ str, which: Text| -> El<'_> {
+                    container(field(hint, v.to_owned(), move |v| go(Msg::Text(which, v)), false, go(Msg::SaveSettings(match which {
+                        Text::Name => &["name"],
+                        Text::Library => &["library"],
+                        Text::Sleep => &["sleep"],
+                        Text::NavUrl | Text::NavUser => &["navidrome"],
+                    })))).width(th::ADMIN_FIELD_W).into()
+                };
+                // Shown, not offered: the value comes from the environment the server was started with.
+                let locked = |v: &str| -> El<'_> { column![w::t(v.to_owned(), th::BODY, th::TEXT_2), w::t("Set where the server starts", th::SECONDARY, th::TEXT_3)].align_x(iced::Alignment::End).into() };
+                let save = |keys: &'static [&'static str]| -> El<'_> {
+                    let changes = f.changes(s);
+                    let any = keys.iter().any(|k| !changes[*k].is_null());
+                    act("Save", (free && any).then(|| go(Msg::SaveSettings(keys))))
+                };
+                c = c.push(group("Server", vec![opt(
+                    "Name",
+                    Some("Everyone who signs in here sees it".to_owned()),
+                    row![text("My server", &f.name, Text::Name), save(&["name"])].spacing(th::S8).align_y(iced::Center).into(),
+                )]));
+                c = c.push(group(
+                    "What people may do",
+                    Perm::ALL
+                        .iter()
+                        .map(|&p| {
+                            let (title, line) = p.words();
+                            let on = p.of(s.people);
+                            opt(title, Some(line.to_owned()), w::toggle(on, free.then(|| go(Msg::People(p, !on)))))
+                        })
+                        .collect(),
+                ));
+                let folder = if s.library_ok { "Downloads are saved here" } else { "This folder can't be written to" };
+                c = c.push(group("Music", vec![
+                    opt("Music folder", Some(folder.to_owned()), if s.library_locked { locked(&f.library) } else if self.whoami.as_ref().and_then(|w| w.role.as_deref()) != Some("owner") {
+                        column![w::t(f.library.clone(), th::BODY, th::TEXT_2), w::t("Only the owner can change it", th::SECONDARY, th::TEXT_3)].align_x(iced::Alignment::End).into()
+                    } else { row![text("/path/to/music", &f.library, Text::Library), save(&["library"])].spacing(th::S8).align_y(iced::Center).into() }),
+                    opt("Pause between downloads", Some("Seconds, as a range. It keeps YouTube friendly".to_owned()), if s.sleep_locked { locked(&f.sleep) } else { row![text("3-8", &f.sleep, Text::Sleep), save(&["sleep"])].spacing(th::S8).align_y(iced::Center).into() }),
+                ]));
+                let mut nav = vec![opt("Navidrome", Some("Optional. It plays your downloaded files in other apps, and looks for new ones after each download".to_owned()), Space::new().into())];
+                if s.navidrome.locked {
+                    nav.push(opt("Address", None, locked(&f.url)));
+                } else {
+                    nav.push(opt("Address", None, text("http://192.168.1.20:4533", &f.url, Text::NavUrl)));
+                    nav.push(opt("Admin user", None, text("admin", &f.user, Text::NavUser)));
+                    let hint = if s.navidrome.has_password { "Saved. Type to change it" } else { "Password" };
+                    let pass = container(field(hint, f.password.clone(), |v| go(Msg::NavPassword(Secret(v))), true, go(Msg::SaveSettings(&["navidrome"])))).width(th::ADMIN_FIELD_W);
+                    nav.push(opt("Password", None, pass.into()));
+                    // The saved password is never sent to another address.
+                    let new_place = f.url.trim() != s.navidrome.url.as_deref().unwrap_or_default() && !f.url.trim().is_empty() && f.password.is_empty();
+                    let said: El<'_> = match &a.nav_said {
+                        _ if new_place => w::t("Type the password for this address too", th::SECONDARY, th::TEXT_2).into(),
+                        Some((ok, line)) => w::t(line.as_str(), th::SECONDARY, if *ok { th::ACCENT } else { th::DANGER }).into(),
+                        None => Space::new().into(),
+                    };
+                    nav.push(
+                        row![container(said).width(Length::Fill), act("Test", (free && !new_place && !f.url.trim().is_empty()).then(|| go(Msg::NavTest))), if new_place { act("Save", None) } else { save(&["navidrome"]) }]
+                            .spacing(th::S8)
+                            .align_y(iced::Center)
+                            .into(),
+                    );
+                }
+                c = c.push(group("Other music apps", nav));
+            }
+            Load::Failed(e) => {
+                let line = if e.contains("not found") || e.contains("404") { "This server can't change these settings yet. Update it to get them.".to_owned() } else { format!("These settings didn't load: {e}") };
+                c = c.push(w::t(line, th::BODY, th::TEXT_2)).push(Space::new().height(th::SECTION_GAP));
+            }
+            _ => return self.skeleton_rows(th::SKEL_ROWS),
+        }
+        if let Load::Ready(st) = &self.status {
+            c = c.push(group("YouTube", self.youtube_rows(st)));
+            if let Some(rows) = self.proxy_rows(st) {
+                c = c.push(group("Connection", rows));
+            }
+        }
+        container(c).center_x(Length::Fill).into()
     }
 
     // ------------------------------------------------------------ dashboard
@@ -280,7 +369,7 @@ impl App {
                 column![w::one(name, th::TITLE, ink), w::one(sub, th::SECONDARY, th::TEXT_2)].width(Length::FillPortion(6)),
                 container(role).width(Length::FillPortion(2)),
                 cell(ago(u.last_seen), 3),
-                cell(super::profile::plural(u.plays_week as usize, "play"), 3),
+                cell(u.plays_week.map_or("Private".to_owned(), |n| super::profile::plural(n as usize, "play")), 3),
                 cell(u.sessions.to_string(), 2),
             ]
             .spacing(th::S14)
@@ -294,12 +383,14 @@ impl App {
         let a = &self.admin;
         let back = fx::press(row![w::ico(icon::CARET_LEFT, th::ICON_SM, th::TEXT_2), w::t("Users", th::LABEL, th::TEXT_2)].spacing(th::S4).align_y(iced::Center), Some(go(Msg::Open(None))));
         let n = |v: u64| super::profile::grouped(v);
+        let heard = match (u.plays, u.minutes) {
+            (Some(p), Some(m)) => format!("{} plays \u{b7} {} minutes", n(p), n(m)),
+            _ => "listens privately".to_owned(),
+        };
         let facts = format!(
-            "{} \u{b7} joined {} \u{b7} {} plays \u{b7} {} minutes \u{b7} {} playlists \u{b7} {} downloads",
+            "{} \u{b7} joined {} \u{b7} {heard} \u{b7} {} playlists \u{b7} {} downloads",
             u.username.as_ref().map_or("No sign-in yet".to_owned(), |v| format!("@{v}")),
             u.created.map_or("before this was kept".to_owned(), |t| when::ago(when::now_secs() - t)),
-            n(u.plays),
-            n(u.minutes),
             u.playlists,
             n(u.downloads),
         );
@@ -350,8 +441,23 @@ impl App {
                 None => rows.push(set_row(
                     icon::PENCIL,
                     "Password",
-                    Some("A new one signs them out everywhere".to_owned()),
+                    Some(if u.history_encrypted {
+                        "A new one erases their encrypted listening history and likes: only their own password opens those".to_owned()
+                    } else {
+                        "A new one signs them out everywhere".to_owned()
+                    }),
                     w::pill(None, "Set a new password", &[], Pill::Secondary, true, free.then(|| go(Msg::PasswordStart(true)))),
+                )),
+                Some(_) if a.ask == Some(Ask::Forget) => rows.push(set_row(
+                    icon::WARNING,
+                    "Erase their history?",
+                    Some(format!("{}'s listening history, likes and turned-down songs go for good. Nobody can bring them back", u.display_name)),
+                    row![
+                        w::pill(None, "Cancel", &[], Pill::Ghost, true, Some(go(Msg::Ask(None)))),
+                        w::pill(None, "Erase, and set the password", &[], Pill::GhostDanger, true, free.then(|| go(Msg::Confirm))),
+                    ]
+                    .spacing(th::S8)
+                    .into(),
                 )),
                 Some(p) => {
                     let ok = free && p.chars().count() >= PASSWORD_MIN;
@@ -426,7 +532,28 @@ impl App {
             Load::Failed(e) => w::t(e.as_str(), th::BODY, th::TEXT_2).into(),
             _ => self.skeleton_rows(2),
         };
-        column![back, Space::new().height(th::S16), head, Space::new().height(th::S28), sect("Account", None, account), sect("Devices", None, devices)].into()
+        let mut c = column![back, Space::new().height(th::S16), head, Space::new().height(th::S28), sect("Account", None, account)];
+        if let Some(may) = u.may.filter(|_| u.role == "person") {
+            let rows = Perm::ALL.iter().map(|&p| {
+                let (title, line) = p.words();
+                let set = p.set(u.may_set);
+                let line = if set.is_none() { format!("{line}. Follows the server's setting") } else { line.to_owned() };
+                let on = p.of(may);
+                let mut end = row![].spacing(th::S8).align_y(iced::Center);
+                if set.is_some() {
+                    end = end.push(w::pill(None, "Follow the server", &[], Pill::Ghost, true, (free && u.can.edit).then(|| go(Msg::May(p, None)))));
+                }
+                end = end.push(w::toggle(on, (free && u.can.edit).then(|| go(Msg::May(p, Some(!on))))));
+                let ic = match p {
+                    Perm::Download => icon::DOWNLOAD,
+                    Perm::Import => icon::PLAYLIST,
+                    Perm::Social => icon::USERS,
+                };
+                set_row(ic, title, Some(line), end.into())
+            });
+            c = c.push(sect("What they may do", None, boxed(rows.collect())));
+        }
+        c.push(sect("Devices", None, devices)).into()
     }
 
     fn admin_session<'a>(&'a self, s: &'a AdminSession, can: bool) -> El<'a> {

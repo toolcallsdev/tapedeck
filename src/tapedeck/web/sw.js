@@ -1,6 +1,6 @@
 // TapeDeck Service Worker: network-first app shell (cache when offline or slow), bounded cache-first covers.
 // v2: v1 served a stale shell after updates and kept covers under URLs that held the session token.
-const SHELL_CACHE = "tapedeck-shell-v4";
+const SHELL_CACHE = "tapedeck-shell-v5";
 const COVER_CACHE = "tapedeck-covers-v2";
 const SHELL_WAIT_MS = 2500;
 const COVER_MAX = 150;
@@ -15,6 +15,7 @@ const SHELL_ASSETS = [
   "/people.js",
   "/jam.js",
   "/social.js",
+  "/settings.js",
   "/app.js",
   "/wrapped.js",
   "/manifest.webmanifest",
@@ -25,8 +26,8 @@ const SHELL_ASSETS = [
   "/Geist-Black.woff2",
   "/GeistMono-Regular.woff2",
   "/Archivo-ExpandedBlack.woff2",
-  "/phosphor.woff2?v=2",
-  "/phosphor-fill.woff2?v=2",
+  "/phosphor.woff2?v=3",
+  "/phosphor-fill.woff2?v=3",
   "/icon-192.png",
   "/apple-touch-icon.png",
 ];

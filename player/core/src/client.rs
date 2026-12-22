@@ -567,8 +567,12 @@ impl Client {
         self.ask(reqwest::Method::PATCH, &format!("api/admin/users/{account}"), &[], Some(change)).await
     }
 
-    pub async fn admin_set_password(&self, account: &str, password: &str) -> Result<serde_json::Value, Error> {
-        self.ask(reqwest::Method::POST, &format!("api/admin/users/{account}/password"), &[], Some(json!({ "password": password }))).await
+    pub async fn admin_set_password(&self, account: &str, password: &str, forget_history: bool) -> Result<serde_json::Value, Error> {
+        let mut body = json!({ "password": password });
+        if forget_history {
+            body["forget_history"] = json!(true);
+        }
+        self.ask(reqwest::Method::POST, &format!("api/admin/users/{account}/password"), &[], Some(body)).await
     }
 
     pub async fn admin_remove_avatar(&self, account: &str) -> Result<serde_json::Value, Error> {
@@ -610,6 +614,32 @@ impl Client {
     }
 
     /// Ask Navidrome to look for new files, and measure the music folder again.
+    pub async fn admin_settings(&self) -> Result<AdminSettings, Error> {
+        self.ask(reqwest::Method::GET, "api/admin/settings", &[], None).await
+    }
+
+    /// Change some of the server's settings; the answer is all of them.
+    pub async fn admin_change_settings(&self, change: serde_json::Value) -> Result<AdminSettings, Error> {
+        self.ask(reqwest::Method::PATCH, "api/admin/settings", &[], Some(change)).await
+    }
+
+    /// Whether Navidrome answers at this address with this sign-in, and what it said.
+    pub async fn admin_test_navidrome(&self, body: serde_json::Value) -> Result<(bool, String), Error> {
+        let v: serde_json::Value = self.ask(reqwest::Method::POST, "api/admin/settings/navidrome/test", &[], Some(body)).await?;
+        Ok((v["ok"].as_bool().unwrap_or(false), v["detail"].as_str().unwrap_or_default().to_owned()))
+    }
+
+    /// Songs this person asked not to be recommended, newest first.
+    pub async fn dislikes(&self) -> Result<Vec<TurnedDown>, Error> {
+        self.ask(reqwest::Method::GET, "api/dislikes", &[("limit", "1000")], None).await
+    }
+
+    /// Lock this person's listening history with their password, or open it again. How many devices were signed out.
+    pub async fn encrypt_history(&self, on: bool, password: &str) -> Result<u64, Error> {
+        let v: serde_json::Value = self.ask(reqwest::Method::PUT, "api/privacy/encryption", &[], Some(json!({ "on": on, "password": password }))).await?;
+        Ok(v["signed_out"].as_u64().unwrap_or(0))
+    }
+
     pub async fn admin_scan(&self) -> Result<serde_json::Value, Error> {
         self.ask(reqwest::Method::POST, "api/admin/library/scan", &[], Some(json!({}))).await
     }

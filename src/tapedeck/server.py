@@ -1297,17 +1297,21 @@ _release = http_pool.TTLCache(1)
 def _newer_release() -> str | None:
     def load():
         try:
-            r = http_pool.fetch_limited(http_pool.thread_session("updates"), RELEASE, max_bytes=256 * 1024)
+            r = http_pool.fetch_limited(http_pool.thread_session("updates"), RELEASE, max_bytes=256 * 1024,
+                                        proxies=config.proxies(), timeout=(3, 5))
             r.raise_for_status()
-            return str(r.json()["version"])
+            v = str(r.json()["version"])
+            return v if re.fullmatch(r"\d{1,4}(\.\d{1,4}){2}", v) else ""
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return ""
     latest = _release.get_or_load("latest", lambda v: 6 * 3600 if v else 900, load)
     new, now = ([int(n) for n in re.findall(r"\d+", v)] for v in (latest, __version__))
-    return latest if re.fullmatch(r"\d{1,4}(\.\d{1,4}){2}", latest) and new > now else None
+    return latest if new > now else None
 
 
 def r_update(request):
+    if request.state.scope != "owner" or request.state.account != OWNER:  # who can open its Terminal
+        raise PermissionError("owner only")
     return ok({"version": _newer_release() if os.environ.get("TAPEDECK_INSTALL") == "chromebook" else None})
 
 

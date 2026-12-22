@@ -143,6 +143,7 @@ def test_only_a_chromebook_asks_for_a_newer_version(client, monkeypatch):
         return r.json()["version"]
 
     monkeypatch.setattr(http_pool, "fetch_limited", release)
+    assert client.get("/api/update", headers={"Authorization": "Bearer agent-token-0123456789"}).status_code == 403
     monkeypatch.delenv("TAPEDECK_INSTALL", raising=False)
     assert newer() is None and asked == []
     monkeypatch.setenv("TAPEDECK_INSTALL", "chromebook")

@@ -77,8 +77,8 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
 | POST | `/api/check-stream` | owner: test that YouTube audio is reachable from the server's network now → `{youtube, detail}` |
-| GET | `/api/status` | version, yt_dlp, downloads, queue, navidrome, feed_age, permissions, `youtube: {youtube, at, detail}` (owner also gets private_rules, events, library, vpn_switch_requested) |
-| GET | `/api/feed[?refresh=1]` | `{generated, cold_start, shelves:[{id, title, subtitle?, items:[Track]}]}` |
+| GET | `/api/status` | version, yt_dlp, downloads, queue, navidrome, feed_age, permissions, `youtube: {youtube, at, detail}` (owner also gets private_rules, events, library, vpn_switch_requested, and `sources`, see [Feed sources](#feed-sources)) |
+| GET | `/api/feed[?refresh=1][&tz=]` | `{generated, cold_start, shelves:[{id, title, subtitle?, source, items:[Track]}]}`. `tz` is minutes behind UTC (JavaScript's `getTimezoneOffset()`), as for the recap; the last one sent is kept per account and names the time-of-day row. `source`: `genius` (ranked from your plays), `history` (your own plays), `youtube-visitor` (your anonymous YouTube Music visitor), `youtube` (the same for everyone) |
 | GET | `/api/search?q=&kind=songs\|albums\|artists&limit=` | `[Track]` |
 | GET | `/api/search?q=&kind=all&limit=` | `{songs:[Track], albums:[Track], artists:[Track]}` from one upstream search (~0.5 s vs ~1.3 s for three). Use this for a merged results list. |
 | GET | `/api/album/{album_id}` | `{album_id, title, year, artists, cover, tracks:[Track]}` |
@@ -109,6 +109,16 @@ Search results, feed items and album tracks all have this shape:
 | POST | `/api/backrooms/now` | owner only. Body `{"now": {video_id, title, artist?, album?, position_ms, duration_ms?, paused} \| null}`. What this device plays (`null`: nothing). The server checks privacy rules, passes on only changes, and keeps a playing song alive in Backrooms until its end. Returns `{"shared": bool}`. |
 | POST | `/api/my/import` | people only. Start a library import from an account export (Spotify, Apple Music, Google Takeout): the zip as the raw body with `Content-Type: application/zip` (4 GB cap), or JSON `{"files": {"path/in/export": "text"}, "raw"?: {"path": "base64"}, "zips"?: {"path/in/export.zip": "base64"}}` picked out of a folder (`raw` carries files whose exact bytes matter, such as the Music app's UTF-16 text export; `zips` carries zips inside an unpacked export, such as Apple's `Tracks.json.zip`). 201 with the import below; 400 when no library is found; 409 while one runs. Formats: `docs/import-formats.md`. |
 | GET | `/api/my/import` | people only. The latest import or `null`: `{id, service, state: matching\|done\|failed, error, total, done, playlists, songs, likes, artists: {total, done, matched, added}, history: {plays, added}, missed: [label], missed_count}` (`history`: listening-history plays read from a Spotify export and how many were new). An import survives a server restart; importing the same export again adds only what is new. |
+
+### Feed sources
+`sources` in the owner's `/api/status` says whether each place the feed is built from answers:
+```json
+{"name": "spotify", "ok": false, "last_ok": 1797905572.4, "last_error": "HTTPError: 403 …", "last_error_at": 1797909172.9, "items": 0}
+```
+- `ok` is `null` when a source has not been asked since the server started, or only answered from a cache.
+- `items` is how many items its last answer held. A source that fails twice in a row, or keeps answering with nothing, is `ok: false`. `last_error` stays after it recovers, so a passing fault can still be read.
+- Upstream: `youtube-radio`, `youtube-artists`, `youtube-search`, `youtube-home`, `youtube-explore`, `youtube-moods`, `youtube-charts`, `youtube-visitor-home`, `youtube-play-reports`, `spotify`, `soundcloud`. On this server: `history`, `likes`, `library`, `taste-picks`, `spotify-history`.
+- The server log has one line when a source stops working and one when it works again.
 
 ### Events feed the Genius algorithm
 - Send `play` when a song starts.

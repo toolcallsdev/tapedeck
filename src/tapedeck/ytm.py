@@ -7,12 +7,14 @@ import re
 import string
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import requests
 
 from . import config
+from .health import SourceHealth
 from .http_pool import TTLCache, thread_session
-from .match import SPLIT_ARTISTS, best, clean_title, norm
+from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm
 from .models import Track
 
 YTMusic = None
@@ -73,15 +75,53 @@ AUDIO_TYPES = {"MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"}
 CATALOG_TTL = 3 * 3600
 CATALOG_RETRY = 600  # seconds before a catalog part that failed is asked again
 TRENDING_TYPES = AUDIO_TYPES | {"MUSIC_VIDEO_TYPE_OMV", None}
+VERSION_BUDGET = 2.0  # seconds a feed waits for trending videos to be swapped for their songs; the rest swap next time
+VERSION_PATIENCE = 20.0  # ...and how long a feed built in the background waits, since nobody is watching it
 SHELF_ITEMS = 12
 MOODS = ("Feel good", "Chill", "Energize", "Focus", "Commute", "Workout")  # YouTube Music's own mood names, in order
 _SEARCH_KEYS = frozenset({"search", "all", "albums", "artists"})
+# What each cached call is to the feed (health.UPSTREAM), and how many items its answer holds.
+_SOURCES = {"radio": "youtube-radio", "artist_radio": "youtube-radio", "artist": "youtube-artists",
+            "search": "youtube-search", "home": "youtube-home", "explore": "youtube-explore", "moods": "youtube-moods",
+            "mood": "youtube-moods", "charts": "youtube-charts"}
+
+
+# The keys of an answer the feed reads; the rest (thumbnails, a country list) must not make an empty answer look full.
+_FEED_KEYS = ("tracks", "songs", "albums", "singles", "related", "trending", "new_releases", "videos", "genres", "artists",
+              "Moods & moments", "results", "items", "contents")
+
+
+def _count(answer) -> int:
+    """How many items the feed can use in a ytmusicapi answer."""
+    if isinstance(answer, dict):
+        return sum(len(v) if isinstance(v, list) else _count(v) for k, v in answer.items() if k in _FEED_KEYS)
+    if not isinstance(answer, (list, tuple)):
+        return 0
+    return sum(_count(x) if isinstance(x, dict) and "contents" in x else 1 for x in answer)  # home rows: their cards
 
 
 def is_audio(row: dict) -> bool:
-    """A watch-playlist row is an audio version. Rows with no videoType (older shapes) are kept."""
+    """The row is an audio version. Home cards carry no videoType: a video still for a cover gives a video away."""
     vt = row.get("videoType")
-    return vt is None or vt in AUDIO_TYPES
+    if vt is None:
+        thumbs = row.get("thumbnails")
+        last = thumbs[-1] if isinstance(thumbs, list) and thumbs else None
+        return "ytimg.com/" not in str((last or {}).get("url") if isinstance(last, dict) else "")
+    return vt in AUDIO_TYPES
+
+
+_BY_VIEWS = re.compile(r"•\s*[\d.,]+\s*[KMB]?\s+views?\s*$", re.IGNORECASE)
+
+
+def _home_row(row) -> bool:
+    """What a home row may hold: songs, albums, artists and YouTube Music's own playlists. Videos (also by
+    their title) and fan uploads (slowed copies, lyric translations) and strangers' playlists ("SHUBH9899 • 2M views")
+    stay out."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("videoId"):
+        return is_audio(row) and not UPLOAD_TITLE.search(row.get("title") or "")
+    return not _BY_VIEWS.search(str(row.get("description") or ""))
 
 
 def cover_url(thumbs: list | None, size: int = 544) -> str | None:
@@ -236,7 +276,7 @@ def _home_shelves(res: list[dict]) -> list[dict]:
     for s in res or []:
         if not isinstance(s, dict):
             continue
-        items = [t for t in (_item(r) for r in s.get("contents") or []) if t]
+        items = [t for t in (_item(r) for r in s.get("contents") or [] if _home_row(r)) if t]
         if items:
             shelves.append({"title": s.get("title") or "", "items": items})
     return shelves
@@ -267,6 +307,7 @@ class Visitor:
             with os.fdopen(fd, "w") as f:
                 f.write(new)
         self._home: dict[int, tuple[float, list[dict]]] = {}
+        self.health = SourceHealth()
 
     def report_play(self, video_id: str) -> bool:
         """What music.youtube.com sends when a signed-out visitor starts a song (its playbackTracking URL)."""
@@ -293,8 +334,10 @@ class Visitor:
             hit = self._home.get(limit)
             if hit and time.monotonic() - hit[0] < 600:
                 return hit[1]
-            shelves = _home_shelves(self.api.get_home(limit=limit))
-            self._home[limit] = (time.monotonic(), shelves)
+            shelves = self.health.watch("youtube-visitor-home", lambda: _home_shelves(self.api.get_home(limit=limit)),
+                                        lambda s: sum(len(x["items"]) for x in s))
+            if shelves:  # nothing is not an answer to keep
+                self._home[limit] = (time.monotonic(), shelves)
             return shelves
 
 
@@ -314,6 +357,7 @@ class YTM:
         self._search_cache = TTLCache(max_size=500)
         # Exposed for legacy tests that inspect or swap `_cache_lock`.
         self._cache_lock = self._cache._lock
+        self.health = SourceHealth()
         self._failed_parts: dict[object, float] = {}  # catalog part -> when it last failed
 
     @staticmethod
@@ -365,7 +409,10 @@ class YTM:
         def run():
             if pace:
                 self._pace()
-            return fn()
+            kind = key[1] if key[0] == "catalog" else key[0]
+            kind = kind[0] if isinstance(kind, tuple) else kind  # ("mood", which one)
+            source, health = isinstance(kind, str) and _SOURCES.get(kind), getattr(self, "health", None)
+            return health.watch(source, fn, _count) if source and health else fn()
 
         if isinstance(self._cache, TTLCache) and getattr(self, "_cache_lock", None) is self._cache._lock:
             use_search = isinstance(key, tuple) and bool(key) and key[0] in _SEARCH_KEYS and hasattr(self, "_search_cache")
@@ -524,48 +571,93 @@ class YTM:
         return self._cached(("song_version", vid), 86400, find, pace=False)
 
     def home(self, limit: int = 6) -> list[dict]:
-        return _home_shelves(self._cached(("home", limit), 1800, lambda: self.api.get_home(limit=limit)))
+        return _home_shelves(self._cached(("home", limit), 1800, lambda: self.api.get_home(limit=limit),
+                                          cache_if=_count))
 
-    def catalog(self) -> list[dict]:
+    def _songs_for_videos(self, rows: list[dict], budget: float):
+        """Trending rows as songs: starts the lookups and returns a function giving (songs, whether
+        every lookup is in). A music video becomes its album track (no intro, square cover); one with no album
+        track stays unless its title says it is an upload. Lookups run side by side and are kept for a day; those
+        that take longer than `budget` finish behind the feed, for the next one."""
+        videos = [r for r in rows if not is_audio(r) or UPLOAD_TITLE.search(r.get("title") or "")]
+        found: dict[str, dict | None] = {}  # None: looked up, and there is no album track
+
+        def look(r):
+            try:
+                found[r["videoId"]] = self.song_version(_track(r).to_dict())
+            except Exception as e:  # noqa: BLE001 - one lookup failing leaves that video as it is
+                logger.warning("no song looked up for trending video %s: %s", r["videoId"], type(e).__name__)
+
+        if videos:
+            pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ytm-trending")
+            jobs, deadline = [pool.submit(look, r) for r in videos], time.monotonic() + budget
+            pool.shutdown(wait=False)
+
+        def songs() -> tuple[list[Track], bool]:
+            if videos:
+                wait(jobs, timeout=max(0.0, deadline - time.monotonic()))
+            now, out = dict(found), []  # late lookups are still writing to `found`
+            for r in rows:
+                song = now.get(r["videoId"])
+                if song or r["videoId"] not in now or not UPLOAD_TITLE.search(r.get("title") or ""):
+                    out.append(Track.from_dict(song) if song else _item(r))
+            return [t for t in out if t], len(now) == len({r["videoId"] for r in videos})
+        return songs
+
+    def catalog(self, patient: bool = False) -> list[dict]:
         """YouTube Music's public catalog, the same for everyone and signed out: what is trending, new albums and
         singles, two mood rows and the charts. A new listener's Discover is built from these until Genius has
-        their plays. Five paced calls, cached for 3 hours; a part that fails is left out, the rest still shows."""
+        their plays. Five paced calls, cached for 3 hours; a part that fails is left out, the rest still shows.
+        patient: nobody is waiting, so take the time to look every trending song up."""
         def part(key, fn):
             failed = self._failed_parts.get(key)
             if failed and time.monotonic() - failed < CATALOG_RETRY:
                 return None  # failed a moment ago: don't spend another paced call on it every feed build
             try:
-                return self._cached(("catalog", key), CATALOG_TTL, fn)
+                got = self._cached(("catalog", key), CATALOG_TTL, fn, cache_if=_count)
+                if not _count(got):  # nothing in it: ask again soon, not in three hours
+                    self._failed_parts[key] = time.monotonic()
+                return got
             except Exception:
                 logger.exception("YouTube Music catalog part %s unavailable", key)
                 self._failed_parts[key] = time.monotonic()
                 return None
 
         shelves = []
-        explore = part("explore", self.api.get_explore) or {}
-        # Trending is music videos (OMV) by nature; podcast episodes and other non-music rows are left out.
-        trending = [t for t in (_item(r) for r in (explore.get("trending") or {}).get("items") or []
-                                if isinstance(r, dict) and r.get("videoType") in TRENDING_TYPES) if t]
-        if trending:
-            shelves.append({"id": "catalog-trending", "title": "Trending now", "items": trending})
+        api = self.api
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="ytm-catalog") as pool:  # side by side, still paced
+            asked = {k: pool.submit(part, k, fn) for k, fn in
+                     (("moods", api.get_mood_categories), ("explore", api.get_explore), ("charts", api.get_charts))}
+            moods = (asked["moods"].result() or {}).get("Moods & moments") or []
+            picked = [m for name in MOODS for m in moods
+                      if isinstance(m, dict) and m.get("title") == name and m.get("params")][:2]
+            mood_jobs = [pool.submit(part, ("mood", m["params"]), lambda p=m["params"]: api.get_mood_playlists(p))
+                         for m in picked]
+            explore, charts = asked["explore"].result() or {}, asked["charts"].result() or {}
+            # Trending is music videos (OMV) by nature; podcast episodes and other non-music rows are left out.
+            trending = self._songs_for_videos([r for r in (explore.get("trending") or {}).get("items") or []
+                                               if isinstance(r, dict) and r.get("videoId")
+                                               and r.get("videoType") in TRENDING_TYPES],
+                                              VERSION_PATIENCE if patient else VERSION_BUDGET)
         new = [t for t in (_item(r) for r in explore.get("new_releases") or []) if t]
         if new:
             shelves.append({"id": "catalog-new", "title": "New albums and singles", "items": new})
-        moods = (part("moods", self.api.get_mood_categories) or {}).get("Moods & moments") or []
-        picked = [m for name in MOODS for m in moods if isinstance(m, dict) and m.get("title") == name and m.get("params")][:2]
-        for m in picked:
-            rows = part(("mood", m["params"]), lambda p=m["params"]: self.api.get_mood_playlists(p)) or []
+        for m, job in zip(picked, mood_jobs, strict=True):
+            rows = job.result() or []
             items = [t for t in (_item(r) for r in rows[:SHELF_ITEMS]) if t]
             if items:
                 shelves.append({"id": f"catalog-mood-{norm(m['title']).replace(' ', '-')}", "title": m["title"],
                                 "items": items})
-        charts = part("charts", self.api.get_charts) or {}
         # Signed out with no country, YouTube Music answers with the global charts: 2 chart playlists and its top
         # artists (2026-12-08); a country adds genre charts.
         rows = (charts.get("videos") or []) + (charts.get("genres") or []) + (charts.get("artists") or [])
         lists = [t for t in (_item(r) for r in rows) if t]
         if lists:
-            shelves.append({"id": "catalog-charts", "title": "Charts", "items": lists[:SHELF_ITEMS]})
+            shelves.append({"id": "catalog-charts", "title": "Charts",
+                            "subtitle": "The world's most played on YouTube Music", "items": lists[:SHELF_ITEMS]})
+        songs, complete = trending()  # asked first, read last: the lookups ran beside the mood rows
+        if songs:
+            shelves.insert(0, {"id": "catalog-trending", "title": "Trending now", "items": songs, "partial": not complete})
         return shelves
 
     def _watch1(self, video_id: str) -> dict:

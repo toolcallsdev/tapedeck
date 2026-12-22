@@ -159,6 +159,7 @@ class FeedCache:
             d = None
             try:
                 d = make_deck(scope, account)
+                d.background = True
                 self.build_spare(d, key, promote, fresh)
             except Exception:
                 logger.exception("building the next Genius feed failed")
@@ -227,6 +228,7 @@ class FeedCache:
                                        len(new["shelves"]), len(base["shelves"]))
                         base["generated"] = time.time() - ttl + 300
                         return deck._serve(base)
+                    in_full = base is None and new.get("partial") and deck.scope == "owner"
                     base = new
                     base["sig"] = sig  # a rule added anywhere (CLI too) invalidates the agent feed
                     if not spare:  # a spare keeps the count it was built from
@@ -239,7 +241,9 @@ class FeedCache:
                     if not cleared:
                         if deck.scope == "owner":
                             deck._prefetch_feed(base["shelves"])
-                        if refresh or spare:
+                        if in_full:  # the first feed was served short of time: swap the full one in when it is built
+                            self.start_spare(deck.scope, deck.account, deck.key, make_deck=make_deck, promote=True, fresh=True)
+                        elif refresh or spare:
                             self.start_spare(deck.scope, deck.account, deck.key, make_deck=make_deck)
                 expired = False
         if expired:
@@ -255,6 +259,7 @@ class FeedCache:
                     d = None
                     try:
                         d = make_deck(scope, account)
+                        d.background = True
                         d.feed(_wait=True)
                     except Exception:
                         logger.exception("background Genius rebuild failed")
@@ -368,6 +373,30 @@ class FeedCache:
                     return
                 promote, fresh = self._spare_again.pop(key)
 
+    def _promote(self, deck, key: str, base: dict, current: dict, epoch: int) -> None:
+        """Swap a newly built feed in for `base` right away, unless history was cleared or rules changed meanwhile. The
+        feed lock is never waited for: a refresh holding it may be waiting for this build, and gets the feed then."""
+        def still_fits() -> bool:
+            return (self._feeds.get(key) is base and base.get("sig") == current["sig"] and self._reset_epoch == epoch
+                    and self._spare_gen.get(key, 0) == current["gen"])
+
+        lock = self.feed_lock(key)
+        if not lock.acquire(blocking=False):
+            with self._spares_guard:
+                if still_fits():
+                    self._spares[key] = [current]
+                    self._spares_guard.notify_all()
+            return
+        try:
+            with self._spares_guard:
+                swapped = still_fits()
+                if swapped:
+                    self._feeds[key] = current
+            if swapped and deck.scope == "owner":
+                deck._prefetch_feed(current["shelves"])
+        finally:
+            lock.release()
+
     def _build_ahead(self, deck, key: str, promote: bool, fresh: bool) -> bool:
         base = self._feeds.get(key)
         if not base:
@@ -382,7 +411,8 @@ class FeedCache:
             current = deck._build(impressions(base))
             if len(current["shelves"]) < len(base["shelves"]) // 2:
                 return False  # YouTube Music failed mid-build; keep what is there
-            current.update(sig=sig, events=events, shown=impressions(base))
+            current.update(sig=sig, events=events, gen=gen, shown=impressions(base))
+            self._promote(deck, key, base, current, epoch)
         with self._spares_guard:
             ready = list(self._spares.get(key) or [])
         after = current or (ready[-1] if ready and not fresh else base)  # what this one is shown after
@@ -396,19 +426,6 @@ class FeedCache:
             cleared = self._reset_epoch != epoch or self._spare_gen.get(key, 0) != gen
         if now is None or now.get("sig") != sig or cleared:
             return False  # history cleared or rules changed while building: built from the old state
-        # Never wait for the feed lock here: a refresh holding it may be waiting for this build (take_spare).
-        feed_lock = self.feed_lock(key)
-        if current and now is base and feed_lock.acquire(blocking=False):
-            promoted = False
-            try:
-                with self._spares_guard:
-                    if self._feeds.get(key) is base and self._reset_epoch == epoch and self._spare_gen.get(key, 0) == gen:
-                        self._feeds[key] = current
-                        promoted = True
-                if promoted and deck.scope == "owner":
-                    deck._prefetch_feed(current["shelves"])
-            finally:
-                feed_lock.release()
         with self._spares_guard:
             if self._reset_epoch != epoch or self._spare_gen.get(key, 0) != gen:
                 return False

@@ -61,6 +61,12 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(StubProtocol.seen.first?.url?.path, "/api/feed")
     }
 
+    func testFeedSaysWhatTimeItIsHere() async throws {
+        StubProtocol.answer = (200, #"{"generated":1.0,"shelves":[]}"#)
+        _ = try await client.with(token: "tok").feed(refresh: true, timeZone: TimeZone(secondsFromGMT: -6 * 3600)!)
+        XCTAssertEqual(StubProtocol.seen.first?.url?.query, "refresh=1&tz=360")
+    }
+
     func testRejectionShowsTheServersWords() async {
         StubProtocol.answer = (400, #"{"error":"Paste a playlist link"}"#)
         do { _ = try await client.with(token: "t").feed(); XCTFail() }

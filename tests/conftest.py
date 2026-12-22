@@ -55,7 +55,7 @@ class FakeYTM:
         return [{"title": "Quick picks", "items": [self._t("homeAAAAAAA", "Home song", "Home Artist")]},
                 {"title": "Throwbacks", "items": [self._t("homeBBBBBBB", "Old song", "Old Artist")]}]
 
-    def catalog(self):
+    def catalog(self, patient=False):
         """YouTube Music's public rows: trending songs, a new album, a mood playlist."""
         self.calls.append(("catalog",))
         return [{"id": "catalog-trending", "title": "Trending now",

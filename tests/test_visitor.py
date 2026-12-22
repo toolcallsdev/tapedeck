@@ -25,12 +25,16 @@ def test_other_peoples_plays_are_not_reported(deck_env):
 
 
 def test_owner_feed_uses_the_visitor_home_and_agents_do_not(deck_env):
-    mine = [s for s in Deck("owner").feed()["shelves"] if s["id"].startswith("ytm-")]
-    assert mine and mine[0]["subtitle"] == "From YouTube Music, tuned to your plays"
-    assert mine[0]["items"][0]["video_id"] == "mineAAAAAAA"
     agents = [s for s in Deck("agent").feed()["shelves"] if s["id"].startswith("ytm-")]
     assert agents and all(s["subtitle"] == "From YouTube Music, no account" for s in agents)
     assert "mineAAAAAAA" not in {t.get("video_id") for s in agents for t in s["items"]}
+    # "Tuned to your plays" needs plays: this owner has listened to the artist the visitor's home shows.
+    Deck("owner").event({**_song("heardAAAAAA", "Home Artist"), "album": "LP"}, "finish")
+    mine = [s for s in Deck("owner").feed()["shelves"] if s["id"].startswith("ytm-")]
+    assert mine and mine[0]["subtitle"] == "From YouTube Music, tuned to your plays"
+    assert mine[0]["items"][0]["video_id"] == "mineAAAAAAA"
+    again = Deck("agent").feed()["shelves"]
+    assert again and "mineAAAAAAA" not in {t.get("video_id") for s in again for t in s["items"]}
 
 
 def test_visitor_id_is_saved_once_and_reused(tmp_path, monkeypatch):
@@ -56,6 +60,20 @@ def test_a_play_with_no_artist_names_is_not_reported(deck_env, monkeypatch):
     Deck("owner").event({"video_id": "noNamesAAAA"}, "play")
     service._visitor_q.join()
     assert service._visitor.reported == []
+
+
+def test_an_empty_home_is_asked_for_again(tmp_path, monkeypatch):
+    answers = [[], [{"title": "Song mixes", "contents": [{"title": "A", "videoId": "aaaaaaaaaaa", "artists": []}]}]]
+
+    class Api:
+        def __init__(self, proxies=None):
+            self.headers = {ytm.VISITOR_HEADER: "me"}
+
+        def get_home(self, limit):
+            return answers.pop(0)
+    monkeypatch.setattr(ytm, "YTMusic", Api)
+    v = ytm.Visitor(tmp_path / "visitor_id", pace=lambda: None)
+    assert [len(v.home()), len(v.home()), len(v.home())] == [0, 1, 1]
 
 
 def test_a_blank_visitor_id_is_never_saved(tmp_path, monkeypatch):

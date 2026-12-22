@@ -144,8 +144,10 @@ public struct Client: Sendable {
         try await send(request("GET", "api/whoami"))
     }
 
-    public func feed(refresh: Bool = false) async throws(ClientError) -> Feed {
-        try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1")] : []))
+    /// `tz` (minutes behind UTC) names the time-of-day row after this phone's clock, not the server's.
+    public func feed(refresh: Bool = false, now: Date = Date(), timeZone: TimeZone = .current) async throws(ClientError) -> Feed {
+        let tz = ("tz", String(-timeZone.secondsFromGMT(for: now) / 60))
+        return try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1"), tz] : [tz]))
     }
 
     /// End this device's session on the server.

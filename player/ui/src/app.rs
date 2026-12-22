@@ -2640,9 +2640,12 @@ impl App {
             }
             Route::TurnedDown => self.load_turned_down(),
             Route::NowPlaying => {
-                let rows = if self.np_tab == NpTab::UpNext { self.want_queue_covers(0) } else { Task::none() };
+                if self.np_tab == NpTab::UpNext {
+                    let rows = self.queue_covers(0);
+                    self.covers.want(rows, true);
+                }
                 let cover = self.queue.current().and_then(|t| t.cover.clone());
-                Task::batch([self.load_lyrics(), rows, self.want_cover(cover, PX_LARGE)])
+                Task::batch([self.load_lyrics(), self.want_cover(cover, PX_LARGE)])
             }
             // Opening the login page checks the address in the form at once.
             Route::Login => self.update(Message::CheckHealth(self.health_seq)),
@@ -8193,6 +8196,11 @@ mod tests {
         app.covers = Covers::default();
         let _ = app.update(Message::NowPlayingTab(NpTab::UpNext));
         assert_eq!(asked(&app), th::RIGHT_ROWS, "and when the list opens after the cache let them go");
+        app.covers = Covers::default();
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert_eq!(asked(&app), th::RIGHT_ROWS);
+        let big = app.queue.current().unwrap().cover.clone().unwrap();
+        assert!(app.covers.is_in_flight(&(big, PX_LARGE)), "the big cover does not wait for the list's");
         for open in [Message::ShowRight(RightPanel::Queue), Message::Go(Route::Queue)] {
             app.covers = Covers::default();
             app.column_hidden = true;

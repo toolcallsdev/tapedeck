@@ -132,6 +132,7 @@ def test_a_refresh_after_an_hour_away_is_instant_too(deck_env, monkeypatch):
         assert time.monotonic() - t0 < 1 and _ids(got) == _ids(spare)
         again = c.get("/api/feed", headers=H).json()
         assert again["generated"] == got["generated"], "and it counts as new from here on"
+        assert time.time() - got["generated"] < 60
         gate.set()
         _idle()
 

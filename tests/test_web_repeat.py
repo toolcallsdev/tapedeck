@@ -14,8 +14,8 @@ web = repo / "src" / "tapedeck" / "web"
 
 def test_every_player_has_a_repeat_button_and_the_glyphs_exist():
     html = (web / "index.html").read_text()
-    # The dock, the full-screen player, the phone's Now Playing and the phone's lyrics sheet.
-    for button in ("repeat", "fs-repeat", "pnp-repeat", "ps-repeat"):
+    # The player bar and the full-screen player (which is also the phone's, with its lyrics and queue).
+    for button in ("repeat", "fs-repeat"):
         assert re.search(rf'<button id="{button}"[^>]*data-repeat', html), button
     # The filled icon font is a small subset with no repeat glyphs: a filled repeat icon draws nothing.
     assert not re.search(r'data-repeat><i class="ph fill', html)

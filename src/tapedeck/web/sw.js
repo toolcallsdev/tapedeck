@@ -1,27 +1,32 @@
 // TapeDeck Service Worker: network-first app shell (cache when offline or slow), bounded cache-first covers.
 // v2: v1 served a stale shell after updates and kept covers under URLs that held the session token.
-const SHELL_CACHE = "tapedeck-shell-v3";
+const SHELL_CACHE = "tapedeck-shell-v4";
 const COVER_CACHE = "tapedeck-covers-v2";
 const SHELL_WAIT_MS = 2500;
 const COVER_MAX = 150;
+let page = "";  // where the page open now came from: "net", "cache", or not known (this worker just started)
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/style.css",
   "/icons.css",
-  "/social.css",
+  "/ui.js",
   "/handoff.js",
   "/people.js",
   "/jam.js",
   "/social.js",
   "/app.js",
+  "/wrapped.js",
   "/manifest.webmanifest",
   "/Geist-Regular.woff2",
   "/Geist-Medium.woff2",
   "/Geist-SemiBold.woff2",
+  "/Geist-Bold.woff2",
+  "/Geist-Black.woff2",
   "/GeistMono-Regular.woff2",
-  "/phosphor.woff2",
-  "/phosphor-fill.woff2",
+  "/Archivo-ExpandedBlack.woff2",
+  "/phosphor.woff2?v=2",
+  "/phosphor-fill.woff2?v=2",
   "/icon-192.png",
   "/apple-touch-icon.png",
 ];
@@ -89,12 +94,15 @@ self.addEventListener("fetch", (event) => {
   });
   event.waitUntil(net.then(() => saved, () => {}));
   event.respondWith((async () => {
-    const slow = new Promise((resolve) => setTimeout(resolve, SHELL_WAIT_MS, null));
-    try {
-      const first = await Promise.race([net, slow]);
-      if (first) return first;
-    } catch { /* offline: use the cache */ }
-    const hit = await caches.match(req, { cacheName: SHELL_CACHE });
-    return hit || net;
+    // A page and its scripts belong together. A page from the network waits for its own, however slow; a page from the
+    // cache takes the ones that were kept with it, and the fresh ones are there at the next start.
+    const cached = () => caches.match(req, { cacheName: SHELL_CACHE }), opens = req.mode === "navigate";
+    const hit = !opens && page === "cache" && await cached();
+    if (hit) return hit;
+    const slow = new Promise((resolve) => { if (opens || page !== "net") setTimeout(resolve, SHELL_WAIT_MS, null); });
+    const first = await Promise.race([net, slow]).catch(() => null);  // offline: use the cache
+    const good = first && first.status < 500;  // a proxy says 502 while the server restarts
+    if (opens) page = good ? "net" : "cache";
+    return good ? first : await cached() || net;
   })());
 });

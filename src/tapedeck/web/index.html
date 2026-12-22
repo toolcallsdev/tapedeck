@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#111316">
+  <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="tapedeck">
@@ -14,12 +14,12 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-  <link rel="preload" as="font" type="font/woff2" href="Geist-Regular.woff2" crossorigin>
-  <link rel="preload" as="font" type="font/woff2" href="Geist-SemiBold.woff2" crossorigin>
-  <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2" crossorigin>
+  <!-- Only the icons (10 kB) are preloaded: preloading the text fonts held the scripts, and with them the first shelf, back by 120 ms on a 10 Mbit/s line. -->
+  <link rel="preload" as="font" type="font/woff2" href="phosphor.woff2?v=2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="phosphor-fill.woff2?v=2" crossorigin>
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
-  <link rel="stylesheet" href="social.css">
+  <script src="ui.js" defer></script>
   <script src="handoff.js" defer></script>
   <script src="people.js" defer></script>
   <script src="jam.js" defer></script>
@@ -28,9 +28,10 @@
 </head>
 <body>
   <div id="login" class="login" hidden>
+    <p class="brand"><i class="ph ph-vinyl-record" aria-hidden="true"></i> tapedeck</p>
     <form id="login-form" class="login-card">
-      <h1><i class="ph ph-vinyl-record"></i> tapedeck</h1>
-      <p id="login-sub" class="p-sub">Sign in to your music server.</p>
+      <h1>Sign in</h1>
+      <p id="login-sub" class="muted">With the username and password of your music server.</p>
       <label for="username">Username</label>
       <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="password">Password</label>
@@ -39,133 +40,129 @@
       <input id="password2" class="setup-only" type="password" autocomplete="new-password" hidden>
       <label for="setup-code" class="setup-only" hidden>Setup code</label>
       <input id="setup-code" class="setup-only" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" hidden>
-      <p id="login-hint" class="hint">Forgot it? On the server<span class="p-run">, run</span>: <code>tapedeck account password owner</code></p>
+      <p id="login-hint" class="hint">Forgot it? On the server, run: <code>tapedeck account password owner</code></p>
       <p id="setup-hint" class="hint" hidden>First run: choose the username and password you will sign in with. You become the owner of this server. Find the code in the Terminal where you installed tapedeck, in the Tapedeck log, or in Homeio under the app's logs.</p>
       <p id="login-error" class="error" hidden></p>
-      <button id="login-btn" type="submit" class="btn primary">Sign in</button>
+      <button id="login-btn" type="submit" class="pill primary big">Sign in</button>
     </form>
   </div>
 
   <div id="app" class="shell" hidden>
-    <nav class="side">
-      <a class="brand" href="#/discover"><i class="ph ph-vinyl-record"></i> tapedeck</a>
-      <a href="#/discover" data-nav="discover"><i class="ph ph-sparkle"></i> Discover</a>
-      <a href="#/search" data-nav="search"><i class="ph ph-magnifying-glass"></i> Search</a>
-      <a href="#/library" data-nav="library"><i class="ph ph-music-notes"></i> Library</a>
-      <a href="#/recap" data-nav="recap"><i class="ph ph-calendar-blank"></i> Recap</a>
-      <a href="#/activity" data-nav="activity"><i class="ph ph-list-checks"></i> Activity <span id="busy" class="count" hidden></span></a>
-      <a href="#/privacy" data-nav="privacy"><i class="ph ph-shield-check"></i> Privacy</a>
-      <a href="#/system" data-nav="system"><i class="ph ph-gear"></i> System</a>
-      <a href="#/admin" id="nav-admin" data-nav="admin" hidden><i class="ph ph-gauge"></i> Admin</a>
-      <div id="side-pl" class="side-pl" hidden></div>
-      <button id="install-app" type="button" class="side-install" hidden><i class="ph ph-download-simple" aria-hidden="true"></i> Install app</button>
-      <a href="#/profile" id="side-me" class="side-me" data-nav="profile" title="Your profile" hidden></a>
-    </nav>
-    <main id="view" class="view" tabindex="-1"></main>
-    <footer class="player" id="player">
+    <header class="top">
+      <div class="top-l">
+        <button id="back" type="button" class="ico" title="Back" aria-label="Go back" disabled><i class="ph ph-caret-left"></i></button>
+        <button id="fwd" type="button" class="ico" title="Forward" aria-label="Go forward" disabled><i class="ph ph-caret-right"></i></button>
+      </div>
+      <div id="top-c" class="top-c">
+        <a id="home" class="bar-home" href="#/discover" data-nav="discover" title="Home" aria-label="Home"><i class="ph ph-house"></i></a>
+        <form id="searchbar" class="bar-field" role="search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input id="q" type="search" enterkeyhint="search" placeholder="What do you want to play?" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Search"><span id="q-keys" class="keys" aria-hidden="true"><kbd>/</kbd></span><button type="button" id="q-clear" class="ico small" aria-label="Clear search" hidden><i class="ph ph-x"></i></button></form>
+      </div>
+      <div class="top-r">
+        <button id="install-app" type="button" class="install" hidden><i class="ph ph-download-simple" aria-hidden="true"></i> Install app</button>
+        <a id="busy" class="ico on" href="#/activity" title="Downloads are running" aria-label="Downloads are running" hidden><i class="ph ph-download-simple"></i></a>
+        <button id="friends-btn" type="button" class="ico" title="Friends and jams" aria-label="Friends and jams"><i class="ph ph-users"></i></button>
+        <button id="me" type="button" class="me" title="Account" aria-label="Account" aria-haspopup="menu" data-menu></button>
+      </div>
+    </header>
+    <aside id="lib" class="lib" aria-label="Your Library">
+      <div class="lib-h">
+        <button id="lib-fold" type="button" class="ico" title="Fold Your Library" aria-label="Fold Your Library"><i class="ph ph-books"></i></button>
+        <h2>Your Library</h2>
+        <button id="lib-add" type="button" class="ico filled" title="Create or import" aria-label="Create or import" aria-haspopup="menu" data-menu data-add><i class="ph ph-plus"></i></button>
+      </div>
+      <div id="lib-chips" class="lib-chips"></div>
+      <nav id="side-pl" class="lib-list" aria-label="Playlists, albums and artists"></nav>
+    </aside>
+    <main class="page"><div id="view" class="view" tabindex="-1"></div></main>
+    <aside id="right" class="right" hidden>
+      <div class="right-h"><h2 id="right-t"></h2><button id="right-close" type="button" class="ico" title="Close" aria-label="Close this panel"><i class="ph ph-x"></i></button></div>
+      <div id="right-b" class="right-b"></div>
+    </aside>
+    <footer id="player" class="player">
       <div class="np">
-        <div id="np-open" class="np-open" title="Open full screen player"><img id="np-cover" alt="" hidden>
-        <div class="np-text"><div id="np-title" class="np-title">Nothing playing</div><div id="np-artist" class="muted"></div></div></div>
-        <button id="np-like" class="icon" title="Like" disabled><i class="ph ph-heart"></i></button>
-        <button id="np-add" class="icon" title="Add to playlist" aria-label="Add to playlist" data-menu data-add disabled><i class="ph ph-plus"></i></button>
+        <button id="np-open" type="button" class="np-cover" title="Now playing" aria-label="Show what is playing" hidden><img id="np-cover" alt=""></button>
+        <div class="np-text"><div id="np-title" class="np-title"></div><div id="np-artist" class="np-artist"></div></div>
+        <button id="np-add" type="button" class="ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add hidden><i class="ph ph-plus"></i></button>
+        <button id="np-like" type="button" class="ico heart" title="Like" aria-label="Like this song" data-like hidden><i class="ph ph-heart"></i></button>
       </div>
       <div class="controls">
         <div class="buttons">
-          <button id="prev" class="icon" title="Previous"><i class="ph ph-skip-back"></i></button>
-          <button id="toggle" class="icon big" title="Play"><i class="ph ph-play"></i></button>
-          <button id="next" class="icon" title="Next"><i class="ph ph-skip-forward"></i></button>
-          <button id="repeat" class="icon" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
+          <button id="shuffle" type="button" class="ico" data-shuffle><i class="ph ph-shuffle"></i></button>
+          <button id="prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button>
+          <button id="toggle" type="button" class="play" data-toggle title="Play" aria-label="Play"></button>
+          <button id="next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
+          <button id="repeat" type="button" class="ico" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
         </div>
-        <div class="seek"><span id="t-cur" class="mono">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="t-dur" class="mono">0:00</span></div>
+        <div class="seek"><span id="t-cur" class="time">-:--</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="t-dur" class="time">-:--</span></div>
       </div>
-      <div class="vol">
-        <button id="sleep-btn" class="icon" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
-        <button id="queue-btn" class="icon" title="Queue"><i class="ph ph-queue"></i></button>
-        <button id="expand" class="icon" title="Full screen player"><i class="ph ph-arrows-out-simple"></i></button>
-        <i class="ph ph-speaker-high"></i><input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
+      <div class="extras">
+        <button id="lyrics-btn" type="button" class="ico" title="Lyrics" aria-label="Lyrics"><i class="ph ph-microphone-stage"></i></button>
+        <button id="queue-btn" type="button" class="ico" title="Queue" aria-label="Queue"><i class="ph ph-queue"></i></button>
+        <button id="sleep-btn" type="button" class="ico" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
+        <span class="vol"><button type="button" class="ico" title="Mute" aria-label="Mute" data-mute><i class="ph ph-speaker-high"></i></button><input id="volume" type="range" min="0" max="100" value="50" aria-label="Volume"></span>
+        <button id="expand" type="button" class="ico" title="Full screen" aria-label="Full screen player"><i class="ph ph-arrows-out-simple"></i></button>
       </div>
     </footer>
-    <div id="dock" class="p-dock">
-      <div id="cap" class="p-capsule p-glass" hidden>
-        <button id="cap-open" class="p-open" aria-label="Open Now Playing"><img id="cap-cover" class="p-art" alt=""><span class="p-t"><b id="cap-title" class="p-one"></b><span id="cap-artist" class="p-one"></span></span></button>
-        <button id="cap-toggle" class="p-ib" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button>
-        <button id="cap-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
-        <div class="p-prog"><i id="cap-prog"></i></div>
+    <div id="dock" class="dock">
+      <div id="mini" class="mini" hidden>
+        <button id="mini-open" type="button" class="mini-open" aria-label="Open the player"><img id="mini-cover" alt=""><span class="two"><b id="mini-title"></b><span id="mini-artist"></span></span></button>
+        <button type="button" class="ico heart" data-like aria-label="Like this song"><i class="ph ph-heart"></i></button>
+        <button id="mini-toggle" type="button" class="ico" data-toggle aria-label="Play"></button>
+        <i class="mini-line"><i id="mini-prog"></i></i>
       </div>
-      <div id="tabbar" class="p-bar">
-        <nav class="p-tabs p-glass" aria-label="Sections"><a href="#/discover" data-tab="discover"><i class="ph ph-sparkle"></i>Discover</a><a href="#/library" data-tab="library"><i class="ph ph-music-notes"></i>Library<span id="tab-badge" class="p-bdg" hidden></span></a></nav>
-        <a href="#/search" class="p-round p-glass" aria-label="Search"><i class="ph ph-magnifying-glass"></i></a>
-      </div>
-      <form id="searchbar" class="p-bar" role="search" hidden>
-        <a href="#/discover" class="p-round p-glass" aria-label="Discover"><i class="ph ph-sparkle"></i></a>
-        <label class="p-field p-glass"><i class="ph ph-magnifying-glass"></i><input id="p-q" type="search" enterkeyhint="search" placeholder="Songs, albums, artists, or a link" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Search"><button type="button" id="p-q-clear" aria-label="Clear search" hidden><i class="ph fill ph-x-circle"></i></button></label>
-      </form>
+      <nav id="tabbar" class="tabbar" aria-label="Sections">
+        <a href="#/discover" data-tab="discover"><i class="ph ph-house"></i>Home</a>
+        <a href="#/search" data-tab="search"><i class="ph ph-magnifying-glass"></i>Search</a>
+        <a href="#/library" data-tab="library"><i class="ph ph-books"></i>Your Library<span id="tab-badge" class="badge" hidden></span></a>
+      </nav>
     </div>
   </div>
-  <section id="fs" class="fs" role="dialog" aria-modal="true" aria-label="Full screen player" hidden>
-    <img id="fs-art" class="fs-art" alt="" hidden>
-    <div class="fs-scrim"></div>
-    <button id="fs-close" class="icon fs-close" title="Close full screen player" aria-label="Close full screen player"><i class="ph ph-x"></i></button>
+  <section id="fs" class="fs" role="dialog" aria-modal="true" aria-label="Now playing" hidden>
+    <canvas id="fs-bg" class="fs-bg" width="20" height="20" aria-hidden="true"></canvas>
+    <header id="fs-top" class="fs-top">
+      <button id="fs-close" type="button" class="ico filled" title="Close" aria-label="Close the player"><i class="ph ph-caret-down"></i></button>
+      <span id="fs-from" class="fs-from"></span>
+      <div id="fs-tabs"></div>
+      <button id="fs-more" type="button" class="ico" title="More" aria-label="More for this song" data-menu><i class="ph ph-dots-three"></i></button>
+    </header>
     <div class="fs-body">
-      <div class="fs-meta"><div id="fs-title" class="fs-title">Nothing playing</div><div id="fs-artist" class="fs-artist"></div></div>
-      <div class="seek"><span id="fs-t-cur" class="mono">0:00</span><input id="fs-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="fs-t-dur" class="mono">0:00</span></div>
-      <div class="buttons">
-        <button id="fs-like" class="icon" title="Like" disabled><i class="ph ph-heart"></i></button>
-        <button id="fs-prev" class="icon" title="Previous"><i class="ph ph-skip-back"></i></button>
-        <button id="fs-toggle" class="icon big" title="Play"><i class="ph ph-play"></i></button>
-        <button id="fs-next" class="icon" title="Next"><i class="ph ph-skip-forward"></i></button>
-        <button id="fs-repeat" class="icon" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
-        <button id="fs-queue" class="icon" title="Queue"><i class="ph ph-queue"></i></button>
-        <button id="fs-sleep" class="icon" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
+      <div id="fs-main" class="fs-main">
+        <div class="fs-art"><img id="fs-cover" alt=""></div>
+        <div class="fs-meta"><div class="two"><b id="fs-title">Nothing playing</b><span id="fs-artist"></span></div>
+          <button id="fs-add" type="button" class="ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add><i class="ph ph-plus"></i></button>
+          <button id="fs-like" type="button" class="ico heart" title="Like" aria-label="Like this song" data-like><i class="ph ph-heart"></i></button></div>
+        <div class="fs-seek"><input id="fs-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="times"><span id="fs-t-cur" class="time"></span><span id="fs-t-dur" class="time"></span></div></div>
+        <div class="fs-tp">
+          <button id="fs-shuffle" type="button" class="ico" data-shuffle><i class="ph ph-shuffle"></i></button>
+          <button id="fs-prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button>
+          <button id="fs-toggle" type="button" class="play" data-toggle title="Play" aria-label="Play"></button>
+          <button id="fs-next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
+          <button id="fs-repeat" type="button" class="ico" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
+        </div>
+        <div class="fs-row">
+          <span class="vol"><i class="ph fill ph-speaker-low" aria-hidden="true"></i><input id="fs-volume" type="range" min="0" max="100" value="50" aria-label="Volume"><button type="button" class="ico" title="Mute" aria-label="Mute" data-mute><i class="ph ph-speaker-high"></i></button></span>
+          <button id="fs-sleep" type="button" class="ico" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
+          <button id="fs-friends" type="button" class="ico phone-only" title="Friends and jams" aria-label="Friends and jams"><i class="ph ph-users"></i></button>
+          <button id="fs-queue" type="button" class="ico phone-only" title="Queue" aria-label="Queue"><i class="ph ph-queue"></i></button>
+        </div>
+        <button id="fs-card" type="button" class="fs-card phone-only" hidden><b>Lyrics</b><span id="fs-card-b"></span></button>
       </div>
-      <div class="vol fs-vol"><i class="ph ph-speaker-high"></i><input id="fs-volume" type="range" min="0" max="100" value="90" aria-label="Volume"></div>
+      <div id="fs-side" class="fs-side">
+        <div id="fs-lyrics" class="lyr" tabindex="-1"></div>
+        <div id="fs-next-up" class="fs-next-up"></div>
+      </div>
     </div>
   </section>
-  <section id="pnp" class="p-np" role="dialog" aria-modal="true" aria-label="Now Playing" hidden>
-    <div id="pnp-drag" class="p-drag"><i class="p-grab"></i>
-      <div class="p-np-top"><button id="pnp-close" class="p-ib" aria-label="Close Now Playing"><i class="ph ph-caret-down"></i></button><span id="pnp-from" class="p-one"></span><button id="pnp-add" class="p-ib" aria-label="Add to playlist" data-menu data-add><i class="ph ph-plus"></i></button><button id="pnp-more" class="p-ib" aria-label="More" data-menu><i class="ph ph-dots-three"></i></button></div>
-      <img id="pnp-cover" class="p-cover p-art" alt="">
-    </div>
-    <div class="p-meta"><div class="p-t"><b id="pnp-title" class="p-one"></b><span id="pnp-artist" class="p-one"></span></div></div>
-    <div class="p-acts">
-      <button id="act-like" class="p-act"><i class="ph ph-heart"></i><span>Like</span></button>
-      <button id="act-keep" class="p-act"><i class="ph ph-download-simple"></i><span>Keep</span></button>
-      <button id="act-radio" class="p-act"><i class="ph ph-radio"></i><span>Radio</span></button>
-      <button id="act-hide" class="p-act"><i class="ph ph-eye-slash"></i><span>Hide from agents</span></button>
-    </div>
-    <input id="pnp-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="pnp-t-cur">0:00</span><span id="pnp-t-dur">0:00</span></div>
-    <div class="p-tp"><button id="pnp-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="pnp-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="pnp-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button><button id="pnp-repeat" class="p-ib p-rep" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button></div>
-    <div id="peek" class="p-peek"><div class="p-seg"><button data-sheet="lyrics">Lyrics</button><button data-sheet="queue">Up next</button></div><div id="peek-body" class="p-peek-body"></div></div>
-  </section>
-  <section id="psheet" class="p-full" role="dialog" aria-modal="true" aria-label="Lyrics and Up next" hidden>
-    <div id="ps-drag" class="p-drag"><i class="p-grab"></i>
-      <div class="p-mh"><img id="ps-cover" class="p-art" alt=""><div class="p-t"><b id="ps-title" class="p-one"></b><span id="ps-artist" class="p-one"></span></div><button id="ps-like" class="p-ib" aria-label="Like"><i class="ph ph-heart"></i></button><button id="ps-close" class="p-ib" aria-label="Back to Now Playing"><i class="ph ph-caret-down"></i></button></div>
-    </div>
-    <div class="p-seg"><button data-sheet="lyrics">Lyrics</button><button data-sheet="queue">Up next</button></div>
-    <div id="ps-lyrics" class="p-biglyr"></div>
-    <div id="ps-src" class="p-src"></div>
-    <div id="ps-queue" class="p-qlist" hidden></div>
-    <div class="p-ctl"><input id="ps-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="ps-t-cur">0:00</span><span id="ps-t-dur">0:00</span></div><div class="p-tp"><button id="ps-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="ps-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="ps-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button><button id="ps-repeat" class="p-ib p-rep" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button></div></div>
-  </section>
-  <div id="acct-scrim" class="p-scrim" hidden></div>
-  <section id="acct" class="p-acct" role="dialog" aria-modal="true" aria-label="Account" hidden>
-    <div id="acct-drag" class="p-drag"><i class="p-grab"></i><h3>Account<button id="acct-close" aria-label="Close account"><i class="ph ph-x"></i></button></h3></div>
-    <div id="acct-body"></div>
-  </section>
-  <aside id="queue" class="queue" aria-label="Queue" hidden>
-    <div class="queue-head"><h2>Queue</h2><span id="queue-count" class="muted"></span><button id="queue-close" class="icon" title="Close queue" aria-label="Close queue"><i class="ph ph-x"></i></button></div>
-    <div id="queue-jam" class="queue-jam"></div>
-    <ol id="queue-list" class="queue-list"></ol>
+  <div id="menu-scrim" class="menu-scrim" hidden></div>
+  <div id="menu" class="menu" role="menu" hidden></div>
+  <div id="offline" class="offline" role="status" hidden><i class="ph ph-wifi-high" aria-hidden="true"></i><b id="offline-msg">Can't reach your tapedeck server</b><span>Retrying…</span></div>
+  <aside id="follow" class="strip" aria-live="polite" hidden>
+    <i class="ph fill ph-broadcast" aria-hidden="true"></i><span id="follow-label"></span>
+    <button id="follow-leave" type="button" class="pill small">Leave</button>
   </aside>
-  <div id="menu" class="menu" hidden></div>
-  <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i><b id="offline-msg">Can't reach your tapedeck server</b><span>Retrying…</span></div>
-  <aside id="follow" aria-live="polite" hidden>
-    <i class="ph ph-music-notes"></i><span id="follow-label"></span>
-    <button id="follow-leave" type="button" class="btn">Leave</button>
-  </aside>
-  <aside id="jam-bar" aria-live="polite" hidden></aside>
+  <aside id="jam-bar" class="strip" aria-live="polite" hidden></aside>
   <div id="play-prompt" hidden></div>
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
   <audio id="audio" preload="auto"></audio>
 </body>
 </html>

@@ -50,10 +50,8 @@ def test_youtube_music_playlist_links_are_recognised():
 
 def test_search_opens_a_pasted_youtube_music_playlist():
     src = APP.read_text()
-    desktop = src[src.index("function vSearch()"):src.index("async function vLibrary()")]
-    phone = src[src.index("async function pResults("):]
-    for body in (desktop, phone):
-        assert "ytPlaylistId(q)" in body and "#/playlist/${list}" in body
+    body = src[src.index("async function runSearch()"):src.index("function topResult(")]
+    assert "ytPlaylistId(q)" in body and "#/playlist/${list}" in body
 
 
 def test_saved_volume_shows_on_both_sliders_even_at_full():
@@ -68,20 +66,18 @@ def test_saved_volume_shows_on_both_sliders_even_at_full():
     assert got == [[1, 100, 100], [0.3, 30, 30], [0.5, 50, 50], [0.5, 50, 50], [0.5, 50, 50]]
 
 
-def test_slash_focuses_search_when_it_is_open_and_does_nothing_signed_out():
+def test_slash_goes_to_the_search_field_and_does_nothing_signed_out():
     got = run("""
     let TOKEN = "t", focused = 0;
-    const location = { hash: "#/search" };
-    const field = { focus: () => { focused += 1; } };
-    const view = { querySelector: () => field };
-    const PHONE = () => false, $ = () => field;
+    const HELD = [], focusSearch = () => { focused += 1; };
     """ + fn("slashToSearch") + """
     const out = [];
-    out.push([slashToSearch(), location.hash, focused]);      // on Search: focus, stay
-    location.hash = "#/discover";
-    out.push([slashToSearch(), location.hash, focused]);      // elsewhere: go to Search
-    TOKEN = ""; location.hash = "#/discover";
-    out.push([slashToSearch(), location.hash, focused]);      // signed out: nothing
+    out.push([slashToSearch(), focused]);
+    HELD.push("the full-screen player");
+    out.push([slashToSearch(), focused]);      // something lies over the page: nothing
+    HELD.pop();
+    TOKEN = "";
+    out.push([slashToSearch(), focused]);      // signed out: nothing
     console.log(JSON.stringify(out));
     """)
-    assert got == [[True, "#/search", 1], [True, "#/search", 1], [False, "#/discover", 1]]
+    assert got == [[True, 1], [False, 1], [False, 1]]

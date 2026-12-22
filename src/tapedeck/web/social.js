@@ -1,4 +1,4 @@
-// Friends, shared playlists and jams on screen. Loaded before app.js and uses its helpers ($, h, icon, api, toast…):
+// Friends, shared playlists and jams on screen. Loaded before app.js and uses its helpers ($, api, toast, card, band…):
 // only functions live at the top level here. The jam's own playback is jam.js.
 "use strict";
 
@@ -7,51 +7,45 @@ const FRIENDS_EVERY = 30000;
 const SOCIAL = { friends: null, drawn: "", withMe: [], invites: [], elsewhere: null, turnedDown: new Set(), timer: null };
 
 // ---------- people ----------
-// Their picture, or the first letter of their name. `avatar` already carries ?v=, so the token goes in with &.
-function face(p, cls = "", title = p.name) {
-  const letter = h("span", { class: `face ${cls}`, title, text: (p.name || "?").trim().slice(0, 1).toUpperCase() });
-  if (!p.avatar || !p.avatar.startsWith("/")) return letter;  // only this server's own pictures get the token
-  const img = h("img", { class: `face ${cls}`, title, alt: "", src: `${p.avatar}${p.avatar.includes("?") ? "&" : "?"}t=${encodeURIComponent(TOKEN)}` });
-  img.addEventListener("error", () => img.replaceWith(letter));
-  return img;
-}
 function faces(list, most = 5) {
   const more = list.length - most;
   return h("span", { class: "faces", "aria-label": list.map((p) => p.name).join(", ") }, list.slice(0, most).map((p) => face(p)), more > 0 ? h("span", { class: "face", text: `+${more}` }) : null);
 }
-function ago(at, now = Date.now() / 1000) {
-  const m = Math.max(0, Math.round((now - at) / 60));
-  if (m < 1) return "just now";
-  if (m < 60) return `${m} min ago`;
-  if (m < 60 * 24) return `${Math.round(m / 60)} hr ago`;
-  const d = Math.round(m / 1440);
-  return `${d} ${d === 1 ? "day" : "days"} ago`;
+// "now", "4 min", "3 hr", "2 days": short times beside a friend's song.
+function since(at, now = Date.now() / 1000) {
+  const m = Math.max(0, Math.floor((now - at) / 60));
+  return m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} hr` : m < 2880 ? "1 day" : `${Math.floor(m / 1440)} days`;
 }
-const personRow = (p, sub, ...end) => h("li", { class: "who" }, face(p, "mid"), h("div", { class: "who-t" }, h("b", { text: p.name }), sub ? h("span", { class: "muted", text: sub }) : null), ...end);
+const personRow = (p, sub, ...end) => h("li", { class: "who" }, face(p, "mid", ""), h("div", { class: "two" }, h("b", { text: p.name }), sub ? h("span", { text: sub }) : null), ...end);
 
-// ---------- sheet: one dialog at a time, over everything but toasts ----------
+// ---------- dialog: one at a time, over everything but toasts; a sheet from the bottom on a phone ----------
 function openSheet(title, ...body) {
   closeSheet();
   const back = document.activeElement;
   const scrim = h("div", { id: "sheet", onclick: (e) => { if (e.target === scrim) closeSheet(); } },
-    h("section", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title },
-      h("header", {}, h("h2", { text: title }), h("button", { class: "icon", title: "Close", "aria-label": "Close", onclick: () => closeSheet() }, icon("x"))), ...body));
+    h("section", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title }, h("i", { class: "grab phone-only" }),
+      h("header", {}, h("h2", { text: title }), h("button", { type: "button", class: "ico", title: "Close", "aria-label": "Close", onclick: () => closeSheet() }, icon("x"))), ...body));
   scrim.back = back;
   document.body.append(scrim);
-  $("#app").inert = true;
-  scrim.querySelector("header button").focus();
+  hold(scrim);
+  if (!calm.matches) {
+    scrim.animate([{ opacity: 0 }, { opacity: 1 }], 160);
+    scrim.firstChild.animate(PHONE() ? [{ transform: "translateY(100%)" }, { transform: "none" }] : [{ transform: "scale(.96)" }, { transform: "none" }], { duration: PHONE() ? 280 : 160, easing: PHONE() ? SHEET : OUT });
+  }
+  focusIn(scrim.firstChild, scrim.querySelector("header button"));
   return scrim;
 }
 function closeSheet() {
   const s = $("#sheet");
   if (!s) return false;
   s.remove();
-  $("#app").inert = false;
+  release(s);
   if (s.back && s.back.isConnected) s.back.focus();
+  s.dispatchEvent(new Event("closed"));
   return true;
 }
 
-// ---------- friends are listening to ----------
+// ---------- what friends play ----------
 async function loadFriends() {
   const asked = TOKEN;
   try {
@@ -59,51 +53,26 @@ async function loadFriends() {
     if (TOKEN !== asked || !Array.isArray(got.friends)) return;
     SOCIAL.friends = got;
     placeFriends();
+    drawFriends();
   } catch { /* an older server, or no answer: the rest of the page stands on its own */ }
 }
-// Friends go to the top of Discover. With nobody to show, the words about it wait at the bottom, out of the way.
+// Home's row, under your mixes. With nobody to show it is not there: the Friends panel says why.
 function placeFriends() {
-  if (routeName() !== "discover" || !SOCIAL.friends || view.querySelector(".skeleton, .p-skel")) return;
-  const key = JSON.stringify({ ...SOCIAL.friends, friends: SOCIAL.friends.friends.map((f) => [f.id, f.track.video_id, f.playing, f.invite, f.listen_along, ago(f.at)]) });
-  const old = $("#friends");
-  if (old && SOCIAL.drawn === key && old.dataset.phone === String(PHONE())) return;
-  if (old && old.contains(document.activeElement)) return;  // someone is choosing: not under their fingers
-  if (old) old.remove();
+  const slot = $("#friends-slot"), d = SOCIAL.friends;
+  if (!slot || !d) return;
+  const key = JSON.stringify(d.friends.map((f) => [f.id, f.track.video_id, f.playing, f.invite, f.listen_along, since(f.at)]));
+  if (slot.childElementCount && SOCIAL.drawn === key) return;
+  if (slot.contains(document.activeElement)) return;  // someone is choosing: not under their fingers
   SOCIAL.drawn = key;
-  const box = friendsSection(SOCIAL.friends);
-  box.dataset.phone = String(PHONE());
-  const head = view.querySelector(".toolbar, .p-head");
-  if (SOCIAL.friends.friends.length && head) head.after(box); else view.append(box);
+  slot.replaceChildren(...(d.friends.length ? [h("section", { id: "friends", class: "shelf" }, sectionHead("Friends are listening to", "", h("button", { type: "button", class: "more-link", onclick: () => openRight("friends") }, "Show all")), carousel(d.friends.map(friendCard)))] : []));
   markPlaying();
 }
-function friendsSection(d) {
-  const title = "Friends are listening to";
-  const turnOn = h("button", { class: PHONE() ? "p-pill" : "btn", onclick: () => setSharing(true) }, icon("headphones"), "Share what I play");
-  const offer = d.sharing.server || (!d.people && d.backrooms !== "ok") ? null : turnOn;
-  if (!d.friends.length) {
-    const nobody = !d.people && d.backrooms === "not_linked";
-    const words = nobody ? "No friends here yet. Connect the Backrooms in the Tapedeck app on your computer to see what your friends play, or add people to this server."
-      : d.backrooms === "unreachable" ? "The Backrooms didn't answer, and nobody on this server is sharing what they play."
-        : "Nobody is sharing what they play right now.";
-    const end = nobody ? h("a", { class: PHONE() ? "p-pill" : "btn", href: BACKROOMS, target: "_blank", rel: "noopener" }, "Open the Backrooms") : offer;
-    return h("section", { id: "friends", class: "friends quiet" }, h("h2", { text: title }), h("div", { class: "friends-none" }, icon("users-three"), h("p", { text: words }), end));
-  }
-  const cards = d.friends.map(friendCard);
-  if (PHONE()) return h("section", { id: "friends" }, pSec(title, null, offer), h("div", { class: "p-shelf" }, cards));
-  return h("section", { id: "friends", class: "shelf friends" }, h("div", { class: "friends-h" }, h("h2", { text: title }), offer), h("div", { class: "row" }, cards));
-}
+const friendItems = (f) => [...(f.invite ? [["users-three", "Join the jam", () => joinJam(f.invite)]] : []), ...(f.listen_along ? [["headphones", `Listen along with ${f.name}`, () => listenAlong(f)]] : [])];
 function friendCard(f) {
-  const t = f.track, phone = PHONE(), play = () => playList([t]);
-  const when = f.playing ? "Playing now" : ago(f.at);
-  const more = [...(f.invite ? [["users-three", "Join the jam", () => joinJam(f.invite)]] : []),
-    ...(f.listen_along ? [["headphones", `Listen along with ${f.name}`, () => listenAlong(f)]] : [])];
-  const join = f.invite ? h("button", { class: "friend-go", onclick: (e) => { e.stopPropagation(); joinJam(f.invite); } }, "Join jam")
-    : f.listen_along ? h("button", { class: "friend-go", onclick: (e) => { e.stopPropagation(); listenAlong(f); } }, "Listen along") : null;
-  return h("div", { class: `${phone ? "p-card" : "card"} friend${f.playing ? " live" : ""}`, "data-vid": t.video_id, ...tap(play), "aria-label": `${f.name}: ${t.title} by ${artistsOf(t)}. ${when}. Play it.`,
-    oncontextmenu: (e) => { e.preventDefault(); openMenu(e.currentTarget, t, more); } },
-  phone ? pArt(t, 300) : h("div", { class: "art" }, t.cover ? coverImg(cover(t)) : null, h("span", { class: "play" }, icon("play"))),
-  h("div", { class: "friend-who" }, face(f, "small"), h("span", { class: "friend-name", text: f.name }), h("span", { class: "friend-when", text: when })),
-  h("div", { class: "t", text: t.title }), h("div", { class: "a", text: artistsOf(t) }), join);
+  const t = f.track, words = f.playing ? "listening now" : `${since(f.at)}${f.at > Date.now() / 1000 - 60 ? "" : " ago"}`;
+  const el = card(t, [t], "", { cls: `friend${f.playing ? " live" : ""}`, picture: h("span", { class: "with-face" }, art(t, 320), face(f, "mid", "")), sub: `${f.name} · ${words}`, extra: friendItems(f) });
+  el.setAttribute("aria-label", `${f.name}: ${t.title} by ${artistsOf(t)}, ${words}. Play it.`);
+  return el;
 }
 async function setSharing(on) {
   try {
@@ -115,35 +84,61 @@ async function setSharing(on) {
   } catch (err) { toast(err.message, true); return false; }
 }
 async function listenAlong(f) {
+  const asked = TOKEN;
   try {
     const t = await api("/api/social/follow", { method: "POST", body: { id: f.id } });
+    if (TOKEN !== asked) return;
     if (jam.on) return toast("Leave the jam first", true);
     handoff.open(`#/listen-along/${t.host}?${new URLSearchParams({ token: t.token, origin: t.origin })}`);
   } catch (err) { toast(err.message, true); }
 }
-// Privacy page, both layouts: the switch behind "Share what I play".
-function sharingPanel(phone) {
-  const title = "What people on this server see", words = "Show the others on this server the song you are playing, or your last one. Songs you hide from agents never show.";
-  const box = h("div", { class: phone ? "p-box" : "panel" });
-  api("/api/social/settings").then((s) => {
-    if (phone) {
-      const sw = h("button", { class: "p-tog", role: "switch", "aria-checked": String(s.share_listening), "aria-label": "Share what I play", onclick: async () => {
-        const on = sw.getAttribute("aria-checked") !== "true";
-        if (await setSharing(on)) sw.setAttribute("aria-checked", String(on));
-      } });
-      box.append(h("div", { class: "p-set", ...tap((e) => { if (e.target !== sw) sw.click(); }) }, h("div", { class: "p-t" }, h("b", { text: "Share what I play" }), h("span", { text: words })), sw));
-    } else {
-      const input = h("input", { type: "checkbox", checked: s.share_listening ? true : null, onchange: async () => { if (!await setSharing(input.checked)) input.checked = !input.checked; } });
-      box.append(h("h2", { text: title }), h("p", { text: words }), h("div", { class: "toggles" }, h("label", { class: "toggle" }, input, h("span", { text: "Share what I play" }))));
-    }
-  }).catch(() => box.remove());
-  return phone ? [...pCap(title), box] : [box];
+// Friends and jams: the right panel on a wide window, a page on a phone. The jam (or how to start one) is on top.
+function friendsPanel() {
+  const d = SOCIAL.friends, out = [];
+  if (jam.on) out.push(jamCard());
+  else {
+    out.push(...SOCIAL.invites.map((i) => h("div", { class: "side-card" }, h("div", { class: "who" }, face(i.host, "mid", ""), h("div", { class: "two" }, h("b", { text: i.name }), h("span", { text: `${i.host.name} invited you` }))),
+      h("div", { class: "side-acts" }, pillButton("Join", () => joinJam(i.code), "primary")))));
+    out.push(h("div", { class: "side-card" }, h("b", { text: "Listen together" }), h("p", { text: "A jam plays the same song for everyone at once. Anyone you invite can add songs." }), h("div", { class: "side-acts" }, pillButton("Start a jam", startJam, "primary"))));
+  }
+  if (!d) return out;
+  if (d.friends.length) out.push(h("ul", { class: "friend-list" }, d.friends.map(friendRow)));
+  else {
+    const nobody = !d.people && d.backrooms === "not_linked";
+    out.push(h("div", { class: "side-none" }, h("b", { text: nobody ? "No friends here yet" : "It's quiet" }), h("p", { text: nobody ? "Connect the Backrooms in the Tapedeck app on your computer to see what your friends play, or add people to this server."
+      : d.backrooms === "unreachable" ? "The Backrooms didn't answer, and nobody on this server is sharing what they play." : "Nobody is sharing what they play right now." }), nobody ? h("a", { class: "pill small", href: BACKROOMS, target: "_blank", rel: "noopener" }, "Open the Backrooms") : null));
+  }
+  out.push(h("div", { class: "side-share" }, h("div", { class: "two" }, h("b", { text: "Share what I play" }), h("span", { text: "People on this server see it. Songs you hide never show." })), toggle(d.sharing.server, "Share what I play", setSharing)));
+  return out;
+}
+function friendRow(f) {
+  const t = f.track, go = f.invite ? pillButton("Join", (e) => { e.stopPropagation(); joinJam(f.invite); }, "primary") : f.listen_along ? pillButton("Listen along", (e) => { e.stopPropagation(); listenAlong(f); }) : null;
+  return h("li", { class: `friend-row${f.playing ? " live" : ""}`, "data-vid": t.video_id, ...tap(() => playList([t])), "aria-label": `${f.name}: ${t.title} by ${artistsOf(t)}. Play it.`, oncontextmenu: (e) => { e.preventDefault(); openMenu(at(e), t, friendItems(f)); } },
+    face(f, "side", ""), h("div", { class: "three" }, h("span", { class: "f-n" }, h("b", { text: f.name }), f.playing ? bars() : h("time", { text: since(f.at) })), h("span", { text: t.title }), h("span", { class: "f-a", text: artistsOf(t) }), go), art(t, 80, "", true));
+}
+function vFriends() {
+  fresh();
+  if (!PHONE()) { openRight("friends"); vHome(); return; }
+  view.replaceChildren(pageHead("Friends", { back: "#/discover" }), h("div", { id: "friends-page", class: "right-b friends-page" }));
+  drawFriends();
+  loadFriends();
+}
+function drawFriends() {
+  if (R.what === "friends") drawRight();
+  const p = $("#friends-page");
+  if (p) p.replaceChildren(...friendsPanel());
+}
+// Privacy page: the switch behind "Share what I play".
+function sharingPanel() {
+  const row = h("div", { class: "box" }), all = sect("What people on this server see", "Show the others here the song you are playing, or your last one.", row);
+  api("/api/social/settings").then((s) => row.append(setRow("users", "Share what I play", "Songs you hide from agents never show", toggle(s.share_listening, "Share what I play", setSharing)))).catch(() => all.remove());
+  return all;
 }
 
 // ---------- shared playlists ----------
 const pageLink = (path) => location.origin + path;
 // A link made at localhost opens on this computer only: say so instead of handing out a dead link.
-const localNote = () => isLocalHost() ? h("p", { class: "sheet-note" }, icon("warning"), "You opened Tapedeck at a local address, so these links only work on this computer. Open it at your server's network address first.") : "";
+const localNote = () => isLocalHost() ? h("p", { class: "sheet-note" }, icon("warning"), "You opened Tapedeck at a local address, so these links only work on this computer. Open it at your server's network address first.") : null;
 const canBackrooms = () => !!SOCIAL.friends && SOCIAL.friends.backrooms === "ok";
 async function loadWithMe() {
   const asked = TOKEN;
@@ -154,43 +149,40 @@ async function loadWithMe() {
   } catch { SOCIAL.withMe = []; }
 }
 const withMeHref = (p) => (p.id ? `#/my/${p.id}` : `#/shared/${encodeURIComponent(p.code)}`);
-const withMeLinks = () => SOCIAL.withMe.length ? [h("div", { class: "side-h", style: "margin-top:12px", text: "Shared with you" }),
-  ...SOCIAL.withMe.map((p) => h("a", { href: withMeHref(p), "data-pl": p.id || p.code, title: `${p.name}, by ${p.by.name}`, class: p.id && p.id === openPlaylistId() ? "active" : null }, icon("users-three"), h("span", { text: p.name })))] : [];
 
 async function openShare(pid, name) {
   const base = `/api/social/playlists/${encodeURIComponent(pid)}`;
+  const asked = TOKEN;
   let s, others;
   try { [s, others] = await Promise.all([api(`${base}/share`), api("/api/social/people")]); } catch (err) { return toast(err.message, true); }
+  if (TOKEN !== asked) return;
   const body = h("div", { class: "sheet-b" });
   openSheet(`Share ${name}`, body);
   const change = async (path, opts, done) => {
     try { s = await api(`${base}${path}`, opts); draw(); if (done) done(); } catch (err) { toast(err.message, true); draw(); }
   };
   const copyLink = (role, said) => change("/share", { method: "POST", body: { role } }, () => copyText(pageLink((role === "editor" ? s.invite : s.link).path), said));
+  const what = [["none", "Off"], ["viewer", "Can play"], ["editor", "Can edit"]];
   function row(p) {
     const now = (s.people.find((x) => x.id === p.id) || {}).role || "none";
-    const pick = h("select", { "aria-label": `What ${p.name} can do`, onchange: () => change(`/people/${encodeURIComponent(p.id)}`,
-      pick.value === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: pick.value } }) },
-    [["none", "Not shared"], ["viewer", "Can play"], ["editor", "Can edit"]].map(([v, t]) => h("option", { value: v, text: t, selected: v === now ? true : null })));
-    return personRow(p, null, pick);
+    return personRow(p, null, choose(what, now, (v) => change(`/people/${encodeURIComponent(p.id)}`, v === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: v } }), `What ${p.name} can do`));
   }
   function draw() {
     const shared = s.link || s.invite || s.people.length || s.backrooms.url;
     const far = s.backrooms, able = far.state === "ok" && canBackrooms();
-    body.replaceChildren(
+    const line = (ic, title, words, ...end) => h("div", { class: "sheet-row" }, h("span", { class: "sheet-ic" }, icon(ic)), h("div", { class: "two" }, h("b", { text: title }), h("span", { text: words })), ...end);
+    body.replaceChildren(...[
       localNote(),
-      s.left_out ? h("p", { class: "sheet-note" }, icon("eye-slash"), `${plural(s.left_out, "song")} you hid from agents ${s.left_out === 1 ? "is" : "are"} left out for everyone else.`) : "",
-      h("div", { class: "sheet-row" }, h("div", {}, h("b", { text: "Link to play" }), h("p", { class: "muted", text: "Anyone signed in to this server can play it and save a copy." })),
-        h("button", { class: "btn primary", onclick: () => copyLink("viewer", "Link copied") }, icon("link"), "Copy link")),
-      h("div", { class: "sheet-row" }, h("div", {}, h("b", { text: "Invite to edit" }), h("p", { class: "muted", text: "Add and remove songs together. The link works for 7 days." })),
-        h("button", { class: "btn", onclick: () => copyLink("editor", "Invite copied. It works for 7 days") }, icon("user-plus"), "Copy invite")),
-      others.length ? h("div", { class: "sheet-part" }, h("h3", { text: "People on this server" }), h("ul", { class: "who-list" }, others.map(row))) : "",
-      h("div", { class: "sheet-row" }, h("div", {}, h("b", { text: "The Backrooms" }), h("p", { class: "muted", text: able ? "For friends with a Tapedeck of their own. Paste the link in any chat."
-        : far.state === "not_linked" ? "Connect the Backrooms in the Tapedeck app on your computer to share with friends who have their own server."
-          : far.state === "in_app" ? "Only the owner of this server can share through the Backrooms."
-            : SOCIAL.friends && SOCIAL.friends.backrooms === "unreachable" ? "The Backrooms didn't answer. Try again in a moment." : "The Backrooms can't take playlists yet." })),
-      able ? h("button", { class: "btn", onclick: () => far.url ? copyText(far.url, "Backrooms link copied") : change("/share", { method: "POST", body: { to: "backrooms", friends: null } }, () => copyText(s.backrooms.url, "Backrooms link copied")) }, icon("link"), "Copy link") : ""),
-      shared ? h("div", { class: "sheet-end" }, twoClickButton("Stop sharing", "Click again to stop for everyone", "btn danger", "x", () => change("/share", { method: "DELETE" }, () => toast("No longer shared. Copies people saved stay theirs")))) : "");
+      line("link", "Link to play", "Anyone signed in to this server can play it and save a copy", pillButton("Copy link", () => copyLink("viewer", "Link copied"), "primary")),
+      line("pencil-simple", "Invite to edit", "Add and remove songs together. Works for 7 days", pillButton("Copy invite", () => copyLink("editor", "Invite copied. It works for 7 days"))),
+      line("users", "The Backrooms", able ? "For friends with a Tapedeck of their own"
+        : far.state === "not_linked" ? "Connect it in the Tapedeck app on your computer to share with friends who have their own server"
+          : far.state === "in_app" ? "Only the owner of this server can share through it"
+            : SOCIAL.friends && SOCIAL.friends.backrooms === "unreachable" ? "It didn't answer. Try again in a moment" : "It can't take playlists yet",
+      able ? pillButton("Copy link", () => (far.url ? copyText(far.url, "Backrooms link copied") : change("/share", { method: "POST", body: { to: "backrooms", friends: null } }, () => copyText(s.backrooms.url, "Backrooms link copied")))) : null),
+      others.length ? h("div", { class: "sheet-part" }, h("h3", { text: "People on this server" }), h("ul", { class: "who-list" }, others.map(row))) : null,
+      s.left_out ? h("p", { class: "sheet-note" }, icon("eye-slash"), `${plural(s.left_out, "song")} you hid from agents ${s.left_out === 1 ? "is" : "are"} left out for everyone else.`) : null,
+      shared ? h("div", { class: "sheet-end" }, twoClickButton("Stop sharing", "Click again to stop for everyone", "pill small danger", "x", () => change("/share", { method: "DELETE" }, () => toast("No longer shared. Copies people saved stay theirs")))) : null].filter(Boolean));
   }
   draw();
 }
@@ -202,83 +194,35 @@ async function saveCopy(path) {
     toast(`Saved ${p.name} to your playlists`);
   } catch (err) { toast(err.message, true); }
 }
-const byLine = (p) => h("div", { class: "by" }, face(p, "small"), h("span", { text: p.name }));
+const byLine = (p) => h("span", { class: "by" }, face(p, "small", ""), h("span", { class: "strong", text: p.name }));
 
-// A menu of your own items, in the same place and look as a song's: [icon, label, fn].
-function openItems(anchor, items) {
-  $("#menu").replaceChildren(...items.map(([ic, label, fn]) => h("button", { onclick: (e) => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), label)));
-  placeMenu(anchor);
-}
-// The phone's page for one playlist, yours or shared: buttons are [icon, label, fn], more is the same for the ⋯ menu,
-// extra(i) adds items to a row's menu, by(i) says who added a row.
-function pPlaylist({ title, by, tracks, note, buttons = [], more = [], extra = null, added = null, hint }) {
-  const covers = tracks.filter((t) => t.cover).slice(0, 4), playAt = (k) => playList(tracks, k, title);
-  const art = covers.length === 4 ? h("div", { class: "p-quad" }, covers.map((t) => pArt(t, 220))) : covers.length ? pArt(covers[0], 500) : h("div", { class: "p-art" });
-  const count = [plural(tracks.length, "song"), tracks.some((t) => t.duration) ? `${minutes(tracks)} min` : null].filter(Boolean).join(", ");
-  const row = (t, k) => pRow(t, { onclick: () => playAt(k), end: [added ? face(added(k), "small", `Added by ${added(k).name}`) : null, h("span", { class: "p-when", text: fmt(t.duration) }),
-    h("button", { class: "p-ib", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, extra ? extra(k) : []); } }, icon("dots-three"))] });
-  view.replaceChildren(
-    pNav("#/library", more.length ? h("button", { class: "p-rb", "aria-label": `More for ${title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openItems(e.currentTarget, more); } }, icon("dots-three")) : null),
-    h("div", { class: "p-hero" }, art, h("h1", { class: "p-one", text: title }), by ? byLine(by) : null, h("p", { text: [note, count].filter(Boolean).join(" · ") })),
-    h("div", { class: "p-btns" }, tracks.length ? h("button", { class: "p-btn pri", onclick: () => playAt(0) }, ficon("play"), "Play") : null,
-      buttons.map(([ic, label, fn]) => h("button", { class: "p-btn", onclick: fn }, icon(ic), label))),
-    h("div", { class: "p-rows", style: "padding-top:12px" }, tracks.length ? tracks.map(row) : pEmpty("music-notes", "No songs yet", hint)));
-  markPlaying();
-}
-
-// #/shared/<code>: what a link opens. #/shared alone: everything shared with you (the phone's Library links here).
+// #/shared/<code>: what a link opens. #/shared alone: everything shared with you is in Your Library.
 async function vShared(code) {
-  const live = fresh();
-  if (!code) {
-    await loadWithMe();
-    if (!live()) return;
-    view.replaceChildren(...(PHONE() ? [pNav("#/library"), pTitle("Shared with you")] : [page("Shared with you")]), SOCIAL.withMe.length ? h("div", { class: "who-list" }, SOCIAL.withMe.map((p) => h("a", { class: "who", href: withMeHref(p) },
-      p.covers.length ? coverImg(cover({ cover: p.covers[0] }, 80), { class: "thumb" }) : h("span", { class: "thumb" }),
-      h("div", { class: "who-t" }, h("b", { text: p.name }), h("span", { class: "muted", text: `${p.by.name} · ${plural(p.count, "song")}${p.role === "editor" ? " · you can edit" : ""}` })), icon("caret-right"))))
-      : empty("users-three", "Nothing yet. A playlist someone shares with you shows up here."));
-    return;
-  }
-  view.replaceChildren(...loadingShelves());
+  if (!code) { location.replace("#/library"); return; }
+  const live = fresh(), at = `/api/social/shared/${encodeURIComponent(code)}`;
+  view.replaceChildren(...loadingBand());
   try {
-    const d = await api(`/api/social/shared/${encodeURIComponent(code)}`);
+    const d = await api(at);
     if (!live()) return;
     if (d.mine && d.playlist_id) { location.replace(`#/my/${d.playlist_id}`); return; }
-    const first = d.tracks.find((t) => t.cover), at = `/api/social/shared/${encodeURIComponent(code)}`;
-    const save = () => saveCopy(`${at}/copy`);
+    const save = () => saveCopy(`${at}/copy`), covers = [...new Set(d.tracks.map((t) => t.cover).filter(Boolean))];
     const keep = async () => {
       try { const j = await api(`${at}/join`, { method: "POST" }); await loadPlaylists(); location.hash = `#/my/${j.playlist_id}`; } catch (err) { toast(err.message, true); }
     };
-    if (PHONE()) {
-      const joins = d.source === "server" && !d.joined;
-      return pPlaylist({ title: d.name, by: d.by, tracks: d.tracks, note: d.role === "editor" ? "You're invited to edit" : "Shared playlist",
-        buttons: [d.joined ? ["playlist", "Open", () => { location.hash = `#/my/${d.playlist_id}`; }] : joins ? ["plus", d.role === "editor" ? "Join and edit" : "Add to library", keep] : ["copy", "Save a copy", save]],
-        more: d.joined || joins ? [["copy", "Save a copy", save]] : [] });
-    }
-    view.replaceChildren(
-      h("div", { class: "hero playlist" }, first ? h("img", { src: cover(first, 400), alt: "" }) : h("div"),
-        h("div", {}, h("div", { class: "muted", text: d.role === "editor" ? "You're invited to edit" : "Shared playlist" }), h("h1", { text: d.name }), byLine(d.by), h("div", { class: "muted", text: plural(d.count, "song") }),
-          h("div", { class: "actions" },
-            d.tracks.length ? h("button", { class: "btn primary", onclick: () => playList(d.tracks, 0, d.name) }, icon("play"), "Play") : null,
-            d.joined ? h("a", { class: "btn", href: `#/my/${d.playlist_id}` }, "Open in your library")
-              : d.source === "server" ? h("button", { class: "btn", onclick: keep }, icon("plus"), d.role === "editor" ? "Join and edit" : "Add to your library") : null,
-            h("button", { class: "btn", onclick: save }, icon("copy"), "Save a copy")))),
-      trackTable(d.tracks));
-    markPlaying();
-  } catch (err) { if (live()) view.replaceChildren(err.status === 404 ? empty("link", err.message) : failed(err, () => vShared(code))); }
+    view.replaceChildren(...band({ kind: d.role === "editor" ? "You're invited to edit" : "Shared playlist", title: d.name, picture: covers.length >= 4 ? mosaic(covers, 600) : art({ cover: covers[0] }, 600), tracks: d.tracks,
+      meta: [byLine(d.by), ` · ${songsAndTime(d.tracks)}`],
+      controls: [d.joined ? h("a", { class: "pill", href: `#/my/${d.playlist_id}` }, "Open in Your Library") : d.source === "server" ? h("button", { type: "button", class: "pill primary", onclick: keep }, d.role === "editor" ? "Join and edit" : "Add to Your Library") : null,
+        h("button", { type: "button", class: "pill", onclick: save }, "Save a copy")] }), songs(d.tracks, { from: d.name }));
+  } catch (err) { if (live()) view.replaceChildren(backButton("#/discover"), err.status === 404 ? empty("link", "This link doesn't work any more", err.message) : failed(err, () => vShared(code))); }
 }
-// The parts a playlist page adds when it is shared: whose it is, and what you can do with it.
 const copyJoined = (d) => saveCopy(`/api/social/playlists/${encodeURIComponent(d.id)}/copy`);
 async function leavePlaylist(d) {
   try {
     await api(`/api/social/playlists/${encodeURIComponent(d.id)}/membership`, { method: "DELETE" });
     await loadPlaylists();
-    location.hash = PHONE() ? "#/shared" : "#/library";
+    location.hash = PHONE() ? "#/library" : "#/discover";
     toast(`${d.name} is out of your library`);
   } catch (err) { toast(err.message, true); }
-}
-function sharedActions(d) {
-  if (d.role === "owner") return [h("button", { class: "btn", onclick: () => openShare(d.id, d.name) }, icon("export"), d.shared ? "Shared" : "Share")];
-  return [h("button", { class: "btn", onclick: () => copyJoined(d) }, icon("copy"), "Save a copy"), twoClickButton("Remove", "Click again to remove", "btn", "x", () => leavePlaylist(d))];
 }
 
 // ---------- jams ----------
@@ -301,22 +245,37 @@ function enterJam(state) {
   jam.enter(state);
 }
 async function startJam() {
+  const asked = TOKEN;
   try {
     const at = Math.max(0, P.i), from = Math.max(0, at - 5), queue = P.queue.slice(from, from + 200);
     const made = await api("/api/jams", { method: "POST", body: { queue, index: queue.length ? at - from : -1, position_ms: Math.round((audio.currentTime || 0) * 1000), paused: audio.paused } });
+    if (TOKEN !== asked) return;
     enterJam(made);
     if (made.left_out) toast(`${plural(made.left_out, "song")} you hid from agents stayed out of the jam`);
     openJamSheet();
   } catch (err) { toast(err.message, true); }
 }
+// What is known of that jam can be half a minute old: ask where it is now, or this player starts that far behind.
+async function listenHere(id) {
+  const asked = TOKEN;
+  try {
+    const now = await api(`/api/jams/${encodeURIComponent(id)}`);
+    if (TOKEN !== asked) return;
+    if (now.state !== "ended") return enterJam(now);
+    SOCIAL.elsewhere = null;
+    jamOver(now.reason);
+  } catch (err) { if (TOKEN === asked) toast(err.message, true); }
+}
 async function joinJam(code) {
+  const asked = TOKEN;
   try {
     const state = await api("/api/jams/join", { method: "POST", body: { code } });
+    if (TOKEN !== asked) return;
     SOCIAL.invites = SOCIAL.invites.filter((i) => i.code !== code);
     if (location.hash.startsWith("#/jam/")) location.replace("#/discover");
     enterJam(state);
     toast(`You joined ${state.name}`);
-    if (!PHONE()) openQueue();
+    if (!PHONE()) openRight("queue");
   } catch (err) { toast(err.message, true); }
 }
 function leaveJam() {
@@ -330,34 +289,41 @@ function jamOver(reason) {
   jamChanged();
   toast(JAM_OVER[reason] || "The jam is over");
 }
-// Everything on screen that says something about the jam.
+// Everything on screen that says something about the jam: the Friends button and panel, the queue, and a strip over the
+// player when there is something to answer. (A phone keeps the strip up while a jam runs: it has no Friends button.)
 function jamChanged() {
-  const s = jam.state, away = !s && SOCIAL.elsewhere, invite = !s && !away && SOCIAL.invites.find((i) => !SOCIAL.turnedDown.has(i.code));
+  const s = jam.state, away = !s && SOCIAL.elsewhere, invite = !s && !away && SOCIAL.invites.find((i) => !SOCIAL.turnedDown.has(i.code)), behind = s && jam.held && !s.paused;
   document.body.classList.toggle("jamming", !!s);
   const bar = $("#jam-bar");
   bar.hidden = !s && !away && !invite;
+  bar.classList.toggle("calm", !!s && !behind && !s.host_away);
   if (s) {
-    const words = jam.held && !s.paused ? "Paused on this device" : s.host_away ? "The host lost connection" : s.name;
-    bar.replaceChildren(icon("users-three"), h("span", { text: words }), faces(s.people, 3),
-      jam.held && !s.paused ? h("button", { class: "btn primary", onclick: () => jam.toggle() }, icon("play"), "Catch up") : h("button", { class: "btn", onclick: openJamSheet }, "Open"));
+    bar.replaceChildren(ficon("broadcast"), h("span", { text: behind ? "Paused on this device" : s.host_away ? "The host lost connection" : s.name }), faces(s.people, 3),
+      behind ? pillButton("Catch up", () => jam.toggle(), "primary") : pillButton("Open", openJamSheet));
   } else if (away) {
-    bar.replaceChildren(icon("users-three"), h("span", { text: `${away.name}, on your other device` }), h("button", { class: "btn primary", onclick: () => { SOCIAL.elsewhere = null; enterJam(away); } }, "Listen here"));
+    bar.replaceChildren(ficon("broadcast"), h("span", { text: `${away.name}, on your other device` }), pillButton("Listen here", () => listenHere(away.id), "primary"));
   } else if (invite) {
-    bar.replaceChildren(face(invite.host, "small"), h("span", { text: `${invite.host.name} invited you to a jam` }),
-      h("button", { class: "btn primary", onclick: () => joinJam(invite.code) }, "Join"),
-      h("button", { class: "icon", title: "Not now", "aria-label": "Not now", onclick: () => { SOCIAL.turnedDown.add(invite.code); jamChanged(); } }, icon("x")));
+    bar.replaceChildren(face(invite.host, "small", ""), h("span", { text: `${invite.host.name} invited you to a jam` }), pillButton("Join", () => joinJam(invite.code), "primary"),
+      h("button", { type: "button", class: "ico small", title: "Not now", "aria-label": "Not now", onclick: () => { SOCIAL.turnedDown.add(invite.code); jamChanged(); } }, icon("x")));
   }
-  const head = $("#queue-jam");
-  head.replaceChildren(jamHead());
+  markRight();
+  renderQueue();
+  drawFriends();
+  if (fsOpen()) showFsSong();
   if (SOCIAL.drawSheet) SOCIAL.drawSheet();
 }
-// Top of the queue: start one, or whose it is.
-function jamHead() {
+// Top of the queue while a jam runs: whose it is, who is in it, the way out.
+function jamLine() {
   const s = jam.state;
-  if (!s) return h("button", { class: "btn", onclick: startJam }, icon("users-three"), "Start a jam");
-  return h("div", { class: "jam-head" }, h("div", {}, h("b", { text: s.name }), faces(s.people)), h("button", { class: "btn", onclick: openJamSheet }, icon("user-plus"), "Invite"),
-    h("button", { class: "btn", onclick: leaveJam }, s.role === "host" ? "End" : "Leave"));
+  return s && h("div", { class: "jam-line" }, h("div", { class: "two" }, h("b", { text: s.name }), faces(s.people)), pillButton("Invite", openJamSheet), pillButton(s.role === "host" ? "End" : "Leave", leaveJam, "danger"));
 }
+function jamCard() {
+  const s = jam.state, host = s.role === "host";
+  const line = s.host_away ? "The host lost connection. The music goes on." : s.can_control ? "Everyone hears the same song at once." : "The host picks what plays. You can add songs.";
+  return h("div", { class: "side-card jam" }, h("div", { class: "jam-n" }, ficon("broadcast"), h("b", { text: s.name })), h("p", { text: line }), h("ul", { class: "who-list" }, jamPeople()),
+    h("div", { class: "side-acts" }, pillButton("Invite", openJamSheet, "primary"), pillButton(host ? "End" : "Leave", leaveJam, "danger")));
+}
+const jamPeople = () => { const s = jam.state, host = s.role === "host"; return s.people.map((p) => personRow({ ...p, name: p.id === s.me ? `${p.name} (you)` : p.name }, p.role === "host" ? "Host" : p.connected ? "Listening" : "Reconnecting…", host && p.id !== s.me ? pillButton("Remove", () => jamDo(jam.act("kick", { person: p.id })), "ghost") : null)); };
 const addedBy = (k) => { const q = jam.on && jam.state.queue[k]; return q && q.added_by ? face(q.added_by, "small", `Added by ${q.added_by.name}`) : null; };
 async function openJamSheet() {
   if (!jam.on) return;
@@ -377,20 +343,18 @@ async function openJamSheet() {
     if (qrFor !== link && s.source === "server") { qrFor = link; loadQr().then((lib) => { const svg = qrSvg(lib, link); svg.setAttribute("aria-label", "QR code that opens the jam"); qr.replaceChildren(svg); }).catch(() => qr.remove()); }
     const here = new Set(s.people.map((p) => p.username || p.name));
     const ask = s.source === "server" ? others.filter((p) => !here.has(p.username || p.name)) : [];
-    const control = h("input", { type: "checkbox", checked: s.guest_control ? true : null, onchange: () => jamDo(jam.act("guest_control", { on: control.checked })) });
-    body.replaceChildren(s.source === "server" ? localNote() : "",
-      h("div", { class: "jam-invite" }, s.source === "server" ? qr : "", h("div", {}, h("p", { class: "muted", text: s.source === "server" ? "Anyone signed in to this server can join. Scan the code or send the link." : "This jam came through the Backrooms." }),
-        h("button", { class: "btn primary", onclick: () => copyText(link, "Link copied") }, icon("link"), "Copy link"),
-        host && s.source === "server" && canBackrooms() ? h("button", { class: "btn", onclick: async () => {
+    body.replaceChildren(...[s.source === "server" ? localNote() : null,
+      h("div", { class: "jam-invite" }, s.source === "server" ? qr : null, h("div", {}, h("p", { class: "muted", text: s.source === "server" ? "Anyone signed in to this server can join. Scan the code or send the link." : "This jam came through the Backrooms." }),
+        pillButton("Copy link", () => copyText(link, "Link copied"), "primary"),
+        host && s.source === "server" && canBackrooms() ? pillButton("Copy Backrooms link", async () => {
           try { const url = s.invite.url || (await invite({ to: "backrooms" })).invite.url; copyText(url, "Backrooms link copied. Paste it in any chat"); } catch (err) { toast(err.message, true); }
-        } }, icon("link"), "Copy Backrooms link") : "")),
-      h("div", { class: "sheet-part" }, h("h3", { text: plural(s.people.length, "person").replace("persons", "people") }), h("ul", { class: "who-list" }, s.people.map((p) => personRow(p, p.role === "host" ? "Host" : p.connected ? null : "Reconnecting…",
-        host && p.id !== s.me ? h("button", { class: "btn", onclick: () => jamDo(jam.act("kick", { person: p.id })) }, "Remove") : null)),
-      ask.map((p) => personRow(p, asked.has(p.id) ? "Invited" : null, h("button", { class: "btn", disabled: asked.has(p.id), onclick: () => {
-        asked.add(p.id); invite({ people: [p.id] }).then(SOCIAL.drawSheet).catch((err) => { asked.delete(p.id); toast(err.message, true); SOCIAL.drawSheet(); });
-      } }, "Invite"))))),
-      host ? h("label", { class: "toggle" }, control, h("span", { text: "Let others change what's playing" })) : s.can_control ? "" : h("p", { class: "muted", text: "Only the host changes what's playing. You can add songs." }),
-      h("div", { class: "sheet-end" }, h("button", { class: `btn${host ? " danger" : ""}`, onclick: leaveJam }, host ? "End the jam for everyone" : "Leave the jam")));
+        }) : null)),
+      h("div", { class: "sheet-part" }, h("h3", { text: plural(s.people.length, "person", "people") }), h("ul", { class: "who-list" }, jamPeople(),
+        ask.map((p) => { const b = pillButton("Invite", () => {
+          asked.add(p.id); invite({ people: [p.id] }).then(SOCIAL.drawSheet).catch((err) => { asked.delete(p.id); toast(err.message, true); SOCIAL.drawSheet(); });
+        }); b.disabled = asked.has(p.id); return personRow(p, asked.has(p.id) ? "Invited" : null, b); }))),
+      host ? h("div", { class: "sheet-row" }, h("div", { class: "two" }, h("b", { text: "Guests can change what plays" })), toggle(s.guest_control, "Guests can change what plays", (on) => { jamDo(jam.act("guest_control", { on })); })) : s.can_control ? null : h("p", { class: "muted", text: "Only the host changes what's playing. You can add songs." }),
+      h("div", { class: "sheet-end" }, pillButton(host ? "End the jam for everyone" : "Leave the jam", leaveJam, "danger"))].filter(Boolean));
   };
   SOCIAL.drawSheet();
 }
@@ -399,8 +363,7 @@ function vJam(code) {
   fresh();
   const known = SOCIAL.invites.find((i) => i.code === code);
   if (jam.on && jam.state.invite.code === code) { location.replace("#/discover"); return; }
-  view.replaceChildren(h("div", { class: "empty jam-door" }, icon("users-three"), h("h1", { text: known ? `Join ${known.name}?` : "Join this jam?" }),
-    h("p", { text: "One queue for everyone, and everyone hears the same second of the same song." }), h("button", { class: "btn primary", onclick: () => joinJam(code) }, "Join")));
+  view.replaceChildren(empty("users-three", known ? `Join ${known.name}?` : "Join this jam?", "One queue for everyone, and everyone hears the same second of the same song.", h("button", { type: "button", class: "pill primary", onclick: () => joinJam(code) }, "Join")));
 }
 
 // ---------- once a session ----------
@@ -422,7 +385,7 @@ function startSocial() {
   SOCIAL.timer = setInterval(() => {
     if (document.visibilityState !== "visible" || !TOKEN) return;
     if (!jam.on) loadJams();
-    if (routeName() === "discover") loadFriends();
+    if (["discover", "friends"].includes(routeName()) || R.what === "friends") loadFriends();
   }, FRIENDS_EVERY);
 }
 function stopSocial() {

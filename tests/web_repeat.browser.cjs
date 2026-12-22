@@ -35,7 +35,7 @@ const server = http.createServer((req, res) => {
       return setTimeout(() => res.end(JSON.stringify(autoplay.items)), autoplay.delay);
     }
     const empty = url.pathname.startsWith("/api/jobs");
-    return res.end(JSON.stringify(url.pathname === "/api/whoami" ? { scope: "owner", username: "t" } : empty ? [] : {}));
+    return res.end(JSON.stringify(url.pathname === "/api/whoami" ? { scope: "owner", username: "t" } : url.pathname === "/api/feed" ? { shelves: [] } : empty ? [] : {}));
   }
   const file = path.join(web, url.pathname === "/" ? "index.html" : url.pathname);
   if (!file.startsWith(web) || !existsSync(file)) { res.writeHead(404); return res.end(); }
@@ -43,7 +43,7 @@ const server = http.createServer((req, res) => {
   res.end(readFileSync(file));
 });
 
-const song = (id) => ({ video_id: id.repeat(11).slice(0, 11), title: id.toUpperCase(), artists: [{ name: "X" }] });
+const song = (id) => ({ video_id: id.repeat(11).slice(0, 11), title: id.toUpperCase(), artists: ["X"] });
 const ok = (cond, msg) => { if (!cond) { throw new Error("FAIL: " + msg); } console.log("ok - " + msg); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(page, expr, msg, ms = 6000) {
@@ -119,8 +119,8 @@ async function until(page, expr, msg, ms = 6000) {
     s = await state();
     ok(s.mode === "all" && s.on && /all/.test(s.label), "after a reload the button still says All");
 
-    // 6. The full-screen and phone players have the button too.
-    ok((await page.evaluate(() => ["#fs-repeat", "#pnp-repeat", "#ps-repeat"].every((q) => document.querySelector(q) && document.querySelector(q).classList.contains("on")))), "the full-screen and phone repeat buttons show the same state");
+    // 6. The full-screen player has the button too.
+    ok((await page.evaluate(() => document.querySelector("#fs-repeat").classList.contains("on"))), "the full-screen player's repeat button shows the same state");
     // 7. Autoplay already asked when All is switched on: its picks are dropped, the queue is not grown.
     const setMode = (m) => page.evaluate((m) => { while (REPEAT !== m) cycleRepeat(); }, m);
     await setMode("off");
@@ -185,28 +185,26 @@ async function until(page, expr, msg, ms = 6000) {
       await page.setViewportSize({ width: w, height: h });
       await page.evaluate((l) => playList(l, 0), [song("a"), song("b")]);
       await until(page, "P.i === 0 && !audio.paused", `${w}x${h}: A plays`);
-      await page.evaluate(() => { pOpenNow(); });
-      await until(page, "!pnp.hidden", `${w}x${h}: Now Playing is open`);
-      for (const [pre, root] of [["pnp", "#pnp"], ["ps", "#psheet"]]) {
-        if (pre === "ps") {  // the sheet covers Now Playing, so it is checked second
-          await page.evaluate(() => { pOpenSheet("queue"); });
-          await until(page, "!psheet.hidden", `${w}x${h}: the Up next sheet is open`);
-        }
+      await page.evaluate(() => { openFs(); });
+      await until(page, "!fs.hidden", `${w}x${h}: the player is open`);
+      for (const at of ["player", "queue"]) {  // the player itself, then with the queue over it
+        if (at === "queue") await page.click("#fs-queue");
         await sleep(500);  // the slide-up is done
         for (const mode of ["all", "one"]) {
           await setMode(mode);
-          ok(await draws(page.locator(`#${pre}-repeat`)), `${w}x${h} ${pre}: the ${mode} glyph draws pixels`);
+          ok(await draws(page.locator("#fs-repeat")), `${w}x${h} ${at}: the ${mode} glyph draws pixels`);
         }
-        const r = await page.evaluate(([pre, root]) => {
-          const box = (q) => { const b = document.querySelector(q).getBoundingClientRect(); return { l: b.left, r: b.right, c: (b.left + b.right) / 2 }; };
-          return { prev: box(`#${pre}-prev`), play: box(`#${pre}-toggle`), next: box(`#${pre}-next`), rep: box(`#${pre}-repeat`), row: box(`${root} .p-tp`) };
-        }, [pre, root]);
-        ok(r.prev.r <= r.play.l && r.play.r <= r.next.l, `${w}x${h} ${pre}: Previous, Play and Next do not overlap`);
-        ok(r.next.r <= r.rep.l, `${w}x${h} ${pre}: Next ends (${r.next.r.toFixed(1)}) before Repeat starts (${r.rep.l.toFixed(1)})`);
-        ok(r.rep.r <= r.row.r + 0.5 && r.prev.l >= r.row.l - 0.5, `${w}x${h} ${pre}: the row fits inside its box`);
-        ok(Math.abs(r.play.c - r.row.c) <= 1, `${w}x${h} ${pre}: Play stays centred`);
+        const r = await page.evaluate(() => {
+          const box = (q) => { const b = document.querySelector(q).getBoundingClientRect(); return { l: b.left, r: b.right, c: (b.left + b.right) / 2, b: b.bottom }; };
+          return { prev: box("#fs-prev"), play: box("#fs-toggle"), next: box("#fs-next"), rep: box("#fs-repeat"), row: box("#fs .fs-tp") };
+        });
+        ok(r.prev.r <= r.play.l && r.play.r <= r.next.l, `${w}x${h} ${at}: Previous, Play and Next do not overlap`);
+        ok(r.next.r <= r.rep.l, `${w}x${h} ${at}: Next ends (${r.next.r.toFixed(1)}) before Repeat starts (${r.rep.l.toFixed(1)})`);
+        ok(r.rep.r <= w && r.play.b <= h, `${w}x${h} ${at}: the row is on the screen`);
+        ok(Math.abs(r.play.c - w / 2) <= 1, `${w}x${h} ${at}: Play stays centred`);
       }
-      await page.evaluate(() => pCloseAll());
+      await page.evaluate(() => { fsBack(); closeFs(); });
+      await until(page, "fs.hidden", `${w}x${h}: the player is closed`);
     }
     console.log("ALL OK");
   } finally {

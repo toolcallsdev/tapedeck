@@ -56,13 +56,15 @@ def test_phone_layout_assets_are_public(client):
     css = client.get("/style.css")
     assert css.status_code == 200
     assert "@media (max-width: 760px)" in css.text
-    for font in ("Geist-Regular.woff2", "Geist-Medium.woff2", "Geist-SemiBold.woff2", "GeistMono-Regular.woff2", "phosphor-fill.woff2"):
+    for font in ("Geist-Regular.woff2", "Geist-Medium.woff2", "Geist-SemiBold.woff2", "Geist-Bold.woff2", "Geist-Black.woff2", "GeistMono-Regular.woff2",
+                 "Archivo-ExpandedBlack.woff2", "phosphor.woff2", "phosphor-fill.woff2"):
         r = client.get("/" + font)
         assert r.status_code == 200, font
         assert r.content[:4] == b"wOF2", font
         assert font in css.text or font in client.get("/icons.css").text, font
-    licence = client.get("/Geist-OFL.txt")
-    assert licence.status_code == 200 and "SIL Open Font License" in licence.text
+    for name in ("/Geist-OFL.txt", "/Archivo-OFL.txt"):
+        licence = client.get(name)
+        assert licence.status_code == 200 and "SIL OPEN FONT LICENSE" in licence.text.upper()
     html = client.get("/").text
     assert 'id="dock"' in html
     assert '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">' in html
@@ -72,14 +74,14 @@ def test_chromebook_pwa_install_button_wired(client):
     """Desktop/ChromeOS web UI exposes a hidden-by-default Install app button driven by beforeinstallprompt."""
     html = client.get("/").text
     assert 'id="install-app"' in html
-    assert 'class="side-install" hidden' in html
+    assert 'class="install" hidden' in html
     assert 'ph-download-simple" aria-hidden="true"' in html
     js = client.get("/app.js").text
     assert "beforeinstallprompt" in js
     assert "appinstalled" in js
     assert "#install-app" in js
     css = client.get("/style.css").text
-    assert ".side-install" in css
+    assert ".install" in css
 
 
 # Runs the real install-button code from app.js in Node with a stand-in window, button and install event.

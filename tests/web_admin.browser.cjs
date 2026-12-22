@@ -23,13 +23,14 @@ const errors = [];
   const admin = await signIn("boss");
   const main = admin.locator("#view");
 
-  await admin.click(".side a[data-nav=admin]");
-  await main.getByText("music folder", { exact: false }).first().waitFor();
+  await admin.click("#me");
+  await admin.getByRole("menuitem", { name: "Admin" }).click();
+  await main.getByText("Music folder", { exact: false }).first().waitFor();
   ok(await admin.locator("#view .adm-tabs a").count() === 4, "Admin has four pages");
 
   // Users: add, open, change, turn off and on, delete
   await main.getByRole("link", { name: "Users" }).click();
-  await main.getByRole("button", { name: "Add user" }).click();
+  await main.getByRole("button", { name: "Add a person" }).click();
   await main.getByLabel("Username").fill("sara");
   await main.getByLabel("Password").fill(PW);
   await main.getByLabel("Display name").fill("Sara K");
@@ -38,10 +39,9 @@ const errors = [];
   ok(admin.url().endsWith("#/admin/users/sara"), "a new user opens on their own page");
 
   const sara = await signIn("sara", { width: 390, height: 844 });
-  await sara.waitForSelector(".p-avatar");
-  await sara.click(".p-avatar");
-  await sara.getByRole("button", { name: "Sign out" }).waitFor();
-  ok(await sara.locator("#acct").getByText("Admin", { exact: true }).count() === 0 && await sara.locator("#nav-admin").getAttribute("hidden") !== null, "someone who is not an admin sees no Admin entry");
+  await sara.click("#view .me");
+  await sara.getByRole("menuitem", { name: "Sign out" }).waitFor();
+  ok(await sara.getByRole("menuitem", { name: "Admin" }).count() === 0, "someone who is not an admin sees no Admin entry");
   await sara.goto(`${BASE}/#/admin`);
   await sara.locator("#view").getByText("Only an admin of this server can do that").waitFor();
   ok(await sara.locator(".adm-tabs").count() === 0, "opening the page by its address only says why not");
@@ -69,24 +69,34 @@ const errors = [];
 
   await main.getByRole("link", { name: "Activity" }).click();
   await main.getByText("deleted Sara Khan", { exact: false }).waitFor();
-  await main.getByRole("link", { name: "Library and jobs" }).click();
-  await main.getByRole("button", { name: "Scan library" }).click();
+  await main.getByRole("link", { name: "Dashboard" }).click();
+  await main.getByRole("button", { name: "Scan now" }).click();
   await admin.getByText("Measuring the music folder", { exact: false }).first().waitFor();
   ok(true, "activity and scan work");
 
   // Profile picture
-  await admin.click("#side-me");
+  await admin.click("#me");
+  await admin.getByRole("menuitem", { name: "Profile" }).click();
   await main.getByRole("button", { name: "Add photo" }).waitFor();
   ok(!/null/.test(await main.innerText()), "a profile with nothing played yet reads cleanly");
   await admin.setInputFiles("#avatar-file", { name: "me.png", mimeType: "image/png", buffer: PNG });
   await main.getByRole("button", { name: "Change photo" }).waitFor();
-  await admin.waitForFunction(() => { const i = document.querySelector("#side-me img"); return i && i.naturalWidth === 512; });
-  ok(true, "an uploaded picture shows in the sidebar");
+  await admin.waitForFunction(() => { const i = document.querySelector("#me img"); return i && i.naturalWidth === 512; });
+  ok(true, "an uploaded picture shows on the account button");
+  // The picture is round all the way down: no square box or shadow behind it, on a wide window and on a phone.
+  for (const [w, h] of [[1280, 720], [390, 844]]) {
+    await admin.setViewportSize({ width: w, height: h });
+    await admin.waitForSelector(".avatar-pick img");
+    const square = await admin.evaluate(() => { const out = []; for (let e = document.querySelector(".avatar-pick .face"); !e.classList.contains("band-top"); e = e.parentElement) { const s = getComputedStyle(e), r = e.getBoundingClientRect(); if (s.boxShadow !== "none" || s.borderRadius !== "50%" || Math.abs(r.width - r.height) > 0.5) out.push(`${e.className}: ${s.boxShadow} ${s.borderRadius} ${r.width}x${r.height}`); } return out; });
+    ok(!square.length, `the picture is a plain circle at ${w} ${square.join("; ")}`);
+  }
+  await admin.setViewportSize({ width: 1280, height: 720 });
   await admin.setInputFiles("#avatar-file", { name: "x.png", mimeType: "image/png", buffer: Buffer.from("not a picture") });
   await admin.getByText("Use a JPEG, PNG or WebP picture").waitFor();
-  await main.getByRole("button", { name: "Remove" }).click();
+  await main.getByRole("button", { name: /^More for/ }).click();
+  await admin.getByRole("menuitem", { name: "Remove photo" }).click();
   await main.getByRole("button", { name: "Add photo" }).waitFor();
-  ok(await admin.locator("#side-me img").count() === 0, "and goes when removed");
+  ok(await admin.locator("#me img").count() === 0, "and goes when removed");
   ok(errors.length === 0, `no script errors ${errors.join("; ")}`);
   await browser.close();
   console.log("ALL OK");

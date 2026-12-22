@@ -76,7 +76,7 @@ def test_headphone_pause_always_means_nothing_starts(playing):
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
     const handoff = { detach() {} }, jam = { on: false };
     const next = () => {}, prev = () => {}, syncPosition = () => {};
-    const audio = { paused: %s, pause() { this.paused = true; }, play() { this.paused = false; } };
+    const audio = { paused: %s, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); } };
     const P = { i: 0, playWhenFetched: true, endedAt: 1 };
     """ % ("false" if playing else "true") + media_actions() + """
     did.pause();
@@ -111,7 +111,8 @@ def test_sign_out_stops_the_music():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     const fetch = () => Promise.resolve();
-    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const busyTimer = null, S = {};
+    const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
     const SWR = { clear() {} };
@@ -127,31 +128,29 @@ def test_sign_out_stops_the_music():
     assert got == {"paused": True, "src": "", "queue": 0, "i": -1, "wait": False}
 
 
-def _escape(menu_open: bool, queue_open: bool, fs_open: bool):
+def _escape(menu_open: bool, story_open: bool, fs_open: bool, panel_open: bool):
     return run(fn("onEscape") + f"""
-    const state = {{ menu: {json.dumps(menu_open)}, queue: {json.dumps(queue_open)}, fs: {json.dumps(fs_open)} }};
+    const state = {{ menu: {json.dumps(menu_open)}, story: {json.dumps(story_open)}, fs: {json.dumps(fs_open)}, panel: {json.dumps(panel_open)} }};
     let focused = null;
     const $ = (s) => s === "#menu" ? {{ hidden: !state.menu }} : {{ focus() {{ focused = s; }} }};
-    const queuePanel = {{ get hidden() {{ return !state.queue; }} }};
-    const PHONE = () => false, pEscape = () => false;
-    const closeMenu = () => {{ state.menu = false; }};
-    const closeQueue = () => {{ state.queue = false; }};
-    const fsOpen = () => state.fs;
-    const closeFs = () => {{ state.queue = false; state.fs = false; }};
+    const right = {{ get hidden() {{ return !state.panel; }} }}, R = {{ what: "queue" }}, RIGHT_BUTTON = {{ queue: "#queue-btn" }};
+    const closeMenu = () => {{ state.menu = false; }}, closeRight = () => {{ state.panel = false; }};
+    const closeStory = () => {{ const was = state.story; state.story = false; return was; }};
+    globalThis.window = {{ closeStory }};
+    const fsOpen = () => state.fs, fsBack = () => {{ state.fs = false; }};
     onEscape();
     console.log(JSON.stringify({{ ...state, focused }}));
     """)
 
 
 def test_escape_closes_one_layer_at_a_time():
-    # The queue opened over the full-screen player closes alone; the player stays.
-    assert _escape(False, True, True) == {"menu": False, "queue": False, "fs": True, "focused": "#fs-queue"}
-    # A menu closes alone, over the queue and the player.
-    assert _escape(True, True, True) == {"menu": False, "queue": True, "fs": True, "focused": None}
-    # Then the player itself.
-    assert _escape(False, False, True)["fs"] is False
-    # Without the player, the queue closes and focus goes back to its button.
-    assert _escape(False, True, False) == {"menu": False, "queue": False, "fs": False, "focused": "#queue-btn"}
+    # A menu closes alone, over everything else.
+    assert _escape(True, True, True, True) == {"menu": False, "story": True, "fs": True, "panel": True, "focused": None}
+    # Then the Wrapped story, then the full-screen player; the panel under it stays.
+    assert _escape(False, True, True, True) == {"menu": False, "story": False, "fs": True, "panel": True, "focused": None}
+    assert _escape(False, False, True, True) == {"menu": False, "story": False, "fs": False, "panel": True, "focused": None}
+    # The right panel last, and focus goes back to the button that opened it.
+    assert _escape(False, False, False, True) == {"menu": False, "story": False, "fs": False, "panel": False, "focused": "#queue-btn"}
 
 
 def _space(tag: str, keyboard_focus: bool):
@@ -174,57 +173,16 @@ def test_space_presses_a_button_reached_with_the_keyboard():
     assert _space("BODY", False) == {"toggled": 1, "prevented": True}
 
 
-QUEUE_DOM = """
-const TITLES = ["Play this track", "Play next", "Remove from queue"];
-function queueRow(t, k) {
-  const li = { k, buttons: [] };
-  for (const title of TITLES) li.buttons.push({ title, disabled: false, closest: () => li, focus() { document.activeElement = this; } });
-  li.querySelectorAll = () => li.buttons;
-  li.querySelector = () => li.buttons[0];
-  return li;
-}
-globalThis.document = { activeElement: null };
-const queueList = { children: [], contains(e) { return this.children.some((r) => r.buttons.includes(e)); },
-                    replaceChildren(...rows) { this.children = rows.filter((r) => r.buttons); } };
-const queuePanel = { hidden: false };
-const closeBtn = { focus() { document.activeElement = this; }, id: "close" };
-const $ = (s) => s === "#queue-close" ? closeBtn : { textContent: "" };
-const PHONE = () => false, h = () => ({}), pRenderQueue = () => {};
-const P = { queue: ["a", "b", "c"].map((v) => ({ video_id: v })), i: 0 };
-"""
-
-
-def test_queue_buttons_keep_keyboard_focus_after_the_list_is_redrawn():
-    got = run(fn("renderQueue") + QUEUE_DOM + """
-    renderQueue();
-    queueList.children[1].buttons[2].focus();     // Remove on the second row, reached with the keyboard
-    P.queue.splice(1, 1);                         // removeFromQueue, then the redraw
-    renderQueue();
-    const a = document.activeElement;
-    const first = { inList: queueList.contains(a), row: a.closest().k, title: a.title };
-    // Remove the last row: focus moves to the row above it.
-    P.queue.splice(1, 1);
-    renderQueue();
-    const b = document.activeElement;
-    // Nothing left: focus goes to the panel's close button.
-    P.queue = []; P.i = -1;
-    renderQueue();
-    console.log(JSON.stringify({ first, second: { row: b.closest().k, title: b.title }, empty: document.activeElement.id }));
-    """)
-    assert got == {"first": {"inList": True, "row": 1, "title": "Remove from queue"},
-                   "second": {"row": 0, "title": "Remove from queue"}, "empty": "close"}
-
-
 def test_stale_desktop_view_answers_do_not_overwrite_the_current_page():
     # Open an album, navigate away before it lands: neither a late success nor a late failure may replace the new page.
-    got = run(fn("vDetail") + fn("vLibrary") + """
+    got = run(fn("showing") + fn("vDetail") + fn("vLibrary") + """
+    const TOKEN = "t", swrRead = () => null, swrWrite = () => {}, backButton = () => "back", loadingBand = () => ["loading"];
+    const drawDetail = () => { draws.push("album"); }, drawArtist = drawDetail, band = () => ["band"], songs = () => "songs";
     let viewSeq = 0;
     const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
     const draws = [];
     const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
-    const h = (tag, attrs = {}) => attrs.text || tag;
-    const icon = () => "ic", page = (t) => t, loadingShelves = () => ["loading"], failed = () => "failed";
-    const trackTable = () => "table", emptyFill = () => "empty", cover = () => "", markPlaying = () => {};
+    const failed = () => "failed", tile = () => "tile", empty = () => "empty", fillButton = () => "fill", songsAndTime = () => "", shuffleButton = () => "s", roundButton = () => "r";
     let resolveAlbum, rejectLib;
     const api = (url) => url.startsWith("/api/album/")
       ? new Promise((r) => { resolveAlbum = r; })
@@ -254,7 +212,9 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
     const draws = [];
     const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
     const h = (tag, attrs = {}) => attrs.text || tag;
-    const icon = () => "ic", page = (t) => t, failed = () => "failed", emptyFill = () => "empty";
+    const pageHead = (t) => t, pillButton = () => "b", loadingRows = () => ["loading"], failed = () => "failed", empty = () => "empty", fillButton = () => "fill";
+    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row";
+    view.querySelector = () => ({});
     let resolveJobs, rejectJobs;
     let call = 0;
     const api = () => (++call === 1 ? new Promise((r) => { resolveJobs = r; }) : new Promise((_, rej) => { rejectJobs = rej; }));
@@ -296,7 +256,8 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     const $ = (s) => (els[s] ||= { hidden: false });
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
-    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const busyTimer = null, S = {};
+    const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
     globalThis.localStorage = { removeItem() {} };
@@ -354,7 +315,8 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     let menuClosed = false, sleepEnded = false, played = 0, toasts = 0;
-    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => { menuClosed = true; }, endSleep = () => { sleepEnded = true; };
+    const busyTimer = null, S = {};
+    const closeFs = () => {}, closeRight = () => {}, closeMenu = () => { menuClosed = true; }, endSleep = () => { sleepEnded = true; };
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
     const playList = () => { played++; };
@@ -366,6 +328,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const P = { queue: [], i: -1, resumeAt: null, playWhenFetched: false };
     const audio = { paused: true, pause() {}, removeAttribute() {}, load() {} };
     let landRadio, landFeed;
+    const feedUrl = () => "/api/feed";
     const api = (url) => url.startsWith("/api/radio/")
       ? new Promise((r) => { landRadio = r; })
       : new Promise((r) => { landFeed = r; });
@@ -386,7 +349,8 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
-    const closeFs = () => {}, closeQueue = () => {}, closeMenu = () => {}, endSleep = () => {};
+    const busyTimer = null, S = {};
+    const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };
     globalThis.localStorage = { removeItem() {} };

@@ -168,8 +168,8 @@ print("imports ok", platform.machine())'
 
   # 3. Every Mach-O has a slice for this CPU that needs at most macOS 13, and carries a valid signature (Apple silicon
   # never runs unsigned code). A universal file adds one "<path> (for architecture …)" line per slice; only the
-  # file's own line counts.
-  find "$RT" -type f -print0 | xargs -0 file --no-pad | awk -F': ' '/Mach-O/ && !/ \(for architecture [^)]*\):/ {print $1}' > "$OUT/macho-$a.txt"
+  # file's own line counts. (LC_ALL=C: `file` prints raw bytes of what it guesses at, which are not UTF-8.)
+  find "$RT" -type f -print0 | xargs -0 file --no-pad | LC_ALL=C awk -F': ' '/Mach-O/ && !/ \(for architecture [^)]*\):/ {print $1}' > "$OUT/macho-$a.txt"
   while IFS= read -r f; do
     minos="$("$OTOOL" -arch "$a" -l "$f" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX/ {c=1} c && $1 ~ /^(minos|version)$/ {print $2; exit}')"
     [ -n "$minos" ] && [ "$(printf '%s\n13.0\n' "$minos" | sort -V | tail -1)" = 13.0 ] || { echo "$f: no $a slice for macOS 13 (minos '$minos')" >&2; exit 1; }

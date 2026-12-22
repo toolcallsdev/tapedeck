@@ -5104,6 +5104,13 @@ impl App {
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
     fn tick(&mut self) -> Task<Message> {
         self.position = self.audio.position();
+        // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
+        // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
+        if let Some(name) = self.audio.take_lost_output() {
+            self.take_control();
+            self.pause_here();
+            return self.toast(format!("Paused: {name} disconnected"));
+        }
         if self.position > 0.0
             && let Some(t0) = self.first_sound.take()
         {
@@ -5880,6 +5887,8 @@ mod tests {
         pub error: Option<String>,
         /// What `position()` answers: above 0 once "audio" is sounding.
         pub pos: f64,
+        /// Headphones that went away; the backend pauses by itself.
+        pub lost: Option<String>,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
@@ -5933,6 +5942,9 @@ mod tests {
         }
         fn error(&self) -> Option<String> {
             self.0.borrow().error.clone()
+        }
+        fn take_lost_output(&mut self) -> Option<String> {
+            self.0.borrow_mut().lost.take()
         }
     }
 
@@ -6221,6 +6233,34 @@ mod tests {
         assert_eq!(app.client.url("api/health", &[]).port(), Some(4541));
     }
 
+    /// Headphones went away and the backend paused: the app stays paused (a room it follows can't start it on the
+    /// speakers, nor can Autoplay's picks) and says why.
+    #[test]
+    fn headphones_going_away_count_as_a_pause() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        app.following = Some("host".into());
+        {
+            let mut c = calls.borrow_mut();
+            (c.paused, c.lost, c.pos) = (true, Some("AirPods Pro".into()), 5.0);
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.following.is_none());
+        assert!(!app.audio_playing());
+        assert_eq!(app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some("Paused: AirPods Pro disconnected"));
+    }
+
+    /// Review: the jam's answer lands between the headphones going and the next look at them.
+    #[test]
+    fn a_song_started_after_the_headphones_went_is_paused_again() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().lost = Some("AirPods Pro".into());
+        assert!(app.audio.is_playing());
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(!app.audio.is_playing());
+    }
+
     /// Review: one AirPod out pauses this app, not the jam. Choosing a song or pressing Play brings the sound back.
     #[test]
     fn a_pause_from_the_system_stays_out_of_the_jam() {
@@ -6245,6 +6285,24 @@ mod tests {
         std::fs::File::create(&p).unwrap().set_len(3).unwrap();
         assert_eq!(read_picture(&p).unwrap().len(), 3);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// In a jam the shared clock runs on without this listener: it must not start the song again on the speakers.
+    #[test]
+    fn headphones_going_away_in_a_jam_keep_this_app_quiet() {
+        use crate::social::Msg as So;
+        let (mut app, calls) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing());
+        {
+            let mut c = calls.borrow_mut();
+            (c.paused, c.lost, c.pos) = (true, Some("AirPods Pro".into()), 5.0);
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 1_000.0)))));
+        assert!(!app.audio.is_playing(), "the next song stays quiet too");
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing(), "Play joins the others again");
     }
 
     /// Next on the last song asks Autoplay and plays its first pick when it lands. Pause before then wins.

@@ -706,7 +706,9 @@ if ("mediaSession" in navigator) {
   set("nexttrack", next);
   set("previoustrack", prev);
   set("play", () => { if (audio.paused) togglePlay(); });
-  set("pause", () => { if (!audio.paused) togglePlay(); });
+  // Also when the song already ended and Autoplay's pick is still on its way: Pause means nothing starts. In a jam only
+  // this device stops: the others play on, and Play joins them again.
+  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } audio.pause(); });
   set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
   set("stop", () => { if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });

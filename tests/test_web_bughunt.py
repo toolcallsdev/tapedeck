@@ -60,6 +60,50 @@ def test_pause_while_autoplay_is_fetching_keeps_the_next_song_from_starting():
     assert got == {"loads": [], "paused": True, "queued": 2}, "the pick is queued, but nothing starts after Pause"
 
 
+def media_actions() -> str:
+    """The block of app.js that registers the mediaSession actions (headphones, lock screen, media keys)."""
+    m = re.search(r'^if \("mediaSession" in navigator\) \{$.*?^\}$', APP.read_text(), re.MULTILINE | re.DOTALL)
+    assert m, "app.js registers no mediaSession actions"
+    return m.group(0)
+
+
+@pytest.mark.parametrize("playing", [True, False])
+def test_headphone_pause_always_means_nothing_starts(playing):
+    # The last song ended by itself, so the browser already calls it paused, and Autoplay's pick is on its way.
+    # Pause on the headphones must still win; Play and Pause must otherwise do only what they say.
+    got = run(const("togglePlay") + """
+    const did = {};
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
+    const handoff = { detach() {} }, jam = { on: false };
+    const next = () => {}, prev = () => {}, syncPosition = () => {};
+    const audio = { paused: %s, pause() { this.paused = true; }, play() { this.paused = false; } };
+    const P = { i: 0, playWhenFetched: true, endedAt: 1 };
+    """ % ("false" if playing else "true") + media_actions() + """
+    did.pause();
+    const paused = { paused: audio.paused, starts: P.playWhenFetched };
+    did.play(); did.play();
+    const played = audio.paused;
+    did.pause(); did.pause();
+    console.log(JSON.stringify({ ...paused, played: !played, again: audio.paused }));
+    """)
+    assert got == {"paused": True, "starts": False, "played": True, "again": True}
+
+
+def test_headphone_pause_in_a_jam_stops_only_this_device():
+    got = run("""
+    const did = {}, asked = [];
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
+    const handoff = { detach() { asked.push("left"); } }, jam = { on: true }, togglePlay = () => asked.push("everyone");
+    const next = () => {}, prev = () => {}, syncPosition = () => {};
+    const audio = { paused: false, pause() { this.paused = true; } };
+    const P = { i: 0, playWhenFetched: false };
+    """ + media_actions() + """
+    did.pause();
+    console.log(JSON.stringify({ paused: audio.paused, asked }));
+    """)
+    assert got == {"paused": True, "asked": []}
+
+
 def test_sign_out_stops_the_music():
     got = run(fn("signOut") + """
     const els = {};

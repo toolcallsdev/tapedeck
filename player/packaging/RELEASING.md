@@ -55,35 +55,38 @@ built anyway (with `TAPEDECK_ALLOW_NO_UPDATE_KEY=1`) only offers the release pag
 
 ## Each release
 
-1. Raise `version` in `player/Cargo.toml` (the app compares version, then the build id).
-2. Build: `player/packaging/build-dmg.sh` writes `player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg`.
-3. Sign and write the manifest (pass the Windows zip, the Linux tar.gz and the Windows installer from the `desktop`
-   workflow alongside the DMG, so all three platforms get signed entries in `latest.json`):
+Every system comes out together, from one commit, or nothing comes out.
 
-       TAPEDECK_MINISIGN_KEYCHAIN=tapedeck-minisign \
-         player/packaging/release-manifest.sh \
-           player/target/dmg-build/dist/Tapedeck-<version>-<build>.dmg \
-           Tapedeck-<version>-windows-x86_64.zip \
-           Tapedeck-<version>-linux-x86_64.tar.gz \
-           Tapedeck-Setup-<version>-windows-x86_64.exe
+1. `player/packaging/version.py set 1.2.3` writes the version everywhere (desktop, server, web, iPhone app), and
+   `player/packaging/release-notes/1.2.3.md` gets plain-text notes for the app's update window. Merge both to `main`.
+2. Run the `release` workflow from `main` with that version. It runs every check, builds the Mac disk image, the Windows
+   zip and installer and the Linux archive in one run with one build number, and puts them in a **draft** release that
+   only the repository's owners see, with `release.json` (the commit and each file's sha256). If any system fails there
+   is no draft: fix it and run it again.
+3. On the Mac with the key:
 
-   It checks each package's metadata, signs each file with minisign, verifies every signature with
-   `tapedeck-update.pub`, and writes `latest.json` and `<asset>.minisig`. Top-level fields stay macOS-compatible
-   while `platforms.windows-x86_64` and `platforms.linux-x86_64` serve Windows and Linux. Set
-   `TAPEDECK_RELEASE_BASE_URL` if the tag differs from `v<version>` (must stay under `releases/download/`).
-   The installer is only checked (same version, a Windows program): the updater installs the zip, so the installer
-   needs no entry in `latest.json`. Plain-text notes for the app's update window live in
-   `player/packaging/release-notes/<version>.md`; pass them with
-   `TAPEDECK_RELEASE_NOTES=player/packaging/release-notes/<version>.md` and `release-manifest.sh` puts them in
-   `latest.json` as `notes` (without it, the window links to the release page).
-4. Create the release `v<version>` and upload `Tapedeck-<version>-<build>.dmg`, `Tapedeck-<version>-windows-x86_64.zip`,
-   `Tapedeck-<version>-linux-x86_64.tar.gz`, `Tapedeck-Setup-<version>-windows-x86_64.exe`, and `latest.json`. They
-   must be on the release marked Latest, because the app reads `releases/latest/download/latest.json`. The website
-   (`site/_redirects`) links unversioned names, so upload these copies too: `Tapedeck.dmg`,
-   `Tapedeck-Setup-windows-x86_64.exe` (what `/download/windows` opens), `Tapedeck-windows-x86_64.zip`, and
-   `Tapedeck-linux-x86_64.tar.gz`. The workflow uploads the installer under both names.
-5. Check it: `curl -sL https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json` shows the
-   new version. On a Mac with the previous version, Tapedeck › Check for Updates… shows the update window.
+       TAPEDECK_MINISIGN_KEYCHAIN=tapedeck-minisign player/packaging/publish-release.sh 1.2.3
+
+   It downloads the draft, checks that all four packages are there, unchanged, from that commit and one build, signs
+   them (`release-manifest.sh`: the disk image, the zip and the archive, each verified with `tapedeck-update.pub`),
+   uploads `latest.json` and the unversioned copies `site/_redirects` links, and publishes as the last step. Anything
+   that fails before that leaves the draft unpublished. Publishing makes the tag `v1.2.3`, which starts the Docker image.
+4. Check it: `curl -sL https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json` shows the new
+   version with `platforms.windows-x86_64` and `platforms.linux-x86_64`. On a Mac with the previous version,
+   Tapedeck › Check for Updates… shows the update window.
+
+`latest.json`'s top-level fields are the Mac's; `platforms` serves Windows and Linux. The installer is only checked: the
+updater installs the zip. `build-dmg.sh` also runs on its own, for a disk image to try.
+
+## What keeps the systems the same
+
+- `tests/test_versions.py`: one version in every place that has one.
+- `tests/test_platform_parity.py` with `platforms.toml`: code that only some systems compile, or that does nothing on
+  some, must be listed with the reason (`gap = true` when people there miss something). So must a step of the build
+  workflow that skips a system, and a new `cfg` inside a function raises that file's number under `[switches]`.
+- `desktop.yml`: every branch and pull request builds, tests and packages macOS, Windows and Linux with the same Rust,
+  and installs the bundled server for real on each.
+- `nowplaying` and `outputs` (media keys, headphones) do not compile for a system without its own module.
 
 Releases before the updater (v0.1.0) have no `latest.json`. The app treats that 404 as "no update information yet".
 

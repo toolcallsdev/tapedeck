@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Signs release packages and writes latest.json for the app's self-updater (desktop/src/update.rs). See RELEASING.md.
 #
-#   release-manifest.sh <Tapedeck-<version>-<build>.dmg> [Tapedeck-<version>-windows-x86_64.zip] [Tapedeck-<version>-linux-x86_64.tar.gz]
-#                       [Tapedeck-Setup-<version>-windows-x86_64.exe]
+#   release-manifest.sh <Tapedeck-<version>-<build>.dmg> <Tapedeck-<version>-windows-x86_64.zip> <Tapedeck-<version>-linux-x86_64.tar.gz>
+#                       <Tapedeck-Setup-<version>-windows-x86_64.exe>
+#
+# All four, or it stops: without a system's package in latest.json, its people stay on the old version with no word.
+# publish-release.sh calls this. (TAPEDECK_PARTIAL_RELEASE=1 lets update-e2e.sh sign a disk image alone.)
 #
 # The Windows installer is checked (same version, a Windows program) and listed for upload, but not signed or put in
 # latest.json: the updater installs the zip.
@@ -24,7 +27,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 die() { echo "release-manifest: $*" >&2; exit 2; }
 
-[ $# -ge 1 ] && [ $# -le 4 ] || die "usage: release-manifest.sh <Tapedeck-<version>-<build>.dmg> [windows.zip] [linux.tar.gz] [windows setup.exe]"
+[ $# = 4 ] || { [ "${TAPEDECK_PARTIAL_RELEASE:-}" = 1 ] && [ $# -ge 1 ] && [ $# -lt 4 ]; } \
+  || die "usage: release-manifest.sh <Tapedeck-<version>-<build>.dmg> <windows.zip> <linux.tar.gz> <windows setup.exe>: a release has every system"
 DMG="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 shift
 [ -f "$DMG" ] || die "no file at $DMG"
@@ -138,6 +142,7 @@ build = meta.get("build") or ""
 assert build, "empty build in runtime-x86_64.json"
 print(build)
 ' "$EPATH" "$EOS" "$EEXE" "$EVER")" || die "invalid package $ENAME"
+  [ "$EBUILD" = "$BUILD" ] || die "$ENAME is build $EBUILD, but the DMG is build $BUILD: they were not built together"
   ESIG="$EPATH.minisig"
   sign -t "tapedeck $EVER $EBUILD $EPLAT" -x "$ESIG" -m "$EPATH"
   minisign -V -q -P "$PUBKEY" -x "$ESIG" -m "$EPATH" || die "the signature for $ENAME does not verify with $PUB"

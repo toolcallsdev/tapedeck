@@ -4,7 +4,7 @@ This guide is for technical people who can use Terminal. You do not need to know
 
 For everyone else, use the web player. Open your server's address in Safari on the iPhone and sign in. Tap Share, then **Add to Home Screen**.
 
-The app is early (version 0.1.0). Some pages from the Mac app are not in it yet.
+The app is early. Some pages from the Mac app are not in it yet.
 
 ## What you need
 

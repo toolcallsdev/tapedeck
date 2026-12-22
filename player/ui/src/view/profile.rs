@@ -1,16 +1,16 @@
-//! Profile: who you are, then your week the way Spotify Wrapped shows a year: one huge number (minutes) on a
-//! mint card with your #1 artist beside it, then ranked top artists and top songs with big rank numbers, then your
-//! playlists and what you played last.
+//! Profile: your picture and name in the band every page has, your Wrapped as story cards (`wrapped.rs`), then the
+//! artists and songs you play most, your playlists and what you played last.
 use super::El;
-use crate::app::{App, Load, Menu, Message, Route};
+use crate::app::{App, Hover, Load, Menu, Message, Route};
+use crate::fx;
 use crate::covers::{PX_SHELF, PX_SMALL, Slot};
 use crate::onboard::{self as ob, Step};
 use crate::theme::{self as th, icon};
 use crate::when;
 use crate::widgets::{self as w, Pill};
-use iced::widget::{Space, button, column, container, image, row, scrollable, text_input};
+use iced::widget::{Space, column, container, image, mouse_area, row, stack, text_input};
 use iced::{Length, Padding, border};
-use tapedeck_core::{PlayedTrack, PlaylistCard, Profile, Recap, RecapSong, TopArtist, Track};
+use tapedeck_core::{PlayedTrack, PlaylistCard, Profile, RecapSong, TopArtist, Track};
 
 /// The person's initial, as the account button and the Profile page show it.
 pub(crate) fn initial(name: &str) -> Option<String> {
@@ -25,61 +25,55 @@ pub(crate) const fn empty_playlists_hint(macos: bool) -> &'static str {
     )
 }
 
-/// How many cards of `item` width fit `width` with at least `gap` between them (at most `max`).
-fn fit(width: f32, item: f32, gap: f32, max: usize) -> usize {
-    (((width + gap) / (item + gap)).floor() as usize).clamp(1, max)
-}
-
 impl App {
     pub(crate) fn profile_view(&self) -> El<'_> {
-        let body: El<'_> = match &self.profile {
+        match &self.profile {
             Load::Ready(p) => self.profile_body(p),
             Load::Failed(e) => self.failure(e, Message::Go(Route::Profile)),
-            _ => self.skeleton_rows(th::SKEL_ROWS),
-        };
-        scrollable(container(body).padding(Padding {
-            top: th::S6,
-            right: th::PANEL_INSET_R,
-            bottom: if self.column_shown() { th::S24 } else { th::CAPSULE_CLEARANCE },
-            left: th::PANEL_INSET_L,
-        }))
-        .height(Length::Fill)
-        .into()
+            _ => self.detail_state(&self.profile, Message::Go(Route::Profile)).unwrap_or_else(|| Space::new().into()),
+        }
     }
 
     fn profile_body<'a>(&'a self, p: &'a Profile) -> El<'a> {
-        let wide = self.panel_width() - th::PANEL_INSET_L - th::PANEL_INSET_R;
-        let two = !self.narrow();
-        let col_w = if two { (wide - th::PROFILE_COL_GAP) / 2.0 } else { wide };
-        let (label, top_artists, top_songs): (&str, &[TopArtist], &[RecapSong]) = match &self.recap {
+        let inset = |e: El<'a>| -> El<'a> { container(e).padding([0.0, th::PANEL_INSET_L]).into() };
+        let mut body = column![self.profile_band(p)];
+
+        // Wrapped: the period, then its story as cards.
+        let period = row![w::t("Your Wrapped", th::SECTION, th::TEXT), Space::new().width(Length::Fill), self.period_picker()].align_y(iced::Center);
+        body = body.push(inset(period.into())).push(Space::new().height(th::S16));
+        body = body.push(match &self.recap {
+            Load::Ready(r) if r.plays == 0 => inset(w::t(empty_line(&self.profile_period), th::BODY, th::TEXT_2).into()),
+            Load::Failed(e) => inset(self.failure_line(e, Message::ProfilePeriod(self.profile_period.clone()))),
+            _ => container(self.story_cards()).padding(Padding { left: th::PANEL_INSET_L, ..Padding::ZERO }).into(),
+        });
+        body = body.push(Space::new().height(th::SECTION_GAP + th::S8));
+
+        let (label, artists, songs): (&str, &[TopArtist], &[RecapSong]) = match &self.recap {
             Load::Ready(r) => (r.label.as_str(), &r.top_artists, &r.top_songs),
             _ => ("", &[], &[]),
         };
-        let tops = column![section("Your top artists", label), self.ranked_artists(top_artists)];
-        let songs = column![section("Your top songs", label), self.ranked_songs(top_songs)];
-        let ranked: El<'a> = if two {
-            row![tops.width(Length::FillPortion(1)), songs.width(Length::FillPortion(1))].spacing(th::PROFILE_COL_GAP).into()
+        if !artists.is_empty() {
+            let n = artists.len();
+            let cards = row(artists.iter().map(|a| {
+                let t = Track { title: a.name.clone(), cover: a.cover.clone(), kind: tapedeck_core::Kind::Artist, ..Default::default() };
+                let art = self.cover_of(&t, PX_SHELF, th::COVER_SHELF, th::COVER_SHELF / 2.0);
+                let text = column![w::one(a.name.as_str(), th::TITLE, th::TEXT), w::one(plural(a.plays as usize, "play"), th::SECONDARY, th::TEXT_2)];
+                fx::card(art, text.into(), th::COVER_SHELF, a.artist_id.clone().map(|id| Message::Go(Route::Artist(id))), None, false, false).into()
+            }));
+            body = body.push(self.profile_shelf("Top artists", label, cards.into(), n));
+        }
+        if !songs.is_empty() {
+            body = body.push(inset(section("Top songs", label))).push(container(self.top_songs(songs)).padding([0.0, th::S16])).push(Space::new().height(th::SECTION_GAP));
+        }
+        if p.playlists.is_empty() {
+            body = body.push(inset(section("Your playlists", ""))).push(inset(w::t(empty_playlists_hint(w::IS_MACOS), th::BODY, th::TEXT_2).into())).push(Space::new().height(th::SECTION_GAP));
         } else {
-            column![tops, Space::new().height(th::S24), songs].into()
-        };
-        let left = column![
-            section("Your playlists", &plural(p.playlists.len(), "playlist")),
-            self.playlist_cards(&p.playlists, col_w),
-        ];
-        let right = column![section("Recently played", ""), self.played_rows(&p.recent)];
-        let grid: El<'a> = if two {
-            row![left.width(Length::FillPortion(1)), right.width(Length::FillPortion(1))].spacing(th::PROFILE_COL_GAP).into()
-        } else {
-            column![left, Space::new().height(th::S24), right].into()
-        };
-        let mut body = column![self.profile_head(p), Space::new().height(th::S24)]
-            .push(self.period_picker())
-            .push(Space::new().height(th::S12))
-            .push(self.wrap_card(p, two))
-            .push(Space::new().height(th::S28))
-            .push(ranked)
-            .push(Space::new().height(th::S28))
-            .push(grid);
+            let cards = row(p.playlists.iter().map(|l| self.playlist_card(l)));
+            body = body.push(self.profile_shelf("Your playlists", "", cards.into(), p.playlists.len()));
+        }
+        if !p.recent.is_empty() {
+            body = body.push(inset(section("Recently played", ""))).push(container(self.played_rows(&p.recent)).padding([0.0, th::S16])).push(Space::new().height(th::SECTION_GAP));
+        }
         // Backrooms is a setting, not a stat: it sits at the bottom, under what you listened to.
         if let Some(status) = &self.backrooms {
             let (caption, controls) = if let (Some(_), Some(question)) = (&status.username, &status.asking) {
@@ -106,46 +100,72 @@ impl App {
             let label = column![w::t("Backrooms", th::TITLE, th::TEXT), w::t(caption, th::SECONDARY, th::TEXT_2)]
                 .width(Length::Fill).spacing(th::S4);
             let controls = controls.align_y(iced::Center).spacing(th::S8);
-            let content: El<'_> = if wide < th::NARROW_BELOW {
+            let content: El<'_> = if self.panel_width() < th::NARROW_BELOW {
                 column![label, controls].spacing(th::S8).into()
             } else {
                 row![label, controls].align_y(iced::Center).spacing(th::S12).into()
             };
-            body = body.push(Space::new().height(th::S28)).push(content);
+            body = body.push(inset(content)).push(Space::new().height(th::SECTION_GAP));
         }
-        body.into()
+        super::detail::plain_scroll(body.push(Space::new().height(self.list_bottom())))
     }
 
-    fn profile_head<'a>(&'a self, p: &'a Profile) -> El<'a> {
-        let letter = initial(&p.display_name).unwrap_or_default();
-        let avatar = container(w::t(letter, th::AVATAR_LG_T, th::ACCENT_INK)).center(th::AVATAR_LG).style(|_| container::Style {
-            background: Some(th::ACCENT.into()),
-            border: th::radius(th::AVATAR_LG / 2.0),
+    fn profile_shelf<'a>(&'a self, title: &'a str, sub: &str, cards: El<'a>, n: usize) -> El<'a> {
+        column![
+            container(section(title, sub)).padding([0.0, th::PANEL_INSET_L]),
+            container(super::parts::shelf_row(cards, n, None)).padding(Padding { left: th::PANEL_INSET_L - th::CARD_PAD, ..Padding::ZERO }),
+            Space::new().height(th::SECTION_GAP),
+        ]
+        .into()
+    }
+
+    /// One of your playlists: a press opens it.
+    fn playlist_card<'a>(&'a self, l: &'a PlaylistCard) -> El<'a> {
+        let art = if l.covers.is_empty() {
+            super::shell::tile_art(icon::MUSIC_NOTES, th::FILL_1.into(), th::COVER_SHELF)
+        } else {
+            self.mosaic(&l.covers, th::COVER_SHELF)
+        };
+        let text = column![w::one(l.name.as_str(), th::TITLE, th::TEXT), w::one(plural(l.count as usize, "song"), th::SECONDARY, th::TEXT_2)];
+        fx::card(art, text.into(), th::COVER_SHELF, Some(Message::Go(Route::MyPlaylist(l.id.clone()))), None, false, false).into()
+    }
+
+    /// The band every page has, with the person's picture in it: press the picture to change it.
+    fn profile_band<'a>(&'a self, p: &'a Profile) -> El<'a> {
+        let d = th::BAND_COVER;
+        let picture = self.avatar_of(self.my_avatar(), Some(&p.display_name), d, th::AVATAR_HUGE_T);
+        let on = self.hover == Some(Hover::Avatar) || self.avatar_busy;
+        let mut face = stack![picture];
+        if on {
+            let says = if self.avatar_busy { "Saving\u{2026}" } else { "Choose photo" };
+            let over = column![w::ico(icon::CAMERA, th::ICON_EMPTY, th::TEXT), w::t(says, th::TILE, th::TEXT)].spacing(th::S8).align_x(iced::Center);
+            face = face.push(container(over).center(d).style(move |_| container::Style {
+                background: Some(th::fade(th::BASE, 0.62).into()),
+                border: th::radius(d / 2.0),
+                ..Default::default()
+            }));
+        }
+        // The camera on the edge says the picture can be changed before anyone hovers it.
+        let badge = container(w::ico(icon::CAMERA, th::ICON, th::TEXT)).center(th::TOUCH).style(|_| container::Style {
+            background: Some(th::SOLID_2.into()),
+            border: iced::Border { color: th::PANEL, width: th::S2, radius: th::R_PILL.into() },
             ..Default::default()
         });
-        let who = if p.owner { "Owner of this Tapedeck" } else { "A person on this Tapedeck" };
-        let devices = match p.devices {
-            0 => String::new(),
-            1 => " · signed in on 1 other device".to_owned(),
-            n => format!(" · signed in on {n} other devices"),
-        };
-        let downloads = match p.stats.downloads {
-            0 => String::new(),
-            n => format!(" · {} downloaded", plural(n as usize, "song")),
-        };
-        let mut sub = format!("{who}{downloads}{devices}");
-        if let Some(u) = p.username.as_deref().filter(|u| *u != p.display_name) {
-            sub = format!("{sub} · signs in as {u}");
-        }
-        let name_line: El<'a> = match &self.name_edit {
+        let face = face.push(container(badge).align_right(d).align_bottom(d).padding(th::S8));
+        let face = mouse_area(fx::press(face, (!self.avatar_busy).then_some(Message::AvatarChoose)))
+            .on_enter(Message::Hover(Hover::Avatar))
+            .on_exit(Message::Unhover(Hover::Avatar));
+        let room = self.panel_width() - 3.0 * th::S24 - d;
+        let name: El<'a> = match &self.name_edit {
             Some(v) => row![
                 text_input("Display name", v)
                     .id(name_field_id())
                     .on_input(|s| Message::EditName(Some(s)))
                     .on_submit(Message::SaveName)
-                    .padding([th::FIELD_PAD_Y, th::S12])
-                    .size(th::BODY.size)
-                    .width(th::NAME_FIELD_W)
+                    .padding([th::S4, th::S12])
+                    .size(th::TITLES[3].size)
+                    .font(th::TITLES[3].font)
+                    .width(Length::Fill)
                     .style(ob::field_style),
                 w::pill(None, "Save", &[], Pill::Primary, false, (!v.trim().is_empty()).then_some(Message::SaveName)),
                 w::pill(None, "Cancel", &[], Pill::Ghost, false, Some(Message::EditName(None))),
@@ -153,19 +173,70 @@ impl App {
             .spacing(th::S8)
             .align_y(iced::Center)
             .into(),
-            None => w::one(p.display_name.as_str(), th::PAGE_TITLE, th::TEXT).into(),
+            None => w::t(p.display_name.as_str(), self.title_type(&p.display_name, room), th::TEXT).into(),
         };
-        let buttons = row![
-            w::pill(Some(icon::UNDO), "Replay welcome tour", &[], Pill::Ghost, false, Some(Message::Onboard(ob::Msg::Start(Step::Welcome, true)))),
-            w::pill(Some(icon::PENCIL), "Edit profile", &[], Pill::Ghost, false, self.name_edit.is_none().then(|| Message::EditName(Some(p.display_name.clone())))),
+        let mut facts = vec![plural(p.playlists.len(), "playlist")];
+        if p.stats.downloads > 0 {
+            facts.push(format!("{} downloaded", plural(p.stats.downloads as usize, "song")));
+        }
+        if p.stats.streak_days > 1 {
+            facts.push(format!("{} days in a row", p.stats.streak_days));
+        }
+        if p.devices > 0 {
+            facts.push(plural(p.devices as usize, "device"));
+        }
+        let text = column![
+            w::t(if p.owner { "Profile \u{b7} Owner" } else { "Profile" }, th::LABEL, th::TEXT),
+            Space::new().height(th::S4),
+            name,
+            Space::new().height(th::S12),
+            w::one(facts.join(" \u{b7} "), th::BODY, th::TEXT_2),
         ]
-        .spacing(th::S8);
-        row![
-            avatar,
-            column![name_line, Space::new().height(th::S6), w::one(sub, th::BODY, th::TEXT_2), Space::new().height(th::S14), buttons].width(Length::Fill),
-        ]
-        .spacing(th::PROFILE_HEAD_GAP)
-        .align_y(iced::Center)
+        .width(Length::Fill);
+        let picture = self.my_avatar();
+        let hue = if picture.is_some() { self.hue(picture.as_ref()) } else { th::DOWNLOADS_HUE };
+        let top = container(row![face, text].spacing(th::S24).align_y(iced::Alignment::End))
+            .align_bottom(th::BAND_H)
+            .width(Length::Fill)
+            .padding(th::S24)
+            .style(move |_| container::Style { background: Some(th::down(hue, th::mix(hue, th::PANEL, 0.6))), ..Default::default() });
+        let has_picture = picture.is_some();
+        let more = move || {
+            let mut rows = vec![
+                w::menu_row(icon::CAMERA, "Choose photo", th::TEXT, Message::AvatarChoose),
+                w::menu_row(icon::PENCIL, "Edit name", th::TEXT, Message::EditName(Some(p.display_name.clone()))),
+            ];
+            if has_picture {
+                rows.push(w::menu_row(icon::TRASH, "Remove photo", th::TEXT, Message::AvatarRemove));
+            }
+            rows.push(w::menu_divider());
+            rows.push(w::menu_row(icon::UNDO, "Replay welcome tour", th::TEXT, Message::Onboard(ob::Msg::Start(Step::Welcome, true))));
+            rows
+        };
+        let below = container(container(self.page_menu(more)).center_y(th::PROFILE_CONTROLS).padding([0.0, th::S16]))
+            .width(Length::Fill)
+            .style(move |_| container::Style { background: Some(th::down(th::mix(hue, th::PANEL, 0.66), th::PANEL)), ..Default::default() });
+        column![top, below].into()
+    }
+
+    /// The five songs played most, as list rows: number, cover, name, plays. A song only Spotify's history knows has
+    /// no YouTube Music id, so nothing to play.
+    fn top_songs<'a>(&'a self, songs: &'a [RecapSong]) -> El<'a> {
+        let playable: Vec<Track> = songs.iter().filter(|s| s.video_id.is_some()).map(RecapSong::track).collect();
+        column(songs.iter().take(th::RANK_ROWS).enumerate().map(|(i, s)| {
+            let t = s.track();
+            let on = s.video_id.as_ref().and_then(|v| playable.iter().position(|p| p.video_id.as_ref() == Some(v)));
+            let r = row![
+                container(w::t((i + 1).to_string(), th::BODY, th::TEXT_2)).align_right(th::NUM_COL),
+                self.cover_of(&t, PX_SMALL, th::COVER_ROW, th::R_COVER_SM),
+                column![w::one(s.title.clone().unwrap_or_default(), th::TITLE, if self.is_playing(&t) { th::ACCENT } else { th::TEXT }), w::one(s.artist.clone().unwrap_or_default(), th::SECONDARY, th::TEXT_2)]
+                    .width(Length::Fill),
+                w::t(plural(s.plays as usize, "play"), th::SECONDARY, th::TEXT_2),
+            ]
+            .spacing(th::S14)
+            .align_y(iced::Center);
+            song_row(r.into(), on.map(|k| Message::PlayList(playable.clone(), k)))
+        }))
         .into()
     }
 
@@ -212,130 +283,8 @@ impl App {
         row![chip("This week", period == "week", "week".to_owned()), months, year_el].spacing(th::S8).align_y(iced::Center).into()
     }
 
-    /// The period's minutes as one huge number, a line that says what it means, and its #1 artist beside it.
-    fn wrap_card<'a>(&'a self, p: &'a Profile, wide: bool) -> El<'a> {
-        let ink = th::ACCENT_INK;
-        let soft = th::fade(ink, 0.72);
-        let numbers: El<'a> = match &self.recap {
-            Load::Ready(r) if r.plays == 0 => column![
-                w::t(r.label.as_str(), th::LABEL, soft),
-                Space::new().height(th::S12),
-                w::t("Nothing played yet", th::WRAP_UNIT, ink),
-                Space::new().height(th::S8),
-                w::t(empty_line(&self.profile_period), th::WRAP_LINE, soft),
-            ]
-            .into(),
-            Load::Ready(r) => {
-                let streak = if self.profile_period == "week" { p.stats.streak_days } else { 0 };
-                column![
-                    w::t(r.label.as_str(), th::LABEL, soft),
-                    Space::new().height(th::S8),
-                    w::t(grouped(r.minutes), th::WRAP_NUM, ink),
-                    w::t(if r.minutes == 1 { "minute listened" } else { "minutes listened" }, th::WRAP_UNIT, ink),
-                    Space::new().height(th::S14),
-                    w::t(recap_line(r, streak), th::WRAP_LINE, soft),
-                ]
-                .into()
-            }
-            Load::Failed(e) => column![
-                w::t("Your numbers didn't load", th::WRAP_UNIT, ink),
-                Space::new().height(th::S8),
-                w::t(e.as_str(), th::WRAP_LINE, soft),
-                Space::new().height(th::S12),
-                w::pill(Some(icon::REFRESH), "Retry", &[], Pill::Secondary, false, Some(Message::ProfilePeriod(self.profile_period.clone()))),
-            ]
-            .into(),
-            _ => column![w::t("Counting your minutes\u{2026}", th::WRAP_UNIT, soft)].into(),
-        };
-        let mut r = row![container(numbers).width(Length::Fill)].align_y(iced::Center).spacing(th::S24);
-        let top = match &self.recap {
-            Load::Ready(rc) => rc.top_artists.first(),
-            _ => None,
-        };
-        if let (true, Some(a)) = (wide, top) {
-            let t = Track { title: a.name.clone(), cover: a.cover.clone(), ..Default::default() };
-            let top = column![
-                self.cover_of(&t, PX_SHELF, th::WRAP_TOP, th::WRAP_TOP / 2.0),
-                Space::new().height(th::S12),
-                w::t("Your top artist", th::LABEL, soft),
-                Space::new().height(th::S4),
-                container(w::one(a.name.as_str(), th::COLUMN_TITLE, ink).shrink()).max_width(th::WRAP_TOP + th::S24 * 2.0),
-            ]
-            .align_x(iced::Center);
-            let top = button(top)
-                .padding(0)
-                .style(|_, _| button::Style::default())
-                .on_press_maybe(a.artist_id.clone().map(|id| Message::Go(Route::Artist(id))));
-            r = r.push(top);
-        }
-        container(r)
-            .padding(th::WRAP_PAD)
-            .width(Length::Fill)
-            .height(th::WRAP_H)
-            .center_y(th::WRAP_H)
-            .style(|_| container::Style { background: Some(th::wrap_card()), border: th::radius(th::R_PANEL), ..Default::default() })
-            .into()
-    }
-
-    /// "Your top artists": rank, round photo, name, plays.
-    fn ranked_artists<'a>(&'a self, artists: &'a [TopArtist]) -> El<'a> {
-        if artists.is_empty() {
-            // A line, like the song lists: `empty` fills the page, and inside this scrolling page it drew nothing.
-            return w::t("Artists you play most show here.", th::SECONDARY, th::TEXT_2).into();
-        }
-        column(artists.iter().take(th::RANK_ROWS).enumerate().map(|(i, a)| {
-            let t = Track { title: a.name.clone(), cover: a.cover.clone(), ..Default::default() };
-            // PX_SHELF: the size artist photos are fetched at (PX_SMALL is never asked for, so it stayed blank).
-            let art = self.cover_of(&t, PX_SHELF, th::RANK_IMG, th::RANK_IMG / 2.0);
-            let on = a.artist_id.clone().map(|id| Message::Go(Route::Artist(id)));
-            rank_row(i, art, a.name.as_str(), plural(a.plays as usize, "play"), on)
-        }))
-        .into()
-    }
-
-    /// "Your top songs": rank, cover, title, artist and plays. A click plays the list from that song; a song only
-    /// Spotify's history knows has no YouTube Music id, so nothing to play.
-    fn ranked_songs<'a>(&'a self, songs: &'a [RecapSong]) -> El<'a> {
-        if songs.is_empty() {
-            return w::t("Songs you play most show here.", th::SECONDARY, th::TEXT_2).into();
-        }
-        let playable: Vec<Track> = songs.iter().filter(|s| s.video_id.is_some()).map(RecapSong::track).collect();
-        column(songs.iter().take(th::RANK_ROWS).enumerate().map(|(i, s)| {
-            let t = s.track();
-            let art = self.cover_of(&t, PX_SMALL, th::RANK_IMG, th::R_COVER_SM);
-            let sub = [s.artist.clone().unwrap_or_default(), plural(s.plays as usize, "play")]
-                .into_iter()
-                .filter(|v| !v.is_empty())
-                .collect::<Vec<_>>()
-                .join(" \u{b7} ");
-            let on = s.video_id.as_ref().and_then(|v| playable.iter().position(|p| p.video_id.as_ref() == Some(v)));
-            rank_row(i, art, s.title.as_deref().unwrap_or(""), sub, on.map(|k| Message::PlayList(playable.clone(), k)))
-        }))
-        .into()
-    }
-
-    fn playlist_cards<'a>(&'a self, lists: &'a [PlaylistCard], width: f32) -> El<'a> {
-        if lists.is_empty() {
-            return w::t(empty_playlists_hint(w::IS_MACOS), th::SECONDARY, th::TEXT_2).into();
-        }
-        let n = fit(width, th::PROFILE_PLAYLIST, th::S8, lists.len());
-        let slots = fit(width, th::PROFILE_PLAYLIST, th::S8, usize::MAX);
-        let cards = lists.iter().take(n).map(|p| -> El<'a> {
-            column![
-                self.mosaic(&p.covers, th::PROFILE_PLAYLIST),
-                Space::new().height(th::CAPTION_GAP),
-                w::one(p.name.as_str(), th::TITLE, th::TEXT),
-                w::one(plural(p.count as usize, "song"), th::SECONDARY, th::TEXT_2),
-            ]
-            .width(th::PROFILE_PLAYLIST)
-            .into()
-        });
-        spread(cards.collect(), slots, th::PROFILE_PLAYLIST)
-    }
-
-    /// One cover, or four in a square when the playlist has them.
-    fn mosaic<'a>(&'a self, covers: &'a [String], size: f32) -> El<'a> {
-        let r = th::R_SHELF_COVER;
+    pub(crate) fn mosaic<'a>(&'a self, covers: &'a [String], size: f32) -> El<'a> {
+        let r = if size > 2.0 * th::SIDE_COVER { th::R_SHELF_COVER } else { th::R_COVER_SM };
         if covers.len() < 4 {
             let t = Track { cover: covers.first().cloned(), ..Default::default() };
             return self.cover_of(&t, PX_SHELF, size, r);
@@ -358,28 +307,29 @@ impl App {
 
     /// Recently played, with when.
     fn played_rows<'a>(&'a self, songs: &'a [PlayedTrack]) -> El<'a> {
-        if songs.is_empty() {
-            return w::t("Nothing played yet.", th::SECONDARY, th::TEXT_2).into();
-        }
         let list: Vec<Track> = songs.iter().map(|s| s.track.clone()).collect();
         let now = when::now_secs();
         column(songs.iter().enumerate().map(|(i, s)| {
             let r = row![
+                Space::new().width(th::NUM_COL),
                 self.cover_of(&s.track, PX_SMALL, th::COVER_ROW, th::R_COVER_SM),
                 column![w::one(s.track.title.as_str(), th::TITLE, th::TEXT), w::one(s.track.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::Fill),
-                container(w::one(ago_label(now - s.ts), th::SECONDARY, th::TEXT_2).shrink()).align_right(th::UNDO_COL),
+                w::t(ago_label(now - s.ts), th::SECONDARY, th::TEXT_2),
             ]
-            .spacing(th::S12)
+            .spacing(th::S14)
             .align_y(iced::Center);
-            button(container(r).center_y(th::ROW))
-                .padding([0.0, th::S8])
-                .width(Length::Fill)
-                .style(w::row_style(false, th::R_ROW))
-                .on_press(Message::PlayList(list.clone(), i))
-                .into()
+            song_row(r.into(), Some(Message::PlayList(list.clone(), i)))
         }))
         .into()
     }
+}
+
+fn song_row<'a>(body: El<'a>, on: Option<Message>) -> El<'a> {
+    fx::press(container(body).center_y(th::ROW).padding(Padding { left: th::S8, right: th::S12, ..Padding::ZERO }), on)
+        .fills(iced::Color::TRANSPARENT, th::FILL_1, th::FILL_2, th::R_ROW)
+        .dip(1.0)
+        .width(Length::Fill)
+        .into()
 }
 
 pub(crate) fn name_field_id() -> iced::widget::Id {
@@ -392,7 +342,7 @@ fn ago_label(secs: f64) -> String {
     if (24.0..48.0).contains(&hours) { "Yesterday".to_owned() } else { when::ago(secs) }
 }
 
-fn plural(n: usize, one: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
@@ -407,47 +357,8 @@ fn section<'a>(title: &'a str, sub: &str) -> El<'a> {
     .into()
 }
 
-/// Cards spread across the column (`justify-content: space-between`) over `slots` places of `item` width: fewer
-/// cards than places keep the full row's spacing from the left, instead of two cards pushed to opposite edges.
-fn spread<'a>(cards: Vec<El<'a>>, slots: usize, item: f32) -> El<'a> {
-    let blanks = placeholders(cards.len(), slots);
-    let all: Vec<El<'a>> = cards.into_iter().chain((0..blanks).map(|_| Space::new().width(item).into())).collect();
-    let n = all.len();
-    let mut r = row![].align_y(iced::Alignment::Start);
-    for (i, c) in all.into_iter().enumerate() {
-        r = r.push(c);
-        if i + 1 < n {
-            r = r.push(Space::new().width(Length::Fill));
-        }
-    }
-    r.into()
-}
-
-/// Empty places that keep the spacing of a full row.
-fn placeholders(cards: usize, slots: usize) -> usize {
-    slots.saturating_sub(cards)
-}
-
-/// One ranked row: a big rank number (#1 in mint), the picture, the name and a quiet second line.
-fn rank_row<'a>(i: usize, art: El<'a>, name: &'a str, sub: String, on: Option<Message>) -> El<'a> {
-    let n = if i == 0 { th::ACCENT } else { th::TEXT_2 };
-    let r = row![
-        container(w::t((i + 1).to_string(), th::RANK_T, n)).width(th::RANK_W),
-        art,
-        column![w::one(name, th::TITLE, th::TEXT), w::one(sub, th::SECONDARY, th::TEXT_2)].width(Length::Fill),
-    ]
-    .spacing(th::S14)
-    .align_y(iced::Center);
-    button(container(r).center_y(th::RANK_ROW))
-        .padding([0.0, th::S8])
-        .width(Length::Fill)
-        .style(w::row_style(false, th::R_ROW))
-        .on_press_maybe(on)
-        .into()
-}
-
 /// 12775 -> "12,775", as Wrapped writes its big numbers.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let d = n.to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
@@ -457,27 +368,6 @@ fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-/// "That's 3 hr 12 min of music · 41 songs · 12 artists · 5 days in a row": what the big number means (the web's words).
-fn recap_line(r: &Recap, streak: u32) -> String {
-    let (h, m) = (r.minutes / 60, r.minutes % 60);
-    let time = match (h, m) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} hr"),
-        (h, m) => format!("{h} hr {m} min"),
-    };
-    let mut parts = vec![format!("That's {time} of music")];
-    if r.songs > 0 {
-        parts.push(plural(r.songs as usize, "song"));
-    }
-    if r.artists > 0 {
-        parts.push(plural(r.artists as usize, "artist"));
-    }
-    if streak > 1 {
-        parts.push(format!("{streak} days in a row"));
-    }
-    parts.join(" \u{b7} ")
 }
 
 /// "Play a few songs and your week fills in here." for the period picked.
@@ -526,21 +416,8 @@ fn month_name(period: &str, year: i64, month: u32) -> String {
 mod tests {
     use super::*;
 
-    /// Two playlists in a column that fits four keep the four-card spacing (the 0.5.0 capture had them at opposite
-    /// edges with the middle empty).
     #[test]
-    fn a_short_row_keeps_the_full_rows_spacing() {
-        let slots = fit(520.0, th::PROFILE_PLAYLIST, th::S8, usize::MAX);
-        assert!(slots >= 3, "{slots}");
-        assert_eq!(placeholders(2, slots), slots - 2);
-        assert_eq!(placeholders(slots, slots), 0);
-        assert_eq!(placeholders(slots + 3, slots), 0);
-    }
-
-    #[test]
-    fn cards_fit_the_column() {
-        assert_eq!(fit(420.0, th::PROFILE_PLAYLIST, th::S12, 4), 3);
-        assert_eq!(fit(50.0, th::PROFILE_PLAYLIST, th::S12, 4), 1);
+    fn initials_and_times_read_well() {
         assert_eq!(initial(" rowan"), Some("R".into()));
         assert_eq!(ago_label(30.0 * 3600.0), "Yesterday");
         assert_eq!(ago_label(12.0 * 60.0), "12 min ago");
@@ -552,10 +429,6 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(12775), "12,775");
         assert_eq!(grouped(1234567), "1,234,567");
-        let r = Recap { minutes: 192, plays: 60, songs: 41, artists: 12, ..Default::default() };
-        assert_eq!(recap_line(&r, 5), "That's 3 hr 12 min of music \u{b7} 41 songs \u{b7} 12 artists \u{b7} 5 days in a row");
-        let r = Recap { minutes: 45, plays: 1, songs: 1, artists: 1, ..Default::default() };
-        assert_eq!(recap_line(&r, 1), "That's 45 min of music \u{b7} 1 song \u{b7} 1 artist");
         assert!(is_year("2026") && !is_year("week") && is_month("2026-03") && !is_month("2026-3x"));
         assert_eq!(month_name("2026-12", 2026, 12), "This month");
         assert_eq!(month_name("2026-03", 2026, 12), "March");

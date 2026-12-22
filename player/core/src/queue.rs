@@ -83,6 +83,11 @@ pub struct Queue {
     /// The Queue page's "Autoplay, when the queue ends" switch, off.
     autoplay_off: bool,
     repeat: Repeat,
+    /// Shuffle: the seed of the next draw while on, and the order the songs had before (video ids).
+    shuffle: Option<u64>,
+    unshuffled: Vec<String>,
+    /// A jam's queue is shown here: the server decides what plays next, so nothing is added or moved on locally.
+    mirrored: bool,
 }
 
 fn vid(t: &Track) -> Option<&str> {
@@ -119,6 +124,72 @@ impl Queue {
     }
     pub fn set_repeat(&mut self, r: Repeat) {
         self.repeat = r;
+    }
+
+    /// Show a jam's queue as this one: `tracks` with song `index` playing. The song is loaded only when it is another
+    /// one than now (`same`: the caller knows it is the same turn). `auto` are the songs Autoplay added.
+    pub fn mirror(&mut self, tracks: Vec<Track>, index: Option<usize>, auto: HashSet<String>, same: bool, paused: bool) -> Vec<Effect> {
+        let mut out = Vec::new();
+        self.mirrored = true;
+        self.generation += 1;
+        self.fetching = false;
+        self.play_when_fetched = false;
+        self.shuffle = None;
+        self.unshuffled.clear();
+        self.tracks = tracks;
+        self.auto = auto;
+        self.current = index.filter(|&i| i < self.tracks.len());
+        match self.current {
+            Some(i) if !same => self.load(i, !paused, &mut out),
+            Some(_) => {}
+            None => out.push(Effect::Stop),
+        }
+        out
+    }
+
+    /// The jam is over: the songs stay, and this queue runs itself again.
+    pub fn unmirror(&mut self) {
+        self.mirrored = false;
+    }
+
+    pub fn shuffled(&self) -> bool {
+        self.shuffle.is_some()
+    }
+
+    /// Turn shuffle on (with a random `seed`) or off. The playing song stays; what comes after it is drawn in a
+    /// random order, and off puts the songs still to come back in the order they had. A list played while shuffle
+    /// is on starts shuffled.
+    pub fn set_shuffle(&mut self, seed: Option<u64>) {
+        let was = self.shuffle.is_some();
+        self.shuffle = seed.map(|s| s | 1);
+        match (was, seed.is_some()) {
+            (false, true) => self.draw(),
+            (true, false) => {
+                let from = self.current.map_or(0, |i| i + 1);
+                let place = |t: &Track| vid(t).and_then(|v| self.unshuffled.iter().position(|u| u == v)).unwrap_or(usize::MAX);
+                let mut rest: Vec<(usize, Track)> = self.tracks.split_off(from).into_iter().map(|t| (place(&t), t)).collect();
+                // Stable: songs added while shuffled keep their order after the list's own.
+                rest.sort_by_key(|(p, _)| *p);
+                self.tracks.extend(rest.into_iter().map(|(_, t)| t));
+                self.unshuffled.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Remember the order, then shuffle what is still to come (Autoplay's picks stay at the end, as they came).
+    fn draw(&mut self) {
+        let Some(mut seed) = self.shuffle else { return };
+        self.unshuffled = self.tracks.iter().filter_map(vid).map(str::to_owned).collect();
+        let from = self.current.map_or(0, |i| i + 1);
+        let auto = self.tracks.iter().skip(from).position(|t| vid(t).is_some_and(|v| self.auto.contains(v))).map_or(self.tracks.len(), |k| from + k);
+        for i in (from + 1..auto).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            self.tracks.swap(i, from + (seed % (i - from + 1) as u64) as usize);
+        }
+        self.shuffle = Some(seed | 1);
     }
 
     /// Turn Autoplay on or off. Turning it on with the queue nearly done asks for more now.
@@ -184,6 +255,9 @@ impl Queue {
     }
 
     fn top_up(&mut self, then_play: bool, out: &mut Vec<Effect>) {
+        if self.mirrored {
+            return;
+        }
         // Looping the queue: nothing is added, and the end wraps to the first song.
         if self.repeat == Repeat::All {
             return;
@@ -230,6 +304,19 @@ impl Queue {
         self.generation += 1;
         self.fetching = false;
         self.play_when_fetched = false;
+        let start = if self.shuffle.is_some() {
+            // The picked song plays first and the whole list follows it, shuffled.
+            self.unshuffled.clear();
+            let order: Vec<String> = self.tracks.iter().filter_map(vid).map(str::to_owned).collect();
+            let first = self.tracks.remove(start);
+            self.tracks.insert(0, first);
+            self.current = Some(0);
+            self.draw();
+            self.unshuffled = order;
+            0
+        } else {
+            start
+        };
         self.load(start, true, &mut out);
         out
     }
@@ -730,5 +817,48 @@ mod tests {
         let fx2 = q2.autoplay_arrived(g2, vec![song("b")]);
         assert!(!fx2.iter().any(|e| matches!(e, Effect::Load { .. })), "load must cancel pending autoplay play");
         assert_eq!(ids(&q2), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_mirrored_queue_only_plays_what_it_is_told() {
+        let list = |ids: &[&str]| ids.iter().map(|v| Track { title: (*v).into(), video_id: Some((*v).into()), ..Default::default() }).collect::<Vec<_>>();
+        let mut q = Queue::default();
+        q.play_list(&list(&["a", "b"]), 0, 0.0);
+        // Starting a jam from your own queue: the same song goes on, nothing is loaded.
+        assert!(q.mirror(list(&["a", "b"]), Some(0), HashSet::new(), true, false).is_empty());
+        // The next turn loads its song, and never asks Autoplay for more (the server does that).
+        let fx = q.mirror(list(&["a", "b"]), Some(1), HashSet::new(), false, false);
+        assert!(matches!(&fx[0], Effect::Load { video_id, play: true, .. } if video_id == "b"));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::FetchAutoplay { .. })), "{fx:?}");
+        assert!(matches!(q.mirror(Vec::new(), None, HashSet::new(), false, false)[..], [Effect::Stop]));
+        // Over: the queue is the listener's again.
+        q.mirror(list(&["a", "b"]), Some(1), HashSet::new(), false, true);
+        q.unmirror();
+        assert!(q.set_autoplay(true).iter().any(|e| matches!(e, Effect::FetchAutoplay { .. })));
+    }
+
+    #[test]
+    fn shuffle_keeps_the_playing_song_and_off_restores_the_order() {
+        let ids = |q: &Queue| q.tracks().iter().map(|t| t.video_id.clone().unwrap()).collect::<Vec<_>>();
+        let list: Vec<Track> =
+            (0..12).map(|i| Track { title: format!("s{i}"), video_id: Some(format!("s{i}")), ..Default::default() }).collect();
+        let sorted: Vec<String> = (0..12).map(|i| format!("s{i}")).collect();
+        let mut q = Queue::default();
+        q.play_list(&list, 3, 0.0);
+        q.set_shuffle(Some(42));
+        assert!(q.shuffled());
+        assert_eq!(ids(&q)[..4], sorted[..4], "what played and what plays stay");
+        assert_ne!(ids(&q)[4..], sorted[4..]);
+        let mut same = ids(&q);
+        same.sort_by_key(|s| s[1..].parse::<u32>().unwrap());
+        assert_eq!(same, sorted, "no song lost or doubled");
+        q.set_shuffle(None);
+        assert_eq!(ids(&q), sorted);
+        // A list started while shuffle is on: the picked song first, every other song after it.
+        q.set_shuffle(Some(7));
+        q.play_list(&list, 5, 0.0);
+        assert_eq!((q.current_index(), ids(&q)[0].as_str(), q.tracks().len()), (Some(0), "s5", 12));
+        q.set_shuffle(None);
+        assert_eq!(ids(&q)[1..5], ["s0", "s1", "s2", "s3"], "back in the list's order after the song that plays");
     }
 }

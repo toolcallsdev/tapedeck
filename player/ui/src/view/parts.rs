@@ -6,11 +6,12 @@
 use super::El;
 use crate::app::{App, Hover, Menu, Message, Route, RowAct, download_item, list_id, open_route};
 use crate::covers::{PX_SHELF, PX_SMALL};
+use crate::fx;
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill};
 use iced::widget::text::IntoFragment;
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable};
-use iced::{Background, Length, Padding};
+use iced::widget::{Space, column, container, mouse_area, row, scrollable};
+use iced::{Color, Length, Padding};
 use tapedeck_core::{Kind, Track};
 
 /// A hover action in a row's action slot (28 px each, see [`Cols::slot_w`]).
@@ -23,18 +24,10 @@ pub(crate) enum Act {
     More,
 }
 
-/// What a 20 px state slot shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mark {
-    Owned,
-    Liked,
-}
-
 /// Which columns a track row has (they line up with [`list_header`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cols {
     pub num: bool,
-    pub state: Option<Mark>,
     pub cover: bool,
     pub album: bool,
     pub dur: bool,
@@ -43,10 +36,6 @@ pub(crate) struct Cols {
 }
 
 impl Cols {
-    /// Search, Artist top songs: cover, title and artists, album, time.
-    pub const LIST: Cols =
-        Cols { num: false, state: None, cover: true, album: true, dur: true, h: th::ROW, acts: &[Act::Heart, Act::Download, Act::AddTo, Act::More] };
-
     /// Width of the hover action slot: one small button per act, never narrower than three.
     pub fn slot_w(&self) -> f32 {
         let n = self.acts.len() as f32;
@@ -70,8 +59,8 @@ pub(crate) fn page_head<'a>(title: impl IntoFragment<'a>, sub: impl IntoFragment
 
 /// A page: header, 20 px, then the body. Content sits 20 px in so rows (8 px padding) line up at 28.
 pub(crate) fn page<'a>(head: El<'a>, body: El<'a>) -> El<'a> {
-    column![head, Space::new().height(th::S20), body]
-        .padding(Padding { top: th::LIST_TOP, right: 0.0, bottom: 0.0, left: th::PANEL_INSET_L - th::S8 })
+    column![head, Space::new().height(th::S20), container(body).padding(Padding { right: th::S16, ..Padding::ZERO })]
+        .padding(Padding { top: th::S24, right: 0.0, bottom: 0.0, left: th::PANEL_INSET_L - th::S8 })
         .into()
 }
 
@@ -79,10 +68,9 @@ pub(crate) fn page<'a>(head: El<'a>, body: El<'a>) -> El<'a> {
 pub(crate) fn section_head<'a>(title: impl IntoFragment<'a>, tools: El<'a>) -> El<'a> {
     column![
         container(row![w::t(title, th::SECTION, th::TEXT), Space::new().width(Length::Fill), tools].align_y(iced::Center))
-            .padding(Padding { top: 0.0, right: th::PANEL_INSET_R, bottom: 0.0, left: th::S8 })
-            .height(th::SHELF_HEAD - th::S12)
-            .center_y(th::SHELF_HEAD - th::S12),
-        Space::new().height(th::S12),
+            .padding(Padding { top: 0.0, right: th::S8, bottom: 0.0, left: th::S8 })
+            .center_y(th::SHELF_HEAD - th::S8),
+        Space::new().height(th::S8),
     ]
     .into()
 }
@@ -102,9 +90,6 @@ pub(crate) fn list_header<'a>(c: Cols, extra: Option<(&'a str, f32)>) -> El<'a> 
     let mut r = row![].spacing(th::S14).align_y(iced::Center);
     if c.num {
         r = r.push(container(lbl("#")).align_right(th::NUM_COL));
-    }
-    if c.state.is_some() {
-        r = r.push(Space::new().width(th::STATE_SLOT));
     }
     if c.cover {
         r = r.push(Space::new().width(th::COVER_ROW));
@@ -150,28 +135,16 @@ impl App {
         let title_c = th::fade(if playing { th::ACCENT } else { th::TEXT }, a);
         let mut r = row![].spacing(th::S14).align_y(iced::Center);
         if c.num {
-            let n: El<'a> = if playing {
-                w::ico(icon::SPEAKER, th::ICON_NOW, th::ACCENT).into()
+            // The number turns into a play glyph under the pointer; the playing song shows moving bars.
+            let n: El<'a> = if hovered {
+                let g = if playing && self.audio.is_playing() { icon::PAUSE } else { icon::PLAY };
+                w::ico_fill(g, th::ICON_XS, th::TEXT).into()
+            } else if playing {
+                fx::bars(self.audio.is_playing()).into()
             } else {
-                w::t((i + 1).to_string(), th::NUM, th::TEXT_3).into()
+                w::t((i + 1).to_string(), th::BODY, th::fade(th::TEXT_2, a)).into()
             };
             r = r.push(container(n).align_right(th::NUM_COL));
-        }
-        if let Some(m) = c.state {
-            let g: El<'a> = match m {
-                Mark::Owned => w::ico(icon::CHECK_CIRCLE, th::ICON_SM, th::fade(th::ACCENT, a)).into(),
-                Mark::Liked => {
-                    let liked = self.is_liked(t);
-                    let glyph = if liked {
-                        w::ico_fill(icon::HEART, th::ICON_SM, th::fade(th::ACCENT, a))
-                    } else {
-                        w::ico(icon::HEART, th::ICON_SM, th::fade(th::TEXT_3, a))
-                    };
-                    // Clicking the heart unlikes (Likes page); the row fades out.
-                    button(glyph).padding(0).style(|_, _| button::Style::default()).on_press(Message::Like(t.clone())).into()
-                }
-            };
-            r = r.push(container(g).center(th::STATE_SLOT));
         }
         if c.cover {
             let o = if error.is_some() { th::ERROR_COVER } else { a };
@@ -197,8 +170,11 @@ impl App {
             container(row(c.acts.iter().map(|&act| self.row_act_button(i, t, act, has_add))).spacing(th::S2))
                 .align_right(c.slot_w())
                 .into()
-        } else if t.owned && c.state.is_none() {
-            container(w::ico(icon::CHECK_CIRCLE, th::ICON_SM, th::fade(th::ACCENT, a))).align_right(c.slot_w()).into()
+        } else if self.is_liked(t) {
+            // A liked song keeps its heart where the pointer finds it (left of ⋯).
+            let gap = th::BUTTON_SM_H + th::S2;
+            let h = fx::heart(true, t.video_id.is_some().then(|| Message::Like(t.clone())), th::ICON_SM, th::BUTTON_SM_H).fade(a);
+            container(h).align_right(c.slot_w()).padding(Padding { right: gap, ..Padding::ZERO }).into()
         } else {
             Space::new().width(c.slot_w()).into()
         };
@@ -208,26 +184,25 @@ impl App {
         }
         let on = match open_route(t) {
             Some(route) => Message::Go(route),
+            None if playing => Message::TogglePlay,
             None => Message::PlayRow(i),
         };
         let failed = error.is_some();
-        let b = button(container(r).center_y(c.h))
-            .padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::S8 })
-            .width(Length::Fill)
-            .style(move |th_, st| {
-                let mut s = w::row_style(false, th::R_ROW)(th_, st);
-                if failed {
-                    s.background = Some(Background::Color(th::ERROR_ROW));
-                } else if hovered && s.background.is_none() {
-                    s.background = Some(Background::Color(th::FILL_1));
-                }
-                s
-            })
-            .on_press(on);
+        let rest = if failed {
+            th::ERROR_ROW
+        } else if menu_open {
+            th::FILL_1
+        } else {
+            Color::TRANSPARENT
+        };
         // Right-click opens the row's menu, as in every desktop music app.
-        let area = mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h));
-        let area = if failed { area } else { area.on_right_press(Message::OpenMenu(Some(Menu::Row(i)))) };
-        area.into()
+        let body = container(r).center_y(c.h).padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::S8 });
+        let press = fx::press(body, Some(on))
+            .fills(rest, th::FILL_1, th::FILL_2, th::R_ROW)
+            .dip(1.0)
+            .width(Length::Fill)
+            .on_right((!failed).then_some(Message::OpenMenu(Some(Menu::Row(i)))));
+        mouse_area(press).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
     }
 
     /// Whether this song can go in a playlist: a song with an id, for a person (agent tokens get 403).
@@ -240,9 +215,7 @@ impl App {
         let small = |g: char, on: Option<Message>| w::icon_button_sized(w::ico(g, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, on);
         match a {
             Act::Heart => {
-                let liked = self.is_liked(t);
-                let g = if liked { w::ico_fill(icon::HEART, th::ICON_SM, th::ACCENT) } else { w::ico(icon::HEART, th::ICON_SM, th::TEXT_2) };
-                w::icon_button_sized(g, th::BUTTON_SM_H, t.video_id.is_some().then(|| Message::Like(t.clone())))
+                fx::heart(self.is_liked(t), t.video_id.is_some().then(|| Message::Like(t.clone())), th::ICON_SM, th::BUTTON_SM_H).into()
             }
             Act::Download => small(icon::DOWNLOAD, download_item(t).map(|d| Message::Download(d, t.title.clone()))),
             Act::AddTo => {
@@ -288,7 +261,11 @@ impl App {
         if t.artist_id.is_some() {
             rows.push(item(icon::USER, "Go to artist", RowAct::GoArtist));
         }
-        if matches!(self.route, Route::MyPlaylist(_)) {
+        if let Some(d) = download_item(t) {
+            rows.push(w::menu_row(icon::DOWNLOAD, "Download", th::TEXT, Message::Download(d, t.title.clone())));
+        }
+        // Not in a playlist someone shared for listening only: the server would refuse.
+        if matches!(self.route, Route::MyPlaylist(_)) && self.open_playlist().is_none_or(|p| p.role.as_deref() != Some("viewer")) {
             rows.push(w::menu_row(icon::TRASH, "Remove from playlist", th::DANGER, Message::RowAction(i, RowAct::Remove)));
         }
         if self.is_owner() {
@@ -332,52 +309,41 @@ impl App {
         w::menu_box(rows)
     }
 
-    /// A 160 px cover card (`.card`) that opens its album, artist or playlist (a song plays).
+    /// A cover card that opens its album, artist or playlist; its round button plays it (a song just plays).
     pub(crate) fn page_card<'a>(&'a self, t: &'a Track, sub: Option<&'a str>) -> El<'a> {
-        let round = t.kind == Kind::Artist;
-        let r = if round { th::R_PILL } else { th::R_SHELF_COVER };
         let sub: String = match sub {
             Some(s) => s.to_owned(),
-            None if round => "Artist".to_owned(),
+            None if t.kind == Kind::Artist => "Artist".to_owned(),
             None => t.artist_line(),
         };
-        let title_c = if self.is_playing(t) { th::ACCENT } else { th::TEXT };
+        let open = open_route(t).map(Message::Go);
+        let song = t.kind == Kind::Song;
+        let play = song.then(|| if self.is_playing(t) { Message::TogglePlay } else { Message::PlayList(vec![t.clone()], 0) });
+        self.cover_card(t, sub, open.or_else(|| play.clone()), play, false)
+    }
+
+    /// The card every shelf draws: cover, name, a quiet second line, and a play button that rises under the pointer.
+    pub(crate) fn cover_card<'a>(&'a self, t: &'a Track, sub: String, open: Option<Message>, play: Option<Message>, focused: bool) -> El<'a> {
+        let round = t.kind == Kind::Artist;
+        let r = if round { th::COVER_SHELF / 2.0 } else { th::R_SHELF_COVER };
+        let playing = self.is_playing(t);
         let caption = column![
-            Space::new().height(th::CAPTION_GAP),
-            w::one(&t.title, th::TITLE, title_c),
+            w::one(&t.title, th::TITLE, if playing { th::ACCENT } else { th::TEXT }),
             Space::new().height(th::CAPTION_LINE_GAP),
             w::one(sub, th::SECONDARY, th::TEXT_2),
         ];
-        let caption: El<'a> = if round { container(caption.align_x(iced::Center)).center_x(th::COVER_SHELF).into() } else { caption.into() };
-        let body = column![self.cover_of(t, PX_SHELF, th::COVER_SHELF, r), caption].width(th::COVER_SHELF);
-        let on = match open_route(t) {
-            Some(route) => Some(Message::Go(route)),
-            None if t.kind == Kind::Song => Some(Message::PlayList(vec![t.clone()], 0)),
-            None => None,
-        };
-        button(body).padding(0).style(|_, _| button::Style::default()).on_press_maybe(on).into()
+        fx::card(self.cover_of(t, PX_SHELF, th::COVER_SHELF, r), caption.into(), th::COVER_SHELF, open, play, playing && self.audio.is_playing(), focused).into()
     }
 
-    /// A titled shelf of cards that pages sideways (`key` names its page in `strip_page`).
-    pub(crate) fn strip<'a>(&'a self, key: &'static str, title: &'a str, items: &'a [Track], sub: Option<&'a str>) -> El<'a> {
-        let step = self.cards_per_page();
-        let first = self.strip_page.get(key).copied().unwrap_or(0).min(items.len().saturating_sub(1));
-        let tools: El<'a> = if items.len() > step {
-            row![
-                w::pager(icon::CARET_LEFT, (first > 0).then_some(Message::StripPage(key, -1))),
-                w::pager(icon::CARET_RIGHT, (first + step < items.len()).then_some(Message::StripPage(key, 1))),
-            ]
-            .spacing(th::S6)
-            .into()
-        } else {
-            Space::new().into()
-        };
-        let cards = items.iter().skip(first).take(step + 1).map(|t| self.page_card(t, sub));
-        let strip = container(row(cards).spacing(th::SHELF_GAP))
-            .padding(Padding { left: th::S8, ..Padding::ZERO })
-            .width(Length::Fill)
-            .clip(true);
-        container(column![section_head(title, tools), strip]).height(th::SHELF + th::SECTION_GAP).into()
+    /// A titled shelf of cards that scrolls sideways.
+    pub(crate) fn strip<'a>(&'a self, title: &'a str, items: &'a [Track], sub: Option<&'a str>) -> El<'a> {
+        let cards = row(items.iter().map(|t| self.page_card(t, sub)));
+        column![
+            section_head(title, Space::new().into()),
+            container(shelf_row(cards.into(), items.len(), None)).padding(Padding { left: -(th::CARD_PAD - th::S8), ..Padding::ZERO }),
+            Space::new().height(th::SECTION_GAP),
+        ]
+        .into()
     }
 
     /// A virtual list: `head` (exactly `head_h` high) then `n` rows of `row_h`, scrolled
@@ -399,7 +365,7 @@ impl App {
 
     /// The scrollable every list page uses (its offset drives the virtual window and covers).
     pub(crate) fn list_scroll<'a>(&'a self, content: El<'a>) -> El<'a> {
-        scrollable(container(content).padding(Padding { right: th::S16, ..Padding::ZERO }))
+        scrollable(content)
             .id(list_id())
             .on_scroll(Message::ListScrolled)
             .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
@@ -409,7 +375,7 @@ impl App {
 
     /// Space under the last row: room for the capsule when it shows.
     pub(crate) fn list_bottom(&self) -> f32 {
-        if self.column_shown() { th::S24 } else { th::CAPSULE_CLEARANCE }
+        if self.narrow() { th::CAPSULE_CLEARANCE } else { th::S24 }
     }
 
     /// Skeleton pulse for this frame.
@@ -486,6 +452,11 @@ impl App {
     }
 }
 
+/// Cards side by side in a shelf that scrolls.
+pub(crate) fn shelf_row<'a>(cards: El<'a>, n: usize, focus: Option<usize>) -> El<'a> {
+    fx::carousel(cards, th::COVER_SHELF + 2.0 * th::CARD_PAD, n, focus, th::CARD_PAD + th::COVER_SHELF / 2.0).into()
+}
+
 /// An empty page's "Play a mix" button.
 pub(crate) fn mix_button<'a>() -> El<'a> {
     w::pill(Some(icon::PLAY), "Play a mix", &[], Pill::Primary, false, Some(Message::PlayMix))
@@ -514,9 +485,10 @@ mod tests {
 
     #[test]
     fn action_slot_fits_every_button() {
-        // Search, Album and Artist rows have four buttons (heart, download, +, more): 4 x 28 + 3 x 2.
-        assert_eq!(Cols::LIST.slot_w(), 118.0);
-        let three = Cols { acts: &[Act::Heart, Act::AddTo, Act::More], ..Cols::LIST };
+        // Song rows have four buttons (download, +, heart, more): 4 x 28 + 3 x 2.
+        let four = crate::view::detail::SONG_COLS;
+        assert_eq!(four.slot_w(), 118.0);
+        let three = Cols { acts: &[Act::Heart, Act::AddTo, Act::More], ..four };
         assert_eq!(three.slot_w(), th::ACTION_SLOT);
     }
 }

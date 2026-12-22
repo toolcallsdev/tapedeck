@@ -18,15 +18,23 @@ const fn text_a(a: f32) -> Color {
     Color::from_rgba8(245, 246, 246, a)
 }
 
-/// Last stop of the window gradient.
-pub const BASE: Color = hex(0x0C0E0F);
+/// The window behind the panels (Spotify desktop: black, with `#121212` panels on it).
+pub const BASE: Color = hex(0x000000);
 /// Window tint when there is no cover (nothing playing, login, greyscale art).
 pub const FALLBACK_A: Color = hex(0x1B2427);
 pub const FALLBACK_B: Color = hex(0x0F1416);
 
-pub const PANEL: Color = Color::from_rgba8(8, 10, 11, 0.62);
-pub const SOLID: Color = hex(0x17191A);
-pub const SOLID_2: Color = hex(0x1F2223);
+pub const PANEL: Color = hex(0x121212);
+/// Menus, the command pane, raised boxes; and a hovered or raised control on them.
+pub const SOLID: Color = hex(0x242424);
+pub const SOLID_2: Color = hex(0x2A2A2A);
+pub const SOLID_3: Color = hex(0x3A3A3A);
+/// The top bar's search field and Home button.
+pub const FIELD: Color = hex(0x1F1F1F);
+pub const FIELD_HOVER: Color = hex(0x2A2A2A);
+/// A shelf card under the pointer, and pressed.
+pub const CARD_HOVER: Color = white(0.07);
+pub const CARD_HELD: Color = white(0.03);
 pub const FILL_1: Color = white(0.06);
 pub const FILL_2: Color = white(0.10);
 pub const FILL_3: Color = white(0.15);
@@ -34,22 +42,23 @@ pub const LINE: Color = white(0.07);
 pub const LINE_2: Color = white(0.12);
 pub const SCRIM: Color = Color::from_rgba8(4, 6, 7, 0.56);
 
-pub const TEXT: Color = hex(0xF5F6F6);
-pub const TEXT_2: Color = text_a(0.66);
+pub const TEXT: Color = hex(0xFFFFFF);
+pub const TEXT_2: Color = text_a(0.70);
 /// Only inside a panel, pane or capsule (about 4.5:1 there).
-pub const TEXT_3: Color = text_a(0.50);
-pub const INVERSE: Color = BASE;
+pub const TEXT_3: Color = text_a(0.55);
+pub const INVERSE: Color = hex(0x0A0A0A);
 
 pub const ACCENT: Color = hex(0x5FD4A8);
+/// The accent under the pointer.
+pub const ACCENT_BRIGHT: Color = hex(0x74E3BA);
+/// A liked song's heart (React Bits' PulseHeart).
+pub const HEART: Color = hex(0xFF4D6D);
 pub const ACCENT_INK: Color = hex(0x06241A);
 pub const DANGER: Color = hex(0xF0766E);
 pub const WARN: Color = hex(0xE8B45A);
 
 /// Seek and volume rail behind the played part (`.track` in app.css).
 pub const RAIL: Color = white(0.16);
-/// Lyric lines: next to the current one, and the rest.
-pub const LYRIC_NEAR: Color = text_a(0.52);
-pub const LYRIC_FAR: Color = text_a(0.34);
 /// Command pane footer strip.
 pub const FOOTER: Color = white(0.025);
 /// Keycap fill and label.
@@ -76,8 +85,6 @@ pub const ERROR_COVER: f32 = 0.5;
 /// Offline banner fill and border (`.banner`).
 pub const BANNER_BG: Color = Color::from_rgba8(232, 180, 90, 0.12);
 pub const BANNER_LINE: Color = Color::from_rgba8(232, 180, 90, 0.25);
-/// A focused field's outer ring (`0 0 0 3px rgba(255,255,255,.10)`).
-pub const FOCUS_RING: Color = white(0.10);
 /// Opacity of the last feed while the server is unreachable.
 pub const OFFLINE_DIM: f32 = 0.4;
 /// Lowest point of the skeleton pulse (1 → 0.6 → 1).
@@ -98,6 +105,31 @@ pub fn window(a: Color, b: Color) -> Background {
     ))
 }
 
+/// `c` made `k` times brighter (a page header is a lifted version of its cover's colour).
+pub fn lift(c: Color, k: f32) -> Color {
+    Color { r: (c.r * k).min(1.0), g: (c.g * k).min(1.0), b: (c.b * k).min(1.0), a: c.a }
+}
+
+/// Top to bottom, from `a` to `b`.
+pub fn down(a: Color, b: Color) -> Background {
+    Background::Gradient(Gradient::Linear(Linear::new(Radians(180f32.to_radians())).add_stop(0.0, a).add_stop(1.0, b)))
+}
+
+fn tile(a: u32, b: u32) -> Background {
+    Background::Gradient(Gradient::Linear(Linear::new(Radians(135f32.to_radians())).add_stop(0.0, hex(a)).add_stop(1.0, hex(b))))
+}
+/// Liked Songs and Downloads: a colour of their own in the library and on their pages.
+pub fn liked_tile() -> Background {
+    tile(0x5B2BE0, 0xC9A7F5)
+}
+pub fn downloads_tile() -> Background {
+    tile(0x0E6B4E, 0x5FD4A8)
+}
+pub const LIKED_HUE: Color = hex(0x4F3A94);
+pub const DOWNLOADS_HUE: Color = hex(0x1D5C48);
+/// A header whose cover is grey, or not loaded yet.
+pub const GREY_HUE: Color = hex(0x4A4A4A);
+
 /// Cover loading: 3-stop horizontal shimmer.
 pub fn skeleton() -> Background {
     Background::Gradient(Gradient::Linear(
@@ -113,13 +145,19 @@ pub fn skeleton() -> Background {
 pub const SANS: Font = Font::with_name("Geist");
 pub const SANS_MEDIUM: Font = Font { weight: Weight::Medium, ..SANS };
 pub const SANS_SEMIBOLD: Font = Font { weight: Weight::Semibold, ..SANS };
+pub const SANS_BOLD: Font = Font { weight: Weight::Bold, ..SANS };
+pub const SANS_BLACK: Font = Font { weight: Weight::Black, ..SANS };
+/// Wrapped's wide, heavy numbers and titles.
+pub const WIDE: Font = Font { weight: Weight::Black, stretch: iced::font::Stretch::Expanded, ..Font::with_name("Archivo Expanded") };
 pub const MONO: Font = Font::with_name("Geist Mono");
-pub const MONO_MEDIUM: Font = Font { weight: Weight::Medium, ..MONO };
 pub const ICONS: Font = Font::with_name("Phosphor");
 pub const ICONS_FILL: Font = Font::with_name("Phosphor-Fill");
 
 /// Every font file the app draws with (OFL / MIT; licences sit next to them).
-pub const FONTS: [&[u8]; 7] = [
+pub const FONTS: [&[u8]; 10] = [
+    include_bytes!("../assets/fonts/Geist-Bold.ttf"),
+    include_bytes!("../assets/fonts/Geist-Black.ttf"),
+    include_bytes!("../assets/fonts/Archivo-ExpandedBlack.ttf"),
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
     include_bytes!("../assets/fonts/Geist-Medium.ttf"),
     include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
@@ -141,22 +179,29 @@ const fn ty(size: f32, line: f32, font: Font) -> Type {
     Type { size, line, font }
 }
 
-pub const HERO: Type = ty(44.0, 46.0, SANS_SEMIBOLD);
-pub const LYRIC_CURRENT: Type = ty(34.0, 41.0, SANS_SEMIBOLD);
-pub const LYRIC: Type = ty(30.0, 36.0, SANS_SEMIBOLD);
-pub const PAGE_TITLE: Type = ty(30.0, 33.0, SANS_SEMIBOLD);
+pub const HERO: Type = ty(44.0, 48.0, SANS_BLACK);
+/// A page's huge title (playlist, album, artist, profile), largest first: the first that fits one line is used.
+pub const TITLES: [Type; 4] = [ty(88.0, 96.0, SANS_BLACK), ty(68.0, 76.0, SANS_BLACK), ty(52.0, 58.0, SANS_BLACK), ty(38.0, 44.0, SANS_BLACK)];
+pub const LYRIC_CURRENT: Type = ty(34.0, 42.0, SANS_BOLD);
+pub const LYRIC: Type = ty(28.0, 35.0, SANS_BOLD);
+pub const PAGE_TITLE: Type = ty(30.0, 34.0, SANS_BOLD);
 pub const FULL_TITLE: Type = ty(26.0, 31.0, SANS_SEMIBOLD);
 pub const COLUMN_TITLE: Type = ty(20.0, 24.0, SANS_SEMIBOLD);
 /// Command pane detail title (19 / 1.2, from app.css `.cmd .det .h b`).
 pub const DETAIL_TITLE: Type = ty(19.0, 23.0, SANS_SEMIBOLD);
 pub const COMMAND_FIELD: Type = ty(18.0, 25.0, SANS);
-pub const SECTION: Type = ty(17.0, 24.0, SANS_SEMIBOLD);
+pub const SECTION: Type = ty(22.0, 28.0, SANS_BOLD);
+/// Panel titles (Your Library, Queue) and home's shortcut tiles.
+pub const PANEL_TITLE: Type = ty(16.0, 22.0, SANS_BOLD);
+/// The song's name in the Now playing panel.
+pub const TOP_LINE: Type = ty(22.0, 28.0, SANS_BOLD);
+pub const TILE: Type = ty(14.0, 19.0, SANS_SEMIBOLD);
 /// Full-screen artist line (16 px in app.css `.fs .meta .t span`).
 pub const FULL_SUB: Type = ty(16.0, 22.0, SANS);
 /// Wordmark next to the logo.
 pub const BRAND: Type = ty(15.0, 21.0, SANS_SEMIBOLD);
 pub const BODY: Type = ty(14.0, 20.0, SANS);
-pub const TITLE: Type = ty(14.0, 20.0, SANS_MEDIUM);
+pub const TITLE: Type = ty(15.0, 21.0, SANS_MEDIUM);
 pub const BUTTON: Type = ty(13.5, 20.0, SANS_MEDIUM);
 pub const BODY_SM: Type = ty(13.5, 19.0, SANS);
 /// Row title in the Now Playing column's Up next list.
@@ -166,12 +211,10 @@ pub const BUTTON_SM: Type = ty(13.0, 18.0, SANS_MEDIUM);
 pub const LABEL: Type = ty(12.5, 17.0, SANS_MEDIUM);
 pub const SECONDARY_SM: Type = ty(12.5, 17.0, SANS);
 pub const LABEL_SM: Type = ty(12.0, 17.0, SANS_MEDIUM);
-pub const NUM: Type = ty(12.0, 12.0, MONO);
+pub const NUM: Type = ty(12.5, 16.0, SANS);
 pub const KEYCAP_T: Type = ty(11.0, 11.0, SANS_MEDIUM);
-/// Nav count badge (600 11/18).
-pub const BADGE: Type = ty(11.0, 18.0, SANS_SEMIBOLD);
 /// Search page top result name (22 / 600, −0.025em).
-pub const TOP_RESULT: Type = ty(22.0, 27.0, SANS_SEMIBOLD);
+pub const TOP_RESULT: Type = ty(30.0, 36.0, SANS_BOLD);
 /// Login card title (24 px h1) and the wordmark above the card (18 px).
 pub const LOGIN_TITLE: Type = ty(24.0, 27.0, SANS_SEMIBOLD);
 pub const LOGIN_BRAND: Type = ty(18.0, 24.0, SANS_SEMIBOLD);
@@ -201,47 +244,149 @@ pub const S20: f32 = 20.0;
 pub const S24: f32 = 24.0;
 pub const S28: f32 = 28.0;
 
-pub const WINDOW_INSET: f32 = 8.0;
-pub const PANEL_INSET_L: f32 = 28.0;
+pub const PANEL_INSET_L: f32 = 24.0;
 pub const PANEL_INSET_R: f32 = 24.0;
-pub const COLUMN_INSET: f32 = 24.0;
-pub const SHELF_GAP: f32 = 18.0;
-pub const SECTION_GAP: f32 = 28.0;
+/// Space between two covers of a shelf (the cards' own padding makes it; the cards touch).
+pub const SHELF_GAP: f32 = 2.0 * CARD_PAD;
+pub const SECTION_GAP: f32 = 24.0;
+
+// The shell, measured from Spotify's desktop app.
+/// Panel corners and the black gaps between them.
+pub const R_SHELL: f32 = 8.0;
+pub const SHELL_GAP: f32 = 8.0;
+/// Top bar: its controls are centred on the traffic lights of a 52 pt macOS titlebar.
+pub const BAR_ROW: f32 = 52.0;
+pub const BAR_FIELD_H: f32 = 44.0;
+pub const BAR_FIELD_W: f32 = 440.0;
+pub const BAR_FIELD_MIN: f32 = 200.0;
+/// Room for the traffic lights.
+pub const LIGHTS_W: f32 = 84.0;
+/// Your Library: open, and folded to its covers.
+pub const SIDEBAR_W: f32 = 296.0;
+pub const RAIL_W: f32 = 72.0;
+/// The library folds to its covers in a window narrower than this.
+pub const RAIL_BELOW: f32 = 1060.0;
+pub const SIDE_ITEM: f32 = 64.0;
+pub const SIDE_COVER: f32 = 48.0;
+/// Queue / Now playing on the right.
+pub const RIGHT_W: f32 = 320.0;
+/// The player along the bottom.
+pub const PLAYER_H: f32 = 80.0;
+pub const PLAYER_COVER: f32 = 56.0;
+pub const PLAYER_SIDE: f32 = 0.30;
+pub const PLAYER_SEEK_MAX: f32 = 620.0;
+pub const PLAYER_PLAY: f32 = 36.0;
+pub const PLAYER_VOLUME: f32 = 112.0;
+/// The volume slider leaves the bar in a window narrower than this.
+pub const PLAYER_VOLUME_FROM: f32 = 960.0;
+/// Home's shortcut tiles.
+pub const TILE_H: f32 = 56.0;
+pub const HOME_TILES: usize = 8;
+/// A tile glyph's share of its square.
+pub const TILE_GLYPH: f32 = 0.42;
+/// Songs the right panel's queue lists (Edit opens the whole queue).
+pub const RIGHT_ROWS: usize = 40;
+/// An artist page's photo header.
+pub const ARTIST_BAND_H: f32 = 360.0;
+pub const TITLES_FIT: usize = TITLES.len();
+pub const TILE_COLS_WIDE: f32 = 820.0;
+pub const HOME_HELLO: f32 = 64.0;
+/// Shelf cards.
+pub const CARD_PAD: f32 = 12.0;
+pub const R_CARD: f32 = 8.0;
+pub const PLAY_ON_CARD: f32 = 48.0;
+pub const PLAY_GLYPH: f32 = 0.42;
+pub const SHELF_ARROW: f32 = 40.0;
+pub const SHELF_FADE: f32 = 44.0;
+/// One notch of a mouse wheel.
+pub const WHEEL_LINE: f32 = 60.0;
+/// Page headers: the tinted band behind the cover and title, its cover, and the row of round controls under it.
+pub const BAND_H: f32 = 296.0;
+pub const BAND_COVER: f32 = 208.0;
+pub const BAND_PLAY: f32 = 56.0;
+pub const BAND_CONTROLS: f32 = 100.0;
+/// The bar that stays at the top once the header has scrolled away.
+pub const STICKY_H: f32 = 64.0;
+pub const STICKY_PLAY: f32 = 48.0;
+// animate-ui's slider: thumb 16, 19 while held, stretched by 3/16 as it is thrown.
+pub const THUMB: f32 = 16.0;
+pub const THUMB_HELD: f32 = 19.0;
+pub const THUMB_STRETCH: f32 = 3.0 / 16.0;
+pub const SLIDER_H: f32 = 24.0;
+pub const TRACK_H: f32 = 4.0;
+/// A change larger than this share of the bar glides; smaller ones (playback) follow exactly.
+pub const SLIDER_JUMP: f32 = 0.02;
+pub const SEGMENT_H: f32 = 34.0;
+pub const CHIP_TAB_H: f32 = 32.0;
+/// PulseHeart shrinks to 30% before it bursts.
+pub const HEART_DOT: f32 = 0.3;
+/// The sung line sits this far down the lyrics (Apple Music).
+pub const LYRIC_AT: f32 = 0.32;
 
 pub const R_KEYCAP: f32 = 5.0;
 pub const R_COVER_XS: f32 = 5.0;
-pub const R_COVER_SM: f32 = 6.0;
-pub const R_COVER_MD: f32 = 7.0;
-pub const R_CMD_ROW: f32 = 8.0;
+pub const R_COVER_SM: f32 = 4.0;
+pub const R_COVER_MD: f32 = 4.0;
+pub const R_CMD_ROW: f32 = 4.0;
 pub const R_ICON_BUTTON: f32 = 9.0;
-pub const R_ROW: f32 = 10.0;
+pub const R_ROW: f32 = 6.0;
 pub const R_FIELD: f32 = 10.0;
-pub const R_CAPSULE_COVER: f32 = 11.0;
-pub const R_SHELF_COVER: f32 = 12.0;
-pub const R_BOX: f32 = 14.0;
+pub const R_SHELF_COVER: f32 = 6.0;
+pub const R_BOX: f32 = 10.0;
+pub const R_MENU: f32 = 6.0;
 pub const R_PANEL: f32 = 16.0;
-pub const R_FULL_COVER: f32 = 20.0;
 pub const R_CAPSULE: f32 = 20.0;
 pub const R_PILL: f32 = 999.0;
 
-pub const COLUMN_W: f32 = 340.0;
-pub const COLUMN_COVER: f32 = 292.0;
 pub const TOP_BAR: f32 = 56.0;
+pub const R_TILE: f32 = 4.0;
+/// The "Share playlist" card.
+pub const SHEET_W: f32 = 480.0;
+// Admin: four numbers across from this page width, one line of activity, a disk bar and when it warns.
+pub const ADMIN_WIDE: f32 = 860.0;
+pub const ADMIN_LINE: f32 = 40.0;
+pub const METER_W: f32 = 120.0;
+pub const DISK_HIGH: f32 = 0.85;
+pub const DISK_FULL: f32 = 0.95;
+// The full-screen player: the left side's share of the window and its inset, the cover's largest size, the height of
+// everything under the cover, the lyrics' right margin (a share of the left side), and the veil over the blur.
+pub const FULL_SIDE: f32 = 0.46;
+pub const FULL_INSET: f32 = 48.0;
+pub const FULL_MAX: f32 = 560.0;
+pub const FULL_CONTROLS: f32 = 268.0;
+pub const FULL_RIGHT: f32 = 0.10;
+pub const FULL_VEIL: f32 = 0.42;
+/// Lyrics take their large size from this window width.
+pub const FULL_LYRIC_FROM: f32 = 1240.0;
+/// Opacity of lines not being sung, and of lyrics without times.
+pub const LYRIC_REST: f32 = 0.38;
+pub const LYRIC_PLAIN: f32 = 0.85;
+// Wrapped: Spotify Wrapped 2025's papers and inks, and its type in the cards' own units.
+pub const WRAP_DARK: Color = hex(0x282729);
+pub const WRAP_LIGHT: Color = hex(0xF0EFEB);
+pub const WRAP_VIOLET: Color = hex(0x9A8CFF);
+pub const WRAP_GOLD: Color = hex(0xE0B400);
+pub const WRAP_RED: Color = hex(0xFF4B33);
+pub const WRAP_KICKER: Type = ty(15.0, 20.0, SANS_BOLD);
+pub const WRAP_BODY: Type = ty(17.0, 23.0, SANS_MEDIUM);
+pub const WRAP_SMALL: Type = ty(12.5, 17.0, SANS_MEDIUM);
+pub const WRAP_LIST: Type = ty(13.5, 18.0, SANS_BOLD);
+pub const WRAP_ROW: Type = ty(16.0, 21.0, WIDE);
+pub const WRAP_TITLE: Type = ty(20.0, 26.0, WIDE);
+pub const WRAP_COVER: Type = ty(23.0, 27.0, WIDE);
+pub const WRAP_NAME: Type = ty(27.0, 34.0, WIDE);
+pub const STORY_CARD: f32 = 232.0;
+pub const STORY_MARGIN: f32 = 64.0;
+pub const STORY_MAX: f32 = 860.0;
+/// A card stays this long before the story moves on.
+pub const STORY_SECS: f32 = 7.0;
 pub const NAV_PILL: f32 = 32.0;
 pub const ICON_BUTTON: f32 = 32.0;
-pub const SEARCH_W: f32 = 270.0;
 pub const SEARCH_H: f32 = 34.0;
 pub const BUTTON_H: f32 = 32.0;
 pub const BUTTON_SM_H: f32 = 28.0;
-pub const PAGER: f32 = 28.0;
 pub const KEYCAP_SIZE: f32 = 20.0;
-pub const PLAY_COLUMN: f32 = 52.0;
-pub const PLAY_FULL: f32 = 60.0;
-pub const PLAY_CAPSULE: f32 = 38.0;
-pub const PLAY_ON_COVER: f32 = 38.0;
 pub const SEEK_H: f32 = 4.0;
-/// Hit height of the seek and volume sliders (the rail is centred in it).
-pub const SEEK_HIT: f32 = 12.0;
 
 // Component metrics off the spacing scale, as app.css sets them.
 /// A subtitle beside a title sits this much lower, so both share a baseline.
@@ -275,10 +420,8 @@ pub const SEARCH_GAP: f32 = 9.0;
 pub const BRAND_GAP: f32 = 9.0;
 /// Dividers are 1 px lines; the top-bar one is 18 high.
 pub const LINE_W: f32 = 1.0;
-pub const NAV_DIVIDER_H: f32 = 18.0;
 /// Keyboard focus outline: width, and its offset around a shelf cover.
 pub const FOCUS_W: f32 = 2.0;
-pub const FOCUS_GAP: f32 = 5.0;
 /// Shelf card: cover to caption, and between the caption's two lines.
 pub const CAPTION_GAP: f32 = 10.0;
 pub const CAPTION_LINE_GAP: f32 = 1.0;
@@ -288,23 +431,10 @@ pub const SHELF_TITLE_GAP: f32 = 10.0;
 pub const QUICK_PAD_R: f32 = 10.0;
 /// Empty-state title to its line.
 pub const EMPTY_GAP: f32 = 6.0;
-/// Capsule: track info width, gap between its groups, left padding.
-pub const CAPSULE_INFO_W: f32 = 190.0;
 pub const CAPSULE_GAP: f32 = 10.0;
-pub const CAPSULE_PAD_L: f32 = 10.0;
-/// Rows of Up next: in the column and on the full-screen player.
-pub const COLUMN_UPNEXT_ROWS: usize = 12;
-pub const FULL_UPNEXT_ROWS: usize = 10;
 /// Up next rows the empty command pane lists under Now playing.
 pub const PANE_UPNEXT_ROWS: usize = 3;
-/// Full-screen player: left block x and width, right padding, cover to title gap,
-/// lyric list top and bottom padding, lyrics to their source line.
-pub const FULL_LEFT_X: f32 = 72.0;
-pub const FULL_LEFT_W: f32 = 560.0;
-pub const FULL_RIGHT_PAD: f32 = 64.0;
-pub const FULL_COVER_GAP: f32 = 26.0;
 pub const LYRIC_PAD: f32 = 96.0;
-pub const LYRIC_SOURCE_GAP: f32 = 10.0;
 /// Queue page: "Now playing" label, Autoplay header, how far a lifted row shifts right,
 /// the drop line, the drag handle and the number column.
 pub const QUEUE_NOW_LABEL: f32 = 28.0;
@@ -321,13 +451,9 @@ pub const TOGGLE_H: f32 = 22.0;
 pub const TOGGLE_KNOB: f32 = 18.0;
 /// Below this volume the speaker shows its low glyph.
 pub const VOLUME_LOW: f32 = 0.5;
-/// Width of the volume slider in the bottom capsule.
-pub const VOLUME_W: f32 = 64.0;
-/// The capsule shows its volume slider only from this width; narrower, the seek bar keeps the room.
-pub const CAPSULE_VOLUME_MIN_W: f32 = 890.0;
 /// Account menu: width and row height.
-pub const MENU_W: f32 = 220.0;
-pub const MENU_ROW: f32 = 34.0;
+pub const MENU_W: f32 = 232.0;
+pub const MENU_ROW: f32 = 38.0;
 /// Login card width and padding; field vertical padding.
 pub const LOGIN_W: f32 = 400.0;
 pub const LOGIN_PAD: f32 = 26.0;
@@ -344,8 +470,6 @@ pub const MONO_FIELD: Type = ty(13.5, 20.0, MONO);
 pub const LOGIN_PAD_BOTTOM: f32 = 24.0;
 
 // Phase-2 pages (`app.css` `.row`, `.hero`, `.set`, `.box`, `.chip`, `.empty`, `.banner`).
-/// Album track row (`.row.s44`), Activity row, settings row.
-pub const ROW_ALBUM: f32 = 44.0;
 pub const ACTIVITY_ROW: f32 = 60.0;
 pub const SETTINGS_ROW: f32 = 56.0;
 /// Settings row padding (`.set`: 9 px 16 px) and its icon column.
@@ -358,30 +482,16 @@ pub const EVENT_COL: f32 = 120.0;
 pub const ACTIVITY_TIME_COL: f32 = 150.0;
 pub const UNDO_COL: f32 = 84.0;
 pub const PROGRESS_W: f32 = 180.0;
-/// Album / playlist hero: 6 above, the 208 cover, 22 below (`.hero`); artist: the 176 photo.
-pub const HERO_BLOCK: f32 = 236.0;
-pub const ARTIST_HERO_BLOCK: f32 = 204.0;
-pub const HERO_TOP: f32 = 6.0;
-pub const HERO_BOTTOM: f32 = 22.0;
-pub const HERO_GAP: f32 = 26.0;
-/// Hero title margins (`.hero h1`: 6 above, 8 below) and the buttons' top margin.
-pub const HERO_TITLE_GAP: f32 = 8.0;
 /// List header (30) and the 4 px under its divider.
 pub const LIST_HEAD: f32 = 34.0;
-/// Search page: top-result box (300 wide, 192 high), its photo, and the space under the block.
-pub const TOP_RESULT_W: f32 = 300.0;
-pub const TOP_RESULT_H: f32 = 192.0;
-pub const TOP_RESULT_PHOTO: f32 = 84.0;
-pub const SEARCH_BLOCK_GAP: f32 = 26.0;
+pub const TOP_RESULT_H: f32 = 4.0 * ROW;
+pub const TOP_RESULT_PHOTO: f32 = 92.0;
 /// Library filter field, settings fields and chips.
 pub const FILTER_W: f32 = 220.0;
 pub const FIELD_H: f32 = 40.0;
 pub const CHIP_H: f32 = 22.0;
 pub const CHIP_GAP: f32 = 5.0;
 pub const ICON_CHIP: f32 = 13.0;
-/// Nav count badge: height and side padding (`.tab .cnt`).
-pub const BADGE_H: f32 = 18.0;
-pub const BADGE_PAD: f32 = 5.0;
 /// Activity: how often the list reloads while a job is queued or running.
 pub const JOBS_POLL_MS: u64 = 2000;
 /// How often the Import page asks for progress while an import runs.
@@ -427,26 +537,6 @@ pub const SKEL_CARD_2: f32 = 90.0;
 pub const SKEL_ROWS: usize = 6;
 
 // Playlists: the sidebar section in the Now Playing column, and the lines under a playlist's hero.
-/// Sidebar playlist row, and the section's label line (its small New and Import buttons, and 2 under it).
-pub const SIDE_ROW: f32 = 34.0;
-pub const SIDE_HEAD: f32 = BUTTON_SM_H + S2;
-/// Height of the column above "Up next": brand, cover, title lines, seek, times, transport, volume, as laid out.
-pub const COLUMN_TOP: f32 = S14
-    + ICON_BUTTON
-    + S12
-    + COLUMN_COVER
-    + S18
-    + COLUMN_TITLE.line
-    + LINE_GAP
-    + BODY.line
-    + S12
-    + SEEK_HIT
-    + S4
-    + NUM.line
-    + S2
-    + PLAY_COLUMN
-    + S6
-    + ICON_BUTTON;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;
@@ -467,17 +557,10 @@ pub const ICON_XS: f32 = 14.0;
 pub const ICON_PAGER: f32 = 13.0;
 /// Speaker on the playing Queue row.
 pub const ICON_NOW: f32 = 12.0;
-/// Skip back / forward in the column and the full-screen player.
-pub const ICON_TRANSPORT: f32 = 23.0;
-pub const ICON_PLAY_COLUMN: f32 = 21.0;
-pub const ICON_PLAY_FULL: f32 = 24.0;
-/// Capsule play and the play button on a cover.
-pub const ICON_PLAY_SMALL: f32 = 17.0;
 pub const ICON_LOGO: f32 = 21.0;
 /// Top-bar search pill and the pane's field.
 pub const ICON_SEARCH: f32 = 15.0;
 pub const ICON_PANE_SEARCH: f32 = 19.0;
-pub const ICON_ACCOUNT: f32 = 17.0;
 /// Pane detail when the item has no cover.
 pub const ICON_DETAIL: f32 = 36.0;
 /// Missing-cover note glyph, as a share of the cover's side.
@@ -485,14 +568,6 @@ pub const COVER_NOTE: f32 = 0.25;
 
 /// Below this window width the column hides and the capsule shows.
 pub const COLLAPSE_BELOW: f32 = 1100.0;
-pub const CAPSULE_W: f32 = 900.0;
-/// The capsule never gets narrower than this: the fixed parts (see `capsule_fixed_w`, with the speaker button)
-/// plus a seek bar you can still grab. The top bar switches to the phone layout when the panel is under about 790 pt,
-/// so the capsule is hardly ever this narrow.
-pub const CAPSULE_MIN_W: f32 = 790.0;
-/// Room the capsule's seek row needs at least: two time labels (about 29 pt each for "3:45"), the gaps around
-/// them and a bar of about 32 pt you can still grab.
-pub const CAPSULE_SEEK_MIN: f32 = 110.0;
 pub const CAPSULE_H: f32 = 64.0;
 pub const CAPSULE_BOTTOM: f32 = 14.0;
 /// Extra bottom padding for lists while the capsule shows.
@@ -508,36 +583,28 @@ pub const PANE_ROW: f32 = 40.0;
 pub const PANE_ACTION_ROW: f32 = 34.0;
 pub const PANE_LABEL: f32 = 30.0;
 
-pub const ROW: f32 = 48.0;
+pub const ROW: f32 = 56.0;
 pub const QUEUE_ROW: f32 = 52.0;
 pub const QUICK_ROW: f32 = 52.0;
 pub const LIST_HEADER: f32 = 30.0;
 pub const DAY_LABEL: f32 = 36.0;
 /// One shelf of cards: header, covers and caption.
-pub const SHELF: f32 = 250.0;
+pub const SHELF: f32 = SHELF_HEAD + 2.0 * CARD_PAD + COVER_SHELF + S8 + TITLE.line + CAPTION_LINE_GAP + SECONDARY.line;
 /// Shelf header: the title line (27 with the baseline-aligned subtitle, as rendered) plus 12 below.
-pub const SHELF_HEAD: f32 = 39.0;
-/// Fixed height of a page header (title row plus 20 below).
-pub const PAGE_HEAD: f32 = 53.0;
+pub const SHELF_HEAD: f32 = 36.0;
 pub const ACTION_SLOT: f32 = 88.0;
 pub const TOAST_H: f32 = 48.0;
 
 pub const COVER_PANE: f32 = 26.0;
-pub const COVER_ROW: f32 = 36.0;
+pub const COVER_ROW: f32 = 40.0;
 pub const COVER_QUICK: f32 = 40.0;
-pub const COVER_CAPSULE: f32 = 44.0;
 pub const COVER_DETAIL: f32 = 92.0;
 pub const COVER_SHELF: f32 = 160.0;
-pub const COVER_FULL: f32 = 416.0;
-/// Width of each side group of the full-screen transport: three 32-pt buttons and the gaps between them.
-pub const TRANSPORT_SIDE_W: f32 = 3.0 * ICON_BUTTON + 2.0 * S2;
-pub const COVER_HERO: f32 = 208.0;
-pub const COVER_ARTIST: f32 = 176.0;
 /// Hero art radius (`.hero>img`).
 pub const R_HERO: f32 = 14.0;
 
 /// Narrow (390) layout.
-pub const NARROW_BELOW: f32 = 600.0;
+pub const NARROW_BELOW: f32 = 760.0;
 pub const COVER_SHELF_390: f32 = 148.0;
 pub const COVER_ROW_390: f32 = 44.0;
 pub const COVER_NP_390: f32 = 342.0;
@@ -647,7 +714,6 @@ pub const PICK_ROWS: usize = 3;
 pub const PICK_DIM: f32 = 0.78;
 /// Accent at 18% (the halo round a picked artist) and 13% (accent chips).
 pub const ACCENT_HALO: Color = Color::from_rgba8(0x5F, 0xD4, 0xA8, 0.18);
-pub const ACCENT_CHIP: Color = Color::from_rgba8(0x5F, 0xD4, 0xA8, 0.13);
 /// Ring round the check badge (the right pane's colour under it).
 pub const CHECK_RING: Color = hex(0x121718);
 /// Playlists: the preview card, its cover, rows.
@@ -669,39 +735,18 @@ pub const R_TIP: f32 = 12.0;
 pub const OPEN_W: f32 = 220.0;
 /// Profile: avatar, stat number type, top artist photo, playlist cover, column gap.
 pub const AVATAR_LG: f32 = 96.0;
+pub const AVATAR_HUGE_T: Type = ty(92.0, 92.0, SANS_BLACK);
+pub const PROFILE_CONTROLS: f32 = 64.0;
 pub const AVATAR_LG_T: Type = ty(40.0, 40.0, SANS_SEMIBOLD);
 /// Account button with the person's initial.
 pub const AVATAR_T: Type = ty(13.0, 13.0, SANS_SEMIBOLD);
-pub const PROFILE_PLAYLIST: f32 = 117.0;
-pub const PROFILE_COL_GAP: f32 = 40.0;
-pub const PROFILE_HEAD_GAP: f32 = 22.0;
-/// Profile's "This week" card, after Spotify Wrapped: one huge number on a mint card, your #1 artist beside it.
-pub const WRAP_PAD: f32 = 32.0;
-/// The card keeps one height across periods, so picking a month doesn't make the page jump.
-pub const WRAP_H: f32 = 352.0;
 /// The hold-to-delete pill: fixed width, so its fill line has a length to grow to.
 pub const HOLD_PILL_W: f32 = 132.0;
-pub const WRAP_NUM: Type = ty(160.0, 150.0, SANS_SEMIBOLD);
-pub const WRAP_UNIT: Type = ty(22.0, 28.0, SANS_SEMIBOLD);
-pub const WRAP_LINE: Type = ty(15.0, 21.0, SANS_MEDIUM);
-pub const WRAP_TOP: f32 = 232.0;
 /// Rows in each ranked list (Wrapped shows five).
 pub const RANK_ROWS: usize = 5;
 /// The "Add to playlist" picker's title row.
 pub const MENU_HEAD: f32 = 26.0;
-/// Ranked rows ("Your top artists", "Your top songs"): a big rank number, a 56 px picture.
-pub const RANK_T: Type = ty(56.0, 58.0, SANS_SEMIBOLD);
-pub const RANK_W: f32 = 64.0;
-pub const RANK_IMG: f32 = 56.0;
-pub const RANK_ROW: f32 = 72.0;
 
-/// The "This week" card: mint at the top left, deeper mint at the bottom right (ink stays above 6:1 on both).
-pub fn wrap_card() -> Background {
-    Background::Gradient(Gradient::Linear(
-        Linear::new(Radians(135f32.to_radians())).add_stop(0.0, ACCENT).add_stop(1.0, hex(0x3BB38A)),
-    ))
-}
-pub const NAME_FIELD_W: f32 = 260.0;
 pub const PAIR_CODE_W: f32 = 148.0;
 
 // ---------------------------------------------------------------- borders and shadows
@@ -726,11 +771,12 @@ pub const SHADOW_FULL_COVER: [Shadow; 2] = [shadow(36.0, 80.0, 0.50), shadow(2.0
 pub const SHADOW_CAPSULE: [Shadow; 2] = [shadow(18.0, 44.0, 0.55), shadow(2.0, 6.0, 0.40)];
 pub const SHADOW_PANE: [Shadow; 2] = [shadow(40.0, 90.0, 0.60), shadow(4.0, 14.0, 0.40)];
 pub const SHADOW_DETAIL_COVER: Shadow = shadow(12.0, 28.0, 0.45);
-pub const SHADOW_PLAY: Shadow = shadow(6.0, 16.0, 0.45);
+pub const SHADOW_PLAY: Shadow = shadow(8.0, 16.0, 0.40);
+pub const SHADOW_THUMB: Shadow = shadow(1.0, 4.0, 0.35);
 pub const SHADOW_DRAG: Shadow = shadow(16.0, 36.0, 0.50);
 pub const SHADOW_TOAST: Shadow = shadow(18.0, 44.0, 0.55);
 /// Album / playlist / artist hero art (`.hero>img`).
-pub const SHADOW_HERO: Shadow = shadow(20.0, 44.0, 0.45);
+pub const SHADOW_HERO: Shadow = shadow(6.0, 22.0, 0.40);
 /// Narrow layout: capsule and the 342 cover.
 pub const SHADOW_CAPSULE_390: Shadow = shadow(14.0, 34.0, 0.55);
 pub const SHADOW_NP_COVER_390: Shadow = shadow(28.0, 60.0, 0.50);
@@ -764,6 +810,24 @@ pub mod motion {
     /// Hold the red Delete this long to delete a playlist; Undo stays this long after.
     pub const HOLD_DELETE: Duration = ms(1000);
     pub const UNDO_STAY: Duration = ms(5000);
+
+    // Controls that animate themselves (`crate::fx`), in seconds.
+    pub const PRESS_SCALE: f32 = 0.97;
+    pub const PRESS_IN: f32 = 0.08;
+    pub const PRESS: f32 = 0.16;
+    pub const HOVER_FADE: f32 = 0.12;
+    pub const CARD_HOVER: f32 = 0.2;
+    pub const MORPH: f32 = 0.16;
+    pub const MENU: f32 = 0.14;
+    /// A new page: fades in and rises this many px.
+    pub const PAGE: f32 = 0.24;
+    pub const PAGE_RISE: f32 = 10.0;
+    /// One step of the playing song's bars.
+    pub const BARS: Duration = ms(80);
+    /// PulseHeart, start to end.
+    pub const HEART: f32 = 0.56;
+    /// Lyrics scrolled by hand go back to the song after this.
+    pub const LYRIC_LOOK: Duration = ms(3500);
 
     pub const PANE_SCALE_FROM: f32 = 0.98;
     pub const TOAST_RISE: f32 = 8.0;
@@ -859,6 +923,15 @@ pub mod icon {
     pub const REPEAT: char = '\u{e3f6}';
     pub const REPEAT_ONCE: char = '\u{e3f8}';
     pub const PENCIL: char = '\u{e3b4}';
+    pub const HOUSE: char = '\u{e2c2}';
+    pub const LIBRARY: char = '\u{e758}';
+    pub const EXPAND: char = '\u{e0a6}';
+    pub const CAMERA: char = '\u{e10e}';
+    pub const SHARE: char = '\u{e408}';
+    pub const USERS: char = '\u{e4d6}';
+    pub const CHART: char = '\u{e150}';
+    pub const BROADCAST: char = '\u{e0f2}';
+    pub const CLOCK: char = '\u{e19a}';
 }
 
 #[cfg(test)]
@@ -880,6 +953,11 @@ mod tests {
         let files = [
             ("view/mod.rs", include_str!("view/mod.rs")),
             ("view/detail.rs", include_str!("view/detail.rs")),
+            ("view/shell.rs", include_str!("view/shell.rs")),
+            ("view/admin.rs", include_str!("view/admin.rs")),
+            ("view/social.rs", include_str!("view/social.rs")),
+            ("view/wrapped.rs", include_str!("view/wrapped.rs")),
+            ("fx.rs", include_str!("fx.rs")),
             ("view/activity.rs", include_str!("view/activity.rs")),
             ("view/discover.rs", include_str!("view/discover.rs")),
             ("view/history.rs", include_str!("view/history.rs")),
@@ -936,9 +1014,9 @@ mod tests {
 
     #[test]
     fn colours_match_tokens() {
-        assert_eq!(BASE.into_rgba8(), [12, 14, 15, 255]);
+        assert_eq!(PANEL.into_rgba8(), [0x12, 0x12, 0x12, 255]);
         assert_eq!(ACCENT.into_rgba8(), [0x5F, 0xD4, 0xA8, 255]);
-        assert!((TEXT_2.a - 0.66).abs() < 1e-6 && (PANEL.a - 0.62).abs() < 1e-6);
+        assert!((TEXT_2.a - 0.70).abs() < 1e-6);
         assert_eq!(mix(BASE, TEXT, 0.0), BASE);
         assert_eq!(mix(BASE, TEXT, 1.0), TEXT);
     }

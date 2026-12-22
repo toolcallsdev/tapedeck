@@ -82,7 +82,10 @@ impl Client {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
+        // The admin page lists devices by this name ("Tapedeck on Mac").
+        let os = if cfg!(target_os = "macos") { "Mac" } else if cfg!(windows) { "Windows" } else { "Linux" };
         let http = reqwest::Client::builder()
+            .user_agent(format!("Tapedeck/{} ({os})", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(5))
             // A feed rebuild or a stream check paces YouTube Music calls and can pass 20 s; 120 s still ends a hung request.
             .timeout(std::time::Duration::from_secs(120))
@@ -114,7 +117,9 @@ impl Client {
 
     /// For players that can't set headers (`<audio>`, the native streamer): `?t=<token>`.
     pub fn stream_url(&self, video_id: &str) -> String {
-        let mut u = self.url(&format!("api/stream/{video_id}"), &[]);
+        // Only what a video id is made of: one from someone else's jam or list can't reach another path with the token.
+        let id: String = video_id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+        let mut u = self.url(&format!("api/stream/{id}"), &[]);
         if let Some(t) = &self.token {
             u.query_pairs_mut().append_pair("t", t);
         }
@@ -122,7 +127,19 @@ impl Client {
     }
 
     /// Cover art proxied through the server (Google never sees the client), sized `px`.
+    /// A person's picture (`/api/avatars/…`) comes from the server itself; anything else, whatever it looks like,
+    /// goes through the proxy, so the token only ever travels to this server.
     pub fn cover_url(&self, cover: &str, px: u32) -> String {
+        if let Some(rest) = cover.strip_prefix("/api/avatars/") {
+            let (who, version) = rest.split_once("?v=").unwrap_or((rest, ""));
+            if !who.is_empty() && who.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                let mut q = vec![("v", version)];
+                if let Some(t) = &self.token {
+                    q.push(("t", t));
+                }
+                return self.url(&format!("api/avatars/{who}"), &q).into();
+            }
+        }
         let px = px.to_string();
         let mut q = vec![("u", cover), ("s", px.as_str())];
         if let Some(t) = &self.token {
@@ -166,6 +183,31 @@ impl Client {
         }
     }
 
+    /// Like the calls above, but a refusal comes back in the server's own words (`{"error": "…"}`), to show as it is.
+    async fn ask<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, &str)], body: Option<serde_json::Value>) -> Result<T, Error> {
+        let mut req = self.http.request(method, self.url(path, query));
+        if let Some(b) = &body {
+            req = req.json(b);
+        }
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        Self::explained(req.send().await?).await
+    }
+
+    async fn explained<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, Error> {
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) || status == 401 {
+            return Self::decode(resp).await;
+        }
+        let v: Option<serde_json::Value> = resp.json().await.ok();
+        match v.as_ref().and_then(|v| v["error"].as_str()).filter(|s| !s.is_empty()) {
+            Some(said) => Err(Error::Said(status, said.to_owned())),
+            None if status == 404 => Err(Error::NotFound),
+            None => Err(Error::Status(status)),
+        }
+    }
+
     pub async fn login(&self, username: &str, password: &str) -> Result<Login, Error> {
         self.send_json(
             reqwest::Method::POST,
@@ -175,9 +217,14 @@ impl Client {
         .await
     }
 
-    pub async fn feed(&self, refresh: bool) -> Result<Feed, Error> {
-        let q: &[(&str, &str)] = if refresh { &[("refresh", "1")] } else { &[] };
-        self.get("api/feed", q).await
+    /// `tz`: minutes behind UTC, so "Late night" is said at night where the listener is.
+    pub async fn feed(&self, refresh: bool, tz: i64) -> Result<Feed, Error> {
+        let tz = tz.to_string();
+        let mut q = vec![("tz", tz.as_str())];
+        if refresh {
+            q.push(("refresh", "1"));
+        }
+        self.get("api/feed", &q).await
     }
 
     pub async fn search(&self, q: &str, limit: u32) -> Result<SearchAll, Error> {
@@ -478,6 +525,204 @@ impl Client {
         self.send_json(reqwest::Method::PUT, "api/profile", json!({ "display_name": name })).await
     }
 
+    /// Set your profile picture from an image file's bytes (JPEG, PNG or WebP); the server crops and re-encodes it.
+    /// Returns its path (see [`Client::cover_url`]).
+    pub async fn set_avatar(&self, bytes: Vec<u8>) -> Result<Option<String>, Error> {
+        let mut req = self.http.put(self.url("api/profile/avatar", &[])).body(bytes);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let v: serde_json::Value = Self::explained(req.send().await?).await?;
+        Ok(v["avatar"].as_str().map(str::to_owned))
+    }
+
+    pub async fn remove_avatar(&self) -> Result<serde_json::Value, Error> {
+        self.delete("api/profile/avatar").await
+    }
+
+    // ---- Admin dashboard (owner and admins only; anyone else gets 403) ----------------------
+
+    pub async fn admin_overview(&self) -> Result<AdminOverview, Error> {
+        self.ask(reqwest::Method::GET, "api/admin/overview", &[], None).await
+    }
+
+    pub async fn admin_users(&self) -> Result<Vec<AdminUser>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Users {
+            users: Vec<AdminUser>,
+        }
+        Ok(self.ask::<Users>(reqwest::Method::GET, "api/admin/users", &[], None).await?.users)
+    }
+
+    pub async fn admin_create_user(&self, username: &str, password: &str, display_name: &str, role: &str) -> Result<AdminUser, Error> {
+        let mut body = json!({ "username": username, "password": password, "role": role });
+        if !display_name.is_empty() {
+            body["display_name"] = json!(display_name);
+        }
+        self.ask(reqwest::Method::POST, "api/admin/users", &[], Some(body)).await
+    }
+
+    /// Change any of `username`, `display_name`, `role` and `disabled`.
+    pub async fn admin_change_user(&self, account: &str, change: serde_json::Value) -> Result<AdminUser, Error> {
+        self.ask(reqwest::Method::PATCH, &format!("api/admin/users/{account}"), &[], Some(change)).await
+    }
+
+    pub async fn admin_set_password(&self, account: &str, password: &str) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::POST, &format!("api/admin/users/{account}/password"), &[], Some(json!({ "password": password }))).await
+    }
+
+    pub async fn admin_remove_avatar(&self, account: &str) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::DELETE, &format!("api/admin/users/{account}/avatar"), &[], None).await
+    }
+
+    pub async fn admin_delete_user(&self, account: &str) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::DELETE, &format!("api/admin/users/{account}"), &[], None).await
+    }
+
+    pub async fn admin_sessions(&self, account: &str) -> Result<Vec<AdminSession>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Sessions {
+            sessions: Vec<AdminSession>,
+        }
+        Ok(self.ask::<Sessions>(reqwest::Method::GET, &format!("api/admin/users/{account}/sessions"), &[], None).await?.sessions)
+    }
+
+    /// Sign out one device (`Some`), or all of them.
+    pub async fn admin_sign_out(&self, account: &str, session: Option<&str>) -> Result<serde_json::Value, Error> {
+        let one = session.map(|s| format!("/{s}")).unwrap_or_default();
+        self.ask(reqwest::Method::DELETE, &format!("api/admin/users/{account}/sessions{one}"), &[], None).await
+    }
+
+    pub async fn admin_activity(&self, kind: &str, before: Option<&str>) -> Result<AdminActivity, Error> {
+        let mut q = vec![("kind", kind)];
+        if let Some(b) = before {
+            q.push(("before", b));
+        }
+        self.ask(reqwest::Method::GET, "api/admin/activity", &q, None).await
+    }
+
+    pub async fn admin_jobs(&self) -> Result<Vec<AdminJob>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Jobs {
+            jobs: Vec<AdminJob>,
+        }
+        Ok(self.ask::<Jobs>(reqwest::Method::GET, "api/admin/jobs", &[], None).await?.jobs)
+    }
+
+    /// Ask Navidrome to look for new files, and measure the music folder again.
+    pub async fn admin_scan(&self) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::POST, "api/admin/library/scan", &[], Some(json!({}))).await
+    }
+
+    // ---- Friends, shared playlists and jams (people only; agents get 403) -------------------
+
+    async fn social<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<T, Error> {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).expect("static method");
+        self.ask(m, &format!("api/{path}"), &[], body).await
+    }
+
+    pub async fn friends(&self) -> Result<Friends, Error> {
+        self.social("GET", "social/friends", None).await
+    }
+
+    pub async fn share_listening(&self, on: bool) -> Result<serde_json::Value, Error> {
+        self.social("PUT", "social/settings", Some(json!({ "share_listening": on }))).await
+    }
+
+    /// What this device plays, for people on this server (`None`: nothing). The server counts the position on.
+    pub async fn social_now(&self, now: Option<serde_json::Value>) -> Result<serde_json::Value, Error> {
+        self.social("POST", "social/now", Some(json!({ "now": now }))).await
+    }
+
+    pub async fn people(&self) -> Result<Vec<Person>, Error> {
+        self.social("GET", "social/people", None).await
+    }
+
+    pub async fn share(&self, pid: &str) -> Result<Share, Error> {
+        self.social("GET", &format!("social/playlists/{pid}/share"), None).await
+    }
+
+    /// Make a link: `{"role": "viewer"}`, `{"role": "editor"}` or `{"to": "backrooms", "friends": null}`.
+    pub async fn share_with(&self, pid: &str, how: serde_json::Value) -> Result<Share, Error> {
+        self.social("POST", &format!("social/playlists/{pid}/share"), Some(how)).await
+    }
+
+    /// Share with one person here as "viewer" or "editor", or (`None`) stop.
+    pub async fn share_person(&self, pid: &str, who: &str, role: Option<&str>) -> Result<Share, Error> {
+        let path = format!("social/playlists/{pid}/people/{who}");
+        match role {
+            Some(r) => self.social("PUT", &path, Some(json!({ "role": r }))).await,
+            None => self.social("DELETE", &path, None).await,
+        }
+    }
+
+    pub async fn stop_sharing(&self, pid: &str) -> Result<Share, Error> {
+        self.social("DELETE", &format!("social/playlists/{pid}/share"), None).await
+    }
+
+    pub async fn shared_with_me(&self) -> Result<Vec<WithMe>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Rows {
+            with_me: Vec<WithMe>,
+        }
+        Ok(self.social::<Rows>("GET", "social/playlists", None).await?.with_me)
+    }
+
+    pub async fn shared_list(&self, code: &str) -> Result<SharedList, Error> {
+        self.social("GET", &format!("social/shared/{code}"), None).await
+    }
+
+    /// Your own copy of a shared playlist; later changes don't reach it.
+    pub async fn copy_shared(&self, code: &str) -> Result<NewPlaylist, Error> {
+        self.social("POST", &format!("social/shared/{code}/copy"), None).await
+    }
+
+    /// Keep a shared playlist in your library; answers its id.
+    pub async fn join_shared(&self, code: &str) -> Result<String, Error> {
+        let v: serde_json::Value = self.social("POST", &format!("social/shared/{code}/join"), None).await?;
+        Ok(v["playlist_id"].as_str().unwrap_or_default().to_owned())
+    }
+
+    pub async fn leave_shared(&self, pid: &str) -> Result<serde_json::Value, Error> {
+        self.social("DELETE", &format!("social/playlists/{pid}/membership"), None).await
+    }
+
+    pub async fn jams(&self) -> Result<Jams, Error> {
+        self.social("GET", "jams", None).await
+    }
+
+    pub async fn start_jam(&self, queue: &[Track], index: usize, position_ms: f64, paused: bool) -> Result<JamState, Error> {
+        self.social("POST", "jams", Some(json!({ "queue": queue, "index": index, "position_ms": position_ms as i64, "paused": paused }))).await
+    }
+
+    pub async fn join_jam(&self, code: &str) -> Result<JamState, Error> {
+        self.social("POST", "jams/join", Some(json!({ "code": code }))).await
+    }
+
+    /// Waits up to 25 s for the jam to change from `rev`; also says "still here".
+    pub async fn jam(&self, id: &str, rev: i64) -> Result<JamState, Error> {
+        let mut req = self.http.get(self.url(&format!("api/jams/{id}"), &[("rev", &rev.to_string()), ("wait", "25")]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        // A connection that died while the computer slept is noticed soon after the server should have answered.
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(std::time::Duration::from_secs(35));
+        Self::explained(req.send().await?).await
+    }
+
+    pub async fn jam_act(&self, id: &str, action: serde_json::Value) -> Result<JamState, Error> {
+        self.social("POST", &format!("jams/{id}/act"), Some(action)).await
+    }
+
+    pub async fn jam_invite(&self, id: &str, who: serde_json::Value) -> Result<JamState, Error> {
+        self.social("POST", &format!("jams/{id}/invite"), Some(who)).await
+    }
+
+    pub async fn leave_jam(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.social("POST", &format!("jams/{id}/leave"), None).await
+    }
+
     // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
 
     pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
@@ -625,6 +870,17 @@ mod tests {
         assert_eq!(with_scheme(" nas:4540 "), "http://nas:4540");
         for bad in ["file:///etc/passwd", "ftp://nas/", "http://"] {
             assert!(matches!(Client::new(bad, None), Err(Error::Url(_))), "{bad}");
+        }
+    }
+
+    /// A cover is a string another person can send (a shared playlist): none of these may take the token elsewhere.
+    #[test]
+    fn covers_never_take_the_token_to_another_host() {
+        let c = Client::new("http://nas:4540", Some("secret".into())).unwrap();
+        assert_eq!(c.cover_url("/api/avatars/sara?v=abc", 96), "http://nas:4540/api/avatars/sara?v=abc&t=secret");
+        for bad in ["/https://evil.example/x.jpg", "///evil.example/x", "//evil.example", "/api/avatars//evil.example/x", "/api/avatars/../../x", "/api/avatars/http://evil.example", "https://evil.example/x"] {
+            let u = Url::parse(&c.cover_url(bad, 96)).unwrap();
+            assert_eq!((u.host_str(), u.path()), (Some("nas"), "/api/cover"), "{bad}");
         }
     }
 }

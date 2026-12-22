@@ -111,6 +111,49 @@ pub fn from_rgba(img: &image::RgbaImage) -> Option<(Color, Color)> {
     extract(&px)
 }
 
+/// The cover blurred into soft colour for the full-screen player: `(side, RGBA)`, made once per song from a 20 x 20
+/// copy of the cover so it costs about a millisecond.
+pub fn backdrop(rgba: &[u8], w: u32, h: u32) -> Option<(u32, Vec<u8>)> {
+    use image::imageops::{FilterType, resize};
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
+    let small = resize(&img, 20, 20, FilterType::Triangle);
+    let soft = image::imageops::blur(&small, 1.6);
+    let mut big = resize(&soft, 160, 160, FilterType::CatmullRom);
+    for p in big.pixels_mut() {
+        // A little richer than the average: blurring greys colours out.
+        let mean = (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 3.0;
+        for c in 0..3 {
+            p[c] = ((f32::from(p[c]) - mean) * 1.45 + mean).clamp(0.0, 255.0) as u8;
+        }
+        p[3] = 255;
+    }
+    Some((160, big.into_raw()))
+}
+
+/// One lively colour for a page header, from RGBA pixels: the cover's main hue, kept bright enough to read as that
+/// colour and dark enough for white text on it. `None` for a grey cover.
+pub fn hue(rgba: &[u8], w: u32, h: u32) -> Option<Color> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let px: Vec<[u8; 3]> = (0..256)
+        .map(|i| {
+            let (x, y) = ((i % 16) * w / 16 + w / 32, (i / 16) * h / 16 + h / 32);
+            let at = (y.min(h - 1) * w + x.min(w - 1)) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2]]
+        })
+        .collect();
+    let (a, _) = extract(&px)?;
+    let c = to_hsl([(a.r * 255.0) as u8, (a.g * 255.0) as u8, (a.b * 255.0) as u8]);
+    let mut out = Hsl { h: c.h, s: (c.s * 1.25).min(0.62), l: 0.36 };
+    // Greens and yellows look brighter at the same lightness: hold them all to one luminance.
+    while luminance(to_rgb(out)) > 0.13 && out.l > 0.1 {
+        out.l -= 0.01;
+    }
+    Some(to_rgb(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +217,19 @@ mod tests {
             let back = [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8];
             assert_eq!(back, p);
         }
+    }
+
+    #[test]
+    fn a_header_colour_keeps_white_text_readable() {
+        for rgb in [[250u8, 220, 40], [40, 200, 90], [200, 30, 40], [30, 60, 200], [240, 120, 200]] {
+            let img: Vec<u8> = (0..64 * 64).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect();
+            let c = hue(&img, 64, 64).expect("a colour");
+            assert!(1.05 / (luminance(c) + 0.05) >= 4.5, "{rgb:?}: {c:?}");
+            let d = (hue_of(c) - to_hsl(rgb).h).abs() % 360.0;
+            assert!(d.min(360.0 - d) < 12.0, "same hue as the cover");
+        }
+        let grey: Vec<u8> = (0..64 * 64).flat_map(|_| [120u8, 120, 120, 255]).collect();
+        assert_eq!(hue(&grey, 64, 64), None);
+        assert_eq!(hue(&[1, 2, 3], 64, 64), None, "too few pixels");
     }
 }

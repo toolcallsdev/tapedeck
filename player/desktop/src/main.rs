@@ -28,7 +28,9 @@
 //!                                   6 done) in its 980x660 window; 1 and 2 are previews that create nothing
 //!   TAPEDECK_ONBOARD_USER=<name>    the username the account preview shows typed in
 //!   TAPEDECK_ONBOARD_LINK=<link>    on the onboarding playlists step, paste this link and import it
-//!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
+//!   TAPEDECK_RIGHT=queue|now|friends  open the right panel
+//!   TAPEDECK_STORY=<n>             open the Wrapped story at card n (0-4), with TAPEDECK_ROUTE=profile
+//!   TAPEDECK_JAM=1                 start a jam from the queue; TAPEDECK_SHARE=<id>:<name> opens a playlist's Share card
 //!   TAPEDECK_PERF=1                 print the time from process start to the first frame, the time from opening the
 //!                                   command pane to its first presented frame, by stage, and how long each track
 //!                                   change holds the UI thread
@@ -66,7 +68,7 @@ use std::time::Duration;
 use tapedeck_audio_native::NativePlayer;
 use tapedeck_core::{AudioBackend, Repeat};
 use tapedeck_ui::onboard::{self, Step as OnboardStep};
-use tapedeck_ui::app::{Menu, NowPlace};
+use tapedeck_ui::app::{Menu, NowPlace, RightPanel};
 use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 
 /// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
@@ -336,6 +338,8 @@ enum Msg {
     FirstFrame,
     /// The Bring your library picker closed: the chosen export, or nothing.
     Picked(Option<std::path::PathBuf>),
+    /// The profile picture picker closed.
+    PickedPicture(Option<std::path::PathBuf>),
 }
 
 /// When `main` started, for the first-frame timing.
@@ -366,6 +370,7 @@ fn route_from_env(v: &str) -> Option<Route> {
         "activity" => Route::Activity,
         "privacy" => Route::Privacy,
         "system" => Route::System,
+        "admin" => Route::Admin,
         "import" => Route::Import,
         "queue" => Route::Queue,
         "now" => Route::NowPlaying,
@@ -387,6 +392,8 @@ fn menu_from_env(v: &str) -> Option<Menu> {
         "now" => Menu::NowAddTo(NowPlace::Column),
         "capsule" => Menu::NowAddTo(NowPlace::Capsule),
         "page" => Menu::NowAddTo(NowPlace::Page),
+        "create" => Menu::Create,
+        "more" => Menu::Page,
         "months" => Menu::ProfileMonths,
         "years" => Menu::ProfileYears,
         "shelf" => {
@@ -429,6 +436,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     perf_mark("session loaded");
     app.speaker_picker = picker;
     let mut tasks = vec![first.map(Msg::App)];
+    app.traffic_lights = cfg!(target_os = "macos");
     app.perf = env("TAPEDECK_PERF").is_some();
     let route = env("TAPEDECK_ROUTE");
     match route.as_deref().map(|r| r.split_once(':').map_or((r, ""), |(k, a)| (k, a))) {
@@ -471,8 +479,23 @@ fn boot() -> (Desktop, Task<Msg>) {
     if let Some(link) = env("TAPEDECK_IMPORT_LINK") {
         tasks.push(app.update(Message::ImportLink(link, None)).map(Msg::App));
     }
-    if env("TAPEDECK_HIDE_COLUMN").is_some() {
-        tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
+    if let Some(which) = env("TAPEDECK_RIGHT") {
+        let which = match which.as_str() {
+            "queue" => RightPanel::Queue,
+            "friends" => RightPanel::Friends,
+            _ => RightPanel::NowPlaying,
+        };
+        tasks.push(Task::done(Msg::App(Message::ShowRight(which))));
+    }
+    // Staged a little after the start, once the page's data is there.
+    if let Some(n) = env("TAPEDECK_STORY").and_then(|s| s.parse::<usize>().ok()) {
+        tasks.push(after(4.0, Msg::App(Message::Story(Some(n)))));
+    }
+    if env("TAPEDECK_JAM").is_some() {
+        tasks.push(after(4.0, Msg::App(Message::Social(Box::new(tapedeck_ui::social::Msg::Start)))));
+    }
+    if let Some((id, name)) = env("TAPEDECK_SHARE").and_then(|v| v.split_once(':').map(|(a, b)| (a.to_owned(), b.to_owned()))) {
+        tasks.push(after(4.0, Msg::App(Message::Social(Box::new(tapedeck_ui::social::Msg::OpenShare(id, name))))));
     }
     if let Some(n) = env("TAPEDECK_TOUR").and_then(|s| s.parse::<usize>().ok()) {
         tasks.push(app.update(Message::TourStart).map(Msg::App));
@@ -598,6 +621,9 @@ fn boot() -> (Desktop, Task<Msg>) {
     let np = nowplaying::NowPlaying::new();
     let awaiting_first_frame = app.perf;
     let onboard_window = starts_onboarding();
+    if !onboard_window {
+        tasks.push(window::latest().and_then(|id| window::run(id, |w| chrome::hidden_titlebar(w, true)).discard()));
+    }
     let (w, h) = window_size();
     let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
     let d = Desktop {
@@ -654,7 +680,7 @@ fn sync_window(d: &mut Desktop) -> Task<Msg> {
     d.onboard_window = want;
     let size = if want { Size::new(theme::ONBOARD_W, theme::ONBOARD_H) } else { d.player_size };
     window::latest().and_then(move |id| {
-        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, want)).discard(), window::resize(id, size)])
+        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, !want)).discard(), window::resize(id, size)])
     })
 }
 
@@ -756,6 +782,16 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         // while it is open does nothing.
         Msg::App(Message::ImportChoose) => {
             if begin_pick(&mut d.picking) { Task::perform(choose_export(), Msg::Picked) } else { Task::none() }
+        }
+        Msg::App(Message::AvatarChoose) => {
+            if begin_pick(&mut d.picking) { Task::perform(choose_picture(), Msg::PickedPicture) } else { Task::none() }
+        }
+        Msg::PickedPicture(p) => {
+            d.picking = false;
+            match p {
+                Some(p) => d.app.update(Message::AvatarPath(p)).map(Msg::App),
+                None => Task::none(),
+            }
         }
         Msg::Picked(p) => {
             d.picking = false;
@@ -879,6 +915,15 @@ async fn choose_export() -> Option<std::path::PathBuf> {
     #[cfg(not(target_os = "macos"))]
     let picked = dialog.pick_file().await;
     picked.map(|h| h.path().to_path_buf())
+}
+
+/// The picker behind "Choose photo" on Profile.
+async fn choose_picture() -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose a profile picture").add_filter("Pictures", &["jpg", "jpeg", "png", "webp"]);
+    if let Some(d) = Some(local::home().join("Pictures")).filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(d);
+    }
+    dialog.pick_file().await.map(|h| h.path().to_path_buf())
 }
 
 /// Save the capture at 1x (the design size) and, on a Retina screen, the full 2x too.
@@ -1039,11 +1084,13 @@ mod quiet {
 #[cfg(target_os = "macos")]
 mod chrome {
     use iced::window::raw_window_handle::RawWindowHandle;
-    use objc2_app_kit::{NSView, NSWindowStyleMask, NSWindowTitleVisibility};
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle};
+    use objc2_foundation::MainThreadMarker;
 
-    /// The onboarding's window: content under a transparent titlebar, no title (the traffic lights sit over the
-    /// page, as in the mockups); `false` gives the player its normal titlebar back.
-    pub fn hidden_titlebar(w: &dyn iced::window::Window, on: bool) {
+    /// Content under a transparent titlebar with no title: the traffic lights sit over the page. `bar` gives the
+    /// window an empty unified toolbar, so AppKit centres them in the player's 52 pt top bar (as Spotify and Music
+    /// have them) and keeps them there through resizes and full screen.
+    pub fn hidden_titlebar(w: &dyn iced::window::Window, bar: bool) {
         let Ok(h) = w.window_handle() else { return };
         let RawWindowHandle::AppKit(h) = h.as_raw() else { return };
         // SAFETY: winit's AppKit handle points at the window's live content view, and iced runs window
@@ -1051,10 +1098,21 @@ mod chrome {
         let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
         let Some(win) = view.window() else { return };
         let mut mask = win.styleMask();
-        mask.set(NSWindowStyleMask::FullSizeContentView, on);
+        mask.insert(NSWindowStyleMask::FullSizeContentView);
         win.setStyleMask(mask);
-        win.setTitlebarAppearsTransparent(on);
-        win.setTitleVisibility(if on { NSWindowTitleVisibility::NSWindowTitleHidden } else { NSWindowTitleVisibility::NSWindowTitleVisible });
+        win.setTitlebarAppearsTransparent(true);
+        win.setTitleVisibility(NSWindowTitleVisibility::NSWindowTitleHidden);
+        let toolbar = bar.then(|| {
+            // SAFETY: a plain init on the main thread; the window retains the toolbar.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            unsafe { NSToolbar::init(mtm.alloc()) }
+        });
+        // SAFETY: main thread, live window, and a toolbar that shows nothing.
+        unsafe {
+            win.setToolbarStyle(NSWindowToolbarStyle::Unified);
+            win.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+            win.setToolbar(toolbar.as_deref());
+        }
     }
 }
 
@@ -1148,14 +1206,16 @@ fn main() -> iced::Result {
         .subscription(subscription)
         .theme(|_: &Desktop| iced::Theme::Dark)
         .default_font(theme::SANS)
+        // Smooth edges on Wrapped's drawn lines and rings.
+        .antialiasing(true)
         .window(window::Settings {
             size: Size::new(size.0, size.1),
-            // The onboarding draws under a hidden titlebar (traffic lights over the page), as the mockups do.
+            // The app draws under a hidden titlebar, with the traffic lights over its top bar.
             #[cfg(target_os = "macos")]
             platform_specific: window::settings::PlatformSpecific {
-                title_hidden: onboarding,
-                titlebar_transparent: onboarding,
-                fullsize_content_view: onboarding,
+                title_hidden: true,
+                titlebar_transparent: true,
+                fullsize_content_view: true,
             },
             ..window::Settings::default()
         });

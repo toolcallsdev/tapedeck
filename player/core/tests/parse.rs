@@ -46,7 +46,9 @@ fn synced_lyric_line_lookup() {
 #[test]
 fn urls_carry_token_and_encode_cover() {
     let c = Client::new("http://h:4540", Some("tok".into())).unwrap();
-    assert_eq!(c.stream_url("abc"), "http://h:4540/api/stream/abc?t=tok");
+    assert_eq!(c.stream_url("ab-c_9"), "http://h:4540/api/stream/ab-c_9?t=tok");
+    // An id from someone else can't leave its place in the address.
+    assert_eq!(c.stream_url("../me"), "http://h:4540/api/stream/me?t=tok");
     let u = c.cover_url("https://lh3.googleusercontent.com/x=w544", 120);
     assert!(u.starts_with("http://h:4540/api/cover?u=https%3A%2F%2Flh3") && u.ends_with("&s=120&t=tok"), "{u}");
 }
@@ -106,6 +108,14 @@ fn owner_library_rows_carry_their_job() {
 fn permission_changes_send_one_key() {
     assert_eq!(permission_body(Permission::Feed, true), serde_json::json!({ "feed": true }));
     assert_eq!(permission_body(Permission::Jobs, false), serde_json::json!({ "jobs": false }));
+}
+
+/// Joining a jam on another server answers before its host has let you in, and being removed takes you out: no `me`.
+#[test]
+fn a_jam_without_you_in_it_parses() {
+    let s: JamState = serde_json::from_str(r#"{"id": "jam-1", "rev": 7, "state": "ended", "reason": "removed", "name": "Sara's Jam", "me": null, "role": "guest",
+        "people": [], "queue": [], "index": -1, "invite": null}"#).unwrap();
+    assert_eq!((s.me, s.state.as_str(), s.reason.as_deref()), (None, "ended", Some("removed")));
 }
 
 #[test]

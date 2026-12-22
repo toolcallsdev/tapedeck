@@ -2,12 +2,15 @@
 //! Platform crates only supply an [`AudioBackend`](tapedeck_core::AudioBackend)
 //! and a [`SessionStore`](app::SessionStore).
 
+pub mod admin;
 pub mod app;
 mod coach;
 pub mod covers;
+pub mod fx;
 pub mod onboard;
 mod palette;
 pub mod sleep;
+pub mod social;
 pub mod theme;
 mod tint;
 mod view;

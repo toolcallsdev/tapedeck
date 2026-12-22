@@ -126,9 +126,23 @@ def test_a_refresh_after_an_hour_away_is_instant_too(deck_env, monkeypatch):
             feed["generated"] -= 3600
         gate, real = threading.Event(), service.build
         monkeypatch.setattr(service, "build", lambda *a, **k: (gate.wait(3), real(*a, **k))[1])
+        assert c.get("/api/feed", headers=H).json()["shelves"]  # opening the app starts a rebuild behind it
+        t0 = time.monotonic()
         got = c.get("/api/feed?refresh=1", headers=H).json()
+        assert time.monotonic() - t0 < 1 and _ids(got) == _ids(spare)
+        again = c.get("/api/feed", headers=H).json()
+        assert again["generated"] == got["generated"], "and it counts as new from here on"
         gate.set()
-        assert got["generated"] == spare["generated"]
+        _idle()
+
+
+def test_a_spare_too_old_to_show_doesnt_hide_a_newer_one(deck_env):
+    with _app() as c:
+        c.get("/api/feed", headers=H)
+        new = _ready_spare()
+        with service._spares_guard:
+            service._spares["owner"] = [{**new, "generated": time.time() - 2 * 86400}, new]
+        assert c.get("/api/feed?refresh=1", headers=H).json()["generated"] == new["generated"]
         _idle()
 
 

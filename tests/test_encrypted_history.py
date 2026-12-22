@@ -1049,7 +1049,7 @@ def test_a_feed_waiting_to_be_built_does_not_open_it_again(client, monkeypatch, 
     assert not any("sara" in k for k in service.default_runtime().feeds._feeds)
 
 
-@pytest.mark.parametrize("why, at", [("old", "feed"), ("old", "_build"), ("played since", "_build")],
+@pytest.mark.parametrize("why, at", [("old", "_renew"), ("old", "_build"), ("played since", "_build")],
                          ids=["old, about to be built", "old, half built", "played since, half built"])
 def test_a_feed_under_way_at_the_last_sign_out_keeps_nothing(client, monkeypatch, why, at):
     person()
@@ -1059,15 +1059,16 @@ def test_a_feed_under_way_at_the_last_sign_out_keeps_nothing(client, monkeypatch
     get(client, "/api/feed", sara)
     feeds = service.default_runtime().feeds
     service.default_runtime().wait_idle()
-    real, reached, go = getattr(service.Deck, at), threading.Event(), threading.Event()
+    where = type(feeds) if at == "_renew" else service.Deck
+    real, reached, go = getattr(where, at), threading.Event(), threading.Event()
 
-    def slow(deck, *args, **kw):
-        if threading.current_thread() is not threading.main_thread() and (at == "_build" or kw.get("_wait")):
+    def slow(it, *args, **kw):
+        if threading.current_thread() is not threading.main_thread():
             reached.set()
             go.wait(10)
-        return real(deck, *args, **kw)
+        return real(it, *args, **kw)
 
-    monkeypatch.setattr(service.Deck, at, slow)
+    monkeypatch.setattr(where, at, slow)
     if why == "old":
         feeds._feeds["owner:sara"]["generated"] = 0
         get(client, "/api/feed", sara)

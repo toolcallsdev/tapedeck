@@ -18,7 +18,7 @@ import requests
 
 from . import http_pool
 from .service import Deck
-from .store import OWNER, Store
+from .store import OWNER, Store, upkeep_thread
 
 logger = logging.getLogger("tapedeck")
 
@@ -271,6 +271,4 @@ def start_keepalive(stop: threading.Event, every: float = 20.0) -> threading.Thr
                 tick()
             except Exception:
                 logger.exception("backrooms keepalive failed")
-    thread = threading.Thread(target=run, name="backrooms-keepalive", daemon=True)
-    thread.start()
-    return thread
+    return upkeep_thread("backrooms-keepalive", run)

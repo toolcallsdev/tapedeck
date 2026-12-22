@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="style.css">
   <script src="handoff.js" defer></script>
+  <script src="people.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -52,8 +53,10 @@
       <a href="#/activity" data-nav="activity"><i class="ph ph-list-checks"></i> Activity <span id="busy" class="count" hidden></span></a>
       <a href="#/privacy" data-nav="privacy"><i class="ph ph-shield-check"></i> Privacy</a>
       <a href="#/system" data-nav="system"><i class="ph ph-gear"></i> System</a>
+      <a href="#/admin" id="nav-admin" data-nav="admin" hidden><i class="ph ph-gauge"></i> Admin</a>
       <div id="side-pl" class="side-pl" hidden></div>
       <button id="install-app" type="button" class="side-install" hidden><i class="ph ph-download-simple" aria-hidden="true"></i> Install app</button>
+      <a href="#/profile" id="side-me" class="side-me" data-nav="profile" title="Your profile" hidden></a>
     </nav>
     <main id="view" class="view" tabindex="-1"></main>
     <footer class="player" id="player">

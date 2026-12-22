@@ -326,9 +326,10 @@ class FeedCache:
             epoch = self._reset_epoch
             gen = self._spare_gen.get(deck.key, 0)
         count = deck._tuning_count()
-        if ready and count - ready[0].get("events", 0) < rebuild_after:
-            return
         promote = count - base.get("events", 0) >= rebuild_after  # the next open shows it re-ranked too
+        # The one built ahead may be newer than the one on screen: it is only reason to wait when neither is behind.
+        if ready and not promote and count - ready[0].get("events", 0) < rebuild_after:
+            return
         timer = threading.Timer(
             quiet,
             self._fire_spare_timer,

@@ -4,6 +4,9 @@ Scopes: "owner" sees everything. "agent" (MCP, the agent token, the CLI run by a
 artist or album the owner marked private in anything *personal*: library, feed, likes, taste, download jobs.
 It never sees file paths or timestamped history, and can't read or change the rules themselves.
 
+The rules also hold on the admin pages: an admin who isn't the owner doesn't see which hidden songs the owner plays or
+downloads (admin.py, with this module's Filter).
+
 Public catalog results (search, album, artist, radio pages) are NOT filtered: they are the same for everyone,
 and an empty search for an artist would itself reveal that the artist is hidden. Instead, catalog items never
 carry personal marks (owned/liked) for private things in agent scope. Every read in service.Deck goes through

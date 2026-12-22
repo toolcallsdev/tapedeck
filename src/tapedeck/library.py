@@ -247,6 +247,21 @@ class Log:
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
 
+    def paths(self) -> list[str]:
+        return [r[0] for r in self.db.execute("SELECT path FROM files")]
+
+    def busy(self, since: float) -> dict:
+        """Downloads running and waiting now, and how many failed after `since`."""
+        after = datetime.fromtimestamp(since, UTC).isoformat()
+        r = self.db.execute("SELECT SUM(status='running'), SUM(status='queued'), SUM(status='failed' AND finished>=?)"
+                            " FROM jobs", (after,)).fetchone()
+        return {"running": r[0] or 0, "queued": r[1] or 0, "failed_day": r[2] or 0}
+
+    def counts_by_actor(self) -> dict[str, int]:
+        """Songs in the library per person (or "agent") whose downloads added them."""
+        return {r[0]: r[1] for r in self.db.execute(
+            "SELECT COALESCE(j.actor, 'owner'), COUNT(*) FROM files f JOIN jobs j ON f.job=j.id GROUP BY 1")}
+
     def count_for(self, actor: str) -> int:
         return self.db.execute(
             "SELECT COUNT(*) FROM files f JOIN jobs j ON f.job=j.id WHERE j.actor=?",

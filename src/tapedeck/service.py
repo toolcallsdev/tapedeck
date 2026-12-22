@@ -16,7 +16,17 @@ from pathlib import Path
 
 import requests
 
-from . import bulk, config, exports, importer, navidrome, outside, spotify, stream
+from . import (
+    avatar,
+    bulk,
+    config,
+    exports,
+    importer,
+    navidrome,
+    outside,
+    spotify,
+    stream,
+)
 from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedCache
 from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build
@@ -24,7 +34,7 @@ from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import OWNER, ImportRunning, Store
+from .store import OWNER, ImportRunning, Store, clean_display_name
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -635,7 +645,7 @@ class Deck:
         account: whose data. Agents always see the owner account's data, filtered."""
         self.scope = scope
         self.account = account if scope == "owner" else OWNER
-        self.admin = scope == "owner" and self.account == OWNER
+        self.admin = scope == "owner" and self.account == OWNER  # the owner account itself, not the admin role (admin.py)
         # Feed cache key: the existing "owner"/"agent" keys stay the same for the owner account.
         self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
         self.runtime = runtime if runtime is not None else _DEFAULT_RUNTIME
@@ -1288,7 +1298,8 @@ class Deck:
         shown_lists = lists[:PROFILE_PLAYLISTS]
         covers = s.playlist_covers_many([p["id"] for p in shown_lists])
         return {"account": self.account, "username": username,
-                "display_name": s.display_name() or username or self.account, "owner": self.admin,
+                "display_name": s.shown_name(), "owner": self.admin,
+                "role": s.role(self.account), "avatar": avatar.url(self.account, s.avatar_version()),
                 "devices": s.session_count(),
                 "stats": {**s.profile_stats(now), "downloads": downloads},
                 "top_artists": top,
@@ -1301,12 +1312,25 @@ class Deck:
     def set_profile(self, data) -> dict:
         """Edit profile: the display name shown on the Profile page (not the sign-in username)."""
         self._owner_only("your profile")
-        name = data.get("display_name") if isinstance(data, dict) else None
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("a display name needs at least one letter")
-        name = " ".join(name.split())[:40]
+        name = clean_display_name(data.get("display_name") if isinstance(data, dict) else None)
         self.store.set_display_name(name)
         return {"display_name": name}
+
+    def avatar_of(self, account: str) -> tuple[bytes, str]:
+        """(JPEG, version) of anyone's picture, for a signed-in person."""
+        self._owner_only("profile pictures")
+        got = Store(account=account).avatar()
+        if not got:
+            raise NotFound("no picture")
+        return got
+
+    def set_avatar(self, raw: bytes | None) -> dict:
+        """Your picture, from the bytes of a JPEG, PNG or WebP; None removes it."""
+        self._owner_only("your profile")
+        jpeg = None if raw is None else avatar.clean(raw)
+        ver = avatar.version(jpeg) if jpeg else None
+        self.store.set_avatar(jpeg, ver or "")
+        return {"avatar": avatar.url(self.account, ver)}
 
     def autoplay(self, video_id: str, exclude=(), n: int = 10) -> list[dict]:
         """What to play after `video_id` when the queue runs out. YouTube Music's own Up Next for that song is the
@@ -1432,7 +1456,8 @@ class Deck:
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
-    def event(self, track: dict, event: str) -> None:
+    def event(self, track: dict, event: str) -> dict:
+        """Record a listening event. Returns the track with what the catalog knew about it filled in."""
         self._owner_only("recording plays")  # agents can't fake plays to steer your feed
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
@@ -1493,6 +1518,7 @@ class Deck:
                     self.runtime.report_play(track["video_id"])
         if event in _TUNING_EVENTS:
             self._spare_soon()
+        return track
 
     def _tuning_count(self) -> int:
         return self.store.count_events(_TUNING_EVENTS)

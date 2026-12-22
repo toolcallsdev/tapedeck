@@ -1488,12 +1488,14 @@ function twoClickButton(label, confirmLabel, cls, iconName, onConfirm) {
   const btn = h("button", { type: "button", class: cls, onclick: async () => {
     if (!armed) {
       armed = true;
+      btn.setAttribute("data-armed", "");
       btn.lastChild.textContent = confirmLabel;
-      timer = setTimeout(() => { armed = false; btn.lastChild.textContent = label; }, 5000);
+      timer = setTimeout(() => { armed = false; btn.removeAttribute("data-armed"); btn.lastChild.textContent = label; }, 5000);
       return;
     }
     clearTimeout(timer);
     armed = false;
+    btn.removeAttribute("data-armed");
     btn.disabled = true;
     try { await onConfirm(); }
     finally { btn.disabled = false; btn.lastChild.textContent = label; }
@@ -2079,7 +2081,7 @@ function pSec(title, sub, end) {
 }
 function pHead(title) {
   return h("header", { class: "p-head" }, h("h1", { text: title }),
-    h("button", { class: "p-avatar", "aria-label": "Account", onclick: pOpenAccount }, icon("user")));
+    h("button", { class: "p-avatar", "aria-label": "Account", onclick: pOpenAccount }, accountFace()));
 }
 function pSkeleton() {
   const sk = (w, ht, r = 6) => h("i", { class: "p-sk", style: `width:${w}px;height:${ht}px;border-radius:${r}px` });
@@ -2609,7 +2611,7 @@ function pNav(parent, ...right) {
   return h("div", { class: "p-nav" }, h("button", { class: "p-rb", "aria-label": "Back", onclick: () => pBack(parent) }, icon("caret-left")), h("span", { class: "p-sp" }), ...right);
 }
 const pTitle = (title, sub) => h("div", { class: "p-ttl" }, h("h1", { class: "p-one", text: title }), sub ? h("p", { text: sub }) : null);
-const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 // Library hub: Downloaded, Liked songs, History, Artists, Activity, then the two newest downloads.
 const running = (jobs) => jobs.filter((j) => j.status === "queued" || j.status === "running");
@@ -2806,9 +2808,10 @@ async function pOpenAccount() {
   const [who, jobs, st] = await Promise.all(["/api/whoami", "/api/jobs?limit=50", "/api/status"].map((u) => api(u).catch(() => null)));
   const run = running(jobs || []), done = (jobs || []).filter((j) => j.status === "done").length;
   const yt = st && st.youtube ? st.youtube.youtube : null;
-  body.replaceChildren(
-    h("div", { class: "p-box" }, h("div", { class: "p-set" }, icon("user-circle"),
-      h("div", { class: "p-t" }, h("b", { text: (who && (who.username || who.account)) || "Signed in" }), h("span", { text: "Signed in to this tapedeck server" })))),
+  body.replaceChildren(...[
+    h("div", { class: "p-box" }, h("a", { class: "p-set", href: "#/profile", onclick: () => pCloseAccount() }, face(who || ME, 36),
+      h("div", { class: "p-t" }, h("b", { text: (who && (who.display_name || who.username || who.account)) || "Signed in" }), h("span", { text: "Your profile and picture" })), h("i", { class: "ph ph-caret-right p-go" }))),
+    isAdmin() ? h("div", { class: "p-box" }, goRow("gauge", "Admin", "Users, server and activity", "#/admin")) : null,
     h("div", { class: "p-box" },
       goRow("list-checks", "Activity", run.length ? `${run.length} downloading now` : `${plural(done, "download")} finished, none running`, "#/activity",
         run.length && run[0].total ? h("span", { class: "p-chip", text: `${run[0].done || 0} of ${run[0].total}` }) : null),
@@ -2816,7 +2819,7 @@ async function pOpenAccount() {
       goRow("shield-check", "Privacy", "What agents see and what they may do", "#/privacy"),
       goRow("gear", "System", st ? `tapedeck ${st.version}` : "Status and agent setup", "#/system",
         yt == null ? null : h("span", { class: `p-chip${yt ? "" : " bad"}`, text: yt ? "YouTube reachable" : "YouTube blocked" }))),
-    h("div", { class: "p-box" }, h("button", { class: "p-set danger", onclick: () => { pCloseAccount(); signOut(); } }, icon("sign-out"), h("div", { class: "p-t" }, h("b", { text: "Sign out" })))));
+    h("div", { class: "p-box" }, h("button", { class: "p-set danger", onclick: () => { pCloseAccount(); signOut(); } }, icon("sign-out"), h("div", { class: "p-t" }, h("b", { text: "Sign out" }))))].filter(Boolean));
 }
 function pCloseAccount(from = 0) {
   if ($("#acct").hidden) return;
@@ -3032,7 +3035,7 @@ window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);
 
 // Phone router: returns false for a page that still uses the desktop view.
-const LIBRARY_TAB = ["library", "activity", "privacy", "system", "import", "anywhere"];
+const LIBRARY_TAB = ["library", "activity", "privacy", "system", "import", "anywhere", "admin", "profile"];
 function pRoute(name, id) {
   const tab = LIBRARY_TAB.includes(name) ? "library" : "discover";
   document.querySelectorAll("[data-tab]").forEach((a) => {
@@ -3194,23 +3197,27 @@ function route() {
   }
   fresh();  // every page change makes earlier in-flight views stale, desktop pages included
   closeMenu();
-  const [, name = "discover", rawId] = location.hash.split("/");
-  let id = rawId;
-  if (rawId) { try { id = decodeURIComponent(rawId); } catch (e) { /* keep raw */ } }
+  const plain = (part) => { try { return part && decodeURIComponent(part); } catch { return part; /* keep raw */ } };
+  const [, name = "discover", rawId, rawSub] = location.hash.split("/");
+  const id = plain(rawId), sub = plain(rawSub);
   if (name === "search") handoff.detach();
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
   markSidePlaylist();
   view.scrollTop = 0;
   clearTimeout(importTimer);
+  clearTimeout(adminTimer);
   if (PHONE() && pRoute(name, id)) return;
   ({
     discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem, recap: () => vRecap(), import: vImport, anywhere: vAnywhere,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id), my: () => vMyPlaylist(id),
+    profile: vProfile, admin: () => vAdmin(id, sub),
   }[name] || vDiscover)();
 }
 window.addEventListener("hashchange", route);
 
 function start() {
+  ME = null;  // whoever was signed in before
+  loadMe();
   health();  // learns whether the server is a Mac, for the banner above
   $("#login").hidden = true;
   $("#app").hidden = false;
@@ -3257,5 +3264,4 @@ if (installBtn) {
 }
 if (TOKEN) {
   start();
-  api("/api/whoami").then((w) => { if (w.scope !== "owner") signOut(); }).catch(() => {});
 } else signOut();

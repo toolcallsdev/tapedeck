@@ -41,7 +41,7 @@ def test_serve_stops_on_sigterm_while_a_stream_is_open():
     p = subprocess.Popen([sys.executable, "-c", CHILD, str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         conn = None
-        for _ in range(200):
+        for _ in range(1200):  # a minute: imports from a cold, slow disk took over 10 s; only stopping is timed
             try:
                 conn = socket.create_connection(("127.0.0.1", port), timeout=5)
                 break

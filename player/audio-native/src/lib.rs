@@ -4,20 +4,24 @@
 //! - One output stream at a time. Tracks change by swapping what feeds the ring
 //!   buffer, never by reopening the device; only a speaker change (picked, or the
 //!   system default moving while "System default" is picked) reopens it.
+//! - A paused player lets the output go after a second (macOS): AirPods move to the phone only from a silent Mac.
+//! - Headphones that go away pause the song (`outputs`); it never goes on by itself on the speakers.
 //! - The audio callback never locks, allocates or waits. It only pops samples.
 //! - Every gain change (pause, play, volume, seek, track change) is a short
 //!   ramp, so nothing clicks.
 
+mod outputs;
 mod source;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use source::HttpSource;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -62,8 +66,21 @@ fn store_f64(a: &AtomicU64, v: f64) {
     a.store(v.to_bits(), Ordering::Relaxed)
 }
 
+const NO_OUTPUT: &str = "no audio output device";
+
 /// How often the output thread looks for a new system default speaker or a lost device.
 const DEVICE_CHECK: Duration = Duration::from_millis(700);
+/// How long a moved system default is left alone before the stream follows it: when headphones go away the default
+/// moves first, and the speakers must not start before that is known.
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// How long after a pause the output stops. Apple (WWDC23 session 10233): "avoid
+/// playing silence after the user pauses audio", at most two seconds; a Mac that plays on, even silence, keeps AirPods
+/// from switching to the iPhone. Only there: ALSA devices often can't stop and go on, and Windows' was not tried.
+#[cfg(target_os = "macos")]
+const REST_AFTER: Option<Duration> = Some(Duration::from_secs(1));
+#[cfg(not(target_os = "macos"))]
+const REST_AFTER: Option<Duration> = None;
 
 /// State shared between the UI thread, the decoder thread and the audio callback.
 struct Shared {
@@ -105,6 +122,8 @@ struct Shared {
     /// carries "no audio output device" from the output thread: that is not a failed song.
     track_failed: AtomicBool,
     error: Mutex<Option<String>>,
+    /// The output thread, once it runs.
+    out: OnceLock<Thread>,
 }
 
 const NOT_FINISHED: u64 = u64::MAX;
@@ -154,7 +173,28 @@ impl Shared {
             end_lock: Mutex::new(()),
             track_failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            out: OnceLock::new(),
         }
+    }
+
+    /// Have the output thread look now: a pick, a play or pause, or a flush while the output rests.
+    fn wake_output(&self) {
+        if let Some(t) = self.out.get() {
+            t.unpark();
+        }
+    }
+
+    /// Do a flush that was asked for: drop what is buffered and wait for a start's worth of new audio. By the
+    /// callback, or by the output thread while no callback runs.
+    fn flush_now(&self, cons: &mut HeapCons<f32>) {
+        cons.clear();
+        self.played.store(0, Ordering::Relaxed);
+        // Set buffering atomically after clearing the old ring so an earlier callback can never
+        // prematurely clear `buffering` against the previous track's buffered audio.
+        let rate = self.out_rate.load(Ordering::Relaxed);
+        self.rebuffer_samples.store(prebuffer_samples(rate, START_PREBUFFER_MS), Ordering::Relaxed);
+        self.buffering.store(true, Ordering::Release);
+        self.flush.store(false, Ordering::Release);
     }
 
     fn position(&self) -> f64 {
@@ -176,6 +216,78 @@ struct Speakers {
     open: Mutex<Option<String>>,
     /// Reopen now (a pick, or the device reported an error).
     reopen: AtomicBool,
+    /// The person just picked one.
+    picked: AtomicBool,
+    /// Counts the streams opened. A left CoreAudio stream lives on (see `OpenStream`) and reports its device's end
+    /// hours later: only the newest stream's error counts.
+    stream: AtomicU64,
+    /// The output that went away while a song played, until the app asks (`take_lost_output`).
+    lost: Mutex<Option<String>>,
+}
+
+impl Speakers {
+    fn new() -> Self {
+        Self {
+            want: Mutex::new(None),
+            open: Mutex::new(None),
+            reopen: AtomicBool::new(false),
+            picked: AtomicBool::new(false),
+            stream: AtomicU64::new(0),
+            lost: Mutex::new(None),
+        }
+    }
+}
+
+/// The open output. cpal's stream on a CoreAudio device keeps itself alive (its "device lost" listener owns a copy),
+/// so dropping it does not stop it: a left speaker would go on taking samples from the ring. Pausing does stop it.
+struct OpenStream(cpal::Stream);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        let _ = self.0.pause();
+    }
+}
+
+/// Stops the output a little after a pause and starts it again on play (`REST_AFTER`).
+#[derive(Default)]
+struct Rest {
+    paused_at: Option<Instant>,
+    resting: bool,
+}
+
+impl Rest {
+    /// False when the output can't start again.
+    fn step(&mut self, stream: &cpal::Stream, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
+        if shared.playing.load(Ordering::Acquire) {
+            self.paused_at = None;
+            if !std::mem::take(&mut self.resting) {
+                return true;
+            }
+            // A song picked while it rested: drop the old one's sound before the stream can play it.
+            if shared.flush.load(Ordering::Acquire) {
+                shared.flush_now(&mut cons.lock().unwrap());
+            }
+            return stream.play().is_ok();
+        }
+        let paused_at = *self.paused_at.get_or_insert_with(Instant::now);
+        if !self.resting && REST_AFTER.is_some_and(|t| paused_at.elapsed() >= t) {
+            self.resting = stream.pause().is_ok();
+        }
+        // A seek or a new song while no callback runs to do it.
+        if self.resting && shared.flush.load(Ordering::Acquire) {
+            shared.flush_now(&mut cons.lock().unwrap());
+        }
+        true
+    }
+}
+
+/// Pause when the output in use is not connected any more. The decoder and the position stay where they are.
+fn pause_if_gone(tracker: &mut outputs::Tracker, look: outputs::Look, shared: &Shared, sp: &Speakers, now: Instant) {
+    if let Some(gone) = tracker.step(look, now)
+        && shared.playing.swap(false, Ordering::AcqRel)
+    {
+        *sp.lost.lock().unwrap() = Some(gone.name);
+    }
 }
 
 pub struct NativePlayer {
@@ -185,17 +297,11 @@ pub struct NativePlayer {
     /// Next track's HTTP stream warmed in the background so `load` starts with zero network wait.
     preloaded: Option<(String, HttpSource)>,
     speakers: Arc<Speakers>,
-    /// The output thread, woken at once when the pick changes.
-    out_thread: Option<std::thread::Thread>,
 }
 
 /// The device to play on: the picked one while it is connected, else the system default.
 fn pick_device(want: Option<&str>, available: &[String], default: Option<&str>) -> Option<String> {
     want.filter(|w| available.iter().any(|a| a == w)).or(default).map(str::to_owned)
-}
-
-fn device_names(host: &cpal::Host) -> Vec<String> {
-    host.output_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
 }
 
 impl NativePlayer {
@@ -207,50 +313,87 @@ impl NativePlayer {
         // startup; when the output thread opens the real speaker, any rate difference triggers a
         // clean resampler swap via `rate_epoch`.
         let shared = Arc::new(Shared::new(48_000));
-        let speakers = Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) });
+        let speakers = Arc::new(Speakers::new());
         let sp = speakers.clone();
         let out_shared = shared.clone();
         // cpal::Stream is !Send on macOS, so it lives on its own thread for the whole session.
-        let handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("tapedeck-audio-out".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let mut stream: Option<cpal::Stream> = None;
-                // Open the initial output right away (respecting any speaker already requested).
-                let open_now = |stream: &mut Option<cpal::Stream>| {
-                    let wants_list = sp.want.lock().unwrap().is_some();
-                    let available = if wants_list { device_names(&host) } else { Vec::new() };
-                    let default = host.default_output_device().and_then(|d| d.name().ok());
-                    speaker_check(
+                let me = std::thread::current();
+                let _ = out_shared.out.set(me.clone());
+                let mut stream: Option<OpenStream> = None;
+                let mut watch = outputs::Watch::start(me.clone());
+                let mut tracker = outputs::Tracker::default();
+                let mut moved_at: Option<Instant> = None;
+                // Whether it was said, at the start, that there is no speaker at all.
+                let mut said = false;
+                let mut rest = Rest::default();
+                loop {
+                    // First, so the song is paused before another speaker opens. Not when the person just picked one:
+                    // what we play on now is then no headphones going away, whatever happens to it.
+                    let picked = sp.picked.swap(false, Ordering::AcqRel);
+                    let anyway = sp.reopen.load(Ordering::Relaxed) || tracker.unsettled(Instant::now());
+                    if !picked && let Some(look) = watch.look(anyway) {
+                        pause_if_gone(&mut tracker, look, &out_shared, &sp, Instant::now());
+                    }
+                    let want = sp.want.lock().unwrap().clone();
+                    let default = watch.default(&host);
+                    let moved = want.is_none()
+                        && stream.is_some()
+                        && !sp.reopen.load(Ordering::Relaxed)
+                        && default.is_some()
+                        && default.as_ref().map(|d| &d.key) != watch.opened().map(|o| &o.key);
+                    if moved {
+                        let left = SETTLE.saturating_sub(moved_at.get_or_insert_with(Instant::now).elapsed());
+                        if !left.is_zero() {
+                            std::thread::park_timeout(left);
+                            continue;
+                        }
+                        // Asked for by key: another speaker can have the same name. Round again first: if it moved
+                        // because our headphones went, the song has to pause before the next speaker opens.
+                        sp.reopen.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    moved_at = None;
+                    // Listing speakers can be slow; only a pick needs the list.
+                    let available = if want.is_some() { outputs::names() } else { Vec::new() };
+                    let switched = speaker_check(
                         &sp,
                         &available,
-                        default.as_deref(),
-                        stream,
-                        |target| {
-                            if sp.want.lock().unwrap().is_none() {
-                                host.default_output_device()
-                                    .filter(|d| d.name().ok().as_deref() == Some(target))
-                                    .or_else(|| host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target))))
-                            } else {
-                                host.output_devices().ok().and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(target)))
-                            }
-                        },
-                        |device| switch_to(&device, &consumer, &out_shared, &sp),
+                        default.as_ref().map(|d| d.name.as_str()),
+                        &mut stream,
+                        |target| watch.device(&host, target, want.is_none()),
+                        |(device, config)| switch_to(&device, config, &consumer, &out_shared, &sp, &me),
                     );
-                };
-                open_now(&mut stream);
-                if stream.is_none() {
-                    *out_shared.error.lock().unwrap() = Some("no audio output device".to_owned());
-                    sp.reopen.store(true, Ordering::Relaxed);
-                }
-                loop {
-                    std::thread::park_timeout(DEVICE_CHECK);
-                    open_now(&mut stream);
-                    if stream.is_some() {
-                        let mut err = out_shared.error.lock().unwrap();
-                        if err.as_deref() == Some("no audio output device") {
+                    let mut err = out_shared.error.lock().unwrap();
+                    if stream.is_none() {
+                        sp.reopen.store(true, Ordering::Relaxed);
+                        if !std::mem::replace(&mut said, true) {
+                            *err = Some(NO_OUTPUT.to_owned());
+                        }
+                    } else {
+                        said = true;
+                        if err.as_deref() == Some(NO_OUTPUT) {
                             *err = None;
                         }
+                    }
+                    drop(err);
+                    if switched {
+                        rest = Rest::default();
+                    }
+                    if picked {
+                        tracker.picked();
+                    }
+                    if let Some(st) = &stream
+                        && !rest.step(&st.0, &out_shared, &consumer)
+                    {
+                        sp.reopen.store(true, Ordering::Relaxed);
+                    }
+                    // A new speaker: look again at once, it may be going away too.
+                    if !switched {
+                        std::thread::park_timeout(DEVICE_CHECK);
                     }
                 }
             })
@@ -261,7 +404,6 @@ impl NativePlayer {
             current: None,
             preloaded: None,
             speakers,
-            out_thread: Some(handle.thread().clone()),
         })
     }
 
@@ -314,15 +456,18 @@ fn speaker_check<D, S>(
 /// plays a sample, and the decoder starts again from where the music is, resampled for the new rate.
 fn switch_to(
     device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
-) -> Result<cpal::Stream, String> {
+    out: &Thread,
+) -> Result<OpenStream, String> {
     // Snapshot track generation and position at the old rate before blocking on CoreAudio open.
     let gen_before = shared.track_gen.load(Ordering::Acquire);
     let pos = shared.position();
     let before = shared.out_rate.load(Ordering::Relaxed);
-    let (stream, rate) = open_stream(device, cons.clone(), shared.clone(), sp.clone())?;
+    let (stream, rate) = open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone())?;
+    let stream = OpenStream(stream);
     if rate != before {
         // If a new track loaded while `open_stream` blocked, never seek the new track to the old
         // track's timestamp; start it cleanly at 0.0 instead.
@@ -339,16 +484,15 @@ fn switch_to(
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    stream.play().map_err(|e| e.to_string())?;
+    stream.0.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
-/// The format to open a speaker with. Prefer the device's native default config when it is stereo
-/// F32 so CoreAudio never probes AUHAL formats (`supported_output_configs` triggers repeated
-/// `SelectDevice` / `AudioConverter` churn on macOS) or fights the hardware sample rate (e.g.
-/// forcing 44.1 kHz onto 48 kHz speakers or Bluetooth AirPods, which causes `StartIO` error 35
-/// stalls). Our cubic resampler handles 44.1 kHz → 48 kHz cleanly in-process.
-fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+/// The format to open a speaker with on Windows and Linux: its own when that is stereo F32, else the nearest it has.
+/// Never another sample rate than it runs at when that can be helped: our cubic resampler handles 44.1 kHz → 48 kHz.
+/// (macOS asks CoreAudio itself, see `outputs/macos.rs`.)
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
     if let Ok(def) = device.default_output_config()
         && def.channels() as usize == CHANNELS
         && def.sample_format() == cpal::SampleFormat::F32
@@ -417,14 +561,7 @@ impl CallbackState {
         let step = 1.0 / RAMP_FRAMES;
         let mut frame = [0f32; CHANNELS];
         if s.flush.load(Ordering::Acquire) {
-            cons.clear();
-            s.played.store(0, Ordering::Relaxed);
-            // Set buffering atomically after clearing the old ring so an earlier callback can never
-            // prematurely clear `buffering` against the previous track's buffered audio.
-            let rate = s.out_rate.load(Ordering::Relaxed);
-            s.rebuffer_samples.store(prebuffer_samples(rate, START_PREBUFFER_MS), Ordering::Relaxed);
-            s.buffering.store(true, Ordering::Release);
-            s.flush.store(false, Ordering::Release);
+            s.flush_now(cons);
             // Reset gain so the next track or seek fades in cleanly, and decay any held sample to 0.
             self.gain = 0.0;
             self.start_declick();
@@ -494,30 +631,36 @@ impl CallbackState {
 /// `shared.out_rate` is the caller's to change, and only once this worked.
 fn open_stream(
     device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
     cons: Arc<Mutex<HeapCons<f32>>>,
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
+    out_thread: Thread,
 ) -> Result<(cpal::Stream, u32), String> {
-    let config = output_config(device)?;
     let out_channels = config.channels() as usize;
     let rate = config.sample_rate().0;
     let s = shared.clone();
+    let me = speakers.stream.fetch_add(1, Ordering::AcqRel) + 1;
     let mut state = CallbackState::new();
     let stream = device
         .build_output_stream(
             &config.config(),
             move |out: &mut [f32], _| {
-                // Only a speaker change holds this lock, and it closes this stream first: never waits.
+                // Only a speaker change or a rest holds this lock, and both stop this stream first: never waits.
                 let Ok(mut cons) = cons.try_lock() else {
                     out.fill(0.0);
                     return;
                 };
                 state.render(out, out_channels, &mut cons, &s);
             },
-            // Unplugged or gone: the output thread reopens on the system default at its next check.
+            // Unplugged or gone: the output thread pauses the song and reopens on the system default.
             move |e| {
+                if speakers.stream.load(Ordering::Acquire) != me {
+                    return;
+                }
                 eprintln!("audio output error: {e}");
                 speakers.reopen.store(true, Ordering::Relaxed);
+                out_thread.unpark();
             },
             None,
         )
@@ -531,6 +674,7 @@ fn request_flush(shared: &Shared, base: f64) {
     // The position reads `base` from now on, not the old track's time plus what it played.
     shared.played.store(0, Ordering::Relaxed);
     shared.flush.store(true, Ordering::Release);
+    shared.wake_output();
 }
 
 /// Wait (briefly) until the callback has done the flush, so samples pushed afterwards are
@@ -860,7 +1004,8 @@ impl AudioBackend for NativePlayer {
             .name("tapedeck-decode".into())
             .spawn(move || decode_track(shared, producer, generation, cancel, seek, source))
             .expect("spawn decode thread");
-        s.playing.store(true, Ordering::Relaxed);
+        s.playing.store(true, Ordering::Release);
+        s.wake_output();
     }
     fn preload(&mut self, stream_url: &str) {
         if self.preloaded.as_ref().is_some_and(|(u, src)| u == stream_url && !src.has_error()) {
@@ -872,10 +1017,12 @@ impl AudioBackend for NativePlayer {
         self.preloaded = Some((stream_url.to_owned(), HttpSource::open(stream_url, None)));
     }
     fn play(&mut self) {
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.playing.store(true, Ordering::Release);
+        self.shared.wake_output();
     }
     fn pause(&mut self) {
         self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.wake_output();
     }
     fn stop(&mut self) {
         self.shared.playing.store(false, Ordering::Relaxed);
@@ -927,24 +1074,25 @@ impl AudioBackend for NativePlayer {
         self.shared.error.lock().unwrap().clone()
     }
     fn output_devices(&self) -> Vec<String> {
-        device_names(&cpal::default_host())
+        outputs::names()
     }
     fn output_device(&self) -> Option<String> {
         self.speakers.want.lock().unwrap().clone()
     }
     fn set_output_device(&mut self, name: Option<String>) {
         *self.speakers.want.lock().unwrap() = name;
+        self.speakers.picked.store(true, Ordering::Release);
         self.speakers.reopen.store(true, Ordering::Relaxed);
-        if let Some(t) = &self.out_thread {
-            t.unpark();
-        }
+        self.shared.wake_output();
+    }
+    fn take_lost_output(&mut self) -> Option<String> {
+        self.speakers.lost.lock().unwrap().take()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn load_returns_without_waiting_for_the_output() {
@@ -956,8 +1104,7 @@ mod tests {
             producer: Arc::new(Mutex::new(producer)),
             current: None,
             preloaded: None,
-            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
-            out_thread: None,
+            speakers: Arc::new(Speakers::new()),
         };
         for _ in 0..3 {
             let t = Instant::now();
@@ -984,8 +1131,7 @@ mod tests {
             producer: Arc::new(Mutex::new(producer)),
             current: None,
             preloaded: None,
-            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
-            out_thread: None,
+            speakers: Arc::new(Speakers::new()),
         };
         p.load("http://127.0.0.1:9/never");
         // A song that failed to load (what the decoder's `fail` leaves): it stays finished with its error (the
@@ -1013,8 +1159,7 @@ mod tests {
             producer: Arc::new(Mutex::new(producer)),
             current: None,
             preloaded: None,
-            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
-            out_thread: None,
+            speakers: Arc::new(Speakers::new()),
         };
         assert!(!p.is_draining());
         p.load("http://127.0.0.1:9/never");
@@ -1052,7 +1197,7 @@ mod tests {
     /// nothing to open. The request must survive until the DAC comes back, and then reopen on it.
     #[test]
     fn a_lost_speaker_is_reopened_when_it_comes_back() {
-        let sp = Speakers { want: Mutex::new(Some("DAC".into())), open: Mutex::new(Some("DAC".into())), reopen: AtomicBool::new(true) };
+        let sp = Speakers { want: Mutex::new(Some("DAC".into())), open: Mutex::new(Some("DAC".into())), reopen: AtomicBool::new(true), ..Speakers::new() };
         let mut stream = Some("dead stream");
         let mut opened = 0;
         // Gone, and no system default either.
@@ -1074,13 +1219,31 @@ mod tests {
 
     #[test]
     fn a_failed_open_keeps_asking() {
-        let sp = Speakers { want: Mutex::new(None), open: Mutex::new(Some("Speakers".into())), reopen: AtomicBool::new(true) };
+        let sp = Speakers { open: Mutex::new(Some("Speakers".into())), reopen: AtomicBool::new(true), ..Speakers::new() };
         let mut stream = Some(1);
         assert!(!speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Err::<i32, _>("busy".into())));
         assert_eq!(stream, None);
         assert!(sp.reopen.load(Ordering::Relaxed));
         assert!(speaker_check(&sp, &[], Some("Speakers"), &mut stream, |_| Some(()), |_| Ok(2)));
         assert_eq!(stream, Some(2));
+    }
+
+    /// The whole decision in one place: the song pauses, the app hears which output went, and only while it played.
+    #[test]
+    fn an_output_going_away_pauses_and_says_which() {
+        use outputs::{Look, Output, Tracker};
+        let out = |n: &str| Output { key: n.into(), name: n.into() };
+        let with = |here: &[&str]| Look { ours: Some(out("AirPods")), here: here.iter().map(|n| out(n)).collect() };
+        let (shared, sp) = (Shared::new(48_000), Speakers::new());
+        for (playing, lost) in [(true, Some("AirPods")), (false, None)] {
+            let mut t = Tracker::default();
+            shared.playing.store(playing, Ordering::Relaxed);
+            pause_if_gone(&mut t, with(&["AirPods", "Speakers"]), &shared, &sp, Instant::now());
+            assert_eq!(shared.playing.load(Ordering::Relaxed), playing);
+            pause_if_gone(&mut t, with(&["Speakers"]), &shared, &sp, Instant::now());
+            assert!(!shared.playing.load(Ordering::Relaxed));
+            assert_eq!(sp.lost.lock().unwrap().take().as_deref(), lost);
+        }
     }
 
     #[test]
@@ -1091,8 +1254,7 @@ mod tests {
             producer: Arc::new(Mutex::new(producer)),
             current: None,
             preloaded: None,
-            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
-            out_thread: None,
+            speakers: Arc::new(Speakers::new()),
         };
         p.set_output_device(Some("AirPods".into()));
         assert_eq!(p.output_device().as_deref(), Some("AirPods"));
@@ -1277,8 +1439,7 @@ mod tests {
             producer: Arc::new(Mutex::new(producer)),
             current: None,
             preloaded: None,
-            speakers: Arc::new(Speakers { want: Mutex::new(None), open: Mutex::new(None), reopen: AtomicBool::new(false) }),
-            out_thread: None,
+            speakers: Arc::new(Speakers::new()),
         };
         p.preload("http://127.0.0.1:9/next");
         let pre_shared = p.preloaded.as_ref().unwrap().1.shared().clone();
@@ -1398,5 +1559,205 @@ mod tests {
         }
         let secs = total_frames as f64 / rate;
         assert!((secs - 8.0).abs() < 0.3, "decoded {secs:.2} s from an 8 s fixture");
+    }
+
+    fn wait(what: &str, secs: f64, mut ok: impl FnMut() -> bool) -> Duration {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed().as_secs_f64() < secs, "waited {secs} s for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        t.elapsed()
+    }
+
+    /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this
+    /// computer's real sound system, with headphones that really come and go. Silent: at volume 0 the position still
+    /// moves. (Not on Windows: its build machines have no sound device at all.)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "opens this computer's real output (silently)"]
+    fn headphones_taken_away_pause_the_song_and_coming_back_does_not_start_it() {
+        use real::{TestHeadphones, picks};
+        let name = "Tapedeck Test Headphones";
+        let on = TestHeadphones::connect(name);
+        let mut p = NativePlayer::new().unwrap();
+        p.set_volume(0.0);
+        if picks() {
+            wait("the headphones in the speaker menu", 2.0, || p.output_devices().iter().any(|n| n == name));
+            p.set_output_device(Some(name.into()));
+        }
+        if cfg!(target_os = "macos") {
+            wait("the headphones to open", 5.0, || p.speakers.open.lock().unwrap().as_deref() == Some(name));
+        }
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || p.position() > 0.5);
+        on.disconnect();
+        let took = wait("the pause", 2.0, || !p.is_playing());
+        println!("paused {} ms after the headphones went away", took.as_millis());
+        assert_eq!(p.take_lost_output().as_deref(), Some(name));
+        let at = p.position();
+        std::thread::sleep(Duration::from_millis(800));
+        assert!((p.position() - at).abs() < 0.3, "the position moved from {at} to {}", p.position());
+        let on = TestHeadphones::connect(name);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!p.is_playing(), "coming back started the song");
+        p.play();
+        wait("the song to go on from where it was", 5.0, || p.position() > at + 0.2);
+        assert!(p.is_playing() && p.take_lost_output().is_none());
+        if picks() {
+            // Back to the speakers in Tapedeck's menu, and the headphones straight into their case: plays on.
+            p.set_output_device(None);
+            wait("the speakers to open", 5.0, || p.speakers.open.lock().unwrap().as_deref().is_some_and(|o| o != name));
+            on.disconnect();
+            std::thread::sleep(Duration::from_millis(1000));
+            assert!(p.is_playing() && p.take_lost_output().is_none(), "leaving the headphones by choice paused the song");
+        } else {
+            on.disconnect();
+        }
+    }
+
+    /// Paused: the Mac stops sending sound within the two seconds Apple asks for, so AirPods can go to the phone; a
+    /// seek meanwhile lands, and Play goes on from there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opens this computer's real output (silently)"]
+    fn a_paused_player_lets_the_headphones_go() {
+        let name = "Tapedeck Rest Headphones";
+        let on = real::TestHeadphones::connect(name);
+        let mut p = NativePlayer::new().unwrap();
+        p.set_volume(0.0);
+        p.set_output_device(Some(name.into()));
+        wait("the headphones to open", 5.0, || p.speakers.open.lock().unwrap().as_deref() == Some(name));
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || p.position() > 0.5);
+        assert!(on.running());
+        p.pause();
+        let took = wait("the output to stop", 2.0, || !on.running());
+        println!("silent {} ms after the pause", took.as_millis());
+        p.seek(4.0);
+        wait("the seek", 2.0, || (p.position() - 4.0).abs() < 0.2);
+        assert!(!on.running());
+        p.play();
+        let took = wait("the song to go on from there", 3.0, || p.position() > 4.3);
+        println!("300 ms of sound {} ms after Play", took.as_millis());
+        assert!(on.running() && p.position() < 5.5);
+        on.disconnect();
+    }
+
+    /// Nothing picked: the system's own speaker opens and plays.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "opens this computer's real output (silently)"]
+    fn the_system_default_plays() {
+        let mut p = NativePlayer::new().unwrap();
+        p.set_volume(0.0);
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || p.position() > 0.5);
+        assert!(p.is_playing() && p.error().is_none());
+    }
+
+    /// Headphones that can be put on and taken off for real: a sink of the sound server, made the default as the
+    /// desktop does with Bluetooth headphones. Another sink stands in for the speakers.
+    #[cfg(target_os = "linux")]
+    mod real {
+        pub struct TestHeadphones(String);
+
+        pub fn picks() -> bool {
+            false
+        }
+
+        fn pactl(args: &[&str]) -> String {
+            let out = std::process::Command::new("pactl").args(args).output().expect("pactl");
+            assert!(out.status.success(), "pactl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        impl TestHeadphones {
+            pub fn connect(name: &str) -> Self {
+                if !pactl(&["list", "short", "sinks"]).contains("td_speakers") {
+                    pactl(&["load-module", "module-null-sink", "sink_name=td_speakers"]);
+                }
+                let shown = format!("sink_properties='device.description=\"{name}\"'");
+                let module = pactl(&["load-module", "module-null-sink", "sink_name=td_headphones", &shown]);
+                pactl(&["set-default-sink", "td_headphones"]);
+                Self(module)
+            }
+            pub fn disconnect(self) {
+                pactl(&["unload-module", &self.0]);
+            }
+        }
+    }
+
+    /// Headphones that can be put on and taken off for real: a CoreAudio aggregate device over this Mac's own output,
+    /// private to this process (no other app and no setting sees it).
+    #[cfg(target_os = "macos")]
+    mod real {
+        use core_foundation::{base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, string::CFString};
+        use coreaudio_sys::*;
+
+        pub struct TestHeadphones(AudioObjectID);
+
+        /// Picked in Tapedeck's menu, so the test leaves a Mac's own sound settings alone. A build machine sets
+        /// `TAPEDECK_TEST_SYSTEM_DEFAULT` and gets the other way in: the headphones become the system's output.
+        pub fn picks() -> bool {
+            std::env::var_os("TAPEDECK_TEST_SYSTEM_DEFAULT").is_none()
+        }
+
+        impl TestHeadphones {
+            pub fn connect(name: &str) -> Self {
+                let key = |k: &[u8]| CFString::new(std::str::from_utf8(k).unwrap().trim_end_matches('\0'));
+                let uid = CFString::new(&format!("com.tapedeck.test.{}.{name}", std::process::id()));
+                let sub = CFDictionary::from_CFType_pairs(&[(key(kAudioSubDeviceUIDKey), CFString::new(&default_uid()))]);
+                let list = core_foundation::array::CFArray::from_CFTypes(&[sub]);
+                let desc = CFDictionary::from_CFType_pairs(&[
+                    (key(kAudioAggregateDeviceUIDKey), uid.as_CFType()),
+                    (key(kAudioAggregateDeviceNameKey), CFString::new(name).as_CFType()),
+                    (key(kAudioAggregateDeviceSubDeviceListKey), list.as_CFType()),
+                    (key(kAudioAggregateDeviceIsPrivateKey), CFBoolean::from(picks()).as_CFType()),
+                ]);
+                let mut id = 0;
+                // SAFETY: a description dictionary as documented for AudioHardwareCreateAggregateDevice.
+                let st = unsafe { AudioHardwareCreateAggregateDevice(desc.as_concrete_TypeRef() as _, &mut id) };
+                assert_eq!(st, 0, "create the test headphones");
+                if !picks() {
+                    let a = AudioObjectPropertyAddress { mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0 };
+                    // A new device needs a moment before it can be the default.
+                    super::wait("the test headphones as the system's output", 5.0, || {
+                        // SAFETY: a device id, the property's type.
+                        let set = unsafe { AudioObjectSetPropertyData(kAudioObjectSystemObject, &a, 0, std::ptr::null(), 4, (&raw const id).cast()) };
+                        let now = super::outputs::Watch::start(std::thread::current()).default(&cpal::default_host());
+                        set == 0 && now.is_some_and(|d| d.name == name)
+                    });
+                }
+                Self(id)
+            }
+            /// This process is sending it sound (silence too).
+            pub fn running(&self) -> bool {
+                let a = AudioObjectPropertyAddress { mSelector: kAudioDevicePropertyDeviceIsRunning, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0 };
+                let (mut on, mut size) = (0u32, 4);
+                // SAFETY: `on` is the four bytes the property has.
+                assert_eq!(unsafe { AudioObjectGetPropertyData(self.0, &a, 0, std::ptr::null(), &mut size, (&raw mut on).cast()) }, 0);
+                on != 0
+            }
+            pub fn disconnect(self) {
+                // SAFETY: the id this test created.
+                assert_eq!(unsafe { AudioHardwareDestroyAggregateDevice(self.0) }, 0);
+            }
+        }
+
+        fn default_uid() -> String {
+            let get = |object, selector, out: *mut std::ffi::c_void, mut size: u32| {
+                let a = AudioObjectPropertyAddress { mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0 };
+                // SAFETY: `out` points at `size` writable bytes of the property's documented type.
+                assert_eq!(unsafe { AudioObjectGetPropertyData(object, &a, 0, std::ptr::null(), &mut size, out) }, 0);
+            };
+            let mut id: AudioObjectID = 0;
+            get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, (&raw mut id).cast(), 4);
+            assert_ne!(id, 0, "this Mac has no output device");
+            let mut uid: core_foundation::string::CFStringRef = std::ptr::null();
+            get(id, kAudioDevicePropertyDeviceUID, (&raw mut uid).cast(), 8);
+            // SAFETY: the property returns a string this process owns.
+            unsafe { CFString::wrap_under_create_rule(uid) }.to_string()
+        }
     }
 }

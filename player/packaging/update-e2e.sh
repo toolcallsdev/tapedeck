@@ -65,7 +65,7 @@ publish() {
   local dir="$WWW/$1"
   mkdir -p "$dir"
   cp "$W/dist/Tapedeck-0.0.2-2.dmg" "$dir/"
-  TAPEDECK_MINISIGN_KEY="$KEYS/$2.key" TAPEDECK_UPDATE_PUBKEY="$KEYS/$2.pub" \
+  TAPEDECK_PARTIAL_RELEASE=1 TAPEDECK_MINISIGN_KEY="$KEYS/$2.key" TAPEDECK_UPDATE_PUBKEY="$KEYS/$2.pub" \
     TAPEDECK_RELEASE_URL="http://127.0.0.1:$PORT/$1/Tapedeck-0.0.2-2.dmg" TAPEDECK_NOTES_URL="http://127.0.0.1:$PORT/$1/" \
     "$PKG/release-manifest.sh" "$dir/Tapedeck-0.0.2-2.dmg" > "$W/publish-$1.log"
 }

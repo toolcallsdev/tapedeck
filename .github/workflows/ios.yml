@@ -11,12 +11,14 @@ on:
     branches: [main]
     paths: ["ios/**", "player/core/tests/fixtures/**", "player/ui/assets/fonts/**", ".github/workflows/ios.yml"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.ref }}
+  # The workflow's name: a release calls this one, and a push must not cancel that.
+  group: ios-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

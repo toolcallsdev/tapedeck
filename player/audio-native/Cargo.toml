@@ -10,3 +10,14 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "iso
 cpal = "0.15"
 ringbuf = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+# Which outputs are connected, and the system's own notification when that changes (outputs.rs). Both crates are
+# already built for cpal.
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-sys = "0.2"
+core-foundation = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `pactl`'s answers, and ending `pactl subscribe` with the app (outputs/linux.rs).
+serde_json = "1"
+libc = "0.2"

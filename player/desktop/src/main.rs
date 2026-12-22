@@ -45,6 +45,8 @@
 //!   TAPEDECK_SPEAKER=<name>@<secs>  pick this speaker after <secs> (`-` for the system default); never saved
 //!   TAPEDECK_SPEAKER_MENU=1         open the speaker menu (beside the volume) once the app is up
 //!   TAPEDECK_QUIET=1                run quietly even without the variables above
+//!   TAPEDECK_MEDIA_KEYS=1           join the system's media panel and take its keys in a debug build too (only release
+//!                                   builds do, so a run from a checkout never stands in for the installed app)
 //!   TAPEDECK_KEEP_ON=1              with TAPEDECK_TOKEN: treat the server at TAPEDECK_URL (a localhost port) as this Mac's
 //!                                   own, with "Keep my music on" switched on in memory: polls it, holds the power
 //!                                   assertion while it answers, shows the menu status row. Nothing is saved.
@@ -306,7 +308,7 @@ struct Desktop {
     picking: bool,
     /// Quiet mode: the app that was frontmost when this one started.
     was_front: Option<i32>,
-    /// Control Center / media keys / AirPods.
+    /// The system's media panel, media keys and headphone buttons.
     np: nowplaying::NowPlaying,
     /// `TAPEDECK_PERF`: still waiting for the first frame.
     awaiting_first_frame: bool,
@@ -331,7 +333,7 @@ enum Msg {
     Capture,
     Captured(window::Screenshot),
     StartBench,
-    /// A media key, Control Center or AirPods command.
+    /// A headphone button, media key or the system's media panel.
     Remote(nowplaying::Remote),
     /// Cover bytes for the Now Playing artwork of this song.
     Art(String, Option<Vec<u8>>),
@@ -618,7 +620,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     tasks.push(update_task.map(Msg::Update));
     let (mover, place_task) = placement::Mover::boot();
     tasks.push(place_task.map(Msg::Place));
-    let np = nowplaying::NowPlaying::new();
+    let np = nowplaying::NowPlaying::new(!dev && !quiet_mode() && (!cfg!(debug_assertions) || env("TAPEDECK_MEDIA_KEYS").is_some()));
     let awaiting_first_frame = app.perf;
     let onboard_window = starts_onboarding();
     if !onboard_window {
@@ -716,11 +718,15 @@ fn art_client() -> &'static reqwest::Client {
     C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default())
 }
 
+fn now(app: &App) -> nowplaying::Now<'_> {
+    nowplaying::Now { track: app.current_track(), playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() }
+}
+
 /// Tell the system what plays now (only when something changed), and fetch the song's cover once.
 fn now_playing(d: &mut Desktop) -> Task<Msg> {
     let app = &d.app;
-    let track = app.current_track();
-    let now = nowplaying::Now { track, playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() };
+    let now = now(app);
+    let track = now.track;
     d.np.sync(&now);
     d.backrooms.publish(&now, app.following.is_some());
     let Some(id) = d.np.want_art(track) else { return Task::none() };
@@ -746,18 +752,8 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         }
         Msg::Setup(setup::Msg::CheckUpdates) => d.updater.update(update::Msg::Check { manual: true }).map(Msg::Update),
         Msg::Remote(r) => {
-            use nowplaying::Remote as R;
-            let playing = d.app.audio_playing();
-            let m = match r {
-                R::Play if !playing => Message::TogglePlay,
-                R::Pause if playing => Message::TogglePlay,
-                R::Toggle => Message::TogglePlay,
-                R::Next => Message::Next,
-                R::Prev => Message::Prev,
-                R::Seek(s) => Message::Seek(s),
-                R::Play | R::Pause => return Task::none(),
-            };
-            d.app.update(m).map(Msg::App)
+            let act = nowplaying::act(&r, &now(&d.app));
+            Task::batch(act.into_iter().map(|m| d.app.update(m).map(Msg::App)))
         }
         Msg::Art(id, bytes) => {
             if let Some(b) = bytes {

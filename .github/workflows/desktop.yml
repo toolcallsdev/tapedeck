@@ -1,15 +1,26 @@
-# The desktop player on macOS, Linux and Windows: tests, a build, and (Linux, Windows) the bundled server runtime,
-# a real install of it as this user's background service, and the downloadable package as a workflow artifact.
+# The desktop player on macOS, Windows and Linux: tests, a build, the bundled server runtime, a real install of it as
+# this user's background service, and the package people download, as a workflow artifact. Every system does every
+# one of these; tests/test_platform_parity.py fails when a step leaves one out without saying why.
 name: desktop
 
-# Every branch push (a PR shows the run for its head commit), so a branch is checked before its PR opens.
+# Every branch push (a PR shows the run for its head commit), so a branch is checked before its PR opens. A PR from a
+# fork has no push here, so it runs on the PR (the `if` on the first job). release.yml calls this for a release.
 on:
   push:
     paths: ["player/**", "src/**", "pyproject.toml", "uv.lock", ".github/workflows/desktop.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["player/**", "src/**", "pyproject.toml", "uv.lock", ".github/workflows/desktop.yml"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
+
+# A newer push to a branch replaces the run it has; main and releases always finish.
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,8 +30,15 @@ jobs:
   # The two pure-Python wheels (tapedeck, ytmusicapi), built once on Linux: there the ytmusicapi wheel matches
   # YTM_WHL_SHA256 byte for byte; built on Windows it does not. The Windows runtime installs these.
   wheels:
+    # A PR from a branch of this repository was already built by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.build.outputs.id }}
     steps:
+      # One build number for the three packages: what release-manifest.sh knows a set by.
+      - id: build
+        run: echo "id=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Build and check the wheels
@@ -42,8 +60,11 @@ jobs:
           # macos-14 is no longer in actions/runner-images; macos-15 is Apple silicon like the owner's Macs.
           - { os: macos-15, target: mac }
           - { os: ubuntu-24.04, target: linux }
-          - { os: windows-2022, target: windows }
+          # Not windows-2022: that one has no Now Playing service, so its media panel can't be tested.
+          - { os: windows-2025, target: windows }
     runs-on: ${{ matrix.os }}
+    env:
+      TAPEDECK_BUILD_ID: ${{ needs.wheels.outputs.build }}
     defaults:
       run:
         shell: bash
@@ -61,18 +82,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          workspaces: player
+          workspaces: |
+            player
+            player -> target/dmg-build/target
 
       - name: Tests
         working-directory: player
         run: cargo test -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
 
+      # build-dmg.sh makes the Mac's, for both CPUs.
       - name: Release build
+        if: matrix.target != 'mac'
         working-directory: player
         run: cargo build --release -p tapedeck-desktop
 
       - uses: astral-sh/setup-uv@v10.4.2
-        if: matrix.target != 'mac'
 
       - uses: actions/download-artifact@v8.0.2
         if: matrix.target == 'windows'
@@ -80,14 +104,21 @@ jobs:
           name: wheels
           path: player/target/wheels
 
+      # The Mac's runtime is made with its app and disk image, for both CPUs.
       - name: Server runtime
-        if: matrix.target != 'mac'
         id: runtime
         run: |
-          if [ "${{ matrix.target }}" = windows ]; then export TAPEDECK_WHEELS="$PWD/player/target/wheels"; fi
-          res="$(player/packaging/build-runtime.sh ${{ matrix.target }} | tail -1)"
-          # Git Bash paths (/d/a/...) mean nothing to the Rust test; D:/a/... works for both.
-          if [ "${{ matrix.target }}" = windows ]; then res="$(cygpath -m "$res")"; fi
+          if [ "${{ matrix.target }}" = mac ]; then
+            brew install --quiet aria2
+            rustup target add x86_64-apple-darwin
+            player/packaging/build-dmg.sh
+            res="$PWD/player/target/dmg-build/stage/$TAPEDECK_BUILD_ID/dmg/Tapedeck.app/Contents/Resources"
+          else
+            if [ "${{ matrix.target }}" = windows ]; then export TAPEDECK_WHEELS="$PWD/player/target/wheels"; fi
+            res="$(player/packaging/build-runtime.sh ${{ matrix.target }} | tail -1)"
+            # Git Bash paths (/d/a/...) mean nothing to the Rust test; D:/a/... works for both.
+            if [ "${{ matrix.target }}" = windows ]; then res="$(cygpath -m "$res")"; fi
+          fi
           ls -l "$res"
           echo "res=$res" >> "$GITHUB_OUTPUT"
 
@@ -100,23 +131,55 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
 
-      - name: One-click server, for real (install, health, token check, restart, remove)
+      # A sound server as on a Linux desktop (PipeWire answering PulseAudio's clients), with ALSA's default on it.
+      - name: Sound server (Linux)
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils libasound2-plugins
+          printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
+          systemctl --user start pipewire pipewire-pulse wireplumber
+          pactl info
+
+      # The song pauses when the headphones go. Windows' build machines have no sound device; there the decision is
+      # unit-tested and the device loss itself comes from WASAPI.
+      - name: Headphones taken away, for real
+        if: matrix.target != 'windows'
+        working-directory: player
+        run: |
+          cargo test -p tapedeck-audio-native -- --ignored --nocapture --test-threads 1
+          # The same with the headphones as the Mac's own output, as AirPods usually are (Linux's are already).
+          if [ "${{ matrix.target }}" = mac ]; then
+            TAPEDECK_TEST_SYSTEM_DEFAULT=1 cargo test -p tapedeck-audio-native headphones_taken_away -- --ignored --nocapture
+          fi
+
+      # Another program asks the system what plays and presses its buttons. Not on a Mac, whose only panel is the
+      # signed-in person's own; the Mac's module is unit-tested.
+      - name: Headphone buttons and media panel, for real
         if: matrix.target != 'mac'
+        working-directory: player
+        run: |
+          cargo test -p tapedeck-desktop nowplaying::contract -- --ignored --nocapture | tee target/contract.log
+          grep -q '1 passed' target/contract.log
+
+      - name: One-click server, for real (install, health, token check, restart, remove)
         working-directory: player
         env:
           TAPEDECK_SERVICE_TEST_RES: ${{ steps.runtime.outputs.res }}
         # Windows also times the tapedeck:// registration every launch does (`startup:` lines, self-measured).
-        run: cargo test --release -p tapedeck-desktop -- --ignored --nocapture real_service_round_trip url_registration_timing
+        # The Mac uses the test build it already has: its release build is build-dmg.sh's.
+        run: cargo test ${{ matrix.target != 'mac' && '--release' || '' }} -p tapedeck-desktop -- --ignored --nocapture real_service_round_trip url_registration_timing
 
       - name: Package
-        if: matrix.target != 'mac'
         id: pkg
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' player/Cargo.toml | head -1)"
           dist="player/target/dist"; app="$dist/Tapedeck"
           mkdir -p "$app/resources"
-          cp "${{ steps.runtime.outputs.res }}"/runtime-x86_64.* "$app/resources/"
-          if [ "${{ matrix.target }}" = windows ]; then
+          if [ "${{ matrix.target }}" != mac ]; then cp "${{ steps.runtime.outputs.res }}"/runtime-x86_64.* "$app/resources/"; fi
+          if [ "${{ matrix.target }}" = mac ]; then
+            name="Tapedeck-$version-$TAPEDECK_BUILD_ID.dmg"
+            cp "player/target/dmg-build/dist/$name" "$dist/"
+          elif [ "${{ matrix.target }}" = windows ]; then
             cp player/target/release/tapedeck-player.exe "$app/"
             name="Tapedeck-$version-windows-x86_64.zip"
             (cd "$dist" && 7z a -tzip "$name" Tapedeck >/dev/null)
@@ -130,15 +193,14 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7.0.2
-        if: matrix.target != 'mac'
         with:
           name: ${{ steps.pkg.outputs.name }}
           path: ${{ steps.pkg.outputs.file }}
           if-no-files-found: error
           retention-days: 14
 
-      # The per-user installer (Inno Setup 6, preinstalled on windows-2022 per actions/runner-images'
-      # Windows2022-Readme.md) from the zip's own Tapedeck folder.
+      # The per-user installer (Inno Setup 6, preinstalled on windows-2025 per actions/runner-images'
+      # Windows2025-Readme.md) from the zip's own Tapedeck folder.
       - name: Installer (Windows)
         if: matrix.target == 'windows'
         id: setup_exe
@@ -190,28 +252,7 @@ jobs:
 
       # A home folder with a space and an accent (C:\Users\José Smith), with the real runtime.
       - name: Unicode home folder (real runtime)
-        if: matrix.target != 'mac'
         working-directory: player
         env:
           TAPEDECK_SERVICE_TEST_RES: ${{ steps.runtime.outputs.res }}
-        run: cargo test --release -p tapedeck-desktop real_runtime_under_a_unicode_home -- --ignored --nocapture
-
-      - name: Package Mac binary
-        if: matrix.target == 'mac'
-        id: mac_pkg
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' player/Cargo.toml | head -1)"
-          mkdir -p player/target/dist
-          name="Tapedeck-$version-macos-arm64.tar.gz"
-          COPYFILE_DISABLE=1 tar -C player/target/release -czf "player/target/dist/$name" tapedeck-player
-          ls -lh "player/target/dist/$name"
-          echo "file=player/target/dist/$name" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v7.0.2
-        if: matrix.target == 'mac'
-        with:
-          name: ${{ steps.mac_pkg.outputs.name }}
-          path: ${{ steps.mac_pkg.outputs.file }}
-          if-no-files-found: error
-          retention-days: 14
+        run: cargo test ${{ matrix.target != 'mac' && '--release' || '' }} -p tapedeck-desktop real_runtime_under_a_unicode_home -- --ignored --nocapture

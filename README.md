@@ -82,7 +82,7 @@ Each desktop app bundles its own local server, so you install one app and start 
 - **Genius personal feed, with no account.** Pick a few artists on day one. After that, tapedeck learns from what you finish, like, and skip. Shelves include Quick picks, Listen again, artist mixes, Because you played, New to you, and new releases.
 - **Autoplay, repeat, and sleep timer.** When your queue ends, autoplay picks songs that fit using the same Genius ranker. Toggle repeat (off, all, one) or set a sleep timer from the player.
 - **Synced lyrics.** Pulled from YouTube Music and [LRCLIB](https://lrclib.net/), highlighted line by line when timings exist and shown as plain text when they do not.
-- **Desktop controls.** Media keys, Now Playing integration, a speaker picker, and a volume slider on desktop.
+- **Desktop controls.** Media keys, headphone buttons and the system's media panel on macOS, Windows and Linux, a speaker picker, and a volume slider. The song pauses when your headphones disconnect.
 
 ### Playlists, imports, and listening stats
 
@@ -140,7 +140,7 @@ Each desktop app bundles its own local server, so you install one app and start 
 ```sh
 docker run -d --name tapedeck -p 4540:4540 \
   -v tapedeck-data:/data -v /path/to/your/music:/music \
-  ghcr.io/toolcallsdev/tapedeck:0.2.1
+  ghcr.io/toolcallsdev/tapedeck:0.2.2
 ```
 
 The container runs as uid `1000`, so make `/path/to/your/music` writable by that user. On first start, it generates random owner and agent tokens inside `/data` and prints a one-time setup code in the logs:

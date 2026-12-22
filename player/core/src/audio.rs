@@ -35,4 +35,8 @@ pub trait AudioBackend {
     }
     /// Play on this speaker from now on (`None`: follow the system default, also when it changes).
     fn set_output_device(&mut self, _name: Option<String>) {}
+    /// The headphones or speaker that went away while a song played; the backend paused it. Asked once per loss.
+    fn take_lost_output(&mut self) -> Option<String> {
+        None
+    }
 }

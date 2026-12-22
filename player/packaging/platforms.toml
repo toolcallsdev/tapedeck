@@ -1,0 +1,210 @@
+# What the desktop app does on some systems only, and why. tests/test_platform_parity.py compares this with the code
+# and the build workflow: code that only some systems compile, or that does nothing on some, fails without an entry
+# here. `gap = true`: people on that system miss something; it is work to do, not a decision.
+
+# Features every system must have in full, each with a module of its own per system.
+
+[[everywhere]]
+name = "Media keys, headphone buttons and the media panel"
+code = "desktop/src/nowplaying/mod.rs::sys"
+
+[[everywhere]]
+name = "Headphones going away pause the song"
+code = "audio-native/src/outputs.rs::sys"
+
+[[everywhere]]
+name = "The server as a background service"
+code = "desktop/src/local.rs::host"
+
+[[everywhere]]
+name = "Updates: which package this app takes"
+code = "desktop/src/update.rs::CURRENT_PLATFORM"
+
+# What only some systems have.
+
+[[feature]]
+name = "Keep my music on (the computer stays awake while phones play from it)"
+not_on = ["windows", "linux"]
+gap = true
+why = "Never written there: Windows needs SetThreadExecutionState and Linux a logind inhibitor. The setting only shows on a Mac."
+code = ["desktop/src/awake.rs::sys"]
+
+[[feature]]
+name = "The app menu (updates, phone address, remove server)"
+not_on = ["windows", "linux"]
+gap = true
+why = "macOS has the menu bar. Windows has the same actions in a menu in the app's top bar. Linux has them only as command line flags."
+code = ["desktop/src/menu.rs::Bar", "desktop/src/menu.rs::PHONES", "desktop/src/setup.rs::menu_events"]
+
+[[feature]]
+name = "Leave a shared room when the app is quit from the Dock"
+not_on = ["windows", "linux"]
+why = "Only AppKit's terminate: ends the app without returning to its event loop; elsewhere the normal shutdown does it."
+code = ["desktop/src/backrooms.rs::quit"]
+
+[[feature]]
+name = "tapedeck:// links: macOS delivers them as Apple events"
+not_on = ["windows", "linux"]
+why = "Windows and Linux start the app again with the link as an argument, which deeplink.rs handles for both."
+code = ["desktop/src/deeplink.rs::apple"]
+
+[[feature]]
+name = "tapedeck:// links: registering the app for them"
+not_on = ["macos"]
+why = "The Mac app's Info.plist declares the link; Windows and Linux need it registered for the user at start."
+code = ["desktop/src/deeplink.rs::register"]
+
+[[feature]]
+name = "Registry values"
+not_on = ["macos", "linux"]
+why = "Part of registering tapedeck:// on Windows; no other system has a registry."
+code = ["desktop/src/deeplink.rs::set_user_value"]
+
+[[feature]]
+name = "Quarantine flag on downloaded files"
+not_on = ["windows", "linux"]
+why = "Gatekeeper's flag, which would stop the unpacked server from starting; only macOS sets it."
+code = ["desktop/src/local.rs::strip_quarantine", "desktop/src/local.rs::has_quarantine"]
+
+[[feature]]
+name = "Move to Applications"
+not_on = ["windows", "linux"]
+why = "Running from a disk image or a translocated copy happens only on macOS."
+code = ["desktop/src/placement.rs::mac"]
+
+[[feature]]
+name = "Move to Applications: the other systems' answers"
+not_on = ["macos"]
+why = "The Mac's versions of these are in placement.rs's mac module and brought in with use."
+code = ["desktop/src/placement.rs::here"]
+
+[[feature]]
+name = "Move to Applications: nothing to do elsewhere"
+not_on = ["macos", "windows", "linux"]
+why = "Windows and Linux are never asked (the prompt needs a Mac location); the Mac's versions are in the mac module."
+code = ["desktop/src/placement.rs::move_to_applications", "desktop/src/placement.rs::reopen_after_exit"]
+
+[[feature]]
+name = "Folders a background service may not read"
+not_on = ["windows", "linux"]
+why = "macOS's consent prompts for Desktop, Documents and other volumes; the user's own service can read anywhere else."
+code = ["desktop/src/setup.rs::protected", "desktop/src/setup.rs::is_local_volume"]
+
+[[feature]]
+name = "No console window behind helper programs"
+not_on = ["macos", "linux"]
+why = "Only Windows opens a console window for a command line program started by a windowed one."
+code = ["desktop/src/local.rs::no_window"]
+
+[[feature]]
+name = "Scheduled Task and Win32 helpers for the server"
+not_on = ["macos", "linux"]
+why = "The Windows side of the background service; launchd and systemd are in local.rs's host modules."
+code = ["desktop/src/local.rs::win"]
+
+[[feature]]
+name = "The installer waits for the running app"
+not_on = ["macos", "linux"]
+why = "Only Windows has an installer that must not replace files in use."
+code = ["desktop/src/main.rs::hold_app_mutex"]
+
+[[feature]]
+name = "Unpacking the server"
+not_on = ["macos"]
+why = "The Mac's runtime is a .tar.xz unpacked with the system's tar; Windows and Linux get .tar.gz, unpacked in the app."
+code = ["desktop/src/local.rs::Counted", "desktop/src/local.rs::untar_gz"]
+
+[[feature]]
+name = "Unpacking the server with the system's tar"
+not_on = ["windows", "linux"]
+why = "See 'Unpacking the server': the other two unpack in the app."
+code = ["desktop/src/local.rs::TAR_ERR_LINES", "desktop/src/local.rs::last_lines", "desktop/src/local.rs::untar_with"]
+
+[[feature]]
+name = "Updating from a disk image"
+not_on = ["windows", "linux"]
+why = "The Mac update is a .dmg with an app inside; update.rs installs the zip and the tar.gz with code both others share."
+code = [
+  "desktop/src/update.rs::plist_value", "desktop/src/update.rs::bundle_info", "desktop/src/update.rs::TOOL_DEADLINE", "desktop/src/update.rs::run",
+  "desktop/src/update.rs::run_within", "desktop/src/update.rs::check_new", "desktop/src/update.rs::install_from_volume",
+  "desktop/src/update.rs::attach", "desktop/src/update.rs::detach",
+]
+
+[[feature]]
+name = "Quiet developer runs and the hidden titlebar"
+not_on = ["windows", "linux"]
+why = "Developer captures are made on a Mac, and only a Mac window can draw under its titlebar; the others keep theirs."
+code = ["desktop/src/main.rs::quiet", "desktop/src/main.rs::chrome"]
+
+[[feature]]
+name = "A paused player lets the output go"
+not_on = ["windows", "linux"]
+gap = true
+why = "Apple asks for it, so AirPods can switch to the iPhone. Elsewhere headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
+code = ["audio-native/src/lib.rs::REST_AFTER"]
+
+[[feature]]
+name = "Asking cpal for a speaker's format"
+not_on = ["macos"]
+why = "On a Mac outputs/macos.rs asks CoreAudio: cpal cannot read a speaker without a microphone there."
+code = ["audio-native/src/lib.rs::output_config"]
+
+# Steps of .github/workflows/desktop.yml that do not run on every system.
+
+[[workflow]]
+step = "Linux libraries (audio, Secret Service, windowing)"
+why = "Headers the other systems ship with their developer tools."
+
+[[workflow]]
+step = "Release build"
+why = "build-dmg.sh makes the Mac's release build, for both CPUs, in the next step."
+
+[[workflow]]
+step = "actions/download-artifact"
+why = "The Python wheels are built on Linux; only Windows cannot build them with the same checksum."
+
+[[workflow]]
+step = "User systemd session (Linux)"
+why = "A build machine has no login session there; Windows and macOS ones do."
+
+[[workflow]]
+step = "Sound server (Linux)"
+why = "The build machine has none; a desktop has."
+
+[[workflow]]
+step = "Headphones taken away, for real"
+why = "Windows' build machines have no sound device to take away, and Windows offers no way to make one without a driver."
+
+[[workflow]]
+step = "Headphone buttons and media panel, for real"
+why = "The Mac's Now Playing belongs to the signed-in person and other programs cannot read it."
+
+[[workflow]]
+step = "Installer (Windows)"
+why = "Only Windows has an installer; the Mac has a disk image and Linux an archive."
+
+[[workflow]]
+step = "Installer, for real (install, launch timings, uninstall)"
+why = "Only Windows has an installer."
+
+[[workflow]]
+step = "actions/upload-artifact"
+why = "The installer and its logs, Windows only; the packages are uploaded for every system."
+
+# How many places inside each file's code pick a system (an indented #[cfg(...)] or a cfg!(...)). A new one fails until
+# someone has asked "do the other systems get this?" and raised the number; fewer is fine.
+
+[switches]
+"core/src/client.rs" = 2
+"desktop/src/backrooms.rs" = 2
+"desktop/src/deeplink.rs" = 5
+"desktop/src/local.rs" = 14
+"desktop/src/main.rs" = 11
+"desktop/src/menu.rs" = 2
+"desktop/src/placement.rs" = 1
+"desktop/src/session.rs" = 3
+"desktop/src/setup.rs" = 9
+"desktop/src/update.rs" = 28
+"ui/src/onboard.rs" = 1
+"ui/src/when.rs" = 2
+"ui/src/widgets.rs" = 1

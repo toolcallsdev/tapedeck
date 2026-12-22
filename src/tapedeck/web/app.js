@@ -1293,7 +1293,7 @@ async function vDiscover(refresh = false) {
   else view.replaceChildren(page("Discover", btn), ...loadingShelves());
   try {
     const asked = TOKEN;
-    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+    const feed = await api(`/api/feed?tz=${new Date().getTimezoneOffset()}${refresh ? "&refresh=1" : ""}`);
     if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
     swrWrite("feed", feed, true);
     if (live()) draw(feed);
@@ -2191,7 +2191,7 @@ async function pDiscover(refresh = false) {
   else view.replaceChildren(head, pSkeleton());
   try {
     const asked = TOKEN;
-    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+    const feed = await api(`/api/feed?tz=${new Date().getTimezoneOffset()}${refresh ? "&refresh=1" : ""}`);
     if (TOKEN !== asked) return;  // signed out (or someone else signed in) while it loaded: neither save nor draw
     swrWrite("feed", feed, true);
     if (live()) draw(feed);

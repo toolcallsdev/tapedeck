@@ -17,6 +17,7 @@ from . import config, http_pool, stream
 from . import outside as outside_mod
 from .covers import CoverCache
 from .feeds import FeedCache
+from .health import SourceHealth, merged
 from .streams import StreamManager
 from .ytm import YTM, Visitor
 
@@ -50,6 +51,7 @@ class Runtime:
         self.streams = streams if streams is not None else StreamManager()
         self.covers = covers if covers is not None else CoverCache()
 
+        self.health = SourceHealth()  # the visitor's failures to start, and play reports
         self._ytm = ytm
         self._outside = outside
         self._visitor = visitor
@@ -149,12 +151,15 @@ class Runtime:
             else:
                 pace = self.shared_ytm()._pace
                 v = Visitor(config.data_dir() / "visitor_id", pace)
-        except BaseException:
+        except BaseException as e:
+            self.health.failed("youtube-visitor-home", e)
             with self._visitor_lock:
                 if self._visitor_inflight is wait_ev:
                     self._visitor_inflight = None
             wait_ev.set()
             raise
+        if isinstance(getattr(v, "health", None), SourceHealth):
+            v.health = self.health  # one record: a visitor that starts at last ends the failure noted above
         with self._visitor_lock:
             stale = self._visitor_gen != gen
             if stale:
@@ -200,12 +205,16 @@ class Runtime:
             try:
                 if not Store().visitor_reporting():
                     continue
-                if not self.shared_visitor().report_play(vid):
+                if self.shared_visitor().report_play(vid):
+                    self.health.answered("youtube-play-reports", 1)
+                else:
+                    self.health.answered("youtube-play-reports", 0)
                     logger.info("YouTube Music gave no play report URL for %s", vid)
             except Exception as e:
                 if not (isinstance(e, (requests.RequestException, OSError, KeyError, ValueError, TypeError))
                         or type(e).__module__.startswith("ytmusicapi")):
                     raise
+                self.health.failed("youtube-play-reports", e)
                 # one line, no traceback: bot checks on a VPN exit fail many reports in a row
                 logger.warning("couldn't report a play to YouTube Music (%s: %s)", type(e).__name__,
                                config.scrub_proxy_secrets(str(e)))
@@ -226,6 +235,13 @@ class Runtime:
                     return
                 self._visitor_worker = t
         self._visitor_q.put(video_id)
+
+    def source_health(self) -> list[dict]:
+        """Every upstream the feed uses: {name, ok, last_ok, last_error, last_error_at, items}. Starts no client."""
+        def live(override, own):
+            return override() if override is not None else own
+        return merged(self, live(self._ytm_override, self._ytm), live(self._outside_override, self._outside),
+                      live(self._visitor_override, self._visitor))
 
     def io_pool(self) -> ThreadPoolExecutor:
         if self._io_executor is None:

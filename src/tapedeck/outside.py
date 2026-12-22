@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 from . import config, covers, spotify
+from .health import SourceHealth
 from .http_pool import TTLCache, thread_session
 from .match import best
 from .models import Track
@@ -424,6 +425,7 @@ class Sources:
         self._pools: dict[str, ThreadPoolExecutor] = {
             s.name: ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"outside-{s.name}") for s in self.sources
         }
+        self.health = SourceHealth()
         self._cache = TTLCache(max_size=CACHE_MAX, clock=lambda: time.monotonic())
         self._lock = self._cache._lock
 
@@ -531,8 +533,10 @@ class Sources:
             for name, job in jobs.items():
                 try:
                     out[name] = [t.to_dict() for t in job.result(timeout=max(0.1, deadline - time.monotonic()))]
+                    self.health.answered(name, len(out[name]))
                 except Exception as e:  # noqa: BLE001 - one service failing (any error) must not cost the others' answers
                     complete = False
+                    self.health.failed(name, e)
                     job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
                     logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__,
                                    config.scrub_proxy_secrets(str(e)))

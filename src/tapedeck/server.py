@@ -370,8 +370,22 @@ def r_spotify(request):
 
 
 # ---- personal ------------------------------------------------------------------------------
+def _listener_tz(request) -> int:
+    """`tz`: minutes behind UTC, 0 when absent. A client that sends it teaches the feed the listener's clock."""
+    raw = request.query_params.get("tz")
+    if raw is None:
+        return 0
+    try:
+        tz = int(raw)
+    except ValueError as e:
+        raise ValueError("tz must be minutes, like JavaScript's getTimezoneOffset()") from e
+    deck(request).learn_clock(tz)
+    return tz
+
+
 def r_feed(request):
     rt = _rt(request)
+    _listener_tz(request)
     feed = deck(request).feed(refresh=request.query_params.get("refresh") == "1")
     if rt is service.default_runtime():
         _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
@@ -555,11 +569,7 @@ def r_history(request):
 
 def r_recap(request):
     q = request.query_params
-    try:
-        tz = int(q.get("tz", 0))
-    except ValueError as e:
-        raise ValueError("tz must be minutes, like JavaScript's getTimezoneOffset()") from e
-    return ok(deck(request).recap(q.get("period", ""), tz))
+    return ok(deck(request).recap(q.get("period", ""), _listener_tz(request)))
 
 
 def r_outside(request):

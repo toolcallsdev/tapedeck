@@ -20,14 +20,18 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from .match import clean_title, norm, song_key
+from .match import ALTERED, UPLOAD_TITLE, altered, clean_title, norm, song_key
 from .models import Track
 from .outside import SOURCE_WEIGHT
+from .store import hour_at
 
 PICKS = 25
 SHELF_SIZE = 20
 SEEDS = 6
 ARTIST_MIXES = 3
+RELEASE_ARTISTS = 10         # your top artists whose pages are read for new releases
+EXPLORE_NEAR = 3             # New to you: artists near this many of yours, EXPLORE_EACH of them each
+EXPLORE_EACH = 3
 EXPLORE_SHARE = 0.2          # of Quick picks, from artists you have never played
 CHURN_DECAY = 0.7            # score kept per earlier impression you didn't act on
 LISTEN_AGAIN_AFTER = 3 * 86400
@@ -35,15 +39,10 @@ OUTSIDE_SEEDS = SEEDS        # ask Spotify/SoundCloud for every seed so their co
 OUTSIDE_NEW_PER_SEED = 15    # songs only another service suggested, matched to YouTube Music, per seed and service
 FOLLOW_AFFINITY = 0.5        # an artist you followed elsewhere, as if you had played them a little
 OUTSIDE_BUDGET = 35.0        # seconds a cold feed build may spend on other services; warm SQLite cache is instant
+FIRST_BUDGET = 4.0           # ...and the very first build, which someone is waiting for; the full one follows it
 RECENT_WINDOW = 7 * 86400    # artists played in the last 7 days get a recency boost in _Ranker
 WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
-
-_VIDEO_UPLOAD_RE = re.compile(
-    r"\b(official\s+(music\s+)?video|lyric\s+video|music\s+video|visuali[sz]er|m/v|(?:video|song|mv)\s+reaction)\b"
-    r"|[\(\[\|]\s*(?:reaction|interview)\b",
-    re.IGNORECASE,
-)
 
 _song_key = song_key  # backward-compatible re-export (preserves variants via match.song_key)
 
@@ -54,6 +53,10 @@ def _d(t: Track | dict) -> dict:
 
 def _lead(t: dict) -> str:
     return norm((t.get("artists") or [""])[0])
+
+
+def _card(t: dict) -> str | None:
+    return t.get("video_id") or t.get("playlist_id") or t.get("album_id") or t.get("artist_id")
 
 
 def _near(t: dict, orbit: set[str]) -> bool:
@@ -114,6 +117,11 @@ def _bucket(hour: int) -> tuple[str, range | tuple]:
     if 18 <= hour < 23:
         return "Tonight", range(18, 23)
     return "Late night", (23, 0, 1, 2, 3, 4)
+
+
+def daypart(now: float, tz_offset_min: int | None = None) -> str:
+    """The part of the day it is for this listener, by the server's clock when theirs is unknown."""
+    return _bucket(hour_at(now, tz_offset_min))[0]
 
 
 def pick_seeds(scores: dict[str, dict], rng: random.Random, n: int = SEEDS, pool: int = 12) -> list[dict]:
@@ -182,12 +190,14 @@ class _Ranker:
 class _Used:
     """Songs already placed on the page, by id and by song key (another upload of the same song)."""
 
-    def __init__(self, banned: set[str], known_keys: set[str]):
+    def __init__(self, banned: set[str], known_keys: set[str], unwanted: frozenset[str] = ALTERED):
         self.banned, self.ids, self.keys = banned, set(), set(known_keys)
+        self.unwanted = unwanted  # altered copies this listener doesn't play (match.ALTERED)
 
     def free(self, t: dict) -> bool:
         v = t.get("video_id")
-        return bool(v) and v not in self.banned and v not in self.ids and _song_key(t) not in self.keys
+        return (bool(v) and v not in self.banned and v not in self.ids and _song_key(t) not in self.keys
+                and not altered(t.get("title") or "") & self.unwanted)
 
     def mark(self, t: dict):
         if t.get("video_id"):
@@ -200,7 +210,7 @@ class _Used:
         if t.get("album"):
             return True
         title = (t.get("title") or "").strip()
-        return bool(title and (t.get("artists") or []) and not _VIDEO_UPLOAD_RE.search(title))
+        return bool(title and (t.get("artists") or []) and not UPLOAD_TITLE.search(title))
 
     def take(self, tracks, n: int, per_artist: int = 3) -> list[dict]:
         """Up to n free songs, at most `per_artist` per lead artist."""
@@ -323,13 +333,15 @@ def _add_affinity(affinity: dict[str, float], name: str, delta: float) -> str:
 
 def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude=None,
           shown: dict[str, float] | None = None, outside=None, resolve=None, outside_artist=None,
-          personal_home=None, catalog=None) -> dict:
+          personal_home=None, catalog=None, outside_budget: float | None = None) -> dict:
     """exclude(track_dict) -> True drops that history entry before anything is derived from it. The agent feed
     passes the privacy filter here, so a private song can't even shape what agents are recommended.
     shown: video_id -> how often earlier feeds showed it (decayed); those sink unless you played them.
     outside(seed) -> {service: [tracks]} and resolve(track) -> YouTube Music audio track: other services' votes
     for the first OUTSIDE_SEEDS seeds (outside.py). outside_artist(seed): the same for artist mixes.
-    catalog() -> YouTube Music's public shelves (YTM.catalog); shown while you have fewer than WARM_UP songs."""
+    catalog() -> YouTube Music's public shelves (YTM.catalog); shown while you have fewer than WARM_UP songs.
+    outside_budget: seconds for other services' songs (OUTSIDE_BUDGET). "partial" in the feed: some
+    lookups were not in yet, so building it again soon gives a better one."""
     rng = rng or random.Random()
     shown = shown or {}
     now = time.time()
@@ -375,11 +387,17 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     known_artists.add(k)
         seeds += picked
     # Day-1 imported Spotify history seeding: top songs from imported listening history seed Genius immediately.
+    partial = False
+    budget = OUTSIDE_BUDGET if outside_budget is None else outside_budget
     if len(seeds) < SEEDS and resolve and hasattr(store, "top_outside_tracks"):
+        lookups_until = time.monotonic() + budget
         taken_artists = {_lead(s["track"]) for s in seeds} - {""}
         taken_vids = {s["track"]["video_id"] for s in seeds if s["track"].get("video_id")}
         for imp in store.top_outside_tracks(max(SEEDS * 4, 24)):
             if len(seeds) >= SEEDS:
+                break
+            if seeds and time.monotonic() > lookups_until:
+                partial = True
                 break
             if exclude and exclude(imp):
                 continue
@@ -406,18 +424,30 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 if k:
                     known_artists.add(k)
     shelves: list[dict] = []
-    used = _Used(banned, known_keys)
+    # Slowed, sped-up and karaoke copies are left out, except the kinds this listener really plays.
+    mine = [e["track"].get("title") or "" for e in scores.values() if e["score"] > 0]
+    plays_altered = collections.Counter(tag for title in mine for tag in altered(title))
+    unwanted = frozenset(tag for tag in ALTERED if plays_altered[tag] < max(2, len(mine) / 20))
+    used = _Used(banned, known_keys, unwanted)
     from .ytm import cover_url  # local import keeps genius testable with a fake ytm
+
+    early = ThreadPoolExecutor(max_workers=1, thread_name_prefix="genius-home")
+    home_job = early.submit(ytm.home)  # read at the end of every feed, so asked for before the queue of paced calls
+    early.shutdown(wait=False)
 
     if seeds or followed:
         pool = _Pool()
         radios: list[tuple[dict, list[dict]]] = []
-        outside_deadline = time.monotonic() + OUTSIDE_BUDGET
+        outside_deadline = time.monotonic() + budget
+        # YouTube Music calls whose need is known early run side by side (YTM still paces them): radios and pages.
+        ahead = ThreadPoolExecutor(max_workers=6, thread_name_prefix="genius-ytm")
+        radio_jobs: dict[str, object] = {}
 
         def radio_for(entry: dict, source: str, *, resolved_seed: dict | None = None) -> list[dict]:
             seed = resolved_seed if resolved_seed is not None else _song_seed(ytm, entry["track"], exclude)
             try:
-                tracks = [_d(t) for t in ytm.radio(seed["video_id"])]
+                job = radio_jobs.pop(seed["video_id"], None)
+                tracks = [_d(t) for t in (job.result() if job else ytm.radio(seed["video_id"]))]
             except Exception:
                 logger.exception("radio for seed %s failed; skipping it", seed.get("video_id"))
                 return []
@@ -430,7 +460,9 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             """Other services' answers for the same seed vote too (Spotify's radio, SoundCloud's related tracks; or
             Spotify's artist radio for a mix). A song already in the pool gains that service's vote, so agreement
             ranks higher; a few new ones are matched to their YouTube Music audio track and join. Returns them."""
-            if time.monotonic() > outside_deadline:  # a cold match cache mustn't make the first feed take minutes
+            nonlocal partial
+            if votes is None and time.monotonic() > outside_deadline:
+                partial = True
                 return []
             if votes is None:
                 try:
@@ -451,8 +483,10 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                         continue
                     hit = by_key.get(k)
                     if not hit and resolve and new < OUTSIDE_NEW_PER_SEED:
+                        # A cold match cache mustn't make a feed take minutes. Songs already on the page still count.
                         if time.monotonic() > outside_deadline:
-                            break
+                            partial = True
+                            continue
                         new += 1
                         hit = resolve(t)
                         if hit:
@@ -478,6 +512,8 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     weight = max(s["score"], 0.1) ** 0.5
                     outside_futs.append((seed, vid, f"radio:{vid}", weight, outside_pool.submit(outside, seed)))
 
+            for _, seed in seed_pairs:
+                radio_jobs.setdefault(seed["video_id"], ahead.submit(ytm.radio, seed["video_id"]))
             for s, seed in seed_pairs:
                 vid = s["track"]["video_id"]
                 tracks = radio_for(s, f"radio:{vid}", resolved_seed=seed)
@@ -488,11 +524,17 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
             for seed, vid, source, weight, fut in outside_futs:
                 remaining = outside_deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 and not fut.done():
+                    partial = True
                     fut.cancel()
                     continue
                 try:
-                    votes = fut.result(timeout=remaining)
+                    votes = fut.result(timeout=max(remaining, 0))
+                except TimeoutError:
+                    logger.warning("other services' songs like %s came too late for this feed", seed.get("video_id"))
+                    partial = True
+                    fut.cancel()
+                    continue
                 except Exception:
                     logger.exception("outside recommendations for %s failed", seed.get("video_id"))
                     fut.cancel()
@@ -519,15 +561,34 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             top_artists.append({"followed": True, "score": 0.0, "track": {
                 "kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}})
         pages: dict[str, dict] = {}
+        page_jobs: dict[str, object] = {}
+
+        def load_pages(ids) -> None:
+            for aid in ids:
+                if aid not in pages and aid not in page_jobs:
+                    page_jobs[aid] = ahead.submit(ytm.artist, aid)
 
         def page(aid: str) -> dict:
             if aid not in pages:
                 try:
-                    pages[aid] = ytm.artist(aid) or {}
+                    job = page_jobs.pop(aid, None)
+                    pages[aid] = (job.result() if job else ytm.artist(aid)) or {}
                 except Exception:
                     logger.exception("artist page for %s unavailable", aid)
                     pages[aid] = {}
             return pages[aid]
+
+        # New releases look past the few artists this feed is seeded from: the rest of your top artists, by how much
+        # you play them.
+        release_artists = [(s["track"]["artist_id"], (s["track"].get("artists") or [""])[0]) for s in top_artists[:5]]
+        by_love = sorted((e["track"] for e in scores.values() if e["score"] > 0 and e["track"].get("artist_id")),
+                         key=lambda t: -affinity.get(_lead(t), 0.0))
+        for t in by_love:
+            if len(release_artists) >= RELEASE_ARTISTS:
+                break
+            if t["artist_id"] not in {a for a, _ in release_artists}:
+                release_artists.append((t["artist_id"], (t.get("artists") or [""])[0]))
+        load_pages(aid for aid, _ in release_artists)
 
         artist_mixes = []
         for s in top_artists[:ARTIST_MIXES]:
@@ -551,7 +612,8 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
         # A row for this time of day: radio from what you play at this hour (YouTube Music's moments and moods).
         moment = None
-        title, hours = _bucket(time.localtime(now).tm_hour)
+        clock = store.clock() if hasattr(store, "clock") else None
+        _, hours = _bucket(hour_at(now, clock))
         at_hour = collections.Counter()
         for v, hs in hist["hours"].items():
             n = sum(c for h, c in hs.items() if h in hours)
@@ -564,7 +626,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 moment_tries += 1
                 tracks = radio_for(scores[v], "moment")
                 if tracks:
-                    moment = (title, scores[v], tracks)
+                    moment = (scores[v], tracks)
                     break
                 if moment_tries >= 3:
                     break
@@ -572,7 +634,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         # Because you played: gather radios BEFORE constructing _Ranker so fresh recent tracks get scored cleanly.
         by_seed = {s["track"]["video_id"]: (s, t) for s, t in radios}
         if moment:
-            by_seed.setdefault(moment[1]["track"]["video_id"], (moment[1], moment[2]))
+            by_seed.setdefault(moment[0]["track"]["video_id"], moment)
         recent = []
         for v in sorted(hist["last"], key=lambda v: -hist["last"][v]):
             if len(recent) >= 2:
@@ -589,6 +651,8 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         # New to you (explore): top songs of related artists you have never played.
         explore: list[dict] = []
         lead = top_artists[0] if top_artists else None
+        explore_near = top_artists[:EXPLORE_NEAR]
+        explore_from: dict[str, str] = {}  # song -> which of your artists it is near
         related = []
         if lead:
             related = [r for r in (page(lead["track"]["artist_id"]).get("related") or {}).get("results") or []
@@ -596,15 +660,25 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             from .ytm import (
                 _track,  # the artist page's song rows have the radio row shape
             )
-            for r in [r for r in related if norm(r.get("title") or "") not in known_artists][:5]:
-                for x in ((page(r["browseId"]).get("songs") or {}).get("results") or [])[:3]:
+            near, near_whom = [], {}
+            for a in explore_near:
+                fresh = [r for r in (page(a["track"]["artist_id"]).get("related") or {}).get("results") or []
+                         if r.get("browseId") and r["browseId"] not in near_whom
+                         and norm(r.get("title") or "") not in known_artists][:EXPLORE_EACH]
+                near += fresh
+                near_whom |= {r["browseId"]: (a["track"].get("artists") or [""])[0] for r in fresh}
+            load_pages(r["browseId"] for r in near)
+            for r in near:
+                for x in ((page(r["browseId"]).get("songs") or {}).get("results") or [])[:5]:
                     try:
                         if x.get("videoId"):
                             explore.append(_d(_track(x)))
+                            explore_from[x["videoId"]] = near_whom[r["browseId"]]
                     except Exception:
                         logger.exception("unreadable song row on artist %s; skipped", r.get("browseId"))
             pool.add("explore", explore, 0.7)
 
+        ahead.shutdown(wait=False)
         recent_artists = {
             _lead(scores[v]["track"])
             for v, ts in hist["last"].items()
@@ -636,7 +710,8 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             gap = now - hist["last"][v]
             if e["score"] > 0 and e["track"].get("title") and gap >= LISTEN_AGAIN_AFTER:
                 again.append((e["score"] * min(gap / 86400, 30) ** 0.5, {**e["track"], "kind": "song"}))
-        again = [t for _, t in sorted(again, key=lambda x: -x[0])][:SHELF_SIZE]
+        again = [t for _, t in sorted(again, key=lambda x: -x[0])]
+        again = again[:2 * SHELF_SIZE]  # serving drops the recently played ones, then cuts to a row (service)
         if again:
             shelves.append({"id": "listen-again", "title": "Listen again", "subtitle": "Favourites you haven't played lately",
                             "owner_only": True, "items": again})
@@ -667,10 +742,13 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                                 "subtitle": f"{name} and artists like them", "seed": s["track"], "items": items})
 
         if moment:
-            title, seed, tracks = moment
+            seed, tracks = moment
+            part = daypart(now, clock)
+            # A container's clock is UTC: the row still fits the hour, but calling it "Late night" would be a guess.
+            guess = clock is None and time.localtime(now).tm_gmtoff == 0
             items = used.take(rank.order(tracks), SHELF_SIZE)
             if items:
-                shelves.append({"id": "moment", "title": title,
+                shelves.append({"id": "moment", "title": "Around this time" if guess else part, "daypart": part,
                                 "subtitle": f"Like {clean_title(seed['track']['title'])}, which you play around now",
                                 "seed": seed["track"], "items": items})
 
@@ -684,41 +762,56 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
         items = used.take(rank.order(explore), SHELF_SIZE, per_artist=2)
         if items and lead:
+            whom = [n for n, _ in collections.Counter(explore_from[t["video_id"]] for t in items).most_common(2) if n]
             shelves.append({"id": "new-to-you", "title": "New to you",
-                            "subtitle": f"Artists you haven't played, near {(lead['track'].get('artists') or [''])[0]}",
-                            "seed": lead["track"], "items": items})
+                            "subtitle": f"Artists you haven't played, near {' and '.join(whom)}",
+                            "seeds": [s["track"] for s in explore_near], "items": items})
 
-        # New from artists you play: singles and albums from this year or last, taking turns between artists.
-        this_year = time.gmtime(now).tm_year
+        # New from artists you play, taking turns between artists. Only the year is known, so from April on "last year"
+        # is too old to call new.
+        today = time.gmtime(now)
+        oldest = today.tm_year - (1 if today.tm_mon <= 3 else 0)
+        all_played = not picked and not any(s.get("followed") for s in top_artists)
         by_artist: dict[str, list] = {}
         seen_albums: set[str] = set()
-        for s in top_artists[:5]:
-            aid = s["track"]["artist_id"]
-            name = (s["track"].get("artists") or [page(aid).get("name") or ""])[0]
+        seen_names: set[tuple[str, str]] = set()  # one release can come under two ids
+        for aid, name in release_artists:
+            name = name or page(aid).get("name") or ""
             for kind in ("singles", "albums"):
                 for r in (page(aid).get(kind) or {}).get("results") or []:
                     year, bid = _year(r.get("year")), r.get("browseId")
-                    if not bid or bid in seen_albums or not year or year < this_year - 1:
+                    name_key = (norm(r.get("title") or ""), norm(name))
+                    if not bid or bid in seen_albums or name_key in seen_names or not year or year < oldest \
+                            or altered(r.get("title") or "") & unwanted:
                         continue
                     seen_albums.add(bid)
+                    seen_names.add(name_key)
                     by_artist.setdefault(aid, []).append((year, {
                         "title": r.get("title") or "", "kind": "album", "album_id": bid, "album": r.get("title") or "",
                         "artists": [name], "artist_id": aid, "cover": cover_url(r.get("thumbnails")), "year": str(year)}))
         groups = [[a for _, a in sorted(g, key=lambda x: -x[0])][:3] for g in by_artist.values()]
         turns = [g[i] for i in range(3) for g in groups if i < len(g)]
         if turns:
-            shelves.append({"id": "new-releases", "title": "New from artists you play",
-                            "subtitle": "Singles and albums from this year and last", "items": turns[:SHELF_SIZE]})
+            shelves.append({"id": "new-releases", "title": "New from artists you play" if all_played else "New from your artists",
+                            "subtitle": f"Singles and albums from {oldest if oldest == today.tm_year else f'{oldest} and {today.tm_year}'}", "items": turns[:SHELF_SIZE]})
 
-        # Albums for you: the albums the ranking keeps landing on, minus ones you already play.
-        album_votes: dict[str, dict] = {}
+        # Albums for you: the albums the ranking keeps landing on, minus ones you already play. A single is named after
+        # its song, which is on the page already; one album can come under two ids.
+        album_votes: dict[tuple[str, str], dict] = {}
+        by_album_id: dict[str, tuple[str, str]] = {}
         for t in ranked[:150]:
             if t.get("video_id") in banned or _song_key(t) in known_keys:
                 continue
             aid, name = t.get("album_id"), t.get("album")
             if not aid or not name or norm(name) in played_albums or aid in seen_albums:
                 continue
-            a = album_votes.setdefault(aid, {"score": 0.0, "item": {
+            if norm(name) == norm(t.get("title") or "") or altered(name) & unwanted:
+                continue
+            # Two ids can be one album (same name and artist), and one id can hold many artists (a compilation).
+            card = by_album_id.setdefault(aid, (norm(name), _lead(t)))
+            if card in seen_names:
+                continue
+            a = album_votes.setdefault(card, {"score": 0.0, "item": {
                 "title": name, "kind": "album", "album_id": aid, "album": name, "artists": (t.get("artists") or [])[:1],
                 "artist_id": t.get("artist_id"), "cover": t.get("cover")}})
             a["score"] += max(rank.score.get(t["video_id"], 0.0), 0.0)
@@ -753,6 +846,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             logger.exception("YouTube Music's public catalog is unavailable")
             public = []
         public = public[: max(1, round(len(public) * show))]
+        partial = partial or any(c.get("partial") for c in public)
         for c in public:
             items, seen_vids, seen_keys = [], set(), set()
             for t in (_d(x) for x in c["items"]):
@@ -770,29 +864,37 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 for t in items:
                     if t.get("video_id"):
                         used.mark(t)
-                sub = ("Popular on YouTube Music right now" if not liked
-                       else "From YouTube Music while Genius learns what you like")
+                sub = c.get("subtitle") or ("Popular on YouTube Music right now" if not liked
+                                            else "From YouTube Music while Genius learns what you like")
                 shelves.append({"id": c["id"], "title": c["title"], "subtitle": sub, "items": items})
                 public_rows += 1
 
     # personal_home(): the home page of the owner's own anonymous visitor, which YouTube Music tunes from the plays
     # tapedeck reports to it (service.report_play). Everyone else gets the anonymous home, the same for all.
-    home, personal = [], False
+    try:
+        everybody = home_job.result()
+    except Exception:
+        logger.exception("YouTube Music home shelves unavailable")
+        everybody = []
+    home, visitor = everybody, False
     if personal_home:
         try:
-            home, personal = personal_home(), True
+            if got := personal_home():
+                home, visitor = got, True
         except Exception:
             logger.exception("your YouTube Music home shelves are unavailable; using the anonymous ones")
-    if not personal:
-        try:
-            home = ytm.home()
-        except Exception:
-            logger.exception("YouTube Music home shelves unavailable")
-            home = []
-    for i, h in enumerate(home[: (3 if seeds or public_rows else 6)]):
+    shared = {_card(_d(x)) for h in everybody for x in h["items"]}
+    titles = {s["title"].lower() for s in shelves}
+    room = 3 if seeds or public_rows else 6
+    for i, h in enumerate(home):
+        if not room:
+            break
+        cards = [_d(x) for x in h["items"]]
+        # A visitor that has learned nothing yet gets everybody's rows: those are not about you.
+        own = visitor and sum(_card(t) in shared for t in cards) * 2 < len(cards)
         items, seen_vids, seen_keys = [], set(), set()
-        for t in (_d(x) for x in h["items"]):
-            if seeds and not personal and not _near(t, orbit):
+        for t in cards:
+            if seeds and not own and not _near(t, orbit):
                 continue
             v = t.get("video_id")
             if v:
@@ -802,19 +904,27 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                 seen_vids.add(v)
                 seen_keys.add(k)
             items.append(t)
-        if seeds and not personal and len(items) < 3:
+        if not items or (seeds and not own and len(items) < 3):
             continue
-        if items:
-            items = items[:SHELF_SIZE]
-            for t in items:
-                if t.get("video_id"):
-                    used.mark(t)
-            if personal:
-                title, subtitle = h["title"], "From YouTube Music, tuned to your plays"
-            else:
-                # Anonymous YouTube Music isn't about you: don't let its "Quick picks" pass for yours.
-                title = "Popular on YouTube Music" if seeds and h["title"].lower() == "quick picks" else h["title"]
-                subtitle = "From YouTube Music, no account"
-            shelves.append({"id": f"ytm-{i}", "title": title, "subtitle": subtitle, "items": items})
+        tuned = own and bool(shared) and sum(_near(t, orbit) for t in items) * 3 >= len(items)
+        # YouTube Music's generic names: its "Quick picks" is not ours, and its "Song mixes" are single songs here.
+        title = {"quick picks": ("Popular on YouTube Music" if seeds or own else h["title"], "More for you"),
+                 "song mixes": ("Popular songs", "Songs for you")}.get(h["title"].lower(), (h["title"],) * 2)[tuned]
+        if not tuned:
+            title = re.sub(r"\s+for you$", "", title, flags=re.IGNORECASE)
+        if title.lower() in titles:
+            continue
+        titles.add(title.lower())
+        items = items[:SHELF_SIZE]
+        for t in items:
+            if t.get("video_id"):
+                used.mark(t)
+        shelves.append({"id": f"ytm-{i}", "title": title, "source": "youtube-visitor" if own else "youtube", "subtitle":
+                        "From YouTube Music, tuned to your plays" if tuned else "From YouTube Music, no account",
+                        "items": items})
+        room -= 1
 
-    return {"generated": time.time(), "cold_start": not (seeds or followed), "shelves": shelves}
+    for s in shelves:  # where a row comes from, for clients and for whoever checks the feed
+        s.setdefault("source", "history" if s["id"] == "listen-again" else
+                     "youtube" if s["id"].startswith("catalog-") else "genius")
+    return {"generated": time.time(), "cold_start": not (seeds or followed), "shelves": shelves, "partial": partial}

@@ -1002,13 +1002,16 @@ def test_genius_song_key_delegates_to_match_and_preserves_variants():
     )
 
 
-def test_genius_recent_because_you_played_tracks_are_scored_by_ranker(tmp_path):
+def test_genius_recent_because_you_played_tracks_are_scored_by_ranker(tmp_path, monkeypatch):
     import random
 
     from tapedeck import genius
     from tapedeck.models import Track
     from tapedeck.store import Store
 
+    # Mid-afternoon: around 5:00 and 18:00 the older plays fall into another part of the day, which has a row of its own.
+    now = time.mktime((2026, 12, 22, 15, 0, 0, 0, 0, -1))
+    monkeypatch.setattr(time, "time", lambda: now)
     s = Store(tmp_path / "g.db")
     base_ts = time.time() - 500
     # 7 higher-scoring older songs + 1 most recent song R with lower score (excluded from pick_seeds)

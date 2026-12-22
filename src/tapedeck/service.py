@@ -21,6 +21,7 @@ from . import (
     bulk,
     config,
     exports,
+    genius,
     importer,
     navidrome,
     outside,
@@ -29,7 +30,8 @@ from . import (
 )
 from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedCache
 from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
-from .genius import _song_key, build
+from .genius import _song_key, build, daypart
+from .health import local as local_source
 from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
@@ -52,6 +54,7 @@ logger = logging.getLogger("tapedeck")
 
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{22})$")
+RECENT_ROW = 20  # songs in Discover's Recently played
 PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
@@ -645,6 +648,7 @@ class Deck:
         account: whose data. Agents always see the owner account's data, filtered."""
         self.scope = scope
         self.account = account if scope == "owner" else OWNER
+        self.background = False  # feeds.py: set on the Decks that build feeds nobody is waiting for
         self.admin = scope == "owner" and self.account == OWNER  # the owner account itself, not the admin role (admin.py)
         # Feed cache key: the existing "owner"/"agent" keys stay the same for the owner account.
         self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
@@ -966,6 +970,15 @@ class Deck:
         refresh = refresh and self.scope == "owner"  # agents can't force expensive rebuilds
         return self.runtime.feeds.get_feed(self, refresh=refresh, wait=_wait, make_deck=_deck_factory(self.runtime))
 
+    def learn_clock(self, tz_offset_min: int) -> None:
+        """The listener's minutes behind UTC, from a client. News rebuilds the feed, for its time-of-day row."""
+        if self.scope != "owner":
+            return
+        now, before = time.time(), self.store.clock()
+        if self.store.set_clock(clamp(tz_offset_min, -900, 900, 0)) and (
+                before is None or daypart(now, before) != daypart(now, self.store.clock())):
+            self._start_spare(promote=True, fresh=True)
+
     def _sig(self) -> str:
         return "" if self.scope == "owner" else self.filter.signature
 
@@ -973,12 +986,14 @@ class Deck:
         exclude = None if self.scope == "owner" else self.filter.hidden
         out = self.runtime.shared_outside()
         use_visitor = self.admin and self.store.visitor_reporting()
+        # The first feed is built for somebody looking at a skeleton; feeds.py builds the full one behind it.
+        first = self.scope == "owner" and self.runtime.feeds.get(self.key) is None
         return build(self.store, self.ytm, self.log.owned(), random.Random(), exclude=exclude,
                      shown=shown, outside=out.similar,
                      outside_artist=out.artist_similar,
                      resolve=lambda t: resolve_outside(self.ytm, self.store, t),
                      personal_home=(lambda: self.runtime.shared_visitor().home()) if use_visitor else None,
-                     catalog=self.ytm.catalog)
+                     catalog=lambda: self.ytm.catalog(patient=self.background), outside_budget=genius.FIRST_BUDGET if first else None)
 
     def _take_spare(self, sig: str) -> dict | None:
         return self.runtime.feeds.take_spare(self, sig)
@@ -1005,10 +1020,35 @@ class Deck:
         shelves = flt.feed(base["shelves"])
         owned = self.log.owned()
         liked = self.store.liked()
+        # A cached feed can outlive the part of the day its row was built for: "Tonight" is not served at breakfast.
+        part = daypart(time.time(), self.store.clock())
+        shelves = [s for s in shelves if s.pop("daypart", part) == part]
+        if self.scope == "owner":
+            shelves = self._with_recent(shelves)
         for s in shelves:
             items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
             s["items"] = flt.catalog(items, owned, liked)
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
+
+    def _with_recent(self, shelves: list[dict]) -> list[dict]:
+        """Recently played and Jump back in, under Quick picks. Read from history on every open, because a cached feed
+        would show what you had played half an hour ago. Listen again gives way to them."""
+        no = self.store.disliked()
+        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no
+                 and t.get("title")]  # a play whose details couldn't be fetched has none, and the apps need one
+        songs, albums = songs[:RECENT_ROW], self.store.recent_albums()
+        rows = []
+        if len(songs) >= 3:
+            rows.append({"id": "recently-played", "title": "Recently played", "source": "history", "items": songs})
+        shown = {t["video_id"] for t in songs} if rows else set()
+        shelves = [s if s["id"] != "listen-again" else
+                   {**s, "items": [t for t in s["items"] if t.get("video_id") not in shown][:RECENT_ROW]} for s in shelves]
+        shelves = [s for s in shelves if s["items"]]
+        if albums:
+            rows.append({"id": "jump-back-in", "title": "Jump back in", "source": "history",
+                         "subtitle": "Albums you've been playing", "items": albums})
+        at = 1 if shelves and shelves[0]["id"] == "genius-mix" else 0
+        return [*shelves[:at], *rows, *shelves[at:]]
 
     def _library_rows(self) -> list[dict]:
         rows = [{"video_id": r["video_id"], "title": r["title"],
@@ -1739,6 +1779,15 @@ class Deck:
             return "url", resolve_stream(video_id)
         return "url", self.runtime.streams.resolve(video_id)
 
+    def _sources(self, downloads: int) -> list[dict]:
+        """Everything the feed is built from and whether it answers (health.py), for the owner."""
+        st = self.store
+        return [*self.runtime.source_health(),
+                local_source("history", st.count_events(("play",))), local_source("likes", len(st.liked())),
+                local_source("library", downloads, None if config.library().is_dir() or not downloads
+                             else "the music folder is not there"), local_source("taste-picks", len(st.picks())),
+                local_source("spotify-history", st.outside_stats("spotify")["plays"])]
+
     def status(self) -> dict:
         import yt_dlp
 
@@ -1759,6 +1808,7 @@ class Deck:
                 pinfo = config.proxy_info()
                 s["proxy_configured"] = pinfo["configured"]
                 s["proxy_url"] = pinfo["url"]
+                s["sources"] = self._sources(s["downloads"])
         else:
             s["downloads"] = len(self._library_rows()) if self.perms.get("library") else None
         return s

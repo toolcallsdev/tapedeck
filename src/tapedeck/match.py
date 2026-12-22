@@ -24,6 +24,7 @@ from .models import Track
 CREDIT = (r"feat|ft|featuring|prod|produced by|remaster(?:ed)?|digitally remastered|bonus track|single version|"
           r"album version|radio edit|edit|mono|stereo|official(?: audio| video| music video)?|audio|lyrics?|video|"
           r'from\s+["\'“‘]|from\s+the\s+(?:original|motion picture|soundtrack|film|movie|series|show|musical|album|ep|ost)\b|'
+          r"from\s+.*\b(?:movie|film|album|score|soundtrack)\b|"
           r"soundtrack(?: version)?|original motion picture|motion picture|deluxe(?: edition| version)?|"
           r"anniversary(?: edition)?|studio version|original version|visualizer|explicit")
 VARIANT = (r"vocals? only|voice only|vocals?|acapella|a cappella|acappella|no music|without music|with music|"
@@ -32,6 +33,9 @@ VARIANT = (r"vocals? only|voice only|vocals?|acapella|a cappella|acappella|no mu
            r"piano|lo-?fi|dub|reprise|medley|intro|mashup")
 ALBUM_VARIANT = re.compile(r"\b(?:live (?:at|in|from|on)|unplugged|vocals? only|acapella|a cappella|no music|"
                            r"instrumental|karaoke|sped up|slowed|nightcore)\b", re.IGNORECASE)
+# Copies made by changing somebody else's recording, or singing over it. Real versions (live, acoustic, remix, vocals
+# only) are not in here.
+ALTERED = frozenset({"slowed", "sped up", "reverb", "nightcore", "8d", "bass boosted", "karaoke", "cover"})
 TAG = re.compile(rf"\b(?:{CREDIT}|{VARIANT})\b", re.IGNORECASE)
 VARIANT_RE = re.compile(rf"\b(?:{VARIANT})\b", re.IGNORECASE)
 WHOLE_GROUP = re.compile(r"\s*(?:clean|clean version|explicit|hd|version)\s*", re.IGNORECASE)  # only as an entire bracket
@@ -45,6 +49,13 @@ _WITH_CREDIT = re.compile(r"^\s*with\s+(.+?)\s*$", re.IGNORECASE)
 _VIDEO_WORDS = re.compile(
     r"\s*[\(\[]\s*(official[^\)\]]*|(music |lyric |lyrics |hd |4k )?video|visuali[sz]er|lyrics?|audio|"
     r"official audio|explicit video|mv|m/v)\s*[\)\]]|\s+[-|–]\s+(official|lyrics?|visuali[sz]er)\b.*$", re.IGNORECASE)
+# A title only a raw video upload has: "[Official Music Video]", "(Lyric Video)", "(Reaction)".
+UPLOAD_TITLE = re.compile(
+    r"\b(official\s+(music\s+)?video|lyric\s+video|music\s+video|visuali[sz]er|m/v|(?:video|song|mv)\s+reaction)\b"
+    r"|[\(\[\|]\s*(?:reaction|interview)\b",
+    re.IGNORECASE,
+)
+
 LETTERS = str.maketrans({"ı": "i", "ی": "ي", "ى": "ي", "ے": "ي", "ک": "ك", "ة": "ه", "ہ": "ه", "ۀ": "ه",
                          "ـ": "", "ﷺ": "", "&": " and "})
 THRESHOLD = 0.8
@@ -98,6 +109,12 @@ def variants(title: str, album: str | None = None) -> set[str]:
     if album:  # albums only count strong markers; "(Music From The Motion Picture)" is not a version
         found |= {_canon(v) for v in ALBUM_VARIANT.findall(album)}
     return found
+
+
+@functools.lru_cache(maxsize=16384)
+def altered(title: str) -> frozenset[str]:
+    """How a title says its recording was altered: {"slowed", "reverb"} for "Cry (Slowed + Reverb)"."""
+    return ALTERED & variants(title)
 
 
 def _fold(s: str) -> str:

@@ -27,6 +27,13 @@ from .privacy import key
 EVENTS = ("play", "finish", "skip", "like", "unlike", "dislike")
 WEIGHT = {"play": 0.3, "finish": 1.0, "skip": -1.0}
 HALF_LIFE_DAYS = 14.0
+
+
+def hour_at(ts: float, tz_offset_min: int | None) -> int:
+    """The hour of the day at `ts` for a listener that many minutes behind UTC; on this server's clock when unknown."""
+    return (time.localtime(ts) if tz_offset_min is None else time.gmtime(ts - tz_offset_min * 60)).tm_hour
+
+
 RULE_KINDS = ("song", "artist", "album")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
@@ -1576,6 +1583,7 @@ class Store:
         artists: dict[str, collections.Counter] = {}
         if keep is not None and not keep:
             return {"last": last, "hours": hours, "artists": artists}
+        tz = self.clock()
         for r in self.db.execute(
             "SELECT video_id, artist, artists_json, artist_id, event, ts FROM events"
             " WHERE account=? AND event IN ('play','finish','skip')",
@@ -1587,7 +1595,7 @@ class Store:
             ev = r["event"]
             if ev in ("play", "finish"):
                 last[v] = max(last.get(v, 0.0), r["ts"])
-                hours.setdefault(v, collections.Counter())[time.localtime(r["ts"]).tm_hour] += 1
+                hours.setdefault(v, collections.Counter())[hour_at(r["ts"], tz)] += 1
             arts = _row_artists(r)
             lead = norm(arts[0]) if arts else ""
             for k in {r["artist_id"], lead} - {None, ""}:
@@ -1808,6 +1816,17 @@ class Store:
         )
         return [{**_event_track(r), "ts": r["ts"]} for r in rows]
 
+    def recent_albums(self, n: int = 12) -> list[dict]:
+        """Album cards for the albums you last played at least two different songs from, newest first."""
+        rows = self.db.execute(  # the bare columns are those of the MAX(ts) row (sqlite.org/lang_select.html#bareagg)
+            "SELECT MAX(ts) AS last, album_id, album, artist, artists_json, artist_id, cover FROM events"
+            " WHERE account=? AND event='play' AND ts>=? AND album_id LIKE 'MPRE%' AND album IS NOT NULL"
+            " GROUP BY album_id HAVING COUNT(DISTINCT video_id) >= 2 ORDER BY last DESC LIMIT ?",
+            (self.account, time.time() - self.RECENT_DAYS * 86400, n),
+        )
+        return [{"kind": "album", "title": r["album"], "album": r["album"], "album_id": r["album_id"],
+                 "artists": _row_artists(r)[:1], "artist_id": r["artist_id"], "cover": r["cover"]} for r in rows]
+
     def playlist_covers_many(self, playlist_ids: list[str], limit: int = 4) -> dict[str, list[str]]:
         """Up to `limit` distinct cover URLs per playlist, in slot order, in one SQLite query."""
         pids = list(dict.fromkeys(playlist_ids))
@@ -1842,6 +1861,22 @@ class Store:
     def session_count(self) -> int:
         """Devices signed in with this account's username and password."""
         return self.db.execute("SELECT COUNT(*) FROM sessions WHERE account=?", (self.account,)).fetchone()[0]
+
+    # ---- the listener's clock ----------------------------------------------------------------
+    # A server in a container runs in UTC, so its own clock says nothing about the listener's evening. Clients send
+    # JavaScript's getTimezoneOffset() (minutes behind UTC) with the feed and the recap; the last one is kept.
+    def clock(self) -> int | None:
+        """The listener's minutes behind UTC, or None when no client has said."""
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"clock:{self.account}",)).fetchone()
+        return int(json.loads(row[0])) if row else None
+
+    def set_clock(self, tz_offset_min: int) -> bool:
+        """True when this is news."""
+        if self.clock() == tz_offset_min:
+            return False
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (f"clock:{self.account}", json.dumps(tz_offset_min)))
+        self.db.commit()
+        return True
 
     def display_name(self) -> str | None:
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"profile:{self.account}",)).fetchone()

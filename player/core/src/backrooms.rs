@@ -6,6 +6,9 @@ pub enum DeepLink {
     Play { id: String, seconds: u32 },
     Pair { origin: String, code: String },
     Follow { origin: String, host: String, token: String },
+    /// A jam or a playlist that came through the Backrooms, by its code there.
+    Jam { code: String },
+    Shared { code: String },
 }
 
 // iced can print messages in debug mode. Never expose the URL, pairing code or bearer.
@@ -17,6 +20,11 @@ impl std::fmt::Debug for DeepLink {
 
 pub fn video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+/// A code the Backrooms gives a jam (12 long) or a playlist (22).
+pub fn shared_code(code: &str, len: usize) -> bool {
+    code.len() == len && code.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 
 pub fn trusted_origin(raw: &str) -> Option<String> {
@@ -81,6 +89,8 @@ impl DeepLink {
                 }
                 Self::Follow { origin, host, token }
             }
+            ("jam", "" | "/") => Self::Jam { code: q.remove("code").filter(|c| shared_code(c, 12))? },
+            ("shared", "" | "/") => Self::Shared { code: q.remove("code").filter(|c| shared_code(c, 22))? },
             _ => return None,
         };
         q.is_empty().then_some(link)
@@ -269,6 +279,8 @@ mod tests {
         let link = DeepLink::parse(follow).unwrap();
         assert!(matches!(link, DeepLink::Follow { .. }));
         assert!(!format!("{link:?}").contains("synthetic"));
+        assert!(matches!(DeepLink::parse("tapedeck://jam?code=K7QMZ2XH4PNA"), Some(DeepLink::Jam { code }) if code == "K7QMZ2XH4PNA"));
+        assert!(matches!(DeepLink::parse("tapedeck://shared?code=abcdefghijk-lmnop_qrst"), Some(DeepLink::Shared { .. })));
         for bad in [
             pair.replace("pair?", "pair:9000?"),
             pair.replace("pair?", "pair/../?"),
@@ -280,6 +292,10 @@ mod tests {
             follow.replace("127.0.0.1", "localhost.example"),
             follow.replace("127.0.0.1", "user@localhost"),
             follow.replace("synthetic", ""),
+            "tapedeck://jam?code=K7QMZ2XH4PN".into(),
+            "tapedeck://jam?code=K7QMZ2XH%2FPNA".into(),
+            "tapedeck://jam?code=K7QMZ2XH4PNA&go=1".into(),
+            "tapedeck://shared?code=K7QMZ2XH4PNA".into(),
             "tapedeck://play/..%2Fanything".into(),
             "tapedeck://play/dQw4w9WgXcQ?t=-1".into(),
             "tapedeck://play/dQw4w9WgXcQ?t=NaN".into(),

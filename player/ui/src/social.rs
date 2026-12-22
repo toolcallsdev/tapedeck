@@ -166,8 +166,17 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
-/// The code in a link to a shared playlist or a jam, on any address (`…/#/shared/<code>`, `…/#/jam/<code>`).
+/// The code in a link to a shared playlist or a jam, on any address (`…/#/shared/<code>`, `…/#/jam/<code>`) or from
+/// the Backrooms (`https://thebackrooms.app/listen/jam/<code>`).
 pub fn link(q: &str) -> Option<Link> {
+    use tapedeck_core::backrooms::shared_code;
+    if let Some((kind, code)) = q.trim().strip_prefix("https://thebackrooms.app/listen/").and_then(|r| r.split_once('/')) {
+        return match kind {
+            "jam" if shared_code(code, 12) => Some(Link::Jam(format!("br-{code}"))),
+            "playlist" if shared_code(code, 22) => Some(Link::List(format!("br-{code}"))),
+            _ => None,
+        };
+    }
     let (_, rest) = q.trim().split_once("#/")?;
     let (kind, code) = rest.split_once('/')?;
     let code: String = code.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
@@ -371,6 +380,9 @@ impl App {
     fn jam_follow(&mut self, s: JamState, new: bool) -> Task<Message> {
         let offset = now_ms() - s.server_now_ms;
         let ended = s.state == "ended";
+        if new && !ended {
+            self.take_control(); // Listen Along would go on moving the player too
+        }
         match &mut self.social.jam {
             Some(j) if j.state.id == s.id => {
                 // An answer that took longer than one already here is older news.
@@ -746,7 +758,9 @@ mod tests {
     fn links_to_lists_and_jams_are_read_on_any_address() {
         assert_eq!(link("http://192.168.1.5:4540/#/shared/AbC-12_x"), Some(Link::List("AbC-12_x".into())));
         assert_eq!(link("https://music.example.com/#/jam/K7QMZ2XH4PNA?x=1"), Some(Link::Jam("K7QMZ2XH4PNA".into())));
-        for no in ["https://music.youtube.com/playlist?list=PL1", "http://h/#/shared/", "http://h/#/library/x", "jam"] {
+        assert_eq!(link("https://thebackrooms.app/listen/jam/K7QMZ2XH4PNA"), Some(Link::Jam("br-K7QMZ2XH4PNA".into())));
+        assert_eq!(link(" https://thebackrooms.app/listen/playlist/abcdefghijk-lmnop_qrst"), Some(Link::List("br-abcdefghijk-lmnop_qrst".into())));
+        for no in ["https://thebackrooms.app/listen/bob/K7QMZ2XH4PNA", "https://thebackrooms.app/listen/jam/short", "https://music.youtube.com/playlist?list=PL1", "http://h/#/shared/", "http://h/#/library/x", "jam"] {
             assert_eq!(link(no), None, "{no}");
         }
     }

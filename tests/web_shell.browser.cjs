@@ -226,6 +226,10 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.keyboard.press("ArrowRight");
     ok(await page.evaluate(() => S.kind) === "albums", "and the arrow keys move along them");
 
+    // A link from the Backrooms, pasted into the search field, opens what it points to.
+    same(await page.evaluate(() => { const at = []; for (const u of ["jam/K7QMZ2XH4PNA", "playlist/abcdefghijk-lmnop_qrst", "bob/K7QMZ2XH4PNA"]) { field.focus(); field.value = `https://thebackrooms.app/listen/${u}`; searchFor(field.value, false); at.push([location.hash, document.activeElement === field, qClear.hidden]); } return at; }),
+      [["#/jam/br-K7QMZ2XH4PNA", false, true], ["#/shared/br-abcdefghijk-lmnop_qrst", false, true], ["#/search", true, true]], "a pasted Backrooms link opens the jam or the playlist");
+
     // Pages that draw inside a box of their own come back at their height too, and show what plays.
     await page.evaluate(() => { S.kind = "all"; location.hash = "#/discover"; });
     await page.locator("#view .shelf .card").first().waitFor();

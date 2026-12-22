@@ -2901,7 +2901,7 @@ impl App {
         }
     }
 
-    fn take_control(&mut self) {
+    pub(crate) fn take_control(&mut self) {
         self.following = None;
         self.playback_intent += 1;
     }
@@ -7160,7 +7160,11 @@ mod tests {
     fn a_jam_gets_songs_it_can_take_and_answers_find_their_place() {
         use crate::social::{Msg as So, Sharing};
         let (mut app, _) = test_app();
+        app.following = Some("bob".into());
+        let _ = app.update(so(So::Entered(false, Err("That jam is over".into()))));
+        assert!(app.following.is_some(), "no jam, so listening along goes on");
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 0.0)))));
+        assert!(app.following.is_none(), "a jam takes over from listening along");
         assert!(app.jam_add(&[Track { video_id: None, ..song("x", "c") }], false).is_some());
         assert!(toast_is(&app, "These songs can't be played right now."));
         app.social.sharing = Some(Sharing { pid: "b".into(), name: "B".into(), share: Load::Loading, people: vec![], busy: false });

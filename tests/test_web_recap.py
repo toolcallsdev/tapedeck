@@ -1,4 +1,4 @@
-"""The web player's recap page is a big hero card with two ranked lists below, not a grid of stat boxes."""
+"""Profile shows your Wrapped as story cards, and the story plays, pauses, saves and closes (tests/web_recap.browser.cjs)."""
 import os
 import shutil
 import subprocess
@@ -7,7 +7,7 @@ import pytest
 from test_web_repeat import find_playwright_and_chromium, repo
 
 
-def test_recap_page_in_a_real_browser():
+def test_wrapped_in_a_real_browser():
     core, chromium = find_playwright_and_chromium()
     if not shutil.which("node") or not core or not chromium:
         pytest.skip("needs node, playwright-core and a headless Chromium")

@@ -1,5 +1,12 @@
-@font-face{font-family:"Phosphor";src:url("phosphor.woff2") format("woff2");font-weight:normal;font-style:normal;font-display:block}
-.ph{font-family:"Phosphor"!important;speak:never;font-style:normal;font-weight:normal;font-variant:normal;text-transform:none;line-height:1;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+/* Phosphor icons (MIT, phosphor-LICENSE), cut down to the glyphs listed here: a new icon needs its line below and the fonts
+   cut again from Phosphor.ttf (every code) and Phosphor-Fill.ttf (the ones marked "fill"):
+   pyftsubset <ttf> --unicodes=<codes> --flavor=woff2 --layout-features= --no-hinting --output-file=<woff2>
+   Browsers keep a font for a year: raise ?v= here, in index.html and in sw.js when it changes.
+   fill: play pause skip-back skip-forward heart music-notes download-simple house books broadcast check-circle warning speaker-high speaker-low arrow-circle-down users users-three */
+@font-face{font-family:"Phosphor";src:url("phosphor.woff2?v=2") format("woff2");font-display:block}
+@font-face{font-family:"Phosphor Fill";src:url("phosphor-fill.woff2?v=2") format("woff2");font-display:block}
+.ph{font-family:"Phosphor"!important;speak:never;font-style:normal;font-weight:normal;font-variant:normal;text-transform:none;letter-spacing:0;line-height:1;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+.ph.fill{font-family:"Phosphor Fill"!important}
 .ph.ph-play:before{content:"\e3d0"}
 .ph.ph-pause:before{content:"\e39e"}
 .ph.ph-skip-back:before{content:"\e5a4"}
@@ -15,30 +22,26 @@
 .ph.ph-vinyl-record:before{content:"\ecac"}
 .ph.ph-list-checks:before{content:"\eadc"}
 .ph.ph-shield-check:before{content:"\e40c"}
-.ph.ph-gear:before{content:"\e270"}
 .ph.ph-arrow-clockwise:before{content:"\e036"}
 .ph.ph-trash:before{content:"\e4a6"}
 .ph.ph-arrow-counter-clockwise:before{content:"\e038"}
 .ph.ph-music-notes:before{content:"\e340"}
 .ph.ph-x:before{content:"\e4f6"}
-.ph.ph-spotify-logo:before{content:"\e66e"}
-.ph.ph-robot:before{content:"\e762"}
 .ph.ph-user-circle:before{content:"\e4c4"}
 .ph.ph-caret-left:before{content:"\e138"}
+.ph.ph-caret-right:before{content:"\e13a"}
+.ph.ph-caret-down:before{content:"\e136"}
 .ph.ph-warning:before{content:"\e4e0"}
 .ph.ph-plus:before{content:"\e3d4"}
 .ph.ph-speaker-high:before{content:"\e44a"}
+.ph.ph-speaker-low:before{content:"\e44c"}
+.ph.ph-speaker-x:before{content:"\e45c"}
 .ph.ph-queue:before{content:"\e6ac"}
 .ph.ph-arrows-out-simple:before{content:"\e0a6"}
 .ph.ph-dots-six-vertical:before{content:"\eae2"}
-@font-face{font-family:"Phosphor Fill";src:url("phosphor-fill.woff2") format("woff2");font-weight:normal;font-style:normal;font-display:block}
-.ph.fill{font-family:"Phosphor Fill"!important}
-.ph.ph-caret-down:before{content:"\e136"}
-.ph.ph-caret-right:before{content:"\e13a"}
 .ph.ph-arrow-circle-down:before{content:"\e028"}
 .ph.ph-clock-counter-clockwise:before{content:"\e1a0"}
 .ph.ph-microphone-stage:before{content:"\e75c"}
-.ph.ph-x-circle:before{content:"\e4f8"}
 .ph.ph-sign-out:before{content:"\e42a"}
 .ph.ph-user:before{content:"\e4c2"}
 .ph.ph-wifi-high:before{content:"\e4ea"}
@@ -49,7 +52,6 @@
 .ph.ph-repeat-once:before{content:"\e3f8"}
 .ph.ph-copy:before{content:"\e1ca"}
 .ph.ph-calendar-blank:before{content:"\e10a"}
-.ph.ph-image:before{content:"\e2ca"}
 .ph.ph-playlist:before{content:"\e6aa"}
 .ph.ph-check:before{content:"\e182"}
 .ph.ph-users:before{content:"\e4d6"}
@@ -72,3 +74,8 @@
 .ph.ph-play-circle:before{content:"\e3d2"}
 .ph.ph-users-three:before{content:"\e68e"}
 .ph.ph-headphones:before{content:"\e2a6"}
+.ph.ph-house:before{content:"\e2c2"}
+.ph.ph-books:before{content:"\e758"}
+.ph.ph-shuffle:before{content:"\e422"}
+.ph.ph-broadcast:before{content:"\e0f2"}
+.ph.ph-hard-drives:before{content:"\e2a0"}

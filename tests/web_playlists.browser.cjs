@@ -28,6 +28,7 @@ const server = http.createServer(async (req, res) => {
   if (p.startsWith("/api/")) {
     if (p === "/api/whoami") return send(res, 200, { scope: "owner", username: "t" });
     if (p === "/api/library") return send(res, 200, SONGS);
+    if (p === "/api/feed") return send(res, 200, { shelves: [] });
     if (p === "/api/cover") { res.writeHead(200, { "Content-Type": "image/svg+xml" }); return res.end(art(url.searchParams.get("u") || "")); }
     if (p.startsWith("/api/my/playlists") || p.startsWith("/api/playlists/")) {
       if (forbid) return send(res, 403, { error: "playlists is owner-only" });
@@ -77,13 +78,15 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     page.on("pageerror", (e) => { throw new Error("pageerror: " + e.message); });
     const SHOTS = process.env.SHOTS_DIR;
     const shot = (name) => (SHOTS ? page.screenshot({ path: path.join(SHOTS, name) }) : null);
-    const row = (title) => page.locator("tr", { hasText: title });
+    const row = (title) => page.locator(".song", { hasText: title });
+    const more = async (label) => { await page.locator("#view .band-bar button[title^=\"More for\"]").click(); await page.locator("#menu button", { hasText: label }).click(); };
+    const names = () => page.locator("#side-pl a[data-pl] b").allTextContents();
+    const rename = async (to) => { await more("Rename"); await page.locator(".title-field").fill(to); await page.keyboard.press("Enter"); };
     const menu = () => page.locator("#menu button").allTextContents().then((l) => l.map((s) => s.trim()));
 
     await page.goto(base + "/#/library");
     await row("Alpha").waitFor();
-    same(await page.locator("#side-pl .side-h").allTextContents(), ["Playlists"], "the sidebar has a Playlists section");
-    same(await page.locator("#side-pl button").allTextContents(), ["New playlist"], "it starts with only the New playlist row");
+    same(await page.locator("#side-pl b").allTextContents(), ["Liked Songs", "Downloads"], "Your Library starts with Liked Songs and Downloads");
 
     // 1. Right-click a song: Add to playlist is the first item and opens a second menu in the same place.
     await row("Alpha").click({ button: "right" });
@@ -92,21 +95,25 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.locator("#menu button", { hasText: "Add to playlist" }).click();
     same(await menu(), ["New playlist"], "the second menu lists New playlist (no playlists yet)");
     const at2 = await page.locator("#menu").boundingBox();
-    ok(Math.abs(at.x + at.width - (at2.x + at2.width)) < 2 && Math.abs(at.y - at2.y) < 2, "the second menu opens where the first one was (same right edge and top)");
+    ok(Math.abs(at.x - at2.x) < 2 && (Math.abs(at.y - at2.y) < 2 || Math.abs(at.y + at.height - at2.y - at2.height) < 2), "the second menu opens where the first one was");
     await page.locator("#menu button", { hasText: "New playlist" }).click();
     await page.waitForFunction(() => location.hash.startsWith("#/my/"));
     await page.locator("#view h1", { hasText: "New playlist" }).waitFor();
     ok(/Added to New playlist/.test(await page.locator("#toast").textContent()), "toast: Added to New playlist");
     await row("Alpha").waitFor();
-    same(await page.locator("#view .hero .muted").allTextContents(), ["Playlist", "1 song"], "the new playlist page shows 1 song");
-    same(await page.locator("#side-pl a").allTextContents(), ["New playlist"], "the sidebar lists the new playlist");
+    same(await page.locator("#view :is(.band-k, .band-m)").allTextContents(), ["Playlist", "1 song, 4 min"], "the new playlist page shows 1 song");
+    same(await names(), ["New playlist"], "the sidebar lists the new playlist");
     ok(await page.locator("#side-pl a.active").count() === 1, "and marks it as the open page");
 
     // 2. A playlist can be renamed from its page; the + on a row adds more songs to it.
-    page.once("dialog", (d) => d.accept("Road trip"));
-    await page.locator("#view .hero .btn", { hasText: "Rename" }).click();
+    await more("Rename");
+    await page.locator(".title-field").fill("Not this");
+    await page.keyboard.press("Escape");
+    ok(await page.locator("#view h1", { hasText: "New playlist" }).isVisible(), "Escape leaves the name as it was");
+    await rename("Road trip");
     await page.locator("#view h1", { hasText: "Road trip" }).waitFor();
-    same(await page.locator("#side-pl a").allTextContents(), ["Road trip"], "renaming shows in the sidebar");
+    await page.locator("#side-pl a", { hasText: "Road trip" }).waitFor();
+    same(await names(), ["Road trip"], "renaming shows in the sidebar");
     await page.evaluate(() => { location.hash = "#/library"; });
     await row("Bravo").waitFor();
     await row("Bravo").locator('button[title="Add to playlist"]').click();
@@ -124,12 +131,12 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.locator("#menu button", { hasText: "Road trip" }).click();
     await page.locator("#toast", { hasText: "Already in Road trip" }).waitFor();
     ok(true, "picking a ticked playlist says Already in Road trip")
-    await page.locator("#side-pl button").click();  // a second, empty playlist, opened
+    await page.click("#lib-add");  // a second, empty playlist, opened
+    await page.locator("#menu button", { hasText: "New playlist" }).click();
     await page.waitForFunction(() => location.hash === "#/my/td-2");
-    await page.locator("#view .empty", { hasText: "No songs yet. Press + on any song, or right-click it, to add it here." }).waitFor();
+    await page.locator("#view .empty", { hasText: "Press + on any song, or right-click it, to add it here." }).waitFor();
     ok(true, "an empty playlist says how to add songs");
-    page.once("dialog", (d) => d.accept("Late night"));
-    await page.locator("#view .hero .btn", { hasText: "Rename" }).click();
+    await rename("Late night");
     await page.locator("#side-pl a", { hasText: "Late night" }).waitFor();
     await page.evaluate(() => { location.hash = "#/library"; });
     await row("Delta").waitFor();
@@ -141,7 +148,8 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.locator("body").click({ position: { x: 700, y: 5 } });
     await page.evaluate(() => { location.hash = "#/my/td-1"; });
     await row("Bravo").waitFor();
-    same(await page.locator("#view .hero .muted").allTextContents(), ["Playlist", "3 songs"], "the playlist now has 3 songs");
+    await page.locator("#view .band-m", { hasText: "3 songs" }).waitFor();
+    ok(true, "the playlist now has 3 songs");
     same(await page.locator("#view .ttl").allTextContents(), ["Alpha", "Bravo", "Charlie"], "Alpha, Bravo, Charlie");
     ok(!/null/.test(await page.locator("#view").innerText()), "no stray 'null' text on the page");
     await page.waitForFunction(() => [...document.querySelectorAll("#view img")].every((i) => i.complete && i.naturalWidth));
@@ -154,23 +162,24 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.keyboard.press("Escape");
     await page.locator("body").click({ position: { x: 700, y: 5 } });
     await row("Alpha").locator('button[title="More"]').click();
-    await page.locator("#menu button", { hasText: "Remove from playlist" }).click();
-    await page.locator("#view .hero .muted", { hasText: "2 songs" }).waitFor();
+    await page.locator("#menu button", { hasText: "Remove from this playlist" }).click();
+    await page.locator("#view .band-m", { hasText: "2 songs" }).waitFor();
     same(await page.locator("#view .ttl").allTextContents(), ["Bravo", "Charlie"], "Alpha is gone from the playlist");
 
     // 3b. Deleting a whole playlist: Delete turns into a pill; the red Delete must be held for 1 second.
     const pill = page.locator("#view .del-pill"), go = page.locator("#view .del-go");
     const lineScale = () => page.locator("#view .del-line").evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).a);
     const hereMs = () => Date.now();
-    await page.locator("#view .hero .btn", { hasText: "Delete" }).click();
-    same(await pill.locator("button").allTextContents(), ["Cancel", "Hold to delete"], "Delete turns into a pill with Cancel and Hold to delete");
+    const away = page.locator("#view .band-bar button[title^=\"More for\"]");
+    await more("Delete playlist");
+    same(await pill.locator("button").allTextContents(), ["Cancel", "Hold to delete"], "Delete playlist asks in a pill with Cancel and Hold to delete");
     ok(/Delete playlist\?/.test(await pill.textContent()), "the pill asks Delete playlist?");
     await page.keyboard.press("Escape");
-    ok(await page.locator("#view .hero .btn", { hasText: "Delete" }).isVisible() && !(await pill.count()), "Escape goes back to the plain Delete button");
-    await page.locator("#view .hero .btn", { hasText: "Delete" }).click();
+    ok(!(await pill.count()) && await away.evaluate((el) => el === document.activeElement), "Escape takes it away, and focus is back on the button it came from");
+    await more("Delete playlist");
     await pill.locator(".del-cancel").click();
-    ok(!(await pill.count()), "Cancel goes back to the plain Delete button");
-    await page.locator("#view .hero .btn", { hasText: "Delete" }).click();
+    ok(!(await pill.count()), "Cancel takes it away");
+    await more("Delete playlist");
     const box = await go.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
@@ -191,41 +200,43 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     const t0 = hereMs();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
-    await page.waitForFunction(() => location.hash === "#/library", null, { timeout: 3000 });
+    await page.waitForFunction(() => location.hash === "#/discover", null, { timeout: 3000 });
     await page.mouse.up();
     ok(hereMs() - t0 >= 950, `a hold of 1 s hides it (after ${hereMs() - t0} ms)`);
-    same(await page.locator("#side-pl a").allTextContents(), ["Late night"], "the playlist is gone from the sidebar at once");
+    same(await names(), ["Late night"], "the playlist is gone from the sidebar at once");
     ok(/Deleted/.test(await page.locator("#toast").textContent()) && await page.locator("#toast button", { hasText: "Undo" }).isVisible(), "the toast says Deleted with an Undo button");
     ok(!deletes.length, "no DELETE has been sent yet");
     await shot("web-deleted-undo.png");
     await page.locator("#toast button", { hasText: "Undo" }).click();
     await page.waitForFunction(() => location.hash === "#/my/td-1");
     await page.locator("#view h1", { hasText: "Road trip" }).waitFor();
-    same(await page.locator("#side-pl a").allTextContents(), ["Late night", "Road trip"], "Undo brings the playlist back");
+    same(await names(), ["Late night", "Road trip"], "Undo brings the playlist back");
     await page.waitForTimeout(5300);  // past the 5 s the first delete would have waited
     ok(!deletes.length, "after Undo the server is never asked to delete it");
 
     // A keyboard user can't hold easily: a plain Enter in the open pill confirms. Undo not pressed: after 5 s it is sent.
     await page.evaluate(() => { location.hash = "#/my/td-2"; });
     await page.locator("#view h1", { hasText: "Late night" }).waitFor();
-    await page.locator("#view .hero .btn", { hasText: "Delete" }).focus();
+    await away.focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("End");  // the menu's last item
     await page.keyboard.press("Enter");
     ok(await go.evaluate((el) => el === document.activeElement), "the red Delete has focus once the pill is open");
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => location.hash === "#/library");
+    await page.waitForFunction(() => location.hash === "#/discover");
     const t1 = hereMs();
     await page.waitForTimeout(4000);
     ok(!deletes.length, `still no DELETE 4 s in (${hereMs() - t1} ms)`);
     await page.waitForTimeout(1600);
     same(deletes, ["td-2"], "after 5 s with no Undo the server is asked to delete it, once");
-    same(await page.locator("#side-pl a").allTextContents(), ["Road trip"], "and the sidebar still lists only Road trip");
+    same(await names(), ["Road trip"], "and the sidebar still lists only Road trip");
 
     // 4. A token the server refuses (an agent) gets no playlist section, no + and no menu item.
     forbid = true;
     await page.goto(base + "/?agent#/library");  // a new URL: a real reload
     await row("Alpha").waitFor();
     await page.waitForFunction(() => document.body.classList.contains("no-playlists"));
-    ok(!(await page.locator("#side-pl").isVisible()), "403: the sidebar Playlists section is hidden");
+    ok(!(await names()).length && !(await page.locator("#lib-add").isVisible()), "403: the sidebar has no playlists and no + button");
     ok(!(await row("Alpha").locator('button[title="Add to playlist"]').isVisible()), "403: the row + is hidden");
     ok(!(await page.locator("#np-add").isVisible()), "403: the bottom bar + is hidden");
     await row("Alpha").click({ button: "right" });

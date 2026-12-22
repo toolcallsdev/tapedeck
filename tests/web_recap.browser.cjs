@@ -1,7 +1,7 @@
-// Drives the real web player (src/tapedeck/web) in headless Chromium against a stubbed /api/recap: the recap page is a
-// big mint hero card (minutes as one number, the top artist beside it) with two ranked lists below, side by side on a
-// wide screen and stacked on a phone. Needs playwright-core and a Chromium (PLAYWRIGHT_CORE, CHROMIUM_PATH);
-// tests/test_web_recap.py skips without them. SHOTS_DIR=<dir> also saves web-recap.png and web-recap-390.png there.
+// Drives the real web player (src/tapedeck/web) in headless Chromium against a stubbed /api/recap: Profile shows Wrapped as
+// a row of story cards for a week, a month or a year; a card opens the story, which goes on by itself, by a press, by the
+// arrow keys, and saves a card as a picture; the lists under it play songs and the playlists open. Needs playwright-core and
+// a Chromium (PLAYWRIGHT_CORE, CHROMIUM_PATH); tests/test_web_recap.py skips without them. SHOTS_DIR=<dir> saves pictures.
 const http = require("node:http");
 const { readFileSync, existsSync } = require("node:fs");
 const path = require("node:path");
@@ -37,7 +37,10 @@ const server = http.createServer((req, res) => {
       // Spotify history from 2025 imported: the server's `years` then holds two years, so the year becomes a menu.
       return send(res, 200, want === "2026" ? { ...r, years: [2026, 2025] } : r);
     }
-    if (p === "/api/my/playlists") return send(res, 200, []);
+    if (p === "/api/my/playlists") return send(res, 200, [{ id: "td-1", name: "Road trip", created: 1, count: 1 }]);
+    if (p === "/api/my/playlists/td-1") return send(res, 200, { id: "td-1", name: "Road trip", state: "ready", items: [{ id: 1, track: { video_id: "0".repeat(11), title: "Midnight City", artists: ["M83"], duration: 240 } }] });
+    if (p === "/api/feed") return send(res, 200, { shelves: [] });
+    if (p === "/api/profile") return send(res, 200, { account: "owner", display_name: "Tess", role: "owner", avatar: null, stats: { streak_days: 3, downloads: 0 }, top_artists: [], playlists: [{ id: "td-1", name: "Road trip", count: 1, covers: [] }], recent: [] });
     return send(res, 200, p.startsWith("/api/jobs") ? [] : {});
   }
   const file = path.join(web, p === "/" ? "index.html" : p);
@@ -48,101 +51,123 @@ const server = http.createServer((req, res) => {
 
 const ok = (cond, msg) => { if (!cond) { throw new Error("FAIL: " + msg); } console.log("ok - " + msg); };
 const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want), `${msg} (got ${JSON.stringify(got)})`);
+const SHOTS = process.env.SHOTS_DIR;
+const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: path.join(SHOTS, name) }); };
 
 (async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined, args: ["--mute-audio"] });
-  const SHOTS = process.env.SHOTS_DIR;
-  const open = async (viewport) => {
-    const ctx = await browser.newContext({ viewport });
+  const errors = [];
+  const open = async (viewport, more = {}) => {
+    const ctx = await browser.newContext({ viewport, acceptDownloads: true, ...more });
     await ctx.addInitScript(() => localStorage.setItem("tapedeck.token", "t"));
-    await ctx.clock.install({ time: new Date("2026-12-13T12:00:00") });  // "This month" is December 2026
+    await ctx.clock.setFixedTime(new Date("2026-12-13T12:00:00"));  // "This month" is December 2026
     const page = await ctx.newPage();
-    page.on("pageerror", (e) => { throw new Error("pageerror: " + e.message); });
-    await page.goto(base + "/#/recap");
-    await page.locator(".rc-hero").waitFor();
-    await page.waitForFunction(() => [...document.querySelectorAll("#view img")].filter((i) => i.getBoundingClientRect().top < innerHeight).every((i) => i.complete && i.naturalWidth));  // lazy covers below the fold wait
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(base + "/#/recap");  // the old address still leads to it
+    await page.locator(".story-card").first().waitFor();
     return page;
   };
   try {
     const page = await open({ width: 1440, height: 900 });
-    const css = (sel, prop) => page.locator(sel).first().evaluate((el, p) => getComputedStyle(el)[p], prop);
-    const text = (sel) => page.locator(sel).allTextContents();
+    const cards = () => page.locator(".story-card b").allTextContents().then((l) => l.map((t) => t.replace("\n", " ")));
+    const menu = async (chip) => { await page.locator(".periods .pill", { hasText: chip }).click(); return page.locator("#menu button").allTextContents(); };
 
-    // The hero card.
-    same(await text("#view h1"), ["Your recap"], "the page is called Your recap");
-    same(await text(".rc-label"), ["December 2026"], "the hero shows the period");
-    same(await text(".rc-big"), ["12,775"], "the minutes are one number with a thousands separator");
-    same(await text(".rc-unit"), ["minutes listened"], "under it: minutes listened");
-    same(await text(".rc-line"), ["That's 212 hr 55 min of music · 1,192 songs · 340 artists"], "and the sentence about hours, songs and artists");
-    same([await css(".rc-hero", "borderRadius"), await css(".rc-hero", "paddingTop"), await css(".rc-hero", "paddingLeft")], ["16px", "32px", "32px"], "hero: 16px radius, 32px padding");
-    ok(/linear-gradient\(135deg, rgb\(95, 212, 168\) 0%, rgb\(59, 179, 138\) 100%\)/.test(await css(".rc-hero", "backgroundImage")), "hero: the 135 degree mint gradient");
-    same([await css(".rc-hero", "color"), await css(".rc-big", "fontSize"), await css(".rc-big", "lineHeight"), await css(".rc-big", "fontWeight")], ["rgb(6, 36, 26)", "160px", "150px", "600"], "ink text; number 160px / 150px, weight 600");
-    same([await css(".rc-unit", "fontSize"), await css(".rc-unit", "lineHeight"), await css(".rc-line", "fontSize"), await css(".rc-label", "fontSize")], ["22px", "28px", "15px", "12.5px"], "unit 22/28, sentence 15px, label 12.5px");
-    same(await text(".rc-top-l"), ["Your top artist"], "the top artist is labelled");
-    same(await text(".rc-top-n"), ["Daft Punk"], "and named");
-    const photo = await page.locator(".rc-photo").boundingBox();
-    same([Math.round(photo.width), Math.round(photo.height), await css(".rc-photo", "borderRadius")], [232, 232, "50%"], "a 232px circle");
-    same(await text(".rc-photo"), ["D"], "with the artist's initial when the data has no photo");
-    ok(photo.x > 900, "on a wide screen the artist is on the right");
-
-    // The two lists.
-    same(await page.locator(".rc-h").evaluateAll((l) => l.map((x) => x.firstChild.textContent)), ["Your top artists", "Your top songs"], "two headed lists");
-    ok((await text(".rc-when")).length === 2 && (await text(".rc-when")).every((w) => w.length > 0), "each list says which period it covers");
-    same(await page.locator(".rc-list").evaluateAll((l) => l.map((x) => x.children.length)), [5, 5], "five rows in each");
-    same(await page.locator(".rc-row").evaluateAll((l) => [...new Set(l.map((x) => Math.round(x.getBoundingClientRect().height)))]), [72], "every row is 72px tall");
-    const [a, b] = await page.locator(".rc-list").evaluateAll((l) => l.map((x) => x.getBoundingClientRect().toJSON()));
-    ok(a.top === b.top && a.right <= b.left, "the lists are side by side");
-    same(await page.locator(".rc-no").evaluateAll((l) => l.slice(0, 3).map((x) => getComputedStyle(x).color)), ["rgb(95, 212, 168)", "rgb(154, 163, 173)", "rgb(154, 163, 173)"], "rank 1 is mint, the others in secondary text");
-    same([await css(".rc-no", "fontSize"), await css(".rc-no", "fontWeight"), await css(".rc-no", "width")], ["56px", "600", "64px"], "rank: 56px semibold in a 64px column");
-    same(await page.locator(".rc-art").evaluateAll((l) => [...new Set(l.map((x) => `${Math.round(x.getBoundingClientRect().width)} ${getComputedStyle(x).borderRadius}`))]), ["56 50%", "56 6px"], "56px pictures: round for artists, 6px radius for songs");
-    same(await page.locator(".rc-list").nth(0).locator(".sub").allTextContents(), ["412 plays", "301 plays", "266 plays", "190 plays", "141 plays"], "artist rows say N plays");
-    same(await page.locator(".rc-list").nth(1).locator(".sub").first().textContent(), "M83 · 212 plays", "song rows say Artist · N plays");
-    ok(/^Busiest day: Sunday, .*6.*, 94 plays\.$/.test((await text(".recap-busy"))[0]), "the busiest day is shown below");
-    ok(await page.locator(".rc-foot .btn", { hasText: "Save image" }).isVisible(), "and the Save image button");
-    await shot(page, "web-recap.png");
-    await page.setViewportSize({ width: 1440, height: 1100 });
-    await shot(page, "web-recap-full.png");
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.locator(".rc-list").nth(1).locator(".rc-row").nth(2).click();
+    // The row of story cards, and the lists under it.
+    same(await cards(), ["Minutes listened", "Your top artist", "Top five artists", "Top five songs", "The whole story"], "Wrapped is five story cards");
+    same(await page.locator(".story-card").evaluateAll((l) => l.map((x) => [x.offsetWidth, x.offsetHeight, x.classList.contains("dark")])), [[232, 232, true], [232, 232, false], [232, 232, true], [232, 232, false], [232, 232, false]], "232 px squares on dark and off-white paper");
+    ok(await page.evaluate(() => document.fonts.load('900 23px "Archivo Expanded"').then((f) => f.length === 1)), "in Archivo Expanded Black");
+    same(await page.locator(".listed .song .ttl").allTextContents(), RECAP["2026-12"].top_songs.map((s) => s.title), "your top songs are listed");
+    same(await page.locator(".listed .song > .time").first().textContent(), "212 plays", "with how often you played them");
+    await page.locator(".listed .song").nth(2).click();
     await page.locator("#np-title", { hasText: "Redbone" }).waitFor();
     ok(true, "a song row plays that song");
+    await shot(page, "web-profile.png");
 
-    // Other periods: zero parts are skipped; nothing played gets its own words.
-    same(await page.locator('select[aria-label="Pick a month"] option:not([hidden])').allTextContents(),
-      ["This month", "November", "October", "September", "August", "July", "June", "May", "April", "March", "February", "January"],
-      "the month menu: this month, then this year's earlier months");
-    await page.locator('select[aria-label="Pick a month"]').selectOption("2026-11");
-    await page.locator(".rc-label", { hasText: "November 2026" }).waitFor();
-    same(await text(".rc-line"), ["That's 2 hr of music · 12 songs · 3 artists"], "zero minutes of the hour are skipped");
-    await page.locator(".chip", { hasText: "This year" }).click();
-    await page.locator(".rc-empty").waitFor();
-    same(await text(".rc-empty"), ["Nothing played yet"], "no plays: Nothing played yet");
-    same(await text(".rc-line"), ["Play a few songs and your month fills in here."], "and a hint");
-    ok(!(await page.locator(".rc-list").count()) && !(await page.locator(".rc-big").count()), "with no lists and no number");
-    await page.locator('select[aria-label="Pick a year"]').waitFor();
-    same(await page.locator('select[aria-label="Pick a year"] option').allTextContents(), ["This year", "2025"], "two years of plays: the year is a menu");
-    await page.locator('select[aria-label="Pick a year"]').selectOption("2025");
-    await page.locator(".rc-label", { hasText: "2025" }).waitFor();
+    // The story: it goes on by itself, by a press, by the keys; it stops while it is held.
+    await page.locator(".story-card").first().click();
+    const story = page.locator(".story"), at = () => page.evaluate(() => story && story.i);
+    await story.waitFor();
+    for (let k = 0; k < 6; k++) await page.keyboard.press("Tab");
+    ok(await page.evaluate(() => document.querySelector("#story").contains(document.activeElement) && $("#app").getAttribute("aria-hidden") === "true"), "Tab stays inside the story, and the page behind it is hidden from screen readers");
+    ok(/You listened for 12,775 minutes. That's 8 days and 20 hours./.test(await story.locator("canvas").getAttribute("aria-label")), "a screen reader hears what the card says");
+    const size = await story.evaluate((el) => el.offsetWidth / el.offsetHeight);
+    ok(Math.abs(size - 393 / 700) < 0.01, "the card keeps its shape");
+    const ink = () => page.evaluate(() => { const c = document.querySelector(".story canvas"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0; for (let k = 0; k < d.length; k += 4) if (d[k] === 0x9a && d[k + 1] === 0x8c && d[k + 2] === 0xff) n++; return n; });
+    await page.waitForTimeout(2200);
+    ok(await ink() > 5000, "the number is drawn in violet");
+    await shot(page, "web-story.png");
+    await page.keyboard.press("ArrowRight");
+    ok(await at() === 1, "the right arrow key goes on");
+    await page.keyboard.press("ArrowLeft");
+    ok(await at() === 0, "the left one goes back");
+    const box = await story.boundingBox();
+    await page.mouse.click(box.x + box.width * 0.7, box.y + box.height / 2);
+    ok(await at() === 1, "a press on the card goes on");
+    await page.mouse.click(box.x + box.width * 0.1, box.y + box.height / 2);
+    ok(await at() === 0, "a press on its left third goes back");
+    await page.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2);
+    await page.mouse.down();
+    const t0 = await page.evaluate(() => story.t);
+    await page.waitForTimeout(700);
+    ok(await page.evaluate(() => story.t) - t0 < 0.1 && await at() === 0, "it waits while it is held");
+    await page.mouse.up();
+    ok(await at() === 0, "and letting go of a long hold does not turn the card");
+    await page.evaluate(() => { story.t = 6.8; });
+    await page.waitForFunction(() => story.i === 1);
+    ok(true, "after 7 seconds the next card comes by itself");
+    for (const k of [0, 1, 2, 3, 4]) {
+      await page.evaluate((i) => { closeStory(); document.querySelectorAll(".story-card")[i].click(); }, k);
+      ok(await story.evaluate((el) => el.querySelector("canvas").offsetWidth === el.clientWidth && el.querySelector("canvas").offsetHeight === el.clientHeight), `card ${k + 1} fills its frame`);
+    }
+    await page.evaluate(() => { closeStory(); document.querySelectorAll(".story-card")[1].click(); });
+    const [file] = await Promise.all([page.waitForEvent("download"), page.locator(".story-save").click()]);
+    ok(file.suggestedFilename() === "tapedeck-wrapped-2026-12-artist.png", "Save this story downloads the card that is up");
+    const png = readFileSync(await file.path());
+    same([png.readUInt32BE(16), png.readUInt32BE(20)], [1080, 1924], "as a picture 1080 wide");
+    await page.keyboard.press("Escape");
+    ok(!(await story.count()) && !(await page.evaluate(() => $("#app").hasAttribute("aria-hidden"))), "Escape closes the story");
+
+    // Other periods: only the cards a period can fill; nothing played gets its own words.
+    same(await menu("This month"), ["This month", "November", "October", "September", "August", "July", "June", "May", "April", "March", "February", "January"], "the month menu: this month, then this year's earlier months");
+    await page.locator("#menu button", { hasText: "November" }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".story-card").length === 3);
+    same(await cards(), ["Minutes listened", "Your top artist", "The whole story"], "a month with one artist and no songs has three cards");
+    await page.locator(".periods .pill", { hasText: "This year" }).click();
+    await page.locator("#wrapped", { hasText: "Play a few songs and your year fills in here." }).waitFor();
+    ok(!(await page.locator(".story-card").count()), "a year with nothing played says so");
+    same(await menu("This year"), ["This year", "2025"], "two years of plays: the year is a menu");
+    await page.locator("#menu button", { hasText: "2025" }).click();
+    await page.locator(".periods .pill", { hasText: "2025" }).waitFor();
     ok(true, "picking 2025 shows 2025");
-    await page.locator(".chip", { hasText: "This week" }).click();
-    await page.locator(".rc-label", { hasText: "week" }).waitFor();
-    ok(true, "This week asks for the week");
+
+    // Your playlists: a press opens one.
+    await page.locator(".card", { hasText: "Road trip" }).click();
+    await page.locator("#view h1", { hasText: "Road trip" }).waitFor();
+    ok(true, "a playlist on Profile opens when pressed");
     await page.context().close();
 
-    // A phone: the lists stack, the hero fits.
+    // A phone: the story fills the screen, and nothing scrolls sideways.
     const phone = await open({ width: 390, height: 844 });
-    const lists = await phone.locator(".rc-list").evaluateAll((l) => l.map((x) => x.getBoundingClientRect().toJSON()));
-    ok(lists[0].left === lists[1].left && lists[0].bottom <= lists[1].top, "on a phone the lists are stacked");
-    const fit = await phone.evaluate(() => { const r = document.querySelector(".rc-big").getBoundingClientRect(), h = document.querySelector(".rc-hero").getBoundingClientRect(); return [r.right <= h.right, document.documentElement.scrollWidth <= innerWidth, document.querySelector("#view").scrollWidth <= document.querySelector("#view").clientWidth]; });
-    same(fit, [true, true, true], "the big number fits inside the hero and nothing scrolls sideways");
-    await shot(phone, "web-recap-390.png");
+    ok(await phone.evaluate(() => view.scrollWidth <= view.clientWidth), "on a phone nothing scrolls sideways");
+    await phone.locator(".story-card").first().click();
+    ok(await phone.locator(".story").evaluate((el) => el.offsetWidth) === 390, "and the story is as wide as the screen");
+    same(await phone.evaluate(() => [...document.querySelectorAll("#story, #story button")].filter((n) => getComputedStyle(n).outlineStyle !== "none").length), 0, "with no ring round its close button after a press");
+    await phone.waitForTimeout(2200);
+    await shot(phone, "web-story-390.png");
+    await phone.context().close();
+
+    // With less motion asked for the story waits to be turned by hand, and every card is complete at once.
+    const still = await open({ width: 1280, height: 720 }, { reducedMotion: "reduce" });
+    await still.locator(".story-card").first().click();
+    await still.waitForTimeout(600);
+    ok(await still.evaluate(() => story.t === 0 && story.i === 0), "with reduced motion the story does not run by itself");
+    same(errors, [], "no script errors");
     console.log("ALL OK");
   } finally {
     await browser.close();
     server.close();
   }
-})().catch((e) => { console.error(e.message); process.exit(1); });
-
-async function shot(page, name) { if (process.env.SHOTS_DIR) await page.screenshot({ path: path.join(process.env.SHOTS_DIR, name) }); }
+})().catch((e) => { console.error(errorsOf(e)); process.exit(1); });
+function errorsOf(e) { return e.stack || e.message; }

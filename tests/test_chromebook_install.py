@@ -1189,11 +1189,12 @@ def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metada
     probe = p_block + "\n" + u_fn + "\n" + f_fn + "\n" + o_block + "\n" + ch_fn + """
 let HOST = "";
 let intervals = 0, cleared = 0, routed = 0, setupChecked = 0, seeking = false;
-const P = { resumeAt: null, sentFinish: false };
+const P = { i: 0, resumeAt: null, sentFinish: false };
+const fsOpen = () => false, wantsLyrics = () => false, plainError = (err) => err.message;
 const PHONE = () => false;
 const fmt = (s) => s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "";
 const UI = {
-  tCur: { textContent: "0:00" }, tDur: { textContent: "0:00" }, seek: { value: 0 },
+  tCur: { textContent: "0:00" }, tDur: { textContent: "0:00" }, seek: { value: 0, setAttribute() {} }, miniProg: { style: {} },
   fsTCur: { textContent: "0:00" }, fsTDur: { textContent: "0:00" }, fsSeek: { value: 0 },
 };
 const listeners = {};
@@ -1205,7 +1206,6 @@ const event = () => {};
 const jam = { on: false, align() {} };
 const current = () => null;
 const sleepTick = () => {};
-const pProgress = () => {};
 const resumeStopped = () => {};
 const reachable = async () => true;
 const route = () => (++routed);

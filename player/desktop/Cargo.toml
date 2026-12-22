@@ -61,7 +61,7 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # The native app menu bar on macOS (Windows uses an in-app top-bar menu button; Linux uses CLI flags).
 muda = { version = "0.22", default-features = false }
 # NSView / NSWindow: the onboarding's hidden titlebar (content under the traffic lights), switched at run time.
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSView", "NSWindow", "NSToolbar"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
 # Now Playing (Control Center, media keys, AirPods): MediaPlayer.framework through the objc2 0.6 crates muda
 # already builds (no MediaPlayer binding crate: `nowplaying.rs` sends the few messages it needs itself).

@@ -13,15 +13,14 @@ use iced::widget::{Space, button, column, container, row, scrollable, stack};
 use iced::{Background, Length, Padding};
 use tapedeck_core::{Kind, Shelf, Track};
 
-/// The page pills, in the wide top bar's order.
-pub(crate) const PAGES: [(&str, Route); 7] = [
-    ("Discover", Route::Discover),
-    ("Library", Route::Library),
-    ("Likes", Route::Likes),
+/// The page pills.
+pub(crate) const PAGES: [(&str, Route); 6] = [
+    ("Home", Route::Discover),
+    ("Library", Route::Collection),
     ("History", Route::History),
     ("Activity", Route::Activity),
     ("Privacy", Route::Privacy),
-    ("System", Route::System),
+    ("Server", Route::System),
 ];
 
 /// A transparent button around `content` (whole-area taps).
@@ -32,6 +31,7 @@ fn tap<'a>(content: impl Into<El<'a>>, on: Message) -> El<'a> {
 impl App {
     pub(crate) fn shell_390(&self) -> El<'_> {
         let mut header = row![
+            Space::new().width(if self.traffic_lights { th::LIGHTS_W - th::HEADER_PAD_L_390 } else { 0.0 }),
             w::ico(icon::VINYL, th::ICON_LOGO, th::TEXT),
             Space::new().width(th::BRAND_GAP),
             w::t("tapedeck", th::BRAND, th::TEXT),
@@ -67,7 +67,7 @@ impl App {
             .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()))
             .width(Length::Fill);
         let page: El<'_> = if self.route == Route::Discover { self.discover_390() } else { self.page() };
-        let mut layers = stack![column![header, pills, page].width(Length::Fill).height(Length::Fill)];
+        let mut layers = stack![column![self.drag_bar(header.into()), pills, page].width(Length::Fill).height(Length::Fill)];
         layers = layers.push(
             container(self.capsule_390())
                 .align_bottom(Length::Fill)
@@ -91,6 +91,12 @@ impl App {
         if let Some(p) = self.palette_overlay() {
             layers = layers.push(p);
         }
+        if let Some(s) = self.share_overlay() {
+            layers = layers.push(s);
+        }
+        if let Some(s) = self.story_overlay() {
+            layers = layers.push(s);
+        }
         layers.into()
     }
 
@@ -104,7 +110,7 @@ impl App {
         };
         let mut page = column![
             Space::new().height(th::TITLE_TOP_390),
-            w::t("Discover", th::PAGE_TITLE_390, th::TEXT),
+            w::t("Home", th::PAGE_TITLE_390, th::TEXT),
             Space::new().height(th::TITLE_GAP_390),
         ];
         for (si, s) in feed.shelves.iter().enumerate() {
@@ -237,12 +243,14 @@ impl App {
             None => "Now playing".to_owned(),
         };
         let header = row![
+            Space::new().width(if self.traffic_lights { th::LIGHTS_W - th::NP_INSET_390 } else { 0.0 }),
             w::icon_button_sized(w::ico(icon::CARET_DOWN, th::ICON_CAPSULE_390, th::TEXT_2), th::TOUCH_NP, Some(Message::Back)),
             container(w::one(from, th::LABEL, th::TEXT_2).shrink()).center_x(Length::Fill),
             w::icon_button_sized(w::ico(icon::MORE, th::ICON_CAPSULE_390, th::TEXT_2), th::TOUCH_NP, Some(Message::Go(Route::Queue))),
         ]
         .align_y(iced::Center)
         .height(th::NP_HEADER_390);
+        let header = self.drag_bar(header.into());
         let cover: El<'_> = match cur {
             Some(t) => self.cover_faded(t, PX_LARGE, th::COVER_NP_390, th::R_NP_COVER_390, fade),
             None => w::cover(None, th::COVER_NP_390, th::R_NP_COVER_390, 1.0),

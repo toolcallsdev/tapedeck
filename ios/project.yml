@@ -23,7 +23,7 @@ targets:
       # The Mac app's own font files (OFL / MIT), used in place, not copied.
       - path: ../player/ui/assets/fonts
         buildPhase: resources
-        excludes: ["*.txt"]
+        excludes: ["*.txt", "Archivo-*.ttf", "Geist-Black.ttf", "Geist-Bold.ttf"] # the last three are the desktop app's only
         # One "fonts" group at the top. Intermediate groups would be named after the clone's folder, so the
         # generated project would differ from one checkout to the next (CI's is "tapedeck").
         createIntermediateGroups: false

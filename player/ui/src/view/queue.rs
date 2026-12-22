@@ -7,8 +7,8 @@ use crate::app::{App, Hover, Message, QUEUE_LIST_TOP, list_id, queue_drop_index,
 use crate::covers::PX_SMALL;
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill};
-use iced::widget::{Space, button, column, container, mouse_area, pin, row, scrollable, stack};
-use iced::{Background, Length, Padding};
+use iced::widget::{Space, column, container, mouse_area, pin, row, scrollable, stack};
+use iced::{Length, Padding};
 use tapedeck_core::Track;
 
 /// "Now playing" label height (smaller than a day label in the design).
@@ -196,21 +196,7 @@ impl App {
         let h = Hover::Queue(k);
         let hovered = self.hover == Some(h) && self.drag.is_none();
         let focused = self.queue_focus == Some(k);
-        let b = button(self.row_body(k, t, auto, hovered))
-            .padding(0)
-            .width(Length::Fill)
-            .style(move |th_, st| {
-                let mut s = w::row_style(false, th::R_ROW)(th_, st);
-                if hovered && s.background.is_none() {
-                    s.background = Some(Background::Color(th::FILL_1));
-                }
-                if focused {
-                    s.border = iced::Border { color: th::TEXT, width: th::FOCUS_W, radius: th::R_ROW.into() };
-                }
-                s
-            })
-            .on_press(Message::QueueJump(k));
-        mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+        mouse_area(w::list_row(self.row_body(k, t, auto, hovered), focused, Message::QueueJump(k))).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
     }
 }
 

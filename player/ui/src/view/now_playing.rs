@@ -1,137 +1,150 @@
-//! Full-screen player (`now-playing.png`, ⇧⌘F or the lyrics button): cover block
-//! on the left, eight synced lyric lines on the right, on the tint gradient.
+//! Full-screen player, after Apple Music: the cover, title, seek, transport and volume on the left, large lyrics
+//! that follow the song on the right, on the cover's own colours, blurred.
 
 use super::El;
-use crate::app::{App, Load, Message, NowPlace, NpTab, Route};
-use crate::covers::{PX_LARGE, PX_SMALL};
+use crate::app::{App, Load, Message, NowPlace, NpTab};
+use crate::covers::{PX_LARGE, PX_SMALL, Slot};
+use crate::fx::{self, Look, TabsLook};
 use crate::theme::{self as th, icon, motion};
-use crate::widgets::{self as w, Cap};
-use iced::widget::{Space, button, column, container, row, scrollable, stack};
-use iced::{Length, Padding};
+use crate::widgets as w;
+use iced::widget::{Space, column, container, image, mouse_area, row, stack};
+use iced::{Color, Length, Padding};
 use std::time::Instant;
-
-/// Lines shown: three before the current one, the current one and four after.
-const BEFORE: usize = 3;
-const AFTER: usize = 4;
-/// Left block: 560 wide from x 72 (`.fs` grid), lyrics start 24 px into the right column.
-const LEFT_X: f32 = th::FULL_LEFT_X;
-const LEFT_W: f32 = th::FULL_LEFT_W;
-const RIGHT_PAD: f32 = th::FULL_RIGHT_PAD;
 
 impl App {
     pub(crate) fn now_playing_view(&self) -> El<'_> {
         let lyrics = self.lyrics.as_ref().map(|(_, l)| l);
         let no_lyrics = matches!(lyrics, Some(Load::Ready(None)) | Some(Load::Failed(_)));
-        let left = self.full_left();
+        let d = self.full_cover();
+        let side = self.window.width * th::FULL_SIDE;
         let body: El<'_> = if self.np_tab == NpTab::Lyrics && no_lyrics {
-            container(column![left, Space::new().height(th::S20), w::t("No lyrics for this song", th::BODY, th::TEXT_2)].align_x(iced::Center))
-                .center(Length::Fill)
-                .into()
+            // Nothing to sing along to: the cover takes the middle, as in Apple Music.
+            container(self.full_left(d)).center(Length::Fill).into()
         } else {
             let right: El<'_> = match self.np_tab {
                 NpTab::Lyrics => self.lyrics_block(),
                 NpTab::UpNext => self.full_up_next(),
             };
             row![
-                container(left).width(LEFT_W).height(Length::Fill).center_y(Length::Fill),
-                container(right).width(Length::Fill).height(Length::Fill).padding(Padding { left: th::S24, ..Padding::ZERO }),
+                container(self.full_left(d)).width(side).height(Length::Fill).center_x(side).center_y(Length::Fill),
+                container(right).width(Length::Fill).height(Length::Fill).padding(Padding { left: th::S24, right: side * th::FULL_RIGHT, ..Padding::ZERO }),
             ]
-            .padding(Padding { top: 0.0, right: RIGHT_PAD, bottom: 0.0, left: LEFT_X })
             .into()
         };
-        let seg = container(
-            row([(NpTab::Lyrics, "Lyrics"), (NpTab::UpNext, "Up next")].map(|(tab, label)| {
-                let on = self.np_tab == tab;
-                button(w::t(label, th::LABEL, if on { th::TEXT } else { th::TEXT_2 }))
-                    .padding([th::SEGMENT_PAD_Y, th::S12])
-                    .style(move |_, _| button::Style {
-                        background: on.then_some(th::FILL_3.into()),
-                        border: th::radius(th::R_SEGMENT),
-                        ..Default::default()
-                    })
-                    .on_press(Message::NowPlayingTab(tab))
-                    .into()
-            })),
-        )
-        .padding(th::S2)
-        .style(w::surface(th::FILL_1, Some(th::LINE), th::R_ICON_BUTTON));
-        let close = button(w::hint("Close", &[Cap::K("esc")])).padding(0).style(|_, _| button::Style::default()).on_press(Message::Back);
+        let round = |g: char, on: Message| -> El<'_> {
+            fx::press(container(w::ico(g, th::ICON, th::TEXT)).center(th::ICON_BUTTON), Some(on)).fills(th::FILL_2, th::FILL_3, th::FILL_1, th::R_PILL).into()
+        };
+        let tabs = fx::tabs(
+            [("Lyrics", Some(Message::NowPlayingTab(NpTab::Lyrics))), ("Up next", Some(Message::NowPlayingTab(NpTab::UpNext)))],
+            usize::from(self.np_tab == NpTab::UpNext),
+            TabsLook::Segment,
+        );
         let top = row![
-            w::icon_button(icon::CARET_DOWN, th::ICON, th::TEXT_2, Some(Message::Back)),
+            Space::new().width(if self.traffic_lights { th::LIGHTS_W } else { th::S8 }),
+            round(icon::CARET_DOWN, Message::Back),
             Space::new().width(Length::Fill),
-            seg,
-            Space::new().width(th::S8),
-            close,
+            tabs,
         ]
         .align_y(iced::Center)
-        .padding(Padding { top: th::S18, right: th::S20, bottom: 0.0, left: th::S20 });
-        stack![body, top].into()
+        .height(th::BAR_ROW)
+        .padding([0.0, th::S12]);
+        let top = mouse_area(container(top).width(Length::Fill)).on_press(Message::WindowDrag).on_double_click(Message::WindowZoom);
+        stack![self.backdrop(), body, top].into()
     }
 
-    fn full_left(&self) -> El<'_> {
+    /// Side of the cover: what the window's height leaves above the controls, inside the left half.
+    fn full_cover(&self) -> f32 {
+        let tall = self.window.height - th::FULL_CONTROLS - 2.0 * th::BAR_ROW;
+        let wide = self.window.width * th::FULL_SIDE - 2.0 * th::FULL_INSET;
+        tall.min(wide).clamp(th::BAND_COVER, th::FULL_MAX)
+    }
+
+    /// The cover's colours, blurred over the whole window, with a veil that keeps the words readable.
+    fn backdrop(&self) -> El<'_> {
+        let fill = |a: f32| {
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style { background: Some(th::fade(th::BASE, a).into()), ..Default::default() })
+        };
+        let Some(cover) = self.queue.current().and_then(|t| t.cover.as_ref()) else { return fill(0.0).into() };
+        let ready = self.blurs.borrow().get(cover).cloned();
+        let handle = ready.or_else(|| {
+            let Slot::Ready(iced::widget::image::Handle::Rgba { width, height, pixels, .. }) =
+                [PX_LARGE, PX_SMALL].into_iter().map(|px| self.covers.get(&(cover.clone(), px))).find(|s| matches!(s, Slot::Ready(_)))?
+            else {
+                return None;
+            };
+            let (d, px) = crate::tint::backdrop(&pixels, width, height)?;
+            let h = iced::widget::image::Handle::from_rgba(d, d, px);
+            let mut all = self.blurs.borrow_mut();
+            if all.len() > 24 {
+                all.clear();
+            }
+            all.insert(cover.clone(), h.clone());
+            Some(h)
+        });
+        match handle {
+            Some(h) => {
+                let art = image(h).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).opacity(self.track_fade());
+                stack![art, fill(th::FULL_VEIL)].into()
+            }
+            None => fill(0.0).into(),
+        }
+    }
+
+    fn full_left(&self, d: f32) -> El<'_> {
         let cur = self.queue.current();
         let fade = self.track_fade();
         let cover: El<'_> = match cur {
-            Some(t) => self.cover_faded(t, PX_LARGE, th::COVER_FULL, th::R_FULL_COVER, fade),
-            None => w::cover(None, th::COVER_FULL, th::R_FULL_COVER, 1.0),
+            Some(t) => self.cover_faded(t, PX_LARGE, d, th::R_CARD, fade),
+            None => w::cover(None, d, th::R_CARD, 1.0),
         };
         let (title, sub): (String, El<'_>) = match cur {
             Some(t) => (t.title.clone(), self.sub_links(t, th::FULL_SUB, fade, true, 0)),
             None => ("Nothing playing".to_owned(), Space::new().height(th::FULL_SUB.line).into()),
         };
         let heart: El<'_> = match cur {
-            Some(t) => self.song_buttons(t, NowPlace::Page, th::ICON),
+            Some(t) => self.song_buttons(t, NowPlace::Page, th::ICON_390),
             None => Space::new().width(th::ICON_BUTTON).into(),
         };
         let dur = self.duration();
+        let has = cur.is_some();
+        let step = |g: char, on: Message| -> El<'_> {
+            fx::press(container(w::ico_fill(g, th::ICON_TRANSPORT_390, th::fade(th::TEXT, if has { 1.0 } else { th::DISABLED }))).center(th::TOUCH_TRANSPORT), has.then_some(on))
+                .look(|h, _| Look { bg: Some(th::fade(th::FILL_1, h)), border: th::radius(th::TOUCH_TRANSPORT / 2.0), ..Look::default() })
+                .into()
+        };
+        let time = |s: String| w::t(s, th::SECONDARY_SM, th::TEXT_2);
+        let left = (dur - self.shown_position()).max(0.0);
         column![
-            w::shadowed(cover, th::R_FULL_COVER, th::SHADOW_FULL_COVER),
-            Space::new().height(th::FULL_COVER_GAP),
-            row![
-                column![
-                    w::one(title, th::FULL_TITLE, th::fade(th::TEXT, fade)),
-                    Space::new().height(th::LINE_GAP),
-                    sub,
-                ]
-                .width(Length::Fill),
-                heart,
-            ],
-            Space::new().height(th::S16),
+            w::shadowed(cover, th::R_CARD, th::SHADOW_FULL_COVER),
+            Space::new().height(th::S24),
+            row![column![w::one(title, th::TOP_LINE, th::fade(th::TEXT, fade)), sub].width(Length::Fill), heart].align_y(iced::Center),
+            Space::new().height(th::S12),
             w::seek(self.shown_position(), dur),
+            row![
+                time(if has { w::fmt_time(self.shown_position()) } else { String::new() }),
+                Space::new().width(Length::Fill),
+                time(if has && dur > 0.0 { format!("-{}", w::fmt_time(left)) } else { String::new() }),
+            ],
             Space::new().height(th::S4),
             row![
-                w::t(w::fmt_time(self.shown_position()), th::NUM, th::TEXT_2),
+                self.repeat_button(th::ICON_390, th::TOUCH),
                 Space::new().width(Length::Fill),
-                w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
-            ],
-            Space::new().height(th::S6),
-            // Two small groups of the same width on both sides, so Play stays in the middle (the volume group
-            // grows by the speaker button when there is one).
-            row![
-                container(
-                    row![
-                        w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::NowPlayingTab(NpTab::UpNext))),
-                        self.repeat_button(th::ICON, th::ICON_BUTTON),
-                    ]
-                    .spacing(th::S2),
-                )
-                .width(th::TRANSPORT_SIDE_W),
+                step(icon::SKIP_BACK, Message::Prev),
+                Space::new().width(th::S16),
+                fx::play_pause(self.audio.is_playing(), th::PLAY_390, th::ICON_PLAY_390, false, Message::TogglePlay),
+                Space::new().width(th::S16),
+                step(icon::SKIP_FORWARD, Message::Next),
                 Space::new().width(Length::Fill),
-                w::icon_button(icon::SKIP_BACK, th::ICON_TRANSPORT, th::TEXT, Some(Message::Prev)),
-                Space::new().width(Length::Fill),
-                w::play_button(self.audio.is_playing(), th::PLAY_FULL, th::ICON_PLAY_FULL),
-                Space::new().width(Length::Fill),
-                w::icon_button(icon::SKIP_FORWARD, th::ICON_TRANSPORT, th::TEXT, Some(Message::Next)),
-                Space::new().width(Length::Fill),
-                container(
-                    row![self.sleep_button(th::ICON, th::ICON_BUTTON), self.volume_button(th::ICON)].spacing(th::S2),
-                )
-                .width(th::TRANSPORT_SIDE_W)
-                .align_x(iced::alignment::Horizontal::Right),
+                self.sleep_button(th::ICON_390, th::TOUCH),
             ]
             .align_y(iced::Center),
+            Space::new().height(th::S12),
+            row![w::ico_fill(icon::SPEAKER_LOW, th::ICON_SM, th::TEXT_2), w::volume(self.volume), self.volume_button(th::ICON)].spacing(th::S12).align_y(iced::Center),
         ]
-        .width(th::COVER_FULL)
+        .width(d)
         .into()
     }
 
@@ -139,124 +152,74 @@ impl App {
         let Some((_, Load::Ready(Some(l)))) = &self.lyrics else {
             return Space::new().into();
         };
+        let ty = if self.window.width >= th::FULL_LYRIC_FROM { th::LYRIC_CURRENT } else { th::LYRIC };
         let source = format!("{} lyrics from {}", if l.synced { "Synced" } else { "Plain" }, source_name(&l.source));
         if !l.synced {
             let text = l.lines.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join("\n");
-            return scrollable(
-                column![
-                    Space::new().height(th::LYRIC_PAD),
-                    w::t(text, th::COLUMN_TITLE, th::TEXT_2).font(th::SANS),
-                    Space::new().height(th::S12),
-                    w::t(source, th::SECONDARY_SM, th::TEXT_2),
-                    Space::new().height(th::LYRIC_PAD),
-                ],
-            )
-            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
-            .height(Length::Fill)
-            .into();
+            return super::detail::plain_scroll(column![
+                Space::new().height(th::LYRIC_PAD),
+                w::t(text, th::COLUMN_TITLE, th::fade(th::TEXT, th::LYRIC_PLAIN)),
+                Space::new().height(th::S24),
+                w::t(source, th::SECONDARY_SM, th::TEXT_2),
+                Space::new().height(th::LYRIC_PAD),
+            ]);
         }
         let cur = self.lyric_line.0;
-        let e = if self.now < self.lyric_line.1 {
-            1.0
-        } else {
-            motion::out_quart(motion::progress(self.lyric_line.1, self.now.max(Instant::now()), motion::LYRIC))
+        // The new line lights up as the one before it dims.
+        let e = if self.now < self.lyric_line.1 { 1.0 } else { motion::out(motion::progress(self.lyric_line.1, self.now.max(Instant::now()), motion::LYRIC)) };
+        let ink = |i: usize| -> Color {
+            let rest = th::fade(th::TEXT, th::LYRIC_REST);
+            match cur {
+                Some(c) if c == i => th::mix(rest, th::TEXT, e),
+                Some(c) if c == i + 1 => th::mix(th::TEXT, rest, e),
+                _ => rest,
+            }
         };
-        let centre = cur.unwrap_or(0);
-        let first = centre.saturating_sub(BEFORE);
-        let last = (first + BEFORE + 1 + AFTER).min(l.lines.len());
-        let lines = (first..last).map(|i| {
-            let line = &l.lines[i];
-            let is_cur = Some(i) == cur;
-            let dist = cur.map_or(usize::MAX, |c| c.abs_diff(i));
-            let (ty, color) = if is_cur {
-                // The new line grows 30 → 34 and brightens over 180 ms.
-                let size = th::LYRIC.size + (th::LYRIC_CURRENT.size - th::LYRIC.size) * e;
-                let line_h = th::LYRIC.line + (th::LYRIC_CURRENT.line - th::LYRIC.line) * e;
-                (th::Type { size, line: line_h, font: th::LYRIC.font }, th::mix(th::LYRIC_NEAR, th::TEXT, e))
-            } else if dist == 1 {
-                (th::LYRIC, th::LYRIC_NEAR)
-            } else {
-                (th::LYRIC, th::LYRIC_FAR)
-            };
-            let words = if line.text.trim().is_empty() { "♪" } else { line.text.as_str() };
-            button(w::t(words, ty, color))
-                .padding(0)
-                .style(|_, _| button::Style::default())
-                .on_press_maybe(line.t.map(Message::Seek))
-                .into()
-        });
-        // The list starts one line lower and slides up with the highlight (180 ms, out-quart).
-        // Top padding moves a vertically centred block down by half its size, so it is doubled.
-        let shift = lyric_shift(cur, e);
-        container(
-            column![column(lines).spacing(th::S18), Space::new().height(th::LYRIC_SOURCE_GAP), w::t(source, th::SECONDARY_SM, th::TEXT_2)]
-                .width(Length::Fill),
-        )
-        .padding(Padding { top: 2.0 * shift, ..Padding::ZERO })
-        .center_y(Length::Fill)
-        .into()
+        let mut lines: Vec<El<'_>> = l
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let words = if line.text.trim().is_empty() { "\u{2022} \u{2022} \u{2022}" } else { line.text.as_str() };
+                let body = container(w::t(words, ty, ink(i)).width(Length::Fill)).padding([th::S8, th::S12]);
+                fx::press(body, line.t.map(Message::Seek))
+                    .look(|h, _| Look { bg: Some(th::fade(th::FILL_1, h)), border: th::radius(th::R_CARD), ..Look::default() })
+                    .dip(0.985)
+                    .width(Length::Fill)
+                    .into()
+            })
+            .collect();
+        lines.push(container(w::t(source, th::SECONDARY_SM, th::TEXT_2)).padding([th::S24, th::S12]).into());
+        fx::lyrics(lines, cur, th::S8).into()
     }
 
     fn full_up_next(&self) -> El<'_> {
         let start = self.queue.current_index().map_or(0, |i| i + 1);
-        let rows = self.queue.tracks().iter().enumerate().skip(start).take(th::FULL_UPNEXT_ROWS).map(|(k, t)| {
-            button(
-                container(
-                    row![
-                        self.cover_of(t, PX_SMALL, th::COVER_ROW, th::R_COVER_SM),
-                        column![w::one(&t.title, th::TITLE, th::TEXT), w::one(t.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::Fill),
-                        w::t(t.duration.map(|d| w::fmt_time(d as f64)).unwrap_or_default(), th::NUM, th::TEXT_2),
-                    ]
-                    .spacing(th::S14)
-                    .align_y(iced::Center),
-                )
-                .center_y(th::ROW),
-            )
-            .padding([0.0, th::S12])
-            .width(Length::Fill)
-            .style(w::row_style(false, th::R_ROW))
-            .on_press(Message::QueueJump(k))
-            .into()
+        let rows = self.queue.tracks().iter().enumerate().skip(start).take(th::RIGHT_ROWS).map(|(k, t)| {
+            let body = row![
+                self.cover_of(t, PX_SMALL, th::SIDE_COVER, th::R_COVER_SM),
+                column![w::one(&t.title, th::TITLE, th::TEXT), w::one(t.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::Fill),
+                w::t(t.duration.map(|d| w::fmt_time(d as f64)).unwrap_or_default(), th::NUM, th::TEXT_2),
+            ]
+            .spacing(th::S14)
+            .align_y(iced::Center);
+            fx::press(container(body).center_y(th::SIDE_ITEM).padding([0.0, th::S12]), Some(Message::QueueJump(k)))
+                .fills(Color::TRANSPARENT, th::FILL_1, th::FILL_2, th::R_ROW)
+                .dip(1.0)
+                .width(Length::Fill)
+                .into()
         });
-        let head = row![
-            w::t("Up next", th::SECTION, th::TEXT),
-            Space::new().width(Length::Fill),
-            button(w::hint("Queue", &[Cap::Cmd, Cap::K("U")])).padding(0).style(|_, _| button::Style::default()).on_press(Message::Go(Route::Queue)),
-        ]
-        .align_y(iced::Center)
-        .padding([0.0, th::S12]);
-        container(column![head, Space::new().height(th::S12), column(rows)].width(Length::Fill)).center_y(Length::Fill).into()
-    }
-}
-
-/// How far below its resting place the lyric list draws at animation progress `e`: one line
-/// pitch when the highlight just moved and the shown window moved with it, 0 at the end.
-/// The window only moves once the current line is past the first `BEFORE` lines.
-pub(crate) fn lyric_shift(cur: Option<usize>, e: f32) -> f32 {
-    match cur {
-        Some(c) if c > BEFORE => (1.0 - e.clamp(0.0, 1.0)) * (th::LYRIC.line + th::S18),
-        _ => 0.0,
+        let head = container(w::t("Up next", th::SECTION, th::TEXT)).padding(Padding { left: th::S12, bottom: th::S12, ..Padding::ZERO });
+        let empty: El<'_> = if self.queue.tracks().len() <= start {
+            container(w::t("Nothing queued. Autoplay picks what comes next.", th::BODY, th::TEXT_2)).padding([0.0, th::S12]).into()
+        } else {
+            Space::new().into()
+        };
+        super::detail::plain_scroll(column![Space::new().height(th::LYRIC_PAD), head, empty, column(rows), Space::new().height(th::S24)])
     }
 }
 
 /// "lrclib" → "LRCLIB"; other sources as the server names them.
 fn source_name(s: &str) -> String {
     if s.eq_ignore_ascii_case("lrclib") { "LRCLIB".into() } else { s.to_owned() }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lyric_list_slides_one_line_up() {
-        let pitch = th::LYRIC.line + th::S18;
-        // The window moved (line 5 is centred now): start one line lower, end at rest.
-        assert_eq!(lyric_shift(Some(5), 0.0), pitch);
-        assert_eq!(lyric_shift(Some(5), 0.5), pitch / 2.0);
-        assert_eq!(lyric_shift(Some(5), 1.0), 0.0);
-        // The first lines only move the highlight, not the window.
-        assert_eq!(lyric_shift(Some(3), 0.0), 0.0);
-        assert_eq!(lyric_shift(None, 0.0), 0.0);
-    }
 }

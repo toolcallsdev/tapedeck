@@ -29,8 +29,8 @@ pub(crate) const fn stops(macos: bool) -> [(Stop, &'static str, &'static str); 5
                 "Find any song, album or artist, or paste a song link. Press Ctrl+K from anywhere.",
             ),
         ),
-        (Stop::Discover, "Discover", "Your home page: shelves of music picked from what you play."),
-        (Stop::Library, "Library", "Everything you download, newest first."),
+        (Stop::Discover, "Home", "Your home page: mixes and shelves of music picked from what you play."),
+        (Stop::Library, "Your Library", "Your playlists, liked songs and downloads. The + makes a playlist or imports one."),
         (Stop::Account, "Your account", "See who's signed in, or sign out. Your phone uses the same username and password."),
         (Stop::Lyrics, "Lyrics", "Sing along: the microphone shows the words of the song that's playing."),
     ]

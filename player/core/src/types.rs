@@ -275,7 +275,7 @@ pub struct Permissions {
     pub undo: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct WhoAmI {
     pub scope: String,
     pub account: String,
@@ -283,6 +283,14 @@ pub struct WhoAmI {
     pub username: Option<String>,
     #[serde(default)]
     pub permissions: Permissions,
+    /// "owner", "admin", "person" or "agent"; a server without an admin page sends none.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// The person's picture: a path on this server (see `Client::cover_url`).
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 /// `GET /api/spotify?link=`: Spotify's own data, not yet matched to YouTube Music.
@@ -599,6 +607,11 @@ pub struct MyPlaylist {
     pub updated: Option<f64>,
     #[serde(default)]
     pub items: Vec<MyPlaylistItem>,
+    /// "owner", "editor" or "viewer" on a server with sharing, and whose it is.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub by: Option<Person>,
 }
 
 /// `POST /api/my/playlists` answer.
@@ -665,7 +678,7 @@ pub struct ProfileStats {
     pub downloads: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct TopArtist {
     pub name: String,
     #[serde(default)]
@@ -747,4 +760,354 @@ pub struct PlaylistCard {
     pub count: u32,
     #[serde(default)]
     pub covers: Vec<String>,
+}// ---- Admin dashboard (`/api/admin/*`, owner and admins only) --------------------------------
+
+/// What the signed-in admin may do to a user; the server decides, the page only shows or hides buttons.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdminCan {
+    pub edit: bool,
+    pub password: bool,
+    pub role: bool,
+    pub disable: bool,
+    pub delete: bool,
+    pub sessions: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminUser {
+    /// The permanent id, for URLs (the username can change).
+    pub account: String,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub avatar: Option<String>,
+    /// "owner", "admin" or "person".
+    pub role: String,
+    pub disabled: bool,
+    pub you: bool,
+    pub created: Option<f64>,
+    pub last_seen: Option<f64>,
+    pub sessions: u32,
+    pub plays: u64,
+    pub minutes: u64,
+    pub plays_week: u64,
+    pub minutes_week: u64,
+    pub downloads: u64,
+    pub playlists: u32,
+    pub can: AdminCan,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminSession {
+    pub id: String,
+    pub device: String,
+    pub created: Option<f64>,
+    pub last_seen: Option<f64>,
+    /// The session making the request.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminPerson {
+    pub account: String,
+    pub display_name: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminPlaying {
+    pub user: AdminPerson,
+    pub device: String,
+    pub started: f64,
+    /// The owner has hidden this song from other admins (`track` is then `None`).
+    pub private: bool,
+    pub track: Option<Track>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminEntry {
+    pub at: f64,
+    pub what: String,
+    pub text: String,
+    pub user: Option<AdminPerson>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminActivity {
+    pub activity: Vec<AdminEntry>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminJob {
+    pub kind: String,
+    pub id: i64,
+    pub label: Option<String>,
+    pub status: String,
+    pub total: u32,
+    pub done: u32,
+    pub failed: u32,
+    pub error: Option<String>,
+    pub created: f64,
+    pub by: String,
+    pub can_undo: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminDisk {
+    pub total: u64,
+    pub free: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminServer {
+    pub version: String,
+    pub yt_dlp: Option<String>,
+    pub system: String,
+    pub uptime: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminStorage {
+    pub library_path: Option<String>,
+    pub library_disk: Option<AdminDisk>,
+    pub data_disk: Option<AdminDisk>,
+    pub same_disk: bool,
+    pub database_bytes: Option<u64>,
+    pub library_bytes: Option<u64>,
+    pub library_files: Option<u64>,
+    /// Downloaded songs whose file is gone.
+    pub missing: Option<u64>,
+    pub measuring: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminCounts {
+    pub songs: u64,
+    pub albums: u64,
+    pub artists: u64,
+    pub users: u32,
+    pub disabled: u32,
+    pub playlists: u32,
+    pub plays_day: u64,
+    pub plays_week: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminNavidrome {
+    pub configured: bool,
+    pub reachable: Option<bool>,
+    pub version: Option<String>,
+    pub scanning: Option<bool>,
+    pub songs: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminYoutube {
+    pub reachable: Option<bool>,
+    pub checked: Option<f64>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminJobCounts {
+    pub running: u32,
+    pub queued: u32,
+    pub failed_day: u32,
+}
+
+/// `GET /api/admin/overview`: the dashboard's first screen in one answer.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AdminOverview {
+    pub server: AdminServer,
+    pub storage: AdminStorage,
+    pub counts: AdminCounts,
+    pub navidrome: AdminNavidrome,
+    pub youtube: AdminYoutube,
+    pub jobs: AdminJobCounts,
+    pub now_playing: Vec<AdminPlaying>,
+    pub activity: Vec<AdminEntry>,
+}
+
+// ---- Friends, shared playlists and jams (`/api/social/*`, `/api/jams`) -----------------------
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Person {
+    /// Their account on this server (people lists) or their place in a jam (`p1`).
+    pub id: String,
+    pub name: String,
+    pub username: Option<String>,
+    pub avatar: Option<String>,
+    /// Jam: "host" or "guest". Shared playlist: "editor" or "viewer".
+    pub role: String,
+    pub connected: bool,
+}
+
+/// Someone who lets you see what they play: the song playing now, or the last one.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Friend {
+    pub id: String,
+    pub source: String,
+    pub name: String,
+    pub username: Option<String>,
+    pub avatar: Option<String>,
+    pub playing: bool,
+    pub track: Track,
+    /// Unix seconds: when it started, or was last played.
+    pub at: f64,
+    /// A code to join the jam they invited you to.
+    pub invite: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(default)]
+pub struct Sharing {
+    pub server: bool,
+    pub backrooms: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Friends {
+    pub friends: Vec<Friend>,
+    pub sharing: Sharing,
+    /// Other accounts on this server.
+    pub people: u32,
+    /// "ok", "not_linked", "in_app", "unsupported" or "unreachable".
+    pub backrooms: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ShareLink {
+    pub code: String,
+    /// Added to the server's address.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ShareAbroad {
+    pub state: String,
+    pub url: Option<String>,
+}
+
+/// How one of your playlists is shared.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Share {
+    pub link: Option<ShareLink>,
+    pub invite: Option<ShareLink>,
+    pub people: Vec<Person>,
+    pub backrooms: ShareAbroad,
+    /// Songs your privacy rules hide: nobody else gets them.
+    pub left_out: u32,
+}
+
+/// A playlist someone shared, behind its code.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SharedList {
+    pub code: String,
+    pub playlist_id: Option<String>,
+    pub name: String,
+    pub by: Person,
+    pub role: String,
+    pub mine: bool,
+    pub joined: bool,
+    pub tracks: Vec<Track>,
+    pub source: String,
+}
+
+/// A row of the playlists others share with you.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct WithMe {
+    pub id: Option<String>,
+    pub code: Option<String>,
+    pub name: String,
+    pub count: u32,
+    pub by: Person,
+    pub role: String,
+    pub covers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct JamItem {
+    pub id: i64,
+    pub track: Track,
+    /// `None`: Autoplay added it.
+    pub added_by: Option<Person>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct JamInvite {
+    pub code: String,
+    pub path: String,
+    pub url: Option<String>,
+}
+
+/// A jam as its server sees it: everyone plays song `index` at the same second.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct JamState {
+    pub id: String,
+    pub rev: i64,
+    /// "live" or "ended", and then why.
+    pub state: String,
+    pub reason: Option<String>,
+    pub name: String,
+    /// `None` before the host's server has let you in, and once it has put you out.
+    pub me: Option<String>,
+    pub role: String,
+    pub can_control: bool,
+    pub guest_control: bool,
+    pub people: Vec<Person>,
+    pub queue: Vec<JamItem>,
+    /// -1 with an empty queue.
+    pub index: i64,
+    pub paused: bool,
+    /// Where the song is at `server_now_ms`.
+    pub position_ms: f64,
+    pub server_now_ms: f64,
+    pub host_away: bool,
+    pub invite: Option<JamInvite>,
+    /// Only in the answer to starting one: songs your privacy rules kept out.
+    pub left_out: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct JamCall {
+    pub code: String,
+    pub name: String,
+    pub host: Person,
+    pub people: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Jams {
+    pub jam: Option<JamState>,
+    pub invites: Vec<JamCall>,
 }

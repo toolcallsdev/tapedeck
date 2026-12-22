@@ -4,6 +4,7 @@
 
 use crate::app::Message;
 use crate::covers::Slot;
+use crate::fx;
 use crate::theme::{self as th, Type, icon};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
@@ -12,7 +13,7 @@ use iced::advanced::widget::{self, Tree, tree};
 use iced::advanced::{Widget, mouse};
 use iced::alignment::Vertical;
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::widget::{Space, button, container, image, row, slider, text};
+use iced::widget::{Space, button, container, image, row, text};
 use iced::{Background, Border, Color, Element, Length, Pixels, Rectangle, Shadow, Size, Theme};
 use std::borrow::Cow;
 
@@ -79,6 +80,11 @@ fn spec(content: &str, ty: Type, width: f32) -> core_text::Text<&str, iced::Font
 pub fn text_width(s: &str, ty: Type) -> f32 {
     use core_text::Paragraph;
     <iced::Renderer as core_text::Renderer>::Paragraph::with_text(spec(s, ty, f32::INFINITY)).min_width()
+}
+
+/// `s` cut with "…" to fit `max` on one line in type role `ty`.
+pub fn cut(s: &str, ty: Type, max: f32) -> String {
+    fit::<<iced::Renderer as core_text::Renderer>::Paragraph>(s, ty, max)
 }
 
 /// The longest prefix of `s` that fits `max` with "…" after it.
@@ -283,55 +289,31 @@ pub fn row_style(selected: bool, radius: f32) -> impl Fn(&Theme, button::Status)
     }
 }
 
-/// 32 x 32 icon button (`.ib`), radius 9.
+/// A full-width list row: its fill fades in under the pointer; `focused` draws the keyboard outline.
+pub fn list_row<'a>(content: impl Into<Element<'a, Message>>, focused: bool, on: Message) -> Element<'a, Message> {
+    fx::press(content, Some(on))
+        .look(move |h, p| fx::Look {
+            bg: Some(th::mix(th::fade(th::FILL_1, h), th::FILL_2, p)),
+            border: if focused { Border { color: th::TEXT, width: th::FOCUS_W, radius: th::R_ROW.into() } } else { th::radius(th::R_ROW) },
+            ..Default::default()
+        })
+        .dip(1.0)
+        .width(Length::Fill)
+        .into()
+}
+
+/// 32 x 32 round icon button.
 pub fn icon_button<'a>(cp: char, size: f32, color: Color, on: Option<Message>) -> Element<'a, Message> {
     icon_button_sized(ico(cp, size, color), th::ICON_BUTTON, on)
 }
 
-pub fn icon_button_sized<'a>(
-    content: impl Into<Element<'a, Message>>,
-    box_size: f32,
-    on: Option<Message>,
-) -> Element<'a, Message> {
-    let enabled = on.is_some();
-    let b = button(container(content).center(box_size))
-        .padding(0)
-        .width(box_size)
-        .height(box_size)
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Pressed => Some(th::FILL_3),
-                button::Status::Hovered if enabled => Some(th::FILL_1),
-                _ => None,
-            };
-            button::Style {
-                background: bg.map(Background::Color),
-                text_color: th::TEXT_2,
-                border: th::radius(th::R_ICON_BUTTON),
-                ..Default::default()
-            }
-        })
-        .on_press_maybe(on);
-    b.into()
+pub fn icon_button_sized<'a>(content: impl Into<Element<'a, Message>>, box_size: f32, on: Option<Message>) -> Element<'a, Message> {
+    fx::press(container(content).center(box_size), on).fills(Color::TRANSPARENT, th::FILL_1, th::FILL_2, box_size / 2.0).into()
 }
 
 /// White round play / pause button.
 pub fn play_button<'a>(playing: bool, size: f32, glyph: f32) -> Element<'a, Message> {
-    button(container(ico(if playing { icon::PAUSE } else { icon::PLAY }, glyph, th::INVERSE)).center(size))
-        .padding(0)
-        .width(size)
-        .height(size)
-        .style(|_, status| button::Style {
-            background: Some(Background::Color(match status {
-                button::Status::Pressed => th::mix(th::TEXT, th::BASE, th::PRESSED_MIX),
-                _ => th::TEXT,
-            })),
-            text_color: th::INVERSE,
-            border: th::radius(th::R_PILL),
-            ..Default::default()
-        })
-        .on_press(Message::TogglePlay)
-        .into()
+    fx::play_pause(playing, size, glyph, false, Message::TogglePlay).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -379,28 +361,18 @@ pub fn pill<'a>(
             keys(caps)
         });
     }
-    button(container(r).center_y(h))
-        .padding([0.0, pad])
-        .height(h)
-        .style(move |_, status| {
-            let base = match kind {
-                Pill::Primary => Some(th::TEXT),
-                Pill::Secondary => Some(th::FILL_2),
-                Pill::Ghost | Pill::GhostDanger => None,
-            };
-            let bg = match status {
-                button::Status::Pressed if kind != Pill::Primary => Some(th::FILL_3),
-                button::Status::Hovered if ghost => Some(th::FILL_1),
-                _ => base,
-            };
-            button::Style {
-                background: bg.map(|c| Background::Color(th::fade(c, a))),
-                text_color: ink,
-                border: if ghost { th::border(th::fade(th::LINE_2, a), th::R_PILL) } else { th::radius(th::R_PILL) },
-                ..Default::default()
-            }
+    let (rest, hover, held) = match kind {
+        Pill::Primary => (th::TEXT, th::TEXT, th::mix(th::TEXT, th::BASE, th::PRESSED_MIX)),
+        Pill::Secondary => (th::FILL_2, th::FILL_3, th::FILL_1),
+        Pill::Ghost | Pill::GhostDanger => (Color::TRANSPARENT, th::FILL_1, th::FILL_1),
+    };
+    fx::press(container(r).center_y(h).padding([0.0, pad]), on)
+        .look(move |hv, p| fx::Look {
+            bg: Some(th::fade(th::mix(th::mix(rest, hover, hv), held, p), a)),
+            border: if ghost { th::border(th::fade(th::mix(th::LINE_2, th::TEXT_3, hv), a), h / 2.0) } else { th::radius(h / 2.0) },
+            ..Default::default()
         })
-        .on_press_maybe(on)
+        .grow(if kind == Pill::Primary { 0.03 } else { 0.0 })
         .into()
 }
 
@@ -408,42 +380,13 @@ pub fn pill<'a>(
 pub fn pill_menu<'a>(label: impl text::IntoFragment<'a>, on: bool, press: Message) -> Element<'a, Message> {
     let ink = th::TEXT;
     let r = row![t(label, th::BUTTON_SM, ink), ico(th::icon::CARET_DOWN, th::ICON_XS, th::TEXT_2)].spacing(th::HINT_GAP).align_y(iced::Center);
-    button(container(r).center_y(th::BUTTON_SM_H))
-        .padding([0.0, th::PILL_PAD_SM])
-        .height(th::BUTTON_SM_H)
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Pressed => Some(th::FILL_3),
-                button::Status::Hovered => Some(if on { th::FILL_3 } else { th::FILL_1 }),
-                _ => on.then_some(th::FILL_2),
-            };
-            button::Style {
-                background: bg.map(Background::Color),
-                text_color: ink,
-                border: if on { th::radius(th::R_PILL) } else { th::border(th::LINE_2, th::R_PILL) },
-                ..Default::default()
-            }
-        })
-        .on_press(press)
-        .into()
-}
-
-/// 28 px round pager arrow (`.pg`).
-pub fn pager<'a>(cp: char, on: Option<Message>) -> Element<'a, Message> {
-    let a = if on.is_some() { 1.0 } else { th::DISABLED };
-    button(container(ico(cp, th::ICON_PAGER, th::fade(th::TEXT_2, a))).center(th::PAGER))
-        .padding(0)
-        .width(th::PAGER)
-        .height(th::PAGER)
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(th::fade(
-                if matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 },
-                a,
-            ))),
-            border: th::radius(th::R_PILL),
+    let r_h = th::BUTTON_SM_H;
+    fx::press(container(r).center_y(r_h).padding([0.0, th::PILL_PAD_SM]), Some(press))
+        .look(move |h, _| fx::Look {
+            bg: Some(th::mix(if on { th::FILL_2 } else { Color::TRANSPARENT }, if on { th::FILL_3 } else { th::FILL_1 }, h)),
+            border: if on { th::radius(r_h / 2.0) } else { th::border(th::LINE_2, r_h / 2.0) },
             ..Default::default()
         })
-        .on_press_maybe(on)
         .into()
 }
 
@@ -517,68 +460,22 @@ pub fn seek_moved(v: f64) -> Message {
 
 // ---------------------------------------------------------------- settings controls
 
-/// Segmented control (`.seg`): a `fill-1` box with the chosen option on `fill-3`.
+/// Segmented control: the highlight slides to the chosen option.
 pub fn seg<'a>(options: Vec<(&'a str, Option<Message>)>, chosen: usize) -> Element<'a, Message> {
-    container(row(options.into_iter().enumerate().map(|(i, (label, on))| {
-        let sel = i == chosen;
-        button(t(label, th::BUTTON_SM, if sel { th::TEXT } else { th::TEXT_2 }))
-            .padding([th::SEGMENT_PAD_Y, th::S12])
-            .style(move |_, st| button::Style {
-                background: if sel {
-                    Some(th::FILL_3.into())
-                } else if matches!(st, button::Status::Hovered) {
-                    Some(th::FILL_1.into())
-                } else {
-                    None
-                },
-                border: th::radius(th::R_SEGMENT),
-                ..Default::default()
-            })
-            .on_press_maybe(on)
-            .into()
-    })))
-    .padding(th::S2)
-    .style(|_| container::Style {
-        background: Some(th::FILL_1.into()),
-        border: th::border(th::LINE, th::R_ICON_BUTTON),
-        ..Default::default()
-    })
-    .into()
+    fx::tabs(options, chosen, fx::TabsLook::Segment).into()
 }
 
-/// 36 x 22 switch (`.tog`): accent track and white knob when on, `fill-3` when off.
-/// `None` draws it read-only (40% opacity).
+/// 36 x 22 switch: accent when on. `None` draws it read-only (40% opacity).
 pub fn toggle<'a>(on: bool, press: Option<Message>) -> Element<'a, Message> {
-    let a = if press.is_some() { 1.0 } else { th::DISABLED };
-    let knob = container(Space::new()).width(th::TOGGLE_KNOB).height(th::TOGGLE_KNOB).style(move |_| container::Style {
-        background: Some(th::fade(if on { th::KNOB_ON } else { th::TEXT }, a).into()),
-        border: th::radius(th::R_PILL),
-        ..Default::default()
-    });
-    let pad = (th::TOGGLE_H - th::TOGGLE_KNOB) / 2.0;
-    let track = container(knob)
-        .width(th::TOGGLE_W)
-        .height(th::TOGGLE_H)
-        .padding(iced::Padding { top: pad, bottom: pad, left: if on { th::TOGGLE_W - th::TOGGLE_KNOB - pad } else { pad }, right: 0.0 })
-        .style(move |_| container::Style {
-            background: Some(th::fade(if on { th::ACCENT } else { th::FILL_3 }, a).into()),
-            border: th::radius(th::R_PILL),
-            ..Default::default()
-        });
-    button(track).padding(0).style(|_, _| button::Style::default()).on_press_maybe(press).into()
+    fx::switch(on, press).into()
 }
 
 /// One menu row (34 high): icon, label in `color` on one line (a long playlist name ends in "…").
 pub fn menu_row<'a>(glyph: char, label: impl Into<Cow<'a, str>>, color: Color, on: Message) -> Element<'a, Message> {
-    button(
-        container(row![ico(glyph, th::ICON_SM, th::TEXT_2), one(label, th::BODY_SM, color)].spacing(th::PANE_ROW_GAP).align_y(iced::Center))
-            .center_y(th::MENU_ROW),
-    )
-    .padding([0.0, th::ROW_PAD_X])
-    .width(Length::Fill)
-    .style(row_style(false, th::R_CMD_ROW))
-    .on_press(on)
-    .into()
+    let body = container(row![ico(glyph, th::ICON_SM, th::TEXT_2), one(label, th::BODY_SM, color)].spacing(th::PANE_ROW_GAP).align_y(iced::Center))
+        .center_y(th::MENU_ROW)
+        .padding([0.0, th::ROW_PAD_X]);
+    fx::press(body, Some(on)).fills(Color::TRANSPARENT, th::FILL_2, th::FILL_1, th::R_CMD_ROW).dip(1.0).width(Length::Fill).into()
 }
 
 /// A menu's quiet title row ("Add to playlist"), so the rows under it read as choices, not commands.
@@ -599,10 +496,10 @@ pub fn menu_divider<'a>() -> Element<'a, Message> {
 /// The menu surface (`solid`, `line-2` border, toast shadow), as the account menu draws it.
 pub fn menu_box<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     container(iced::widget::column(rows).width(th::MENU_W))
-        .padding(th::S6)
+        .padding(th::S4)
         .style(|_| container::Style {
             background: Some(th::SOLID.into()),
-            border: th::border(th::LINE_2, th::R_BOX),
+            border: th::border(th::LINE, th::R_MENU),
             shadow: th::SHADOW_TOAST,
             ..Default::default()
         })
@@ -619,10 +516,11 @@ pub struct Popup<'a> {
     menu: Option<Element<'a, Message>>,
     dismiss: Message,
     up: bool,
+    left: bool,
 }
 
 pub fn popup<'a>(anchor: impl Into<Element<'a, Message>>, menu: Option<Element<'a, Message>>, dismiss: Message) -> Popup<'a> {
-    Popup { anchor: anchor.into(), menu, dismiss, up: false }
+    Popup { anchor: anchor.into(), menu, dismiss, up: false, left: false }
 }
 
 impl Popup<'_> {
@@ -631,9 +529,20 @@ impl Popup<'_> {
         self.up = true;
         self
     }
+    /// Line the menu up with the anchor's left edge instead of its right.
+    pub fn left(mut self) -> Self {
+        self.left = true;
+        self
+    }
 }
 
 impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<fx::Pop>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(fx::Pop::default())
+    }
     fn children(&self) -> Vec<Tree> {
         let mut v = vec![Tree::new(&self.anchor)];
         if let Some(m) = &self.menu {
@@ -644,7 +553,10 @@ impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
     fn diff(&self, tree: &mut Tree) {
         match &self.menu {
             Some(m) => tree.diff_children(&[self.anchor.as_widget(), m.as_widget()]),
-            None => tree.diff_children(&[self.anchor.as_widget()]),
+            None => {
+                *tree.state.downcast_mut::<fx::Pop>() = fx::Pop::default();
+                tree.diff_children(&[self.anchor.as_widget()]);
+            }
         }
     }
     fn size(&self) -> Size<Length> {
@@ -704,9 +616,11 @@ impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
         Some(iced::advanced::overlay::Element::new(Box::new(PopupOverlay {
             menu,
             tree: &mut tree.children[1],
+            pop: tree.state.downcast_mut::<fx::Pop>(),
             anchor,
             dismiss: self.dismiss.clone(),
             up: self.up,
+            left: self.left,
         })))
     }
 }
@@ -714,9 +628,11 @@ impl Widget<Message, Theme, iced::Renderer> for Popup<'_> {
 struct PopupOverlay<'a, 'b> {
     menu: &'b mut Element<'a, Message>,
     tree: &'b mut Tree,
+    pop: &'b mut fx::Pop,
     anchor: Rectangle,
     dismiss: Message,
     up: bool,
+    left: bool,
 }
 
 impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupOverlay<'_, '_> {
@@ -724,7 +640,8 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
         let node = self.menu.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, bounds));
         let size = node.size();
         let gap = th::S4;
-        let x = (self.anchor.x + self.anchor.width - size.width).clamp(0.0, (bounds.width - size.width).max(0.0));
+        let x = if self.left { self.anchor.x } else { self.anchor.x + self.anchor.width - size.width };
+        let x = x.clamp(gap, (bounds.width - size.width - gap).max(gap));
         let below = self.anchor.y + self.anchor.height + gap;
         let above = self.anchor.y - gap - size.height;
         let y = if self.up && above >= 0.0 {
@@ -737,8 +654,14 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
         node.move_to(iced::Point::new(x, y))
     }
     fn draw(&self, renderer: &mut iced::Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor) {
+        use iced::advanced::Renderer as _;
         let b = layout.bounds();
-        self.menu.as_widget().draw(self.tree, renderer, theme, style, layout, cursor, &b);
+        // It grows out of the corner next to its button.
+        let x = self.anchor.center_x().clamp(b.x, b.x + b.width);
+        let y = if b.y >= self.anchor.y { b.y } else { b.y + b.height };
+        renderer.with_transformation(self.pop.transform(iced::Point::new(x, y)), |r| {
+            self.menu.as_widget().draw(self.tree, r, theme, style, layout, cursor, &b);
+        });
     }
     fn update(
         &mut self,
@@ -750,6 +673,7 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
         shell: &mut iced::advanced::Shell<'_, Message>,
     ) {
         let b = layout.bounds();
+        self.pop.step(event, shell);
         if let iced::Event::Mouse(mouse::Event::ButtonPressed(_)) = event
             && !cursor.is_over(b)
         {
@@ -842,47 +766,15 @@ pub fn pulse(ms: f32) -> f32 {
     1.0 - (1.0 - th::SKELETON_LOW) * e
 }
 
-/// Seek rail: 4 px, played part in `text`, no handle. Audio seeks once, on release.
+/// The seek bar: the thumb shows under the pointer. Audio seeks once, on release.
 pub fn seek<'a>(value: f64, max: f64) -> Element<'a, Message> {
-    let max = max.max(1.0);
-    slider(0.0..=max, value.clamp(0.0, max), seek_moved)
-        .on_release(Message::SeekRelease)
-        .step(0.5)
-        .height(th::SEEK_HIT)
-        .style(|_, _| slider::Style {
-            rail: slider::Rail {
-                backgrounds: (th::TEXT.into(), th::RAIL.into()),
-                width: th::SEEK_H,
-                border: th::radius(th::SEEK_H / 2.0),
-            },
-            handle: slider::Handle {
-                shape: slider::HandleShape::Circle { radius: 0.0 },
-                background: Color::TRANSPARENT.into(),
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
-            },
-        })
-        .into()
+    let known = max > 1.0;
+    fx::slider(value, max.max(1.0), seek_moved).on_release(Message::SeekRelease).quiet().enabled(known).into()
 }
 
-/// Volume rail: the seek rail's look, 0..1, sends `Volume` while it moves so the level changes as you drag.
-pub fn volume<'a>(value: f32) -> slider::Slider<'a, f32, Message> {
-    slider(0.0..=1.0, value.clamp(0.0, 1.0), Message::Volume)
-        .step(0.01_f32)
-        .height(th::SEEK_HIT)
-        .style(|_, _| slider::Style {
-            rail: slider::Rail {
-                backgrounds: (th::TEXT.into(), th::RAIL.into()),
-                width: th::SEEK_H,
-                border: th::radius(th::SEEK_H / 2.0),
-            },
-            handle: slider::Handle {
-                shape: slider::HandleShape::Circle { radius: 0.0 },
-                background: Color::TRANSPARENT.into(),
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
-            },
-        })
+/// The volume slider, 0..1; it sends `Volume` while it moves, so the level changes as you drag.
+pub fn volume<'a>(value: f32) -> fx::Slider<'a> {
+    fx::slider(f64::from(value.clamp(0.0, 1.0)), 1.0, |v| Message::Volume(v as f32))
 }
 
 pub fn fmt_time(s: f64) -> String {

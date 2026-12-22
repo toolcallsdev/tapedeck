@@ -8,8 +8,8 @@ use crate::app::{App, HRow, Hover, Load, Message, Route};
 use crate::covers::PX_SMALL;
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill, Tone};
-use iced::widget::{Space, button, column, container, mouse_area, row};
-use iced::{Background, Length, Padding};
+use iced::widget::{Space, column, container, mouse_area, row};
+use iced::{Length, Padding};
 use tapedeck_core::HistoryEntry;
 
 /// Chip label and colour of an event (`play`, `finish`, `skip`, `like`, `unlike`, `dislike`).
@@ -97,21 +97,8 @@ impl App {
         ]
         .spacing(th::S14)
         .align_y(iced::Center);
-        let b = button(container(r).center_y(th::ROW))
-            .padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::S8 })
-            .width(Length::Fill)
-            .style(move |th_, st| {
-                let mut s = w::row_style(false, th::R_ROW)(th_, st);
-                if hovered && s.background.is_none() {
-                    s.background = Some(Background::Color(th::FILL_1));
-                }
-                if focused {
-                    s.border = iced::Border { color: th::TEXT, width: th::FOCUS_W, radius: th::R_ROW.into() };
-                }
-                s
-            })
-            .on_press(Message::PlayHistory(k));
-        mouse_area(b).on_enter(Message::Hover(hv)).on_exit(Message::Unhover(hv)).into()
+        let body = container(r).center_y(th::ROW).padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::S8 });
+        mouse_area(w::list_row(body, focused, Message::PlayHistory(k))).on_enter(Message::Hover(hv)).on_exit(Message::Unhover(hv)).into()
     }
 }
 

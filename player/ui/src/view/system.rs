@@ -37,7 +37,7 @@ pub(crate) fn queue_line(running: usize, queued: usize) -> String {
 
 impl App {
     pub(crate) fn system_view(&self) -> El<'_> {
-        let head = page_head("System", "Your tapedeck server", Space::new().into());
+        let head = page_head("Server", "Where your music lives", Space::new().into());
         let s = match &self.status {
             Load::Ready(s) => s,
             Load::Failed(e) => return page(head, self.failure(e, Message::Go(Route::System))),

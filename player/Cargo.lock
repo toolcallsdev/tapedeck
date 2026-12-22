@@ -4977,10 +4977,12 @@ name = "tapedeck-ui"
 version = "0.5.2"
 dependencies = [
  "iced",
+ "iced_runtime",
  "image",
  "libc",
  "lru 0.12.5",
  "reqwest",
+ "serde_json",
  "tapedeck-core",
  "tokio",
 ]

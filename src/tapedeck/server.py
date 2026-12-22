@@ -17,9 +17,11 @@ import re
 import secrets
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from functools import partial
 from pathlib import Path
 
 import requests
@@ -33,7 +35,19 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, avatar, backrooms, config, exports, service, spotify, stream
+from . import (
+    __version__,
+    avatar,
+    backrooms,
+    config,
+    discreet,
+    exports,
+    sealed,
+    service,
+    settings,
+    spotify,
+    stream,
+)
 from .admin import Admin, device_name
 from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     CARD_PX,
@@ -48,7 +62,14 @@ from .live import Live
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .social import Social
-from .store import OWNER, AccountDisabled, Store, UsernameTaken, close_all_thread_conns
+from .store import (
+    OWNER,
+    AccountDisabled,
+    Store,
+    UsernameTaken,
+    close_all_thread_conns,
+    close_thread_conns,
+)
 
 logger = logging.getLogger("tapedeck")
 
@@ -155,9 +176,9 @@ def _env_who(given: str, toks: dict[str, str]) -> tuple[str, str] | None:
     return None
 
 
-def _db_who(given: str) -> tuple[str, str] | None:
-    name = Store().account_for_token(given)
-    return ("owner", name) if name else None
+def _db_who(given: str) -> tuple[str, str, sealed.Key | None] | None:
+    hit = Store().signed_in(given)
+    return ("owner", *hit) if hit else None
 
 
 def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str, str] | None:
@@ -165,7 +186,8 @@ def who(headers: Headers, query: QueryParams, toks: dict[str, str]) -> tuple[str
     given = _extract_token(headers, query)
     if not given:
         return None
-    return _env_who(given, toks) or _db_who(given)
+    hit = _env_who(given, toks) or _db_who(given)
+    return hit[:2] if hit else None
 
 
 SEEN_EVERY = 60.0
@@ -284,6 +306,7 @@ class Auth:
                 state = scope.setdefault("state", {})
                 state["scope"] = "agent" if is_mcp else w[0]
                 state["account"] = OWNER if is_mcp else w[1]
+                state["key"] = None if is_mcp or len(w) < 3 else w[2]  # a fixed token opens no encrypted history
                 if state["scope"] == "owner":
                     await self._touch(w[1], given, Headers(scope=scope).get("user-agent", ""))
                 if path.startswith("/api/"):
@@ -310,7 +333,9 @@ def deck(request: Request) -> Deck:
         given = _extract_token(request.headers, request.query_params)
         if Store().account_for_token(given) != account:
             raise SignedOut
-    return Deck(request.state.scope, account=request.state.account, runtime=_rt(request))
+    if request.state.key:
+        service.resume_with(request.state.key, _rt(request))
+    return Deck(request.state.scope, account=request.state.account, runtime=_rt(request), key=request.state.key)
 
 
 async def body(request: Request) -> dict:
@@ -386,8 +411,11 @@ def _listener_tz(request) -> int:
 def r_feed(request):
     rt = _rt(request)
     _listener_tz(request)
-    feed = deck(request).feed(refresh=request.query_params.get("refresh") == "1")
-    if rt is service.default_runtime():
+    d = deck(request)
+    feed = d.feed(refresh=request.query_params.get("refresh") == "1")
+    if d.store.encrypted:
+        rt.covers.warm_later(feed, get_fn=_cover_unkept if rt is service.default_runtime() else partial(rt.covers.get, keep=False))
+    elif rt is service.default_runtime():
         _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
     else:
         rt.covers.warm_later(feed)
@@ -493,16 +521,22 @@ async def r_my_import(request):
     tmp = config.data_dir() / "import-upload"
     tmp.mkdir(parents=True, exist_ok=True)
     path = tmp / f"{secrets.token_hex(8)}.zip"
+    # An encrypted account's export goes to a file without a name: nobody can open it, and it is gone when this ends.
+    hidden = await _thread(lambda: Store(account=request.state.account).encrypted)
+    upload = tempfile.TemporaryFile(dir=tmp) if hidden else path.open("w+b")  # noqa: SIM115 - closed below
     try:
         import anyio
         size = 0
-        with path.open("wb") as f:
+        with upload as f:
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > IMPORT_MAX:
                     raise ValueError("That file is larger than 4 GB. In Google Takeout, leave out videos.")
                 if chunk:
                     await anyio.to_thread.run_sync(f.write, chunk)
+            if hidden and size:
+                f.seek(0)
+                return ok(await _thread(lambda: deck(request).import_library(exports.Export.from_open(f))), 201)
         if not size:
             raise ValueError("Choose the zip file your music service sent you")
         return ok(await _thread(lambda: deck(request).import_library(exports.Export.from_path(path))), 201)
@@ -516,6 +550,14 @@ def r_playlist_forget(request):
 
 def r_likes(request):
     return ok(deck(request).likes())
+
+
+def r_dislikes(request):
+    return ok(deck(request).dislikes(_whole(request.query_params.get("limit", "200"), "limit")))
+
+
+def r_undislike(request):
+    return ok({"removed": deck(request).undislike(request.path_params["id"])})
 
 
 def r_taste(request):
@@ -603,7 +645,8 @@ def _owner_scope(request) -> str:
 
 
 async def r_backrooms(request):
-    """The account's Backrooms link: the Mac app hands it over (PUT); nothing ever returns the token."""
+    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}); nothing
+    ever returns the token."""
     account = _owner_scope(request)
     if request.method == "GET":
         return ok(await _thread(lambda: backrooms.status(account)))
@@ -616,15 +659,15 @@ async def r_backrooms(request):
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
-    data = await body(request)
+    data, change = await body(request), backrooms.pause if request.method == "PATCH" else backrooms.adopt
 
-    def adopt():
+    def apply():
         paused = backrooms.status(account)["paused"]
-        out = backrooms.adopt(account, data)
+        out = change(account, data)
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)
         return out
-    return ok(await _thread(adopt))
+    return ok(await _thread(apply))
 
 
 async def r_backrooms_now(request):
@@ -746,7 +789,8 @@ def r_status(request):
 def r_whoami(request):
     d = deck(request)
     out = {"scope": request.state.scope, "account": request.state.account, "username": None,
-           "permissions": d.permissions(), "role": "agent", "display_name": None, "avatar": None}
+           "permissions": d.permissions(), "may": d.may(), "server_name": d.store.server_name() or settings.NAME, "role": "agent",
+           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted}
     if request.state.scope == "owner":
         out.update(username=d.store.login_for(d.account), role=d.store.role(d.account), display_name=d.store.shown_name(),
                    avatar=avatar.url(d.account, d.store.avatar_version()))
@@ -779,7 +823,8 @@ async def r_admin_user(request):
         return _private(await _thread(lambda: _admin(request).delete(account)))
     await _thread(lambda: _admin(request))
     data = await body(request)
-    return _private(await _thread(lambda: _admin(request).update(account, data)))
+    after = request.app.state.social.listening.after
+    return _private(await _thread(lambda: after(lambda: _admin(request).update(account, data))))
 
 
 async def r_admin_password(request):
@@ -803,6 +848,21 @@ def r_admin_activity(request):
 
 def r_admin_jobs(request):
     return _private({"jobs": _admin(request).jobs(_whole(request.query_params.get("limit", "50"), "limit"))})
+
+
+async def r_admin_settings(request):
+    if request.method == "GET":
+        return _private(await _thread(lambda: _admin(request).settings()))
+    await _thread(lambda: _admin(request))
+    data = await body(request)
+    after = request.app.state.social.listening.after
+    return _private(await _thread(lambda: after(lambda: _admin(request).change_settings(data))))
+
+
+async def r_admin_navidrome_test(request):
+    await _thread(lambda: _admin(request))
+    data = await body(request)
+    return _private(await _thread(lambda: _admin(request).test_navidrome(data)))
 
 
 def r_admin_scan(request):
@@ -872,12 +932,19 @@ def _name_session(request, account: str, token: str) -> None:
     store.note("sign_in", account, detail=device)
 
 
-def _session_after_password(request, account: str, stamp: str | None) -> str | None:
-    """A token for someone whose password was right. `stamp` is Store.login_stamp from before the check: when it has
+def _session_after_password(request, account: str, stamp: str | None, password: str) -> str | None:
+    """A token for someone whose password was right; it opens their history too when that is encrypted. `stamp` is Store.login_stamp from before the check: when it has
     changed since, the password was reset or the account deleted meanwhile, and there is no session."""
     store = Store()
     try:
-        token = store.new_session(account)
+        token = store.new_session(account, sealed.unlock(store.db, account, password))
+    except sealed.WrongPassword:
+        if store.login_stamp(account) != stamp:
+            return None
+        raise sealed.Refused("Your listening history is encrypted with your earlier password, and this one was set without"
+                             " it. Ask the person who runs this server to set your earlier password again") from None
+    except sealed.Locked:  # encrypted, or given a new key, since the password was checked
+        return None
     except AccountDisabled:
         store.note("sign_in_blocked", account)
         raise
@@ -888,6 +955,55 @@ def _session_after_password(request, account: str, stamp: str | None) -> str | N
     return token
 
 
+TOO_MANY = "too many wrong passwords; try again in a few minutes"
+
+
+def _take_try(ip: str, names: "OrderedDict[str, list[float]]", username: str) -> tuple[float, str | None]:
+    """(slot, why not). Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip
+    under the limit; a correct password gives its slot back."""
+    with _login_lock:
+        now = time.time()
+        fails = _recent_fails(ip, now)
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return now, TOO_MANY
+        tries = _recent(names, username, now, ACCOUNT_WINDOW)
+        if len(tries) >= ACCOUNT_MAX_FAILS:
+            return now, "too many wrong passwords for this username; try again in 15 minutes"
+        fails.append(now)
+        tries.append(now)
+        return now, None
+
+
+def _give_back_try(ip: str, names: "OrderedDict[str, list[float]]", username: str, slot: float) -> None:
+    with _login_lock:
+        for table, key in ((_login_fails, ip), (names, username)):
+            with contextlib.suppress(ValueError):
+                table.get(key, []).remove(slot)
+
+
+class TooManyTries(Exception):
+    """Wrong passwords ran out for now: 429."""
+
+
+def _own_password(request, password) -> str | None:
+    """The person signed in here typed their password again, and it is right: Store.login_stamp from before the check.
+    A wrong one counts like a wrong password at sign-in."""
+    store, account = Store(), request.state.account
+    if request.state.scope != "owner" or not store.has_session(_extract_token(request.headers, request.query_params)):
+        raise Conflict("Sign in with your username and password first")
+    username, stamp, ip = store.login_for(account), store.login_stamp(account), client_ip(request)
+    if username is None:
+        raise Conflict("Sign in with your username and password first")
+    slot, refused = _take_try(ip, _account_fails, username)
+    if refused:
+        raise TooManyTries(refused)
+    if store.check_login(username, password) != account:
+        store.note("sign_in_failed", account)
+        raise sealed.WrongPassword
+    _give_back_try(ip, _account_fails, username, slot)
+    return stamp
+
+
 async def r_login(request):
     """Username + password -> a session token for this device. 401 on a wrong pair, 429 when rate-limited."""
     data = await body(request)
@@ -895,37 +1011,64 @@ async def r_login(request):
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
         return JSONResponse({"error": "username and password are required"}, 400)
-    # Every attempt takes a slot BEFORE the password is checked, so parallel guesses can't all slip under the limit;
-    # a correct password gives its slot back.
     has_user = await _thread(lambda: Store().has_username(username))
     owner_of = await _thread(lambda: Store().account_for_username(username))
     stamp = await _thread(lambda: Store().login_stamp(owner_of))
     account = username.strip().lower()[:64]
     names = _account_fails if has_user else _unknown_fails
-    with _login_lock:
-        now = time.time()
-        fails = _recent_fails(ip, now)
-        if len(fails) >= LOGIN_MAX_FAILS:
-            return JSONResponse({"error": "too many wrong passwords; try again in a few minutes"}, 429)
-        tries = _recent(names, account, now, ACCOUNT_WINDOW)
-        if len(tries) >= ACCOUNT_MAX_FAILS:
-            return JSONResponse({"error": "too many wrong passwords for this username; try again in 15 minutes"}, 429)
-        slot = now
-        fails.append(slot)
-        tries.append(slot)
+    slot, refused = _take_try(ip, names, account)
+    if refused:
+        return JSONResponse({"error": refused}, 429)
     name = await _thread(lambda: Store().check_login(username, password))  # scrypt: off the event loop
     if not name:
         if has_user:  # what was typed is never kept: it may be a password in the wrong box
             await _thread(lambda: Store().note("sign_in_failed", owner_of))
         return JSONResponse({"error": "wrong username or password"}, 401)
-    with _login_lock:
-        for table, key in ((_login_fails, ip), (names, account)):
-            with contextlib.suppress(ValueError):
-                table.get(key, []).remove(slot)
-    token = await _thread(lambda: _session_after_password(request, name, stamp))
+    _give_back_try(ip, names, account, slot)
+    token = await _thread(lambda: _session_after_password(request, name, stamp, password))
     if not token:
         return JSONResponse({"error": "wrong username or password"}, 401)
     return ok({"token": token, "account": name, "username": username.strip().lower()})
+
+
+async def r_encryption(request):
+    """Encrypt this person's listening history with their password, or open it for good again."""
+    data = await body(request)
+    on, password = data.get("on"), data.get("password")
+    if not isinstance(on, bool) or not isinstance(password, str):
+        raise ValueError("send on (true or false) and password")  # noqa: TRY004  (400 to the client)
+    token = _extract_token(request.headers, request.query_params)
+
+    def switch():
+        stamp, store = _own_password(request, password), deck(request).store
+        signed_out = 0
+        if on:
+            signed_out = sealed.turn_on(store, password, stamp, keep=token)
+        else:
+            sealed.turn_off(store, password, stamp)
+        if on and store.account == OWNER:
+            _rt(request).reset_visitor()
+        _rt(request).feeds.forget(store.account)  # an agent's feed too: it was built from what this person played
+        if signed_out:
+            request.app.state.live.forget(store.account, keep=Store.session_key(token))
+        return {"history_encrypted": on, "signed_out": signed_out}
+    return ok(await _thread(switch))
+
+
+async def r_my_password(request):
+    """A new password for the one signed in here. Their other devices are signed out; an encrypted history stays."""
+    data = await body(request)
+    current, password = data.get("current"), data.get("password")
+    if not isinstance(current, str) or not isinstance(password, str):
+        raise ValueError("send current and password")  # noqa: TRY004  (400 to the client)
+    token = _extract_token(request.headers, request.query_params)
+
+    def change():
+        stamp, store = _own_password(request, current), deck(request).store
+        n = store.change_password(current, stamp, password, keep=token)
+        request.app.state.live.forget(store.account, keep=Store.session_key(token))
+        return {"ok": True, "signed_out": n}
+    return ok(await _thread(change))
 
 
 # QR pairing: a signed-in Mac app or web player shows a one-time code; a phone claims it for its own session on the
@@ -938,13 +1081,26 @@ def _now() -> float:
     return time.time()  # tests move the clock here
 
 
+def _quiet_codes() -> None:
+    try:
+        Store().drop_expired_codes(_now())
+    except sqlite3.Error:
+        logger.warning("could not remove an expired pairing code; the next start does", exc_info=True)
+    finally:
+        close_thread_conns()
+
+
 def r_pair(request):
     """A pairing code for the signed-in account. Agents can't make one: that would turn an agent into a person."""
     if request.state.scope != "owner":
         raise PermissionError("only a signed-in person can pair a phone")
     code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(12))
     expires = _now() + PAIR_TTL
-    Store().new_pair_code(request.state.account, code, expires, _now())
+    Store().new_pair_code(request.state.account, code, expires, _now(), request.state.key)
+    if request.state.key:  # it opens an encrypted history: gone from the disk as soon as it is no longer good
+        timer = threading.Timer(PAIR_TTL + 0.1, _quiet_codes)
+        timer.daemon = True
+        timer.start()
     return ok({"code": code, "expires_in": int(PAIR_TTL), "expires_at": expires})
 
 
@@ -962,16 +1118,22 @@ async def r_pair_claim(request):
             return JSONResponse({"error": "too many wrong codes; try again in a few minutes"}, 429)
         slot = time.time()
         fails.append(slot)
-    store = Store()
-    claimed = store.claim_session(given, _now())
+
+    def claim():
+        store = Store()
+        claimed = store.claim_session(given, _now())
+        if claimed:
+            _name_session(request, *claimed)
+        return claimed and (*claimed, store.login_for(claimed[0]))
+
+    claimed = await _thread(claim)  # with an encrypted history it cleans the files too: off the event loop
     if not claimed:
         return JSONResponse({"error": "this pairing code is wrong, used or expired. Show a new code on the device "
                                       "that is signed in, and scan it again"}, 401)
     with _login_lock, contextlib.suppress(ValueError):
         _login_fails.get(ip, []).remove(slot)
-    account, token = claimed
-    _name_session(request, account, token)
-    return ok({"token": token, "account": account, "username": store.login_for(account)})
+    account, token, username = claimed
+    return ok({"token": token, "account": account, "username": username})
 
 
 def r_remote(request):
@@ -1112,7 +1274,10 @@ def r_logout(request):
     """Ends the session the request was made with (env tokens can't be ended this way)."""
     token = _extract_token(request.headers, request.query_params)
     request.app.state.live.forget_device(Store.session_key(token))
-    return ok({"ended": Store().end_session(token)})
+    store = Store(account=request.state.account)
+    ended = store.end_session(token)
+    sealed.signed_out(store, _rt(request).feeds)
+    return ok({"ended": ended})
 
 
 def r_health(request):
@@ -1332,8 +1497,12 @@ def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
     return _DEFAULT_COVERS.disk_prune(d, keep=keep)
 
 
-def _cover(u: str) -> tuple[bytes, str, str] | str:
-    return _DEFAULT_COVERS.get(u, fetch_fn=_fetch_cover)
+def _cover(u: str, keep: bool = True) -> tuple[bytes, str, str] | str:
+    return _DEFAULT_COVERS.get(u, fetch_fn=_fetch_cover, keep=keep)
+
+
+def _cover_unkept(u: str) -> tuple[bytes, str, str] | str:
+    return _cover(u, keep=False)
 
 
 def r_cover(request):
@@ -1341,7 +1510,11 @@ def r_cover(request):
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
-    got = _cover(u) if rt is service.default_runtime() else rt.covers.get(u)
+    private = Store(account=request.state.account).encrypted
+    if rt is service.default_runtime():
+        got = _cover_unkept(u) if private else _cover(u)
+    else:
+        got = rt.covers.get(u, keep=not private)
     if isinstance(got, str):
         return ok({"error": got}, 502)
     data, ctype, etag = got
@@ -1373,6 +1546,10 @@ def _err(status):
 
 def _signed_out(request, exc):
     return JSONResponse({"error": "missing or wrong token"}, 401, headers={"WWW-Authenticate": "Bearer"})
+
+
+def _needs_forget(request, exc):
+    return JSONResponse({"error": str(exc), "needs": "forget_history"}, 409)
 
 
 def _refused_picture(request, exc):
@@ -1498,12 +1675,17 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
         Store().prune_xmatch()
         Store().prune_outside_cache()
+        Store().drop_expired_codes(_now())
+        discreet.follow(Store().db)
+        sealed.clean_later(Store())
         for left in (config.data_dir() / "import-upload").glob("*.zip"):  # uploads a crash cut off
             left.unlink(missing_ok=True)
         if prewarm:  # build the owner's feed and get YouTube's visitor id in the background so the first play is fast
             def _prewarm_feed():
                 d = Deck("owner", runtime=rt)
                 try:
+                    if d.store.locked:  # it can only be built once they sign in
+                        return
                     feed = d.feed()
                 finally:
                     d.close()
@@ -1547,6 +1729,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/admin/activity", r_admin_activity, methods=get),
         Route("/api/admin/jobs", r_admin_jobs, methods=get),
         Route("/api/admin/library/scan", r_admin_scan, methods=["POST"]),
+        Route("/api/admin/settings", r_admin_settings, methods=["GET", "PATCH"]),
+        Route("/api/admin/settings/navidrome/test", r_admin_navidrome_test, methods=["POST"]),
         Route("/api/admin/users", r_admin_users, methods=["GET", "POST"]),
         Route("/api/admin/users/{account}", r_admin_user, methods=["GET", "PATCH", "DELETE"]),
         Route("/api/admin/users/{account}/password", r_admin_password, methods=["POST"]),
@@ -1567,6 +1751,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/feed", r_feed, methods=get),
         Route("/api/library", r_library, methods=get),
         Route("/api/likes", r_likes, methods=get),
+        Route("/api/dislikes", r_dislikes, methods=get),
+        Route("/api/dislikes/{id}", r_undislike, methods=["DELETE"]),
         Route("/api/playlists/{pid}/items", r_playlist_items, methods=["GET", "POST"]),
         Route("/api/playlists/{pid}/items/{item:int}", r_playlist_item, methods=["PUT", "DELETE"]),
         Route("/api/playlists/{pid}", r_playlist_forget, methods=["DELETE"]),
@@ -1578,6 +1764,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/taste/suggest", r_taste_suggest, methods=get),
         Route("/api/taste/seed", r_taste_seed, methods=["POST"]),
         Route("/api/profile", r_profile, methods=["GET", "PUT"]),
+        Route("/api/profile/password", r_my_password, methods=["POST"]),
         Route("/api/profile/avatar", r_my_avatar, methods=["PUT", "DELETE"]),
         Route("/api/avatars/{account}", r_avatar, methods=get),
         Route("/api/history", r_history, methods=["GET", "DELETE"]),
@@ -1588,10 +1775,11 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/events", r_event, methods=["POST"]),
         Route("/api/private", r_rules, methods=["GET", "POST"]),
         Route("/api/private/check", r_private_check, methods=get),
-        Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "PATCH", "DELETE"]),
         Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/privacy/settings", r_privacy_settings, methods=["GET", "PUT"]),
+        Route("/api/privacy/encryption", r_encryption, methods=["PUT"]),
         Route("/api/privacy/visitor/reset", r_visitor_reset, methods=["POST"]),
         Route("/api/privacy/reset-taste", r_reset_taste, methods=["POST"]),
         Route("/api/export", r_export, methods=get),
@@ -1612,7 +1800,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                     middleware=[Middleware(_YtDlpErrorMiddleware)],
                     exception_handlers={
         PermissionError: _err(403), LookupError: _err(404), NotFound: _err(404), Conflict: _err(409),
-        SignedOut: _signed_out, avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
+        SignedOut: _signed_out, sealed.Refused: _err(409), sealed.NeedsForget: _needs_forget, TooManyTries: _err(429), avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.state.runtime = rt
     app.state.live = Live()

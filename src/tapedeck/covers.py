@@ -137,7 +137,7 @@ class CoverCache:
         h = hashlib.sha256(u.encode()).hexdigest()[:32]
         return d / h
 
-    def disk_read(self, u: str) -> tuple[bytes, str, str] | None:
+    def disk_read(self, u: str, touch: bool = True) -> tuple[bytes, str, str] | None:
         p = self.disk_path(u)
         try:
             raw = p.read_bytes()
@@ -150,7 +150,7 @@ class CoverCache:
         else:
             return None
         with contextlib.suppress(OSError):
-            if time.time() - p.stat().st_mtime > 3600:
+            if touch and time.time() - p.stat().st_mtime > 3600:
                 os.utime(p, None)
         etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
         return raw, ctype, etag
@@ -197,10 +197,11 @@ class CoverCache:
                 gone += 1
         return gone
 
-    def get(self, u: str, *, fetch_fn: Callable[[str], object] | None = None) -> tuple[bytes, str, str] | str:
+    def get(self, u: str, *, fetch_fn: Callable[[str], object] | None = None, keep: bool = True) -> tuple[bytes, str, str] | str:
         """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
         per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
-        the upstream has no usable image."""
+        the upstream has no usable image. keep=False leaves no trace on disk: for a person whose listening history is
+        encrypted, the pictures they look at would show it."""
         hit = None
         wait_ev = None
         owner = False
@@ -222,7 +223,7 @@ class CoverCache:
         if hit:
             return hit
         try:
-            disk_hit = self.disk_read(u)
+            disk_hit = self.disk_read(u, touch=keep)
             if disk_hit:
                 data, ctype, etag = disk_hit
             else:
@@ -240,7 +241,8 @@ class CoverCache:
                 finally:
                     r.close()
                 etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-                self.disk_write(u, data)
+                if keep:
+                    self.disk_write(u, data)
             with self._covers_lock:
                 covers = self._covers_map()
                 covers[u] = (data, ctype, etag)

@@ -259,6 +259,290 @@ fn a_click_anywhere_in_the_search_field_lands_in_it() {
     assert!(matches!(out[..], [Message::TopSearchFocus]), "{out:?}");
 }
 
+/// A song is turned down where it is seen: by the button on a hovered row, or by a right press on its card. It leaves
+/// Home at once, and Undo puts it back where it was.
+#[test]
+fn a_song_can_be_turned_down_and_taken_back() {
+    let ids = |d: &Drive, si: usize| -> Vec<String> { d.app.feed().unwrap().shelves[si].items.iter().filter_map(|t| t.video_id.clone()).collect() };
+    let mut d = home(Size::new(1440.0, 900.0));
+    // On a card, through its menu, which opens at the pointer.
+    d.move_to(Point::new(800.0, 700.0));
+    for _ in 0..6 {
+        d.wheel(0.0, -60.0);
+    }
+    let y = d.app.discover_view.0;
+    let card = d.find("listen-again1")[0];
+    let over = Point::new(card.center_x(), card.y - y - 80.0);
+    d.move_to(over);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    d.settle();
+    d.shot("card-menu");
+    let no = d.at_text("Don't recommend this");
+    assert!((no.x - over.x).abs() < th::MENU_W && (no.y - over.y).abs() < 400.0, "opens where it was pressed: {no:?} {over:?}");
+    d.click(no);
+    assert!(d.app.card_menu.is_none());
+    assert_eq!(ids(&d, 2)[..2], ["listen-again0", "listen-again2"]);
+    d.shot("turned-down");
+    let undo = d.at_text("Undo");
+    d.click(undo);
+    assert_eq!(ids(&d, 2)[..2], ["listen-again0", "listen-again1"]);
+    assert!(d.app.toast.is_none());
+    // A press anywhere else only closes the menu: nothing plays.
+    d.move_to(over);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    d.settle();
+    d.click(Point::new(20.0, 880.0));
+    assert!(d.app.card_menu.is_none() && d.app.queue.current().is_none());
+}
+
+/// Settings is one place: every group is on it, and it reaches the server only through "Manage server".
+#[test]
+fn settings_are_in_one_place() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "display_name": "Maya"
+    })).unwrap())));
+    d.app.keep_on = Some(true);
+    d.app.speaker_picker = true;
+    d.app.backrooms = Some(BackroomsProfile { username: Some("maya".into()), paused: false, pairing: false, code: String::new(), asking: None });
+    d.app.privacy_settings = Load::Ready(Default::default());
+    d.app.route = Route::Settings;
+    d.settle();
+    for group in ["Account", "Playback", "Recommendations", "Friends", "Privacy", "Your devices and library", "About"] {
+        assert_eq!(d.find(group).len(), 1, "{group}");
+    }
+    d.shot("settings");
+    let before = d.app.queue.autoplay();
+    let row = d.find("Autoplay")[0];
+    let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.center_y()).abs() < 30.0).expect("its switch");
+    d.click(toggle.center());
+    assert_ne!(d.app.queue.autoplay(), before);
+    let _ = d.app.update(Message::AccountMenu(true));
+    d.settle();
+    d.shot("account-menu");
+    for gone in ["Server", "Admin dashboard"] {
+        assert!(d.find(gone).iter().all(|r| r.x < 1100.0), "{gone} is not in the menu");
+    }
+    assert_eq!(d.find("Manage server").len(), 1);
+    assert_eq!((d.find("Maya").len(), d.find("@maya \u{b7} Owner").len()), (2, 1), "it says who is signed in, in plain words");
+    // Choosing something takes you there, and the menu is gone: the next click is the page's own.
+    let there = d.find("Listening history").into_iter().find(|r| r.x > 1100.0).expect("in the menu").center();
+    d.click(there);
+    assert_eq!(d.app.route, Route::History);
+    assert!(d.app.account.is_none());
+}
+
+/// Locking the history asks for the password first, says what follows, and does nothing on its own.
+#[test]
+fn encrypting_the_history_asks_first() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "sara", "username": "sara", "role": "person", "history_encrypted": false
+    })).unwrap())));
+    d.app.route = Route::Settings;
+    d.settle();
+    let row = d.find("Encrypt my listening history")[0];
+    let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.center_y()).abs() < 30.0).expect("its switch");
+    d.click(toggle.center());
+    assert!(d.app.lock.as_ref().is_some_and(|l| l.on && !l.busy));
+    assert_eq!(d.find("If you forget your password, your history is gone. Nobody can bring it back.").len(), 1);
+    d.shot("encrypt");
+    let _ = d.app.update(Message::LockGo);
+    assert!(d.app.lock.as_ref().is_some_and(|l| !l.busy), "not without a password");
+    let _ = d.app.update(Message::LockTyped(crate::admin::Secret("hunter22".into())));
+    let _ = d.app.update(Message::LockGo);
+    assert!(d.app.lock.as_ref().is_some_and(|l| l.busy));
+    let _ = d.app.update(Message::LockDone(0, true, Err("That password isn't right".into())));
+    assert_eq!(d.find("That password isn't right").len(), 1);
+    let _ = d.app.update(Message::LockDone(0, true, Ok(2)));
+    assert!(d.app.lock.is_none() && d.app.whoami.as_ref().unwrap().history_encrypted == Some(true));
+    assert!(toast_is(&d.app, "Your listening history is encrypted. 2 other devices were signed out"));
+    // Left half typed: the password doesn't wait there.
+    let _ = d.app.update(Message::LockAsk(Some(false)));
+    let _ = d.app.update(Message::LockTyped(crate::admin::Secret("hunter22".into())));
+    let _ = d.app.update(Message::Go(Route::Likes));
+    assert!(d.app.lock.is_none());
+}
+
+/// The server's settings: what is typed is saved only when Save is pressed, and a locked value has no field.
+#[test]
+fn a_server_is_changed_from_its_settings_tab() {
+    use crate::admin::{Msg, Tab};
+    let mut d = Drive::new(Size::new(1440.0, 1700.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "server_name": "Maya's music"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    d.app.admin.tab = Tab::Settings;
+    let s: tapedeck_core::AdminSettings = serde_json::from_value(serde_json::json!({
+        "name": "Maya's music", "library": "/srv/music", "library_ok": true, "sleep": "3-8", "sleep_locked": true,
+        "navidrome": {"url": null, "user": null, "has_password": false, "locked": false},
+        "people": {"download": true, "import": true, "social": true}
+    })).unwrap();
+    let _ = d.app.update(Message::Admin(Box::new(Msg::Settings(Ok(Box::new(s))))));
+    d.app.status = Load::Ready(serde_json::from_value(serde_json::json!({"version": "0.5.2"})).unwrap());
+    d.settle();
+    d.shot("server-settings");
+    assert_eq!(d.find("Set where the server starts").len(), 1, "the pause is locked");
+    for personal in ["Search", "Genius", "Bring your library", "Include video songs"] {
+        assert!(d.find(personal).is_empty(), "{personal} is a person's setting, not the server's");
+    }
+    let save = d.find("Save")[0].center();
+    d.click(save);
+    assert!(!d.app.admin.busy, "nothing changed, nothing sent");
+    let _ = d.app.update(Message::Admin(Box::new(Msg::Text(crate::admin::Text::Name, "Home".into()))));
+    d.settle();
+    d.click(save);
+    assert!(d.app.admin.busy);
+    // The field shows what the server made of it, also when the answer comes after a look at another tab.
+    let _ = d.app.update(Message::Admin(Box::new(Msg::Tab(Tab::Users))));
+    let made: tapedeck_core::AdminSettings = serde_json::from_value(serde_json::json!({
+        "name": "Home server", "library": "/srv/music", "library_ok": true, "sleep": "3-8", "sleep_locked": true, "navidrome": {}, "people": {"download": true}
+    })).unwrap();
+    let _ = d.app.update(Message::Admin(Box::new(Msg::Saved(&["name"], "Saved.", Ok(Box::new(made))))));
+    assert_eq!((d.app.admin.form.name.as_str(), d.app.admin.busy, d.app.admin.note.is_none()), ("Home server", false, true));
+    d.app.admin.tab = Tab::Settings;
+    // Another setting is saved and the page loads again: what is typed and not saved yet stays.
+    let typed = |d: &mut Drive, t, v: &str| drop(d.app.update(Message::Admin(Box::new(Msg::Text(t, v.into())))));
+    typed(&mut d, crate::admin::Text::NavUrl, "http://nas:4533");
+    let new = serde_json::from_value(serde_json::json!({
+        "name": "Home", "library": "/srv/music", "library_ok": true, "sleep": "3-8", "navidrome": {}, "people": {"download": false}
+    }));
+    let _ = d.app.update(Message::Admin(Box::new(Msg::Settings(Ok(Box::new(new.unwrap()))))));
+    assert_eq!((d.app.admin.form.name.as_str(), d.app.admin.form.url.as_str()), ("Home", "http://nas:4533"));
+    d.settle();
+    assert_eq!(d.find("Home").len(), 1, "the page has the new name at once");
+    // An admin who isn't the owner reads the music folder, and can't type in it.
+    if let Some(w) = &mut d.app.whoami {
+        w.role = Some("admin".into());
+    }
+    d.settle();
+    assert_eq!(d.find("Only the owner can change it").len(), 1);
+}
+
+/// The review's worst find: saving a new password for someone with an encrypted history erased it without a word.
+#[test]
+fn a_new_password_never_erases_a_history_unasked() {
+    use crate::admin::{Ask, Msg, Secret, Tab};
+    let mut d = Drive::new(Size::new(1440.0, 1700.0));
+    let say = |d: &mut Drive, m: Msg| d.app.update(Message::Admin(Box::new(m))).units();
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    d.app.admin.tab = Tab::Users;
+    let person = |encrypted: bool| -> tapedeck_core::AdminUser {
+        serde_json::from_value(serde_json::json!({
+            "account": "sara", "username": "sara", "display_name": "Sara", "role": "person", "history_encrypted": encrypted,
+            "can": {"edit": true, "password": true, "role": true, "disable": true, "delete": true, "sessions": true}
+        }))
+        .unwrap()
+    };
+    for encrypted in [true, false] {
+        d.app.admin.busy = false;
+        d.app.admin.users = Load::Ready(vec![person(encrypted)]);
+        d.app.admin.open = Some("sara".into());
+        say(&mut d, Msg::PasswordStart(true));
+        say(&mut d, Msg::PasswordTyped(Secret("longer-than-six".into())));
+        let sent = say(&mut d, Msg::PasswordSave);
+        assert_eq!((sent, d.app.admin.busy), if encrypted { (0, false) } else { (1, true) });
+        if encrypted {
+            d.settle();
+            d.shot("erase-history");
+            assert_eq!(d.find("Erase their history?").len(), 1);
+            let no = d.find("Cancel").into_iter().next_back().unwrap().center();
+            d.click(no);
+            assert!(d.app.admin.ask.is_none() && !d.app.admin.busy);
+            say(&mut d, Msg::PasswordSave);
+            let yes = d.at_text("Erase, and set the password");
+            d.click(yes);
+            assert!(d.app.admin.busy && d.app.admin.ask != Some(Ask::Forget));
+        }
+    }
+}
+
+/// "Don't recommend this" on a song you like: Undo gives the like back, and so does a server that refuses.
+#[test]
+fn turning_a_liked_song_down_can_be_taken_back_whole() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let t = song("genius-mix4", "c");
+    let _ = d.app.update(Message::LikesLoaded(0, Ok(vec![song("r1", "c"), t.clone()])));
+    let _ = d.app.update(Message::Like(t.clone()));
+    assert!(d.app.is_liked(&t));
+    let here = |d: &Drive| (d.app.is_liked(&t), d.app.likes.ready().unwrap().len(), d.app.feed.ready().unwrap().shelves[0].items.len());
+    for refused in [false, true] {
+        let _ = d.app.update(Message::NotForMe(Box::new(t.clone())));
+        assert_eq!(here(&d), (false, 1, 8));
+        let _ = d.app.update(if refused { Message::TurnedDown(0, Box::new(t.clone()), Err("no answer".into())) } else { Message::NotForMeUndo });
+        assert_eq!(here(&d), (true, 2, 9));
+    }
+    assert!(toast_is(&d.app, "Not saved: no answer"));
+    // Undone while the first word is still on its way: it is taken back after that one, and per song.
+    let other = song("genius-mix5", "c");
+    let sent = |d: &mut Drive, m: Message| d.app.update(m).units();
+    let _ = sent(&mut d, Message::NotForMe(Box::new(t.clone())));
+    assert_eq!(sent(&mut d, Message::NotForMeUndo), 0, "not before the first has arrived");
+    let _ = sent(&mut d, Message::NotForMe(Box::new(other.clone())));
+    assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(other), Ok(()))), 0);
+    assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(t.clone()), Ok(()))), 1);
+    // The server has it and Undo fails: the page asks the server what is true.
+    assert!(sent(&mut d, Message::TakenBack(0, Err("no answer".into()))) > 2);
+    // "Clear my taste" clears that list too.
+    d.app.turned_down = Load::Ready(vec![Default::default()]);
+    let _ = d.app.update(Message::TasteReset(0, Ok(Default::default())));
+    assert_eq!(d.app.turned_down.ready().map(Vec::len), Some(0));
+}
+
+/// The menu on a card closes when a playlist was picked in it, and on Escape.
+#[test]
+fn the_menu_on_a_card_closes() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let t = song("more1", "c");
+    let open = |d: &mut Drive| {
+        let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+        let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+        assert!(d.app.card_menu.is_some());
+    };
+    for m in [Message::AddToPlaylist("td-1".into(), t.clone()), Message::AlreadyIn("Road trip".into()), Message::NewPlaylist(Some(t))] {
+        open(&mut d);
+        let _ = d.app.update(m);
+        assert!(d.app.card_menu.is_none());
+    }
+    open(&mut d);
+    let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    let (key, modified_key) = (K::Named(Named::Escape), K::Named(Named::Escape));
+    let _ = d.app.update(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers: Modifiers::default(), text: None, repeat: false }, false));
+    assert!(d.app.card_menu.is_none());
+}
+
+/// What the server's owner does not allow is not offered.
+#[test]
+fn what_a_person_may_not_do_is_not_shown() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let who = |may: bool| -> tapedeck_core::WhoAmI {
+        serde_json::from_value(serde_json::json!({
+            "scope": "owner", "account": "sara", "username": "sara", "role": "person",
+            "may": {"download": may, "import": may, "social": may}
+        }))
+        .unwrap()
+    };
+    let t = song("x", "c");
+    for may in [true, false] {
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(who(may))));
+        assert_eq!(d.app.download_of(&t).is_some(), may);
+        d.app.route = Route::Settings;
+        d.settle();
+        assert_eq!(!d.find("Bring your library").is_empty(), may);
+        assert!(d.find("Hidden songs, and what AI agents may do").is_empty(), "those are the server owner's");
+        assert!(d.find("Manage server").is_empty() && d.app.manage_route().is_none());
+        d.app.social.friends = Load::Ready(Default::default());
+        assert_eq!(d.app.has_social(), may);
+        d.app.route = Route::Album("a".into());
+        d.app.album = Load::Ready(serde_json::from_value(serde_json::json!({"album_id": "a", "title": "A", "tracks": []})).unwrap());
+        assert_eq!(d.app.page_download().is_some(), may);
+    }
+}
+
 /// Search opened over the full-screen player took every key and showed nothing; messages never showed there.
 #[test]
 fn search_and_messages_show_over_the_full_screen_player() {

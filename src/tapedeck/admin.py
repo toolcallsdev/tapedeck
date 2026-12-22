@@ -13,10 +13,11 @@ from datetime import datetime
 from functools import cached_property
 from pathlib import PurePath
 
-from . import __version__, avatar, config, live, navidrome
+from . import __version__, avatar, config, live, navidrome, sealed
 from .privacy import Filter
 from .service import BadRequest, Deck, NotFound, clamp
-from .store import OWNER, ROLES, Store, clean_display_name
+from .settings import ServerSettings, check_may
+from .store import MAY, OWNER, ROLES, Store, clean_display_name
 
 logger = logging.getLogger("tapedeck")
 
@@ -75,8 +76,8 @@ class Admin:
         return self.user(account)
 
     def update(self, account: str, data: dict) -> dict:
-        """Any of username, display_name, role and disabled: all of it, or on any refusal none of it."""
-        wants = {"username": "edit", "display_name": "edit", "role": "role", "disabled": "disable"}
+        """Any of username, display_name, role, disabled and may: all of it, or on any refusal none of it."""
+        wants = {"username": "edit", "display_name": "edit", "role": "role", "disabled": "disable", "may": "disable"}
         if not data or set(data) - set(wants):
             raise ValueError(f"send one or more of {', '.join(wants)}")
         was = self._target(account, *(wants[field] for field in data))
@@ -89,9 +90,12 @@ class Admin:
             raise BadRequest("username must be text")
         if not isinstance(change.get("disabled", False), bool):
             raise BadRequest("disabled must be true or false")
+        if "may" in change:
+            check_may(change["may"], (True, False, None))
         self.store.update_person(account, **change)
         if change.get("disabled"):
             self._live.forget(account)
+            self._signed_out(account)
         user = self.user(account)
         if user["username"] != was["username"]:
             self._note("renamed", account, user["username"])
@@ -101,6 +105,9 @@ class Admin:
             self._note("role", account, user["role"])
         if user["disabled"] != was["disabled"]:
             self._note("disabled" if user["disabled"] else "enabled", account)
+        for what, answer in user["may_set"].items():
+            if answer != was["may_set"][what]:
+                self._note("may", account, f"{what}:{'follow' if answer is None else 'yes' if answer else 'no'}")
         return user
 
     def _note(self, what: str, account: str | None = None, detail: str | None = None) -> None:
@@ -108,8 +115,9 @@ class Admin:
 
     def set_password(self, account: str, data: dict) -> dict:
         self._target(account, "password")
-        n = self.store.reset_password(account, data.get("password"))
+        n = self.store.reset_password(account, data.get("password"), forget_history=data.get("forget_history") is True)
         self._live.forget(account)
+        self.deck.runtime.feeds.forget(account)
         self._note("password", account)
         return {"ok": True, "signed_out": n}
 
@@ -137,14 +145,19 @@ class Admin:
         if sid is None:
             n = self.store.sign_out(account, keep=self._token if user["you"] else None)
             self._live.forget(account, keep=Store.session_key(self._token) if user["you"] else None)
+            self._signed_out(account)
             self._note("signed_out", account)
             return {"signed_out": n}
         device = self.store.end_session_id(account, sid)
         if not device:
             raise NotFound("That device is already signed out")
         self._live.forget_device(sid)
+        self._signed_out(account)
         self._note("signed_out", account, device)
         return {"signed_out": 1}
+
+    def _signed_out(self, account: str) -> None:
+        sealed.signed_out(Store(account=account), self.deck.runtime.feeds)
 
     def _may_give(self, role) -> None:
         if role not in ROLES:
@@ -166,6 +179,26 @@ class Admin:
             raise NotFound("There is no such account")
         return found
 
+    # ---- settings ------------------------------------------------------------------------------
+    @cached_property
+    def _settings(self) -> ServerSettings:
+        return ServerSettings(self.store, owner=self.role == OWNER)
+
+    def settings(self) -> dict:
+        return self._settings.view()
+
+    def change_settings(self, data: dict) -> dict:
+        """Any of the settings: all of it, or on any refusal none of it. Works at once."""
+        said = self._settings.change(data)
+        if said and {"library", "navidrome"} & set(data):
+            self._live.look_again()
+        for change in said:
+            self._note("settings", detail=change)
+        return self.settings()
+
+    def test_navidrome(self, data: dict) -> dict:
+        return self._settings.test_navidrome(data)
+
     # ---- the server ----------------------------------------------------------------------------
     @cached_property
     def _faces(self) -> dict[str, dict]:
@@ -186,7 +219,7 @@ class Admin:
     def now_playing(self) -> list[dict]:
         out = []
         for p in self._live.playing():
-            private = self._hidden(p["account"], p["track"])
+            private = self._hidden(p["account"], p["track"]) or Store(account=p["account"]).encrypted
             if face := self._faces.get(p["account"]):
                 out.append({"user": face, "device": p["device"], "started": p["started"], "private": private,
                             "track": None if private else p["track"]})
@@ -302,8 +335,10 @@ class Admin:
                               else f"{by} signed {who} out {f'of {more}' if more else 'everywhere'}",
                 "deleted": f"{by} deleted {more}",
                 "scan": f"{by} started a library scan",
+                "settings": f"{by} {more}",
+                "may": _said_about(by, who, more) if r["what"] == "may" else "",
             }.get(r["what"], r["what"])
-            yield r["id"], self._entry(r["ts"], r["what"], text, r["actor"] if r["what"] == "scan" else r["account"])
+            yield r["id"], self._entry(r["ts"], r["what"], text, r["actor"] if r["what"] in ("scan", "settings") else r["account"])
 
     # ---- downloads and the library -------------------------------------------------------------
     def _all_jobs(self) -> list[dict]:
@@ -355,6 +390,14 @@ class Admin:
             self._live.navidrome.get(fresh=True)
         self._note("scan")
         return {"navidrome": state, "measuring": self._live.folder.get(fresh=True)[2]}
+
+
+def _said_about(by: str, who: str, decided: str) -> str:
+    """"Ali stopped Sara from downloading music", from the "download:no" the log keeps."""
+    what, _, answer = decided.partition(":")
+    do, doing = MAY.get(what, (what, what))
+    return {"yes": f"{by} lets {who} {do}", "no": f"{by} stopped {who} from {doing}"}.get(
+        answer, f"{by} lets {who} follow the server's rule for {doing}")
 
 
 def _when(iso: str) -> float:

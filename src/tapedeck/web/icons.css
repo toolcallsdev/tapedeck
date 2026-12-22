@@ -3,8 +3,8 @@
    pyftsubset <ttf> --unicodes=<codes> --flavor=woff2 --layout-features= --no-hinting --output-file=<woff2>
    Browsers keep a font for a year: raise ?v= here, in index.html and in sw.js when it changes.
    fill: play pause skip-back skip-forward heart music-notes download-simple house books broadcast check-circle warning speaker-high speaker-low arrow-circle-down users users-three */
-@font-face{font-family:"Phosphor";src:url("phosphor.woff2?v=2") format("woff2");font-display:block}
-@font-face{font-family:"Phosphor Fill";src:url("phosphor-fill.woff2?v=2") format("woff2");font-display:block}
+@font-face{font-family:"Phosphor";src:url("phosphor.woff2?v=3") format("woff2");font-display:block}
+@font-face{font-family:"Phosphor Fill";src:url("phosphor-fill.woff2?v=3") format("woff2");font-display:block}
 .ph{font-family:"Phosphor"!important;speak:never;font-style:normal;font-weight:normal;font-variant:normal;text-transform:none;letter-spacing:0;line-height:1;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 .ph.fill{font-family:"Phosphor Fill"!important}
 .ph.ph-play:before{content:"\e3d0"}
@@ -79,3 +79,5 @@
 .ph.ph-shuffle:before{content:"\e422"}
 .ph.ph-broadcast:before{content:"\e0f2"}
 .ph.ph-hard-drives:before{content:"\e2a0"}
+.ph.ph-gear:before{content:"\e270"}
+.ph.ph-minus-circle:before{content:"\e32c"}

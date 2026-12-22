@@ -64,6 +64,7 @@ class Jams:
     # ---- what the routes use ---------------------------------------------------------------
     def mine(self, account: str) -> dict:
         """The jam this account is in, and the ones it is invited to."""
+        people.check(account)
         who = _who(account)
         far = self.visits.current() if account == OWNER else None
         with self._lock:
@@ -79,6 +80,7 @@ class Jams:
             return {p["who"]: j.data["code"] for j in self._live() if _who(account) in j.data["invited"] for p in j.here().values()}
 
     def start(self, account: str, data: dict) -> dict:
+        people.check(account)
         who, now = _who(account), self._now()
         data, left_out = _without_hidden(account, data)
         with self._lock:
@@ -93,6 +95,7 @@ class Jams:
             return {**self._done(jam, who), "left_out": left_out}
 
     def join(self, account: str, code) -> dict:
+        people.check(account)
         who = _who(account)
         code = code.strip().upper() if isinstance(code, str) else ""
         if code.startswith(CODE):
@@ -114,6 +117,7 @@ class Jams:
             raise Conflict("You are already in a jam. Leave it first")
 
     def view(self, account: str, jam_id: str) -> dict:
+        people.check(account)
         if jam_id.startswith(ID):
             return self.visits.view(account, jam_id)
         who = _who(account)
@@ -136,6 +140,7 @@ class Jams:
         return jam.data["rev"] if jam else -1
 
     def act(self, account: str, jam_id: str, action: dict) -> dict:
+        people.check(account)
         if isinstance(action.get("tracks"), list):
             hidden = people.hides(open_store(account))
             tracks = [t for t in action["tracks"] if not (isinstance(t, dict) and hidden(t))]
@@ -153,6 +158,7 @@ class Jams:
             return self._done(jam, who)
 
     def leave(self, account: str, jam_id: str) -> dict:
+        people.check(account)
         if jam_id.startswith(ID):
             return self.visits.leave(account, jam_id)
         who = _who(account)
@@ -163,6 +169,7 @@ class Jams:
             return {"ended": bool(jam.ended)}
 
     def invite(self, account: str, jam_id: str, names) -> dict:
+        people.check(account)
         who = _who(account)
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise ValueError("people must be a list of ids")
@@ -179,6 +186,7 @@ class Jams:
     # ---- the Backrooms -----------------------------------------------------------------------
     def open_out(self, account: str, jam_id: str) -> dict:
         """Let Backrooms friends in: the jam then has a link to paste in a chat."""
+        people.check(account)
         who = _who(account)
         with self._lock:
             jam, pid = self._in(who, jam_id)
@@ -306,9 +314,13 @@ class Jams:
         return [j for j in self._all().values() if not j.ended]
 
     def _settle(self, jam: Jam, now: float) -> None:
-        """Bring the jam up to now. A rule its person adds while it plays takes their songs out again; only the owner
-        account has rules."""
+        """Bring the jam up to now. Someone who may not take part any more is out of it: they can't leave by themselves.
+        A rule its person adds while it plays takes their songs out again; only the owner account has rules."""
         jam.settle(now)
+        for pid, p in list(jam.here().items()):
+            source, _, account = p["who"].partition(":")
+            if source == "server" and not jam.ended and not people.takes_part(account):
+                jam.leave(pid, now)
         pid = next((pid for pid, p in jam.data["people"].items() if p["who"] == _who(OWNER)), None)
         if pid and not jam.ended:
             hidden = people.hides(open_store(OWNER))
@@ -363,8 +375,18 @@ class Jams:
             return
         self._stored[jam.data["id"]] = jam.data["rev"]
         store = open_store(OWNER)
+        if self._secret(jam):
+            store.db.execute("DELETE FROM social_jams WHERE id=?", (jam.data["id"],))
+            store.db.commit()
+            return
         store.db.execute("INSERT OR REPLACE INTO social_jams VALUES (?,?)", (jam.data["id"], json.dumps(jam.data)))
         store.db.commit()
+
+    def _secret(self, jam: Jam) -> bool:
+        """Someone in it keeps their listening encrypted, and this queue is what they listen to: then the jam lives in
+        memory only, and a restart ends it."""
+        here = (p["who"].partition(":") for p in jam.data["people"].values())
+        return any(open_store(name).encrypted for source, _, name in here if source == "server")
 
     def _forget(self, jam: Jam) -> None:
         self._jams.pop(jam.data["id"], None)

@@ -291,6 +291,72 @@ pub struct WhoAmI {
     /// The person's picture: a path on this server (see `Client::cover_url`).
     #[serde(default)]
     pub avatar: Option<String>,
+    /// What this account may do; a server that has no such setting sends none.
+    #[serde(default)]
+    pub may: Option<May>,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Only this person's password opens their listening history; `None`: the server can't do that.
+    #[serde(default)]
+    pub history_encrypted: Option<bool>,
+}
+
+/// What an account may do beyond listening.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct May {
+    pub download: bool,
+    /// Bring playlists over from other services.
+    pub import: bool,
+    /// Share playlists, see friends and join jams.
+    pub social: bool,
+}
+
+impl Default for May {
+    fn default() -> Self {
+        Self { download: true, import: true, social: true }
+    }
+}
+
+/// What was set for one account; `None` follows the server's own setting.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MaySet {
+    pub download: Option<bool>,
+    pub import: Option<bool>,
+    pub social: Option<bool>,
+}
+
+/// `GET /api/admin/settings`. `*_locked`: set in the server's environment, so it can't be changed from here.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdminSettings {
+    pub name: String,
+    pub library: Option<String>,
+    pub library_ok: bool,
+    pub library_locked: bool,
+    /// Seconds between two downloads: "3-8".
+    pub sleep: String,
+    pub sleep_locked: bool,
+    pub navidrome: NavidromeSettings,
+    pub people: May,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NavidromeSettings {
+    pub url: Option<String>,
+    pub user: Option<String>,
+    pub has_password: bool,
+    pub locked: bool,
+}
+
+/// One song someone asked not to be recommended.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TurnedDown {
+    pub at: f64,
+    pub track: Track,
 }
 
 /// `GET /api/spotify?link=`: Spotify's own data, not yet matched to YouTube Music.
@@ -789,13 +855,17 @@ pub struct AdminUser {
     pub created: Option<f64>,
     pub last_seen: Option<f64>,
     pub sessions: u32,
-    pub plays: u64,
-    pub minutes: u64,
-    pub plays_week: u64,
-    pub minutes_week: u64,
+    /// Numbers are `None` for someone whose history only they can open.
+    pub plays: Option<u64>,
+    pub minutes: Option<u64>,
+    pub plays_week: Option<u64>,
+    pub minutes_week: Option<u64>,
     pub downloads: u64,
     pub playlists: u32,
     pub can: AdminCan,
+    pub may: Option<May>,
+    pub may_set: MaySet,
+    pub history_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

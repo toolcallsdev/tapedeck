@@ -40,7 +40,7 @@ impl App {
                 } else {
                     format!("YouTube is refusing audio to the server ({detail}).")
                 };
-                let banner = w::banner(line, Some(w::pill(None, "Open Server", &[], Pill::Secondary, true, Some(Message::Go(Route::System)))));
+                let banner = w::banner(line, Some(w::pill(None, "Open Server", &[], Pill::Secondary, true, Some(Message::Go(self.manage_route().unwrap_or(Route::Settings))))));
                 column![container(banner).padding(Padding { top: th::S16, right: th::PANEL_INSET_R, bottom: 0.0, left: th::PANEL_INSET_L }), page].into()
             }
             None => page,
@@ -261,7 +261,10 @@ impl App {
                 if t.share_link().is_some() {
                     sheet.push(item(icon::EXPORT, "Copy link", RowAct::CopyLink));
                 }
-                if let Some(d) = crate::app::download_item(t) {
+                if self.can_turn_down(t) {
+                    sheet.push(item(icon::PROHIBIT, "Don't recommend this", RowAct::NotForMe));
+                }
+                if let Some(d) = self.download_of(t) {
                     sheet.push(w::menu_row(icon::DOWNLOAD, "Download", th::TEXT, Message::Download(d, t.title.clone())));
                 }
                 Some(w::menu_box(sheet))
@@ -280,7 +283,9 @@ impl App {
         let playing = self.is_playing(t);
         let end: El<'a> = if hovered {
             let heart = fx::heart(self.is_liked(t), Some(Message::Like(t.clone())), th::ICON_SM, th::BUTTON_SM_H);
-            row![heart, self.shelf_more(si, ii, t, th::BUTTON_SM_H)].spacing(th::S2).into()
+            // Said right where a suggestion is seen, as Spotify's minus button does.
+            let no = w::icon_button_sized(w::ico(icon::PROHIBIT, th::ICON_SM, th::TEXT_2), th::BUTTON_SM_H, self.can_turn_down(t).then(|| Message::NotForMe(Box::new(t.clone()))));
+            row![no, heart, self.shelf_more(si, ii, t, th::BUTTON_SM_H)].spacing(th::S2).into()
         } else if playing {
             fx::bars(self.audio.is_playing()).into()
         } else {

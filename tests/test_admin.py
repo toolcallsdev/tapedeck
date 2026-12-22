@@ -919,7 +919,7 @@ def test_a_name_removed_from_the_command_line_is_not_handed_to_someone_new(clien
 def test_the_user_object_has_exactly_the_agreed_fields(client):
     assert set(users(client)["owner"]) == {
         "account", "username", "display_name", "avatar", "role", "disabled", "you", "created", "last_seen", "sessions", "plays",
-        "minutes", "plays_week", "minutes_week", "downloads", "playlists", "can"}
+        "minutes", "plays_week", "minutes_week", "downloads", "playlists", "can", "may", "may_set", "history_encrypted"}
 
 
 def test_what_an_agent_downloaded_for_the_owner_is_as_private_as_the_owners(client):

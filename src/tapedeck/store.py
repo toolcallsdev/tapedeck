@@ -5,6 +5,7 @@ Everything stays in the local SQLite file. Nothing here is ever sent anywhere.
 import collections
 import contextlib
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -20,11 +21,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
-from . import config
-from .match import norm
+from . import config, sealed
+from .match import norm, song_key
 from .privacy import key
 
-EVENTS = ("play", "finish", "skip", "like", "unlike", "dislike")
+OPINIONS = ("like", "unlike", "dislike")  # of one song, the latest one counts
+EVENTS = ("play", "finish", "skip", *OPINIONS)
 WEIGHT = {"play": 0.3, "finish": 1.0, "skip": -1.0}
 HALF_LIFE_DAYS = 14.0
 
@@ -227,6 +229,9 @@ def _label(want: dict, state: str = "miss") -> str:
 
 OWNER = "owner"
 ROLES = ("person", "admin")  # what an account can be given; the owner account is the owner, always and only
+# What the owner may keep a person from doing, as the refusal and the activity list say it. The owner and admins always may.
+MAY = {"download": ("download music", "downloading music"), "import": ("import playlists", "importing playlists"),
+       "social": ("use jams and sharing", "using jams and sharing")}
 ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 
 
@@ -353,9 +358,11 @@ class Store:
     """One person's view of the database. `account` picks whose listening events and privacy rules these are;
     "owner" is the person behind the env owner token. Agent permissions and the account list are shared."""
 
-    def __init__(self, path: Path | None = None, account: str = OWNER):
+    def __init__(self, path: Path | None = None, account: str = OWNER, key: sealed.Key | None = None):
+        """key: what opens this account's listening history when it is encrypted (sealed.py)."""
         raw = Path(path) if path is not None else config.data_dir() / "tapedeck.db"
         self.account = account
+        self.key = key
         self._closed = False
         self._closed_db: sqlite3.Connection | None = None
         self._custom_db: sqlite3.Connection | None = None
@@ -462,7 +469,7 @@ class Store:
             # inserts into those two by position, so a new column there would break signing in.
             (
                 "CREATE TABLE IF NOT EXISTS people (account TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'person',"
-                " disabled REAL, last_seen REAL)"
+                " disabled REAL, last_seen REAL, may TEXT)"
             ),
             (
                 "CREATE TABLE IF NOT EXISTS session_info (token_sha256 TEXT PRIMARY KEY, account TEXT NOT NULL,"
@@ -546,6 +553,8 @@ class Store:
                 db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_vid_event ON events(account, video_id, event)")
+            if "people" in tables and "may" not in {r[1] for r in db.execute("PRAGMA table_info(people)")}:  # NULL: the server's own rule
+                db.execute("ALTER TABLE people ADD COLUMN may TEXT")
             if "private" in tables:
                 cols = {r[1] for r in db.execute("PRAGMA table_info(private)")}
                 if "account" not in cols:  # UNIQUE(kind, key) must become per account: rebuild the table
@@ -585,6 +594,42 @@ class Store:
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS import_items_target ON import_items(import_id, target, state, seq)"
                 )
+            sealed.prepare(db)
+
+    # ---- encrypted listening history (sealed.py) --------------------------------------------
+    @property
+    def encrypted(self) -> bool:
+        """Whether this account's listening history is encrypted."""
+        return sealed.key_row(self.db, self.account) is not None
+
+    def _key_now(self) -> tuple[bool, sealed.Key | None]:
+        """(encrypted?, the key if this store holds the one in use). Asked every time: it can be turned on, turned off
+        or reset by another request."""
+        row = sealed.key_row(self.db, self.account)
+        mine = row and self.key and self.key.account == self.account and self.key.key_id == row["key_id"]
+        return row is not None, self.key if mine else None
+
+    @property
+    def locked(self) -> bool:
+        """Encrypted, and this store can't open it. Reading then finds nothing, and writing raises sealed.Locked."""
+        encrypted, key_ = self._key_now()
+        return encrypted and key_ is None
+
+    @property
+    def heard(self) -> "sqlite3.Connection | sealed.Heard":
+        """Where to read this account's `events` and `outside_plays`: this database, or the opened history. Only
+        `.execute(...)` works on both."""
+        encrypted, key_ = self._key_now()
+        if not encrypted:
+            return self.db
+        return sealed.opened(self._path, self.db, key_) if key_ else sealed.nothing()
+
+    def _writing_key(self) -> sealed.Key | None:
+        """Call inside the transaction that writes: the key to seal with, or None to write plainly."""
+        encrypted, key_ = self._key_now()
+        if encrypted and key_ is None:
+            raise sealed.Locked
+        return key_
 
     # ---- accounts ---------------------------------------------------------------------------
     def add_account(self, name: str) -> str:
@@ -616,6 +661,18 @@ class Store:
         row = db.execute("SELECT name FROM accounts WHERE token_sha256=?", (h,)).fetchone() \
             or db.execute("SELECT account FROM sessions WHERE token_sha256=?", (h,)).fetchone()
         return row[0] if row and not self._is_off(db, row[0]) else None
+
+    def signed_in(self, token: str) -> tuple[str, sealed.Key | None] | None:
+        """(account, the key to its history) for a token. An encrypted account is opened by its sessions only: a token
+        that brings no key, such as an old-style account token, gets nobody in."""
+        account = self.account_for_token(token)
+        if account is None or sealed.key_row(self.db, account) is None:
+            return (account, None) if account else None
+        key_ = sealed.take(self.db, account, "session", token)
+        if key_ is None:
+            return None
+        sealed.sweep(self, key_)
+        return account, key_
 
     @staticmethod
     def _exists(db: sqlite3.Connection, account: str) -> bool:
@@ -709,8 +766,10 @@ class Store:
         return cls._has_table(db, "jobs")
 
     def update_person(self, account: str, username: str | None = None, display_name: str | None = None,
-                      role: str | None = None, disabled: bool | None = None) -> None:
-        """Change what is given, all or nothing. Turning an account off signs its devices out."""
+                      role: str | None = None, disabled: bool | None = None,
+                      may: dict[str, bool | None] | None = None) -> None:
+        """Change what is given, all or nothing. Turning an account off signs its devices out. `may` changes only the
+        permissions it names; None there means: follow the server."""
         with self._write_tx() as db:
             if not self._exists(db, account):  # deleted meanwhile
                 raise LookupError("There is no such account")
@@ -730,6 +789,34 @@ class Store:
                            " disabled=excluded.disabled", (account, time.time() if disabled else None))
                 if disabled:
                     self.sign_out(account)
+            if may is not None:
+                own = {k: v for k, v in {**self.may_set(account), **may}.items() if v is not None}
+                db.execute("INSERT INTO people (account, may) VALUES (?,?) ON CONFLICT(account) DO UPDATE SET"
+                           " may=excluded.may", (account, json.dumps(own) if own else None))
+
+    def people_may(self) -> dict[str, bool]:
+        """What a person may do here unless the owner said otherwise about them: everything, until that is changed."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='people_may'").fetchone()
+        saved = json.loads(row[0]) if row else {}
+        return {k: saved.get(k, True) for k in MAY}
+
+    def may_set(self, account: str) -> dict[str, bool | None]:
+        """What was decided about this account itself; None where it follows the server."""
+        row = self.db.execute("SELECT may FROM people WHERE account=?", (account,)).fetchone()
+        own = json.loads(row[0]) if row and row[0] else {}
+        return {k: own.get(k) for k in MAY}
+
+    def may(self, account: str) -> dict[str, bool]:
+        """What this account may do right now. Read on every use, so a change counts at once."""
+        if self.role(account) != "person":
+            return dict.fromkeys(MAY, True)
+        own, everyone = self.may_set(account), self.people_may()
+        return {k: everyone[k] if own[k] is None else own[k] for k in MAY}
+
+    def check_may(self, what: str) -> None:
+        """Refuse this store's account something it may not do."""
+        if not self.may(self.account)[what]:
+            raise PermissionError(f"Ask the owner of this server to let you {MAY[what][0]}")
 
     def touch(self, account: str, token: str, device: str | None = None, now: float | None = None) -> None:
         """This account, and the session behind `token` if it is one, was used just now."""
@@ -784,10 +871,12 @@ class Store:
         def count(table: str) -> dict[str, int]:
             return {r[0]: r[1] for r in db.execute(f"SELECT account, COUNT(*) FROM {table} GROUP BY account")}
         sessions, playlists = count("sessions"), count("playlists")
+        encrypted = {r[0] for r in db.execute("SELECT account FROM account_keys")}
         ever, week = self.listening_totals(now=now), self.listening_totals(now - 7 * 86400, now)
         out = []
         for name, created in rows.items():
             login, i = logins.get(name), info.get(name)
+            nothing = (None, None) if name in encrypted else (0, 0)
             username = login["username"] if login else None
             out.append({
                 **faces[name], "username": username,
@@ -796,17 +885,21 @@ class Store:
                 "created": created if created or not login else login["created"],
                 "last_seen": i["last_seen"] if i else None,
                 "sessions": sessions.get(name, 0),
-                "plays": ever.get(name, (0, 0))[0], "minutes": ever.get(name, (0, 0))[1],
-                "plays_week": week.get(name, (0, 0))[0], "minutes_week": week.get(name, (0, 0))[1],
+                "plays": ever.get(name, nothing)[0], "minutes": ever.get(name, nothing)[1],
+                "plays_week": week.get(name, nothing)[0], "minutes_week": week.get(name, nothing)[1],
+                "history_encrypted": name in encrypted,
                 "playlists": playlists.get(name, 0),
+                "may": self.may(name), "may_set": self.may_set(name),
             })
         return out
 
-    def reset_password(self, account: str, password: str) -> int:
+    def reset_password(self, account: str, password: str, forget_history: bool = False) -> int:
         """A new password for an account, ending every way in there was: its sessions, a waiting QR code and an
-        old-style account token. Returns how many sessions ended."""
+        old-style account token. Returns how many sessions ended. An encrypted history can't be opened with it, so that
+        is erased with `forget_history`, and without it nothing changes (sealed.NeedsForget)."""
         pw_hash = hash_password(_check_password(password))  # scrypt before the write lock
-        with self._write_tx() as db:
+        with sealed.new_password(self, account, password, forget=forget_history):
+            db = self.db
             if not self._exists(db, account):  # deleted meanwhile
                 raise LookupError("There is no such account")
             if not db.execute("UPDATE logins SET pw=? WHERE account=?", (pw_hash, account)).rowcount:
@@ -814,11 +907,27 @@ class Store:
                 db.execute("INSERT INTO logins VALUES (?,?,?,?)", (account, account, pw_hash, time.time()))
             return self.sign_out(account)
 
+    def change_password(self, current: str, stamp: str | None, password: str, keep: str) -> int:
+        """This account's own new password, by someone who just gave the `current` one (`stamp`: login_stamp from before
+        it was checked). The device using the token `keep` stays signed in. Returns how many others ended."""
+        pw_hash = hash_password(_check_password(password))
+        with sealed.new_password(self, self.account, password, current=current):
+            if self.login_stamp(self.account) != stamp:
+                raise sealed.WrongPassword
+            self.db.execute("UPDATE logins SET pw=? WHERE account=?", (pw_hash, self.account))
+            self._drop_old_token(self.db, self.account)
+            return self.sign_out(self.account, keep=keep)
+
+    @staticmethod
+    def _drop_old_token(db: sqlite3.Connection, account: str) -> None:
+        """An old-style account token (`tapedeck account add`) no longer gets anyone in."""
+        db.execute("UPDATE accounts SET token_sha256=? WHERE name=?", (_hash(secrets.token_urlsafe(24)), account))
+
     def sign_out(self, account: str, keep: str | None = None) -> int:
         """End every session of an account and its old-style token; with `keep`, all but the device using that token."""
         with self._write_tx() as db:
             if keep is None:
-                db.execute("UPDATE accounts SET token_sha256=? WHERE name=?", (_hash(secrets.token_urlsafe(24)), account))
+                self._drop_old_token(db, account)
             return self._sign_out(db, account, keep)
 
     @staticmethod
@@ -886,7 +995,7 @@ class Store:
         download jobs say "name (deleted)", which no account can be called, so nobody inherits them."""
         if name == OWNER:
             return False
-        with self._write_tx() as db:
+        with sealed.for_good(self, name), self._write_tx() as db:
             if not db.execute("DELETE FROM accounts WHERE name=?", (name,)).rowcount:
                 return False
             db.execute("DELETE FROM import_items WHERE import_id IN (SELECT id FROM imports WHERE account=?)", (name,))
@@ -909,15 +1018,18 @@ class Store:
         return n
 
     # ---- username + password sign-in (like Sonarr/Radarr) -----------------------------------
-    def set_login(self, account: str, username: str, password: str) -> None:
+    def set_login(self, account: str, username: str, password: str, current: str | None = None,
+                  forget_history: bool = False) -> None:
         """Give an account (the owner or a person) a username and password, replacing any old one.
-        Changing a password signs out that account's devices."""
+        Changing a password signs out that account's devices. For an encrypted history: `current` (the password so far)
+        keeps it, `forget_history` erases it, and without either nothing changes (sealed.NeedsForget)."""
         if account != OWNER and not self.db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone():
             raise LookupError(f"no account {account!r}")
         username = clean_username(username)
         # Compute scrypt BEFORE acquiring the SQLite write lock so concurrent writers are never stalled.
         pw_hash = hash_password(_check_password(password))
-        with self._write_tx() as db:
+        with sealed.new_password(self, account, password, current, forget_history):
+            db = self.db
             if account != OWNER and not db.execute("SELECT 1 FROM accounts WHERE name=?", (account,)).fetchone():
                 raise LookupError(f"no account {account!r}")
             self._check_free(db, username, account)
@@ -953,13 +1065,15 @@ class Store:
         good = verify_password(password or "", row[1] if row else _dummy_hash())
         return row[0] if row and good else None
 
-    def new_session(self, account: str) -> str:
-        """A new device's token. Raises AccountDisabled for an account that is turned off or gone."""
+    def new_session(self, account: str, key: sealed.Key | None = None) -> str:
+        """A new device's token. Raises AccountDisabled for an account that is turned off or gone. For an encrypted
+        account the device gets `key` too, wrapped by its token; without the right one there is no session."""
         token = secrets.token_urlsafe(32)
         with self._write_tx() as db:
             if self._is_off(db, account) or not self._exists(db, account):
                 raise AccountDisabled
             db.execute("INSERT INTO sessions VALUES (?,?,?)", (_hash(token), account, time.time()))
+            sealed.pass_on(db, account, key, "session", token)
         return token
 
     def login_stamp(self, account: str | None) -> str | None:
@@ -967,19 +1081,25 @@ class Store:
         row = self.db.execute("SELECT pw FROM logins WHERE account=?", (account,)).fetchone()
         return _hash(row[0]) if row else None
 
+    def has_session(self, token: str) -> bool:
+        """This token came from signing in, and not from the server's settings or `tapedeck account add`."""
+        return self.db.execute("SELECT 1 FROM sessions WHERE token_sha256=?", (_hash(token),)).fetchone() is not None
+
     def end_session(self, token: str) -> bool:
         with self._write_tx() as db:
             db.execute("DELETE FROM session_info WHERE token_sha256=?", (_hash(token),))
             return db.execute("DELETE FROM sessions WHERE token_sha256=?", (_hash(token),)).rowcount > 0
 
     # ---- QR pairing: a signed-in device lets a phone sign in to the same account -------------
-    def new_pair_code(self, account: str, code: str, expires: float, now: float | None = None) -> None:
+    def new_pair_code(self, account: str, code: str, expires: float, now: float | None = None,
+                      key: sealed.Key | None = None) -> None:
         """Keep only the code's hash. One live code per account: a new one replaces the last, and expired codes go.
         `now` is the clock expiry is judged by (the server passes its own, so tests that move it move this too)."""
         now = time.time() if now is None else now
-        with self._write_tx() as db:
+        with sealed.code_gone(self), self._write_tx() as db:
             db.execute("DELETE FROM pair_codes WHERE account=? OR expires<=?", (account, now))
             db.execute("INSERT INTO pair_codes VALUES (?,?,?)", (_hash(code), account, expires))
+            sealed.pass_on(db, account, key, "pair", code)
 
     def claim_pair_code(self, code: str, now: float) -> str | None:
         """The account behind a live code, used up on the spot; None for a wrong, used or expired code.
@@ -992,12 +1112,19 @@ class Store:
             cur = db.execute("DELETE FROM pair_codes WHERE code_sha256=?", (h,))
         return row[0] if cur.rowcount == 1 and now < row[1] else None
 
+    def drop_expired_codes(self, now: float) -> None:
+        """Codes nobody used in time, with the keys to encrypted histories they carried."""
+        with sealed.code_gone(self), self._write_tx() as db:
+            db.execute("DELETE FROM pair_codes WHERE expires<=?", (now,))
+
     def claim_session(self, code: str, now: float) -> tuple[str, str] | None:
         """(account, token) for a live pairing code. One transaction, so a password reset or a deletion comes either
         before it (and took the code) or after it (and takes the session)."""
-        with self._write_tx():
+        with sealed.code_gone(self), self._write_tx() as db:
+            row = db.execute("SELECT account FROM pair_codes WHERE code_sha256=?", (_hash(code),)).fetchone()
+            key_ = sealed.take(db, row[0], "pair", code) if row else None
             account = self.claim_pair_code(code, now)
-            return (account, self.new_session(account)) if account else None
+            return (account, self.new_session(account, key_)) if account else None
 
     # ---- streamed songs inside Navidrome playlists -------------------------------------------
     # A Navidrome playlist stays the source of truth; its streamed (not downloaded) songs live here with the position
@@ -1183,7 +1310,10 @@ class Store:
             for what, items in (("like", likes), ("artist", artists)):
                 for t in items:
                     seq += 1
-                    rows.append((iid, seq, what, None, json.dumps(t)))
+                    want = json.dumps(t)
+                    if what == "like" and (key_ := self._writing_key()):
+                        want = sealed.seal_text(key_, want)
+                    rows.append((iid, seq, what, None, want))
             db.executemany("INSERT INTO import_items (import_id, seq, what, target, want) VALUES (?,?,?,?,?)", rows)
         return iid
 
@@ -1192,6 +1322,12 @@ class Store:
         """Store plays (exports.Play); one already stored for the same minute, song and artist is skipped, so the
         same export again adds nothing. Returns how many were new."""
         with self._write_tx() as db:
+            if key_ := self._writing_key():
+                known = {tuple(r) for r in self.heard.execute("SELECT source, ts, title, artist FROM outside_plays")}
+                new = {(source, float(p.ts), p.title, p.artist): p for p in reversed(plays)}
+                rows = [(*k, p.album, p.ms, p.spotify_id) for k, p in new.items() if k not in known]
+                sealed.put_plays(db, key_, rows)
+                return len(rows)
             before = db.total_changes
             db.executemany(
                 "INSERT OR IGNORE INTO outside_plays (account, source, ts, title, artist, album, ms, spotify_id)"
@@ -1201,13 +1337,13 @@ class Store:
 
     def outside_stats(self, source: str) -> dict:
         """How many plays this account has from `source`, and the times of the first and last."""
-        r = self.db.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM outside_plays WHERE account=? AND source=?",
+        r = self.heard.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM outside_plays WHERE account=? AND source=?",
                             (self.account, source)).fetchone()
         return {"plays": r[0], "first": r[1], "last": r[2]}
 
     def top_outside_tracks(self, limit: int = 12) -> list[dict]:
         """Top distinct-artist songs from imported listening history (e.g. Spotify export) for Day-1 Genius seeding."""
-        rows = self.db.execute(
+        rows = self.heard.execute(
             "SELECT title, artist, album, spotify_id, COUNT(*) AS plays, MAX(ts) AS latest"
             " FROM outside_plays WHERE account=? AND ms >= 30000"
             " GROUP BY lower(title), lower(artist)"
@@ -1297,13 +1433,21 @@ class Store:
     def pending_items(self, iid: int, n: int) -> list[dict]:
         rows = self.db.execute("SELECT seq, what, target, want FROM import_items WHERE import_id=? AND state='pending'"
                                " ORDER BY seq LIMIT ?", (iid, n))
-        return [{"seq": r["seq"], "what": r["what"], "target": r["target"], "want": json.loads(r["want"])} for r in rows]
+        return [{"seq": r["seq"], "what": r["what"], "target": r["target"], "want": self._want(r["want"])} for r in rows]
+
+    def _want(self, text: str) -> dict:
+        """What an import item asks for. A liked song of an encrypted account is sealed; without the key it says nothing."""
+        if text.startswith(sealed.SEALED):
+            key_ = self._key_now()[1]
+            text = sealed.open_text(key_, text) if key_ else "{}"
+        return json.loads(text)
 
     def settle_items(self, iid: int, done: list[tuple[dict, dict | None]]) -> None:
         """Write each matched item where it belongs and mark it settled, all in one transaction. Nothing is added
         twice: a song already in that playlist, a song you already have an opinion on, an artist already followed."""
         now = time.time()
         with self._write_tx() as db:
+            heard, liked_now = self.heard, set()  # an opened history does not show what this transaction adds
             if not db.execute("SELECT 1 FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone():
                 return  # the account was deleted while its import ran: bring nothing back
             for item, hit in done:
@@ -1321,15 +1465,16 @@ class Store:
                                    (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
                         added = 1
                 elif hit and item["what"] == "like":
-                    if not db.execute("SELECT 1 FROM events WHERE account=? AND video_id=? AND event IN"
-                                      " ('like','unlike','dislike')", (self.account, hit["video_id"])).fetchone():
+                    if hit["video_id"] not in liked_now and not heard.execute(
+                            "SELECT 1 FROM events WHERE account=? AND video_id=? AND event IN"
+                            " ('like','unlike','dislike')", (self.account, hit["video_id"])).fetchone():
+                        liked_now.add(hit["video_id"])
                         arts = [str(a).strip() for a in (hit.get("artists") or []) if isinstance(a, str) and a.strip()]
-                        db.execute(
-                            "INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event,"
-                            " account, imported, artists_json) VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
-                            (now, hit["video_id"], hit.get("title"), ", ".join(arts), hit.get("album"), hit.get("album_id"),
-                             hit.get("artist_id"), hit.get("cover"), "like", self.account,
-                             json.dumps(arts) if arts else None))
+                        self._put_event(db, {
+                            "ts": now, "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
+                            "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
+                            "cover": hit.get("cover"), "event": "like", "duration": None, "imported": 1,
+                            "artists_json": json.dumps(arts) if arts else None})
                         added = 1
                 elif hit and item["what"] == "artist":
                     cur = db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
@@ -1383,7 +1528,7 @@ class Store:
             if r["state"] == "hit":
                 c["matched"] += r["n"]
                 c["added"] += r["a"] or 0
-        missed = [_label(json.loads(r[0]), r[1]) for r in self.db.execute(
+        missed = [_label(self._want(r[0]), r[1]) for r in self.db.execute(
             "SELECT want, state FROM import_items WHERE import_id=? AND state IN ('miss','unchecked') ORDER BY seq LIMIT ?",
             (row["id"], misses))]
         playlists = self.db.execute("SELECT COUNT(DISTINCT target) FROM import_items WHERE import_id=? AND what='song'",
@@ -1417,15 +1562,22 @@ class Store:
         duration = track.get("duration")
         ok = isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration < 86400
         duration = float(duration) if ok else None  # a JSON true is not a length
-        self.db.execute("INSERT INTO events (ts, video_id, title, artist, album, album_id, artist_id, cover, event, account,"
-                        " duration, artists_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (ts or time.time(), track["video_id"], track.get("title"), artist or track.get("artist"),
-                         track.get("album"), track.get("album_id"), track.get("artist_id"), track.get("cover"), event,
-                         self.account, duration, artists_json))
-        self.db.commit()
+        with self._write_tx() as db:
+            self._put_event(db, {
+                "ts": ts or time.time(), "video_id": track["video_id"], "title": track.get("title"),
+                "artist": artist or track.get("artist"), "album": track.get("album"), "album_id": track.get("album_id"),
+                "artist_id": track.get("artist_id"), "cover": track.get("cover"), "event": event, "duration": duration,
+                "imported": 0, "artists_json": artists_json})
+
+    def _put_event(self, db: sqlite3.Connection, e: dict) -> None:
+        if key_ := self._writing_key():
+            sealed.put_event(db, key_, e)
+        else:
+            db.execute(f"INSERT INTO events (account, {', '.join(e)}) VALUES ({','.join('?' * (len(e) + 1))})",
+                       (self.account, *e.values()))
 
     def history(self, n: int) -> list[dict]:
-        return [dict(r) for r in self.db.execute(
+        return [dict(r) for r in self.heard.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
             " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
 
@@ -1437,12 +1589,31 @@ class Store:
         if entry_id is not None:
             cur = self.db.execute("DELETE FROM events WHERE account=? AND rowid=?", (self.account, entry_id))
             self.db.commit()
+            sealed.close(self)
             return cur.rowcount
-        with self._write_tx() as db:
-            cur = db.execute(f"DELETE FROM events WHERE account=? AND event IN ({','.join('?' * len(self.LISTENING))})",
-                             (self.account, *self.LISTENING))
-            outside = db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,))
-            return cur.rowcount + outside.rowcount
+        try:
+            with self._write_tx() as db:
+                return self._delete_events(db, f"event IN ({','.join('?' * len(self.LISTENING))})", self.LISTENING,
+                                           damaged=True) + self._delete_outside(db)
+        finally:
+            sealed.close(self)
+
+    def _delete_events(self, db: sqlite3.Connection, which: str, args=(), damaged: bool = False) -> int:
+        """Delete this account's events that match. On disk an encrypted one says nothing, so those are found in the
+        opened history; `damaged` takes the ones that can't be read too."""
+        if self._writing_key() is None:
+            return db.execute(f"DELETE FROM events WHERE account=? AND {which}", (self.account, *args)).rowcount
+        ids = [r[0] for r in self.heard.execute(f"SELECT rowid FROM events WHERE account=? AND {which}", (self.account, *args))]
+        ids += sealed.damaged(self) if damaged else []
+        db.executemany("DELETE FROM events WHERE rowid=?", [(i,) for i in ids])
+        return len(ids)
+
+    def _delete_outside(self, db: sqlite3.Connection) -> int:
+        if self._writing_key() is None:
+            return db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,)).rowcount
+        n = self.heard.execute("SELECT COUNT(*) FROM outside_plays").fetchone()[0]
+        db.execute("DELETE FROM sealed_plays WHERE account=?", (self.account,))
+        return n
 
     def reset_taste(self) -> int:
         """Remove listening history, outside plays, dislikes and onboarding picks for this account.
@@ -1456,15 +1627,12 @@ class Store:
             for i in range(0, len(disliked_now), 500):
                 chunk = disliked_now[i:i + 500]
                 marks = ",".join("?" * len(chunk))
-                removed += db.execute(
-                    f"DELETE FROM events WHERE account=? AND event IN ('like','unlike') AND video_id IN ({marks})",
-                    (self.account, *chunk),
-                ).rowcount
-            cur = db.execute(f"DELETE FROM events WHERE account=? AND event IN ({','.join('?' * len(wipe_events))})",
-                             (self.account, *wipe_events))
-            outside = db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,))
+                removed += self._delete_events(db, f"event IN ('like','unlike') AND video_id IN ({marks})", chunk)
+            removed += self._delete_events(db, f"event IN ({','.join('?' * len(wipe_events))})", wipe_events)
+            removed += self._delete_outside(db)
             picks = db.execute("DELETE FROM picks WHERE account=?", (self.account,))
-            return removed + cur.rowcount + outside.rowcount + picks.rowcount
+        sealed.close(self)
+        return removed + picks.rowcount
 
     def export_account(self, *, include_private_rules: bool = False) -> dict:
         """All user-owned listening data for this account as plain dicts (never credentials or tokens)."""
@@ -1473,6 +1641,7 @@ class Store:
         if started_tx:
             db.execute("BEGIN")
         try:
+            heard = self.heard
             events = [
                 {
                     "ts": r["ts"],
@@ -1487,7 +1656,7 @@ class Store:
                     "event": r["event"],
                     "imported": bool(r["imported"]),
                 }
-                for r in db.execute(
+                for r in heard.execute(
                     "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
                     " event, imported FROM events WHERE account=? ORDER BY ts ASC, rowid ASC",
                     (self.account,),
@@ -1495,7 +1664,7 @@ class Store:
             ]
             outside_plays = [
                 dict(r)
-                for r in db.execute(
+                for r in heard.execute(
                     "SELECT source, ts, title, artist, album, ms, spotify_id FROM outside_plays"
                     " WHERE account=? ORDER BY ts ASC",
                     (self.account,),
@@ -1523,7 +1692,7 @@ class Store:
     def recently_played(self, n: int = 50) -> set[str]:
         if n <= 0:
             return set()
-        return {r[0] for r in self.db.execute(
+        return {r[0] for r in self.heard.execute(
             "SELECT video_id FROM events WHERE account=? AND event IN ('play','finish')"
             " GROUP BY video_id ORDER BY MAX(ts) DESC LIMIT ?",
             (self.account, n))}
@@ -1532,7 +1701,7 @@ class Store:
         if events is None:
             return self.db.execute("SELECT COUNT(*) FROM events WHERE account=?", (self.account,)).fetchone()[0]
         marks = ",".join("?" * len(events))
-        return self.db.execute(f"SELECT COUNT(*) FROM events WHERE account=? AND event IN ({marks})",
+        return self.heard.execute(f"SELECT COUNT(*) FROM events WHERE account=? AND event IN ({marks})",
                                (self.account, *events)).fetchone()[0]
 
     def _latest(self, events: tuple[str, ...]) -> dict[str, tuple[str, float]]:
@@ -1540,7 +1709,7 @@ class Store:
         best: dict[str, tuple[float, int, str]] = {}
         marks = ",".join("?" * len(events))
         # Omit SQL ORDER BY so SQLite always uses events_account_event (no full account scan or temp B-tree).
-        for r in self.db.execute(
+        for r in self.heard.execute(
             f"SELECT video_id, event, ts, rowid FROM events WHERE account=? AND event IN ({marks})",
             (self.account, *events),
         ):
@@ -1552,17 +1721,34 @@ class Store:
         return {vid: (ev, ts) for vid, (ts, _, ev) in best.items()}
 
     def liked(self) -> set[str]:
-        return {v for v, (e, _) in self._latest(("like", "unlike", "dislike")).items() if e == "like"}
+        return {v for v, (e, _) in self._latest(OPINIONS).items() if e == "like"}
 
     def liked_tracks(self) -> list[dict]:
-        """Liked songs with merged non-null metadata across their events, without full decayed track_scores()."""
-        latest = self._latest(("like", "unlike", "dislike"))
-        liked = sorted(((v, ts) for v, (ev, ts) in latest.items() if ev == "like"), key=lambda x: -x[1])
-        if not liked:
-            return []
-        ids = [v for v, _ in liked]
+        """Liked songs, the last liked first."""
+        return [t for _, t in self._judged("like")]
+
+    def disliked_tracks(self) -> list[tuple[float, dict]]:
+        """(when, song) for each disliked song, the last disliked first."""
+        return self._judged("dislike")
+
+    def undislike(self, video_id: str) -> bool:
+        """Take a dislike back, leaving no opinion: every like and dislike of the song goes, so an earlier like doesn't
+        come back and the song counts as one never judged. False when it is not disliked."""
+        with self._write_tx() as db:
+            if video_id not in self.disliked():
+                return False
+            self._delete_events(db, f"video_id=? AND event IN ({','.join('?' * len(OPINIONS))})", (video_id, *OPINIONS))
+        sealed.close(self)
+        return True
+
+    def _judged(self, opinion: str) -> list[tuple[float, dict]]:
+        """(when, song) for the songs whose latest opinion is this one, newest first, with merged non-null metadata
+        across their events, without full decayed track_scores()."""
+        latest = self._latest(OPINIONS)
+        when = dict(sorted(((v, ts) for v, (ev, ts) in latest.items() if ev == opinion), key=lambda x: -x[1]))
+        ids = list(when)
         merged: dict[str, dict] = {}
-        db = self.db
+        db = self.heard
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             rows = db.execute(
@@ -1574,7 +1760,7 @@ class Store:
             for r in rows:
                 vid = r["video_id"]
                 merged[vid] = _merge_event_track(merged.get(vid), r)
-        return [merged[v] for v in ids if v in merged]
+        return [(when[v], merged[v]) for v in ids if v in merged]
 
     def history_summary(self, keep: set[str] | None = None) -> dict:
         """Per song: last play time and local play hours; per artist: play/finish/skip counts (for genius.py)."""
@@ -1584,7 +1770,7 @@ class Store:
         if keep is not None and not keep:
             return {"last": last, "hours": hours, "artists": artists}
         tz = self.clock()
-        for r in self.db.execute(
+        for r in self.heard.execute(
             "SELECT video_id, artist, artists_json, artist_id, event, ts FROM events"
             " WHERE account=? AND event IN ('play','finish','skip')",
             (self.account,),
@@ -1608,12 +1794,17 @@ class Store:
 
     def xmatch_get(self, k: str, now: float | None = None) -> tuple[bool, dict | None]:
         """(known, track). known=False: never looked up, or the answer is older than a week."""
+        if self.encrypted and (own := sealed.matches.get(self._path, k)) and (now or time.time()) - own[1] <= self.XMATCH_TTL:
+            return True, json.loads(own[0]) if own[0] else None
         row = self.db.execute("SELECT track, ts FROM xmatch WHERE key=?", (k,)).fetchone()
         if not row or (now or time.time()) - row["ts"] > self.XMATCH_TTL:
             return False, None
         return True, json.loads(row["track"]) if row["track"] else None
 
     def xmatch_put(self, k: str, track: dict | None, now: float | None = None) -> None:
+        if self.encrypted:  # which songs are looked up follows from what this person plays: never on disk
+            sealed.matches.put(self._path, k, json.dumps(track) if track else None, now or time.time())
+            return
         self.db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)",
                         (k, json.dumps(track) if track else None, now or time.time()))
         self.db.commit()
@@ -1631,7 +1822,7 @@ class Store:
         out = []
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
-            rows = self.db.execute(
+            rows = self.heard.execute(
                 "SELECT video_id, title, artist, artists_json, album FROM ("
                 " SELECT video_id, title, artist, artists_json, album,"
                 " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
@@ -1646,7 +1837,43 @@ class Store:
         return out
 
     def disliked(self) -> set[str]:
-        return {v for v, (e, _) in self._latest(("like", "unlike", "dislike")).items() if e == "dislike"}
+        return {v for v, (e, _) in self._latest(OPINIONS).items() if e == "dislike"}
+
+    def unwanted(self) -> Callable[[dict], bool]:
+        """unwanted()(song): whether this person asked not to be recommended it. Another upload of a disliked song counts
+        too, by title and lead artist; when the uploads were judged differently, the last word is about them all."""
+        latest = self._latest(OPINIONS)
+        ids = {v for v, (e, _) in latest.items() if e == "dislike"}
+        if not ids:
+            return lambda t: False
+        since = min(latest[v][1] for v in ids)
+        leads = {norm(t["artists"][0]) for t in self.titles(ids) if t["artists"]}
+
+        @functools.cache
+        def theirs(artist: str | None, artists_json: str | None) -> bool:
+            names = _row_artists({"artist": artist, "artists_json": artists_json})
+            return not names or norm(names[0]) in leads
+        # Every feed asks this, and thousands of songs can be liked: only those by the same artists are looked at closely.
+        judged = ids | {r["video_id"] for r in self.heard.execute(
+            "SELECT video_id, artist, artists_json FROM events WHERE account=? AND event='like' AND ts>=?", (self.account, since))
+            if latest[r["video_id"]][0] == "like" and theirs(r["artist"], r["artists_json"])}
+        songs: dict[str, tuple[float, str]] = {}
+        named: dict[str, str] = {}  # video_id -> the song it is an upload of
+        for t in self.titles(judged):
+            event, ts = latest[t["video_id"]]
+            k = song_key(t)
+            title, artist = k.split("|")[:2]
+            if title and artist:
+                named[t["video_id"]] = k
+                songs[k] = max(songs.get(k, (0.0, "")), (ts, event))
+        keys = {k for k, (_, e) in songs.items() if e == "dislike"}
+        ids = {v for v in ids if named.get(v) is None or named[v] in keys}
+
+        def is_unwanted(t: dict) -> bool:
+            if t.get("kind", "song") not in ("song", None):  # a card for an album, artist or playlist
+                return False
+            return t.get("video_id") in ids or song_key(t) in keys
+        return is_unwanted
 
     def recent_skips(self, days: float = 30, now: float | None = None) -> set[str]:
         """Songs whose most recent verdict is a skip within `days`: finishing or liking it later clears that."""
@@ -1659,7 +1886,7 @@ class Store:
         now = now or time.time()
         out: dict[str, dict] = {}
         verdict: dict[str, str] = {}
-        for r in self.db.execute("SELECT * FROM events WHERE account=? ORDER BY ts, rowid", (self.account,)):
+        for r in self.heard.execute("SELECT * FROM events WHERE account=? ORDER BY ts, rowid", (self.account,)):
             ev = r["event"]
             vid = r["video_id"]
             if ev in ("like", "unlike", "dislike"):
@@ -1730,12 +1957,13 @@ class Store:
 
     def listening_totals(self, since: float = 0.0, now: float | None = None,
                          account: str | None = None) -> dict[str, tuple[int, int]]:
-        """account -> (plays, minutes) between `since` and `now`, for everyone or one account.
+        """account -> (plays, minutes) between `since` and `now`, for everyone or one account: `account` must be this
+        store's own. An encrypted account is missing from everyone's.
 
         Minutes are estimated from the event stream: a play lasts until the next play, finish or skip, at most the
         song's length (10 minutes when unknown) and at most 30 minutes."""
         now = time.time() if now is None else now
-        rows = self.db.execute(
+        rows = (self.heard if account else self.db).execute(
             "SELECT account, COUNT(*), SUM(MAX(0, MIN(until - ts, COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
             " SELECT account, event, ts, duration, LEAD(ts, 1, ?) OVER (PARTITION BY account ORDER BY ts, rowid) AS until"
             " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')"
@@ -1749,7 +1977,7 @@ class Store:
         plays, minutes = self.listening_totals(now - 7 * 86400, now, self.account).get(self.account, (0, 0))
         days = {
             datetime.date.fromisoformat(r[0]).toordinal()
-            for r in self.db.execute(
+            for r in self.heard.execute(
                 "SELECT DISTINCT date(ts, 'unixepoch', 'localtime') FROM events"
                 " WHERE account=? AND ts<=? AND ts>=? AND event IN ('play','finish')",
                 (self.account, now, now - self.STREAK_DAYS_MAX * 86400),
@@ -1766,7 +1994,7 @@ class Store:
         return {"minutes_week": minutes, "streak_days": streak, "plays_week": plays}
 
     def _plays_since(self, since: float):
-        return self.db.execute(
+        return self.heard.execute(
             "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM events"
             " WHERE account=? AND event='play' AND ts>=? ORDER BY ts, rowid",
             (self.account, since),
@@ -1806,7 +2034,7 @@ class Store:
 
     def recent_songs(self, n: int = 5) -> list[dict]:
         """The last `n` different songs played, newest first, with when."""
-        rows = self.db.execute(
+        rows = self.heard.execute(
             "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM ("
             " SELECT ts, rowid AS rid, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
             " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
@@ -1818,7 +2046,7 @@ class Store:
 
     def recent_albums(self, n: int = 12) -> list[dict]:
         """Album cards for the albums you last played at least two different songs from, newest first."""
-        rows = self.db.execute(  # the bare columns are those of the MAX(ts) row (sqlite.org/lang_select.html#bareagg)
+        rows = self.heard.execute(  # the bare columns are those of the MAX(ts) row (sqlite.org/lang_select.html#bareagg)
             "SELECT MAX(ts) AS last, album_id, album, artist, artists_json, artist_id, cover FROM events"
             " WHERE account=? AND event='play' AND ts>=? AND album_id LIKE 'MPRE%' AND album IS NOT NULL"
             " GROUP BY album_id HAVING COUNT(DISTINCT video_id) >= 2 ORDER BY last DESC LIMIT ?",
@@ -1934,7 +2162,10 @@ class Store:
 
     # ---- visitor reporting ------------------------------------------------------------------
     def visitor_reporting(self) -> bool:
-        """Whether the owner's public plays tune an anonymous YouTube Music visitor (on by default)."""
+        """Whether the owner's public plays tune an anonymous YouTube Music visitor (on by default). Never for an
+        encrypted history: the visitor's id is a file here, and what YouTube suggests to it follows from the plays."""
+        if sealed.key_row(self.db, OWNER) is not None:
+            return False
         row = self.db.execute("SELECT value FROM settings WHERE key='visitor_reporting'").fetchone()
         return bool(json.loads(row[0])) if row else True
 
@@ -1944,6 +2175,20 @@ class Store:
         with self._write_tx() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES ('visitor_reporting', ?)", (json.dumps(enabled),))
         return enabled
+
+    # ---- the server's own settings (settings.py) --------------------------------------------
+    def server_name(self) -> str | None:
+        """The name someone gave this server, or None."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='server_name'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_setting(self, key: str, value) -> None:
+        """Keep one server-wide setting; None forgets it."""
+        with self._write_tx() as db:
+            if value is None:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+            else:
+                db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
 
     # ---- agent permissions -------------------------------------------------------------------
     def permissions(self) -> dict:

@@ -37,6 +37,7 @@ dependencies = [
   "starlette>=0.47",
   "uvicorn>=0.35",
   "pillow>=11",
+  "cryptography>=42",
 ]
 
 [project.urls]

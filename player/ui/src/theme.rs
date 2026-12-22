@@ -510,6 +510,9 @@ pub const BANNER_GAP: f32 = 10.0;
 pub const R_BANNER: f32 = 12.0;
 /// Two columns of settings boxes (Privacy, System) and the gap between them.
 pub const SETTINGS_GAP: f32 = 24.0;
+/// Settings is one calm column in the middle of the page, as Spotify's is.
+pub const SETTINGS_W: f32 = 720.0;
+pub const ADMIN_FIELD_W: f32 = 260.0;
 /// Settings row side padding (`.set` 16), section title to its line (4), line to the box (12).
 pub const SETTINGS_PAD_X: f32 = 16.0;
 pub const SECT_LINE_GAP: f32 = 4.0;
@@ -932,6 +935,8 @@ pub mod icon {
     pub const CHART: char = '\u{e150}';
     pub const BROADCAST: char = '\u{e0f2}';
     pub const CLOCK: char = '\u{e19a}';
+    pub const GEAR: char = '\u{e270}';
+    pub const IMAGE: char = '\u{e2ca}';
 }
 
 #[cfg(test)]

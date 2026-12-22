@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tapedeck.service import Conflict
 from tapedeck.social.wire import (
     Gone,
     HttpWire,
@@ -86,7 +87,8 @@ def test_every_call_asks_the_route_and_reads_its_real_answer(room):
 def test_what_each_refusal_means(room):
     wire = HttpWire()
     for code, data, wanted in ((404, {"error": "not_found"}, Unsupported), (405, b"", Unsupported), (410, {"error": "gone"}, Gone),
-                               (403, {"error": "forbidden"}, PermissionError), (429, {}, NoAnswer), (500, b"<html>", NoAnswer), (200, b"<html>", NoAnswer)):
+                               (403, {"error": "forbidden"}, PermissionError),
+                               (409, {"error": "too_many_shares"}, Conflict), (429, {}, NoAnswer), (500, b"<html>", NoAnswer), (200, b"<html>", NoAnswer)):
         room.answer = (code, data)
         with pytest.raises(wanted):
             wire.friends()

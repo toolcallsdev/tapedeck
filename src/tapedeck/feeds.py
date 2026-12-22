@@ -87,7 +87,7 @@ class FeedCache:
 
     def forget(self, account: str) -> None:
         """Drop this account's built feeds (and the agent feed, for the owner) so the next one starts from scratch."""
-        keys = ("owner", "agent") if account == OWNER else (f"owner:{account}",)
+        keys = ("owner", "agent", "owner:locked") if account == OWNER else (f"owner:{account}", f"owner:{account}:locked")
         to_cancel: list[threading.Timer] = []
         for cache_key in keys:
             with self._spares_guard:
@@ -212,6 +212,8 @@ class FeedCache:
         if refresh or must or (expired and wait):
             with self.feed_lock(deck.key):  # only builders wait here; readers of a cached feed never do
                 base = self._feeds.get(deck.key)
+                if deck.background and base is None:
+                    return {}  # the feed this was to renew was dropped since (forget): nobody is waiting for a new one
                 must = not base or base.get("sig") != sig
                 expired = bool(base) and time.time() - base["generated"] > ttl
                 if refresh or must or expired:

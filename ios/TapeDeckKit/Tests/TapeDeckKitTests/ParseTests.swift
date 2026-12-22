@@ -13,6 +13,17 @@ func fixture<T: Decodable>(_ name: String, as: T.Type = T.self) throws -> T {
 }
 
 final class ParseTests: XCTestCase {
+    func testATurnedDownSongLeavesHomeAtOnce() throws {
+        let f = try fixture("feed_public.json", as: Feed.self)
+        let songs = f.shelves.flatMap(\.items).filter { $0.kind == .song }.compactMap(\.videoId)
+        let gone = try XCTUnwrap(songs.first)
+        let left = f.without([gone])
+        XCTAssertFalse(left.shelves.flatMap(\.items).contains { $0.videoId == gone })
+        XCTAssertEqual(left.shelves.flatMap(\.items).count, f.shelves.flatMap(\.items).count - songs.filter { $0 == gone }.count)
+        XCTAssertFalse(f.without(Set(songs)).shelves.contains { $0.items.isEmpty }, "a shelf with nothing left goes too")
+        XCTAssertEqual(f.without([]).shelves.count, f.shelves.count)
+    }
+
     func testFeedHasTwoShelvesOfSongs() throws {
         let f = try fixture("feed_public.json", as: Feed.self)
         XCTAssertEqual(f.shelves.count, 2)

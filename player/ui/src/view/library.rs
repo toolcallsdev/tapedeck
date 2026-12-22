@@ -22,7 +22,7 @@ impl App {
                     icon::DOWNLOAD,
                     "Nothing downloaded yet",
                     "Songs you download are kept on your server and show up here.",
-                    Some(w::pill(None, "Bring your library", &[], Pill::Primary, false, Some(Message::Go(Route::Import)))),
+                    self.may().import.then(|| w::pill(None, "Bring your library", &[], Pill::Primary, false, Some(Message::Go(Route::Import)))),
                 );
             }
             Load::Ready(_) => {}
@@ -64,7 +64,7 @@ impl App {
             field: None,
             meta: w::one(meta, th::BODY, th::TEXT_2).into(),
             hue: th::DOWNLOADS_HUE,
-            controls: vec![control(icon::PLUS, Some(Message::Go(Route::Import))), field.into()],
+            controls: self.may().import.then(|| control(icon::PLUS, Some(Message::Go(Route::Import)))).into_iter().chain([field.into()]).collect(),
             notes: Vec::new(),
             notes_h: 0.0,
             can_play: !rows.is_empty(),

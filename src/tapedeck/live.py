@@ -128,11 +128,16 @@ def _song(t: dict) -> dict:
 class Live:
     def __init__(self):
         self.started = now()
+        self.look_again()
+        self._lock = threading.Lock()
+        self._playing: dict[str, dict] = {}  # device key -> what it plays
+
+    def look_again(self) -> None:
+        """Forget what was found out: the music folder or Navidrome is another one now. New facts, not fresh looks at the
+        old ones: a look still under way would come back with what it found in the old place."""
         self.folder = SlowFact(_folder, ttl=3600)
         self.disks = SlowFact(_disks, ttl=30)
         self.navidrome = SlowFact(_navidrome, ttl=15)
-        self._lock = threading.Lock()
-        self._playing: dict[str, dict] = {}  # device key -> what it plays
 
     def heard(self, key: str, account: str, device: str | None, track: dict, event: str) -> None:
         """A device reported a listening event. `key` stands for the device (Store.session_key of its token)."""

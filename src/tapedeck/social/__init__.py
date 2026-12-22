@@ -27,6 +27,7 @@ class Social:
 
     def friends(self, account: str) -> dict:
         """Everyone whose listening this account may see, and why the list may be short."""
+        people.check(account)
         link = backrooms.status(account)
         invites = self.jams.invites_from(account)
         # Only the owner's Backrooms link may live on a server; everyone else's stays in their own app.
@@ -38,6 +39,7 @@ class Social:
                 "people": len(people.others(account)), "backrooms": state}
 
     def follow(self, account: str, friend) -> dict:
+        people.check(account)
         if account != OWNER or not isinstance(friend, str):
             raise LookupError("They are not listening to anything right now")
         return self.abroad.follow(friend)

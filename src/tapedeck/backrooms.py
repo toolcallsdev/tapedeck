@@ -17,7 +17,7 @@ import time
 import requests
 
 from . import http_pool
-from .service import Deck
+from .service import BadRequest, Conflict, Deck
 from .store import OWNER, Store, upkeep_thread
 
 logger = logging.getLogger("tapedeck")
@@ -108,7 +108,7 @@ def _song(now) -> dict:
 def status(account: str) -> dict:
     link = Store(account=account).backrooms()
     return {"connected": bool(link), "username": link["username"] if link else None,
-            "paused": bool(link and link["paused"])}
+            "paused": bool(link and link["paused"]), "can_pause": True}
 
 
 def adopt(account: str, data: dict) -> dict:
@@ -125,10 +125,27 @@ def adopt(account: str, data: dict) -> dict:
         raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
     link = {"base": base, "token": token, "username": username, "paused": paused}
     with _acct_lock(account):
-        Store(account=account).set_backrooms(link)
-        if paused:  # "Pause sharing" on the Mac also takes down a song this server put up for a phone
-            _clear(account, link)
-        _pop_seen(account)
+        _keep(account, link)
+    return status(account)
+
+
+def _keep(account: str, link: dict) -> None:
+    """Store the link. Call holding the account's lock."""
+    Store(account=account).set_backrooms(link)
+    if link["paused"]:  # "Pause sharing" also takes down a song this server put up for a phone
+        _clear(account, link)
+    _pop_seen(account)
+
+
+def pause(account: str, data: dict) -> dict:
+    """Pause or resume the link this server already holds, for an app that doesn't have its token."""
+    if set(data) != {"paused"} or not isinstance(data["paused"], bool):
+        raise BadRequest("paused must be true or false")
+    with _acct_lock(account):
+        link = Store(account=account).backrooms()
+        if not link:
+            raise Conflict("This server is not connected to the Backrooms")
+        _keep(account, {**link, "paused": data["paused"]})
     return status(account)
 
 

@@ -14,13 +14,12 @@ use iced::{Background, Length, Padding};
 use tapedeck_core::{Kind, Shelf, Track};
 
 /// The page pills.
-pub(crate) const PAGES: [(&str, Route); 6] = [
+pub(crate) const PAGES: [(&str, Route); 5] = [
     ("Home", Route::Discover),
     ("Library", Route::Collection),
     ("History", Route::History),
     ("Activity", Route::Activity),
-    ("Privacy", Route::Privacy),
-    ("Server", Route::System),
+    ("Settings", Route::Settings),
 ];
 
 /// A transparent button around `content` (whole-area taps).

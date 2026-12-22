@@ -25,6 +25,7 @@ from . import (
     importer,
     navidrome,
     outside,
+    sealed,
     spotify,
     stream,
 )
@@ -36,7 +37,7 @@ from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import OWNER, ImportRunning, Store, clean_display_name
+from .store import MAY, OWNER, ImportRunning, Store, clean_display_name
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -54,6 +55,7 @@ logger = logging.getLogger("tapedeck")
 
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{22})$")
+LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen without its key
 RECENT_ROW = 20  # songs in Discover's Recently played
 PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
 _ytm: YTM | None = None
@@ -372,12 +374,13 @@ def _scan_async(say) -> None:
 
 
 def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
-            actor: str = "owner", show_paths: bool = True, fetch=None) -> tuple[int | None, int, list]:
+            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
-    done: a request that's already satisfied must look the same as a fresh download (no ownership tell)."""
+    done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
+    asked before every song; a PermissionError from it ends the job there."""
     fetch = fetch or download
-    root = config.library()
+    config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, []
     if job and actor == "agent":
         log.ask(job, [t.video_id for t in tracks])
@@ -385,7 +388,13 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
 
+    stopped = None
     for t in tracks:
+        try:
+            check()
+        except PermissionError as e:
+            stopped = e
+            break
         if (have := log.have(t.video_id)):
             done += 1
             say(f"= already have {where(have, t)}")
@@ -396,7 +405,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             config.pause()
         try:
             meta = ytm.meta(t)
-            path, created = fetch(meta, t.video_id, root)
+            path, created = fetch(meta, t.video_id, config.library())  # read each time: it can move while a job runs
         except Exception as e:
             fetched += 1
             logger.exception("download failed for %s", t.video_id)
@@ -427,6 +436,8 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
         say(f"✓ {where(path, t)}")
     if created_count > 0:
         _scan(say)
+    if stopped:
+        raise stopped
     return job, done, failed
 
 
@@ -491,9 +502,14 @@ def _work() -> None:
             log = Log()
             log.update_job(job, status="running")
             actor = (log.job(job) or {}).get("actor") or "owner"
+
+            def check(actor=actor):  # it can have waited in line for hours, and can run for hours
+                if actor != "agent":
+                    Store(account=actor).check_may("download")
+            check()
             tracks = expand(items, shared_ytm())
             log.update_job(job, total=len(tracks))
-            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor)
+            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set
             logger.exception("download job %s failed", job)
@@ -596,29 +612,48 @@ def _start_spare(scope: str, account: str, key: str, promote: bool = False, fres
     )
 
 
-def _bulk_thread(iid: int, account: str, ytm: YTM | None = None, runtime: Runtime | None = None) -> threading.Thread:
-    """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`."""
+def _bulk_thread(iid: int, account: str, ytm: YTM | None = None, runtime: Runtime | None = None,
+                 key: sealed.Key | None = None) -> threading.Thread:
+    """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`. `key`: what
+    opens and seals the likes of an encrypted account, kept until the import is done."""
     rt = runtime or _DEFAULT_RUNTIME
 
     def run():
-        bulk.run(iid, account, ytm or rt.shared_ytm(), lambda a: Store(account=a), match_cached,
+        bulk.run(iid, account, ytm or rt.shared_ytm(), lambda a: Store(account=a, key=key), match_cached,
                  match_fresh=match_cached_status)
         rt.feeds.forget(account)  # imported likes and artists show in the next feed
 
     return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
 
 
-def resume_imports(runtime: Runtime | None = None) -> int:
+_waiting_for_key: set[str] = set()  # encrypted accounts with a half-done import: it goes on when they are back
+
+
+def resume_with(key: sealed.Key, runtime: Runtime | None = None) -> None:
+    """This person is back: carry on with the import that needed their key."""
+    with _imports_lock:
+        if key.account not in _waiting_for_key:
+            return
+        _waiting_for_key.discard(key.account)
+    resume_imports(runtime, key)
+
+
+def resume_imports(runtime: Runtime | None = None, key: sealed.Key | None = None) -> int:
     """At start: carry on with every library import a stopped server left half done. These are owed, so they don't
-    wait for room under IMPORTS_MAX (finished ones are let go when the next import is checked)."""
+    wait for room under IMPORTS_MAX (finished ones are let go when the next import is checked). With `key`: only that
+    account's."""
     try:
-        todo = Store.unfinished_imports()
+        todo = [(iid, a) for iid, a in Store.unfinished_imports() if key is None or a == key.account]
     except Exception:
         logger.exception("couldn't look for unfinished imports")
         return 0
     started = 0
     for iid, account in todo:
-        t = _bulk_thread(iid, account, runtime=runtime)
+        if Store(account=account, key=key).locked:
+            with _imports_lock:
+                _waiting_for_key.add(account)
+            continue
+        t = _bulk_thread(iid, account, runtime=runtime, key=key)
         try:
             t.start()
         except RuntimeError:
@@ -636,26 +671,37 @@ def _playlist_name(name) -> str:
     return name.strip()[:120]
 
 
-def _deck_factory(rt: Runtime):
-    """Build a standalone Deck factory bound only to `rt` (never retaining a calling Deck instance)."""
-    return lambda scope, account: Deck(scope, account=account, runtime=rt)
+def _deck_factory(rt: Runtime, key: sealed.Key | None = None):
+    """Build a standalone Deck factory bound only to `rt` (never retaining a calling Deck instance). It carries the key
+    of the person who asked, for work their request starts."""
+    return lambda scope, account: Deck(scope, account=account, runtime=rt, key=key)
 
 
 class Deck:
     def __init__(self, scope: str = "owner", ytm: YTM | None = None, account: str = OWNER,
-                 runtime: Runtime | None = None):
+                 runtime: Runtime | None = None, key: sealed.Key | None = None):
         """scope: "owner" (a person, full access to their own data) or "agent" (filtered, permission-gated).
-        account: whose data. Agents always see the owner account's data, filtered."""
+        account: whose data. Agents always see the owner account's data, filtered.
+        key: what opens this person's listening history when it is encrypted; an agent never gets one."""
         self.scope = scope
         self.account = account if scope == "owner" else OWNER
         self.background = False  # feeds.py: set on the Decks that build feeds nobody is waiting for
         self.admin = scope == "owner" and self.account == OWNER  # the owner account itself, not the admin role (admin.py)
         # Feed cache key: the existing "owner"/"agent" keys stay the same for the owner account.
-        self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
         self.runtime = runtime if runtime is not None else _DEFAULT_RUNTIME
-        self.store = Store(account=self.account)
+        self.store = Store(account=self.account, key=key if scope == "owner" else None)
+        self.key = scope if self.account == OWNER else f"{scope}:{self.account}"
+        if scope == "owner" and self.store.locked:  # a fixed token: never the feed built from what this person plays
+            self.key += LOCKED
         self.log = Log(store=self.store)
         self.ytm = ytm if ytm is not None else self.runtime.shared_ytm()
+
+    def _outside(self) -> outside.Sources:
+        """The other services. What is asked for someone with an encrypted history follows from it: never kept on disk."""
+        sources = self.runtime.shared_outside()
+        if not isinstance(sources, outside.Sources):
+            return sources
+        return sources.off_disk(lambda: Store(account=self.account).encrypted)
 
     def _prefetch_ids(self, video_ids) -> int:
         if self.runtime is _DEFAULT_RUNTIME:
@@ -692,9 +738,21 @@ class Deck:
         if not self.admin:
             raise PermissionError(f"{what} belong to the owner account")
 
+    def _listener_only(self, what: str) -> None:
+        """What someone listened to: theirs only, and when it is encrypted only with their key."""
+        self._owner_only(what)
+        self._opened()
+
+    def _opened(self) -> None:
+        if self.store.locked:
+            raise sealed.Locked
+
     def _allowed(self, perm: str, what: str) -> None:
-        if self.scope != "owner" and not self.perms.get(perm):
-            raise PermissionError(f"the owner has turned off agent access to {what}")
+        if self.scope != "owner":
+            if not self.perms.get(perm):
+                raise PermissionError(f"the owner has turned off agent access to {what}")
+        elif perm in MAY:
+            self.store.check_may(perm)
 
     def _catalog(self, tracks: list[Track] | list[dict]) -> list[dict]:
         items = [t.to_dict() if isinstance(t, Track) else t for t in tracks]
@@ -751,7 +809,7 @@ class Deck:
             if kind not in ("all", "songs", "albums", "artists", "playlists"):
                 raise ValueError("kind must be songs, albums, artists, playlists or all")
             try:
-                cat = self.runtime.shared_outside().search_catalog(q.strip(), limit=min(lim, 20))
+                cat = self._outside().search_catalog(q.strip(), limit=min(lim, 20))
             except (requests.RequestException, ValueError) as e:
                 logger.warning("Spotify search unavailable: %s", config.scrub_proxy_secrets(str(e)))
                 raise Unreachable(spotify.DOWN) from e
@@ -826,7 +884,7 @@ class Deck:
     def artist(self, artist_id: str) -> dict:
         m = SPOTIFY_BROWSE_ID.fullmatch(artist_id) if isinstance(artist_id, str) else None
         if m and m.group(1) == "artist":
-            out_src = self.runtime.shared_outside()
+            out_src = self._outside()
             try:
                 wanted = out_src.artist_radio_by_id(m.group(2))
             except (requests.RequestException, ValueError) as e:
@@ -885,6 +943,11 @@ class Deck:
                 "tracks": self._catalog(tracks)}
 
     def radio(self, video_id: str) -> list[dict]:
+        """Songs like this one, without the ones this person doesn't want recommended."""
+        unwanted = self._unwanted()
+        return self._catalog([t for t in self._radio(video_id) if not unwanted(t)])
+
+    def _radio(self, video_id: str) -> list[dict]:
         """Song radio: Spotify's anonymous `inspiredby-mix` first (matched to playable YTM audio),
         followed by YouTube Music's own radio, silently falling back to YTM if Spotify is unavailable."""
         video_id = check_video_id(video_id)
@@ -897,7 +960,7 @@ class Deck:
             seed = {}
         pool = self.runtime.io_pool()
         yt = pool.submit(self.ytm.radio, video_id, 50)
-        out = pool.submit(self.runtime.shared_outside().similar, seed) if seed else None
+        out = pool.submit(self._outside().similar, seed) if seed else None
         try:
             yt_tracks = [t.to_dict() for t in yt.result()]
         except Exception:
@@ -911,7 +974,7 @@ class Deck:
             votes = {}
         sp_raw = votes.get("spotify") or []
         if not sp_raw:
-            return self._catalog(yt_tracks)
+            return yt_tracks
 
         seed_key = _song_key(seed) if seed.get("title") else ""
         yt_by_key = {_song_key(t): t for t in yt_tracks if t.get("video_id")}
@@ -947,7 +1010,7 @@ class Deck:
             seen_keys.add(_song_key(hit))
             merged.append(hit)
         if not merged:
-            return self._catalog(yt_tracks)
+            return yt_tracks
         for t in yt_tracks:
             vid = t.get("video_id")
             k = _song_key(t)
@@ -957,7 +1020,7 @@ class Deck:
             if k:
                 seen_keys.add(k)
             merged.append(t)
-        return self._catalog(merged)
+        return merged
 
     def track(self, video_id: str) -> dict:
         return self._catalog([self.ytm.song(check_video_id(video_id))])[0]
@@ -968,7 +1031,7 @@ class Deck:
         ~10-15 s of paced YouTube Music calls). Only a first build, a privacy-rule change or Refresh waits."""
         self._allowed("feed", "your feed")
         refresh = refresh and self.scope == "owner"  # agents can't force expensive rebuilds
-        return self.runtime.feeds.get_feed(self, refresh=refresh, wait=_wait, make_deck=_deck_factory(self.runtime))
+        return self.runtime.feeds.get_feed(self, refresh=refresh, wait=_wait, make_deck=_deck_factory(self.runtime, self.store.key))
 
     def learn_clock(self, tz_offset_min: int) -> None:
         """The listener's minutes behind UTC, from a client. News rebuilds the feed, for its time-of-day row."""
@@ -984,7 +1047,7 @@ class Deck:
 
     def _build(self, shown: dict) -> dict:
         exclude = None if self.scope == "owner" else self.filter.hidden
-        out = self.runtime.shared_outside()
+        out = self._outside()
         use_visitor = self.admin and self.store.visitor_reporting()
         # The first feed is built for somebody looking at a skeleton; feeds.py builds the full one behind it.
         first = self.scope == "owner" and self.runtime.feeds.get(self.key) is None
@@ -999,15 +1062,15 @@ class Deck:
         return self.runtime.feeds.take_spare(self, sig)
 
     def _keep_spare_ready(self) -> None:
-        self.runtime.feeds.keep_spare_ready(self, make_deck=_deck_factory(self.runtime))
+        self.runtime.feeds.keep_spare_ready(self, make_deck=_deck_factory(self.runtime, self.store.key))
 
     def _start_spare(self, promote: bool = False, fresh: bool = False) -> None:
         self.runtime.feeds.start_spare(
-            self.scope, self.account, self.key, make_deck=_deck_factory(self.runtime), promote=promote, fresh=fresh
+            self.scope, self.account, self.key, make_deck=_deck_factory(self.runtime, self.store.key), promote=promote, fresh=fresh
         )
 
     def _spare_soon(self) -> None:
-        self.runtime.feeds.schedule_retune(self, make_deck=_deck_factory(self.runtime))
+        self.runtime.feeds.schedule_retune(self, make_deck=_deck_factory(self.runtime, self.store.key))
 
     def _build_spare(self, key: str, promote: bool = False, fresh: bool = False) -> None:
         self.runtime.feeds.build_spare(self, key, promote=promote, fresh=fresh)
@@ -1015,9 +1078,15 @@ class Deck:
     def _build_ahead(self, key: str, promote: bool, fresh: bool) -> bool:
         return self.runtime.feeds._build_ahead(self, key, promote, fresh)
 
+    def _unwanted(self):
+        """What to keep out of everything recommended (Store.unwanted). Agents are never told: a gap would tell them."""
+        return self.store.unwanted() if self.scope == "owner" else lambda t: False
+
     def _serve(self, base: dict) -> dict:
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
-        shelves = flt.feed(base["shelves"])
+        # Judged on every answer, not when the feed was built: "Don't recommend this" works on the very next one.
+        unwanted = self._unwanted()
+        shelves = flt.feed([s for s in base["shelves"] if not (_named_after_its_song(s) and unwanted(s["seed"]))])
         owned = self.log.owned()
         liked = self.store.liked()
         # A cached feed can outlive the part of the day its row was built for: "Tonight" is not served at breakfast.
@@ -1027,7 +1096,8 @@ class Deck:
             shelves = self._with_recent(shelves)
         for s in shelves:
             items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
-            s["items"] = flt.catalog(items, owned, liked)
+            s["items"] = flt.catalog([t for t in items if not unwanted(t)], owned, liked)
+        shelves = [s for s in shelves if s["items"]]
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
 
     def _with_recent(self, shelves: list[dict]) -> list[dict]:
@@ -1155,6 +1225,7 @@ class Deck:
         """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
         background. The client polls `my_playlist` until `state` is "ready"."""
         self._owner_only("playlists")
+        self.store.check_may("import")
         if not isinstance(link, str) or not link.strip():
             raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
         with _imports_lock:  # fail fast, before reading the link
@@ -1200,7 +1271,8 @@ class Deck:
     def check_import_free(self) -> None:
         """Before an upload is read: people only, one import at a time per person (a playlist link or a library),
         and room on the server."""
-        self._owner_only("library imports")
+        self._listener_only("library imports")
+        self.store.check_may("import")
         if self.store.importing():
             raise Conflict("An import is already running. Wait for it to finish, then try again.")
         with _imports_lock:
@@ -1228,7 +1300,7 @@ class Deck:
                 iid = self.store.start_import(lib.service, playlists, likes, lib.artists, lib.history)
             except ImportRunning as e:  # two uploads at once: the second one stops here
                 raise Conflict(str(e)) from e
-            t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime)
+            t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime, key=self.store.key)
             t.start()
             started = True
             with _imports_lock:
@@ -1252,15 +1324,31 @@ class Deck:
 
     def likes(self) -> list[dict]:
         self._allowed("likes", "your likes")
+        self._opened()
         liked = self.store.liked_tracks()
         if self.scope != "owner":
             liked = self.filter.tracks(liked)
         owned = self.log.owned()
         return [{**t, "owned": t["video_id"] in owned, "liked": True} for t in liked]
 
+    def dislikes(self, n: int = 200) -> list[dict]:
+        """The songs this person doesn't want recommended, the last one first: [{at, track}]."""
+        self._listener_only("your disliked songs")
+        found = self.store.disliked_tracks()[:clamp(n, 1, 1000, 200)]
+        marked = self._catalog([t for _, t in found])
+        return [{"at": at, "track": t} for (at, _), t in zip(found, marked, strict=True)]
+
+    def undislike(self, video_id: str) -> int:
+        """The song may be recommended again. It does not become liked."""
+        self._listener_only("your disliked songs")
+        if not self.store.undislike(video_id):
+            raise NotFound("That song is not on your list of songs you don't want")
+        return 1
+
     def taste(self, n: int = 10) -> list[dict]:
         """Top artists from your own listening. Agents get names only, and private songs never count."""
         self._allowed("feed", "your top artists")
+        self._opened()
         n = clamp(n, 1, 50, 10)
         exclude = None if self.scope == "owner" else self.filter.hidden
         top = self.store.top_artists(self.log.owned(), n * 2, exclude=exclude)
@@ -1271,13 +1359,13 @@ class Deck:
         return [{"name": a["name"], "artist_id": a["artist_id"]} for a in visible]
 
     def history(self, n: int = 50) -> list[dict]:
-        self._owner_only("listening history")
+        self._listener_only("listening history")
         return self.store.history(clamp(n, 1, 500, 50))
 
     def recap(self, period: str, tz_offset_min: int = 0) -> dict:
         """This account's week, month or year (see recap.py), Spotify history included. Plays are private
         listening: owner scope only. Top artists get their photos, as Profile's do."""
-        self._owner_only("your recap")
+        self._listener_only("your recap")
         from . import recap
         r = recap.build(self.store, period, clamp(tz_offset_min, -900, 900, 0))
         _fetch_portraits(self.ytm, r["top_artists"], pool=self.runtime.io_pool())
@@ -1285,12 +1373,12 @@ class Deck:
 
     def outside(self) -> dict:
         """What listening history other services' exports brought over, for the Recap page's From Spotify switch."""
-        self._owner_only("your Spotify history")
+        self._listener_only("your Spotify history")
         return {"spotify": self.store.outside_stats("spotify")}
 
     def clear_history(self, entry_id: int | None = None) -> int:
         """Delete one history entry, or all listening history (likes stay). Genius forgets those plays too."""
-        self._owner_only("listening history")
+        self._listener_only("listening history")
         removed = self.store.delete_history(entry_id)
         if entry_id is not None and not removed:
             raise NotFound("no such history entry")
@@ -1306,7 +1394,7 @@ class Deck:
     def taste_suggest(self, n: int = 12) -> dict:
         """Artists to pick from while onboarding: your own top artists, then the lead artists of YouTube Music's home
         shelves, each with the portrait from their artist page. Also the picks saved so far."""
-        self._owner_only("taste picks")
+        self._listener_only("taste picks")
         out: list[dict] = []
         seen: set[str] = set()
 
@@ -1353,7 +1441,7 @@ class Deck:
     def profile(self) -> dict:
         """Who you are and what you've played: this week's numbers, this month's top artists and songs, your playlists
         and what you played last."""
-        self._owner_only("your profile")
+        self._listener_only("your profile")
         now = time.time()
         s = self.store
         username = s.login_for(self.account)
@@ -1413,7 +1501,8 @@ class Deck:
         scores = self.store.track_scores(owned)
         if self.scope != "owner":
             scores = {v: e for v, e in scores.items() if not self.filter.hidden(e["track"])}
-        personal = self.store.recent_skips() | self.store.disliked() | self.store.recently_played(50)
+        unwanted = self._unwanted()
+        personal = self.store.recent_skips() | self.store.recently_played(50)
         if self.scope != "owner":  # a hidden song must not even leave a gap: only ban what the agent may see
             personal = {v for v in personal if v in scores}
         banned = personal | exclude | {video_id}
@@ -1422,9 +1511,8 @@ class Deck:
             for a in e["track"].get("artists") or []:
                 affinity[key(a)] = affinity.get(key(a), 0.0) + e["score"]
 
-        # The same songs as other uploads (a Spotify pick resolves to the album track, not the video you disliked).
-        # Disliked songs aren't in `scores`, so read titles from history. Agents: only songs they may see, or the
-        # presence of a ban would tell them what's in your history.
+        # The same songs as other uploads (a Spotify pick resolves to the album track, not the video you skipped).
+        # Agents: only songs they may see, or the presence of a ban would tell them what's in your history.
         recognisable = banned if self.scope == "owner" else banned & set(scores)
         banned_keys = {_song_key(t) for t in self.store.titles(recognisable)}
 
@@ -1441,7 +1529,8 @@ class Deck:
                 for pos, d in enumerate(tracks):
                     k = _song_key(d)
                     parts = k.split("|")
-                    if len(parts) < 2 or not parts[0] or not parts[1] or k in banned_keys or d.get("video_id") in banned:
+                    if len(parts) < 2 or not parts[0] or not parts[1] or k in banned_keys or d.get("video_id") in banned \
+                            or unwanted(d):
                         continue
                     c = cands.setdefault(k, {"track": None, "outside": None, "votes": {}})
                     if d.get("video_id"):
@@ -1454,7 +1543,8 @@ class Deck:
                               + boost(c["track"] or c["outside"]))
             return sorted(cands.values(), key=lambda c: -c["score"])
 
-        top = sorted((e for e in scores.values() if e["score"] > 0 and e["track"].get("video_id") not in (video_id,)),
+        top = sorted((e for e in scores.values() if e["score"] > 0 and e["track"].get("video_id") not in (video_id,)
+                      and not unwanted(e["track"])),
                      key=lambda e: -e["score"])
         try:
             seed = self.ytm.song(video_id).to_dict()
@@ -1467,7 +1557,7 @@ class Deck:
             banned_keys.add(_song_key(seed))
         pool = self.runtime.io_pool()
         yt = pool.submit(self.ytm.radio, video_id, 50)
-        out = pool.submit(self.runtime.shared_outside().similar, seed) if seed else None
+        out = pool.submit(self._outside().similar, seed) if seed else None
         fav = pool.submit(self.ytm.radio, top[0]["track"]["video_id"], 25) if top else None
         try:
             votes = {"youtube": [t.to_dict() for t in yt.result()]}
@@ -1509,7 +1599,7 @@ class Deck:
                         continue
                     resolves += 1
                     t = resolve_outside(self.ytm, self.store, c["outside"])
-                if not t or t.get("video_id") in banned or _song_key(t) in banned_keys:
+                if not t or t.get("video_id") in banned or _song_key(t) in banned_keys or unwanted(t):
                     continue
             if self.scope != "owner" and self.filter.hidden(t):
                 continue
@@ -1525,7 +1615,7 @@ class Deck:
 
     def event(self, track: dict, event: str) -> dict:
         """Record a listening event. Returns the track with what the catalog knew about it filled in."""
-        self._owner_only("recording plays")  # agents can't fake plays to steer your feed
+        self._listener_only("recording plays")  # agents can't fake plays to steer your feed
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
@@ -1599,6 +1689,13 @@ class Deck:
     def permissions(self) -> dict:
         return dict(self.perms)  # agents may read their own permissions, so they don't fail blindly
 
+    def may(self) -> dict[str, bool]:
+        """What the caller may do here, for its app to hide the rest. An agent acts for the owner, within the agent
+        permissions, and has no imports, jams or sharing."""
+        if self.scope != "owner":
+            return {**dict.fromkeys(MAY, False), "download": bool(self.perms.get("download"))}
+        return self.store.may(self.account)
+
     def set_permissions(self, changes: dict) -> dict:
         self._owner_only("agent permissions")
         if not self.admin:
@@ -1645,6 +1742,8 @@ class Deck:
     def set_visitor_reporting(self, enabled: bool) -> dict:
         self._owner_only("privacy settings")
         self._admin_only("privacy settings")
+        if enabled and self.store.encrypted:
+            raise Conflict("Your listening history is encrypted, so YouTube is not told what you play")
         self.store.set_visitor_reporting(enabled)
         if not enabled:
             self.runtime.drain_visitor_queue()
@@ -1659,11 +1758,11 @@ class Deck:
         return self.privacy_settings()
 
     def export_data(self) -> dict:
-        self._owner_only("data export")
+        self._listener_only("data export")
         return self.store.export_account(include_private_rules=self.admin)
 
     def reset_taste(self) -> dict:
-        self._owner_only("taste reset")
+        self._listener_only("taste reset")
         removed = self.store.reset_taste()
         self.store.clear_outside_cache()
         out_src = self.runtime.shared_outside()
@@ -1812,6 +1911,11 @@ class Deck:
         else:
             s["downloads"] = len(self._library_rows()) if self.perms.get("library") else None
         return s
+
+
+def _named_after_its_song(shelf: dict) -> bool:
+    """"Because you played X", "Like X, which you play around now": without X the row makes no sense."""
+    return bool(shelf.get("seed")) and (shelf["id"] == "moment" or shelf["id"].startswith("because-"))
 
 
 def _label(items: list[dict]) -> str:

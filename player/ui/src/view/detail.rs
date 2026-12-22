@@ -212,11 +212,12 @@ impl App {
         let has = !a.tracks.is_empty();
         let download = Message::Download(DownloadItem::AlbumId(a.album_id.clone()), a.title.clone());
         let get = download.clone();
+        let may = self.may().download;
         let more = move || {
-            let mut rows = vec![
-                w::menu_row(icon::SKIP_FORWARD, "Play next", th::TEXT, Message::PlayNextAll(a.tracks.clone())),
-                w::menu_row(icon::DOWNLOAD, "Download album", th::TEXT, get),
-            ];
+            let mut rows = vec![w::menu_row(icon::SKIP_FORWARD, "Play next", th::TEXT, Message::PlayNextAll(a.tracks.clone()))];
+            if may {
+                rows.push(w::menu_row(icon::DOWNLOAD, "Download album", th::TEXT, get));
+            }
             if let Some(id) = artist {
                 rows.push(w::menu_row(icon::USER, "Go to artist", th::TEXT, Message::Go(Route::Artist(id))));
             }
@@ -229,7 +230,7 @@ impl App {
             field: None,
             meta: meta.into(),
             hue: self.hue(a.cover.as_ref()),
-            controls: vec![control(icon::DOWNLOAD, Some(download)), self.page_menu(more)],
+            controls: may.then(|| control(icon::DOWNLOAD, Some(download))).into_iter().chain([self.page_menu(more)]).collect(),
             notes: Vec::new(),
             notes_h: 0.0,
             can_play: has,
@@ -245,11 +246,13 @@ impl App {
         let Some(p) = self.playlist.ready() else { return Space::new().into() };
         let download = Message::Download(DownloadItem::PlaylistId(p.playlist_id.clone()), p.title.clone());
         let get = download.clone();
+        let may = self.may().download;
         let more = move || {
-            vec![
-                w::menu_row(icon::SKIP_FORWARD, "Play next", th::TEXT, Message::PlayNextAll(p.tracks.clone())),
-                w::menu_row(icon::DOWNLOAD, "Download playlist", th::TEXT, get),
-            ]
+            let mut rows = vec![w::menu_row(icon::SKIP_FORWARD, "Play next", th::TEXT, Message::PlayNextAll(p.tracks.clone()))];
+            if may {
+                rows.push(w::menu_row(icon::DOWNLOAD, "Download playlist", th::TEXT, get));
+            }
+            rows
         };
         let band = Band {
             art: self.hero_art(p.cover.as_ref(), th::BAND_COVER, th::R_SHELF_COVER),
@@ -258,7 +261,7 @@ impl App {
             field: None,
             meta: w::t(songs_and_time(&p.tracks), th::BODY, th::TEXT_2).into(),
             hue: self.hue(p.cover.as_ref()),
-            controls: vec![control(icon::DOWNLOAD, Some(download)), self.page_menu(more)],
+            controls: may.then(|| control(icon::DOWNLOAD, Some(download))).into_iter().chain([self.page_menu(more)]).collect(),
             notes: Vec::new(),
             notes_h: 0.0,
             can_play: !p.tracks.is_empty(),
@@ -311,7 +314,7 @@ impl App {
             field: None,
             meta: w::t(songs_and_time(rows), th::BODY, th::TEXT_2).into(),
             hue: th::LIKED_HUE,
-            controls: vec![control(icon::DOWNLOAD, (!ids.is_empty()).then(|| Message::DownloadMany(ids, "your likes".to_owned())))],
+            controls: if self.may().download { vec![control(icon::DOWNLOAD, (!ids.is_empty()).then(|| Message::DownloadMany(ids, "your likes".to_owned())))] } else { Vec::new() },
             notes: Vec::new(),
             notes_h: 0.0,
             can_play: true,

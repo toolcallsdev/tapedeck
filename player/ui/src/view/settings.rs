@@ -67,7 +67,245 @@ pub(crate) fn two_columns<'a>(left: Vec<El<'a>>, right: Vec<El<'a>>) -> El<'a> {
         .into()
 }
 
+/// Settings' heading and its rows, with air under them.
+pub(crate) fn group<'a>(title: &'a str, rows: Vec<El<'a>>) -> El<'a> {
+    let mut c = column![w::t(title, th::SECTION, th::TEXT), Space::new().height(th::S8)];
+    for r in rows {
+        c = c.push(r);
+    }
+    c.push(Space::new().height(th::SECTION_GAP)).width(Length::Fill).into()
+}
+
+/// One setting: what it is, a quiet line when that is not enough, and its control on the right.
+pub(crate) fn opt<'a>(title: impl iced::widget::text::IntoFragment<'a>, line: Option<String>, right: El<'a>) -> El<'a> {
+    let mut text = column![w::t(title, th::BODY, th::TEXT)].spacing(th::S2);
+    if let Some(l) = line {
+        text = text.push(w::t(l, th::SECONDARY, th::TEXT_2));
+    }
+    container(row![text.width(Length::Fill), right].spacing(th::S24).align_y(iced::Center)).padding([th::S8, 0.0]).into()
+}
+
+pub(crate) fn act<'a>(label: &'a str, on: Option<Message>) -> El<'a> {
+    w::pill(None, label, &[], Pill::Secondary, true, on)
+}
+
+/// The password question under the encryption switch, with what follows from a yes.
+fn lock_form(l: &crate::app::LockForm) -> El<'_> {
+    let says: &[&str] = if l.on {
+        &[
+            "Your other devices are signed out.",
+            "If you forget your password, your history is gone. Nobody can bring it back.",
+            "Older backups of the server stay as they are.",
+        ]
+    } else {
+        &["Your history can be read by whoever runs this server again."]
+    };
+    let mut c = column(says.iter().map(|s| row![w::ico(icon::WARNING, th::ICON_SM, th::WARN), w::t(*s, th::SECONDARY, th::TEXT_2)].spacing(th::S8).align_y(iced::Center).into())).spacing(th::S6);
+    let field = iced::widget::text_input("Your password", &l.password)
+        .on_input(|v| Message::LockTyped(crate::admin::Secret(v)))
+        .on_submit(Message::LockGo)
+        .secure(true)
+        .size(th::BODY.size)
+        .font(th::SANS)
+        .padding([th::S8, th::S12])
+        .style(super::field_style)
+        .width(Length::Fill);
+    let go = w::pill(None, if l.busy { "Working\u{2026}" } else if l.on { "Encrypt" } else { "Stop encrypting" }, &[], Pill::Primary, false, (!l.busy && !l.password.is_empty()).then_some(Message::LockGo));
+    c = c.push(Space::new().height(th::S4)).push(row![field, w::pill(None, "Cancel", &[], Pill::Ghost, false, Some(Message::LockAsk(None))), go].spacing(th::S8).align_y(iced::Center));
+    if let Some(e) = &l.error {
+        c = c.push(w::t(e.as_str(), th::SECONDARY, th::DANGER));
+    }
+    let card = container(c).padding(th::S16).width(Length::Fill).style(w::surface(th::FILL_1, None, th::R_CARD));
+    container(card).padding(Padding { top: th::S4, bottom: th::S12, ..Padding::ZERO }).into()
+}
+
 impl App {
+    /// The songs turned down, each with a way back.
+    pub(crate) fn turned_down_view(&self) -> El<'_> {
+        let head = column![w::t("Songs you don't want recommended", th::PAGE_TITLE, th::TEXT), Space::new().height(th::S20)];
+        let body: El<'_> = match &self.turned_down {
+            Load::Ready(l) if l.is_empty() => w::t("There are none. Right-click a song to turn it down.", th::BODY, th::TEXT_2).into(),
+            Load::Ready(l) => column(l.iter().map(|d| {
+                let t = &d.track;
+                container(
+                    row![
+                        self.cover_of(t, crate::covers::PX_SMALL, th::COVER_ROW, th::R_COVER_SM),
+                        column![w::one(&t.title, th::TITLE, th::TEXT), w::one(t.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::Fill),
+                        act("Recommend again", Some(Message::TakeBack(Box::new(t.clone())))),
+                    ]
+                    .spacing(th::S14)
+                    .align_y(iced::Center),
+                )
+                .padding([th::S6, 0.0])
+                .into()
+            }))
+            .into(),
+            Load::Failed(e) => self.failure(e, Message::Go(Route::TurnedDown)),
+            _ => self.skeleton_rows(th::SKEL_ROWS),
+        };
+        let c = container(column![head, body, Space::new().height(self.list_bottom())]).max_width(th::SETTINGS_W);
+        super::detail::plain_scroll(container(c).center_x(Length::Fill).padding(Padding { top: th::S24, right: th::PANEL_INSET_R, bottom: 0.0, left: th::PANEL_INSET_L }))
+    }
+
+    /// Where "Manage server" goes: the admin pages, or the server's own page on one that has none yet (its owner only).
+    pub(crate) fn manage_route(&self) -> Option<Route> {
+        if self.is_admin() {
+            return Some(Route::Admin);
+        }
+        let w = self.whoami.as_ref()?;
+        (w.role.is_none() && w.account == "owner" && self.is_owner()).then_some(Route::System)
+    }
+
+    pub(crate) fn settings_view(&self) -> El<'_> {
+        let owner = self.is_owner();
+        let mut c = column![w::t("Settings", th::PAGE_TITLE, th::TEXT), Space::new().height(th::S28)];
+
+        let who = self.whoami.as_ref();
+        let name = who.and_then(|w| w.display_name.clone()).or_else(|| who.and_then(|w| w.username.clone())).unwrap_or_else(|| "You".to_owned());
+        c = c.push(group("Account", vec![
+            opt(name, who.and_then(|w| w.username.as_ref()).map(|u| format!("Signed in as {u}")), act("Edit profile", Some(Message::Go(Route::Profile)))),
+            opt(who.and_then(|w| w.server_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Server".to_owned()), Some(self.login.0.clone()), act("Sign out", Some(Message::SignOut))),
+        ]));
+
+        let mut playback = vec![
+            opt("Autoplay", Some("When your music ends, play songs like it".to_owned()), w::toggle(self.queue.autoplay(), Some(Message::Autoplay(!self.queue.autoplay())))),
+        ];
+        if self.speaker_picker {
+            let on = self.audio.output_device().unwrap_or_else(|| "Follows this computer".to_owned());
+            playback.push(opt("Speaker", Some(on), act("Change", Some(Message::SpeakerMenu(true)))));
+        }
+        playback.push(opt(
+            "Show videos in search",
+            Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),
+            w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
+        ));
+        c = c.push(group("Playback", playback));
+
+        let mut taste = Vec::new();
+        if let Load::Ready(l) = &self.turned_down {
+            let n = match l.len() {
+                0 => "None so far. Right-click a song to turn it down".to_owned(),
+                1 => "1 song".to_owned(),
+                n => format!("{n} songs"),
+            };
+            taste.push(opt("Songs you don't want recommended", Some(n), act("Open", (!l.is_empty()).then_some(Message::Go(Route::TurnedDown)))));
+        }
+        if let Load::Ready(p) = &self.privacy_settings {
+            taste.push(opt(
+                "Suggestions from YouTube Music",
+                Some("Reports what you play to one anonymous visitor, never to a Google account".to_owned()),
+                w::toggle(p.visitor_reporting, owner.then_some(Message::SetVisitorReporting(!p.visitor_reporting))),
+            ));
+            if p.has_visitor_id {
+                taste.push(opt("Forget the anonymous visitor", Some("YouTube Music starts from nothing again".to_owned()), act("Forget", owner.then_some(Message::ResetVisitorId))));
+            }
+        }
+        taste.push(opt(
+            "Start over",
+            Some("Clears your plays, the songs you turned down and the artists you picked. Your library and playlists stay".to_owned()),
+            w::pill(None, if self.reset_taste_confirm { "Click again to clear" } else { "Clear my taste" }, &[], Pill::GhostDanger, true, owner.then_some(Message::ResetTaste)),
+        ));
+        c = c.push(group("Recommendations", taste));
+
+        let mut friends = Vec::new();
+        if let Some(f) = self.social.friends.ready() {
+            friends.push(opt(
+                "Share what I play",
+                Some("People on this server see it. Songs you hide never show".to_owned()),
+                w::toggle(f.sharing.server, Some(Message::Social(Box::new(crate::social::Msg::ShareListening(!f.sharing.server))))),
+            ));
+        }
+        if let Some(s) = &self.backrooms {
+            friends.push(self.backrooms_row(s));
+        }
+        if !friends.is_empty() {
+            c = c.push(group("Friends", friends));
+        }
+
+        let hidden = self.rules.ready().map(|r| match r.len() {
+            0 => "Nothing is hidden".to_owned(),
+            1 => "1 thing is hidden".to_owned(),
+            n => format!("{n} things are hidden"),
+        });
+        let mut privacy = Vec::new();
+        if let Some(on) = who.and_then(|w| w.history_encrypted) {
+            privacy.push(opt(
+                "Encrypt my listening history",
+                Some("Only your password opens it. Not this server's owner, not an AI agent".to_owned()),
+                w::toggle(on, Some(Message::LockAsk(if self.lock.is_some() { None } else { Some(!on) }))),
+            ));
+            if let Some(l) = &self.lock {
+                privacy.push(lock_form(l));
+            }
+        }
+        // These are the server owner's alone; "owner" above means a person, not an agent.
+        if owner && who.and_then(|w| w.role.as_deref()).is_none_or(|r| r == "owner") {
+            privacy.push(opt("Hidden songs, and what AI agents may do", hidden, act("Open", Some(Message::Go(Route::Privacy)))));
+        }
+        privacy.push(opt("Listening history", Some("See it, or take single songs out".to_owned()), act("Open", Some(Message::Go(Route::History)))));
+        privacy.push(opt(
+            "Clear listening history",
+            Some("Your downloads, likes and playlists stay".to_owned()),
+            w::pill(None, if self.history_confirm { "Click again to clear" } else { "Clear" }, &[], Pill::GhostDanger, true, owner.then_some(Message::HistoryClear)),
+        ));
+        privacy.push(opt(
+            "Download my data",
+            Some("Your history, likes, playlists and rules, as one file".to_owned()),
+            act(if self.exporting_data { "Saving\u{2026}" } else { "Download" }, (owner && !self.exporting_data).then_some(Message::ExportData)),
+        ));
+        c = c.push(group("Privacy", privacy));
+
+        let pair = if self.pairing_busy { "Making a code\u{2026}" } else if self.pairing.is_some() { "New code" } else { "Show a code" };
+        let mut here = Vec::new();
+        if let Some(on) = self.keep_on {
+            here.push(opt("Keep my music on", Some("This computer stays awake while it is plugged in, so your phone can always play".to_owned()), w::toggle(on, Some(Message::SetKeepOn(!on)))));
+        }
+        here.push(opt("Add your phone", Some("Scan a code with the phone app to sign in".to_owned()), act(pair, (!self.pairing_busy).then_some(Message::PairPhone))));
+        if let Some(p) = &self.pairing {
+            here.push(super::system::pairing_card(p));
+        }
+        if self.may().import {
+            here.push(opt("Bring your library", Some("From Spotify, Apple Music or YouTube Music".to_owned()), act("Open", Some(Message::Go(Route::Import)))));
+        }
+        c = c.push(group("Your devices and library", here));
+
+        let server = self.status.ready().map(|s| format!("Server {}", s.version));
+        c = c.push(group("About", vec![
+            opt(format!("Tapedeck {}", env!("CARGO_PKG_VERSION")), server, act("Check for updates", Some(Message::DesktopAction(crate::app::DesktopAction::CheckUpdates)))),
+        ]));
+
+        let c = container(c.push(Space::new().height(self.list_bottom()))).max_width(th::SETTINGS_W);
+        super::detail::plain_scroll(container(c).center_x(Length::Fill).padding(Padding { top: th::S24, right: th::PANEL_INSET_R, bottom: 0.0, left: th::PANEL_INSET_L }))
+    }
+
+    /// The Backrooms link: connect with a code, pause, disconnect, or answer whether this server may keep it.
+    fn backrooms_row<'a>(&'a self, s: &'a crate::app::BackroomsProfile) -> El<'a> {
+        let (line, controls) = if let (Some(_), Some(question)) = (&s.username, &s.asking) {
+            // Mouse only, and the safe choice first: Enter or Space can't hand the token over.
+            (question.clone(), row![
+                w::pill(None, "Don't share", &[], Pill::Primary, true, Some(Message::ShareWithServer(false))),
+                w::pill(None, "Share", &[], Pill::Ghost, true, Some(Message::ShareWithServer(true))),
+            ])
+        } else if let Some(name) = &s.username {
+            let (label, more) = if s.paused { ("Resume sharing", ". Sharing is paused") } else { ("Pause sharing", "") };
+            (format!("Connected as @{name}{more}"), row![
+                act(label, Some(Message::PauseSharing)),
+                w::pill(None, "Disconnect", &[], Pill::GhostDanger, true, Some(Message::DisconnectBackrooms)),
+            ])
+        } else {
+            let code = iced::widget::text_input("Pairing code", &s.code)
+                .width(th::PAIR_CODE_W)
+                .size(th::BODY.size)
+                .padding([th::S6, th::S8])
+                .style(super::field_style)
+                .on_input(|v| Message::PairInput(crate::app::PairCode(v)))
+                .on_submit(Message::ConnectBackrooms);
+            let go = w::pill(None, if s.pairing { "Connecting\u{2026}" } else { "Connect" }, &[], Pill::Primary, true, (!s.pairing).then_some(Message::ConnectBackrooms));
+            ("Get a code there: Settings, Privacy, Connected Apps".to_owned(), row![code, go])
+        };
+        opt("Backrooms", Some(line), controls.spacing(th::S8).align_y(iced::Center).into())
+    }
+
     pub(crate) fn privacy_view(&self) -> El<'_> {
         let owner = self.is_owner();
         let sub = if owner {
@@ -155,7 +393,7 @@ impl App {
                 icon::WIFI,
                 "Outbound proxy",
                 Some(line),
-                w::pill(None, "Configure", &[], Pill::Secondary, true, Some(Message::Go(Route::System))),
+                w::pill(None, "Configure", &[], Pill::Secondary, true, self.manage_route().map(Message::Go)),
             );
             left.push(sect("Network & proxy", None, boxed(vec![net_row])));
         }

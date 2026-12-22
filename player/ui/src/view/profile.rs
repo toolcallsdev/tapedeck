@@ -74,39 +74,6 @@ impl App {
         if !p.recent.is_empty() {
             body = body.push(inset(section("Recently played", ""))).push(container(self.played_rows(&p.recent)).padding([0.0, th::S16])).push(Space::new().height(th::SECTION_GAP));
         }
-        // Backrooms is a setting, not a stat: it sits at the bottom, under what you listened to.
-        if let Some(status) = &self.backrooms {
-            let (caption, controls) = if let (Some(_), Some(question)) = (&status.username, &status.asking) {
-                // Mouse only, and the safe choice first: Enter or Space can't hand the token over.
-                (question.clone(), row![
-                    w::pill(None, "Don't share", &[], Pill::Primary, true, Some(Message::ShareWithServer(false))),
-                    w::pill(None, "Share", &[], Pill::Ghost, true, Some(Message::ShareWithServer(true)))
-                ])
-            } else if let Some(name) = &status.username {
-                let (label, suffix) = if status.paused { ("Resume sharing", " · Sharing paused") } else { ("Pause sharing", "") };
-                (format!("Connected as @{name}{suffix}"), row![
-                    w::pill(None, label, &[], Pill::Ghost, true, Some(Message::PauseSharing)),
-                    w::pill(None, "Disconnect", &[], Pill::GhostDanger, true, Some(Message::DisconnectBackrooms))
-                ])
-            } else {
-                let code = text_input("Pairing code", &status.code)
-                    .width(th::PAIR_CODE_W).size(th::BODY.size).padding([th::S6, th::S8]).style(ob::field_style)
-                    .on_input(|s| Message::PairInput(crate::app::PairCode(s)))
-                    .on_submit(Message::ConnectBackrooms);
-                let caption = "Get a code in Backrooms → Settings → Privacy → Connected Apps.";
-                (caption.to_owned(), row![code, w::pill(None, if status.pairing { "Connecting…" } else { "Connect" },
-                    &[], Pill::Primary, true, (!status.pairing).then_some(Message::ConnectBackrooms))])
-            };
-            let label = column![w::t("Backrooms", th::TITLE, th::TEXT), w::t(caption, th::SECONDARY, th::TEXT_2)]
-                .width(Length::Fill).spacing(th::S4);
-            let controls = controls.align_y(iced::Center).spacing(th::S8);
-            let content: El<'_> = if self.panel_width() < th::NARROW_BELOW {
-                column![label, controls].spacing(th::S8).into()
-            } else {
-                row![label, controls].align_y(iced::Center).spacing(th::S12).into()
-            };
-            body = body.push(inset(content)).push(Space::new().height(th::SECTION_GAP));
-        }
         super::detail::plain_scroll(body.push(Space::new().height(self.list_bottom())))
     }
 

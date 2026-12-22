@@ -228,7 +228,8 @@ function withPictures(r) {
   return out;
 }
 
-// The story over the whole window: the card, the bars that say how far along it is, arrows, and Save. Pressing the left third
+// The story over the whole window: the card, the bars that say how far along it is, arrows, Save picture and, when this
+// account is connected to the Backrooms, Add to Backrooms story. Pressing the left third
 // goes back, the rest goes on; holding it stops the clock; arrow keys and Escape work too.
 let story = null;
 function openStory(recap, i = 0) {
@@ -237,11 +238,12 @@ function openStory(recap, i = 0) {
   const strips = list.map(() => h("i"));
   const step = (d) => { const to = st.i + d; if (to < 0) return show(0); if (to >= list.length) return closeStory(); show(to); };
   const go = (dir, name, words) => h("button", { type: "button", class: `ico filled story-go ${dir < 0 ? "l" : "r"}`, "aria-label": words, onclick: () => step(dir) }, icon(name));
-  const save = h("button", { type: "button", class: "story-save", onclick: () => saveStory(r, list[st.i], save) }, "Save this story");
+  const save = h("button", { type: "button", class: "story-save", onclick: () => saveStory(r, list[st.i], save) }, SAVE);
+  const send = SOCIAL.link && SOCIAL.link.connected ? h("button", { type: "button", class: "story-save", onclick: () => sendStory(r, list[st.i], send) }, "Add to Backrooms story") : null;
   const [prev, next] = [go(-1, "caret-left", "Previous card"), go(1, "caret-right", "Next card")];
   const card = h("div", { class: "story", onpointerdown: (e) => { if (!e.target.closest("button")) { st.held = true; st.downAt = performance.now(); } },
     onpointerup: (e) => { const quick = performance.now() - st.downAt < 350; if (!st.held) return; st.held = false; if (quick) step(e.clientX - card.getBoundingClientRect().left < card.offsetWidth / 3 ? -1 : 1); }, onpointercancel: () => { st.held = false; } },
-  canvas, h("div", { class: "story-bars", "aria-hidden": "true" }, strips.map((s) => h("span", {}, s))), save);
+  canvas, h("div", { class: "story-bars", "aria-hidden": "true" }, strips.map((s) => h("span", {}, s))), h("div", { class: "story-acts" }, save, send));
   const el = h("div", { id: "story", class: "story-over", role: "dialog", "aria-modal": "true", "aria-label": "Your Wrapped", onclick: (e) => { if (e.target === el || e.target === body) closeStory(); } });
   const close = h("button", { type: "button", class: "ico filled story-x", "aria-label": "Close", onclick: () => closeStory() }, icon("x"));
   const body = h("div", { class: "story-row" }, prev, card, next);
@@ -250,6 +252,7 @@ function openStory(recap, i = 0) {
   const size = () => { const dpr = Math.min(2, devicePixelRatio || 1), w = card.clientWidth; canvas.width = Math.round(w * dpr); canvas.height = Math.round((w * dpr * WRAP.H) / WRAP.W); drawStory(canvas, list[st.i], r, calm.matches ? 60 : st.t); };
   function show(k) {
     st.i = k; st.t = 0;
+    save.textContent = SAVE;
     card.dataset.card = list[k];
     card.classList.toggle("dark", STORY[list[k]].dark);
     canvas.setAttribute("aria-label", storyWords(r, list[k]));
@@ -301,24 +304,51 @@ function storyWords(r, card) {
   return { minutes: `${r.label}. You listened for ${r.minutes.toLocaleString("en-US")} minutes. ${thatIs(r.minutes)}`, artist: r.top_artists[0] ? `Your top artist: ${r.top_artists[0].name}, ${r.top_artists[0].plays} songs played` : "", artists: `Your top artists: ${names(r.top_artists)}`, songs: `Your top songs: ${names(r.top_songs)}`,
     summary: `${r.label}. Top artists: ${names(r.top_artists)}. Top songs: ${names(r.top_songs)}. ${r.minutes.toLocaleString("en-US")} minutes listened.` }[card];
 }
-// The card as a picture, 1080 wide. Covers come through /api/cover, same origin, so the canvas can be saved. A phone offers
-// its share sheet; elsewhere the file is downloaded.
+// The card as a picture, 1080 wide. Covers come through /api/cover, same origin, so the canvas can be saved.
+const SAVE = "Save picture";
+async function storyPicture(r, card) {
+  await Promise.all([r.ready, document.fonts.load(`900 40px ${WIDE}`, "0")]);
+  const canvas = h("canvas", { width: 1080, height: Math.round((1080 * WRAP.H) / WRAP.W) });
+  drawStory(canvas, card, r, 60);
+  const blob = await new Promise((ok) => canvas.toBlob(ok, "image/png"));
+  if (!blob) throw new Error("Couldn't make the picture");
+  return blob;
+}
+const storyFile = (r, card) => `tapedeck-wrapped-${r.period}-${card}.png`;
+function intoDownloads(blob, name) {
+  const a = h("a", { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+// A phone offers its share sheet (that is where its photos are); elsewhere the file is downloaded.
 async function saveStory(r, card, button) {
   button.disabled = true;
   try {
-    await Promise.all([r.ready, document.fonts.load(`900 40px ${WIDE}`, "0")]);
-    const canvas = h("canvas", { width: 1080, height: Math.round((1080 * WRAP.H) / WRAP.W) });
-    drawStory(canvas, card, r, 60);
-    const blob = await new Promise((ok) => canvas.toBlob(ok, "image/png"));
-    if (!blob) return toast("Couldn't make the picture", true);
-    const name = `tapedeck-wrapped-${r.period}-${card}.png`, file = new File([blob], name, { type: "image/png" });
+    const blob = await storyPicture(r, card), name = storyFile(r, card), file = new File([blob], name, { type: "image/png" });
     if (PHONE() && navigator.canShare && navigator.canShare({ files: [file] })) {
       try { await navigator.share({ files: [file], title: `My ${r.label} in Tapedeck` }); return; } catch (err) { if (err.name === "AbortError") return; }
     }
-    const a = h("a", { href: URL.createObjectURL(blob), download: name });
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    button.textContent = "Saved";
-    setTimeout(() => { button.textContent = "Save this story"; }, 2000);
-  } finally { button.disabled = false; }
+    intoDownloads(blob, name);
+    button.textContent = "Saved to your downloads";
+  } catch (err) { toast(plainError(err), true); } finally { button.disabled = false; }
+}
+// Copies the card and opens the Backrooms' story page, where it is pasted. The picture is handed over as a promise: Safari
+// takes a clipboard write only inside the press itself. The new tab opens after the copy, because a page that has lost
+// focus may not write to the clipboard.
+const STORY_PAGE = `${BACKROOMS}/?story=card`;
+async function sendStory(r, card, button) {
+  button.disabled = true;
+  const blob = storyPicture(r, card), open = () => { const w = window.open(STORY_PAGE, "_blank"); if (w) w.opener = null; return !!w; };
+  try {
+    let words = "Copied. Press Paste in the Backrooms.";
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) throw new Error("no clipboard");  // plain http, or an old browser
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    } catch {
+      intoDownloads(await blob, storyFile(r, card));
+      words = "This browser can't copy pictures here, so it is in your downloads. Add it in the Backrooms.";
+    }
+    const opened = open();
+    toast(words, false, opened ? null : { label: "Open the Backrooms", fn: open }, 12000);
+  } catch (err) { toast(plainError(err), true); } finally { button.disabled = false; }
 }

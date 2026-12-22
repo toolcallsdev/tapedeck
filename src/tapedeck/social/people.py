@@ -27,12 +27,28 @@ def abroad(username: str) -> dict:
     return {"name": username, "username": username, "avatar": None}
 
 
+def check(account: str) -> None:
+    """Refuse an account the owner keeps from jams and sharing. Everything in this package that acts for someone starts
+    here, so no route has to know."""
+    Store(account=account).check_may("social")
+
+
+def takes_part(account: str) -> bool:
+    """Turned on, and allowed to use jams and sharing."""
+    store = Store(account=account)
+    return not store.is_off(account) and store.may(account)["social"]
+
+
+def everyone() -> list[str]:
+    return [OWNER, *(row["name"] for row in open_store(OWNER).accounts())]
+
+
 def others(account: str) -> list[str]:
-    """The other accounts here that are turned on."""
-    store = open_store(OWNER)
-    return [a for a in [OWNER, *(row["name"] for row in store.accounts())] if a != account and not store.is_off(a)]
+    """The other accounts here that are turned on and may use jams and sharing."""
+    return [a for a in everyone() if a != account and takes_part(a)]
 
 
 def directory(account: str) -> list[dict]:
     """Everyone else here, to share with or invite."""
+    check(account)
     return [{"id": a, **person(a)} for a in others(account)]

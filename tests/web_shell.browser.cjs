@@ -251,12 +251,12 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await page.locator("#fs").waitFor({ state: "hidden" });
 
     // Switches (animate-ui's): 32 by 20 with a 16 px knob that stays inside its track, wider while held.
-    await page.evaluate(() => { location.hash = "#/system"; });
-    const sw = page.getByRole("switch", { name: "Include video songs" });
+    await page.evaluate(() => { location.hash = "#/settings"; });
+    const sw = page.getByRole("switch", { name: "Show video songs in search" });
     await sw.waitFor();
     const knob = () => sw.evaluate((b) => { const t = b.getBoundingClientRect(), k = b.firstElementChild.getBoundingClientRect(), f = (n) => Math.round(n * 10) / 10; return [t.width, t.height, f(k.left - t.left), f(t.right - k.right), f(k.width), f(k.top - t.top)]; });
     same(await knob(), [32, 20, 2, 14, 16, 2], "off, the knob rests 2 px inside the left end");
-    const swing = film(page, "() => { const b = document.querySelector('.sw[aria-label=\"Include video songs\"]'), t = b.getBoundingClientRect(), k = b.firstElementChild.getBoundingClientRect(); return [k.left - t.left, t.right - k.right, k.width]; }", 1100);
+    const swing = film(page, "() => { const b = document.querySelector('.sw[aria-label=\"Show video songs in search\"]'), t = b.getBoundingClientRect(), k = b.firstElementChild.getBoundingClientRect(); return [k.left - t.left, t.right - k.right, k.width]; }", 1100);
     await sw.hover();
     await page.mouse.down();
     await page.waitForTimeout(350);
@@ -275,7 +275,7 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     // Menus by keyboard: arrows move, Escape closes and gives focus back.
     await page.focus("#me");
     await page.keyboard.press("Enter");
-    same(await page.locator("#menu button").allTextContents(), ["Profile", "Listening history", "Activity", "Privacy", "Server", "Admin", "Sign out"], "the account menu");
+    same(await page.locator("#menu button").allTextContents(), ["Profile", "Listening history", "Activity", "Settings", "Manage server", "Sign out"], "the account menu");
     await page.keyboard.press("ArrowDown");
     ok(await page.evaluate(() => document.activeElement.textContent) === "Listening history", "opened by keyboard, the arrows move through it");
     await page.keyboard.press("Escape");
@@ -349,21 +349,25 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     same(await late.evaluate(async () => {
       const real = api, waiting = {};
       const jamState = { id: "jam-1", rev: 1, state: "live", name: "Sara's Jam", me: "p2", role: "guest", people: [], queue: [], index: -1, paused: true, position_ms: 0, server_now_ms: Date.now() };
-      api = (url, opts) => (/^\/api\/(jams|my\/playlists)\/|people$|\/share$/.test(url) ? new Promise((done) => { waiting[url.split("?")[0]] = done; }) : real(url, opts));
+      api = (url, opts) => (/^\/api\/(jams|my\/playlists)\/|pair$|people$|\/share$/.test(url) ? new Promise((done) => { waiting[url.split("?")[0]] = done; }) : real(url, opts));
       enterJam(jamState);
       const empty = [!!current(), !!audio.getAttribute("src"), $("#mini-title").textContent.includes("Song 0")];
       jam.stop();
       location.hash = "#/my/td-1";
       while (!waiting["/api/my/playlists/td-1"]) await new Promise((r) => setTimeout(r, 10));
       openShare("td-1", "Road trip");
+      const [row, code] = pairRows();
+      view.append(row, code);
+      row.querySelector("button").click();
       signOut();
       TOKEN = "the next person";
       waiting["/api/my/playlists/td-1"]({ name: "Road trip", items: [] });
       waiting["/api/social/playlists/td-1/share"]({ people: [], backrooms: {} });
       waiting["/api/social/people"]([]);
-      await new Promise((r) => setTimeout(r, 50));
-      return [...empty, SWR.has("my:td-1"), !!($("#sheet") && !$("#sheet").hidden), S.q];
-    }), [false, false, false, false, false, ""], "an empty jam shows no song, and late answers reach nobody else");
+      waiting["/api/pair"]({ code: "ABCDEFGH", expires_in: 300 });
+      await new Promise((r) => setTimeout(r, 300));
+      return [...empty, SWR.has("my:td-1"), !!($("#sheet") && !$("#sheet").hidden), S.q, code.childElementCount];
+    }), [false, false, false, false, false, "", 0], "an empty jam shows no song, and late answers reach nobody else");
     await late.context().close();
 
     // Less motion asked for: everything lands at once.

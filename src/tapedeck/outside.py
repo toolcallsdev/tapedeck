@@ -13,10 +13,12 @@ cookies, nothing about you is sent: only the seed song's title and artist, the s
 Every failure is logged and returns [], so autoplay and the feed carry on with YouTube Music alone.
 Audio never comes from here: each song is matched to its YouTube Music audio track before it can play.
 """
+import copy
 import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -428,6 +430,14 @@ class Sources:
         self.health = SourceHealth()
         self._cache = TTLCache(max_size=CACHE_MAX, clock=lambda: time.monotonic())
         self._lock = self._cache._lock
+
+    def off_disk(self, when: Callable[[], bool]) -> "Sources":
+        """The same services, pools and answers in memory, but what is asked here is not written to the disk cache when
+        `when()`, asked at that moment."""
+        twin, write = copy.copy(self), self._db_set
+        if write is not None:
+            twin._db_set = lambda key, answer: None if when() else write(key, answer)
+        return twin
 
     def close(self) -> None:
         """Shut down per-provider thread pools when replacing or closing this Sources instance."""

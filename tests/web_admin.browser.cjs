@@ -24,9 +24,9 @@ const errors = [];
   const main = admin.locator("#view");
 
   await admin.click("#me");
-  await admin.getByRole("menuitem", { name: "Admin" }).click();
+  await admin.getByRole("menuitem", { name: "Manage server" }).click();
   await main.getByText("Music folder", { exact: false }).first().waitFor();
-  ok(await admin.locator("#view .adm-tabs a").count() === 4, "Admin has four pages");
+  ok(await admin.locator("#view .adm-tabs a").count() === 5, "Manage server has five pages");
 
   // Users: add, open, change, turn off and on, delete
   await main.getByRole("link", { name: "Users" }).click();
@@ -41,7 +41,7 @@ const errors = [];
   const sara = await signIn("sara", { width: 390, height: 844 });
   await sara.click("#view .me");
   await sara.getByRole("menuitem", { name: "Sign out" }).waitFor();
-  ok(await sara.getByRole("menuitem", { name: "Admin" }).count() === 0, "someone who is not an admin sees no Admin entry");
+  ok(await sara.getByRole("menuitem", { name: "Manage server" }).count() === 0, "someone who is not an admin sees no Manage server");
   await sara.goto(`${BASE}/#/admin`);
   await sara.locator("#view").getByText("Only an admin of this server can do that").waitFor();
   ok(await sara.locator(".adm-tabs").count() === 0, "opening the page by its address only says why not");

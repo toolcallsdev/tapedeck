@@ -170,6 +170,14 @@ def _forget_feeds():
 
 
 @pytest.fixture(autouse=True)
+def _ordinary_log():
+    """Whether log lines name songs is one switch for the whole process."""
+    from tapedeck import discreet
+    yield
+    discreet._on = False
+
+
+@pytest.fixture(autouse=True)
 def _fresh_login_limits():
     """The sign-in limits live in module-level tables; a test's wrong passwords must not carry into the next."""
     from tapedeck import server

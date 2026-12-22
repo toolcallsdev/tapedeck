@@ -66,7 +66,7 @@ impl App {
                 };
                 let mut c = column![w::t(title, th::TILE, th::TEXT), w::t(line, th::SECONDARY, th::TEXT_2)].spacing(th::S4);
                 if nobody && self.is_owner() {
-                    c = c.push(Space::new().height(th::S8)).push(w::pill(None, "Connect the Backrooms", &[], Pill::Secondary, true, Some(Message::Go(Route::Profile))));
+                    c = c.push(Space::new().height(th::S8)).push(w::pill(None, "Connect the Backrooms", &[], Pill::Secondary, true, Some(Message::Go(Route::Settings))));
                 }
                 container(c).padding([th::S8, th::S8]).into()
             } else {
@@ -74,7 +74,7 @@ impl App {
             };
             col = col.push(list);
             let sharing = row![
-                column![w::t("Share what I play", th::TILE, th::TEXT), w::t("People on this server see it. Private songs never show.", th::SECONDARY_SM, th::TEXT_2)].width(Length::Fill),
+                column![w::t("Share what I play", th::TILE, th::TEXT), w::t("People on this server see it. Songs you hide never show.", th::SECONDARY_SM, th::TEXT_2)].width(Length::Fill),
                 w::toggle(f.sharing.server, Some(go(Msg::ShareListening(!f.sharing.server)))),
             ]
             .spacing(th::S12)

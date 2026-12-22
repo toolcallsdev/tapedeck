@@ -6,7 +6,7 @@ import re
 import threading
 import time
 
-from . import config
+from . import config, discreet
 
 logger = logging.getLogger("tapedeck")
 
@@ -22,7 +22,7 @@ FAIL_RUN = 2
 
 def _reason(e: BaseException | str) -> str:
     """One short line with no query strings: those carry client ids and tokens."""
-    text = str(e) if isinstance(e, str) else f"{type(e).__name__}: {e}"
+    text = str(e) if isinstance(e, str) else type(e).__name__ if discreet.on() else f"{type(e).__name__}: {e}"
     return re.sub(r"\?\S+", "?…", config.scrub_proxy_secrets(" ".join(text.split())))[:200]
 
 

@@ -3,7 +3,7 @@
 "use strict";
 
 let ME = null;  // GET /api/whoami for this session: role, display_name, avatar
-const isAdmin = () => !!ME && (ME.role === "owner" || ME.role === "admin");
+const isAdmin = () => !!ME && (!ME.role || ME.role === "owner" || ME.role === "admin");  // no role: a server from before the admin pages, where only its owner signs in here
 
 async function loadMe() {
   const asked = TOKEN;
@@ -14,6 +14,7 @@ async function loadMe() {
     if (me.scope !== "owner") return signOut();  // an agent token has no place in the web app
     ME = me;
     drawMe();
+    if (me.may && Object.values(me.may).includes(false)) route();  // drawn before it was known what they may do
   } catch { /* the server is away: the next start asks again */ }
 }
 // The account button, in the top bar and at the head of the phone's pages.
@@ -105,10 +106,10 @@ function drawProfile(p) {
   });
   const s = p.stats, facts = [plural(p.playlists.length, "playlist"), s.downloads ? `${plural(s.downloads, "song")} downloaded` : null, s.streak_days > 1 ? `${s.streak_days} days in a row` : null];
   const items = () => [["camera", p.avatar ? "Change photo" : "Add photo", () => file.click()], ["pencil-simple", "Edit name", () => editTitle(view.querySelector(".band h1"), p.display_name, "Display name", async (v) => { await api("/api/profile", { method: "PUT", body: { display_name: v } }); toast("Name saved"); await again(); })],
-    ...(p.avatar ? [["trash", "Remove photo", async () => { try { await api("/api/profile/avatar", { method: "DELETE" }); await again(); } catch (err) { toast(plainError(err), true); } }]] : []), "hr", ["shield-check", "Privacy", () => { location.hash = "#/privacy"; }], ["clock-counter-clockwise", "Listening history", () => { location.hash = "#/library/history"; }]];
+    ...(p.avatar ? [["trash", "Remove photo", async () => { try { await api("/api/profile/avatar", { method: "DELETE" }); await again(); } catch (err) { toast(plainError(err), true); } }]] : []), "hr", ["gear", "Settings", () => { location.hash = "#/settings"; }], ["clock-counter-clockwise", "Listening history", () => { location.hash = "#/library/history"; }]];
   const wrapped = h("section", { id: "wrapped", class: "wrapped" }), tops = h("div", {});
-  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: facts.filter(Boolean).join(" · "), controls: [moreButton(p.display_name, items)] }), file, wrapped, tops,
-    ...(p.playlists.length ? [h("section", { class: "shelf" }, sectionHead("Your playlists"), carousel(p.playlists.map((l) => card({ title: l.name }, [], l.name, { picture: mosaic(l.covers, 320), sub: plural(l.count, "song"), go: `#/my/${l.id}`, play: () => playUrl(`/api/my/playlists/${encodeURIComponent(l.id)}`, l.name), plays: () => !!current() && P.from === l.name }))))] : []),
+  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: facts.filter(Boolean).join(" · "), controls: [moreButton(p.display_name, (a) => showMenu(a, items()))] }), file, wrapped, tops,
+    ...(p.playlists.length ? [h("section", { class: "shelf" }, sectionHead("Your playlists"), carousel(p.playlists.map((l) => card({ title: l.name }, [], l.name, { picture: mosaic(l.covers, 320), sub: plural(l.count, "song"), go: `#/my/${l.id}`, play: () => playUrl(`/api/my/playlists/${encodeURIComponent(l.id)}`, l.name), plays: () => !!current() && P.from === l.name, menu: (a) => openListMenu(a, l.id) }))))] : []),
     ...(p.recent && p.recent.length ? [h("section", { class: "listed" }, sectionHead("Recently played", "", h("a", { class: "more-link", href: "#/library/history" }, "Show all")), songs(p.recent.map((x) => x.track || x), { alone: true, from: "Recently played", head: false, end: (t, i) => h("span", { class: "time", text: ago(p.recent[i].ts) }) }))] : []));
   drawWrapped(wrapped, tops, PROFILE.period || recapMonths()[0][1]);
   const img = pick.querySelector("img");
@@ -149,21 +150,22 @@ async function sendAvatar(file) {
 
 // ---------- admin ----------
 // Laid out like the Mac app's: how the server is doing and who is listening, then users, activity and downloads.
-const ADMIN_PAGES = [["", "Dashboard"], ["users", "Users"], ["activity", "Activity"], ["downloads", "Downloads"]];
+const ADMIN_PAGES = [["", "Dashboard"], ["users", "Users"], ["activity", "Activity"], ["downloads", "Downloads"], ["settings", "Settings"]];
 let adminTimer = null;
 
 function vAdmin(tab = "", sub = "") {
   if (tab === "users" && sub) return vAdminUser(sub);
-  ({ users: vAdminUsers, activity: vAdminActivity, downloads: vAdminDownloads, library: vAdminDownloads }[tab] || vAdminHome)();
+  ({ users: vAdminUsers, activity: vAdminActivity, downloads: vAdminDownloads, library: vAdminDownloads, settings: vAdminSettings }[tab] || vAdminHome)();
 }
 // One admin page: the tabs, then whatever `draw` makes of what `load` gets, again every `every` ms while it shows.
-function adminPage(on, load, draw, { every = 0, hold = () => false } = {}) {
+// `old`: what a server too old for this page is told to do; it then shows what every version has.
+function adminPage(on, load, draw, { every = 0, hold = () => false, old = "Update it to see and manage people." } = {}) {
   clearTimeout(adminTimer);
   const live = fresh();
   const body = h("div", { class: "adm" }, boneRows(6));
   const nav = tabs(ADMIN_PAGES.map(([id, label]) => [id, label, `#/admin${id ? `/${id}` : ""}`]), on, null, { key: "admin", label: "Admin pages" });
   nav.classList.add("adm-tabs");
-  view.replaceChildren(pageHead("Admin"), nav, body);
+  view.replaceChildren(pageHead((ME && ME.server_name) || "Manage server"), nav, body);
   let drawn = false;
   // A redraw on the clock waits while someone is on a control by keyboard or halfway through a two-click delete.
   // `hold`: the page itself says when it must not be redrawn any more.
@@ -178,6 +180,13 @@ function adminPage(on, load, draw, { every = 0, hold = () => false } = {}) {
         drawn = true;
       } catch (err) {
         if (!live()) return;
+        if (err.status === 404 && old && isAdmin()) {
+          const rows = await oldServer(old);
+          if (!live()) return;
+          if (on !== "settings") nav.remove();
+          body.replaceChildren(rows);
+          return;
+        }
         if (!isAdmin()) nav.remove();  // not an admin, or not any more: only the reason stays
         if (!drawn) { body.replaceChildren(failed(err, refresh)); return; }
       }
@@ -234,7 +243,7 @@ const scanButton = (refresh, busy) => { const b = act("", busy ? "Scanning…" :
 function listeningNow(list) {
   if (!list.length) return h("p", { class: "muted", text: "Songs show here while someone plays them." });
   return box(...list.map((n) => h("div", { class: "set hearing" }, face(n.user, "mid", ""), h("div", { class: "set-t" }, h("b", { text: n.user.display_name }), h("span", { text: n.device })), n.track ? art(n.track, 80) : h("span", { class: "art blank" }, icon("lock-key")),
-    h("div", { class: "set-t" }, h("b", { text: n.track ? n.track.title || "A song" : "Private" }), h("span", { text: n.track ? artistsOf(n.track) : "The owner keeps this song private" })), bars())));
+    h("div", { class: "set-t" }, h("b", { text: n.track ? n.track.title || "A song" : n.user.history_encrypted ? "Listening privately" : "Private" }), h("span", { text: n.track ? artistsOf(n.track) : n.user.history_encrypted ? "Their history is encrypted" : "The owner keeps this song private" })), bars())));
 }
 
 const WHAT = {
@@ -272,7 +281,7 @@ function vAdminUsers() {
     return [form || h("div", { class: "adm-add" }, h("span", { class: "muted", text: `${plural(users.length, "person", "people")} on this server` }), h("button", { type: "button", class: "pill primary", onclick: () => { addingUser = true; vAdminUsers(); } }, icon("plus"), "Add a person")),
       h("div", { class: "users" }, h("div", { class: "u-h", "aria-hidden": "true" }, cell("Name"), cell("Role"), cell("Last seen"), cell("This week", "wide"), cell("Devices", "wide")),
         users.map((u) => h("a", { class: `u-row${u.disabled ? " off" : ""}`, href: userLink(u) }, h("span", { class: "u-who" }, face(u, "mid", ""), h("span", { class: "two" }, h("b", { text: u.display_name + (u.you ? " (you)" : "") }), h("span", { text: u.username ? `@${u.username}` : "No sign-in yet" }))),
-          h("span", { class: "u-c" }, u.disabled ? chip("Turned off", "warn") : chip(ROLE[u.role], u.role === "person" ? "" : "ok")), cell(u.last_seen ? ago(u.last_seen) : "Not yet"), cell(plural(u.plays_week ?? u.plays, "play"), "wide"), cell(count(u.sessions), "wide"))))];
+          h("span", { class: "u-c" }, u.disabled ? chip("Turned off", "warn") : chip(ROLE[u.role], u.role === "person" ? "" : "ok")), cell(u.last_seen ? ago(u.last_seen) : "Not yet"), cell(u.history_encrypted ? "Private" : plural(u.plays_week ?? u.plays, "play"), "wide"), cell(count(u.sessions), "wide"))))];
   });
 }
 const userLink = (u) => `#/admin/users/${encodeURIComponent(u.account)}`;
@@ -302,7 +311,7 @@ function vAdminUser(account) {
       const body = { ...(u.username && user.value !== u.username ? { username: user.value } : {}), ...(name.value !== u.display_name ? { display_name: name.value } : {}) };
       return Object.keys(body).length ? change(body, "Saved") : toast("Nothing to save");
     };
-    const facts = [u.username ? `@${u.username}` : "No sign-in yet", u.created ? `joined ${dayName(u.created)}` : null, u.last_seen ? `seen ${ago(u.last_seen)}` : "not seen yet", plural(u.plays, "play"), plural(u.minutes, "minute"), plural(u.playlists, "playlist"), plural(u.downloads, "download")];
+    const facts = [u.username ? `@${u.username}` : "No sign-in yet", u.created ? `joined ${dayName(u.created)}` : null, u.last_seen ? `seen ${ago(u.last_seen)}` : "not seen yet", ...(u.history_encrypted ? ["listens privately"] : [plural(u.plays, "play"), plural(u.minutes, "minute")]), plural(u.playlists, "playlist"), plural(u.downloads, "download")];
     const access = [
       can.role ? setRow("gauge", "Can manage this server", "An admin sees these pages and manages people, but not you or other admins", toggle(u.role === "admin", "Can manage this server", (on) => change({ role: on ? "admin" : "person" }, "Saved").catch((err) => { toast(plainError(err), true); return false; }))) : null,
       can.disable ? setRow("prohibit", u.disabled ? "This account is turned off" : "Access", u.disabled ? "They can't sign in. Everything they have is still here" : "Turning it off signs them out everywhere. Nothing is deleted",
@@ -316,15 +325,29 @@ function vAdminUser(account) {
       h("div", { class: "adm-hero" }, face(u, "big", ""), h("div", {}, h("h2", {}, u.display_name, " ", u.disabled ? chip("Turned off", "warn") : chip(ROLE[u.role], u.role === "person" ? "" : "ok")), h("p", { class: "muted", text: facts.filter(Boolean).join(" · ") }))),
       columns([
         can.edit ? sect("Account", "", h("form", { class: "box pad", onsubmit: sending(save) }, h("div", { class: "form-2" }, u.username ? labelled("Username", user) : null, labelled("Display name", name)), h("div", { class: "form-end" }, h("span", { class: "gap" }), h("button", { type: "submit", class: "pill primary" }, "Save")))) : sect("Account", "", h("p", { class: "muted", text: "Only the owner can change this account." })),
-        can.password ? sect("New password", "Signs them out on every device. Tell them the new password yourself.", h("form", { class: "box pad", onsubmit: sending(async () => {
-          const r = await api(`${path}/password`, { method: "POST", body: { password: pw.value } });
+        can.password ? sect("New password", u.history_encrypted ? "Signs them out on every device. Their encrypted listening history, likes and turned-down songs are lost: only their old password opens them." : "Signs them out on every device. Tell them the new password yourself.", h("form", { class: "box pad", onsubmit: sending(async () => {
+          const set = (more = {}) => api(`${path}/password`, { method: "POST", body: { password: pw.value, ...more } });
+          const r = await set().catch(async (err) => {
+            if (err.needs !== "forget_history") throw err;
+            return await ask(`Lose ${u.display_name}'s listening history and likes?`, "Their history is encrypted, and only their old password opens it. With a new password their listening history, their likes and the songs they turned down are lost for good. Playlists and downloads stay.", "Set password and lose it") ? set({ forget_history: true }) : null;
+          });
+          if (!r) return;
           toast(r.signed_out ? `Password changed. ${plural(r.signed_out, "device")} signed out.` : "Password changed");
           await refresh();
         }) }, h("div", { class: "form-2" }, labelled("Password", pw), h("button", { type: "submit", class: "pill" }, "Set password"))))
           : u.you ? sect("Password", "", h("p", { class: "muted" }, "To change your own password, run this on the server: ", h("code", { text: `tapedeck account password ${u.account}` }))) : null,
-      ], [access.length ? sect("Access", "", box(...access)) : null, sessions ? devicesBox(u, sessions, path, refresh) : null]),
+      ], [mayBox(u, path, refresh), access.length ? sect("Access", "", box(...access)) : null, sessions ? devicesBox(u, sessions, path, refresh) : null]),
     ];
-  });
+  }, { old: "" });
+}
+// What a person may do here: the server's own setting for everyone, or an exception for this one.
+function mayBox(u, path, refresh) {
+  if (!u.may || u.role !== "person" || !u.can.edit) return null;
+  const set = async (k, v) => { try { await api(path, { method: "PATCH", body: { may: { [k]: v } } }); toast("Saved"); await refresh(); } catch (err) { toast(plainError(err), true); return false; } };
+  return sect("What they may do", "", box(...[["download", "download-simple", "Download music"], ["import", "playlist", "Import playlists"], ["social", "users-three", "Use jams and sharing"]].map(([k, ic, title]) => {
+    const own = u.may_set && u.may_set[k] != null;
+    return setRow(ic, title, own ? `Only for ${u.display_name}` : "Like everyone on this server", own ? pillButton("Like everyone", () => set(k, null), "ghost") : null, toggle(u.may[k], title, (on) => set(k, on)));
+  })));
 }
 function devicesBox(u, sessions, path, refresh) {
   const others = sessions.filter((s) => !s.current);

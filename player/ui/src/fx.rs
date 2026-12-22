@@ -388,7 +388,7 @@ pub struct Card<'a> {
     caption: El<'a>,
     play: Option<Message>,
     open: Option<Message>,
-    on_right: Option<Message>,
+    on_right: Option<Box<dyn Fn(Point) -> Message + 'a>>,
     width: f32,
     pad: f32,
     /// The song (or list) of this card plays now: its button stays and shows Pause.
@@ -401,9 +401,10 @@ pub fn card<'a>(art: El<'a>, caption: El<'a>, width: f32, open: Option<Message>,
     Card { art, caption, play, open, on_right: None, width, pad: th::CARD_PAD, playing, focused }
 }
 
-impl Card<'_> {
-    pub fn on_right(mut self, m: Option<Message>) -> Self {
-        self.on_right = m;
+impl<'a> Card<'a> {
+    /// A right press, and where in the window it was: its menu opens there.
+    pub fn on_right(mut self, f: impl Fn(Point) -> Message + 'a) -> Self {
+        self.on_right = Some(Box::new(f));
         self
     }
     fn button_at(&self, art: Rectangle, rise: f32) -> Rectangle {
@@ -479,8 +480,8 @@ impl Widget<Message, Theme, Renderer> for Card<'_> {
                     shell.capture_event();
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if over => {
-                    if let Some(m) = &self.on_right {
-                        shell.publish(m.clone());
+                    if let (Some(f), Some(at)) = (&self.on_right, cursor.position()) {
+                        shell.publish(f(at));
                         shell.capture_event();
                     }
                 }
@@ -1062,6 +1063,9 @@ impl Widget<Message, Theme, Renderer> for Switch {
     }
     fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
         layout::Node::new(Size::new(th::TOGGLE_W, th::TOGGLE_H))
+    }
+    fn operate(&mut self, _: &mut Tree, layout: Layout<'_>, _: &Renderer, op: &mut dyn widget::Operation) {
+        op.custom(None, layout.bounds(), &mut "switch");
     }
     fn update(
         &mut self,

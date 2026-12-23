@@ -308,18 +308,16 @@ impl App {
     pub(crate) fn jam_takes(&mut self, m: &Message) -> Option<Task<Message>> {
         if matches!(m, Message::TogglePlay) && self.social.jam.as_ref().is_some_and(|j| j.held) {
             // Back from the sleep timer.
-            if self.audio_failed() {
-                return Some(self.update(Message::RetryPlay));
-            }
             self.jam_join();
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
         if matches!(m, Message::TogglePlay) && !jam.state.paused {
             // It stops on this device at once. A guest who may not pause it for everyone leaves it at that.
-            let asks = jam.state.can_control;
-            let here = self.update(Message::Pause);
-            return Some(if asks { self.jam_ask(json!({ "type": "pause" }), Msg::Paused) } else { here });
+            if jam.state.can_control {
+                return Some(self.jam_ask(json!({ "type": "pause" }), Msg::Acted));
+            }
+            return Some(self.update(Message::Pause));
         }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
@@ -476,7 +474,6 @@ impl App {
         let tracks: Vec<Track> = jam.state.queue.iter().map(|q| q.track.clone()).collect();
         let (paused, target) = (jam.state.paused || jam.held, jam.target(now_ms()) + if jam.state.paused { 0.0 } else { jam.lag });
         // Someone pressed Play after a pause: one that broke off here is loaded again.
-        let same = same && (paused || self.audio_playing() || !self.audio_failed());
         let name = jam.state.name.clone();
         if let Some(j) = &mut self.social.jam {
             j.turn = item;
@@ -772,9 +769,7 @@ impl App {
             Msg::Acted(Ok(s)) => self.jam_follow(s, false),
             // Paused for everyone, not only here: whoever presses Play starts it here too.
             Msg::Paused(Ok(s)) => {
-                let follow = self.jam_follow(s, false);
-                self.jam_join();
-                follow
+                self.jam_follow(s, false)
             }
             Msg::Acted(Err(e)) | Msg::Paused(Err(e)) => self.toast(e),
             Msg::GuestControl(on) => self.jam_act(json!({ "type": "guest_control", "on": on })),

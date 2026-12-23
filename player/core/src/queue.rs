@@ -235,7 +235,6 @@ impl Queue {
         if let Some(t) = self.current().cloned()
             && self.sent_play
             && !self.sent_finish
-            && !self.heard
             && position < SKIP_BEFORE_SECS
         {
             out.push(Effect::Report(t, Event::Skip));

@@ -152,7 +152,7 @@ public struct Queue: Sendable {
 
     /// Leaving the current song early (before 30 s, before it finished) reports a skip.
     private func leaveCurrent(_ position: Double, _ out: inout [QueueEffect]) {
-        if let t = current, sentPlay, !sentFinish, !heard, position < skipBeforeSecs {
+        if let t = current, sentPlay, !sentFinish, position < skipBeforeSecs {
             out.append(.report(t, .skip))
         }
     }

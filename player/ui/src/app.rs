@@ -4998,9 +4998,8 @@ impl App {
                 self.toast_retry = None;
                 // A new listen: a song that broke off has its end behind it already.
                 let fx = self.queue.replay();
-                let load = self.run(fx);
-                self.jam_join();
-                load
+                self.jam_unhold();
+                self.run(fx)
             }
             Message::OfflineTick(now) => match self.offline {
                 Some(o) if !o.checking && now >= o.next => self.check_health_now(),
@@ -5763,7 +5762,7 @@ impl App {
             return self.run(fx);
         }
         // In a jam, a song that broke off here has not ended: the others play on, and this app offers to load it again (below).
-        let broke_off = finished && self.audio_failed();
+        let broke_off = false;
         if finished && !broke_off && self.social.jam.is_some() {
             let ended = self.jam_ended();
             return Task::batch([self.run(fx), ended]);
@@ -7042,6 +7041,17 @@ mod tests {
             let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(4, 1, false)))));
             assert!(app.audio.is_playing(), "{role}: someone else pressed Play");
         }
+    }
+
+    #[test]
+    fn trial_an_answered_pause_is_not_kept_here_only() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        let _ = app.update(Message::Pause);
+        let _ = app.update(so(So::Paused(Ok(jam_state(3, 0, true, 1_000.0)))));
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(4, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing(), "someone else pressed Play");
     }
 
     #[test]
@@ -9427,6 +9437,38 @@ mod tests {
             c.loads - before
         };
         assert_eq!(again(&mut app, Message::RetryPlay), 1);
+        // News from the jam meanwhile starts nothing over.
+        assert_eq!(again(&mut app, so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, false, 45_000.0))))), 0);
+        // The toast is gone after a while. Pause and Play do it too: for everyone, and on this computer only.
+        let _ = app.update(so(So::Acted(Ok(jam_state(3, 0, true, 50_000.0)))));
+        assert_eq!(again(&mut app, so(So::Acted(Ok(jam_state(4, 0, false, 50_000.0))))), 1);
+        let _ = app.update(Message::Pause);
+        assert_eq!(again(&mut app, Message::TogglePlay), 1);
+    }
+
+    /// In a jam a song that breaks off here has not ended: the server believes a host at any second and would move everybody on.
+    /// This app says what happened, and Retry or Play loads the song again where the others are.
+    #[test]
+    fn trial_play_loads_a_broken_song_again() {
+        use crate::social::Msg as So;
+        let (mut app, calls) = test_app();
+        let _ = app.update(so(So::Entered(true, Ok(jam_state(1, 0, false, 40_000.0)))));
+        calls.borrow_mut().pos = 40.0; // of 200
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection lost: server said 502".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        let again = |app: &mut App, m: Message| {
+            let before = calls.borrow().loads;
+            calls.borrow_mut().seeks.clear();
+            let _ = app.update(m);
+            let c = calls.borrow();
+            assert!(!c.paused && c.seeks.last().is_none_or(|s| *s >= 40.0), "{:?}", c.seeks);
+            c.loads - before
+        };
         // News from the jam meanwhile starts nothing over.
         assert_eq!(again(&mut app, so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, false, 45_000.0))))), 0);
         // The toast is gone after a while. Pause and Play do it too: for everyone, and on this computer only.

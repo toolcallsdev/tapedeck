@@ -290,6 +290,7 @@ mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+mod parting;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
 mod session;
@@ -719,6 +720,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     if ui_only {
         return t;
     }
+    parting::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
@@ -1329,7 +1331,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ended = a.run();
+    parting::send();
+    ended
 }
 
 #[cfg(test)]

@@ -1789,6 +1789,11 @@ impl App {
         self.client.token().is_some() && self.offline.is_none() && self.onboarding.is_none()
     }
 
+    /// The deleted playlist whose Undo still shows: the server hasn't been asked yet.
+    pub fn waiting_delete(&self) -> Option<&str> {
+        self.pl_undo.as_ref().map(|(row, _)| row.id.as_str())
+    }
+
     /// Host commands use the normal queue and audio backend without being mistaken for manual input.
     pub fn handoff(&mut self, track: Option<Track>, seconds: Option<f64>, paused: bool) -> Task<Message> {
         let load = if let Some(track) = track {

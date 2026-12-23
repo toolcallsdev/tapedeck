@@ -993,6 +993,8 @@ pub struct App {
     /// Monotonic feed request counter and the sequence of the active manual refresh.
     feed_seq: u64,
     feed_refresh_seq: u64,
+    /// The first feed request that knows of the last change to the listening history: older answers still hold what was removed.
+    feed_from: u64,
     /// Bumped on sign-out and sign-in so late feed/page/cover responses from a previous account are dropped.
     session_gen: u64,
     /// Top y of each Discover shelf in the scrolled list, and the list's total height.
@@ -1413,6 +1415,7 @@ impl App {
             feed_refreshing: false,
             feed_seq: 0,
             feed_refresh_seq: 0,
+            feed_from: 0,
             session_gen: 0,
             shelf_y: (Vec::new(), 0.0),
             home_rows: Vec::new(),
@@ -2607,7 +2610,7 @@ impl App {
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
-            Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            Route::Discover | Route::Shelf(_) if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
                 let session = self.session_gen;
                 let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
@@ -3207,16 +3210,19 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::FeedLoaded(session, seq, _) if session != self.session_gen || seq < self.feed_from => Task::none(),
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
                 save_cached_feed(&self.login.0, &f);
+                let waited = !matches!(self.feed, Load::Ready(_));
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
-                Task::batch([self.want_discover_covers(), self.onboarding_feed_landed()])
+                // A mix that was opened without a feed asks for its covers now.
+                let mix = if waited && matches!(self.route, Route::Shelf(_)) { self.enter(self.route.clone()) } else { Task::none() };
+                Task::batch([mix, self.want_discover_covers(), self.onboarding_feed_landed()])
             }
             Message::FeedLoaded(_, seq, Err(e)) => {
                 if seq >= self.feed_refresh_seq {
@@ -4451,7 +4457,17 @@ impl App {
                 Task::perform(async move { c.remove_history(None).await.map(|_| ()).map_err(err) }, Message::HistoryChanged)
             }
             Message::HistoryChanged(r) => match r {
-                Ok(()) => Task::none(),
+                // Home is made from the history. What was removed leaves it too, on this computer's disk and in what Undo keeps.
+                Ok(()) => {
+                    self.feed = Load::Idle;
+                    self.feed_refreshing = false;
+                    self.feed_from = self.feed_seq + 1;
+                    clear_cached_feed(&self.login.0);
+                    if let Some(n) = &mut self.not_for_me {
+                        n.feed = None;
+                    }
+                    if matches!(self.route, Route::Discover | Route::Shelf(_)) { self.load_feed(false) } else { Task::none() }
+                }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
             },
@@ -7902,6 +7918,56 @@ mod tests {
         let _ = app.update(Message::HistoryClear);
         assert!(app.history_list.ready().is_some_and(|l| l.is_empty()) && app.history_rows.is_empty());
         let _ = app.view();
+    }
+
+    /// Songs taken out of the listening history leave Home and the pages opened from it as well.
+    #[test]
+    fn songs_taken_out_of_the_history_leave_home() {
+        let played = |cover: &str| Feed {
+            generated: 0.0,
+            cold_start: false,
+            shelves: vec![tapedeck_core::Shelf {
+                id: "recently-played".into(),
+                title: "Recently played".into(),
+                subtitle: None,
+                items: vec![song("h1", cover), song("h2", cover)],
+            }],
+        };
+        for (change, page) in [
+            (vec![Message::HistoryRemove(1)], Route::Discover),
+            (vec![Message::HistoryClear, Message::HistoryClear], Route::Shelf("recently-played".into())),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
+            let _ = app.update(Message::NotForMe(Box::new(song("h2", "old"))));
+            let _ = app.update(Message::Go(page.clone()));
+            let _ = app.update(Message::Go(Route::History));
+            let now = crate::when::now_secs();
+            let _ = app.update(Message::HistoryLoaded(0, Ok(vec![entry(2, now), entry(1, now - 1.0)])));
+            for m in change {
+                let _ = app.update(m);
+            }
+            let _ = app.update(Message::HistoryChanged(Ok(())));
+            assert!(app.feed.ready().is_none(), "{page:?}: Home still holds them");
+            // Neither the answer to an older request brings them back, nor Undo of "Don't recommend this".
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(played("old"))));
+            let _ = app.update(Message::NotForMeUndo);
+            assert!(app.feed.ready().is_none(), "{page:?}: they came back");
+            let _ = app.update(Message::Back);
+            assert_eq!(app.route, page);
+            assert!(matches!(app.feed, Load::Loading), "{page:?}: the server is asked again");
+            let _ = app.view();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(played("new"))));
+            assert!(app.feed.ready().is_some());
+            if page != Route::Discover {
+                assert!(app.covers.is_wanted(&("new".into(), PX_SMALL)), "the page's covers");
+            }
+        }
+        // Back on Home before the server has answered.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
+        let _ = app.update(Message::HistoryChanged(Ok(())));
+        assert!(matches!(app.feed, Load::Loading));
     }
 
     fn jobs() -> Vec<Job> {

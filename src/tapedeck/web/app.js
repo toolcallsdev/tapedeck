@@ -1502,7 +1502,7 @@ function openMenu(anchor, t, extra = [], tracks = null) {
     line();
     items.push(["radio", "Start radio", () => startRadio(t)], ["minus-circle", "Don't recommend this", () => dontRecommend(t)]);
     line();
-  } else if (t.kind !== "artist" || t.artist_id) {
+  } else if (list || tracks || t.kind === "artist" && t.artist_id) {  // not a song without an id: nothing to play
     items.push(["play", "Play", tracks ? () => playAll(tracks, t.title) : () => playThing(t)]);
     if (list) items.push(["queue", "Add all to the queue", all(enqueueAll)]);
   }
@@ -1524,7 +1524,7 @@ function openMenu(anchor, t, extra = [], tracks = null) {
   if (t.album_id && !song) hides.push(["eye-slash", "Hide album from agents", () => hide({ kind: "album", key: t.album_id, ref: t.title, label: t.title })]);
   if (artist && !song) hides.push(["eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })]);
   if (hides.length && !(ME && ME.role && ME.role !== "owner")) { line(); items.push(...hides); }
-  showMenu(anchor, items, { t });
+  if (items.length) showMenu(anchor, items, { t });
 }
 // The songs of an album or a playlist: the page's own, else asked for.
 async function withSongs(t, tracks, fn) {
@@ -2001,7 +2001,8 @@ function songs(tracks, { from = "", covers = true, album = true, artists = true,
     h("div", { class: "acts" }, who ? face(who, "small", `Added by ${who.name}`) : null,
       playable && !t.owned && allowed("download") ? h("button", { type: "button", class: "ico small dl", title: "Download", "aria-label": `Download ${t.title}`, onclick: () => download([songItem(t)]) }, icon("download-simple")) : null,
       playable ? addButton(t) : null, playable ? heart(t) : null, playable && picks ? noButton(t) : null,
-      h("button", { type: "button", class: "ico small", title: "More", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, more); } }, icon("dots-three"))),
+      !playable && !more.length && !t.artist_id && !isOwner() ? null  // its menu would be empty
+        : h("button", { type: "button", class: "ico small", title: "More", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, more); } }, icon("dots-three"))),
     end ? end(t, i) : time ? h("span", { class: "time", text: fmt(t.duration) }) : null);
     el.track = t;
     return el;

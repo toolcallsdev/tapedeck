@@ -184,6 +184,7 @@ const backButton = el, failed = (err) => h("div", { class: "err", text: err.mess
 """
 PEOPLE = (APP.parent / "people.js").read_text()
 ACT = re.search(r"^function act\(.*?^}$", PEOPLE, re.MULTILINE | re.DOTALL)[0]
+SETTINGS_OWNER = re.search(r"^const isOwner = .*$", (APP.parent / "settings.js").read_text(), re.MULTILINE)[0]
 IMPORT_PAGE = [IMPORTING, *map(const, ("openPlaylistId", "RENAME", "plural", "pillButton")), ACT, *map(fn, ("listItems", "vMyPlaylist", "renameHere", "editTitle", "askDelete"))]
 
 
@@ -313,6 +314,30 @@ def test_the_way_to_listen_away_from_home_fits_the_server(server, address, says,
 def test_an_address_is_called_home_only_when_it_is(address, says):  # "nas" may be its Tailscale name
     text = away_from_home(address, "")
     assert (says in text) if says else "This address" not in text
+
+
+# Rows of songs with their real menu. menu(k): what the menu of row k offers, from the right button and from its three dots.
+ROWS = """
+const MINE = { off: false }, location = { hash: "#/search" }, current = () => null, allowed = () => true, only = (what, ...items) => items;
+const [art, bars, playGlyph, heart, addButton] = Array(5).fill(el), [artistLink, albumLink, fmt] = Array(3).fill(nothing);
+let shown = null;
+const showMenu = (anchor, items) => { shown = items.filter((x) => x !== "hr").map((x) => x[1]); };
+const open = (b, how) => { shown = null; b.fire(how); return shown; };
+const menu = (k) => { const row = view.querySelectorAll(".song")[k], dots = row.querySelector('[data-menu=""]'); return [open(row, "contextmenu"), dots ? open(dots, "click") || "opens nothing" : null]; };
+"""
+
+
+@pytest.mark.parametrize(("role", "left"), [("owner", ["Hide Juno Vale from agents"]), ("person", None)])
+def test_a_song_that_cant_be_played_has_no_play_in_its_menu(role, left):
+    parts = [ROWS, *map(const, ("artistsOf", "at", "onRight", "isLiked")), *map(fn, ("openMenu", "songs")), SETTINGS_OWNER]
+    got = page(parts, f"""
+    globalThis.ME = {{ role: "{role}" }};
+    globalThis.PRESSED = new Map(); globalThis.LIKED = new Set();
+    const song = (title, video_id) => ({{ kind: "song", title, artists: ["Juno Vale"], video_id }});
+    view.append(songs([song("Lantern", null), song("Harbour", "harbour0000")]));  // Lantern: of a Spotify playlist, not looked up yet
+    console.log(JSON.stringify([menu(0), menu(1).map((items) => items[2])]));
+    """)
+    assert got == [[left, left], ["Play next", "Play next"]]
 
 
 # Profile over a server with two playlists, and `more` that it only counts. later(): the 5 seconds of Undo are over, and the server is asked to delete.

@@ -298,7 +298,7 @@ class Auth:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
-            is_mcp = path == "/mcp" or path.startswith("/mcp/")
+            is_mcp = path.startswith("/mcp")
             if (path.startswith("/api/") and path not in OPEN_PATHS) or is_mcp:
                 given = _extract_token(Headers(scope=scope), QueryParams(scope.get("query_string", b"")))
                 if not given:
@@ -349,9 +349,17 @@ def deck(request: Request) -> Deck:
     return Deck(request.state.scope, account=request.state.account, runtime=_rt(request), key=request.state.key)
 
 
+BODY_MAX, OPEN_BODY_MAX = 4 * 1024 ** 2, 64 * 1024  # bytes of JSON; without a token it is a name, a password or a code
+
+
 async def body(request: Request) -> dict:
+    raw, most = bytearray(), OPEN_BODY_MAX if request.scope["path"] in OPEN_PATHS else BODY_MAX
+    async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
+        raw += chunk
+        if len(raw) > most:
+            raise ValueError("That request is too large")
     try:
-        data = await request.json()
+        data = json.loads(raw)
     except json.JSONDecodeError as e:
         raise ValueError("body must be JSON") from e
     if isinstance(data, dict):
@@ -463,7 +471,7 @@ async def r_my_playlists(request):
 
 async def r_my_playlist(request):
     pid = request.path_params["pid"]
-    if request.method == "GET":
+    if request.method in ("GET", "HEAD"):  # the router lets HEAD in with GET, and the last branch here deletes
         return ok(await _thread(lambda: deck(request).my_playlist(pid)))
     if request.method == "PUT":
         data = await body(request)
@@ -1959,6 +1967,7 @@ def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # SIGTERM (systemd, launchd) waits at most this long for open streams; without it a playing song kept the
     # server up until the service manager killed it. Keep-alive outlasts a paused song so the next request reuses
-    # the connection.
-    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning",
+    # the connection. No proxy_headers: uvicorn would put X-Forwarded-For in place of the caller's address, and
+    # client_ip and _note_remote have to see who really connected before they trust that header.
+    uvicorn.run(create_app(), host=host, port=port, access_log=False, log_level="warning", proxy_headers=False,
                 timeout_keep_alive=65, timeout_graceful_shutdown=5)

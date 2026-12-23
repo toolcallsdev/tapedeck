@@ -54,6 +54,23 @@ def test_pool_never_reuses_stale_fd_after_unlink_and_recreate(tmp_path):
     assert s2.accounts() == [], "recreated DB must not read stale unlinked FD"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="on Windows the profile folder keeps other accounts out")
+def test_only_the_account_that_runs_the_server_can_read_the_database(tmp_path):
+    """A new database and one an earlier version left open to others: tokens and everyone's history are in there."""
+    umask = os.umask(0o022)  # what macOS and most Linux systems give an account
+    try:
+        earlier = sqlite3.connect(tmp_path / "earlier.db")
+        earlier.execute("PRAGMA journal_mode=WAL")
+        earlier.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")  # still open: its -wal and -shm stay
+        for name in ("earlier.db", "new.db"):
+            Store(tmp_path / name).set_backrooms({"token": "x"})
+    finally:
+        os.umask(umask)
+    modes = {p.name: oct(p.stat().st_mode & 0o777) for p in tmp_path.iterdir()}
+    assert modes == {f"{name}.db{end}": "0o600" for name in ("earlier", "new") for end in ("", "-wal", "-shm")}
+    earlier.close()
+
+
 def test_store_close_closes_connection_and_evicts_while_siblings_keep_working(tmp_path):
     db_path = tmp_path / "close.db"
     sibling = Store(db_path)

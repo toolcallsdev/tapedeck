@@ -165,6 +165,13 @@ def test_an_agent_is_told_why_a_tool_was_refused(client, tmp_path, monkeypatch):
     assert "the owner has turned off agent access to your feed" in told("genius_feed")
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/mcp-other"])
+def test_the_agent_addresses_need_a_token(client, path):
+    r = client.post(path, headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert r.status_code == 401, r.text[:200]
+
+
 # ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------
 # Setup also needs the one-time code the server prints in its log at start, so a stranger who reaches a fresh install
 # (through a reverse proxy every visitor looks local) can't claim it.

@@ -1280,7 +1280,7 @@ const askFeed = async (refresh = false) => cleanFeed(await api(feedUrl(refresh))
 const pickedForYou = (t) => P.auto.has(t.video_id) || P.queue === P.radio || ((feedNow() || {}).shelves || []).some((s) => s.title === P.from);
 async function dontRecommend(t) {
   if (!t || !t.video_id) return;
-  const asked = TOKEN, liked = isLiked(t), before = feedNow(), queue = P.queue, out = [];
+  const asked = TOKEN, liked = isLiked(t), known = PRESSED.has(t.video_id), before = feedNow(), queue = P.queue, out = [];
   NO.add(t.video_id).add(songKey(t));
   if (liked) showLiked(t, false);
   if (before) swrWrite("feed", cleanFeed(before), true);
@@ -1303,7 +1303,7 @@ async function dontRecommend(t) {
     redraw();
     toast(`${t.title} can be recommended again`);
   } }, 6000);
-  try { await sent; } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
+  try { await sent; } catch (err) { if (TOKEN === asked) { back(); if (liked && !known) PRESSED.delete(t.video_id); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
 }
 // A server without /api/dislikes: "unlike" is the opinion that comes after, so the song counts as neither again.
 async function recommendAgain(t) {

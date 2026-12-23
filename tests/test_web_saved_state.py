@@ -232,7 +232,7 @@ let fading = null, plays = null;
 const view = h("main"), calm = { matches: true }, P = { queue: [], i: -1 }, jam = { on: false }, isNow = () => false, feedNow = () => null, mark = () => h("i");
 const [art, tile, bars, playGlyph, addButton, shuffleButton, backButton, fillButton, artistLink, albumLink, onRight] = Array(11).fill(mark);
 const playList = (list) => { plays = list.map((t) => t.video_id); }, playAll = playList, downloadAll = playList;
-const failed = (err) => { throw err; }, empty = (ic, title) => h("p", { text: title });
+const renderQueue = () => {}, failed = (err) => { throw err; }, empty = (ic, title) => h("p", { text: title });
 const button = (label) => inside(view).find((x) => x["aria-label"] === label || x.title === label), press = (b) => b.onclick({ stopPropagation() {} });
 const playing = (b) => { press(b); return plays; }, rows = () => view.querySelectorAll(".song");
 const page = () => ({ rows: rows().map((x) => x.track.video_id), numbers: view.querySelectorAll(".num").map((x) => words(x).trim()), says: words(view.querySelector(".band-m")).trim() });
@@ -277,6 +277,20 @@ def test_a_song_whose_unlike_is_on_its_way_stays_away_when_another_unlike_is_not
     console.log(JSON.stringify([meanwhile, page()]));
     """)
     assert got == [{"rows": ["lantern0000", "meadow00000"], "numbers": ["1", "2"], "says": "2 songs"}] * 2
+
+
+def test_a_dont_recommend_that_was_not_saved_leaves_the_heart_to_the_server():
+    got = page(LIKED_SONGS + """
+    await loadLibrary();
+    server.likes.delete("harbour0000");  // on the phone, which this page has not heard of
+    server.up = false;
+    await dontRecommend(rows()[0].track);
+    const away = [hearts[0].on, LIB.likes];
+    server.up = true;
+    await later();
+    console.log(JSON.stringify([away, [hearts[0].on, LIB.likes]]));
+    """)
+    assert got == [[True, 3], [False, 2]]
 
 
 def test_liked_songs_says_it_is_empty_after_the_last_one_left():

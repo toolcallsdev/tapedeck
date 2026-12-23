@@ -182,6 +182,13 @@ def test_pausing_sharing_on_the_mac_takes_down_the_phone_song(client, wire):
     assert [m for _, _, m, _ in wire.calls] == ["PUT", "DELETE"]
 
 
+def test_disconnecting_takes_down_the_phone_song(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    client.delete("/api/backrooms", headers=H)
+    assert [(token, m) for _, token, m, _ in wire.calls] == [(TOKEN, "PUT"), (TOKEN, "DELETE")]
+
+
 def test_removing_an_account_drops_its_link(wire):
     from tapedeck.store import Store
     store = Store()

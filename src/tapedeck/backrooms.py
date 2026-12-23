@@ -184,6 +184,8 @@ def forget(account: str, end: bool = False) -> dict:
     too; `ended` in the answer says whether the Backrooms did that."""
     with _acct_lock(account):
         link = Store(account=account).backrooms()
+        if link:  # while the server still can: the song a phone plays would stay up for minutes
+            _clear(account, link)
         ended = not (end and link) or _end(link)
         Store(account=account).set_backrooms(None)
         _pop_seen(account)

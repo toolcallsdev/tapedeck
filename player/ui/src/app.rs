@@ -2066,7 +2066,7 @@ impl App {
         let session = self.session_gen;
         let (a, c) = (self.client.clone(), self.client.clone());
         Task::batch([
-            Task::perform(async move { a.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
+            Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             self.load_likes(),
             Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
         ])
@@ -2231,7 +2231,7 @@ impl App {
             Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
             Route::Library => {
                 let c = self.client.clone();
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => self.load_likes(),
             Route::History => {
@@ -2757,7 +2757,7 @@ impl App {
                 if !matches!(self.library, Load::Ready(_)) {
                     self.library = Load::Loading;
                 }
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 self.unliked.clear();
@@ -8846,6 +8846,7 @@ mod tests {
             actor: Some(actor.into()),
             total: 20,
             done,
+            added: None,
             failed,
             created: Some("2026-12-02T21:10:00.000000+00:00".into()),
             finished: (status != "running" && status != "queued").then(|| "2026-12-02T21:14:00+00:00".into()),

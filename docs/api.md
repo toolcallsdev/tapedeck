@@ -36,8 +36,8 @@ Errors are `{"error": "..."}` with:
 |---|---|---|
 | GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
 | POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
-| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere and keeps their data |
-| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays |
+| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere, stops their downloads at the next song and keeps their data |
+| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays; downloads still running or in line stop at the next song |
 | POST | `/api/admin/users/{account}/password` | body `{password, forget_history?}` → `{ok, signed_out}`; ends every session, pairing code and old account token. For someone with an encrypted history: 409 `{error, needs: "forget_history"}` until the body has `forget_history: true`, which erases that history, their likes and dislikes, and starts a new one, still encrypted |
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
@@ -130,7 +130,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
 | GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
-| GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song, a person only on what they downloaded (else `null`), an agent never |
+| GET | `/api/library?limit=200` | tapedeck's downloads, newest first, 5000 at most (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song, a person only on what they downloaded (else `null`), an agent never |
 | GET | `/api/likes` | `[Track]` |
 | GET | `/api/dislikes?limit=200` | the songs you don't want recommended, the last one first: `[{at, track}]` (`at` in seconds, 1000 at most). Your own account only; the agent token gets 403 |
 | DELETE | `/api/dislikes/{video_id}` | take it back: the song may be recommended again, and it does not become liked → `{removed: 1}`, or 404 when it isn't on the list |
@@ -142,9 +142,9 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/my/outside` | `{spotify: {plays, first, last}}`: how many plays an imported Spotify history holds and the times (seconds, UTC) of the first and last; `plays` is 0 and the times `null` when there is none. Owner scope only. |
 | GET | `/api/autoplay/{video_id}?exclude=id,id&limit=10` | what to play after this song when the queue ends: YouTube Music's Up Next re-ranked by your taste, with recent plays, skips, dislikes and `exclude` (your queue) removed, max 2 per artist, about 1 in 4 from a favourite's radio. Top 2 are prefetched. |
 | POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike"}`. |
-| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
-| GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, created, finished}]` |
-| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
+| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. Without a `label` the job is named after what is found for the first item; until then its label has the id. |
+| GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, added, created, finished}]`. `done` counts songs that were in the library already too; `added` is the files this job made, which undo deletes (not sent to agents) |
+| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote; 404 when it wrote none. |
 | GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. For an album the server also looks up its songs, because one saved from Search doesn't name its album; when YouTube Music doesn't answer it asks again later. |
 | GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |

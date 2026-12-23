@@ -33,7 +33,7 @@ from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedC
 from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
-from .library import Log, download
+from .library import Log, download, video_of
 from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -341,42 +341,56 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------
-def _expand_spotify(link: str, ytm: YTM, say) -> list[Track]:
+def _expand_spotify(link: str, ytm: YTM, say, lost: list | None) -> tuple[str, list[Track]]:
     name, wanted, truncated = spotify.fetch(link)
     say(f"Spotify: {name}, {len(wanted)} track(s)" + (" (first 100 only)" if truncated else ""))
     matched: list[Track] = []
     for w in wanted:
         if w.artists:
             w.artists = outside._artists(w.artists[0])
-        hit = ytm.match(w)
+        try:
+            hit = ytm.match(w)
+        except Exception as e:
+            if lost is None:
+                raise
+            logger.exception("search failed for %s", w.title)
+            lost.append((w, e))
+            continue
         say(f"  {'✓ ' + hit.video_id if hit else '✗ no confident match'}  {w.title} — {w.artist}")
         if hit:
             matched.append(hit)
-    return matched
+    return name, matched
 
 
-def expand(items: list[dict], ytm: YTM, say=lambda msg: None) -> list[Track]:
-    """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download."""
+def expand(items: list[dict], ytm: YTM, say=lambda msg: None, lost: list | None = None) -> list[Track]:
+    """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download. With `lost`, songs of a Spotify
+    list whose search failed go there as (song, error) and the rest is still returned. An item without a title gets the
+    one found, for the job's label."""
     out: list[Track] = []
     for it in items:
         if it.get("video_id"):
-            out.append(ytm.song(check_video_id(it["video_id"])))
+            t = ytm.song(check_video_id(it["video_id"]))
+            name, found = f"{t.title} — {t.artist}", [t]
         elif it.get("album_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["album_id"]))
             if m and m.group(1) == "album":
-                out += _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say)
+                name, found = _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say, lost)
             else:
-                out += ytm.album_tracks(it["album_id"])
+                found = ytm.album_tracks(it["album_id"])
+                name = found[0].album if found else None
         elif it.get("playlist_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["playlist_id"]))
             if m and m.group(1) == "playlist":
-                out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say)
+                name, found = _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say, lost)
             else:
-                out += ytm.playlist_tracks(it["playlist_id"])[1]
+                p, found = ytm.playlist_tracks(it["playlist_id"], limit=None)  # all of them, like Download all on Liked Songs
+                name = p.get("title")
         elif it.get("spotify"):
-            out += _expand_spotify(it["spotify"], ytm, say)
+            name, found = _expand_spotify(it["spotify"], ytm, say, lost)
         else:
             raise ValueError(f"don't know how to download {it!r}")
+        out += found
+        it.setdefault("title", name)
     return out
 
 
@@ -400,14 +414,16 @@ def _scan_async(say) -> None:
 
 
 def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
-            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None) -> tuple[int | None, int, list]:
+            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
+            lost=()) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
     done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there."""
+    asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
+    looked up; it counts as failed."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
-    done, created_count, fetched, failed = 0, 0, 0, []
+    done, created_count, fetched, failed = 0, 0, 0, [*lost]
     if job and actor != OWNER:
         log.ask(job, [t.video_id for t in tracks], actor)
 
@@ -446,6 +462,8 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             continue
         done += 1
         if not created:
+            if video_of(path) == t.video_id:  # its own file, which the log knew elsewhere: the music folder was moved
+                log.moved(t.video_id, path)
             say(f"= already in library {where(path, t)}")
             if job:
                 log.update_job(job, done=done)
@@ -527,15 +545,30 @@ def _work() -> None:
         try:
             log = Log()
             log.update_job(job, status="running")
-            actor = (log.job(job) or {}).get("actor") or "owner"
+            row = log.job(job) or {}
+            actor = row.get("actor") or "owner"
+            named = items[0].get("title") or row.get("label") != _label(items)  # else it is listed by an id
 
             def check(actor=actor):  # it can have waited in line for hours, and can run for hours
                 if actor != "agent":
-                    Store(account=actor).check_may("download")
-            check()
-            tracks = expand(items, shared_ytm())
-            log.update_job(job, total=len(tracks))
-            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check)
+                    store = Store(account=actor)
+                    if store.is_shut(actor):  # a deleted account would follow the server's rule, like someone new
+                        raise PermissionError("This account was turned off or deleted")
+                    store.check_may("download")
+            tracks, lost = [], []
+            for it in items:  # one song that is gone doesn't keep the others from downloading
+                check()
+                try:
+                    tracks += expand([it], shared_ytm(), lost=lost)
+                except Exception as e:
+                    logger.exception("lookup failed for %s", it)
+                    lost.append((it, e))
+                if not named and it.get("title"):
+                    log.update_job(job, label=_label([it, *items[1:]]))
+                    named = True
+            log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
+                           error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
+            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set
             logger.exception("download job %s failed", job)
@@ -1016,9 +1049,9 @@ class Deck:
             cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
                     "tracks": self._catalog(tracks)}
-        p, tracks = self.ytm.playlist_tracks(playlist_id)
+        p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
-                "tracks": self._catalog(tracks)}
+                "tracks": self._catalog(tracks[:importer.IMPORT_LIMIT])}
 
     def radio(self, video_id: str) -> list[dict]:
         """Songs like this one, without the ones this person doesn't want recommended."""
@@ -1957,7 +1990,8 @@ class Deck:
         out = []
         for j in self.log.jobs(None):
             if self._agent_sees_job(j):
-                out.append({k: v for k, v in j.items() if k != "error"})
+                # `added` beside `done` would tell it which songs the owner had already
+                out.append({k: v for k, v in j.items() if k not in ("error", "added")})
                 if len(out) >= n:
                     break
         return out

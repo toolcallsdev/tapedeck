@@ -207,6 +207,9 @@ pub struct Job {
     pub total: u32,
     #[serde(default)]
     pub done: u32,
+    /// Files the job made, which are what Undo deletes. None: an older server, which doesn't say.
+    #[serde(default)]
+    pub added: Option<u32>,
     #[serde(default)]
     pub failed: u32,
     #[serde(default)]

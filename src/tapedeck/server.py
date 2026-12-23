@@ -420,7 +420,7 @@ def r_feed(request):
 
 
 def r_library(request):
-    return ok(deck(request).library(min(int(request.query_params.get("limit", 200)), 1000)))
+    return ok(deck(request).library(int(request.query_params.get("limit", 200))))
 
 
 async def r_playlist_items(request):

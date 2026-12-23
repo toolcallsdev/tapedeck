@@ -1887,7 +1887,8 @@ class Store:
         # Every feed asks this, and thousands of songs can be liked: only those by the same artists are looked at closely.
         judged = ids | {r["video_id"] for r in self.heard.execute(
             "SELECT video_id, artist, artists_json FROM events WHERE account=? AND event='like' AND ts>=?", (self.account, since))
-            if latest[r["video_id"]][0] == "like" and theirs(r["artist"], r["artists_json"])}
+            if latest.get(r["video_id"], ("",))[0] == "like"  # one liked since `latest` was read counts the next time
+            and theirs(r["artist"], r["artists_json"])}
         songs: dict[str, tuple[float, str]] = {}
         named: dict[str, str] = {}  # video_id -> the song it is an upload of
         for t in self.titles(judged):

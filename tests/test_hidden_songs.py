@@ -38,7 +38,8 @@ def marked(person, mark):
 
 
 @pytest.fixture
-def world(deck_env):
+def world(deck_env, monkeypatch):
+    monkeypatch.setattr(service, "prefetch", lambda ids: 0)  # it asks the real YouTube
     return World()
 
 
@@ -189,6 +190,7 @@ def test_a_hidden_album_takes_its_songs_from_search_with_it(world, diary):
     assert ([q["track"]["title"] for q in jam["queue"]], jam["left_out"]) == (["Song B"], 1)
     world.owner.ok("DELETE", f"/api/private/{rule['id']}")
     assert named(world) == ["likes", "taste", "feed"] and shared() == ["First Snow", "Song B"]
+    assert Store().db.execute("SELECT COUNT(*) FROM private_songs").fetchone()[0] == 0
 
 
 def test_the_songs_of_a_hidden_album_are_asked_for_until_they_are_known(world, diary, monkeypatch):

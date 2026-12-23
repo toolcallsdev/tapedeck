@@ -441,7 +441,7 @@ impl App {
 
     fn pane_footer<'a>(&'a self, items: &[PItem], sel: usize, a: f32) -> El<'a> {
         let run = items.get(sel).filter(|_| self.pane_item().is_some());
-        let primary = run.and_then(|&it| palette::actions(self, it).into_iter().next()).map_or("Run", |r| r.label);
+        let primary = run.and_then(|&it| palette::actions(self, it).into_iter().next());
         let hint = move |label: &'a str, caps: &[Cap]| -> El<'a> {
             row![w::t(label, th::LABEL, th::fade(th::TEXT_2, a)), w::keys_on(caps, th::fade(th::KEYCAP, a), th::fade(th::TEXT_2, a))]
                 .spacing(th::HINT_GAP)
@@ -454,7 +454,7 @@ impl App {
                 hint("Actions", &[Cap::Right]),
                 hint("Filter", &[Cap::K("Tab")]),
                 Space::new().width(Length::Fill),
-                hint(primary, &[Cap::Ret]),
+                primary.map(|r| hint(r.label, &[Cap::Ret])),
                 hint("Close", &[Cap::K("esc")]),
             ]
             .spacing(th::S16)

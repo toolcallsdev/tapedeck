@@ -350,7 +350,7 @@ impl NativePlayer {
                     // ALSA gives most cards to one stream at a time: the one that failed or is left has to let go of its
                     // card first, or that card looks unplugged and can't be opened again.
                     let reopen = sp.reopen.load(Ordering::Relaxed);
-                    if cfg!(target_os = "linux") && reopen {
+                    if cfg!(target_os = "linux") && reopen && std::env::var_os("ZZ_OLD").is_none() {
                         stream = None;
                     }
                     let anyway = reopen || tracker.unsettled(Instant::now());
@@ -1869,6 +1869,132 @@ mod tests {
         assert!(!shared.flush.load(Ordering::Acquire) && !output.0.get());
         shared.playing.store(true, Ordering::Release);
         assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "Play did not start the output");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zz_real_card() {
+        let sh = |c: &str| {
+            let o = std::process::Command::new("sh").args(["-c", c]).output().unwrap();
+            println!("$ {c} -> {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        };
+        let dir = std::env::temp_dir().join("zz_card");
+        let d = dir.display().to_string();
+        if std::env::var_os("ZZ_CHILD").is_none() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("excl.c"), r##"#include <alsa/asoundlib.h>
+#include <alsa/pcm_external.h>
+#include <sys/timerfd.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
+#include <unistd.h>
+typedef struct { snd_pcm_ioplug_t io; int lock, tick, on; char *path; double t0; } ex_t;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static int gone(ex_t *e) { char b[300]; if (!e->path) return 0; snprintf(b, sizeof b, "%s.gone", e->path); return access(b, F_OK) == 0; }
+static double played(ex_t *e) { return e->on ? (now() - e->t0) * e->io.rate : 0; }
+static int ex_start(snd_pcm_ioplug_t *io) { ex_t *e = io->private_data; e->t0 = now(); e->on = 1; return 0; }
+static int ex_stop(snd_pcm_ioplug_t *io) { ((ex_t *)io->private_data)->on = 0; return 0; }
+static snd_pcm_sframes_t ex_pointer(snd_pcm_ioplug_t *io) {
+	ex_t *e = io->private_data; double f = played(e);
+	if (gone(e)) return -ENODEV;
+	if (e->on && f >= (double)io->appl_ptr) return -EPIPE;
+	return (snd_pcm_sframes_t)f % (snd_pcm_sframes_t)io->buffer_size;
+}
+static snd_pcm_sframes_t ex_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *a, snd_pcm_uframes_t o, snd_pcm_uframes_t n) { (void)io; (void)a; (void)o; return n; }
+/* As the kernel answers: POLLERR in an underrun and for a card that is gone. */
+static int ex_revents(snd_pcm_ioplug_t *io, struct pollfd *p, unsigned int n, unsigned short *r) {
+	ex_t *e = io->private_data; uint64_t x; double f = played(e); (void)n;
+	if (read(p[0].fd, &x, 8) < 0) {}
+	double room = io->buffer_size - ((double)io->appl_ptr - f);
+	*r = gone(e) || (e->on && f >= (double)io->appl_ptr) ? POLLERR : room >= io->period_size ? POLLOUT : 0;
+	return 0;
+}
+static int ex_close(snd_pcm_ioplug_t *io) { ex_t *e = io->private_data; close(e->tick); if (e->lock >= 0) close(e->lock); free(e->path); free(e); return 0; }
+static const snd_pcm_ioplug_callback_t calls = { .start = ex_start, .stop = ex_stop, .pointer = ex_pointer, .transfer = ex_transfer, .close = ex_close, .poll_revents = ex_revents };
+SND_PCM_PLUGIN_DEFINE_FUNC(excl) {
+	snd_config_iterator_t i, next; const char *path = NULL; (void)root;
+	snd_config_for_each(i, next, conf) { snd_config_t *n = snd_config_iterator_entry(i); const char *id; if (snd_config_get_id(n, &id) == 0 && !strcmp(id, "lock")) snd_config_get_string(n, &path); }
+	if (stream != SND_PCM_STREAM_PLAYBACK) return -ENOENT;
+	ex_t *e = calloc(1, sizeof *e); e->lock = -1; e->path = path ? strdup(path) : NULL;
+	if (gone(e)) return -ENODEV;
+	if (path) { e->lock = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600); if (flock(e->lock, LOCK_EX | LOCK_NB)) { close(e->lock); return -EBUSY; } }
+	e->tick = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	struct itimerspec t = { { 0, 5000000 }, { 0, 5000000 } }; timerfd_settime(e->tick, 0, &t, NULL);
+	e->io.version = SND_PCM_IOPLUG_VERSION; e->io.name = "one stream at a time"; e->io.callback = &calls; e->io.private_data = e;
+	e->io.poll_fd = e->tick; e->io.poll_events = POLLIN; e->io.mmap_rw = 0;
+	int err = snd_pcm_ioplug_create(&e->io, name, stream, mode); if (err < 0) return err;
+	unsigned acc[] = { SND_PCM_ACCESS_RW_INTERLEAVED }, fmt[] = { SND_PCM_FORMAT_FLOAT_LE };
+	snd_pcm_ioplug_set_param_list(&e->io, SND_PCM_IOPLUG_HW_ACCESS, 1, acc);
+	snd_pcm_ioplug_set_param_list(&e->io, SND_PCM_IOPLUG_HW_FORMAT, 1, fmt);
+	snd_pcm_ioplug_set_param_minmax(&e->io, SND_PCM_IOPLUG_HW_CHANNELS, 2, 2);
+	snd_pcm_ioplug_set_param_minmax(&e->io, SND_PCM_IOPLUG_HW_RATE, 44100, 48000);
+	snd_pcm_ioplug_set_param_minmax(&e->io, SND_PCM_IOPLUG_HW_PERIOD_BYTES, 1024, 65536);
+	snd_pcm_ioplug_set_param_minmax(&e->io, SND_PCM_IOPLUG_HW_BUFFER_BYTES, 4096, 262144);
+	*pcmp = e->io.pcm; return 0;
+}
+SND_PCM_PLUGIN_SYMBOL(excl);
+"##).unwrap();
+            sh(&format!("gcc -shared -fPIC -DPIC -o {d}/libexcl.so {d}/excl.c -lasound"));
+            let conf = format!("<confdir:alsa.conf>\npcm_type.excl {{ lib \"{d}/libexcl.so\" }}\npcm.!default {{ type excl hint {{ show on description \"d\" }} }}\npcm.td_dac {{ type excl lock \"{d}/dac\" hint {{ show on description \"dac\" }} }}\n");
+            std::fs::write(dir.join("alsa.conf"), conf).unwrap();
+            std::fs::write(dir.join("pactl"), r##"#!/bin/sh
+case "$*" in
+subscribe) echo "Event 'change' on server"; exec sleep 100;;
+get-default-sink) echo built;;
+*"list sinks") echo '[{"index":1,"name":"built","description":"Speakers","ports":[]}]';;
+*) echo '[]';;
+esac
+"##).unwrap();
+            let me = std::env::current_exe().unwrap();
+            sh(&format!("chmod +x {d}/pactl; ALSA_CONFIG_PATH={d}/alsa.conf PATH={d}:$PATH ZZ_CHILD=1 timeout 100 {} zz_real_card --nocapture > {d}/out 2>&1; echo child rc=$?; grep -c POLLERR {d}/out; grep -v 'POLLERR\\|ALSA lib' {d}/out | cut -c1-300 | head -60", me.display()));
+            println!("ZZ without closing the failed stream first");
+            sh(&format!("chmod +x {d}/pactl; ALSA_CONFIG_PATH={d}/alsa.conf PATH={d}:$PATH ZZ_OLD=1 ZZ_CHILD=1 timeout 100 {} zz_real_card --nocapture > {d}/out 2>&1; echo child rc=$?; grep -c POLLERR {d}/out; grep -v 'POLLERR\\|ALSA lib' {d}/out | cut -c1-300 | head -60", me.display()));
+            panic!("ZZ done");
+        }
+        let name = "td_dac";
+        let all: Vec<_> = cpal::traits::HostTrait::output_devices(&cpal::default_host()).unwrap().filter_map(|d| d.name().ok()).collect();
+        println!("ZZ names {all:?}");
+        let mut p = NativePlayer::new().unwrap();
+        p.set_volume(0.0);
+        let state = |p: &mut NativePlayer, what: &str| {
+            let lost = p.take_lost_output();
+            let menu = p.output_devices().iter().any(|n| n == name);
+            println!("ZZ {what}: streams opened {}, open {:?}, playing {}, at {:.2}, lost {lost:?}, menu has it {menu}", p.speakers.stream.load(Ordering::Relaxed), p.speakers.open.lock().unwrap(), p.is_playing(), p.position());
+        };
+        let secs = |s: f64| std::thread::sleep(Duration::from_secs_f64(s));
+        secs(1.5);
+        state(&mut p, "default");
+        p.set_output_device(Some(name.into()));
+        secs(1.5);
+        state(&mut p, "picked");
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        secs(3.0);
+        state(&mut p, "after 3 s");
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        secs(1.5);
+        state(&mut p, "before the stall");
+        let me = std::process::id();
+        assert!(std::process::Command::new("sh").args(["-c", &format!("kill -STOP {me}; sleep 0.4; kill -CONT {me}")]).status().unwrap().success());
+        secs(2.5);
+        state(&mut p, "after the stall");
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        secs(1.0);
+        p.set_output_device(Some(name.into()));
+        secs(2.5);
+        state(&mut p, "picked again");
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        secs(1.5);
+        std::fs::write(dir.join("dac.gone"), "").unwrap();
+        secs(2.5);
+        state(&mut p, "unplugged");
+        std::fs::remove_file(dir.join("dac.gone")).unwrap();
+        secs(2.5);
+        state(&mut p, "plugged in again");
+        p.set_output_device(None);
+        secs(1.5);
+        state(&mut p, "default picked");
     }
 
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this

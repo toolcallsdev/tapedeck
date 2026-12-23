@@ -199,6 +199,13 @@ function signOut() {
   $("#login").hidden = false;
   checkSetup();
 }
+// The Sign out buttons: whoever signs in next starts at Home. A session that ended by itself keeps its page, and a link
+// that waits for a sign-in keeps its own.
+function signOutHere() {
+  localStorage.removeItem("tapedeck.token");  // also one that another tab has saved since
+  signOut();
+  history.replaceState(history.state, "", "#/discover");
+}
 // First run of a fresh install (the Docker image): no owner login yet, so this card creates one instead of signing in.
 let SETUP = false;
 async function checkSetup() {
@@ -2817,7 +2824,7 @@ const accountButton = () => h("button", { type: "button", class: "me phone-only"
 function openAccount(anchor) {
   const go = (hash) => () => { location.hash = hash; };
   showMenu(anchor, [["user", "Profile", go("#/profile")], ["clock-counter-clockwise", "Listening history", go("#/library/history")], ["list-checks", "Activity", go("#/activity")], ["gear", "Settings", go("#/settings")],
-    ...(isAdmin() ? [["gauge", "Manage server", go("#/admin")]] : []), "hr", ["sign-out", "Sign out", signOut]]);
+    ...(isAdmin() ? [["gauge", "Manage server", go("#/admin")]] : []), "hr", ["sign-out", "Sign out", signOutHere]]);
   if (ME) $("#menu .grab").after(h("div", { class: "menu-song phone-only" }, face(ME, "mid"), h("div", { class: "two" }, h("b", { text: ME.display_name || ME.account }), h("span", { text: [ME.username && `@${ME.username}`, ROLE[ME.role]].filter(Boolean).join(" · ") }))));
 }
 $("#me").addEventListener("click", (e) => { e.stopPropagation(); if ($("#menu").hidden || menuFrom !== e.currentTarget) openAccount(e.currentTarget); else closeMenu(true); });

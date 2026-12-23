@@ -329,3 +329,23 @@ def test_a_session_that_ended_clears_only_what_it_saved(token, left):
     console.log(JSON.stringify({ here: TOKEN, saved: Object.keys(localStorage), page: location.hash }));
     """)
     assert got == {"here": "", "saved": left, "page": "#/shared/AbC"}, "and the link that was open waits for the next sign-in"
+
+
+SETTINGS_BUTTON = re.search(r'pillButton\("Sign out", .*?"ghost"\)', SRC).group(0)
+
+
+@pytest.mark.parametrize("button", ["(openAccount({}), menu.find((item) => item[1] === 'Sign out')[2])", SETTINGS_BUTTON], ids=["the account menu", "Settings"])
+def test_after_sign_out_the_next_person_starts_at_home(button):
+    got = page(SIGN_OUT + fn("signOutHere") + fn("openAccount") + """
+    const drawn = [], pillButton = (label, press) => press;
+    globalThis.vAdmin = (part) => drawn.push(`admin ${part}`);
+    globalThis.vHome = () => drawn.push("home");
+    globalThis.history = { state: { n: 3 }, replaceState(state, title, to) { this.state = state; location.hash = to; } };
+    localStorage.setItem("tapedeck.token", "newer");  // another tab signed in since: Sign out still means this browser
+    await goTo("#/admin/users");
+    (""" + button + """)();
+    const left = Object.keys(localStorage);
+    TOKEN = "ben"; start(); await settle();
+    console.log(JSON.stringify({ drawn, left, n: history.state.n }));
+    """)
+    assert got == {"drawn": ["admin users", "home"], "left": [], "n": 3}

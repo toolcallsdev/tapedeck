@@ -163,6 +163,23 @@ def test_an_album_is_in_your_library_once_it_is_downloaded_and_gone_once_that_is
     assert got == {"seen": [[0, ["Liked Songs", "Downloads"]], [1, ["Liked Songs", "Downloads", "Night Ferry"]], [0, ["Liked Songs", "Downloads"]]], "asksOn": 0}
 
 
+def test_your_library_follows_an_undo_in_manage_server():
+    got = page("""
+    let press = null, refreshed = 0;
+    const adminPage = (part, load, draw) => draw({ jobs: [{ id: 1, status: "done", added: 1, done: 1, can_undo: true, label: "Night Ferry" }] }, () => refreshed++);
+    const box = () => null, chip = box, ago = String, setRow = element, twoClickButton = (label, sure, look, sign, fn) => { press = fn; };
+    """ + fn("vAdminDownloads") + """
+    server.owned = [{ ...song(), album: "Night Ferry", album_id: "MPREb_1" }];
+    start(); await settle();
+    const before = [LIB.owned, sidebar];
+    vAdminDownloads();
+    server.owned = [];
+    await press(); await settle();
+    console.log(JSON.stringify({ before, after: [LIB.owned, sidebar], refreshed }));
+    """)
+    assert got == {"before": [1, ["Liked Songs", "Downloads", "Night Ferry"]], "after": [0, ["Liked Songs", "Downloads"]], "refreshed": 1}
+
+
 def test_nobody_asks_for_an_import_after_signing_out():
     assert page("""
     server.job = job("matching");

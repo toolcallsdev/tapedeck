@@ -401,7 +401,7 @@ function vAdminDownloads() {
     const row = setRow({ failed: "warning", undone: "arrow-counter-clockwise", done: "check-circle" }[j.status] || "download-simple", j.label || "Private download", [j.by, done, ago(j.created), j.error].filter(Boolean).join(" · "),
       busy && j.total ? meter(j.done / j.total) : chip(j.status, { done: "ok", failed: "bad" }[j.status] || ""),
       j.can_undo ? twoClickButton("Undo", `Delete ${plural(j.added, "file")}`, "pill small danger", "arrow-counter-clockwise", async () => {
-        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); refresh(); } catch (err) { toast(plainError(err), true); }
+        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); loadLibrary(); refresh(); } catch (err) { toast(plainError(err), true); }
       }) : null);
     row.classList.add(j.status);
     return row;

@@ -2,6 +2,7 @@
 //! depends on how a screen looks beyond the fixed row heights lists scroll by.
 
 use crate::covers::{self, Covers, Key, PX_LARGE, PX_SHELF, PX_SMALL, PX_TINT};
+use crate::onboard::THIS;
 use crate::palette::{self, Action, Filter, PItem, YtLink};
 use crate::sleep::{Sleep, Step, Timer};
 use crate::theme::{self as th, motion};
@@ -3927,7 +3928,7 @@ impl App {
                 self.store.save_output_device(name.as_deref());
                 self.toast(match name {
                     Some(n) => format!("Playing on {n}"),
-                    None => "Playing on the Mac's current speaker".into(),
+                    None => format!("Playing on the {THIS}'s current speaker"),
                 })
             }
             Message::SleepMenu(open) => {
@@ -4582,7 +4583,7 @@ impl App {
                     return Task::none();
                 }
                 if self.phone_address().is_none() {
-                    return self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned());
+                    return self.toast(format!("No address a phone can reach yet. Connect this {THIS} to Wi-Fi and try again."));
                 }
                 self.pairing_busy = true;
                 let (c, session) = (self.client.clone(), self.session_gen);
@@ -4596,7 +4597,7 @@ impl App {
                         self.pairing = Pairing::new(&server, p, crate::when::now_secs());
                         Task::none()
                     }
-                    (Ok(_), None) => self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned()),
+                    (Ok(_), None) => self.toast(format!("No address a phone can reach yet. Connect this {THIS} to Wi-Fi and try again.")),
                     (Err(e), _) => Task::batch([self.ask_if_refused(&e), self.toast(format!("Couldn't make a pairing code: {e}"))]),
                 }
             }

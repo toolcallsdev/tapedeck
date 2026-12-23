@@ -29,6 +29,7 @@ pub(crate) mod tour;
 use crate::app::{App, DesktopAction, Hover, Load, Menu, Message, NowPlace, Route};
 use crate::sleep::Sleep;
 use crate::fx;
+use crate::onboard::THIS;
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Pill};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
@@ -297,7 +298,7 @@ impl App {
         let menu = self.speakers.as_ref().map(|names| {
             let picked = self.audio.output_device();
             let mark = |on: bool| if on { icon::CHECK } else { icon::SPEAKER_HIFI };
-            let mut rows = vec![w::menu_row(mark(picked.is_none()), "This Mac's current speaker", th::TEXT, Message::PickSpeaker(None))];
+            let mut rows = vec![w::menu_row(mark(picked.is_none()), format!("This {THIS}'s current speaker"), th::TEXT, Message::PickSpeaker(None))];
             for n in names {
                 let on = picked.as_deref() == Some(n.as_str());
                 rows.push(w::menu_row(mark(on), n.clone(), th::TEXT, Message::PickSpeaker(Some(n.clone()))));

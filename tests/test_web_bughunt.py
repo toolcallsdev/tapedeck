@@ -433,7 +433,8 @@ FORGET = {"clear history": 'buttons["Clear history"]()', "remove one song": 'men
 
 
 def _forget(button: str) -> dict:
-    """One song heard to its end (the server keeps a play and a finish), then `button`, as written on its page."""
+    """One song heard to its end (the server keeps a play and a finish), then `button`, as written on its page. The like and
+    the other song's finish are not part of that listen."""
     in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
     assert len(in_settings) == 2, "settings.js has no Clear and Reset"
     return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", SETTINGS) + fn("dropPlays", SETTINGS) + const("plural") + """
@@ -444,7 +445,7 @@ def _forget(button: str) -> dict:
     globalThis.document = { querySelectorAll: () => [] };
     const TOKEN = "tok", LIKED = new Set(), swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
     const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
-    let events = [{ ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
+    let events = [{ ...song, id: 4, event: "finish", video_id: "bbbbbbbbbbb" }, { ...song, id: 3, event: "like" }, { ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
     const api = async (url, { method = "GET" } = {}) => {
       if (url === "/api/profile") return { playlists: [], top_artists: events.some((e) => e.event === "play") ? [{ name: "Ada Lane", artist_id: "UC1" }] : [] };
       if (method === "GET") return url.startsWith("/api/history") ? events : [];
@@ -460,7 +461,7 @@ def _forget(button: str) -> dict:
     (async () => {
       await vHistory();
       await """ + FORGET[button] + """;
-      setTimeout(() => console.log(JSON.stringify({ said, kept: [...SWR.keys(), ...saved, ...LIB.artists.map((a) => a.title)] })), 0);
+      setTimeout(() => console.log(JSON.stringify({ said, events: events.map((e) => e.id), kept: [...SWR.keys(), ...saved, ...LIB.artists.map((a) => a.title)] })), 0);
     })();
     """)
 
@@ -473,6 +474,11 @@ def test_clearing_the_history_does_not_call_every_event_a_play(button):
 @pytest.mark.parametrize("button", FORGET)
 def test_songs_taken_out_of_the_history_leave_home_profile_and_top_artists(button):
     assert _forget(button)["kept"] == []
+
+
+def test_a_song_removed_from_the_history_takes_its_finish_along():
+    # The page lists plays only, and Genius and Home learn more from the finish than from the play.
+    assert _forget("remove one song")["events"] == [4, 3]
 
 
 def test_the_update_window_waits_until_nobody_is_typing():

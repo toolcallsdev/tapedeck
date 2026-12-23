@@ -2355,13 +2355,16 @@ async function vHistory() {
   const head = pageHead("Listening history", { sub: "Genius learns from what you play", tools: [clear] });
   view.replaceChildren(...loadingRows(head));
   try {
-    // Plays only, and back-to-back plays of one song as one row (its Remove deletes all of them).
-    const rows = [];
+    // Plays only, and back-to-back plays of one song as one row. Its Remove deletes all of them, each with the finish or skip
+    // that ended it (newest first, so that one comes before its play).
+    const rows = [], ends = new Map();
     for (const r of await api("/api/history?limit=200")) {
+      if (r.event === "finish" || r.event === "skip") ends.set(r.video_id, [...(ends.get(r.video_id) || []), r.id]);
       if (r.event !== "play" || !r.video_id) continue;
-      const last = rows[rows.length - 1];
-      if (last && last.video_id === r.video_id && dayOf(new Date(last.ts * 1000)) === dayOf(new Date(r.ts * 1000))) last.ids.push(r.id);
-      else rows.push({ ...r, ids: [r.id] });
+      const last = rows[rows.length - 1], ids = [...(ends.get(r.video_id) || []), r.id];
+      ends.delete(r.video_id);
+      if (last && last.video_id === r.video_id && dayOf(new Date(last.ts * 1000)) === dayOf(new Date(r.ts * 1000))) last.ids.push(...ids);
+      else rows.push({ ...r, ids });
     }
     if (!live()) return;
     clear.hidden = !rows.length;

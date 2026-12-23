@@ -461,4 +461,25 @@ final class HeartsTests: XCTestCase {
         hearts.hear([fresh], asked: hearts.sent(waiting: []))
         XCTAssertFalse(hearts.isLiked(song))
     }
+
+    /// The app was closed while hearts still waited to be sent. The songs come back with the `liked` they were loaded with.
+    func testHeartsThatStillWaitShowAsTappedAfterARestart() {
+        let a = Track(title: "A", videoId: "a"), b = Track(title: "B", videoId: "b", liked: true)
+        let c = Track(title: "C", videoId: "c"), d = Track(title: "D", videoId: "d", liked: true)
+        let waiting = [PendingEvent(track: a, event: .unlike, account: "me"), PendingEvent(track: a, event: .like, account: "me"),
+                       PendingEvent(track: b, event: .unlike, account: "me"), PendingEvent(track: d, event: .play, account: "me"),
+                       PendingEvent(track: c, event: .like, account: "you")]
+        var hearts = Hearts(waiting: waiting, account: "me")
+        XCTAssertTrue(hearts.isLiked(a), "the last tap counts")
+        XCTAssertFalse(hearts.isLiked(b))
+        XCTAssertFalse(hearts.isLiked(c), "somebody else's like")
+        XCTAssertTrue(hearts.isLiked(d), "only played: as it was loaded")
+
+        // Home asks for its songs while they still wait, and once more after they were sent.
+        hearts.hear([a, b], asked: hearts.sent(waiting: waiting))
+        XCTAssertTrue(hearts.isLiked(a))
+        XCTAssertFalse(hearts.isLiked(b))
+        hearts.hear([a, b], asked: hearts.sent(waiting: []))
+        XCTAssertFalse(hearts.isLiked(a), "taken back on another device since")
+    }
 }

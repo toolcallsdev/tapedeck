@@ -62,8 +62,16 @@ public enum PairText {
         case .unauthorized: "That code is wrong, used or expired. Make a new one on the Mac."
         case .status(429): "Too many tries. Wait 10 minutes."
         case .rejected(let m): m
-        case .network, .decode, .notFound, .badAddress: "No tapedeck server at \(server)"
+        case .network: noAnswer("No tapedeck server at \(server)", from: server)
+        case .decode, .notFound, .badAddress: "No tapedeck server at \(server)"
         case .status: e.errorDescription ?? "The server said no."
         }
+    }
+
+    /// `line`, and for an address at home where to allow the local network: iOS doesn't tell an app that it may not use it, the
+    /// server just never answers.
+    public static func noAnswer(_ line: String, from address: String) -> String {
+        guard (try? Client(address: address))?.isAtHome == true else { return line }
+        return line + ". If your phone is on the same Wi-Fi, check that Tapedeck is turned on in Settings > Privacy & Security > Local Network."
     }
 }

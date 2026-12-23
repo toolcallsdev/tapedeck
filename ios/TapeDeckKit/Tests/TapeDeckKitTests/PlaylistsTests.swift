@@ -117,6 +117,18 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(PlaylistText.summaryLines(j)[1], "Liked songs: 1,100 of 1,200 found, 1,050 new likes.")
     }
 
+    /// Spotify sends the listening history as an export of its own: no playlists, no likes, only plays.
+    func testSummaryTellsOfAListeningHistory() throws {
+        func lines(plays: Int, added: Int) throws -> [String] {
+            let json = #"{"id":1,"service":"spotify","state":"done","total":0,"done":0,"playlists":0,"history":{"plays":\#(plays),"added":\#(added)}}"#
+            return PlaylistText.summaryLines(try Client.decoder.decode(ImportJob.self, from: Data(json.utf8)))
+        }
+        XCTAssertEqual(try lines(plays: 40_123, added: 40_100), ["40,100 plays from your Spotify history, now counted in your stats."])
+        XCTAssertEqual(try lines(plays: 1, added: 1), ["1 play from your Spotify history, now counted in your stats."])
+        XCTAssertEqual(try lines(plays: 40_123, added: 0), ["Your Spotify history (40,123 plays) was already here."], "the same export again")
+        XCTAssertEqual(try lines(plays: 0, added: 0), [])
+    }
+
     /// The lines under a playlist's hero, as the Mac app's `playlist_notes` orders them.
     func testNotesUnderThePlaylist() throws {
         let ready = try fixture("my_playlist_public.json", as: MyPlaylist.self)

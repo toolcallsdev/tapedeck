@@ -56,12 +56,17 @@ extension Client: EventSender {
     }
 }
 
-/// The hearts tapped on this phone since it opened, by video id. Every page asks here: a page's own copy of a song keeps the
-/// `liked` it was loaded with.
+/// The hearts tapped on this phone since it opened, and the older ones that still wait to be sent, by video id. Every page asks
+/// here: a page's own copy of a song keeps the `liked` it was loaded with.
 public struct Hearts: Sendable {
     private var tapped: [String: Bool] = [:]
 
     public init() {}
+
+    /// What an account tapped before the app was closed and the outbox still has to send. The last tap on a song counts.
+    public init(waiting: [PendingEvent], account: String) {
+        for e in waiting where e.account == account && [PlayEvent.like, .unlike, .dislike].contains(e.event) { set(e.track, e.event == .like) }
+    }
 
     public func isLiked(_ track: Track) -> Bool {
         track.videoId.flatMap { tapped[$0] } ?? track.liked

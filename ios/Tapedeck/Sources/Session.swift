@@ -12,7 +12,7 @@ final class Session {
     /// Songs turned down on this phone since it opened ("Don't recommend this"): Home drops them at once.
     /// Each with whether it was liked before, so taking it back gives the like back too.
     var turnedDown: [String: Bool] = [:]
-    /// Hearts tapped on this phone, the same on every page.
+    /// Hearts tapped on this phone, the same on every page. Those that still wait to be sent are here after a restart too.
     var hearts = Hearts()
     /// Goes up when plays are taken out of the listening history on this phone: Home is made from them, so it starts over.
     private(set) var clears = 0
@@ -65,7 +65,9 @@ final class Session {
     /// so the same name on another server is another account.
     private func startOutbox() {
         guard let client else { return }
-        Outbox.app.setAccount("\(client.base.absoluteString) \(account ?? "")", sender: client)
+        let who = "\(client.base.absoluteString) \(account ?? "")"
+        Outbox.app.setAccount(who, sender: client)
+        hearts = Hearts(waiting: Outbox.app.pending, account: who)
         Task { await Outbox.app.flush() }
     }
 

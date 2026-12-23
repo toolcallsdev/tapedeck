@@ -38,9 +38,9 @@ final class BackgroundDownloader: NSObject, URLSessionDownloadDelegate, @uncheck
         task.resume()
     }
 
-    func cancel(id: String) {
+    func cancel(_ ids: Set<String>) {
         session.getAllTasks { tasks in
-            for task in tasks where task.taskDescription == id { task.cancel() }
+            for task in tasks where ids.contains(task.taskDescription ?? "") { task.cancel() }
         }
     }
 

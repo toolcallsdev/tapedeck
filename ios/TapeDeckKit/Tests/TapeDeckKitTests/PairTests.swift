@@ -139,10 +139,23 @@ final class PairClaimTests: XCTestCase {
     }
 
     func testOtherFailuresNameTheServer() {
-        XCTAssertEqual(PairText.claimFailed(.network("timed out"), server: "http://192.168.1.20:4540"), "No tapedeck server at http://192.168.1.20:4540")
+        XCTAssertEqual(PairText.claimFailed(.network("timed out"), server: "https://deck.example.com"), "No tapedeck server at https://deck.example.com")
         XCTAssertEqual(PairText.claimFailed(.decode("html"), server: "http://h"), "No tapedeck server at http://h")
         XCTAssertEqual(PairText.claimFailed(.rejected("No code"), server: "http://h"), "No code")
         XCTAssertEqual(PairText.claimFailed(.status(500), server: "http://h"), "The server said 500.")
+    }
+
+    /// After "Don't Allow" to iOS's question about the local network, a server at home looks as if it was switched off.
+    func testAServerAtHomeThatGivesNoAnswerNamesTheLocalNetworkSetting() {
+        for home in ["http://192.168.1.20:4540", "https://10.0.0.2", "http://172.20.1.1", "http://169.254.3.4", "http://nas.local:4540", "http://nas:4540"] {
+            XCTAssertEqual(PairText.claimFailed(.network("timed out"), server: home), "No tapedeck server at \(home). If your phone is on the same Wi-Fi, "
+                + "check that Tapedeck is turned on in Settings > Privacy & Security > Local Network.")
+        }
+        // iOS doesn't ask about Tailscale or the internet, and where something else answered, access isn't what is missing.
+        for away in ["http://100.101.2.3:4540", "http://203.0.113.7:4540", "http://127.0.0.1:4540"] {
+            XCTAssertEqual(PairText.claimFailed(.network("timed out"), server: away), "No tapedeck server at \(away)")
+        }
+        XCTAssertEqual(PairText.claimFailed(.decode("html"), server: "http://192.168.1.1"), "No tapedeck server at http://192.168.1.1")
     }
 
     /// The downloads rule compares servers, not spellings: a scanned address keeps what the typed one downloaded.

@@ -154,6 +154,12 @@ public struct ImportCount: Decodable, Equatable, Sendable {
     }
 }
 
+/// The plays an import read from a listening history, and how many of them were new.
+public struct ImportPlays: Decodable, Equatable, Sendable {
+    public var plays: Int
+    public var added: Int
+}
+
 /// `GET /api/my/import`: where a library import is, and what it missed.
 public struct ImportJob: Decodable, Equatable, Sendable {
     public var id: Int
@@ -167,6 +173,8 @@ public struct ImportJob: Decodable, Equatable, Sendable {
     public var songs: ImportCount
     public var likes: ImportCount
     public var artists: ImportCount
+    /// nil from an older server.
+    public var history: ImportPlays?
     public var missed: [String]
     public var missedCount: Int
 
@@ -179,7 +187,7 @@ public struct ImportJob: Decodable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, service, state, error, total, done, playlists, songs, likes, artists, missed, missedCount
+        case id, service, state, error, total, done, playlists, songs, likes, artists, history, missed, missedCount
     }
 
     public init(from d: Decoder) throws {
@@ -194,6 +202,7 @@ public struct ImportJob: Decodable, Equatable, Sendable {
         songs = try c.decodeIfPresent(ImportCount.self, forKey: .songs) ?? ImportCount()
         likes = try c.decodeIfPresent(ImportCount.self, forKey: .likes) ?? ImportCount()
         artists = try c.decodeIfPresent(ImportCount.self, forKey: .artists) ?? ImportCount()
+        history = try c.decodeIfPresent(ImportPlays.self, forKey: .history)
         missed = try c.decodeIfPresent([String].self, forKey: .missed) ?? []
         missedCount = try c.decodeIfPresent(Int.self, forKey: .missedCount) ?? 0
     }
@@ -300,6 +309,11 @@ public enum PlaylistText {
         }
         if j.artists.total > 0 {
             out.append("Artists: \(thousands(j.artists.matched)) of \(thousands(j.artists.total)) found. They shape your Discover feed.")
+        }
+        if let h = j.history, h.added > 0 {
+            out.append("\(thousands(h.added)) play\(h.added == 1 ? "" : "s") from your Spotify history, now counted in your stats.")
+        } else if let h = j.history, h.plays > 0 {
+            out.append("Your Spotify history (\(thousands(h.plays)) play\(h.plays == 1 ? "" : "s")) was already here.")
         }
         return out
     }

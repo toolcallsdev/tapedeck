@@ -59,15 +59,29 @@ public struct Client: Sendable {
     /// network (a private or loopback IP, a `.local` name or a bare name). Sign-in warns before it sends one.
     public var sendsPasswordInClear: Bool {
         guard base.scheme == "http", let host = base.host?.lowercased() else { return false }
-        if host == "localhost" || host.hasSuffix(".local") || !host.contains(".") { return false }
-        let p = host.split(separator: ".").compactMap { Int($0) }
-        guard p.count == 4, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return true }
-        switch (p[0], p[1]) {
-        case (10, _), (127, _), (192, 168), (169, 254): return false
-        case (172, 16...31): return false
-        case (100, 64...127): return false // Tailscale's address range: the tailnet encrypts it
+        if host == "localhost" || isAtHome { return false }
+        switch Self.ipv4(host) {
+        case (127, _)?: return false
+        case (100, 64...127)?: return false // Tailscale's address range: the tailnet encrypts it
         default: return true
         }
+    }
+
+    /// The host is on the home network: a private IP, a `.local` name or a bare name.
+    var isAtHome: Bool {
+        guard let host = base.host?.lowercased(), host != "localhost" else { return false }
+        if host.hasSuffix(".local") || !host.contains(".") { return true }
+        switch Self.ipv4(host) {
+        case (10, _)?, (192, 168)?, (169, 254)?, (172, 16...31)?: return true
+        default: return false
+        }
+    }
+
+    /// The first two numbers of a host that is an IPv4 address.
+    private static func ipv4(_ host: String) -> (Int, Int)? {
+        let p = host.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+        return (p[0], p[1])
     }
 
     public func with(token: String?) -> Client {

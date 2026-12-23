@@ -3,7 +3,7 @@ import SwiftUI
 import TapeDeckKit
 import UIKit
 
-/// Sign in by scanning the code the Mac shows under System, "Pair a phone". Full screen: the camera, the frame the code
+/// Sign in by scanning the code the Mac shows in Settings, "Add your phone". Full screen: the camera, the frame the code
 /// goes in, and a glass card with the Mac's words and what went wrong. The code is read here and nowhere else; the
 /// tapedeck:// link handler refuses pair-login, so no other app can pass it one.
 struct PairScanner: View {
@@ -56,7 +56,7 @@ struct PairScanner: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Scan to sign in").font(DS.font(24, .bold, relativeTo: .title2)).foregroundStyle(DS.text).accessibilityAddTraits(.isHeader)
             Text("Point the camera at the code on your Mac.").font(DS.rowSubtitle).foregroundStyle(DS.text2).padding(.top, 6)
-            Text("On the Mac, open System and choose Pair a phone.").font(DS.caption).foregroundStyle(DS.text3).padding(.top, 4)
+            Text("In the Mac app, open Settings and choose Show a code next to Add your phone.").font(DS.caption).foregroundStyle(DS.text3).padding(.top, 4)
             if let signingIn {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
@@ -198,6 +198,27 @@ struct CameraPreview: UIViewRepresentable {
     final class Preview: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var rotationObserver: NSKeyValueObservation?
+
+        /// The app turns with an iPad, the camera's picture doesn't by itself. The coordinator knows the angle that keeps it
+        /// upright, but only while the layer is on screen.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            rotationObserver = nil
+            rotation = nil
+            guard window != nil, let camera = preview.session?.inputs.first as? AVCaptureDeviceInput else { return }
+            let rotation = AVCaptureDevice.RotationCoordinator(device: camera.device, previewLayer: preview)
+            // It reports on the main thread.
+            rotationObserver = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: .initial) { [weak self] rotation, _ in
+                let angle = rotation.videoRotationAngleForHorizonLevelPreview
+                MainActor.assumeIsolated {
+                    guard let connection = self?.preview.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+                    connection.videoRotationAngle = angle
+                }
+            }
+            self.rotation = rotation
+        }
     }
 
     func makeUIView(context: Context) -> Preview {

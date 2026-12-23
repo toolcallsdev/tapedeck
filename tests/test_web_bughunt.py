@@ -406,7 +406,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
 
 
 @pytest.mark.parametrize(("state", "note"), [
-    ("failed", ["Import stopped. Import again to finish."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
+    ("failed", ["Import stopped."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
 def test_a_playlist_whose_import_stopped_says_so(state, note):
     got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
     let notes;

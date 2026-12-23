@@ -3161,6 +3161,75 @@ mod tests {
         assert!(!p.service.exists(), "no service definition was written");
     }
 
+    /// Held by the tests that use this user's real "Tapedeck Server" task: there is only one.
+    #[cfg(windows)]
+    static THE_TASK: Mutex<()> = Mutex::new(());
+
+    /// A server that ended with an error (its port was taken at sign-in, the memory ran out) runs again within about a
+    /// minute without anybody touching the computer, as it does under launchd and systemd. Once the app has stopped it,
+    /// to replace its files say, it stays off.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_that_died_starts_again_by_itself() {
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it registers the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = paths(&tmp("died"));
+        fs::create_dir_all(&p.runtime).unwrap();
+        // This test program stands in for the server: it doesn't know the server's arguments, so it ends at once with
+        // an error (101).
+        fs::copy(std::env::current_exe().unwrap(), p.runtime.join("pythonw.exe")).unwrap();
+        // The last exit code and when it started, asked until `ok` or for 90 s.
+        let last_run = |ok: &dyn Fn(&str) -> bool| {
+            let ask = format!("$i = Get-ScheduledTaskInfo -TaskName '{TASK}'; \"$($i.LastTaskResult) $($i.LastRunTime.Ticks)\"");
+            let t0 = Instant::now();
+            loop {
+                let run = host::powershell(&ask).unwrap_or_default().trim().to_owned();
+                if ok(&run) || t0.elapsed() > Duration::from_secs(90) {
+                    return run;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        host::install(&p).unwrap();
+        let died = last_run(&|r| r.starts_with("101 "));
+        let again = last_run(&|r| r.starts_with("101 ") && r != died);
+        bootout_and_wait(&p).unwrap();
+        let triggers = host::powershell(&format!("@((Get-ScheduledTask -TaskName '{TASK}').Triggers).Count"));
+        host::unregister(&p).unwrap();
+        assert!(died.starts_with("101 "), "the stand-in ended with an error: {died}");
+        assert_ne!(again, died, "nobody started the server again");
+        assert_eq!(triggers.as_deref().map(str::trim), Some("1"), "only the next sign-in starts a server the app stopped");
+    }
+
+    /// An antivirus scan that still reads one of the new files doesn't fail the update: by then the old server is
+    /// already stopped.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_still_being_scanned_does_not_fail_the_switch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it would stop the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = paths(&tmp("scanned"));
+        let staged = Staged { dir: runtime_root(&p).join("b2-x86_64.staged"), build: "b2-x86_64".into() };
+        fs::create_dir_all(&staged.dir).unwrap();
+        fs::write(staged.dir.join("python.exe"), "").unwrap();
+        // The switch asks PowerShell for the task's state before it renames; the first PowerShell takes the longest.
+        let _ = is_loaded();
+        let scan = fs::File::options().read(true).share_mode(1).open(staged.dir.join("python.exe")).unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(scan);
+        });
+        let switched = activate_runtime(&p, &staged);
+        scanner.join().unwrap();
+        assert_eq!(switched, Ok(()));
+        assert_eq!(current_build(&p).as_deref(), Some("b2-x86_64"));
+    }
+
     #[test]
     fn lan_ip_is_not_loopback() {
         if let Some(ip) = lan_ip() {

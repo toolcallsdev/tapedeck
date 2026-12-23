@@ -2608,6 +2608,71 @@ mod tests {
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
     }
 
+    /// A temporary home whose settings file holds `env`.
+    fn home_with_env(name: &str, env: &str) -> (Paths, PathBuf) {
+        let home = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
+        let p = local::paths(&home);
+        std::fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        std::fs::write(&p.env, env).unwrap();
+        local::save_port(&p, 4560).unwrap(); // not the default: a developer's own server may answer there
+        (p, home)
+    }
+
+    /// "You're offline" is about this computer's own way to YouTube. Only a server on this computer goes that way, and
+    /// one with a proxy doesn't either.
+    #[test]
+    fn the_offline_banner_is_only_for_a_server_that_uses_this_computers_own_internet() {
+        let no_way_to_youtube =
+            || Msg::Polled { healthy: None, online: false, disabled: false, lan: None, devices: None, power: None };
+        let mut app = test_app();
+        let (p, home) = home_with_env("offline", "TAPEDECK_PROXY=http://127.0.0.1:8080\n");
+        let (mut s, _) = Setup::boot_at(home.clone(), None, true, true);
+        for (mode, who) in [(Some(Mode::Remote), "a server elsewhere"), (None, "one signed in to on the login page"), (Some(Mode::Local), "a proxy")] {
+            s.mode = mode;
+            let _ = s.update(no_way_to_youtube(), &mut app);
+            assert!(!s.offline, "{who}: the music plays, and the banner says it can't");
+        }
+        std::fs::write(&p.env, "# TAPEDECK_PROXY=\n").unwrap();
+        let _ = s.update(no_way_to_youtube(), &mut app);
+        assert!(s.offline, "this computer's own server without a proxy");
+        let (mut first_run, _) = Setup::boot_at(home, None, false, false);
+        let _ = first_run.update(no_way_to_youtube(), &mut app);
+        assert!(first_run.offline, "the first screen");
+    }
+
+    /// The settings file that ships for the command line says `~/Music/navidrome`. The server reads `~` as the home
+    /// folder, so the app must too: a Mac app runs in `/`, where it can't make a folder named "~".
+    #[test]
+    fn a_music_folder_written_with_a_tilde_is_in_the_home_folder() {
+        let env = "TAPEDECK_LIBRARY=~/Music/navidrome\n";
+        let (p, home) = home_with_env("tilde", env);
+        let music = home.join("Music/navidrome");
+        let (s, _) = Setup::boot_at(home.clone(), None, false, false);
+        let Stage::Choose(c) = &s.stage else { panic!("the first screen is up") };
+        assert_eq!(c.existing.as_deref(), Some(music.as_path()), "the folder \"Get started\" uses");
+        // Later launches read the file themselves. This copy has no server inside, so setup stops after the folder.
+        assert!(prepare(p.clone(), home, None, None, None).is_err());
+        assert!(music.is_dir());
+        assert!(std::fs::read_to_string(&p.env).unwrap().starts_with(env), "their own line stays as they wrote it");
+    }
+
+    /// Setup runs again after an update. The drive with the music folder may not be connected just then: only downloads
+    /// need it. A folder picked on the first screen that can't be made is still an error.
+    #[test]
+    fn an_installed_app_starts_without_the_drive_its_music_is_on() {
+        let (p, home) = home_with_env("no-drive", "");
+        let drives = home.join("drives");
+        std::fs::write(&drives, "a file, so no folder can be made below it").unwrap();
+        let music = drives.join("USB").join("Music");
+        let r = prepare(p.clone(), home.clone(), Some(music.clone()), None, None);
+        assert!(matches!(&r, Err(Fault::Failed(m)) if m.starts_with("file error")), "a first run: {r:?}");
+        std::fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\n", music.display())).unwrap();
+        std::fs::create_dir_all(&p.runtime).unwrap();
+        std::fs::write(p.runtime.join("RUNTIME.json"), r#"{"version":"0.6.0","build":"t1","arch":"test"}"#).unwrap();
+        let r = prepare(p, home, None, None, None);
+        assert!(r.is_ok(), "the app stops at the setup screen: {r:?}");
+    }
+
     /// A first run (it began on the welcome) goes from sign-in to the onboarding's taste step, and writes the
     /// marker; the next launch of the same install shows no welcome and no onboarding.
     #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script

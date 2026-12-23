@@ -125,6 +125,29 @@ def test_your_library_is_read_again_when_an_import_is_complete():  # or its row 
     assert got == {"during": [], "after": ["playlists", "library"], "later": []}
 
 
+@needs_node
+@pytest.mark.parametrize(("change", "drawn"), [
+    ('pick(shown.extra(null, 0), "Remove from this playlist");', ["Road trip", ["Lantern"]]),
+    ('pick(shown.controls.find((c) => c && c.open).open({}), "Rename"); save("Summer");', ["Summer", ["Harbour", "Lantern"]]),
+], ids=["remove a song", "rename"])
+def test_a_changed_playlist_is_drawn_again_only_while_its_page_is_open(change, drawn):
+    got = playlist_page(f"""
+    await vMyPlaylist("td-1");
+    {change}
+    await settle();
+    answer();
+    await settle();
+    const stayed = [shown.title, shown.tracks];
+    {change}
+    await settle();
+    go("#/discover", "Home");  // before the server has answered
+    answer();
+    await settle();
+    console.log(JSON.stringify({{ stayed, went: shown.title }}));
+    """)
+    assert got == {"stayed": drawn, "went": "Home"}
+
+
 # /api/social/playlists asks the Backrooms, which here never answers; the rest comes at once.
 SILENT_BACKROOMS = """
 const TOKEN = "t", MINE = { list: [], off: false }, SOCIAL = { withMe: [] }, mine = [{ id: "td-1", name: "Morning", created: 1 }];

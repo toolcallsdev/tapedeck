@@ -2273,6 +2273,7 @@ async function openListMenu(anchor, id) {
 
 // One of your own playlists, or one shared with you. quiet: redraw in place (after a remove or a rename).
 async function vMyPlaylist(id, quiet = false) {
+  if (quiet && openPlaylistId() !== id) return;  // they went to another page while the change was saved
   const live = fresh(), asked = TOKEN, key = `my:${id}`, old = swrRead(key);
   const again = () => { loadPlaylists(); vMyPlaylist(id, true); };
   const draw = (d) => {

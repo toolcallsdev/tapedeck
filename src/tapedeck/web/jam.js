@@ -26,6 +26,7 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
     landing = false;
   }
   function start() {
+    if (audio.ended && target() > audio.duration - SEEK) return;  // over here, and the next song is on its way: play() would begin it again
     landing = true;
     align();
     const was = s;

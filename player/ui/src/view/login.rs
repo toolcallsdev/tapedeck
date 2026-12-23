@@ -90,6 +90,7 @@ impl App {
         let hint = row![
             w::t("Forgot the password? On the server, run ", th::SECONDARY_SM, th::TEXT_3),
             w::t("tapedeck account password owner", th::NUM, th::TEXT_2),
+            w::t("Or, in the Tapedeck app on that computer, open Manage server, Users and your name.", th::SECONDARY_SM, th::TEXT_3),
         ]
         .align_y(iced::Center)
         .wrap();

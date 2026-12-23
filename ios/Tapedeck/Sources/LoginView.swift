@@ -309,6 +309,8 @@ private struct LoginHelp: View {
                             .textSelection(.enabled)
                             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                             .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text("Or, in the Tapedeck app on that computer, open Manage server, Users and your name.")
+                            .font(DS.rowSubtitle).foregroundStyle(DS.text2)
                     }
                 }
                 .padding(DS.inset)

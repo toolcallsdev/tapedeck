@@ -701,6 +701,28 @@ fn a_cut_off_playlist_from_the_welcome_says_so() {
     assert_eq!(d.app.playlist_notes(), [Note::Truncated]);
 }
 
+/// The app's own server has no `tapedeck` command to type: your own page under Manage server hands out the one that works.
+#[test]
+fn your_own_page_hands_out_the_command_that_sets_your_password() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    d.app.admin.tab = crate::admin::Tab::Users;
+    d.app.admin.open = Some("owner".into());
+    for (command, buttons) in [(None, 0), (Some("tapedeck account password owner"), 1)] {
+        let me = serde_json::json!({ "account": "owner", "display_name": "Maya", "role": "owner", "you": true, "can": {"edit": true}, "password_command": command });
+        d.app.admin.users = Load::Ready(vec![serde_json::from_value(me).unwrap()]);
+        d.settle();
+        assert_eq!(d.find("Copy command").len(), buttons, "an older server sends no command");
+    }
+    d.shot("own-page");
+    let copy = d.at_text("Copy command");
+    d.click(copy);
+    assert!(toast_is(&d.app, "Command copied"), "{:?}", d.app.toast);
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {

@@ -1,4 +1,5 @@
 """Where a song's audio comes from: the library when its file is there, else YouTube, and one of the two for as long as it plays."""
+import os
 import re
 
 import pytest
@@ -81,3 +82,17 @@ def test_a_song_begun_from_youtube_plays_from_the_library_when_youtube_refuses(c
     assert part(client, "bytes=200000-200999")[0] == 502, "never bytes of another file in the middle of a song"
     assert part(client, "bytes=0-") == (206, f"bytes 0-{len(SAVED) - 1}/{len(SAVED)}", SAVED)
     assert part(client, "bytes=1000-1999") == (206, f"bytes 1000-1999/{len(SAVED)}", SAVED[1000:2000])
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads everything")
+@pytest.mark.parametrize("locked", ["song", "folder"])
+def test_a_song_whose_file_cannot_be_read_streams_from_youtube(client, tmp_path, locked):
+    song = save(tmp_path)
+    shut = song if locked == "song" else song.parent
+    shut.chmod(0)
+    try:
+        r = client.get(f"/api/stream/{VID}?t={OWNER}")
+    finally:
+        shut.chmod(0o755)
+    assert str(tmp_path) not in r.text, "the server's folder is nobody's business"
+    assert (r.status_code, r.content) == (200, STREAMED)

@@ -223,7 +223,7 @@ class Log:
 
     def have(self, video_id: str) -> Path | None:
         row = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchone()
-        return Path(row[0]) if row and Path(row[0]).exists() else None
+        return Path(row[0]) if row and os.path.exists(row[0]) else None  # Path.exists raises for a folder we can't open
 
     def add(self, job: int, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
         m = meta or {}

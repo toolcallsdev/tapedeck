@@ -1413,8 +1413,9 @@ def r_stream(request):
         streams.note_reading(player, False)
     if kind == "file":
         try:
-            st = os.stat(src)
-        except FileNotFoundError:
+            with open(src, "rb") as f:  # FileResponse opens it only after it has promised the song
+                st = os.fstat(f.fileno())
+        except OSError:
             src = None
         else:
             r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},

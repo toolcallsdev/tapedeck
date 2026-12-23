@@ -4,7 +4,8 @@
 //! - One output stream at a time. Tracks change by swapping what feeds the ring
 //!   buffer, never by reopening the device; only a speaker change (picked, or the
 //!   system default moving while "System default" is picked) reopens it.
-//! - A paused player lets the output go after a second (macOS): AirPods move to the phone only from a silent Mac.
+//! - A paused player lets the output go after a second (macOS, Windows): AirPods move to the phone only from a silent
+//!   Mac, and a Windows PC goes to sleep only when no output runs.
 //! - Headphones that go away pause the song (`outputs`); it never goes on by itself on the speakers.
 //! - The audio callback never locks, allocates or waits. It only pops samples.
 //! - Every gain change (pause, play, volume, seek, track change) is a short
@@ -82,10 +83,11 @@ const OPENED: u32 = u32::MAX;
 
 /// How long after a pause the output stops. Apple (WWDC23 session 10233): "avoid
 /// playing silence after the user pauses audio", at most two seconds; a Mac that plays on, even silence, keeps AirPods
-/// from switching to the iPhone. Only there: ALSA devices often can't stop and go on, and Windows' was not tried.
-#[cfg(target_os = "macos")]
+/// from switching to the iPhone. A running output, silent or not, also keeps a Windows PC from going to sleep. Not on
+/// Linux: ALSA devices often can't stop and go on.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const REST_AFTER: Option<Duration> = Some(Duration::from_secs(1));
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const REST_AFTER: Option<Duration> = None;
 
 /// State shared between the UI thread, the decoder thread and the audio callback.

@@ -138,9 +138,9 @@ code = ["desktop/src/main.rs::quiet"]
 
 [[feature]]
 name = "A paused player lets the output go"
-not_on = ["windows", "linux"]
+not_on = ["linux"]
 gap = true
-why = "Apple asks for it, so AirPods can switch to the iPhone. Elsewhere headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
+why = "Apple asks for it, so AirPods can switch to the iPhone, and a running output keeps a Windows PC awake. On Linux headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
 code = ["audio-native/src/lib.rs::REST_AFTER"]
 
 [[feature]]

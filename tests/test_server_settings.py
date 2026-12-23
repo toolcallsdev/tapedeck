@@ -134,7 +134,7 @@ def test_a_proxy_from_the_environment_cannot_be_changed_here(world):
     restart(world, TAPEDECK_PROXY=outside)
     for url in ("socks5h://127.0.0.1:1080", None):  # after a restart it would be the outside one again
         status, error = world.owner.refused("PUT", "/api/proxy", {"url": url})
-        assert status == 409 and "TAPEDECK_PROXY" in error
+        assert status == 400 and "TAPEDECK_PROXY" in error, "the apps show the server's words only for a 400"
     assert world.owner.ok("GET", "/api/proxy")["locked"] is True
     assert config.proxy() == outside and "PROXY" not in world.file.read_text()
 

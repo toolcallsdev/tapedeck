@@ -445,6 +445,13 @@ impl Default for Gate {
     }
 }
 
+/// How long a server that gave no answer is left alone before the queued link is handled again.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+
+fn later(seq: u64) -> Task<Msg> {
+    crate::setup::blocking(|| std::thread::sleep(AGAIN)).map(move |_| Msg::Backrooms(Event::Again(seq)))
+}
+
 /// `scope` reads the port file and runs lsof (or reads /proc, or the TCP table): off the UI thread.
 async fn scope_off_thread(server: url::Url, gate: Gate) -> Scope {
     let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -486,6 +493,8 @@ pub enum Event {
     Loaded(u64, String, Option<Track>),
     /// Where the queued link `.0` may go.
     Scoped(u64, Scope),
+    /// The server gave no answer about the queued link `.0` a while ago.
+    Again(u64),
 }
 
 fn follow_stream(origin: String, host: String, token: String, generation: u64) -> impl iced::futures::Stream<Item = Event> {
@@ -738,10 +747,8 @@ impl Bridge {
         let url = server.url("", &[]);
         let takes = takes_link(server.url("api/whoami", &[]), server.token().unwrap_or_default().to_owned());
         self.checking = Some((seq, server, c));
-        Task::future(async move {
-            let scope = if takes.await == Some(false) { Scope::Refuse } else { scope_off_thread(url, gate).await };
-            Msg::Backrooms(Event::Scoped(seq, scope))
-        })
+        Task::future(async move { Some(if takes.await? { scope_off_thread(url, gate).await } else { Scope::Refuse }) })
+            .then(move |scope| scope.map_or_else(|| later(seq), |scope| Task::done(Msg::Backrooms(Event::Scoped(seq, scope)))))
     }
 
     fn scoped(&mut self, app: &mut App, seq: u64, scope: Scope) -> Task<Msg> {
@@ -768,13 +775,15 @@ impl Bridge {
                 .and_then(|new| Task::done(Msg::Backrooms(new)))
             }
             Step::Put => share(&server, Some(c)),
-            Step::Pause => Task::future(async move {
-                if pause_request(url.clone(), token.clone(), linked, true).await == Some(405) {
-                    share_request(url, token, None).await;
+            // The server shares what the phone plays until it has heard of the pause: said again while it gives no answer.
+            pause @ (Step::Pause | Step::Delete) => Task::future(async move {
+                let mut said = if pause == Step::Pause { pause_request(url.clone(), token.clone(), linked, true).await } else { Some(405) };
+                if said == Some(405) {
+                    said = share_request(url, token, None).await;
                 }
+                said
             })
-            .discard(),
-            Step::Delete => share(&server, None),
+            .then(move |said| if said.is_some_and(|status| status < 500) { Task::none() } else { later(seq) }),
             Step::Nothing => Task::none(),
             Step::Ask { question, keep } => {
                 self.asking = Some((server, keep));
@@ -871,6 +880,11 @@ impl Bridge {
             }
             Event::Answer(yes) => self.answer(app, yes),
             Event::Scoped(seq, scope) => self.scoped(app, seq, scope),
+            // Unless a newer press is queued or on its way: a late pause must not undo a Resume.
+            Event::Again(seq) if seq == self.check_seq && self.share.is_none() => {
+                self.share = self.writer.as_ref().map(|w| (w.local.clone(), w.connection.clone()));
+                Task::none()
+            }
             Event::Ended(link) if self.writer.as_ref().is_some_and(|w| link_id(&w.connection) == link) => self.ended(app),
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
@@ -1266,8 +1280,13 @@ mod tests {
             assert!(run(bridge.update(&mut app, event)).is_empty());
         }
         assert!(bridge.checking.is_some());
+        // Nor is it handled again after a server that gave no answer.
+        let _ = bridge.update(&mut app, Event::Again(1));
+        assert!(bridge.share.is_none());
         let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
         assert!(bridge.checking.is_none() && bridge.asking.is_none());
+        let _ = bridge.update(&mut app, Event::Again(2));
+        assert!(bridge.share.is_none());
     }
 
     #[test]
@@ -1350,6 +1369,7 @@ mod tests {
     }
 
     /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks status and body by a request's first line.
+    /// Without a status it hangs up.
     fn both(answer: fn(&str) -> (&'static str, &'static str)) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -1366,6 +1386,9 @@ mod tests {
                 let Some(line) = head.lines().next().map(|l| l.trim_end_matches(" HTTP/1.1").to_owned()) else { continue };
                 let (status, body) = answer(&line);
                 log.lock().unwrap().push(line);
+                if status.is_empty() {
+                    continue;
+                }
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
@@ -1481,6 +1504,34 @@ mod tests {
             let puts = seen.lock().unwrap().drain(..).filter(|l| l.starts_with("PUT ")).count();
             assert_eq!((app.backrooms.as_ref().unwrap().asking.is_some(), puts), (asked, sent), "owner: {owner}, on the server's computer: {own_computer}");
         }
+    }
+
+    /// Pause sharing pressed while the server can't be reached: until it hears of it, it shares what the phone plays.
+    #[test]
+    fn a_pause_the_server_did_not_get_is_sent_again() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static HEARD: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match ASKED.fetch_add(1, Ordering::SeqCst) {
+            0 => ("", ""),
+            2 => ("502 Bad Gateway", ""),
+            _ => {
+                HEARD.fetch_or(line.starts_with("PATCH "), Ordering::SeqCst);
+                ("200 OK", "{}")
+            }
+        });
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
+        bridge.share = None; // the server has its copy
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        for _ in 0..3 {
+            settle(&mut bridge, &mut app);
+        }
+        assert!(app.backrooms.as_ref().unwrap().paused && HEARD.load(Ordering::SeqCst), "Settings says paused, the server heard {:?}", seen.lock().unwrap());
+        let asked = seen.lock().unwrap().len();
+        settle(&mut bridge, &mut app);
+        assert_eq!(seen.lock().unwrap().len(), asked, "once it has heard, nothing more goes");
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.

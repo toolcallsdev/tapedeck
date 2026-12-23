@@ -70,6 +70,7 @@ LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen witho
 RECENT_ROW = 20  # songs in Discover's Recently played
 PROFILE_PLAYLISTS = 12  # with covers; my_playlists has them all. The desktop app 0.6.0 loads these ahead of the covers on screen
 PORTRAIT_WAIT = 3.0  # seconds a page waits for the next artist picture before it goes without the rest
+LOOKUP_FAILURES = 3  # songs in a row YouTube Music may fail to look up before a Spotify page stops asking for more
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
 _visitor: Visitor | None = None
@@ -490,7 +491,7 @@ def run_job(tracks: Iterable[Track], log: Log, ytm: YTM, job: int | None = None,
     return job, done, [*lost, *failed]
 
 
-def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
+def undo_job(job: int, log: Log, say=lambda msg: None, scan=_scan_async) -> int:
     j = log.job(job)
     if j and j.get("status") in ("queued", "running"):
         raise Conflict(f"job {job} is still {j['status']}; undo it when it has finished")
@@ -531,7 +532,7 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
                 raise
         say(f"removed {f}")
     log.forget_job(job, kept)
-    _scan_async(say)
+    scan(say)
     return removed
 
 
@@ -899,19 +900,38 @@ class Deck:
     def _liked(self) -> set[str]:
         return self.store.liked() if self.scope == "owner" or self.perms.get("likes") else set()
 
-    def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
+    def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50, page: bool = False) -> list[tuple[dict, dict]]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
-        and returning `(source_dict, resolved_ytm_dict)` pairs."""
+        and returning `(source_dict, resolved_ytm_dict)` pairs. A song whose lookup failed is left out. `page`: the songs are
+        what somebody opened or searched for, so an outage raises Unreachable instead of reading as an empty or short list."""
         items = [t.to_dict() if isinstance(t, Track) else dict(t) for t in tracks[:limit]]
         if not items:
             return []
+        failed: list[Exception] = []
+        in_a_row, down = 0, threading.Event()
+
+        def look_up(s: Store, t_dict: dict) -> dict | None:
+            nonlocal in_a_row
+            if down.is_set():
+                return None
+            try:
+                hit, asked = match_cached_status(self.ytm, s, t_dict)
+                if asked:  # not one remembered from before
+                    in_a_row = 0
+                return hit
+            except Exception as e:  # noqa: BLE001 - one song's trouble; what it means for the page is decided below
+                failed.append(e)
+                in_a_row += 1
+                if in_a_row >= LOOKUP_FAILURES:
+                    down.set()
+                return None
 
         def match_one(t_dict: dict) -> tuple[dict, dict] | None:
             if t_dict.get("video_id"):
                 return t_dict, t_dict
             # Each io_pool worker thread reuses its own thread-local pooled SQLite connection without closing it per track.
             s = Store(account=self.account)
-            hit = resolve_outside(self.ytm, s, t_dict)
+            hit = look_up(s, t_dict) if page else resolve_outside(self.ytm, s, t_dict)
             if hit and not hit.get("cover") and t_dict.get("cover"):
                 hit = {**hit, "cover": t_dict["cover"]}
             return (t_dict, hit) if hit else None
@@ -925,11 +945,15 @@ class Deck:
             if pair and pair[1].get("video_id") and pair[1]["video_id"] not in seen:
                 seen.add(pair[1]["video_id"])
                 out.append(pair)
+        if failed:
+            logger.warning("%d lookups on YouTube Music failed: %s", len(failed), config.scrub_proxy_secrets(repr(failed[-1])))
+            if down.is_set() or not out:
+                raise Unreachable(importer.DOWN["youtube"])  # what was found is kept, so trying again goes on from there
         return out
 
-    def _resolve_tracks_parallel(self, tracks: list[Track | dict], limit: int = 50) -> list[dict]:
+    def _resolve_tracks_parallel(self, tracks: list[Track | dict], limit: int = 50, page: bool = False) -> list[dict]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order."""
-        return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit)]
+        return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit, page=page)]
 
     # catalog: public, same for everyone, never filtered (see privacy.py)
     def search(
@@ -954,13 +978,18 @@ class Deck:
                 logger.warning("Spotify search unavailable: %s", config.scrub_proxy_secrets(str(e)))
                 raise Unreachable(spotify.DOWN) from e
             if kind == "songs":
-                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 10)))
+                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 10), page=True))
                 if self.scope == "owner":
                     self._prefetch_ids([t["video_id"] for t in songs if t.get("video_id")][:3])
                 return songs
             if kind in ("albums", "artists", "playlists"):
                 return self._catalog((cat.get(kind) or [])[:lim])
-            songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 8)))
+            try:
+                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 8), page=True))
+            except Unreachable:
+                if not any(cat.get(k) for k in ("albums", "artists", "playlists")):
+                    raise
+                songs = []  # the rest is Spotify's own answer
             found = {
                 "songs": songs,
                 "albums": self._catalog((cat.get("albums") or [])[:lim]),
@@ -1015,7 +1044,7 @@ class Deck:
     def album(self, album_id: str) -> dict:
         if found := self._spotify_album(album_id):
             name, wanted = found
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted), page=True)
             artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
             if not artists and tracks:
                 artists = list(tracks[0].get("artists") or [])[:3]
@@ -1039,16 +1068,17 @@ class Deck:
                 raise Unreachable(spotify.DOWN) from e
             if not wanted:
                 raise NotFound("Spotify artist not found")
-            tracks = self._resolve_tracks_parallel(wanted, limit=20)
             meta_fn = getattr(out_src, "artist_meta_by_id", None)
             canon_name, canon_cover = meta_fn(m.group(2)) if callable(meta_fn) else (None, None)
             counts: dict[str, int] = {}
             for t in wanted:
                 for a in (t.artists or []):
                     counts[a] = counts.get(a, 0) + 1
-            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else (
-                (tracks[0].get("artists") or ["Spotify Artist"])[0] if tracks else "Spotify Artist"
-            ))
+            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else "Spotify Artist")
+            # The radio mixes in other artists, and the page lists every song as this one's. Its credits are split at commas.
+            names = {key(a) for a in outside._artists(name)}
+            own = [t for t in wanted if names <= {key(a) for a in t.artists or []}]
+            tracks = self._resolve_tracks_parallel(own, limit=20, page=True)
             cover = canon_cover or next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"artist_id": artist_id, "name": name, "cover": cover,
                     "songs": self._catalog(tracks), "albums": [], "singles": [], "related": []}
@@ -1077,14 +1107,14 @@ class Deck:
     def playlist(self, playlist_id: str) -> dict:
         m = SPOTIFY_BROWSE_ID.fullmatch(playlist_id) if isinstance(playlist_id, str) else None
         if m and m.group(1) == "playlist":
-            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
+            name, wanted, truncated = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
             for t in wanted:
                 if t.artists:
                     t.artists = outside._artists(t.artists[0])
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted), page=True)
             cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
-                    "tracks": self._catalog(tracks)}
+                    "truncated": truncated, "tracks": self._catalog(tracks)}
         p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
                 "tracks": self._catalog(tracks[:importer.IMPORT_LIMIT])}

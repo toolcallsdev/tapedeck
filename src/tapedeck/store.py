@@ -2034,6 +2034,7 @@ class Store:
     # ---- Profile page ------------------------------------------------------------------------
     UNKNOWN_LENGTH = 600.0    # a play whose song length isn't known counts at most 10 minutes
     LONGEST_PLAY = 1800.0     # and no play counts more than 30, whatever the gaps say
+    FINISH_AT = 0.9           # the apps send "finish" at 90% of a song, which then plays on
     STREAK_DAYS_MAX = 400     # a streak is counted over at most this many days (bounded read)
     RECENT_DAYS = 90          # "Recently played" looks this far back
 
@@ -2042,15 +2043,17 @@ class Store:
         """account -> (plays, minutes) between `since` and `now`, for everyone or one account: `account` must be this
         store's own. An encrypted account is missing from everyone's.
 
-        Minutes are estimated from the event stream: a play lasts until the next play, finish or skip, at most the
-        song's length (10 minutes when unknown) and at most 30 minutes."""
+        Minutes are estimated from the event stream: a play lasts until the next play or skip, and one with a finish the
+        whole song unless they came sooner; at most the song's length (10 minutes when unknown) and at most 30 minutes.
+        recap.build counts the same way."""
         now = time.time() if now is None else now
         rows = (self.heard if account else self.db).execute(
-            "SELECT account, COUNT(*), SUM(MAX(0, MIN(until - ts, COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
-            " SELECT account, event, ts, duration, LEAD(ts, 1, ?) OVER (PARTITION BY account ORDER BY ts, rowid) AS until"
-            " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')"
-            + (" AND account=?" if account else "") + ") WHERE event='play' GROUP BY account",
-            (self.UNKNOWN_LENGTH, self.LONGEST_PLAY, now, since, now, *([account] if account else [])))
+            "SELECT account, COUNT(*), SUM(MAX(0, MIN(CASE stop WHEN 'finish' THEN MIN((until - ts) / ?, later - ts) ELSE until - ts END,"
+            " COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
+            " SELECT account, event, ts, duration, LEAD(event) OVER w AS stop, LEAD(ts, 1, ?) OVER w AS until, LEAD(ts, 2, ?) OVER w AS later"
+            " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')" + (" AND account=?" if account else "")
+            + " WINDOW w AS (PARTITION BY account ORDER BY ts, rowid)) WHERE event='play' GROUP BY account",
+            (self.FINISH_AT, self.UNKNOWN_LENGTH, self.LONGEST_PLAY, now, now, since, now, *([account] if account else [])))
         return {r[0]: (r[1], round(r[2] / 60)) for r in rows}
 
     def profile_stats(self, now: float | None = None) -> dict:

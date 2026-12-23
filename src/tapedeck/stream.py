@@ -1,5 +1,6 @@
 """Resolve a YouTube Music track to its raw audio file URL. No ad pipeline is involved."""
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -276,4 +277,8 @@ def play(url: str, title: str = "") -> int:
         cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", url]
     else:
         raise SystemExit("Install mpv or ffmpeg (ffplay) to play locally, or use --url.")
-    return subprocess.call(cmd)
+    proxy = config.proxy()
+    if proxy and not proxy.startswith("http://"):  # they would skip any other kind and go out directly, without a word
+        raise SystemExit("mpv and ffplay can only use an http:// proxy, and TAPEDECK_PROXY is another kind. "
+                         "Play it in the web app, which goes through it.")
+    return subprocess.call(cmd, env={**os.environ, "http_proxy": proxy} if proxy else None)  # not an argument: those are public

@@ -275,7 +275,7 @@ def let_go(account: str, player: int) -> None:
 
 def report(account: str, now, clock: float | None = None, player: int | None = None) -> dict:
     """A device says what it plays (`now`), or that it plays nothing (None)."""
-    at = time.monotonic() if clock is None else clock
+    at = time.time() if clock is None else clock  # not monotonic: that stands still while the computer sleeps
     song = None if now is None else _song(now)
     with _acct_lock(account):
         link = Store(account=account).backrooms()
@@ -310,7 +310,7 @@ def recheck(account: str) -> None:
 
 def tick(clock: float | None = None) -> int:
     """Keep each playing song alive in Backrooms until its end; a sleeping phone page sends nothing."""
-    at = time.monotonic() if clock is None else clock
+    at = time.time() if clock is None else clock
     sent = 0
     with _lock:
         accounts = list(_seen.keys())

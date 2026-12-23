@@ -201,6 +201,17 @@ def test_keepalive_holds_a_playing_song_until_its_end(wire):
     assert len(wire.calls) == 3
 
 
+def test_a_song_from_before_the_server_slept_is_not_shown_after_it_wakes(wire, monkeypatch):
+    clock = {"time": 1_800_000_000.0, "monotonic": 5000.0}
+    monkeypatch.setattr(backrooms, "time", SimpleNamespace(time=lambda: clock["time"], monotonic=lambda: clock["monotonic"]))
+    backrooms.Store().set_backrooms(LINK)
+    assert backrooms.report("owner", SONG) == {"shared": True}
+    clock["time"] += 9 * 3600  # asleep: only the clock on the wall goes on
+    for k in clock:
+        clock[k] += 101
+    assert backrooms.tick() == 0 and len(wire.calls) == 1, "it ended hours ago"
+
+
 def test_infinite_numbers_are_a_400_not_a_crash(client, wire):
     client.put("/api/backrooms", headers=H, json=LINK)
     raw = '{"now": {"video_id": "dQw4w9WgXcQ", "title": "t", "position_ms": Infinity, "paused": false}}'
@@ -321,7 +332,7 @@ def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client
     now(client, SONG)
     assert now(client, other, LAPTOP).json() == {"shared": False}
     assert [b["title"] for _, _, _, b in wire.calls] == ["Never Gonna"]
-    assert backrooms.tick(clock=time.monotonic() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
+    assert backrooms.tick(clock=time.time() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
     now(client, {**SONG, "paused": True})
     now(client, other, LAPTOP)
     assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"
@@ -333,7 +344,7 @@ def test_two_tabs_of_one_browser_are_two_players(client, wire):
     client.put("/api/backrooms", headers=H, json=LINK)
     now(client, SONG, LAPTOP, page=0.1)
     assert now(client, {**SONG, "video_id": "M7lc1UVf-VE", "paused": True}, LAPTOP, page=0.2).json() == {"shared": False}
-    assert backrooms.tick(clock=time.monotonic() + 101) == 1
+    assert backrooms.tick(clock=time.time() + 101) == 1
 
 
 @pytest.mark.parametrize("cued", [SONG["video_id"], "M7lc1UVf-VE"], ids=["paused", "taken out of the queue"])
@@ -347,7 +358,7 @@ def test_a_song_its_device_no_longer_plays_is_not_kept_alive(client, wire, cued,
         client.post("/api/social/now", headers=MAC_APP, json={"now": {**SONG, "video_id": "L_jWHffIx5E", "title": "Mine"}})
     now(client, {**SONG, "video_id": cued, "paused": True})
     assert [m for _, _, m, _ in wire.calls] == ["PUT"] * (1 if mac_app_plays else 2), "nothing in the place of the Mac app's song"
-    assert backrooms.tick(clock=time.monotonic() + 101) == 0
+    assert backrooms.tick(clock=time.time() + 101) == 0
 
 
 def test_a_link_that_has_ended_is_not_taken(client, wire):

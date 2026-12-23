@@ -193,6 +193,53 @@ def test_cli_get_stopped_with_ctrl_c_closes_its_download_and_undo_works(terminal
     assert not song.exists() and Log().job(job["id"])["status"] == "undone"
 
 
+def test_cli_undo_waits_for_navidrome_to_be_told(terminal, tmp_path, monkeypatch, capsys):
+    """The process ends with the command, and a thread left behind ends with it."""
+    import time
+
+    from tapedeck import cli, navidrome
+    from tapedeck.library import Log
+
+    song = tmp_path / "Artist" / "Album" / "01 Song.m4a"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"audio")
+    job = Log().new_job(label="Song", status="done")
+    Log().add(job, "aaaaaaaaaaa", None, song, {"title": "Song", "artist": "Artist", "album": "Album"})
+    monkeypatch.setattr(navidrome, "configured", lambda: True)
+    monkeypatch.setattr(navidrome, "scan", lambda: time.sleep(0.3) or "scan started")
+    cli.main(["undo", str(job)])
+    assert not song.exists() and "navidrome: scan started" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("player", ["mpv", "ffplay"])
+def test_cli_play_goes_through_the_proxy_too(terminal, tmp_path, monkeypatch, player):
+    import json
+    import sys
+
+    from tapedeck import cli, stream
+
+    started, sound = tmp_path / "started.json", "https://rr1.googlevideo.example/videoplayback?ip=203.0.113.9"
+    fake = tmp_path / "bin" / player
+    fake.parent.mkdir()
+    fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                    f"json.dump([sys.argv[1:], os.environ.get('http_proxy')], open({str(started)!r}, 'w'))\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.setattr(stream, "resolve", lambda video_id: sound)
+    for proxy in ("http://maya:secret@127.0.0.1:18080", None):
+        monkeypatch.setenv("TAPEDECK_PROXY", proxy or "")
+        cli.main(["play", "aaaaaaaaaaa"])
+        args, told = json.loads(started.read_text())
+        assert args[-1] == sound and told == proxy
+        assert "secret" not in str(args), "a password would show in the process list"
+    started.unlink()
+    monkeypatch.setenv("TAPEDECK_PROXY", "socks5://127.0.0.1:1080")  # neither player can: better silence than the own address
+    with pytest.raises(SystemExit, match="http:// proxy"):
+        cli.main(["play", "aaaaaaaaaaa"])
+    assert not started.exists()
+
+
 def test_cli_status_lists_the_downloads_for_an_agent_too(deck_env, tmp_path, monkeypatch, capsys):
     from tapedeck import cli
     from tapedeck.library import Log

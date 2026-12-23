@@ -9758,7 +9758,7 @@ mod tests {
         let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
         let _ = app.update(refused);
         let import = &app.onboarding.as_ref().unwrap().import;
-        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then try this link again.")), "{import:?}");
     }
 
     #[test]
@@ -10451,6 +10451,24 @@ mod tests {
             let _ = app.update(imported);
             assert_eq!(app.pl_sync.list.0, asked);
         }
+    }
+
+    /// One playlist is done and another link is in the field: Continue brings that one over too, and no link twice.
+    #[test]
+    fn continue_imports_a_second_link_after_the_first_is_done() {
+        const SECOND: &str = "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd";
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = app.update(Message::Onboard(Ob::Link(LINK.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1);
+        let _ = app.update(answer(&app, Ob::Imported(Ok(started("td-1", 2, false)))));
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 2, 0)))));
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 0, "that one is done");
+        let _ = app.update(Message::Onboard(Ob::Back));
+        let _ = app.update(Message::Onboard(Ob::Link(SECOND.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1, "the second link never left the app");
+        assert_eq!(app.onboarding.as_ref().unwrap().imported.as_deref(), Some(SECOND));
     }
 
     /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.

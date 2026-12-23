@@ -341,6 +341,9 @@ impl App {
             ]
             .spacing(th::S14),
         );
+        if let Some(refused) = o.refused() {
+            content = content.push(Space::new().height(th::S24)).push(w::t(refused, th::SECONDARY, th::WARN));
+        }
         let title = ob::title(&[("Listen on your ", false), ("phone", true)], th::PAGE_TITLE);
         let pane = self.pane(o, title, "Open Tapedeck in your phone's browser. Add it to your Home Screen to use it like an app.", content.into());
         let right: El<'a> = match &o.qr {
@@ -411,6 +414,9 @@ impl App {
         let mut middle = column![].spacing(th::S12);
         if o.seed_failed {
             middle = middle.push(w::t("Your picks didn't save. Discover starts from YouTube Music's home until you play a few songs.", th::SECONDARY, th::WARN));
+        }
+        if let Some(refused) = o.refused() {
+            middle = middle.push(w::t(refused, th::SECONDARY, th::WARN));
         }
         if cards.is_empty() {
             middle = middle.push(w::t("Discover fills in as soon as Tapedeck reaches YouTube Music.", th::SECONDARY, th::TEXT_2));

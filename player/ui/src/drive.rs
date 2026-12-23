@@ -648,6 +648,35 @@ fn the_sign_in_form_leads_back_to_a_server_on_this_computer() {
     assert!(matches!(out[..], [Message::SetUpHere]), "{out:?}");
 }
 
+/// Continue with a link the server refuses (a playlist that is still private) goes on, and the next steps say why nothing was
+/// imported. Tapedeck itself says it when the welcome was closed before the answer.
+#[test]
+fn a_link_refused_after_continue_is_said() {
+    let said = "YouTube Music won't show this playlist: it's private or it doesn't exist. In YouTube Music, set its privacy to Public or Unlisted.";
+    let line = format!("Can't import that link: {said}");
+    for closed_first in [false, true] {
+        let mut d = Drive::new(Size::new(980.0, 660.0));
+        d.app.client = answering("400 Bad Request", serde_json::json!({ "error": said })).0;
+        let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+        let refused = run(d.app.update(Message::Onboard(Ob::Next)), 1).remove(0);
+        if closed_first {
+            let _ = d.app.update(Message::Onboard(Ob::Finish));
+            let _ = d.app.update(refused);
+            assert!(toast_is(&d.app, &line), "{:?}", d.app.toast);
+            continue;
+        }
+        let _ = d.app.update(refused);
+        for step in [Step::Phone, Step::Done] {
+            assert_eq!(d.app.onboarding_step(), Some(step));
+            d.frame();
+            d.shot(&format!("refused-{step:?}"));
+            assert_eq!(d.find(&line).len(), 1, "{step:?}");
+            let _ = d.app.update(Message::Onboard(Ob::Next));
+        }
+    }
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {

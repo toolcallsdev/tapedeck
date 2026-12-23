@@ -218,6 +218,14 @@ impl Onboarding {
             && self.polls < IMPORT_POLL_MAX
     }
 
+    /// The server refused the link (nothing was ever read of a playlist): the steps after the playlists step say so.
+    pub fn refused(&self) -> Option<String> {
+        match &self.import {
+            Some(Load::Failed(e)) if self.polls == 0 => Some(cant_import(e)),
+            _ => None,
+        }
+    }
+
     /// The line under the taste field.
     pub fn picks_line(&self) -> String {
         match self.picks.len() {
@@ -232,6 +240,10 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn cant_import(why: &str) -> String {
+    format!("Can't import that link: {why}")
+}
+
 impl App {
     /// The onboarding's own messages (steps 3 to 6, and a replay).
     pub(crate) fn onboard(&mut self, m: Msg) -> Task<Message> {
@@ -243,11 +255,17 @@ impl App {
             return self.enter_step(step);
         }
         if let Msg::Answer(from, m) = m {
-            // An import goes on without the welcome, which may have closed by now: its playlist is in Your Library either way.
-            let made = matches!(*m, Msg::Imported(Ok(_))) && self.client.token().is_some();
-            let list = if made { self.reload_playlists() } else { Task::none() };
-            let step = if self.onboarding.as_ref().is_some_and(|o| o.id == from) { self.onboard(*m) } else { Task::none() };
-            return Task::batch([step, list]);
+            // An import goes on without the welcome, which may have closed by now: its playlist is in Your Library either way,
+            // and why a link was refused is said either way.
+            let open = self.onboarding.as_ref().is_some_and(|o| o.id == from);
+            let import = match &*m {
+                Msg::Imported(_) if self.client.token().is_none() => Task::none(),
+                Msg::Imported(Ok(_)) => self.reload_playlists(),
+                Msg::Imported(Err(e)) if !open => self.toast(cant_import(e)),
+                _ => Task::none(),
+            };
+            let step = if open { self.onboard(*m) } else { Task::none() };
+            return Task::batch([step, import]);
         }
         let Some(o) = self.onboarding.as_mut() else { return Task::none() };
         let c = self.client.clone();
@@ -267,8 +285,12 @@ impl App {
                             answer(Msg::Seeded(r))
                         }));
                     }
-                    // Continue with a pasted link starts the import; it keeps going on the next steps.
-                    Step::Playlists if !skip && o.import.is_none() && !o.link.trim().is_empty() => {
+                    // Continue with a pasted link starts its import, unless that one is running or done; it keeps going on the next steps.
+                    Step::Playlists
+                        if !skip
+                            && !o.link.trim().is_empty()
+                            && (o.import.is_none() || o.refused().is_some() || o.imported.as_deref() != Some(o.link.trim())) =>
+                    {
                         tasks.push(self.onboard(Msg::Import));
                     }
                     Step::Done => return self.onboard(Msg::Finish),
@@ -374,7 +396,7 @@ impl App {
                     c.import_playlist(&link, None).await.map_err(|e| match e {
                         // The server allows one import per person at a time (and a few on the server).
                         tapedeck_core::Error::Said(409, _) => {
-                            "Another playlist is still importing. Wait for it to finish, then press Return again.".to_owned()
+                            "Another playlist is still importing. Wait for it to finish, then try this link again.".to_owned()
                         }
                         e => err(e),
                     })

@@ -674,7 +674,7 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
     ) {
         let b = layout.bounds();
         self.pop.step(event, shell);
-        if let iced::Event::Mouse(mouse::Event::ButtonPressed(_)) = event
+        if let iced::Event::Mouse(mouse::Event::ButtonPressed(_)) | iced::Event::Touch(iced::touch::Event::FingerPressed { .. }) = event
             && !cursor.is_over(b)
         {
             shell.publish(self.dismiss.clone());

@@ -269,6 +269,61 @@ fn cards_rows_and_the_player_work_under_the_mouse_and_a_finger() {
     assert_eq!(d.app.audio.is_playing(), was, "a tap the system took back is not");
 }
 
+/// What the app hears of an event anywhere in its window.
+fn heard(app: &App, event: Event) -> Vec<Message> {
+    use iced::advanced::subscription::{Event as Sub, into_recipes};
+    use iced::futures::{StreamExt, stream};
+    let listener = into_recipes(app.subscription()).into_iter().next().expect("it listens");
+    let e = Sub::Interaction { window: window::Id::unique(), event, status: iced::event::Status::Ignored };
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(listener.stream(stream::iter([e]).boxed()).collect())
+}
+
+/// A song of the queue that is dragged with a finger drops when the finger is gone.
+#[test]
+fn a_song_dragged_with_a_finger_drops_when_it_is_lifted() {
+    use iced::touch::Event as Touch;
+    let id = iced::touch::Finger(1);
+    for lost in [false, true] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::PlayList((0..6).map(|i| song(&format!("q{i}"), "c")).collect(), 0));
+        let _ = d.app.update(Message::Go(Route::Queue));
+        d.settle();
+        let from = d.at_text(&th::icon::HANDLE.to_string());
+        let position = Point::new(from.x, from.y + 2.0 * th::QUEUE_ROW);
+        d.at = mouse::Cursor::Available(from);
+        d.send(&[Event::Touch(Touch::FingerPressed { id, position: from })]);
+        assert!(d.app.drag.is_some(), "the finger picks the song up");
+        d.frame();
+        d.at = mouse::Cursor::Available(position);
+        d.send(&[Event::Touch(Touch::FingerMoved { id, position })]);
+        let gone = Event::Touch(if lost { Touch::FingerLost { id, position } } else { Touch::FingerLifted { id, position } });
+        d.send(std::slice::from_ref(&gone));
+        for m in heard(&d.app, gone) {
+            let _ = d.app.update(m);
+        }
+        let queued: Vec<_> = d.app.upcoming().filter_map(|t| t.video_id.clone()).collect();
+        assert_eq!((d.app.drag.is_some(), &queued[..3]), (false, &["q2", "q3", "q1"].map(String::from)[..]), "lost: {lost}");
+    }
+}
+
+/// A tap beside an open menu closes it and does nothing else, as a click does.
+#[test]
+fn a_tap_beside_an_open_menu_only_closes_it() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let row = d.at_text("genius-mix5");
+    d.move_to(row);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    d.settle();
+    assert!(d.app.menu.is_some());
+    // Another song, in the first column: the menu hangs under the third one.
+    let (id, position) = (iced::touch::Finger(1), d.at_text("genius-mix0"));
+    d.at = mouse::Cursor::Available(position);
+    d.send(&[Event::Touch(iced::touch::Event::FingerPressed { id, position })]);
+    d.send(&[Event::Touch(iced::touch::Event::FingerLifted { id, position })]);
+    assert_eq!((d.app.menu.is_some(), d.app.queue.current().is_some()), (false, false), "(menu open, a song plays)");
+}
+
 #[test]
 fn the_seek_bar_and_the_volume_follow_a_drag() {
     let mut d = home(Size::new(1440.0, 900.0));

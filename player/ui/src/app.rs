@@ -6318,8 +6318,9 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = iced::event::listen_with(|e, status, _| match e {
             Event::Keyboard(k) => Some(Message::Key(k, status == iced::event::Status::Captured)),
-            // A drag on the Queue page ends wherever the button comes up.
-            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
+            // A drag on the Queue page ends wherever the button comes up, or the finger.
+            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => Some(Message::DragEnd),
             Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
             Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
             _ => None,

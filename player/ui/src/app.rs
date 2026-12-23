@@ -2649,6 +2649,7 @@ impl App {
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
         self.list_view.0 = 0.0;
+        self.book_page_opens();
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
@@ -4565,7 +4566,7 @@ impl App {
                 let fx = match r {
                     Ok(more) => {
                         let t = self.want_covers(more.iter(), PX_SMALL, false);
-                        let fx = self.queue.autoplay_arrived(g, more);
+                        let fx = self.queue_goes_on(|q| q.autoplay_arrived(g, more));
                         return Task::batch([self.run(fx), t]);
                     }
                     Err(_) => self.queue.autoplay_failed(g),
@@ -5622,7 +5623,7 @@ impl App {
         self.jam_tick();
         let moved_on = finished && !self.held_at_end && self.following.is_none();
         if moved_on {
-            fx.extend(self.queue.on_ended());
+            fx.extend(self.queue_goes_on(Queue::on_ended));
         }
         // Lyric line change starts its 180 ms highlight.
         if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {

@@ -518,6 +518,23 @@ fn a_slow_book_does_not_replace_what_was_chosen_meanwhile() {
     assert_ne!(slow(&|r| r.say(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 0.0)))))).as_deref(), Some(TIME_MACHINE));
     assert_eq!(slow(&|r| r.d.app.following = Some("host".into())), None);
     assert_eq!(slow(&|r| r.say(book_msg(Bk::Play("7bfbf60a".into(), None)))), None, "the second book pressed is the one that comes");
+    // A song that ends and gives way to the next one is nobody's choice; Next is.
+    let song_first = |then: &dyn Fn(&mut Reader)| {
+        let mut r = Reader::at_book(WIDE);
+        r.say(Message::PlayList(vec![song("s1", "c"), song("s2", "c")], 0));
+        r.answers();
+        let asked = r.asks(|r| r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None))));
+        drop(r.asks(|r| then(r)));
+        r.answer(asked);
+        r.d.app.current_track().and_then(Track::play_id).map(str::to_owned)
+    };
+    let ends = |r: &mut Reader| {
+        r.d.calls.borrow_mut().finished = true;
+        r.say(Message::Tick(Instant::now()));
+        r.d.calls.borrow_mut().finished = false;
+    };
+    assert_eq!(song_first(&ends).as_deref(), Some(TIME_MACHINE));
+    assert_eq!(song_first(&|r| r.say(Message::Next)).as_deref(), Some("s2"));
     // Looking for something chooses nothing: the book still comes.
     assert_eq!(slow(&|r| r.say(Message::SearchInput("w".into()))).as_deref(), Some(TIME_MACHINE));
     assert_eq!(slow(&|r| r.say(Message::Go(Route::Search))).as_deref(), Some(TIME_MACHINE));
@@ -600,6 +617,33 @@ fn of_two_places_under_way_the_newer_one_wins() {
     r.answer(newer);
     assert!(r.d.app.untold_places().is_empty(), "{:?}", r.d.app.untold_places());
     assert_eq!(*r.at.lock().unwrap(), 550.0);
+}
+
+/// A place that is sent again is as old as it was: it never drops or outruns a newer one that is still under way.
+#[test]
+fn a_place_sent_again_never_beats_a_newer_one() {
+    for newer_is_taken in [false, true] {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.listen(4.0);
+        let (older, newer) = (r.jump(320.0), r.jump(550.0));
+        r.away(true);
+        r.answer(older);
+        r.asked.lock().unwrap().clear();
+        // Twenty seconds later the newer one still has no answer.
+        r.away(false);
+        r.send_again();
+        assert!(r.places().is_empty(), "it waits for the newer one: {:?}", r.places());
+        r.away(!newer_is_taken);
+        r.answer(newer);
+        r.away(false);
+        assert_eq!(r.d.app.untold_places().first().map(|p| p.1), (!newer_is_taken).then_some(550.0));
+        if !newer_is_taken {
+            r.send_again();
+        }
+        assert_eq!(*r.at.lock().unwrap(), 550.0, "newer taken: {newer_is_taken}");
+    }
 }
 
 /// A place that waits is this Audiobookshelf name's, never the next one's.
@@ -770,6 +814,23 @@ fn a_narrow_page_says_how_much_is_left() {
         assert!(facts.y >= who.y + who.height, "{who:?} {facts:?}");
         assert!(facts.width >= crate::widgets::text_width("4 hr 10 min, 3 hr 50 min left \u{2026}", th::BODY), "{facts:?}");
         assert!(r.d.find(" \u{b7} ").is_empty(), "no dot with nothing after it");
+    }
+}
+
+/// A page that is open and asked for again (its row in Your Library, the title in the player) opens at the chapter again, and
+/// goes on following the book.
+#[test]
+fn a_page_asked_for_twice_opens_at_the_chapter() {
+    for route in [Route::Book(HUNDRED.into()), Route::Queue] {
+        let mut r = Reader::new(WIDE);
+        r.say(book_msg(Bk::Play(HUNDRED.into(), None)));
+        r.answers();
+        r.go(route.clone());
+        r.go(route.clone());
+        assert!(r.in_view(0.0, "Evening 73").is_some(), "{route:?}");
+        r.say(Message::Seek(80.0 * 600.0 + 1.0));
+        r.answers();
+        assert!(r.in_view(0.0, "Evening 81").is_some(), "{route:?} after a jump");
     }
 }
 

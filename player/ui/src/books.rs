@@ -15,7 +15,7 @@ use iced::widget::{Id, operation};
 use std::collections::HashMap;
 use std::time::Duration;
 use tapedeck_core::books::{Do, End, Place};
-use tapedeck_core::{Book, BookAccount, BookPlayer, Error, Health, BookState, Shelves, Show, Track};
+use tapedeck_core::{Book, BookAccount, BookPlayer, BookState, Effect, Error, Health, Queue, Shelves, Show, Track};
 
 /// The two buttons beside Play jump in a book: back is shorter, to hear a sentence again.
 pub const BACK: f64 = -15.0;
@@ -44,7 +44,8 @@ struct Trouble {
     offline: bool,
 }
 
-/// One report of a place to the server. `n` counts them; `again`: it is one that was not taken before.
+/// One report of a place to the server. `n` counts them, and stays the same for one that is sent again (`again`): it is
+/// as old as it was.
 #[derive(Debug, Clone)]
 pub struct Report {
     pub id: String,
@@ -101,14 +102,18 @@ pub struct Books {
     reports: u64,
     /// Reports up to this one were another Audiobookshelf name's: what the server says to them is no news here.
     others: u64,
+    /// The reports under way: book and number.
+    telling: Vec<(String, u64)>,
     /// How often a book was asked for to play it.
     asks: u64,
+    /// How far the queue has moved on by itself.
+    moved_on: isize,
     /// The last place the server did not take. It is sent again, also after the book gave way to a song.
     pub unsent: Option<Report>,
 }
 
 /// One press of Play on a book: which one, and what was in the queue.
-type Press = (u64, u64, Option<usize>);
+type Press = (u64, u64, Option<isize>);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -335,9 +340,25 @@ impl App {
         Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Caught(of.clone(), moves, r)))
     }
 
-    /// What tells one press of Play from the next, and whether something else took the queue since.
+    /// What tells one press of Play from the next, and whether something else was chosen since. A song that ended and gave way
+    /// to the next one is nobody's choice.
     fn book_press(&self) -> Press {
-        (self.books.asks, self.queue.generation(), self.queue.current_index())
+        (self.books.asks, self.queue.generation(), self.queue.current_index().map(|i| i as isize - self.books.moved_on))
+    }
+
+    /// What the queue does by itself: at the end of a song, and when Autoplay's songs arrive for one that ended.
+    pub(crate) fn queue_goes_on(&mut self, f: impl FnOnce(&mut Queue) -> Vec<Effect>) -> Vec<Effect> {
+        let was = self.queue.current_index();
+        let fx = f(&mut self.queue);
+        if let (Some(a), Some(b)) = (was, self.queue.current_index()) {
+            self.books.moved_on += b as isize - a as isize;
+        }
+        fx
+    }
+
+    /// The page is opened, also when it was open already: its list of chapters starts at the one that plays again.
+    pub(crate) fn book_page_opens(&mut self) {
+        self.books.listed[usize::from(ON_PAGE)] = None;
     }
 
     /// Remember the place everywhere it shows, and tell the server.
@@ -356,12 +377,13 @@ impl App {
         self.queue.keep_place(&b.id, place);
         // This one is newer than the one that waits.
         let before = self.books.unsent.take_if(|u| u.id == b.id).map_or(0.0, |u| u.listened);
-        self.tell(b.id.clone(), at, listened + before, false)
+        self.books.reports += 1;
+        self.tell(Report { id: b.id.clone(), at, listened: listened + before, n: self.books.reports, again: false })
     }
 
-    fn tell(&mut self, id: String, at: f64, listened: f64, again: bool) -> Task<Message> {
-        self.books.reports += 1;
-        let (s, c, r) = (self.session(), self.client().clone(), Report { id: id.clone(), at, listened, n: self.books.reports, again });
+    fn tell(&mut self, r: Report) -> Task<Message> {
+        self.books.telling.push((r.id.clone(), r.n));
+        let (s, c, id, at, listened) = (self.session(), self.client().clone(), r.id.clone(), r.at, r.listened);
         Task::perform(async move { c.keep_place(&id, at, listened).await }, move |said| {
             back(s, Msg::Kept(r.clone(), said.map(|_| ()).map_err(refused)))
         })
@@ -532,6 +554,9 @@ impl App {
     pub(crate) fn books_update(&mut self, m: Msg) -> Task<Message> {
         let s = self.session();
         let c = self.client().clone();
+        if let Msg::Kept(r, _) = &m {
+            self.books.telling.retain(|(_, n)| *n != r.n);
+        }
         match m {
             Msg::For(session, m) => if session == s { self.books_update(*m) } else { Task::none() },
             Msg::Refresh => if self.books.shelves.state == BookState::On { self.books_load() } else { Task::none() },
@@ -636,6 +661,11 @@ impl App {
                 }
             }
             Msg::Listed(surface, y) => {
+                // The page may have gone to its top and back here within one frame. It does not tell that it scrolled then, and
+                // the rows are drawn for where the app takes it to be.
+                if surface == ON_PAGE {
+                    self.list_view.0 = y;
+                }
                 if let Some(l) = &mut self.books.listed[usize::from(surface)] {
                     l.put = Some(y);
                 }
@@ -681,6 +711,10 @@ impl App {
             }
             Msg::Again(n) => {
                 let Some(id) = self.books.unsent.as_ref().filter(|u| u.n == n).map(|u| u.id.clone()) else { return Task::none() };
+                // A newer one is still under way: sent now, this one could get there after it.
+                if self.books.telling.iter().any(|(of, m)| *of == id && *m > n) {
+                    return Task::perform(sleep(AGAIN), move |_| back(s, Msg::Again(n)));
+                }
                 Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Asked(n, r)))
             }
             Msg::Asked(n, r) => {
@@ -690,7 +724,7 @@ impl App {
                 if r.ok().and_then(|b| b.place).is_some_and(|p| (p.at - known).abs() >= SAME) {
                     return Task::none();
                 }
-                self.tell(u.id, u.at, u.listened, true)
+                self.tell(Report { again: true, ..u })
             }
             Msg::Checked(id, r) => {
                 let title = self.book_on().filter(|b| b.id == id).map(|b| b.title.clone());

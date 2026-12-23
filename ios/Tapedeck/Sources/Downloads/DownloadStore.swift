@@ -82,6 +82,7 @@ final class DownloadStore {
 
     func removeAll() {
         for id in index.entries.map(\.id) { remove(id) }
+        problem = nil   // it names an album or playlist this account asked for
         if !demo { folder.sweep(keeping: index) }
     }
 

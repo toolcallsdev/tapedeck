@@ -94,6 +94,17 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(p.recent[0].track.videoId, "lmnopqrstuv")
     }
 
+    /// The server may send only the first twelve playlists, with the number of all of them beside.
+    func testProfileCountsThePlaylistsItWasNotSent() throws {
+        let cards = (1...12).map { #"{"id": "td-\#($0)", "name": "List \#($0)"}"# }.joined(separator: ",")
+        func count(_ extra: String) throws -> Int {
+            let json = #"{"account": "sam", "display_name": "Sam", "stats": {}, \#(extra)"playlists": [\#(cards)]}"#
+            return try Client.decoder.decode(Profile.self, from: Data(json.utf8)).playlistCount
+        }
+        XCTAssertEqual(try count(#""playlist_count": 15, "#), 15)
+        XCTAssertEqual(try count(""), 12)
+    }
+
     func testAProfileWithNothingPlayedDecodes() throws {
         let p = try Client.decoder.decode(Profile.self, from: Data(#"{"account":"sam","display_name":"sam","stats":{}}"#.utf8))
         XCTAssertEqual(p.stats, ProfileStats())

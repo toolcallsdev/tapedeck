@@ -74,7 +74,7 @@ struct ProfilePage: View {
             topArtists(recap?.topArtists ?? (period == .month ? p.topArtists : []), label: label)
             section("Top songs", label).padding(.top, 28)
             playedRows(recap?.topPlayed ?? (period == .month ? p.topSongs : []), ranked: true)
-            section("Your playlists", PlayedWhen.plural(p.playlists.count, "playlist")).padding(.top, 28).id("playlists")
+            section("Your playlists", PlayedWhen.plural(p.playlistCount, "playlist")).padding(.top, 28).id("playlists")
             playlistCards(p.playlists)
             section("Recently played", "").padding(.top, 28)
             playedRows(p.recent, ranked: false)

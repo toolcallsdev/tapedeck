@@ -35,7 +35,8 @@ class _CountingEvent(threading.Event):
 def _count_waiters(video_id: str) -> _CountingEvent:
     """Swap the leader's in-flight event for a counting one (the leader reads it again when it finishes)."""
     ev = _CountingEvent()
-    service._streams_inflight[video_id][0] = ev
+    with service.default_runtime().streams._streams_lock:  # held until the slot of a lookup that has begun is there
+        service._streams_inflight[video_id][0] = ev
     return ev
 
 
@@ -144,7 +145,7 @@ def test_concurrent_resolve_stream_deduplicates_in_flight_lookup(monkeypatch):
 
     def slow_resolve(video_id):
         nonlocal calls
-        if threading.current_thread().name == "tapedeck-prefetch":  # left over from an earlier test's feed: not counted
+        if video_id != "aaaaaaaaaaa":  # left over from an earlier test's feed: not counted
             return f"https://upstream.invalid/{video_id}?expire=9999999999"
         with calls_lock:
             calls += 1
@@ -187,7 +188,7 @@ def test_concurrent_resolve_stream_propagates_error_and_clears_inflight(monkeypa
 
     def flaky_resolve(video_id):
         nonlocal calls
-        if threading.current_thread().name == "tapedeck-prefetch":  # left over from an earlier test's feed: not counted
+        if video_id != "bbbbbbbbbbb":  # left over from an earlier test's feed: not counted
             return f"https://upstream.invalid/{video_id}?expire=9999999999"
         calls += 1
         if calls == 1:

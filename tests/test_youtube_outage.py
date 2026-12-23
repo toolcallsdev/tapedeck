@@ -11,7 +11,7 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import cli, config, genius, server, service, stream, ytm
+from tapedeck import cli, config, genius, server, service, stream, streams, ytm
 from tapedeck.library import Log
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -124,6 +124,47 @@ def test_a_song_fails_within_a_minute_while_youtube_is_silent(client, monkeypatc
         r = client.get(f"/api/stream/{SONG}", headers=H)
         assert (r.status_code, service.default_runtime().streams.cached(SONG)) == (502, False), r.text
         assert len(waited) > 1 and sum(waited) <= 60, (known, waited)
+
+
+@pytest.fixture
+def lookups_hang(monkeypatch):
+    """Dropped packets: every address YouTube's names have gets a time limit of its own, so one lookup takes minutes.
+    Returns the songs looked up, and the event that lets the answers through."""
+    asked, back = [], threading.Event()
+
+    def look_up(video_id):
+        asked.append(video_id)
+        return "https://new.invalid/a" if back.wait(4) else _timed_out()
+
+    monkeypatch.setattr(stream, "resolve", look_up)
+    monkeypatch.setattr(streams, "LOOKUP_WAIT", 0.2, raising=False)
+    yield asked, back
+    back.set()
+
+
+def test_a_song_whose_lookup_hangs_fails_in_time_and_plays_once_the_lookup_is_through(client, monkeypatch, lookups_hang):
+    asked, back = lookups_hang
+    monkeypatch.setattr("tapedeck.server.requests.get", lambda url, **kw: _refused() if "old" in url else
+                        _answer(206, b"music", **{"Content-Range": "bytes 0-4/5"}))
+    monkeypatch.setitem(service._streams, SONG, ("https://old.invalid/a", time.time() + 5 * 3600))
+    began = time.monotonic()
+    said = [client.get(f"/api/stream/{SONG}", headers=H).status_code for _ in range(3)]
+    assert (said, time.monotonic() - began < 3) == ([502] * 3, True)
+    back.set()
+    for _ in range(500):
+        if service.default_runtime().streams.cached(SONG):
+            break
+        time.sleep(0.01)
+    assert client.get(f"/api/stream/{SONG}", headers=H).content == b"music"
+    assert asked == [SONG], "every try after the first joins the lookup under way"
+
+
+def test_a_new_proxy_does_not_wait_for_a_lookup_through_the_old_one(client, monkeypatch, lookups_hang):
+    with pytest.raises(requests.Timeout):
+        service.resolve_stream(SONG)
+    service.default_runtime().reset_network()
+    monkeypatch.setattr(stream, "resolve", lambda video_id: "https://new-exit.invalid/a")
+    assert service.resolve_stream(SONG) == "https://new-exit.invalid/a"
 
 
 def test_covers_that_wait_for_youtube_hold_up_nothing_else(client, tmp_path, monkeypatch):

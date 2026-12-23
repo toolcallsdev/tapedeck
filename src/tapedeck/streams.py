@@ -32,6 +32,7 @@ BOT_CHECK_TRIGGER_EVERY = 15 * 60  # a bot-flagged exit refuses every song, so d
 BOT_CHECK = "YouTube bot check"  # the health detail that says so
 PREFETCH_MAX = 32
 PREFETCH_WORKERS = 2  # each lookup takes YouTube ~2-3 s; two at a time keeps it gentle
+LOOKUP_WAIT = 30.0  # seconds anyone waits for a lookup, on a thread every other request shares
 
 
 class _BoundedLifoQueue:
@@ -317,38 +318,37 @@ class StreamManager:
             pf(chunk)
 
     def resolve(self, video_id: str, fresh: bool = False) -> str:
-        slot: list | None = None
-        wait_slot: list | None = None
+        """The song's address, known or looked up. The lookup has a thread of its own: while packets are dropped, each
+        address of each of YouTube's names takes a whole time limit, minutes in all. One that isn't through after
+        LOOKUP_WAIT goes on, and whoever asks for the song again joins it."""
         with self._streams_lock:
-            streams = self._streams_map()
             inflight = self._inflight_map()
-            my_epoch = self._reset_epoch
+            slot = None
             if not fresh:
-                hit = streams.get(video_id)
+                hit = self._streams_map().get(video_id)
                 if hit and time.time() < hit[1]:
                     return hit[0]
-                wait_slot = inflight.get(video_id)
-                if wait_slot is None:
-                    my_gen = self._streams_gen.get(video_id, 0)
-                    slot = [threading.Event(), None, None]
-                    inflight[video_id] = slot
+                slot = inflight.get(video_id)
             else:
-                my_gen = self._streams_gen.get(video_id, 0) + 1
-                self._streams_gen[video_id] = my_gen
-                streams.pop(video_id, None)
+                self._streams_gen[video_id] = self._streams_gen.get(video_id, 0) + 1
+                self._streams_map().pop(video_id, None)
+            mine = slot is None
+            if mine:
                 slot = [threading.Event(), None, None]
+                lookup = threading.Thread(target=self._look_up, name="tapedeck-lookup", daemon=True, args=(
+                    video_id, fresh, slot, self._reset_epoch, self._streams_gen.get(video_id, 0)))
+                lookup.start()  # first: a slot whose thread could not start would never be freed
                 inflight[video_id] = slot
-        if wait_slot is not None and wait_slot[0].wait(timeout=30):
-            if wait_slot[2] is not None:
-                # Each waiter raises its own copy: raising one object in several threads rewrites its traceback
-                # while the first thread may still be logging it.
-                raise own_copy(wait_slot[2])
-            if wait_slot[1] is not None:
-                return wait_slot[1]
-        if slot is None:
-            with self._streams_lock:
-                my_epoch = self._reset_epoch
-                my_gen = self._streams_gen.get(video_id, 0)
+        (lookup.join if mine else slot[0].wait)(LOOKUP_WAIT)
+        if slot[2] is not None:
+            # Each waiter raises its own copy: raising one object in several threads rewrites its traceback
+            # while the first thread may still be logging it.
+            raise slot[2] if mine else own_copy(slot[2])
+        if slot[1] is None:
+            raise requests.Timeout(f"YouTube didn't answer within {LOOKUP_WAIT:.0f} s")
+        return slot[1]
+
+    def _look_up(self, video_id: str, fresh: bool, slot: list, my_epoch: int, my_gen: int) -> None:
         try:
             if fresh:  # YouTube refused the last URL: don't ask again with the same session and visitor id
                 (self._reset_fast_fn or stream.reset_fast)()
@@ -372,20 +372,15 @@ class StreamManager:
                     if len(streams) > 500:
                         for k in sorted(streams, key=lambda k: streams[k][1])[:100]:
                             streams.pop(k, None)
-            if slot is not None:
-                slot[1] = url
-            return url
-        except Exception as exc:  # KeyboardInterrupt and SystemExit stay with this thread; finally still frees the slot
-            if slot is not None:
-                slot[2] = exc
-            raise
+            slot[1] = url
+        except Exception as exc:  # noqa: BLE001 - raised by everyone who waits for it
+            slot[2] = exc
         finally:
-            if slot is not None:
-                with self._streams_lock:
-                    inflight = self._inflight_map()
-                    if inflight.get(video_id) is slot:
-                        inflight.pop(video_id, None)
-                slot[0].set()
+            with self._streams_lock:
+                inflight = self._inflight_map()
+                if inflight.get(video_id) is slot:
+                    inflight.pop(video_id, None)
+            slot[0].set()
 
     def reset(self) -> None:
         with self._streams_lock:
@@ -395,6 +390,7 @@ class StreamManager:
             for k in set(streams) | set(inflight) | set(self._streams_gen):
                 self._streams_gen[k] = self._streams_gen.get(k, 0) + 1
             streams.clear()
+            inflight.clear()  # a lookup under way still uses the old network: nobody new waits for it
         with self._health_lock:
             self._health.update(youtube=None, at=None, detail="not checked yet", switch_requested=None)
             self._vpn_switching = False

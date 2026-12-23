@@ -249,8 +249,8 @@ def resolve(video_id: str, *, use_fast: bool = True) -> str:
         except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
             logger.info("fast resolve of %s failed; using yt-dlp", video_id, exc_info=True)
     import yt_dlp
-    # Someone waits for this, on a thread every other request shares. With yt-dlp's own limits (20 s, four tries at each
-    # step) one song took almost three minutes to fail while YouTube was silent.
+    # Someone waits for this, and whoever asks for the song again joins the same lookup. With yt-dlp's own limits (20 s,
+    # four tries at each step) it took almost three minutes to fail while YouTube was silent.
     opts = config.ytdl_opts(format=FORMAT, socket_timeout=10, extractor_retries=0)
     try:
         with yt_dlp.YoutubeDL(opts) as y:

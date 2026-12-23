@@ -345,14 +345,10 @@ class Admin:
         return [{**j, "actor": j["actor"] or OWNER} for j in self.deck.log.jobs(None)]  # the first version named no one
 
     def _job_hidden(self, j: dict) -> bool:
-        """A download by the owner, or by an agent for them, that their privacy rules keep from the one asking. Until
-        all its files are there nothing shows what it holds, so then it is hidden too."""
+        """A download by the owner, or by an agent for them, that their privacy rules keep from the one asking."""
         if j["actor"] not in (OWNER, "agent") or not self._owners_rules:
             return False
-        rows = self.deck.log.job_rows(j["id"])
-        if j["status"] != "done" or j["failed"] or len(rows) < max(j["total"] or 0, j["done"] or 0, 1):
-            return True
-        return any(self._owners_rules.hidden(r) for r in rows)
+        return self._owners_rules.hides_download(j, self.deck.log.job_rows(j["id"]))
 
     def jobs(self, limit=50) -> list[dict]:
         """Everyone's downloads and library imports: what is unfinished first, then newest first."""

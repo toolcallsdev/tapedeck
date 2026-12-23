@@ -80,3 +80,18 @@ def test_an_agent_kept_from_the_likes_or_the_library_finds_no_marks_of_them(worl
     assert seen(world.agent) == set()
     if perm == "library":  # nor does the list of likes, which it may still read
         assert [t["owned"] for t in world.agent.ok("GET", "/api/likes")] == [False, False]
+
+
+@pytest.mark.parametrize("why", ["it was there already", "it failed"])
+def test_an_agent_doesnt_get_the_name_of_a_hidden_song_that_a_download_left_no_file_of(world, why):
+    """A download without a name of its own is called after its first song."""
+    world.owner.ok("POST", "/api/private", {"kind": "song", "key": HIDDEN})
+    failed = {"done": 1, "failed": 1} if why == "it failed" else {}
+    downloaded("owner", (OPEN, "Public Person"), label=f"song {HIDDEN} (+1)", **{"total": 2, "done": 2, **failed})
+    downloaded("owner", ("anOpenSong1", "Public Person"), label="An open song")
+    assert [j["label"] for j in world.agent.ok("GET", "/api/jobs")] == ["An open song"]
+
+
+def test_an_agent_still_sees_a_download_with_a_failed_song_when_nothing_is_hidden(world):
+    downloaded("owner", (OPEN, "Public Person"), label="An album", total=2, failed=1)
+    assert [j["label"] for j in world.agent.ok("GET", "/api/jobs")] == ["An album"]

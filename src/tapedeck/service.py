@@ -1848,7 +1848,7 @@ class Deck:
         if j.get("status") != "done" or not j.get("done"):
             return False  # labels of owner jobs with no files yet could name a private song or album
         rows = self.log.job_rows(j["id"])
-        return bool(rows) and not any(self.filter.hidden(r) for r in rows)
+        return bool(rows) and not (self.rules_list and self.filter.hides_download(j, rows))
 
     def jobs(self, n: int = 20) -> list[dict]:
         self._allowed("jobs", "download activity")

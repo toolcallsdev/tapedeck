@@ -123,6 +123,13 @@ class Filter:
         album = t.get("album") or (t.get("title") if t.get("kind") == "album" else None)
         return bool(album and key(album) in self.album_keys)
 
+    def hides_download(self, job: dict, rows: list[dict]) -> bool:
+        """`rows` are the library rows this download added. A song without one (it failed, or was there before) may be a
+        hidden one, and the download may be named after it, so only a download with all its songs there is shown."""
+        if job["status"] != "done" or job["failed"] or len(rows) < max(job["total"] or 0, job["done"] or 0, 1):
+            return True
+        return any(self.hidden(r) for r in rows)
+
     def is_private_meta(
         self,
         video_id: str | None,

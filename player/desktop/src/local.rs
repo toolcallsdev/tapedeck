@@ -1554,9 +1554,8 @@ mod host {
         state().as_deref() == Some("Disabled")
     }
 
-    /// The server runs, or its task will start it: a server that crashed is only down until the next minute.
     pub fn is_armed() -> bool {
-        state().is_some_and(|s| s != "Disabled")
+        armed_or_unknown(ask_task())
     }
 
     /// Ends the server. First its task loses the trigger that would start it again within a minute; `install` brings that
@@ -1665,6 +1664,17 @@ fn running_or_unknown(state: Option<TaskState>) -> bool {
     match state {
         Some(TaskState::Missing) => false,
         Some(TaskState::Is(s)) => matches!(s.as_str(), "Running" | "Queued"),
+        None => true,
+    }
+}
+
+/// For stopping the server: it runs, or its task will start it (one that crashed is only down until the next minute), or
+/// nobody could tell. Ending a task that doesn't run does nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn armed_or_unknown(state: Option<TaskState>) -> bool {
+    match state {
+        Some(TaskState::Missing) => false,
+        Some(TaskState::Is(s)) => s != "Disabled",
         None => true,
     }
 }
@@ -3481,6 +3491,9 @@ def main(args):
         assert_eq!(parse_task_state("task\tRunning\r\n"), Some(TaskState::Is("Running".into())));
         assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tRunning"))));
         assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tReady"))));
+        // An update stops the server unless its task surely won't run: a crashed one starts again within a minute.
+        assert!(armed_or_unknown(None) && armed_or_unknown(parse_task_state("task\tReady")));
+        assert!(!armed_or_unknown(parse_task_state("task\t")) && !armed_or_unknown(parse_task_state("task\tDisabled")));
         // The IPv4 table could not be read: no listener is reported, so nothing gets the token, even when the IPv6
         // table shows a process on the port.
         assert_eq!(pids_on(4540, None, Some(vec![(4540, 812)])), Vec::<u32>::new());

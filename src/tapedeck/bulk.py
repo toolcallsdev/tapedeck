@@ -256,6 +256,8 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
         store.finish_import(iid)
         return "done"
     except Exception as e:
+        if stop and stop.is_set():  # Python takes no new work while it exits
+            return "matching"
         logger.exception("import %s failed", iid)
         try:
             _open().finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")

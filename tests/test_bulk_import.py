@@ -273,6 +273,43 @@ def test_a_stopped_import_resumes_where_it_stopped(ytm):
     assert road["count"] == 1, "nothing written twice"
 
 
+def test_stopping_the_server_leaves_an_import_for_the_next_start(ytm, monkeypatch):
+    """The import's thread can outlive the server: Python waits at exit for lookups under way, such as a feed's."""
+    real, asked, stopped = ytm.match, threading.Event(), threading.Event()
+
+    def match(want):
+        asked.set()
+        stopped.wait(20)
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
+    store = Store(account="owner")
+    songs = [{"title": f"Song {i}", "artists": ["X"]} for i in range(3 * bulk.BATCH)]
+    iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+    with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)):
+        assert asked.wait(20)
+    stopped.set()
+    service.wait_imports()
+    job = store.import_summary(iid)
+    assert (job["state"], job["error"], job["done"]) == ("matching", None, bulk.BATCH), "it ends after the batch under way"
+    assert service.resume_imports() == 1
+    service.wait_imports()
+    assert store.import_summary(iid)["songs"]["matched"] == len(songs)
+
+
+def test_a_batch_python_refuses_while_the_server_stops_is_not_a_failed_import(ytm, monkeypatch):
+    store, stop = Store(account="owner"), threading.Event()
+    iid = store.start_import("spotify", [("k", "Mix", [{"title": "Song", "artists": ["X"]}])], [], [])
+
+    class Exiting(Store):
+        def pending_items(self, *a):
+            stop.set()
+            monkeypatch.setattr("concurrent.futures.thread._shutdown", True)  # Python is exiting: no pool takes new work
+            return super().pending_items(*a)
+    assert bulk.run(iid, "owner", ytm, lambda a: Exiting(account=a), service.match_cached, stop=stop) == "matching"
+    job = store.import_summary(iid)
+    assert (job["state"], job["error"]) == ("matching", None)
+
+
 def test_a_network_error_retries_instead_of_counting_a_miss(ytm):
     ytm.fail = 3
     store = Store(account="owner")

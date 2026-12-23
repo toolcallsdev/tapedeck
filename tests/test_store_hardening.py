@@ -1,10 +1,12 @@
 """TDD seam tests for Wave 1A hardening: store.py, privacy.py, recap.py."""
+import contextlib
 import os
 import sqlite3
 import threading
 
 import pytest
 
+from tapedeck.library import Log
 from tapedeck.store import Store, close_thread_conns, connect
 
 
@@ -135,6 +137,28 @@ def test_shutdown_never_closes_a_connection_the_background_is_reading(deck_env, 
     assert got["answer"] == 1
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):  # and it cleans up after itself
         got["db"].execute("SELECT 1")
+
+
+def _rename_while_busy(s):
+    s.db.execute("PRAGMA busy_timeout=50")  # 30 s for real
+    with contextlib.closing(sqlite3.connect(s._path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        s.rename_playlist("td-000000000000", "Road trip")
+
+
+@pytest.mark.parametrize("refused", [
+    lambda s: s.create_playlist("mix \ud83d"),  # half an emoji
+    lambda s: s.delete_history(10 ** 20),  # more than a row id can be
+    lambda s: Log(store=s).ask(10 ** 20, ["aaaaaaaaaaa"]),
+    _rename_while_busy,
+], ids=["text", "number", "many rows", "busy database"])
+def test_what_is_saved_after_a_refused_write_is_on_disk(tmp_path, refused):
+    s = Store(tmp_path / "t.db")
+    with pytest.raises((ValueError, OverflowError, sqlite3.OperationalError)):
+        refused(s)
+    s.add_event({"video_id": "aaaaaaaaaaa", "title": "Morning", "artists": ["Someone"]}, "play")
+    with contextlib.closing(sqlite3.connect(tmp_path / "t.db")) as after_a_restart:
+        assert after_a_restart.execute("SELECT title FROM events").fetchall() == [("Morning",)]
 
 
 # ---- Slice 2: BEGIN IMMEDIATE transactions, multi-process safe migrations, 7 missing indexes ---------------------

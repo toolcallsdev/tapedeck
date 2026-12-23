@@ -83,9 +83,29 @@ def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path
     return pool
 
 
+class _Conn(sqlite3.Connection):
+    """Python begins a transaction before a write runs, and leaves it open when the write is refused (a value SQLite can't
+    hold, a database busy for too long). It must not stay: this thread's next _write_tx would join it and never commit."""
+
+    def _run(self, statement: Callable, *args) -> sqlite3.Cursor:
+        outer = self.in_transaction
+        try:
+            return statement(*args)
+        except BaseException:
+            if not outer and self.in_transaction:
+                self.rollback()
+            raise
+
+    def execute(self, *args) -> sqlite3.Cursor:
+        return self._run(super().execute, *args)
+
+    def executemany(self, *args) -> sqlite3.Cursor:
+        return self._run(super().executemany, *args)
+
+
 def _open_conn(path: Path) -> sqlite3.Connection:
     existed = path.exists()
-    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False, factory=_Conn)
     db.row_factory = sqlite3.Row
     if not existed:
         with _WAL_LOCK:

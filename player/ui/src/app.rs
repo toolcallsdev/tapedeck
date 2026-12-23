@@ -943,6 +943,8 @@ struct TurnDown {
     feed: Option<Feed>,
     likes: Option<Vec<Track>>,
     liked: bool,
+    /// Its place in the queue, and which list that was.
+    queued: Option<(usize, u64)>,
 }
 
 #[derive(Default)]
@@ -3793,7 +3795,11 @@ impl App {
             }
             Message::NotForMe(t) => {
                 let Some(v) = t.video_id.clone() else { return Task::none() };
-                let before = TurnDown { song: (*t).clone(), feed: self.feed.ready().cloned(), likes: self.likes.ready().cloned(), liked: self.is_liked(&t) };
+                let queued = self.picked_to_come(&v).map(|k| (k, self.queue.generation()));
+                let before = TurnDown { song: (*t).clone(), feed: self.feed.ready().cloned(), likes: self.likes.ready().cloned(), liked: self.is_liked(&t), queued };
+                if let Some((k, _)) = queued {
+                    self.queue.remove(k, false, self.position);
+                }
                 if let Load::Ready(f) = &mut self.feed {
                     for s in &mut f.shelves {
                         s.items.retain(|x| x.video_id.as_ref() != Some(&v));
@@ -5334,6 +5340,18 @@ impl App {
         ])
     }
 
+    /// Where song `v` is still to come in the queue as part of a mix, a radio or Autoplay's picks. In a list they chose
+    /// themselves, or a jam's, it isn't Tapedeck's to take out.
+    fn picked_to_come(&self, v: &str) -> Option<usize> {
+        let from = self.playing_from.as_deref();
+        let mix = from == Some("Radio") || self.feed.ready().is_some_and(|f| f.shelves.iter().any(|s| from == Some(s.title.as_str())));
+        if self.social.jam.is_some() || !(mix || self.queue.is_auto(v)) {
+            return None;
+        }
+        let next = self.queue.current_index()? + 1;
+        self.upcoming().position(|t| t.video_id.as_deref() == Some(v)).map(|k| next + k)
+    }
+
     /// Everything as it was before the last "Don't recommend this": the song, and whether it was liked.
     fn turn_back_up(&mut self) -> Option<(Track, bool)> {
         let was = self.not_for_me.take()?;
@@ -5346,6 +5364,9 @@ impl App {
         }
         if let Some(v) = &was.song.video_id {
             self.liked.insert(v.clone(), was.liked);
+        }
+        if let Some((k, _)) = was.queued.filter(|(_, list)| *list == self.queue.generation()) {
+            self.queue.put_back(was.song.clone(), k);
         }
         Some((was.song, was.liked))
     }

@@ -2104,8 +2104,8 @@ pub fn lan_address(port: u16) -> Option<String> {
     lan_ip().map(|ip| format!("http://{ip}:{port}"))
 }
 
-/// Remote mode: the saved session (a file on a Mac, the credential store elsewhere). Local mode: the owner token from the env file, never copied
-/// into the Keychain; signing out forgets it for this run only. No session is handed out while port 4540 is held
+/// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
+/// keep it). Local mode: the owner token from the env file, never copied into the Keychain; signing out forgets it for this run only. No session is handed out while port 4540 is held
 /// by a process that fails `token_target_ok`; setup then shows the port-busy screen.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,

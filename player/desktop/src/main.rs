@@ -1,5 +1,6 @@
 //! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
-//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
+//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux; what it can't keep
+//! goes to that file too).
 //!
 //! `tapedeck-player --remove-server [--delete-data] [--quiet]` removes the local server without opening a window
 //! (what the "Remove Tapedeck Server…" menu item does; Linux has no menu bar). `--quiet` only prints the result, for

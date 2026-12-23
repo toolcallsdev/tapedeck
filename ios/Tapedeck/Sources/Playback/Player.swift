@@ -89,7 +89,12 @@ final class Player {
             MainActor.assumeIsolated {
                 // Headphones unplugged: iOS already paused the player; keep our state honest. With the queue at its end, Autoplay's
                 // next song must not start out loud either.
-                if reason == .oldDeviceUnavailable, let self { self.isPlaying ? self.pause() : self.queue.paused() }
+                if reason == .oldDeviceUnavailable, let self {
+                    self.isPlaying ? self.pause() : self.queue.paused()
+                    // Nor the song that a call stopped. Only when the phone itself is all that is left: headphones that stay
+                    // change their kind of connection for a call.
+                    if Self.onBuiltInSpeaker { self.resumeAfterInterruption = false }
+                }
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
             }
         })
@@ -229,6 +234,11 @@ final class Player {
     /// The phone is playing to an AirPlay speaker. Songs hand over gaplessly there; the two-player fade stays off.
     private static var onAirPlay: Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    /// The sound comes out of the phone itself.
+    private static var onBuiltInSpeaker: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver }
     }
 
     // MARK: The engine's events

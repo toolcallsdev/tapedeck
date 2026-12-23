@@ -3326,6 +3326,9 @@ impl App {
             Message::NameSaved(session, _) if session != self.session_gen => Task::none(),
             Message::NameSaved(_, Ok(name)) => {
                 self.name_edit = None;
+                if let Some(w) = &mut self.whoami {
+                    w.display_name = Some(name.clone());
+                }
                 if let Load::Ready(p) = &mut self.profile {
                     p.display_name = name;
                 }

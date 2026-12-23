@@ -353,6 +353,25 @@ fn settings_are_in_one_place() {
     assert!(d.app.account.is_none());
 }
 
+/// A new name shows on Settings at once, not after the next start.
+#[test]
+fn a_new_name_shows_on_settings_too() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "display_name": "Maya"
+    })).unwrap())));
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(tapedeck_core::Profile { display_name: "Maya".into(), ..profile() })));
+    let _ = d.app.update(Message::NameSaved(0, Ok("Maya Rivers".into())));
+    d.app.route = Route::Settings;
+    d.settle();
+    assert_eq!((d.find("Maya Rivers").len(), d.find("Maya").len()), (1, 0));
+    // The same for a name changed under Manage server.
+    let me = tapedeck_core::AdminUser { account: "owner".into(), display_name: "Maya R".into(), you: true, ..Default::default() };
+    let _ = d.app.update(Message::Admin(Box::new(crate::admin::Msg::Users(Ok(vec![me])))));
+    d.settle();
+    assert_eq!((d.find("Maya R").len(), d.find("Maya Rivers").len()), (1, 0));
+}
+
 /// Locking the history asks for the password first, says what follows, and does nothing on its own.
 #[test]
 fn encrypting_the_history_asks_first() {

@@ -84,6 +84,15 @@ final class FakeSender: EventSender, @unchecked Sendable {
     }
 }
 
+/// A server that never answers; `meanwhile` happens before the send gives up.
+struct GoneSender: EventSender {
+    let meanwhile: @Sendable () -> Void
+    func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
+        meanwhile()
+        throw .network("timed out")
+    }
+}
+
 final class OutboxTests: XCTestCase {
     func song(_ id: String) -> Track { Track(title: id.uppercased(), videoId: id) }
     func makeBox(_ sender: EventSender, store: OutboxStore = MemoryOutboxStore(), account: String = "me") -> Outbox {
@@ -219,6 +228,21 @@ final class OutboxTests: XCTestCase {
         await box.flush()
         XCTAssertEqual(aliceAgain.sent, ["play:a1", "finish:a2"], "in order, once Alice is back")
         XCTAssertEqual(store.load(), [])
+    }
+
+    func testSigningInDoesntWaitForTheLastAccountsServer() async {
+        let bob = FakeSender()
+        let box = Outbox(store: MemoryOutboxStore())
+        let theirs = song("b1")
+        box.setAccount("alice", sender: GoneSender {
+            box.setAccount("bob", sender: bob)
+            box.append(theirs, .play)
+        })
+        box.append(song("a1"), .play)
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .empty)
+        XCTAssertEqual(bob.sent, ["play:b1"], "Bob's events go out once Alice's server has given up")
+        XCTAssertEqual(box.pending.map(\.track.videoId), ["a1"], "Alice's are kept")
     }
 
     func testAnOldFileWithoutAccountsStillLoads() throws {

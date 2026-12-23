@@ -101,19 +101,20 @@ final class Session {
         startOutbox()
     }
 
+    /// This phone forgets the account at once. The server hears of it after that, if it can be reached: at an address that
+    /// gives no answer, each of these requests takes over a minute to fail.
     func signOut() async {
-        if let client {
-            await Outbox.app.flush()   // what this account played, while its token still works
-            _ = try? await client.reportNow(nil)   // Backrooms stops showing this phone's song
-            try? await client.logout()
-        }
-        Outbox.app.setAccount(nil, sender: nil)
+        guard let old = client else { return }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil
         turnedDown = [:]
+        await Outbox.app.flush()   // what this account played, while its token still works
+        _ = try? await old.reportNow(nil)   // Backrooms stops showing this phone's song
+        try? await old.logout()
+        if client == nil { Outbox.app.setAccount(nil, sender: nil) }   // unless someone signed in meanwhile
     }
 
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.

@@ -184,8 +184,13 @@ public final class Outbox: @unchecked Sendable {
                 return .unauthorized
             } catch {
                 if Self.retries(error) {
-                    lock.withLock { flushing = false }
-                    return .offline(error)
+                    // Another account may have signed in while this one's server gave no answer: its events go out now.
+                    let done: Bool = lock.withLock {
+                        if account == head.account { flushing = false }
+                        return !flushing
+                    }
+                    if done { return .offline(error) }
+                    continue
                 }
                 // Refused for good (or taken with an odd answer): done with it.
             }

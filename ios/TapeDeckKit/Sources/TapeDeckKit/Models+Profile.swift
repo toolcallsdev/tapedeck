@@ -226,18 +226,21 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
     public var connected: Bool
     public var username: String?
     public var paused: Bool
+    /// The server takes a pause from any app. One from before 0.6.0 takes it only from the Mac app, which has the token.
+    public var canPause: Bool
 
-    public init(connected: Bool = false, username: String? = nil, paused: Bool = false) {
-        self.connected = connected; self.username = username; self.paused = paused
+    public init(connected: Bool = false, username: String? = nil, paused: Bool = false, canPause: Bool = false) {
+        self.connected = connected; self.username = username; self.paused = paused; self.canPause = canPause
     }
 
-    enum CodingKeys: String, CodingKey { case connected, username, paused }
+    enum CodingKeys: String, CodingKey { case connected, username, paused, canPause }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
         username = try c.decodeIfPresent(String.self, forKey: .username)
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        canPause = try c.decodeIfPresent(Bool.self, forKey: .canPause) ?? false
     }
 }
 

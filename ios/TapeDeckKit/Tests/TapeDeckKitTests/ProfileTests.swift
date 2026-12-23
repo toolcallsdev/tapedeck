@@ -261,6 +261,20 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "DELETE")
     }
 
+    func testPausingPausesTheLinkForEveryDevice() async throws {
+        StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": true, "can_pause": true}"#)
+        let s = try await client.pauseBackrooms(true)
+        XCTAssertTrue(s.paused)
+        XCTAssertTrue(s.canPause)
+        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "PATCH")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/backrooms")
+        XCTAssertEqual(try sentBody(), ["paused": true])
+        // A server from before 0.6.0 has no PATCH and doesn't say it can.
+        StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": false}"#)
+        let older = try await client.backrooms()
+        XCTAssertFalse(older.canPause)
+    }
+
     func testANewLinkGoesToTheServerWithTheTapedeckToken() async throws {
         StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": false}"#)
         _ = try await client.adoptBackrooms(base: "https://thebackrooms.app", token: "br_app_fixture", username: "alice", paused: false)

@@ -77,6 +77,11 @@ extension Client {
         try await send(jsonRequest("PUT", "api/backrooms", ["base": base, "token": token, "username": username, "paused": paused]))
     }
 
+    /// Pauses or resumes the account's link, for all its devices. Only a server that says `canPause` knows this.
+    public func pauseBackrooms(_ paused: Bool) async throws(ClientError) -> BackroomsStatus {
+        try await send(jsonRequest("PATCH", "api/backrooms", ["paused": paused]), explained: true)
+    }
+
     /// Removes the server's copy of the link.
     public func forgetBackrooms() async throws(ClientError) -> BackroomsStatus {
         try await send(request("DELETE", "api/backrooms"))

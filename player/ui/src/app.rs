@@ -737,6 +737,8 @@ pub(crate) const SHORTCUTS_TIP: &str = shortcuts_tip(crate::widgets::IS_MACOS);
 pub(crate) fn play_error(e: &str) -> &'static str {
     if e.contains("502") || e.contains("403") || e.contains("refused") {
         "YouTube refused the audio for this song"
+    } else if e.contains("no audio output") {
+        "There is no speaker to play on"
     } else {
         "This song could not be loaded"
     }
@@ -8106,6 +8108,17 @@ mod tests {
         let _ = app.update(Message::RetryPlay);
         assert_eq!(calls.borrow().loads, loads + 1);
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+    }
+
+    /// Play on a computer without any speaker: the reason is the speaker, not the song.
+    #[test]
+    fn play_without_a_speaker_says_so() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().error = Some("no audio output device".into());
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.row_errors.get("v1").map(String::as_str), Some("There is no speaker to play on"));
+        assert!(app.toast_retry.is_some(), "no Retry offered");
     }
 
     /// A song that fails, is left with Next, and fails again when it comes back is announced again.

@@ -239,6 +239,54 @@ def test_one_that_hangs_leaves_the_music_its_threads(client, shelf, monkeypatch)
         assert {w.result().status_code for w in waiting} == {502}
 
 
+def test_sound_that_stops_half_way_leaves_the_music_its_threads(client, shelf, monkeypatch):
+    connect(client, shelf)
+    go, inside = threading.Event(), []
+
+    class Stalled:
+        status_code, headers = 206, {"Content-Type": "audio/mpeg"}
+
+        def __init__(self):
+            self.raw = self
+
+        def read1(self, _size):
+            inside.append(1)
+            go.wait(20)
+            return b""
+
+        def close(self):
+            pass
+    monkeypatch.setattr(audiobookshelf, "audio", lambda *_a: Stalled())
+    with ThreadPoolExecutor(70) as pool:
+        waiting = [pool.submit(client.get, f"/api/books/{ALICE}/audio/0", headers=h(OWNER)) for _ in range(60)]
+        try:
+            for _ in range(500):
+                if len(inside) >= 16:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.5)
+            likes = pool.submit(client.get, "/api/likes", headers=h(OWNER))
+            assert likes.result(timeout=5).status_code == 200
+            assert len(inside) == 16
+        finally:
+            go.set()
+        assert {w.result().status_code for w in waiting} == {206}
+
+
+def test_a_slow_sign_in_does_not_bring_the_old_address_back(client, shelf, monkeypatch):
+    connect(client, shelf)
+    ann, send = person(client, "ann"), audiobookshelf._send
+
+    def moved_meanwhile(method, address, path, *a, **k):
+        r = send(method, address, path, *a, **k)
+        if path == "/login":
+            Store().put_setting("audiobookshelf_url", "http://new.example:13378")
+        return r
+    monkeypatch.setattr(audiobookshelf, "_send", moved_meanwhile)
+    assert connect(client, shelf, ann, "ali").json()["state"] == "expired"  # signed in, but to the one this server has left
+    assert Store().audiobookshelf_url() == "http://new.example:13378"
+
+
 def test_one_that_is_off_is_waited_for_once(client, shelf, monkeypatch):
     connect(client, shelf)
     shelf.close()

@@ -135,7 +135,7 @@ def connect(account: str, data: dict) -> dict:
         raise ValueError("That Audiobookshelf is too old. Tapedeck needs version 2.26 or newer")
     with _lock_of("token", account):
         store.set_audiobookshelf({"url": address, "username": user["username"], "refresh": user["refreshToken"]})
-        if address != store.audiobookshelf_url():
+        if "url" in data and address != store.audiobookshelf_url():  # it may have changed while this sign-in was on its way
             store.put_setting("audiobookshelf_url", address)
             store.note("settings", actor=account, detail="changed the Audiobookshelf address")
         _access[account] = (address, user["accessToken"])

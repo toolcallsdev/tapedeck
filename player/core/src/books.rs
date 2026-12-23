@@ -296,11 +296,15 @@ impl BookPlayer {
     pub fn leave(&mut self) -> Vec<Do> {
         self.held = false;
         let mut out = self.flush();
-        if self.book.take().is_some() {
-            self.go_to = None;
-            out.push(Do::Speed(1.0));
-        }
+        out.extend(self.drop_it());
         out
+    }
+
+    /// Let go of the book and tell nobody.
+    pub fn drop_it(&mut self) -> Vec<Do> {
+        self.held = false;
+        self.go_to = None;
+        if self.book.take().is_some() { vec![Do::Speed(1.0)] } else { Vec::new() }
     }
 
     fn chapter_at(&self, s: f64) -> Option<usize> {

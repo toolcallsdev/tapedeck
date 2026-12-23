@@ -686,6 +686,7 @@ async def r_backrooms_now(request):
 
 # ---- audiobooks and podcasts (audiobookshelf.py) -------------------------------------------------
 BOOK_THREADS = 8  # how many requests may wait for Audiobookshelf at a time: when it hangs, music still has every thread
+BOOK_READS = 16  # the same for its sound on the way to players, each of which waits for the next piece
 
 
 async def _shelf(request, fn):
@@ -693,7 +694,7 @@ async def _shelf(request, fn):
     import anyio
     account, state = _owner_scope(request), request.app.state
     if not hasattr(state, "book_threads"):
-        state.book_threads = anyio.CapacityLimiter(BOOK_THREADS)
+        state.book_threads, state.book_reads = anyio.CapacityLimiter(BOOK_THREADS), anyio.CapacityLimiter(BOOK_READS)
     return await anyio.to_thread.run_sync(lambda: fn(account), limiter=state.book_threads)
 
 
@@ -736,7 +737,7 @@ async def r_book_audio(request):
         if up.status_code == 416:  # its body is an error page, which is not passed on
             out.pop("Content-Length", None)
         return Response(status_code=up.status_code, headers=out)
-    return _relay(up, up.status_code, kind if kind.startswith("audio/") else "application/octet-stream", out)
+    return _relay(up, up.status_code, kind if kind.startswith("audio/") else "application/octet-stream", out, limiter=request.app.state.book_reads)
 
 
 async def r_book_place(request):
@@ -1455,7 +1456,14 @@ class _ClosingStreamingResponse(StreamingResponse):
             self._on_close()
 
 
-def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False) -> Response:
+async def _read_on(chunks, limiter):
+    """What `chunks` yields, each piece waited for on one of `limiter`'s threads instead of those everyone shares."""
+    import anyio
+    while (chunk := await anyio.to_thread.run_sync(next, chunks, None, limiter=limiter)) is not None:
+        yield chunk
+
+
+def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False, limiter=None) -> Response:
     """Pass on the body of `up` as it arrives, and close it when the player stops listening."""
     close_lock = threading.Lock()
     closed = False
@@ -1475,7 +1483,7 @@ def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False
         finally:
             close_up()
 
-    return _ClosingStreamingResponse(chunks(), close_up, status_code=status, media_type=media_type, headers=headers)
+    return _ClosingStreamingResponse(_read_on(chunks(), limiter) if limiter else chunks(), close_up, status_code=status, media_type=media_type, headers=headers)
 
 
 def r_stream(request):

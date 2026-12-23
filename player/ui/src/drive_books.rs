@@ -112,6 +112,8 @@ struct Reader {
     at: std::sync::Arc<std::sync::Mutex<f64>>,
     /// Audiobookshelf is away: no place is taken.
     away: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// It does not say where they are in a book either.
+    mute: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Reader {
@@ -121,7 +123,8 @@ impl Reader {
         let base = format!("http://{}", server.local_addr().unwrap());
         let (asked, at) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(300.0)));
         let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (log, place, off) = (asked.clone(), at.clone(), away.clone());
+        let mute = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, place, off, quiet) = (asked.clone(), at.clone(), away.clone(), mute.clone());
         std::thread::spawn(move || {
             for socket in server.incoming().map_while(Result::ok) {
                 let mut r = BufReader::new(socket);
@@ -147,6 +150,7 @@ impl Reader {
                 let (status, said) = match answer_to(path, at) {
                     _ if path.ends_with(ENDED) => ("409 Conflict", r#"{"error":"Sign in to Audiobookshelf again in Settings"}"#.to_owned()),
                     _ if path.ends_with("/place") && off.load(std::sync::atomic::Ordering::Relaxed) => ("502 Bad Gateway", r#"{"detail":"Audiobookshelf did not answer"}"#.to_owned()),
+                    _ if path == format!("/api/books/{TIME_MACHINE}") && quiet.load(std::sync::atomic::Ordering::Relaxed) => ("502 Bad Gateway", r#"{"detail":"Audiobookshelf did not answer"}"#.to_owned()),
                     Some(v) => {
                         // As Audiobookshelf does, it keeps the place it takes.
                         if path == format!("/api/books/{TIME_MACHINE}/place") {
@@ -164,7 +168,7 @@ impl Reader {
         d.app.client = Client::new(&base, Some("t".into())).unwrap();
         d.kept = Some(Vec::new());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut me = Self { d, rt, asked, at, away };
+        let mut me = Self { d, rt, asked, at, away, mute };
         let load = me.d.app.books_load();
         me.d.keep(load);
         me.answers();
@@ -266,6 +270,18 @@ impl Reader {
     }
     fn away(&self, on: bool) {
         self.away.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn mute(&self, on: bool) {
+        self.mute.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn there(&self) -> f64 {
+        *self.at.lock().unwrap()
+    }
+    /// The wait before the server is asked again where they are is over.
+    fn ask_again(&mut self) {
+        let n = self.d.app.books.asking().expect("a question without an answer");
+        self.say(book_msg(Bk::Recheck(n)));
+        self.answers();
     }
     fn places(&self) -> Vec<String> {
         self.asked.lock().unwrap().iter().filter_map(|a| a.split_once("/place ").map(|(_, b)| b.to_owned())).collect()
@@ -577,6 +593,109 @@ fn a_place_that_was_not_taken_is_sent_again() {
     r.say(Message::SignOut);
     r.answers();
     assert_eq!(r.places(), [r#"{"at":316.0,"listened":16.0}"#]);
+}
+
+/// Whether another app has gone on is not known as long as the server does not say it: until then nothing is told.
+#[test]
+fn an_old_place_is_not_told_while_nobody_knows_of_a_newer_one() {
+    let played_on_unknown = || {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.listen(4.0);
+        r.say(Message::TogglePlay);
+        r.answers();
+        *r.at.lock().unwrap() = 500.0;
+        r.mute(true);
+        r.say(Message::TogglePlay);
+        r.answers();
+        r.listen(20.0);
+        assert_eq!((r.there(), r.d.app.audio_playing()), (500.0, true));
+        r
+    };
+    let mut r = played_on_unknown();
+    r.ask_again();
+    assert_eq!(r.there(), 500.0, "still not known");
+    r.mute(false);
+    r.ask_again();
+    assert_eq!((r.d.app.position(), r.there()), (500.0, 500.0));
+    // A song was chosen before it was known: the place left here is told only after asking.
+    let mut r = played_on_unknown();
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    r.answers();
+    assert!(r.d.app.untold_places().is_empty(), "nor as the app quits");
+    r.send_again();
+    assert_eq!(r.there(), 500.0);
+    r.mute(false);
+    r.send_again();
+    assert_eq!((r.there(), r.d.app.books.unsent.is_none()), (500.0, true));
+    // A jump made here meanwhile is what they want.
+    let mut r = played_on_unknown();
+    drop(r.jump(100.0));
+    r.ask_again();
+    r.listen(16.0);
+    assert!((100.0..120.0).contains(&r.there()), "{}", r.there());
+    // The same for a place that waits to be sent again.
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.away(true);
+    r.listen(16.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    *r.at.lock().unwrap() = 500.0;
+    r.away(false);
+    r.mute(true);
+    r.send_again();
+    assert_eq!(r.there(), 500.0);
+    r.mute(false);
+    r.send_again();
+    assert_eq!((r.there(), r.d.app.books.unsent.is_none()), (500.0, true));
+}
+
+/// Asked before a report arrived, the server's answer would hold our own older place, and look like another app's.
+#[test]
+fn the_newest_place_is_asked_for_after_the_reports_under_way() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.listen(4.0);
+    let report = r.jump(550.0);
+    let asked = |r: &Reader| r.asked.lock().unwrap().iter().filter(|a| **a == format!("GET /api/books/{TIME_MACHINE}")).count();
+    let before = asked(&r);
+    let press = r.asks(|r| {
+        r.say(Message::TogglePlay);
+        r.say(Message::TogglePlay);
+    });
+    r.answer(press);
+    assert_eq!(asked(&r), before);
+    r.answer(report);
+    assert_eq!((asked(&r), r.d.app.position(), r.there()), (before + 1, 550.0, 550.0));
+}
+
+/// A book left open is the first name's: the next one's place in it stays as it is.
+#[test]
+fn a_book_that_is_open_goes_with_its_audiobookshelf_name() {
+    let account = |name: Option<&str>| -> tapedeck_core::BookAccount {
+        serde_json::from_value(serde_json::json!({"state": if name.is_some() { "on" } else { "off" }, "username": name, "ready": true, "can_choose": false, "url": null})).unwrap()
+    };
+    for (next, queued) in [(Some("omar"), false), (None, true)] {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Account(Ok(account(Some("sara"))))));
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.listen(4.0);
+        if queued {
+            r.say(Message::Enqueue(song("s1", "c"), false));
+        }
+        *r.at.lock().unwrap() = 20.0;
+        let a = Ok(account(next));
+        r.say(book_msg(if next.is_some() { Bk::SignedIn(a) } else { Bk::Disconnected(a) }));
+        r.listen(20.0);
+        assert_eq!((r.there(), r.d.app.book_on().is_some(), r.d.app.audio_playing()), (20.0, false, false));
+        assert_eq!(r.d.app.current_track().and_then(Track::play_id), queued.then_some("s1"));
+        assert_eq!(r.d.calls.borrow().speed, Some(1.0));
+    }
 }
 
 /// Audiobookshelf may take half a minute to say no, so two reports can be under way at a time.

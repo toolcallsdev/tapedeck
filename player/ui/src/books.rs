@@ -53,6 +53,18 @@ pub struct Report {
     pub listened: f64,
     pub n: u64,
     again: bool,
+    /// Whether another app has gone on was not known when it was made: it is only told after asking.
+    unsure: bool,
+}
+
+/// The question whether another app has gone on with the book that plays. Nothing is told until it has an answer.
+struct Check {
+    n: u64,
+    id: String,
+    /// How often someone had jumped by then: a jump made since is what they want.
+    moves: u32,
+    /// `Books::sends` when the server was asked. `None`: it waits for a report under way.
+    asked: Option<u64>,
 }
 
 /// What the server knows of the place in a book.
@@ -104,6 +116,10 @@ pub struct Books {
     others: u64,
     /// The reports under way: book and number.
     telling: Vec<(String, u64)>,
+    /// How many reports went out, with those sent again.
+    sends: u64,
+    check: Option<Check>,
+    checks: u64,
     /// How often a book was asked for to play it.
     asks: u64,
     /// How far the queue has moved on by itself.
@@ -130,13 +146,14 @@ pub enum Msg {
     Play(String, Option<f64>),
     /// The answer to that, for the press it belongs to (`App::book_press`).
     Fetched(Press, Option<f64>, Result<Box<Book>, String>),
-    /// Where the server says they are in book `.0`, which plays on here after a pause; `.1`: its jumps when this was asked.
-    Caught(String, u32, Result<Box<Book>, String>),
+    /// Where the server says they are in the book that plays on here, for question `.0` (`Check`); and time to ask it again.
+    Caught(u64, Result<Box<Book>, (u16, String)>),
+    Recheck(u64),
     /// What the server said to a place: its status and words when it refused.
     Kept(Report, Result<(), (u16, String)>),
     /// Time to send the place of report `.0` again; and the server's own place, asked for first.
     Again(u64),
-    Asked(u64, Result<Box<Book>, String>),
+    Asked(u64, Result<Box<Book>, (u16, String)>),
     /// Whether this server answers, after the sound of this book broke off.
     Checked(String, Result<Health, String>),
     Speed(f32),
@@ -189,6 +206,14 @@ pub fn page_of(b: &Book) -> Route {
     match &b.show {
         Some(s) => Route::Podcast(s.id.clone()),
         None => Route::Book(b.id.clone()),
+    }
+}
+
+#[cfg(test)]
+impl Books {
+    /// The question that has no answer yet.
+    pub(crate) fn asking(&self) -> Option<u64> {
+        self.check.as_ref().map(|q| q.n)
     }
 }
 
@@ -270,7 +295,7 @@ impl App {
 
     /// The places the server does not have yet (book, second, listened): for sign-out and the moment the app quits.
     pub fn untold_places(&self) -> Vec<(String, f64, f64)> {
-        let mut all: Vec<_> = self.books.unsent.iter().map(|u| (u.id.clone(), u.at, u.listened)).collect();
+        let mut all: Vec<_> = self.books.unsent.iter().filter(|u| !u.unsure).map(|u| (u.id.clone(), u.at, u.listened)).collect();
         if let (Some(b), Some((at, listened))) = (self.book_on(), self.books.player.untold()) {
             let before = all.pop_if(|u| u.0 == b.id).map_or(0.0, |u| u.2);
             all.push((b.id.clone(), at, listened + before));
@@ -283,10 +308,10 @@ impl App {
     /// Do what the book's player asks of the sound and the server.
     fn book_do(&mut self, all: Vec<Do>) -> Task<Message> {
         let Some(b) = self.book_on().filter(|_| !all.is_empty()).cloned() else { return Task::none() };
-        self.book_do_of(&b, all)
+        self.book_do_of(&b, all, false)
     }
 
-    fn book_do_of(&mut self, b: &Book, all: Vec<Do>) -> Task<Message> {
+    fn book_do_of(&mut self, b: &Book, all: Vec<Do>, unsure: bool) -> Task<Message> {
         let mut tasks = Vec::new();
         for d in all {
             match d {
@@ -300,7 +325,7 @@ impl App {
                 Do::Seek(to) => self.audio.seek(to),
                 Do::Speed(r) => self.audio.set_speed(r),
                 Do::Pause => self.audio.pause(),
-                Do::Save { at, listened } => tasks.push(self.keep_place(b, at, listened)),
+                Do::Save { at, listened } => tasks.push(self.keep_place(b, at, listened, unsure)),
             }
         }
         if self.books.player.on() {
@@ -314,8 +339,15 @@ impl App {
         let Some(b) = self.book_on().cloned() else { return Task::none() };
         self.books.trouble = None;
         self.books.speed_menu = false;
+        let moves = self.books.player.moves();
+        let unsure = self.books.check.take().is_some_and(|c| c.moves == moves);
         let all = self.books.player.leave();
-        self.book_do_of(&b, all)
+        let told = self.book_do_of(&b, all, unsure);
+        // Another app may have gone on: ask first.
+        match self.books.unsent.as_ref().filter(|u| u.unsure && u.id == b.id).map(|u| u.n) {
+            Some(n) if unsure => Task::batch([told, self.books_update(Msg::Again(n))]),
+            _ => told,
+        }
     }
 
     /// Open the queue's current book. The caller has let go of what played before.
@@ -326,6 +358,7 @@ impl App {
         let opened = self.book_do(all);
         self.books.was_playing = self.audio.is_playing();
         // Back to it in the queue: another app may have gone on with it since.
+        self.books.check = None;
         let fresh = self.books.known.get_mut(&id).is_some_and(|k| std::mem::take(&mut k.fresh));
         let newer = if fresh { Task::none() } else { self.book_catch_up() };
         Task::batch([opened, newer])
@@ -336,8 +369,21 @@ impl App {
     fn book_catch_up(&mut self) -> Task<Message> {
         let Some(id) = self.book_on().map(|b| b.id.clone()) else { return Task::none() };
         self.books.player.hold(true);
-        let (s, c, of, moves) = (self.session(), self.client().clone(), id.clone(), self.books.player.moves());
-        Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Caught(of.clone(), moves, r)))
+        // Not answered since an earlier Play: a jump made after that one counts.
+        let moves = self.books.check.take().filter(|c| c.id == id).map_or(self.books.player.moves(), |c| c.moves);
+        self.books.checks += 1;
+        self.books.check = Some(Check { n: self.books.checks, id, moves, asked: None });
+        self.book_check()
+    }
+
+    /// Ask it, once no report is under way: asked before one arrived, our own older place would look like another app's.
+    fn book_check(&mut self) -> Task<Message> {
+        let k = &mut self.books;
+        let Some(q) = k.check.as_mut().filter(|q| !k.telling.iter().any(|(of, _)| *of == q.id)) else { return Task::none() };
+        q.asked = Some(k.sends);
+        let (n, id) = (q.n, q.id.clone());
+        let (s, c) = (self.session(), self.client().clone());
+        Task::perform(async move { c.book(&id).await.map(Box::new).map_err(refused) }, move |r| back(s, Msg::Caught(n, r)))
     }
 
     /// What tells one press of Play from the next, and whether something else was chosen since. A song that ended and gave way
@@ -362,7 +408,7 @@ impl App {
     }
 
     /// Remember the place everywhere it shows, and tell the server.
-    fn keep_place(&mut self, b: &Book, at: f64, listened: f64) -> Task<Message> {
+    fn keep_place(&mut self, b: &Book, at: f64, listened: f64, unsure: bool) -> Task<Message> {
         let place = Place { at, finished: at >= b.duration - 1.0, updated: crate::when::now_secs() };
         let k = &mut self.books;
         // An episode begun here is one they are in the middle of from now on.
@@ -378,11 +424,17 @@ impl App {
         // This one is newer than the one that waits.
         let before = self.books.unsent.take_if(|u| u.id == b.id).map_or(0.0, |u| u.listened);
         self.books.reports += 1;
-        self.tell(Report { id: b.id.clone(), at, listened: listened + before, n: self.books.reports, again: false })
+        let r = Report { id: b.id.clone(), at, listened: listened + before, n: self.books.reports, again: false, unsure };
+        if unsure {
+            self.books.unsent = Some(r);
+            return Task::none();
+        }
+        self.tell(r)
     }
 
     fn tell(&mut self, r: Report) -> Task<Message> {
         self.books.telling.push((r.id.clone(), r.n));
+        self.books.sends += 1;
         let (s, c, id, at, listened) = (self.session(), self.client().clone(), r.id.clone(), r.at, r.listened);
         Task::perform(async move { c.keep_place(&id, at, listened).await }, move |said| {
             back(s, Msg::Kept(r.clone(), said.map(|_| ()).map_err(refused)))
@@ -552,11 +604,19 @@ impl App {
     // ------------------------------------------------------------ messages
 
     pub(crate) fn books_update(&mut self, m: Msg) -> Task<Message> {
-        let s = self.session();
-        let c = self.client().clone();
         if let Msg::Kept(r, _) = &m {
             self.books.telling.retain(|(_, n)| *n != r.n);
+            if self.books.check.as_ref().is_some_and(|q| q.asked.is_none()) {
+                let kept = self.books_take(m);
+                return Task::batch([kept, self.book_check()]);
+            }
         }
+        self.books_take(m)
+    }
+
+    fn books_take(&mut self, m: Msg) -> Task<Message> {
+        let s = self.session();
+        let c = self.client().clone();
         match m {
             Msg::For(session, m) => if session == s { self.books_update(*m) } else { Task::none() },
             Msg::Refresh => if self.books.shelves.state == BookState::On { self.books_load() } else { Task::none() },
@@ -640,14 +700,32 @@ impl App {
                 let fx = self.queue.play_book(*b, self.position);
                 self.run(fx)
             }
-            Msg::Caught(id, _, _) if !self.books.player.plays(&id) => Task::none(),
-            Msg::Caught(id, moves, r) => {
+            Msg::Recheck(n) => if self.books.check.as_ref().is_some_and(|q| q.n == n) { self.book_check() } else { Task::none() },
+            Msg::Caught(n, r) => {
+                let Some(q) = self.books.check.take_if(|q| q.n == n) else { return Task::none() };
+                if !self.books.player.plays(&q.id) {
+                    return Task::none();
+                }
+                let moved = self.books.player.moves() != q.moves;
+                if !moved && q.asked != Some(self.books.sends) {
+                    // A report went out meanwhile: the answer may be from before it.
+                    self.books.check = Some(Check { asked: None, ..q });
+                    return self.book_check();
+                }
+                // No book, or signed out there: a report says so. Else it is not known, and nothing is told.
+                if let Err((code, e)) = &r && !moved && !matches!(code, 404 | 409) {
+                    let e = e.clone();
+                    self.books.check = Some(q);
+                    let again = Task::perform(sleep(AGAIN), move |_| back(s, Msg::Recheck(n)));
+                    return Task::batch([again, self.failed_or_signed_out(e, |_, _| {})]);
+                }
+                let id = q.id;
                 self.books.player.hold(false);
-                let moved = self.books.player.moves() != moves;
                 let known = self.books.known.entry(id).or_default();
                 let newer = r.as_ref().ok().and_then(|b| b.place).filter(|p| !moved && !p.finished && (p.at - known.at).abs() >= SAME);
                 if let Some(p) = newer {
                     known.at = p.at;
+                    self.books.unsent.take_if(|u| self.books.player.plays(&u.id));
                     let go = self.book_seek(p.at);
                     self.books.left = self.books.player.moves();
                     return go;
@@ -656,7 +734,7 @@ impl App {
                 let all = if moved || !self.audio.is_playing() { self.books.player.flush() } else { Vec::new() };
                 let told = self.book_do(all);
                 match r {
-                    Err(e) => Task::batch([told, self.failed_or_signed_out(e, |_, _| {})]),
+                    Err((_, e)) => Task::batch([told, self.failed_or_signed_out(e, |_, _| {})]),
                     Ok(_) => told,
                 }
             }
@@ -711,20 +789,28 @@ impl App {
             }
             Msg::Again(n) => {
                 let Some(id) = self.books.unsent.as_ref().filter(|u| u.n == n).map(|u| u.id.clone()) else { return Task::none() };
-                // A newer one is still under way: sent now, this one could get there after it.
-                if self.books.telling.iter().any(|(of, m)| *of == id && *m > n) {
+                // Another one is still under way: sent now, this one could get there after a newer one.
+                if self.books.telling.iter().any(|(of, _)| *of == id) {
                     return Task::perform(sleep(AGAIN), move |_| back(s, Msg::Again(n)));
                 }
-                Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Asked(n, r)))
+                Task::perform(async move { c.book(&id).await.map(Box::new).map_err(refused) }, move |r| back(s, Msg::Asked(n, r)))
+            }
+            // Whether another app has gone on is not known: it waits on.
+            Msg::Asked(n, Err((code, e))) if code != 404 => {
+                if self.books.unsent.as_ref().is_none_or(|u| u.n != n) {
+                    return Task::none();
+                }
+                let again = Task::perform(sleep(AGAIN), move |_| back(s, Msg::Again(n)));
+                Task::batch([again, self.failed_or_signed_out(e, |_, _| {})])
             }
             Msg::Asked(n, r) => {
                 let Some(u) = self.books.unsent.take_if(|u| u.n == n) else { return Task::none() };
                 let known = self.books.known.get(&u.id).map_or(0.0, |k| k.at);
-                // Another app has gone on since: its place is the newer one.
-                if r.ok().and_then(|b| b.place).is_some_and(|p| (p.at - known).abs() >= SAME) {
+                // The book is gone, or another app has gone on since: its place is the newer one.
+                if r.map_or(true, |b| b.place.is_some_and(|p| (p.at - known).abs() >= SAME)) {
                     return Task::none();
                 }
-                self.tell(Report { again: true, ..u })
+                self.tell(Report { again: true, unsure: false, ..u })
             }
             Msg::Checked(id, r) => {
                 let title = self.book_on().filter(|b| b.id == id).map(|b| b.title.clone());
@@ -749,10 +835,7 @@ impl App {
             }
 
             Msg::Account(r) => match r {
-                Ok(a) => {
-                    self.book_account_is(a);
-                    Task::none()
-                }
+                Ok(a) => self.book_account_is(a),
                 Err(e) => self.failed_or_signed_out(e, |a, e| if a.books.account.ready().is_none() { a.books.account = Load::Failed(e) }),
             },
             Msg::Ask(open) => {
@@ -778,9 +861,9 @@ impl App {
                 Task::perform(async move { c.book_sign_in(url.as_deref(), &name, &password).await.map_err(words) }, move |r| back(s, Msg::SignedIn(r)))
             }
             Msg::SignedIn(Ok(a)) => {
-                self.book_account_is(a);
+                let left = self.book_account_is(a);
                 self.books.form = None;
-                Task::batch([self.books_load(), self.toast("Your audiobooks and podcasts are in Your Library".into())])
+                Task::batch([left, self.books_load(), self.toast("Your audiobooks and podcasts are in Your Library".into())])
             }
             Msg::SignedIn(Err(e)) => {
                 let Some(f) = &mut self.books.form else { return Task::none() };
@@ -796,22 +879,39 @@ impl App {
                 Task::perform(async move { c.book_sign_out().await.map_err(words) }, move |r| back(s, Msg::Disconnected(r)))
             }
             Msg::Disconnected(Ok(a)) => {
-                self.book_account_is(a);
-                Task::batch([self.books_load(), self.toast("Disconnected from Audiobookshelf".into())])
+                let left = self.book_account_is(a);
+                Task::batch([left, self.books_load(), self.toast("Disconnected from Audiobookshelf".into())])
             }
             Msg::Disconnected(Err(e)) => Task::batch([self.toast(e.clone()), self.failed_or_signed_out(e, |_, _| {})]),
         }
     }
 
-    /// Whose Audiobookshelf this is now. Another name, another server or none: a place that waits is not theirs.
-    fn book_account_is(&mut self, a: BookAccount) {
+    /// Whose Audiobookshelf this is now. Another name, another server or none: a place that waits, and the book that is open,
+    /// are not theirs.
+    fn book_account_is(&mut self, a: BookAccount) -> Task<Message> {
         let k = &mut self.books;
-        if k.account.ready().is_some_and(|b| (&b.username, &b.url) != (&a.username, &a.url)) {
-            k.unsent = None;
-            k.known.clear();
-            k.others = k.reports;
-        }
+        let other = k.account.ready().is_some_and(|b| (&b.username, &b.url) != (&a.username, &a.url));
         k.account = Load::Ready(a);
+        if !other {
+            return Task::none();
+        }
+        k.unsent = None;
+        k.known.clear();
+        k.others = k.reports;
+        k.check = None;
+        k.trouble = None;
+        k.speed_menu = false;
+        if k.player.on() {
+            self.audio.pause();
+            for d in self.books.player.drop_it() {
+                if let Do::Speed(r) = d {
+                    self.audio.set_speed(r);
+                }
+            }
+        }
+        let Some(i) = self.queue.tracks().iter().position(|t| t.book.is_some()) else { return Task::none() };
+        let fx = self.queue.remove(i, false, self.position);
+        self.run(fx)
     }
 
     fn typed(&mut self, set: impl FnOnce(&mut Form)) -> Task<Message> {

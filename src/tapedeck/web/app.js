@@ -492,7 +492,8 @@ function load(i, autoplay = true) {
   P.sentPlay = P.sentFinish = false;
   const t = current();
   books.leave();
-  if (isBook(t)) books.open(t.book, false); else audio.src = streamUrl(t.video_id);
+  CHECK = null;
+  if (isBook(t)) openBook(t.book); else audio.src = streamUrl(t.video_id);
   bookKeys(isBook(t));
   if (autoplay) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);

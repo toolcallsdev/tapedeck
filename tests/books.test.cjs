@@ -319,3 +319,159 @@ test("a book opened again starts at the place that never got through", async () 
   await box.playBook("b1");
   assert.deepEqual(w.loads.at(-1), ["Alice", 150]);
 });
+
+// ---- the real player, queue and place reports together, and another app that goes on with the book meanwhile ----
+const app = readFileSync(path.join(__dirname, "../src/tapedeck/web/app.js"), "utf8");
+const fnOf = (name) => { const at = app.indexOf(`\nfunction ${name}(`); return app.slice(at, app.indexOf("\n}\n", at) + 3); };
+function deck() {
+  const s = { at: 100, asks: true, takes: true, posts: [], timers: [], slow: null, late: null }, on = {};  // the server: the place it has, and what it answers
+  const fire = (name) => (on[name] || []).forEach((fn) => fn());
+  const audio = { paused: true, error: null, playbackRate: 1, defaultPlaybackRate: 1, seeking: false, t: 0,
+    addEventListener: (name, fn) => { (on[name] = on[name] || []).push(fn); }, removeEventListener() {}, removeAttribute() {}, load() {},
+    get currentTime() { return this.t; }, set currentTime(v) { this.t = v; fire("seeked"); },
+    set src(v) { this.error = null; this.t = 0; this.paused = true; this.is = v; if (v.startsWith("b")) queueMicrotask(() => fire("loadedmetadata")); },
+    play() { this.paused = false; return Promise.resolve(); }, pause() { if (!this.paused) { this.paused = true; fire("pause"); } } };
+  const book = () => ({ id: "b1", title: "Alice", duration: 9000, files: [{ start: 0, duration: 9000 }], chapters: [], place: { at: s.at, finished: false, updated: 1 } });
+  const down = () => Object.assign(new Error("off"), { status: 502 });
+  const api = async (url, opts = {}) => {
+    if (opts.method === "POST" && url.endsWith("/place")) {
+      if (s.slow) await s.slow;
+      if (!s.takes) throw down();
+      s.posts.push(opts.body.at);
+      s.at = opts.body.at;
+      return {};
+    }
+    if (url === "/api/books/b1") { if (!s.asks) throw down(); const said = book(); if (s.late) await s.late; return said; }
+    return {};
+  };
+  const P = { queue: [], i: -1, movedOn: 0 };
+  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, navigator: {}, console, queueMicrotask, audio, P, api, REPEAT: "off", TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
+    toast() {}, plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
+    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async () => ({}) };
+  const toggle = app.match(/^const togglePlay = .*$/m)[0];
+  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${toggle}
+    const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
+    Object.assign(this, { books, playBook, togglePlay, load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
+  const settle = async () => { for (let k = 0; k < 8; k++) await later(); };
+  const listen = async (secs) => { for (let k = 0; k < secs * 4 && !audio.paused; k++) { audio.t += 0.25; fire("timeupdate"); } await settle(); };
+  const wait = async () => { const all = s.timers.splice(0); all.forEach((fn) => fn()); await settle(); };  // the 20 seconds are over
+  return { s, box, P, audio, fire, settle, listen, wait };
+}
+async function playing() { const r = deck(); await r.box.playBook("b1"); await r.settle(); await r.listen(5); return r; }
+
+test("back in the queue at a book, it goes on from the place another app went on to", async () => {
+  const { s, box, P, settle, listen } = await playing();
+  P.queue.push({ video_id: "x" });
+  box.load(1);
+  await settle();
+  assert.deepEqual(s.posts, [105]);
+  s.at = 5000;
+  box.load(0);
+  await settle();
+  assert.equal(box.books.at, 5000);
+  await listen(20);
+  assert.ok(s.at >= 5000, `the newer place is gone: ${s.at}`);
+});
+test("Play after the sound broke off asks for the newest place too", async () => {
+  const { s, box, audio, fire, settle, listen } = await playing();
+  audio.pause();
+  audio.error = { code: 2 };
+  fire("error");
+  await settle();
+  s.at = 5000;
+  box.togglePlay();
+  await settle();
+  await listen(20);
+  assert.ok(s.at >= 5000, `the newer place is gone: ${s.at}`);
+});
+test("while it is not known whether another app went on, nothing is told", async () => {
+  const { s, box, audio, settle, listen, wait } = await playing();
+  audio.pause();
+  await settle();
+  Object.assign(s, { at: 5000, asks: false });
+  box.togglePlay();
+  await settle();
+  await listen(20);
+  assert.equal(s.at, 5000);
+  s.asks = true;
+  await wait();
+  assert.equal(box.books.at, 5000);
+});
+test("a song chosen before that is known does not tell the old place either", async () => {
+  const { s, box, P, audio, settle, listen, wait } = await playing();
+  audio.pause();
+  await settle();
+  Object.assign(s, { at: 5000, asks: false });
+  box.togglePlay();
+  await listen(5);
+  P.queue.push({ video_id: "x" });
+  box.load(1);
+  await settle();
+  await wait();
+  s.asks = true;
+  await wait();
+  assert.equal(s.at, 5000);
+  assert.equal(box.UNSENT.b, null);
+});
+test("a jump made while nobody can say whether another app went on is told once it is there", async () => {
+  const { s, box, audio, settle, listen, wait } = await playing();
+  audio.pause();
+  await settle();
+  s.asks = false;
+  box.togglePlay();
+  await settle();
+  box.books.seek(700);
+  await wait();
+  await listen(16);
+  assert.ok(s.at > 700, String(s.at));
+});
+test("a place is not sent again while it is not known whether another app went on", async () => {
+  const { s, box, audio, settle, wait } = await playing();
+  s.takes = false;
+  audio.pause();
+  await settle();
+  Object.assign(s, { at: 5000, takes: true, asks: false });
+  await wait();
+  assert.deepEqual([s.at, box.UNSENT.at], [5000, 105]);
+  s.asks = true;
+  await wait();
+  assert.deepEqual([s.at, box.UNSENT.b], [5000, null]);
+});
+test("a report still under way does not make the place before it look like another app's", async () => {
+  const { s, box, audio, settle } = await playing();
+  let arrives, answers;
+  s.slow = new Promise((done) => { arrives = done; });
+  s.late = new Promise((done) => { answers = done; });  // read before the report arrived, and here after it
+  box.books.seek(4000);
+  audio.pause();
+  box.togglePlay();
+  await settle();
+  arrives();
+  await settle();
+  answers();
+  await settle();
+  assert.deepEqual([box.books.at, s.at], [4000, 4000]);
+});
+for (const [what, more] of [["alone", []], ["with a song after it", [{ video_id: "x" }]]]) {
+  test(`another Audiobookshelf name does not get the place in a book left open, ${what}`, async () => {
+    const { s, box, P, audio, settle, listen, wait } = await playing();
+    P.queue.push(...more);
+    s.at = 7000;
+    box.leaveAccount();
+    await settle();
+    await listen(20);
+    await wait();
+    assert.deepEqual([s.at, box.books.on, audio.paused, P.queue.length], [7000, false, true, more.length]);
+  });
+}
+test("a report the first name's Audiobookshelf refuses late does not wait for the second", async () => {
+  const { s, box, audio, settle } = await playing();
+  let refuse;
+  s.slow = new Promise((_, no) => { refuse = no; });
+  audio.pause();
+  await settle();
+  box.leaveAccount();
+  refuse(Object.assign(new Error("off"), { status: 502 }));
+  await settle();
+  assert.equal(box.UNSENT.b, null);
+});

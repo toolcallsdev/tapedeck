@@ -64,7 +64,7 @@ Off by default, for each person apart. While it is on, only that person's passwo
 - Encrypted: plays, skips, finishes, likes, dislikes, and plays and likes brought over from another service. Kept in memory only for that person: the feed, lookups at other services, pictures, and a jam they are in (a restart ends it). While anyone on the server has it on, the log names no song.
 - Not encrypted: playlists, downloads, followed artists, onboarding picks, privacy rules, how many events there are and in which order they came, and when each device was last seen. Backups made earlier are not changed.
 - A session token opens the history too, and `?t=<token>` puts it in an address: a proxy in front of the server must not log addresses.
-- With the fixed owner token, or as an agent, an encrypted owner's history, recap, likes, taste, profile, export and `POST /api/events` answer 403. The feed and Autoplay answer as for a new account.
+- With the fixed owner token, or as an agent, an encrypted owner's history, recap, likes, taste, profile, export and `POST /api/events` answer 403. The feed and Autoplay answer as for a new account. `whoami` has `history_locked: true` for such a token.
 - `tapedeck account password NAME` asks for the password so far as well (with `--password-stdin`: the second line) and keeps the history; `--forget-history` does without it and erases the history. `tapedeck account add NAME --encrypt-history` starts out encrypted.
 - Sharing what you play with people here still works, live: they see what plays now and never what played last. Plays of an encrypted owner no longer tune the anonymous YouTube visitor.
 
@@ -113,7 +113,7 @@ Search results, feed items and album tracks all have this shape:
 | Method | Path | Returns |
 |---|---|---|
 | GET | `/api/health` | `{ok, name:"tapedeck", version}`. No token needed; use it to detect the server. |
-| GET | `/api/whoami` | `{scope, account, username, permissions, may, server_name, role, display_name, avatar}`; `may` is [what you may do](#what-people-may-do), to hide the rest; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
+| GET | `/api/whoami` | `{scope, account, username, permissions, may, server_name, role, display_name, avatar, history_encrypted, history_locked}`; `may` is [what you may do](#what-people-may-do), to hide the rest; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
 | POST | `/api/check-stream` | owner: test that YouTube audio is reachable from the server's network now → `{youtube, detail}` |

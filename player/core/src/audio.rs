@@ -35,6 +35,12 @@ pub trait AudioBackend {
     }
     /// Play on this speaker from now on (`None`: follow the system default, also when it changes).
     fn set_output_device(&mut self, _name: Option<String>) {}
+    /// Whether Spatial Audio can be switched on here.
+    fn has_spatial(&self) -> bool {
+        false
+    }
+    /// Let the system place the music around the listener, on headphones that can do it.
+    fn set_spatial(&mut self, _on: bool) {}
     /// The headphones or speaker that went away while a song played; the backend paused it. Asked once per loss.
     fn take_lost_output(&mut self) -> Option<String> {
         None

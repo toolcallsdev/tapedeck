@@ -883,32 +883,36 @@ def test_recap_merges_non_null_metadata_preserves_comma_artists_and_dedupes_per_
 
 def test_a_new_database_is_written_to_only_once_it_is_set_up(tmp_path, monkeypatch):
     """Two first requests of a fresh server: one wrote while the other switched the file to WAL, which then failed as locked."""
-    class Held:  # the lock around the set-up, whose first holder stays in it until told to go on
-        def __init__(self):
-            self.lock, self.inside, self.go = threading.Lock(), threading.Event(), threading.Event()
+    at_switch, go = threading.Event(), threading.Event()
 
-        def __enter__(self):
-            self.lock.acquire()
-            if not self.inside.is_set():
-                self.inside.set()
-                self.go.wait(10)
+    class Stops(store._Conn):  # the first one to switch the file waits right before it until told to go on
+        def execute(self, sql, *a):
+            if sql == "PRAGMA journal_mode=WAL" and not at_switch.is_set():
+                at_switch.set()
+                go.wait(10)
+            return super().execute(sql, *a)
 
-        def __exit__(self, *_):
-            self.lock.release()
+    monkeypatch.setattr(store, "_Conn", Stops)
+    path, made, wrote = tmp_path / "t.db", [], threading.Event()
 
-    held, opened = Held(), threading.Event()
-    monkeypatch.setattr(store, "_WAL_LOCK", held)
-    path = tmp_path / "t.db"
-    first = threading.Thread(target=Store, args=(path,))
-    second = threading.Thread(target=lambda: (Store(path), opened.set()))
+    def make():
+        with contextlib.closing(connect(path, pooled=False)) as db:
+            made.append(db.execute("PRAGMA journal_mode").fetchone()[0])
+
+    def write():
+        with contextlib.closing(connect(path, pooled=False)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            wrote.set()
+
+    first, second = threading.Thread(target=make), threading.Thread(target=write)
     first.start()
-    assert held.inside.wait(10)
+    assert at_switch.wait(10)
     second.start()
-    assert not opened.wait(0.5), "the second one waits"
-    held.go.set()
+    assert not wrote.wait(0.5), "the second one waits"
+    go.set()
     first.join(10)
     second.join(10)
-    assert opened.is_set()
+    assert (made, wrote.is_set()) == (["wal"], True), "and both get through"
 
 
 # ---- queries that must find their rows, not read past everybody else's --------------------------------------------

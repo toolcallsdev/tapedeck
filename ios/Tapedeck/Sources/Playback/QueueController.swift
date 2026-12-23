@@ -16,11 +16,14 @@ final class QueueController: PlayQueue {
 
     /// Where the Repeat mode is kept between launches, as the Mac keeps it in its settings file.
     static let repeatKey = "tapedeck.repeat"
+    /// The Autoplay switch, kept the same way. Nothing stored means on.
+    static let autoplayKey = "tapedeck.autoplay"
 
     init(outbox: Outbox = .app, defaults: UserDefaults = .standard) {
         self.outbox = outbox
         self.defaults = defaults
         state.setRepeat(RepeatMode(rawValue: defaults.string(forKey: Self.repeatKey) ?? "") ?? .off)
+        _ = state.setAutoplay(defaults.object(forKey: Self.autoplayKey) as? Bool ?? true)
     }
 
     private let defaults: UserDefaults
@@ -85,6 +88,7 @@ final class QueueController: PlayQueue {
 
     func setAutoplay(_ on: Bool) {
         run(state.setAutoplay(on))
+        defaults.set(on, forKey: Self.autoplayKey)
         onUpcoming?()
     }
 

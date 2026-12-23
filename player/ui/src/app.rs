@@ -11,7 +11,7 @@ use iced::{Color, Event, Point, Size, Subscription, Task, window};
 use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
@@ -3914,10 +3914,10 @@ impl App {
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
                 }
-                self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
+                self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
-                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(Instant::now()));
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now()));
                 self.toast(label)
             }
             Message::CopyText(t) => Task::batch([iced::clipboard::write(t), self.toast("Link copied".into())]),
@@ -5739,7 +5739,7 @@ impl App {
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
         if let Some(timer) = self.sleep.filter(|_| !slept) {
-            match timer.step(Instant::now()) {
+            match timer.step(SystemTime::now()) {
                 Step::Stop => slept = true,
                 Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
                     self.sleep_gain = g;
@@ -6712,13 +6712,13 @@ mod tests {
         let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
         assert!(app.sleep.is_some());
         // Five seconds left: half the volume.
-        app.sleep = Some(Timer::At(Instant::now() + Duration::from_secs(5)));
+        app.sleep = Some(Timer::At(SystemTime::now() + Duration::from_secs(5)));
         let _ = app.update(Message::Tick(Instant::now()));
         let v = *calls.borrow().volumes.last().unwrap();
         assert!((v - 0.4).abs() < 0.03, "{v}");
         assert_eq!(calls.borrow().pauses, 0);
         // Time is up.
-        app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+        app.sleep = Some(Timer::At(SystemTime::now() - Duration::from_millis(1)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
         assert_eq!(*calls.borrow().volumes.last().unwrap(), 0.8);
@@ -6733,7 +6733,7 @@ mod tests {
     /// Its end is the end of listening along too, or the friend's next song would play to someone asleep.
     #[test]
     fn the_sleep_timer_ends_listening_along() {
-        for timer in [Timer::EndOfSong, Timer::At(Instant::now())] {
+        for timer in [Timer::EndOfSong, Timer::At(SystemTime::now())] {
             let (mut app, calls) = test_app();
             app.following = Some("host".into());
             let _ = app.handoff(Some(song("v1", "c")), Some(42.0), false);
@@ -7797,7 +7797,7 @@ mod tests {
         assert_eq!(app.queue.tracks()[1].video_id.as_deref(), Some("b"));
         // The sleep timer pauses this app; a later answer from the jam must not wake it.
         calls.borrow_mut().finished = false;
-        app.sleep = Some(Timer::start(Sleep::Minutes(15), Instant::now() - Duration::from_secs(3600)));
+        app.sleep = Some(Timer::start(Sleep::Minutes(15), SystemTime::now() - Duration::from_secs(3600)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert!(app.sleep.is_none() && !app.audio.is_playing());
         let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 1_000.0)))));

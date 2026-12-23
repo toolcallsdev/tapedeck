@@ -198,13 +198,28 @@ public final class Outbox: @unchecked Sendable {
     /// Sends a like, unlike or dislike straight away and throws when it can't, for a page that then takes it back. While an
     /// older one of the same song waits here, it waits behind that one instead: the server goes by the last one it hears.
     public func send(_ track: Track, _ event: PlayEvent, through sender: EventSender) async throws(ClientError) {
-        let opinions: [PlayEvent] = [.like, .unlike, .dislike]
-        let older: Bool = lock.withLock {
-            queue.contains { $0.account == account && $0.track.videoId == track.videoId && opinions.contains($0.event) }
+        let (who, older) = lock.withLock { (account, !opinions(on: track, by: account).isEmpty) }
+        guard !older else {
+            append(track, event)
+            await flush()
+            return
         }
-        guard older else { return try await sender.event(track, event) }
-        append(track, event)
-        await flush()
+        try await sender.event(track, event)
+        // The server keeps it under the time it arrived, so one tapped meanwhile that still waits may not name an earlier time.
+        lock.withLock {
+            let newer = opinions(on: track, by: who)
+            if newer.isEmpty { return }
+            for i in newer { queue[i].at = now() }
+            store.save(queue)
+        }
+    }
+
+    /// Where an account's likes, unlikes and dislikes of a song wait in `queue`. Called with the lock held.
+    private func opinions(on track: Track, by account: String?) -> [Int] {
+        queue.indices.filter {
+            let e = queue[$0]
+            return e.account == account && e.track.videoId == track.videoId && [PlayEvent.like, .unlike, .dislike].contains(e.event)
+        }
     }
 
     /// Whether an event that failed this way may be accepted on a later try. Any other 4xx never will.

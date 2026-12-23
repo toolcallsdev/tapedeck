@@ -156,6 +156,7 @@ public struct WhoAmI: Codable, Sendable {
     public var account: String
     public var username: String?
     public var permissions: Permissions
+    public var role: String { scope }
 
     enum CodingKeys: String, CodingKey { case scope, account, username, permissions }
 

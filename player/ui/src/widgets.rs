@@ -823,6 +823,8 @@ mod tests {
         assert_eq!(fmt_time(-3.0), "0:00");
         assert_eq!(fmt_total(19 * 60 + 10), "19 min");
         assert_eq!(fmt_total(3600 + 4 * 60), "1 hr 4 min");
+        assert_eq!(fmt_total(3570), "1 hr 0 min");
+        assert_eq!(fmt_total(7199), "2 hr 0 min");
     }
 
     #[test]

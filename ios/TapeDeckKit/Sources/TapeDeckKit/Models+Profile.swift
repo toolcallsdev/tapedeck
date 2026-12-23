@@ -16,6 +16,7 @@ public struct Profile: Decodable, Sendable {
     public var topSongs: [PlayedTrack]
     public var playlists: [PlaylistCard]
     public var recent: [PlayedTrack]
+    public var playlistCount: Int { playlists.count }
 
     public init(account: String, username: String? = nil, displayName: String, owner: Bool = false, devices: Int = 0,
                 stats: ProfileStats = ProfileStats(), topArtists: [TopArtist] = [], topSongs: [PlayedTrack] = [],

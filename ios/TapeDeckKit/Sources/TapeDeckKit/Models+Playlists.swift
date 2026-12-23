@@ -84,6 +84,7 @@ public struct MyPlaylist: Decodable, Identifiable, Hashable, Sendable {
 
     /// The songs, in order.
     public var tracks: [Track] { items.map(\.track) }
+    public mutating func putBack(_ item: MyPlaylistItem) {}
 }
 
 /// `POST /api/my/playlists` answer.

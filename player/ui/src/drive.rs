@@ -684,6 +684,7 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     d.click(Point::new((d.size.width - th::PANE_W) / 2.0 + 150.0, th::PANE_TOP + th::PANE_FIELD / 2.0));
     // Nothing found yet, or the search failed: the only row is "Paste a playlist link".
     let _ = d.app.update(Message::SearchInput("abba".into()));
+    let offered = d.find("Run").len();
     let mut pasted = d.send(&enter);
     let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("server said 502".into())));
     pasted += d.send(&enter);
@@ -694,6 +695,7 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     d.app.mods = Modifiers::default();
     d.send(&enter);
     assert_eq!((pasted, hidden, &d.app.route), (0, 0, &Route::Discover));
+    assert_eq!(offered, 0, "the footer offers a Return that does nothing");
     // Now they are queen's: Return plays the first song.
     let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
     d.send(&enter);

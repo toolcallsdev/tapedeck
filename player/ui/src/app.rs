@@ -6798,13 +6798,13 @@ mod tests {
         let _ = app.update(Message::SearchInput("tame".into()));
         let search_seq = app.search_seq;
         let _ = app.update(Message::PlayList(vec![song("a1", "c")], 0));
-        let old_gen = app.queue.generation();
+        let (old_gen, asked) = (app.queue.generation(), app.play_seq);
         let _ = app.update(Message::SignOut);
         let _ = app.update(Message::SearchDone(search_seq, Ok(SearchAll { songs: vec![song("s1", "c")], ..Default::default() })));
         assert!(matches!(app.search, Load::Idle), "search from before SignOut must be dropped");
-        let _ = app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::RadioLoaded(asked, Ok(vec![song("r1", "c")])));
         assert!(app.queue.current().is_none(), "radio from before SignOut must not start playing");
-        let _ = app.update(Message::LinkTrack(0, Ok(song("l1", "c"))));
+        let _ = app.update(Message::LinkTrack(asked, Ok(song("l1", "c"))));
         assert!(app.queue.current().is_none(), "link track from before SignOut must not start playing");
         let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert_eq!(app.route, Route::Login, "new playlist from before SignOut must not leave Login");
@@ -6844,6 +6844,20 @@ mod tests {
             radio(&mut app, asked);
             assert_eq!((now(&app).as_str(), calls.borrow().paused), (plays, paused));
         }
+        // With nothing playing, "Play next" and "Add to queue" start the song. So does a link from the Backrooms.
+        let starts: [fn(&mut App) -> Task<Message>; 3] = [
+            |app| app.update(Message::Enqueue(song("x", "c"), true)),
+            |app| app.update(Message::Enqueue(song("x", "c"), false)),
+            |app| app.handoff(Some(song("x", "c")), None, false),
+        ];
+        let heard = starts.map(|start| {
+            let (mut app, _) = test_app();
+            let asked = ask(&mut app);
+            let _ = start(&mut app);
+            radio(&mut app, asked);
+            now(&app)
+        });
+        assert_eq!(heard, ["x", "x", "x"]);
         let (mut app, _) = test_app();
         let (first, last) = (ask(&mut app), ask(&mut app));
         radio(&mut app, first);
@@ -7966,6 +7980,15 @@ mod tests {
         app.unliked.insert("l1".into(), Instant::now() - motion::ROW_OUT);
         let _ = app.update(Message::LikesPrune);
         assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
+        // Gone to another page before the server had it: the sidebar's count goes down all the same, and what is pointed
+        // at on that page keeps its buttons.
+        let _ = app.update(Message::Like(liked("l2")));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::LikeSaved(0, Box::new(liked("l2")), false, Ok(())));
+        app.unliked.values_mut().for_each(|since| *since -= motion::ROW_OUT);
+        app.hover = Some(Hover::Quick(0));
+        let _ = app.update(Message::LikesPrune);
+        assert_eq!((app.likes.ready().map(Vec::len), app.hover), (Some(0), Some(Hover::Quick(0))));
     }
 
     /// Runs a task until the server has answered (nothing listens at the tests' address, so it refuses), and passes that on.

@@ -491,7 +491,7 @@ pub enum Message {
     NotForMeUndo,
     /// What the server said to turning a song down, or to taking that back.
     TurnedDown(u64, Box<Track>, Result<(), String>),
-    TakenBack(u64, Result<(), String>),
+    TakenBack(u64, Option<String>, Result<(), String>),
     /// Settings: keep this computer awake while phones play from it (the desktop shell does it).
     SetKeepOn(bool),
     /// The songs turned down, for Settings and their own page.
@@ -2008,6 +2008,13 @@ impl App {
     fn set_liked(&mut self, v: &str, on: bool) {
         self.liked.insert(v.to_owned(), on);
         self.hearts.entry(v.to_owned()).or_default();
+    }
+
+    /// The server answered a like or its opposite.
+    fn heart_answered(&mut self, heart: Option<&str>) {
+        if let Some(waiting) = heart.and_then(|v| self.hearts.get_mut(v)) {
+            *waiting = waiting.saturating_sub(1);
+        }
     }
 
     /// Albums and artists for Your Library, from what is downloaded and what is played most.
@@ -3836,11 +3843,8 @@ impl App {
             }
             Message::Reported(session, _, _) if session != self.session_gen => Task::none(),
             Message::Reported(_, heart, r) => {
-                if let Some(waiting) = heart.as_ref().and_then(|v| self.hearts.get_mut(v)) {
-                    *waiting = waiting.saturating_sub(1);
-                }
-                // Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-                if r.is_err_and(|e| e.contains("403")) { self.load_whoami() } else { Task::none() }
+                self.heart_answered(heart.as_deref());
+                r.map_or_else(|e| self.ask_if_refused(&e), |()| Task::none())
             }
             Message::CardMenu(m) => {
                 self.menu = None;
@@ -3888,7 +3892,7 @@ impl App {
                     Task::perform(async move { c.event(&song, tapedeck_core::Event::Dislike).await.map(|_| ()).map_err(err) }, move |r| Message::TurnedDown(session, t.clone(), r)),
                 ])
             }
-            Message::TurnedDown(s, _, Err(e)) | Message::TakenBack(s, Err(e)) | Message::TurnedDownLoaded(s, Err(e)) | Message::LockDone(s, _, Err(e))
+            Message::TurnedDown(s, _, Err(e)) | Message::TakenBack(s, _, Err(e)) | Message::TurnedDownLoaded(s, Err(e)) | Message::LockDone(s, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
                 self.update(Message::SignOut)
@@ -3921,10 +3925,11 @@ impl App {
                 }
                 self.take_back(t, event)
             }
-            Message::TakenBack(session, _) if session != self.session_gen => Task::none(),
-            Message::TakenBack(_, Ok(())) => Task::none(),
-            // The server still has it turned down: ask it what is true now.
-            Message::TakenBack(_, Err(e)) => {
+            Message::TakenBack(session, ..) if session != self.session_gen => Task::none(),
+            Message::TakenBack(_, heart, r) => {
+                self.heart_answered(heart.as_deref());
+                // The server still has it turned down: ask it what is true now.
+                let Err(e) = r else { return Task::none() };
                 let said = self.toast(format!("Not saved, it still isn't recommended: {e}"));
                 let likes = if matches!(self.likes, Load::Ready(_)) { self.load_likes() } else { Task::none() };
                 Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
@@ -5389,9 +5394,12 @@ impl App {
         Some((was.song, was.liked))
     }
 
-    fn take_back(&self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
-        let (c, session) = (self.client.clone(), self.session_gen);
-        Task::perform(async move { c.event(&t, event).await.map(|_| ()).map_err(err) }, move |r| Message::TakenBack(session, r))
+    fn take_back(&mut self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
+        let (c, session, heart) = (self.client.clone(), self.session_gen, t.video_id.clone());
+        if let Some(v) = &heart {
+            *self.hearts.entry(v.clone()).or_default() += 1;
+        }
+        Task::perform(async move { c.event(&t, event).await.map(|_| ()).map_err(err) }, move |r| Message::TakenBack(session, heart, r))
     }
 
     fn load_turned_down(&self) -> Task<Message> {
@@ -7284,7 +7292,7 @@ mod tests {
             let no = || "signed out (401)".to_owned();
             let _ = app.update(match k {
                 0 => Message::TurnedDown(0, Box::new(song("x", "c")), Err(no())),
-                1 => Message::TakenBack(0, Err(no())),
+                1 => Message::TakenBack(0, None, Err(no())),
                 2 => Message::TurnedDownLoaded(0, Err(no())),
                 3 => Message::LockDone(0, true, Err(no())),
                 4 => Message::Admin(Box::new(crate::admin::Msg::Saved(&[], "Saved.", Err(no())))),
@@ -7910,6 +7918,25 @@ mod tests {
             let _ = app.update(list(on_phone));
             assert_eq!(app.is_liked(&t), on_phone, "the server knows better now");
         }
+    }
+
+    /// Undo of "Don't recommend this" sends the like once more: a list read before it was saved doesn't empty the heart.
+    #[test]
+    fn a_like_given_back_by_undo_stays() {
+        let (mut app, _) = test_app();
+        let t = Track { liked: true, ..song("l1", "c") };
+        let without_it = || Message::LikesLoaded(0, Ok(Vec::new()));
+        let _ = app.update(Message::NotForMe(Box::new(t.clone())));
+        let _ = app.update(Message::TurnedDown(0, Box::new(t.clone()), Ok(())));
+        let _ = app.update(Message::NotForMeUndo);
+        let _ = app.update(Message::Go(Route::Likes));
+        let _ = app.update(without_it());
+        assert!(app.is_liked(&t), "on its way");
+        let _ = app.update(Message::TakenBack(0, Some("l1".into()), Ok(())));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::Go(Route::Likes));
+        let _ = app.update(without_it());
+        assert!(!app.is_liked(&t), "unliked on another device since");
     }
 
     /// The owner token of the server's own computer opens no encrypted history: the app asks for the password instead

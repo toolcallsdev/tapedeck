@@ -526,7 +526,7 @@ fn turning_a_liked_song_down_can_be_taken_back_whole() {
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(other), Ok(()))), 0);
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(t.clone()), Ok(()))), 1);
     // The server has it and Undo fails: the page asks the server what is true.
-    assert!(sent(&mut d, Message::TakenBack(0, Err("no answer".into()))) > 2);
+    assert!(sent(&mut d, Message::TakenBack(0, None, Err("no answer".into()))) > 2);
     // "Clear my taste" clears that list too.
     d.app.turned_down = Load::Ready(vec![Default::default()]);
     let _ = d.app.update(Message::TasteReset(0, Ok(Default::default())));

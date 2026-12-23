@@ -329,11 +329,11 @@ pub fn open_app() {
 // ---------------------------------------------------------------- sleep
 
 /// From `pmset -g`: minutes until this Mac sleeps on its own, or `None` when it stays awake (`sleep 0`, or
-/// caffeinate holds it awake: `sleep 10 (sleep prevented by caffeinate, …)`). Other holders, like music
-/// playing (`coreaudiod`), let go on their own, so they don't count.
+/// caffeinate or this app's "Keep my music on" (`awake.rs`) holds it awake: `sleep 10 (sleep prevented by caffeinate, …)`).
+/// Other holders, like music playing (`coreaudiod`), let go on their own, so they don't count.
 pub fn sleeps_after(pmset: &str) -> Option<u32> {
     let line = pmset.lines().map(str::trim).find(|l| l.split_whitespace().next() == Some("sleep"))?;
-    if line.split_once("prevented by").is_some_and(|(_, who)| who.contains("caffeinate")) {
+    if line.split_once("prevented by").is_some_and(|(_, who)| who.contains("caffeinate") || who.contains("tapedeck-player")) {
         return None;
     }
     line.split_whitespace().nth(1)?.parse().ok().filter(|&m| m > 0)
@@ -617,6 +617,7 @@ mod tests {
         assert_eq!(sleeps_after(" sleep                0\n"), None);
         assert_eq!(sleeps_after(" sleep 10 (sleep prevented by caffeinate, xcodebuild)\n"), None);
         assert_eq!(sleeps_after(" sleep 10 (sleep prevented by coreaudiod)\n"), Some(10), "music playing lets go by itself");
+        assert_eq!(sleeps_after(" sleep 1 (sleep prevented by tapedeck-player, coreaudiod)\n"), None, "\"Keep my music on\" holds it awake");
         assert_eq!(sleeps_after(" disksleep 10\n"), None);
     }
 

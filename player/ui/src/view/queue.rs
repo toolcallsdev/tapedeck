@@ -39,8 +39,9 @@ impl App {
 
         // Visible window of upcoming rows.
         let (top, h) = self.list_view;
-        let first = (((top - QUEUE_LIST_TOP) / th::QUEUE_ROW).floor().max(0.0) as usize).saturating_sub(2);
         let count = (h / th::QUEUE_ROW).ceil() as usize + 4;
+        // Never past the last screenful, as in `vlist`.
+        let first = (((top - QUEUE_LIST_TOP) / th::QUEUE_ROW).floor().max(0.0) as usize).saturating_sub(2).min(upcoming.saturating_sub(count));
 
         let mut list = column![label("Now playing", NOW_LABEL)];
         list = list.push(match self.queue.current() {

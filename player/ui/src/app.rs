@@ -1378,6 +1378,9 @@ pub(crate) fn list_id() -> Id {
 pub(crate) fn palette_input_id() -> Id {
     Id::new("palette-input")
 }
+pub(crate) fn pane_list_id() -> Id {
+    Id::new("pane-list")
+}
 pub(crate) fn top_search_id() -> Id {
     Id::new("top-search")
 }
@@ -2978,6 +2981,28 @@ impl App {
         Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true), self.want_selected_cover()])
     }
 
+    /// Back to the top of the command pane's list: the first rows show, whichever is selected.
+    fn pane_top(&self) -> Task<Message> {
+        operation::scroll_to(pane_list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
+    /// Scrolls the command pane's list so that the selected row shows: a third of the way down, or where the list ends.
+    fn show_selected(&self) -> Task<Message> {
+        let (mut bottom, mut last) = (0.0, "");
+        for item in palette::items(self).iter().take(self.palette.sel + 1) {
+            let section = item.section(self);
+            bottom += if section == last { th::PANE_ROW } else { th::PANE_LABEL + th::PANE_ROW };
+            last = section;
+        }
+        operation::scroll_to(pane_list_id(), scrollable::AbsoluteOffset { x: None, y: Some((bottom - th::PANE_H / 3.0).max(0.0)) })
+    }
+
+    /// Back to the top of the page's list, because another list took its place.
+    fn list_top(&mut self) -> Task<Message> {
+        self.list_view.0 = 0.0;
+        operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
     fn search(&mut self) -> Task<Message> {
         self.search_seq += 1;
         let seq = self.search_seq;
@@ -3445,7 +3470,7 @@ impl App {
             }
             Message::SearchInput(q) => {
                 self.search_q = q;
-                self.search()
+                Task::batch([self.pane_top(), self.search()])
             }
             Message::SearchSource(src) => {
                 if self.search_source == src {
@@ -3506,8 +3531,8 @@ impl App {
                         // Start on the first song (↵ plays it), as in the design; otherwise the first row.
                         let items = palette::items(self);
                         self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
-                        let page = if self.route == Route::Search { self.want_search_covers() } else { Task::none() };
-                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page])
+                        let page = if self.route == Route::Search { Task::batch([self.list_top(), self.want_search_covers()]) } else { Task::none() };
+                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.pane_top()])
                     }
                     Err(e) => {
                         self.search = Load::Failed(e);
@@ -3908,7 +3933,7 @@ impl App {
             Message::QueueClear => {
                 self.queue.clear_upcoming();
                 self.queue_focus = None;
-                Task::none()
+                self.list_top()
             }
             Message::Autoplay(on) => {
                 self.store.save_autoplay(on);
@@ -5065,7 +5090,7 @@ impl App {
             Message::Pasted(text) => match text {
                 Some(t) if !t.trim().is_empty() => {
                     self.search_q = t.trim().to_owned();
-                    Task::batch([self.search(), operation::focus(palette_input_id())])
+                    Task::batch([self.pane_top(), self.search(), operation::focus(palette_input_id())])
                 }
                 _ => self.toast("The clipboard has no link".into()),
             },
@@ -6182,7 +6207,8 @@ impl App {
                     self.palette.act = (self.palette.act + 1).min(n.saturating_sub(1));
                     Task::none()
                 } else {
-                    self.update(Message::PaletteSelect((self.palette.sel + 1).min(n_items.saturating_sub(1))))
+                    let t = self.update(Message::PaletteSelect((self.palette.sel + 1).min(n_items.saturating_sub(1))));
+                    Task::batch([t, self.show_selected()])
                 }
             }
             K::Named(Named::ArrowUp) => {
@@ -6190,7 +6216,8 @@ impl App {
                     self.palette.act = self.palette.act.saturating_sub(1);
                     Task::none()
                 } else {
-                    self.update(Message::PaletteSelect(self.palette.sel.saturating_sub(1)))
+                    let t = self.update(Message::PaletteSelect(self.palette.sel.saturating_sub(1)));
+                    Task::batch([t, self.show_selected()])
                 }
             }
             K::Named(Named::ArrowRight) if !self.palette.in_actions && n_items > 0 => {
@@ -6433,8 +6460,9 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = iced::event::listen_with(|e, status, _| match e {
             Event::Keyboard(k) => Some(Message::Key(k, status == iced::event::Status::Captured)),
-            // A drag on the Queue page ends wherever the button comes up.
-            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
+            // A drag on the Queue page ends wherever the button comes up, or the finger.
+            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => Some(Message::DragEnd),
             Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
             Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
             _ => None,

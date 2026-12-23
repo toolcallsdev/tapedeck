@@ -195,6 +195,7 @@ final class BackroomsLink {
         case .follow(let origin, let host, let token):
             detach()
             following = host
+            _ = player?.queue.newChoice()     // a radio still loading was asked for before this
             player?.queue.holdsAtEnd = true   // Autoplay moving on by itself would look like you picked something else
             expected = player?.current?.videoId
             report()   // a follower shares nothing

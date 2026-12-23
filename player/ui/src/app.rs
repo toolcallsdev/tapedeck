@@ -3360,10 +3360,9 @@ impl App {
                 }
                 self.feed_out &= seq < self.feed_seq;
                 let waited = !matches!(self.feed, Load::Ready(_));
-                // An open menu goes by its song's place on Home, and an open mix may be gone from the new one. Unless Refresh was
-                // pressed they stay as they are: Home asks again when it is opened.
-                let gone = matches!(&self.route, Route::Shelf(id) if !f.shelves.iter().any(|s| s.id == *id));
-                if !waited && seq != self.feed_refresh_seq && (gone || self.menu.is_some()) {
+                // An open menu goes by its song's place on Home, and an open mix may have other songs in the new one, or be gone.
+                // Unless Refresh was pressed they stay as they are: Home asks again when it is opened.
+                if !waited && seq != self.feed_refresh_seq && (matches!(self.route, Route::Shelf(_)) || self.menu.is_some()) {
                     return Task::none();
                 }
                 save_cached_feed(&self.login.0, &f);

@@ -274,7 +274,7 @@ def clean_song(track: dict) -> dict:
     """A song a client sent, before other people's apps get it. They read one strict shape, and one song they can't read
     costs them the whole list: text is text a JSON answer can carry, a length is whole seconds, anything else is None."""
     def text(v):
-        return _printable(v).strip() if isinstance(v, str) else None
+        return _printable(" ".join(v.split())).strip() if isinstance(v, str) else None
     out = Track.from_dict(track).to_dict()
     out |= {k: text(v) for k, v in out.items() if k not in ("artists", "artist_ids", "duration")}
     out["artists"] = [a for a in map(text, out["artists"]) if a]
@@ -1194,6 +1194,8 @@ class Deck:
         if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
             raise ValueError("slot must be a number >= 0")
         clean = clean_song(track)
+        if not clean["title"]:
+            raise BadRequest("track needs a title and video_id")
         clean["kind"] = "song"
         if not (isinstance(clean.get("cover"), str) and clean["cover"].startswith("https://")):
             clean["cover"] = None  # other people's apps draw it: only a web picture, never a path or another scheme

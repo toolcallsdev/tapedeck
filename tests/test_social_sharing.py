@@ -242,3 +242,10 @@ def test_a_song_goes_into_a_playlist_as_every_app_can_read_it(world, mix):
     assert (got[1]["cover"], got[1]["artist_ids"]) == ("https://lh3.googleusercontent.com/", ["UC", None])
     assert [got[2][k] for k in ("album_id", "artist_id", "playlist_id")] == [None] * 3
     assert len(world.sara.ok("GET", "/api/export")["playlists"][0]["items"]) == 5
+
+
+def test_a_songs_title_keeps_its_words_apart_and_is_never_empty(world, mix):
+    path = f"/api/playlists/{mix}/items"
+    world.sara.ok("POST", path, {"track": {**song("c"), "title": "Side\tA\nLive"}, "slot": 9})
+    assert world.sara.ok("GET", f"/api/my/playlists/{mix}")["items"][-1]["track"]["title"] == "Side A Live"
+    assert world.sara.refused("POST", path, {"track": {**song("d"), "title": " \t "}, "slot": 9})[0] == 400

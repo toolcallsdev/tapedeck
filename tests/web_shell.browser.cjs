@@ -371,6 +371,25 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     ok((await player())[0] !== at, "and Space there goes to the next song");
     await keys.context().close();
 
+    // A tablet: no pointer brings a row's buttons up, so they are there, and nothing takes a touch that can't be seen.
+    const tablet = await open({ width: 1080, height: 810 }, { isMobile: true, hasTouch: true });
+    const unseen = () => tablet.evaluate(() => [...document.querySelectorAll("#app button")].filter((b) => { const s = getComputedStyle(b); return b.offsetWidth && s.visibility === "visible" && s.opacity === "0" && s.pointerEvents !== "none"; }).map((b) => b.title || b.className));
+    const pick = tablet.locator("#view .quick .song").nth(1);
+    await pick.waitFor();
+    same(await unseen(), [], "on a tablet every button of Home can be seen");
+    same(await pick.evaluate((row) => { const at = [".art", ".two", ".acts", ".time"].map((q) => row.querySelector(q).getBoundingClientRect()); return at.slice(1).every((b, k) => at[k].width && at[k].right <= b.left) && at[1].width > row.offsetWidth / 3; }), true, "a quick pick has its title, More and its length side by side");
+    await tablet.evaluate(() => { location.hash = "#/album/MPRE1"; });
+    await tablet.locator("#view .song").nth(5).waitFor();
+    same([await unseen(), await tablet.locator("#view .song").nth(5).locator(".acts button").evaluateAll((all) => all.map((b) => b.title))], [[], ["Download", "Add to playlist", "Like", "More"]], "and every button of a row");
+    await tablet.locator("#view .song").nth(5).tap();
+    await tablet.locator("#queue-btn").tap();
+    const waiting = tablet.locator("#right .q-list .q-row");
+    ok(await waiting.first().locator(".q-grip").evaluate((b) => b.offsetWidth > 20 && getComputedStyle(b).opacity === "1"), "a queued song has its grip");
+    const before = await waiting.count();
+    await waiting.first().locator(".q-x").tap();
+    same([await waiting.count(), await tablet.evaluate(() => P.i)], [before - 1, 5], "and a touch on its X takes it out");
+    await tablet.context().close();
+
     // A jam's last song goes, and an answer comes after its person left: nothing of either stays.
     const late = await open({ width: 390, height: 844 });
     await late.locator("#view .quick .song").first().click();

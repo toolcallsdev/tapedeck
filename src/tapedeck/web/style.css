@@ -830,6 +830,16 @@ body:has(.strip:not([hidden], .calm)) .toast { bottom: 148px; }
 .login-card .hint code { color: var(--text-2); font-size: 12px; }
 .login-card .error { margin-top: 12px; font-size: 13px; }
 
+/* ---------- a touch screen wider than a phone: nothing brings up what shows under a pointer ---------- */
+@media (hover: none) and (min-width: 761px) {
+  .song .acts > .ico, .top-card > .play { opacity: 1; transform: none; }
+  .card-art .play:not(.here), .tile-row .play { display: none; }  /* as on a phone: a touch opens the card */
+  .q-row :is(.q-x, .no, .q-grip) { width: 28px; margin-left: -8px; opacity: 1; }
+  .quick .song { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
+  .quick .song .acts { position: static; padding: 0; }
+  .quick .song .acts > .ico:not(:last-child) { display: none; }
+}
+
 /* ---------- narrower windows ---------- */
 @media (max-width: 1099px) {
   .shell.with-right, .shell.rail.with-right { grid-template-columns: 296px minmax(0, 1fr); }

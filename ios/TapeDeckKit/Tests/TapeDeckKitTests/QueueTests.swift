@@ -162,6 +162,49 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(q.isAuto("b") && !q.isAuto("a"))
     }
 
+    func testAPauseStopsAutoplayFromStartingASong() throws {
+        // The song ended and Autoplay was asked to go on, then the sleep timer or the listener paused.
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.autoplayFailed(generation: q.generation)
+        var g = try XCTUnwrap(fetchGen(q.onEnded()))
+        q.onPause()
+        var fx = q.autoplayArrived(generation: g, tracks: [song("b")])
+        XCTAssertEqual(ids(q), ["a", "b"], "the picks still join the queue")
+        XCTAssertTrue(fx.isEmpty, "\(fx)")
+        XCTAssertEqual(q.currentIndex, 0)
+        // Next at the end while the first request was still running, then Pause.
+        q = Queue()
+        g = try XCTUnwrap(fetchGen(q.playList([song("a")], start: 0, position: 0)))
+        XCTAssertTrue(q.next(position: 100).isEmpty)
+        q.onPause()
+        fx = q.autoplayArrived(generation: g, tracks: [song("b")])
+        XCTAssertTrue(fx.isEmpty, "\(fx)")
+        XCTAssertTrue(hasLoad(q.next(position: 100), index: 1, play: true), "Next goes there")
+    }
+
+    func testAnAnswerThatTookLongPlaysOnlyWhenNothingWasChosenSince() {
+        let x = song("x")
+        let meanwhile: [(what: String, plays: Bool, act: (inout Queue) -> Void)] = [
+            ("nothing", true, { _ in }),
+            ("Next", true, { _ = $0.next(position: 100) }),
+            ("Play next", true, { _ = $0.enqueue(x, next: true, position: 0) }),
+            ("the song ended", true, { _ = $0.onEnded() }),
+            ("a song", false, { _ = $0.playList([x], start: 0, position: 0) }),
+            ("a row of Up Next", false, { _ = $0.jump(to: 2, position: 0) }),
+            ("another radio", false, { _ = $0.newChoice() }),
+            ("Pause", false, { $0.onPause() }),
+            ("signing out", false, { $0.clear() }),
+        ]
+        for (what, plays, act) in meanwhile {
+            var q = Queue()
+            _ = q.playList(["a", "b", "c", "d", "e"].map(song), start: 0, position: 0)
+            let radio = q.newChoice()
+            act(&q)
+            XCTAssertEqual(q.choice == radio, plays, what)
+        }
+    }
+
     func testRemovingTheLastPlayingTrackCuesPreviousAndContinues() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 3, position: 0)
@@ -192,6 +235,21 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(q.currentIndex, 2)
         XCTAssertTrue(q.jump(to: 2, position: 0).isEmpty) // already playing
         XCTAssertTrue(q.jump(to: 9, position: 0).isEmpty)
+    }
+
+    /// A playlist may hold a song twice (an imported one keeps doubles): the music goes on from the copy that was tapped.
+    /// Rows that can't be played are left out of the queue and don't move the start.
+    func testAListGoesOnFromTheCopyThatWasPicked() {
+        let list = [Track(title: "gone"), song("a"), song("b"), Track(title: "gone"), song("a"), song("d")]
+        var q = Queue()
+        let fx = q.playList(list, start: 4, position: 0)
+        XCTAssertTrue(hasLoad(fx, index: 2, play: true), "\(fx)")
+        _ = q.next(position: 100)
+        XCTAssertEqual(q.current?.videoId, "d")
+        for (picked, index) in [(1, 0), (2, 1), (3, 0), (99, 0)] {
+            _ = q.playList(list, start: picked, position: 0)
+            XCTAssertEqual(q.currentIndex, index, "row \(picked)")
+        }
     }
 
     func testAutoplayOffStopsAtTheEndAndOnAsksAgain() {
@@ -307,6 +365,27 @@ final class QueueTests: XCTestCase {
         q.setRepeat(.all)
         fx = q.autoplayFailed(generation: g2)
         XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+    }
+
+    func testAutoplayAskedBeforeItWasSwitchedOffAddsNothing() {
+        var q = Queue()
+        let g = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+        _ = q.setAutoplay(false)
+        var fx = q.autoplayArrived(generation: g, tracks: [song("x"), song("y")])
+        XCTAssertEqual(ids(q), ["a", "b"], "the late picks are dropped")
+        XCTAssertTrue(fx.isEmpty && !q.isFetching, "\(fx)")
+        XCTAssertEqual(q.onEnded().last, .pause, "the music stops after the queue")
+        // Next was pressed at the end while the answer was in flight: nothing follows any more, and this song plays on.
+        for failed in [false, true] {
+            q = Queue()
+            let g2 = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+            _ = q.next(position: 1)
+            _ = q.setAutoplay(false)
+            fx = failed ? q.autoplayFailed(generation: g2) : q.autoplayArrived(generation: g2, tracks: [song("x")])
+            XCTAssertEqual(ids(q), ["a", "b"])
+            XCTAssertTrue(fx.isEmpty, "\(fx)")
+            XCTAssertNotNil(fetchGen(q.setAutoplay(true)), "on again asks again")
+        }
     }
 
     func testRemovingTheLastSongUnderRepeatAllGoesToTheFirst() {

@@ -122,6 +122,10 @@ public struct Queue: Sendable {
         return out
     }
 
+    public private(set) var choice = 0
+    public mutating func newChoice() -> Int { choice }
+    public mutating func onPause() {}
+
     /// Play the queued track at `k` (tap a row in Next up).
     public mutating func jump(to k: Int, position: Double) -> [QueueEffect] {
         var out: [QueueEffect] = []

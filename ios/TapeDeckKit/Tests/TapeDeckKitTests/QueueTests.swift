@@ -183,6 +183,28 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(hasLoad(q.next(position: 100), index: 1, play: true), "Next goes there")
     }
 
+    func testAnAnswerThatTookLongPlaysOnlyWhenNothingWasChosenSince() {
+        let x = song("x")
+        let meanwhile: [(what: String, plays: Bool, act: (inout Queue) -> Void)] = [
+            ("nothing", true, { _ in }),
+            ("Next", true, { _ = $0.next(position: 100) }),
+            ("Play next", true, { _ = $0.enqueue(x, next: true, position: 0) }),
+            ("the song ended", true, { _ = $0.onEnded() }),
+            ("a song", false, { _ = $0.playList([x], start: 0, position: 0) }),
+            ("a row of Up Next", false, { _ = $0.jump(to: 2, position: 0) }),
+            ("another radio", false, { _ = $0.newChoice() }),
+            ("Pause", false, { $0.onPause() }),
+            ("signing out", false, { $0.clear() }),
+        ]
+        for (what, plays, act) in meanwhile {
+            var q = Queue()
+            _ = q.playList(["a", "b", "c", "d", "e"].map(song), start: 0, position: 0)
+            let radio = q.newChoice()
+            act(&q)
+            XCTAssertEqual(q.choice == radio, plays, what)
+        }
+    }
+
     func testRemovingTheLastPlayingTrackCuesPreviousAndContinues() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 3, position: 0)

@@ -27,6 +27,10 @@ protocol PlayQueue: AnyObject {
     /// Songs after `current` changed by themselves (Autoplay added some): the player prepares the new `next`.
     var onUpcoming: (() -> Void)? { get set }
 
+    /// The listener chose something the server has to be asked for first (a radio). It may play only while `choice` is still the
+    /// number returned here: everything chosen later moves it on, and so does every pause.
+    func newChoice() -> Int
+    var choice: Int { get }
     /// A new queue from `client`'s server: these songs, playing the one at `index`.
     func replace(with tracks: [Track], startAt index: Int, client: Client)
     /// The listener pressed Next. False when nothing new is current yet (the queue ended, or Autoplay is still fetching).

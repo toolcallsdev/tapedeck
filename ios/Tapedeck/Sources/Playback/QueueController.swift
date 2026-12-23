@@ -54,6 +54,9 @@ final class QueueController: PlayQueue {
     /// The playing song's position, which decides whether leaving it is a skip.
     private var position: Double { player?.time ?? 0 }
 
+    func newChoice() -> Int { state.newChoice() }
+    var choice: Int { state.choice }
+
     func replace(with tracks: [Track], startAt index: Int, client: Client) {
         self.client = client
         run(state.playList(tracks, start: index, position: position))

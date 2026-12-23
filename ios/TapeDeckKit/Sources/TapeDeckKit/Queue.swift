@@ -16,6 +16,7 @@
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
 //            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
 //            q.holdsAtEnd = true                        Listen Along: the end of a song waits for the friend's next one
+//            q.newChoice()                              ask the server for something to play; it may play while q.choice is this number
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded(), q.onPause()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:), q.setLength(_:of:)
 //
@@ -79,6 +80,9 @@ public struct Queue: Sendable {
     public private(set) var generation: UInt64 = 0
     public private(set) var isFetching = false
     private var playWhenFetched = false
+    /// Goes up with everything chosen to play, and with every pause. What was asked for before the last of them (a radio the
+    /// server took long to answer) comes too late to play.
+    public private(set) var choice = 0
     private var sentPlay = false
     private var sentFinish = false
     /// The "Autoplay, when the queue ends" switch, off.
@@ -122,10 +126,17 @@ public struct Queue: Sendable {
         return out
     }
 
+    /// Something was chosen that the server has to be asked for first.
+    public mutating func newChoice() -> Int {
+        choice += 1
+        return choice
+    }
+
     /// Play the queued track at `k` (tap a row in Next up).
     public mutating func jump(to k: Int, position: Double) -> [QueueEffect] {
         var out: [QueueEffect] = []
         if k < 0 || k >= tracks.count || k == currentIndex { return out }
+        choice += 1
         leaveCurrent(position, &out)
         load(k, play: true, &out)
         return out
@@ -138,6 +149,7 @@ public struct Queue: Sendable {
         currentIndex = nil
         auto.removeAll()
         generation += 1
+        choice += 1
         isFetching = false
         playWhenFetched = false
         sentPlay = false
@@ -210,6 +222,7 @@ public struct Queue: Sendable {
         tracks = songs
         auto.removeAll()
         generation += 1
+        choice += 1
         isFetching = false
         playWhenFetched = false
         load(s, play: true, &out)
@@ -277,7 +290,10 @@ public struct Queue: Sendable {
     }
 
     /// Someone paused: an Autoplay answer still on its way adds its picks, but doesn't start playing.
-    public mutating func onPause() { playWhenFetched = false }
+    public mutating func onPause() {
+        playWhenFetched = false
+        choice += 1
+    }
 
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     public mutating func enqueue(_ t: Track, next: Bool, position: Double) -> [QueueEffect] {

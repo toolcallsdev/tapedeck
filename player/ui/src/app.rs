@@ -6926,6 +6926,22 @@ mod tests {
         assert!(!calls.borrow().paused);
     }
 
+    /// Previous twice in a row: to the start of this song, then to the song before, also when no tick comes between the presses
+    /// (one comes every 250 ms, and once a second while paused).
+    #[test]
+    fn previous_twice_in_a_row_goes_to_the_song_before() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+        calls.borrow_mut().pos = 100.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.update(Message::Prev);
+        assert_eq!(calls.borrow().seeks, [0.0], "the first press starts the song over");
+        assert_eq!(app.queue.current_index(), Some(1));
+        assert_eq!(app.position, 0.0, "the seek bar goes back at once");
+        let _ = app.update(Message::Prev);
+        assert_eq!(app.queue.current_index(), Some(0));
+    }
+
     #[test]
     fn sleep_timer_needs_something_playing_and_closes_the_menu() {
         let (mut app, _) = test_app();

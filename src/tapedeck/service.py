@@ -37,7 +37,7 @@ from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import MAY, OWNER, ImportRunning, Store, clean_display_name
+from .store import MAY, OWNER, ImportRunning, Store, _printable, clean_display_name
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -268,6 +268,22 @@ def check_video_id(vid) -> str:
     if not isinstance(vid, str) or not VIDEO_ID.fullmatch(vid):
         raise ValueError(f"not a YouTube Music video id: {vid!r}")
     return vid
+
+
+def clean_song(track: dict) -> dict:
+    """A song a client sent, before other people's apps get it. They read one strict shape, and one song they can't read
+    costs them the whole list: text is text a JSON answer can carry, a length is whole seconds, anything else is None."""
+    def text(v):
+        return _printable(v).strip() if isinstance(v, str) else None
+    out = Track.from_dict(track).to_dict()
+    out |= {k: text(v) for k, v in out.items() if k not in ("artists", "artist_ids", "duration")}
+    out["artists"] = [a for a in map(text, out["artists"]) if a]
+    if "artist_ids" in out:
+        out["artist_ids"] = [text(i) for i in out["artist_ids"]]
+    d = out["duration"]
+    known = isinstance(d, (int, float)) and not isinstance(d, bool) and 0 < d < 86400
+    out["duration"] = int(d) if known else None
+    return out
 
 
 def clamp(n, lo: int, hi: int, default: int) -> int:
@@ -1171,7 +1187,7 @@ class Deck:
         check_video_id(track.get("video_id"))
         if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
             raise ValueError("slot must be a number >= 0")
-        clean = Track.from_dict(track).to_dict()
+        clean = clean_song(track)
         clean["kind"] = "song"
         if not (isinstance(clean.get("cover"), str) and clean["cover"].startswith("https://")):
             clean["cover"] = None  # other people's apps draw it: only a web picture, never a path or another scheme

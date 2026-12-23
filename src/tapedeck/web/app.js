@@ -2800,7 +2800,7 @@ function resumeStopped() {
   const t = current();
   const stopped = audio.error || !audio.paused;
   if (!(r && t && t.video_id === r.vid && TOKEN && stopped)) return;
-  if (isBook(t)) { t.book.at = r.at; return load(P.i); }
+  if (isBook(t)) { books.hold(true); return load(P.i); }  // from where it was heard last; another app may have gone on meanwhile
   audio.src = streamUrl(t.video_id);
   P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = r.at; };
   audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });

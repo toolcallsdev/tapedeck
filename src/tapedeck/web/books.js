@@ -110,8 +110,10 @@ function createBooks({ audio, src, save, changed, stopHere = () => false }) {
         if (stop) flush();
         return true;
       }
+      const unsure = held;
+      held = false;  // the end is told, or waits: the start it is cued at is no place to tell later
       b.at = b.duration;
-      flush();
+      flush(false, unsure);
       cue(0, false);
       kept = 0;
       changed();
@@ -214,6 +216,7 @@ function openBook(b) {
 // Another Audiobookshelf name, or none: the book that is open, and a place that waits, were the first one's.
 function leaveAccount() {
   forgetUnsent();
+  bookAsk++;  // one still on its way is the first name's too
   CHECK = null;
   books.drop();
   const k = P.queue.findIndex(isBook);
@@ -275,7 +278,7 @@ async function sendAgain() {
   let gone = false;
   const d = await api(`/api/books/${b.id}`).catch((err) => { gone = err.status === 404; return null; });
   if (TOKEN !== asked || UNSENT.b !== b || UNSENT.n !== n) return;
-  if (!d && !gone) return sendLater();  // whether another app has gone on is not known
+  if (!d && !gone) { UNSENT.unsure = true; return sendLater(); }  // whether another app has gone on is not known
   UNSENT.b = null;
   if (gone || d.place && Math.abs(d.place.at - b.told) > 2) return;  // another app has gone on since: its place is the newer one
   return tellPlace(b, at, listened, n);

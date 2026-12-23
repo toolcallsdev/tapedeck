@@ -341,17 +341,17 @@ function deck() {
       s.at = opts.body.at;
       return {};
     }
-    if (url === "/api/books/b1") { if (!s.asks) throw down(); const said = book(); if (s.late) await s.late; return said; }
+    if (url === "/api/books/b1") { s.asked = (s.asked || 0) + 1; if (s.no) throw Object.assign(new Error("no"), { status: s.no }); if (!s.asks) throw down(); const said = book(); if (s.late) await s.late; return said; }
     return {};
   };
   const P = { queue: [], i: -1, movedOn: 0 };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, navigator: {}, console, queueMicrotask, audio, P, api, REPEAT: "off", TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast() {}, plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
-    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async () => ({}) };
+    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { s.at = JSON.parse(o.body).at; return {}; } };
   const toggle = app.match(/^const togglePlay = .*$/m)[0];
-  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${toggle}
+  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${toggle}
     const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
-    Object.assign(this, { books, playBook, togglePlay, load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
+    Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
   const settle = async () => { for (let k = 0; k < 8; k++) await later(); };
   const listen = async (secs) => { for (let k = 0; k < secs * 4 && !audio.paused; k++) { audio.t += 0.25; fire("timeupdate"); } await settle(); };
   const wait = async () => { const all = s.timers.splice(0); all.forEach((fn) => fn()); await settle(); };  // the 20 seconds are over
@@ -474,4 +474,115 @@ test("a report the first name's Audiobookshelf refuses late does not wait for th
   refuse(Object.assign(new Error("off"), { status: 502 }));
   await settle();
   assert.equal(box.UNSENT.b, null);
+});
+test("after the server was away, a book that had stalled first goes on from the newest place", async () => {
+  for (const newer of [null, 5000]) {
+    const { s, box, P, audio, fire, settle, listen } = await playing();
+    P.resumeAt = { vid: undefined, at: 105 };  // it stalled, and played on from what it had
+    s.takes = false;
+    await listen(8);
+    audio.error = { code: 2 };
+    fire("error");
+    await settle();
+    s.takes = true;
+    if (newer) s.at = newer;
+    box.resumeStopped();
+    await settle();
+    assert.equal(Math.round(box.books.at), newer || 113);
+    await listen(20);
+    assert.ok(s.at >= (newer || 113), String(s.at));
+  }
+});
+test("a stalled book that never failed asks as well", async () => {
+  const { s, box, P, settle, listen } = await playing();
+  P.resumeAt = { vid: undefined, at: 105 };
+  s.at = 5000;
+  box.resumeStopped();
+  await settle();
+  await listen(20);
+  assert.ok(s.at >= 5000, String(s.at));
+});
+test("a closing page does not send a place when nobody could say whether another app went on", async () => {
+  const { s, box, audio, settle, wait } = await playing();
+  s.takes = false;
+  audio.pause();
+  await settle();
+  Object.assign(s, { at: 5000, takes: true, asks: false });
+  await wait();
+  box.closeBooks();
+  assert.equal(s.at, 5000);
+});
+test("a closing page does not send the place of a book left before that was known", async () => {
+  const { s, box, P, audio, settle, listen } = await playing();
+  audio.pause();
+  await settle();
+  Object.assign(s, { at: 5000, asks: false });
+  box.togglePlay();
+  await listen(5);
+  P.queue.push({ video_id: "x" });
+  box.load(1);
+  box.closeBooks();  // before the question has an answer
+  assert.equal(s.at, 5000);
+});
+test("a book that ends before that is known is finished, unless another app went on", async () => {
+  for (const newer of [null, 5000]) {
+    const { s, box, audio, settle, listen, wait } = await playing();
+    box.books.seek(8990);
+    audio.pause();
+    await settle();
+    s.asks = false;
+    if (newer) s.at = newer;
+    box.togglePlay();
+    await settle();
+    await listen(5);
+    audio.paused = true;
+    box.books.ended();
+    await settle();
+    s.asks = true;
+    await wait();
+    await wait();
+    assert.equal(s.at, newer || 9000);
+  }
+});
+test("a book still on its way when the Audiobookshelf name changes does not open", async () => {
+  const { s, box, P, settle } = deck();
+  let answers;
+  s.late = new Promise((done) => { answers = done; });
+  const asked = box.playBook("b1");
+  box.leaveAccount();
+  answers();
+  await asked;
+  await settle();
+  assert.equal(P.queue.length, 0);
+});
+for (const status of [404, 409]) {
+  test(`${status} is an answer: places are told again`, async () => {
+    const { s, box, audio, settle, listen } = await playing();
+    audio.pause();
+    await settle();
+    s.no = status;
+    box.togglePlay();
+    await settle();
+    await listen(16);
+    assert.ok(s.at > 115, String(s.at));
+  });
+}
+test("a report that went out while the server was asked: it is asked again", async () => {
+  const { s, box, audio, settle } = await playing();
+  s.takes = false;
+  audio.pause();
+  await settle();  // 105 waits
+  s.takes = true;
+  let answers;
+  s.late = new Promise((done) => { answers = done; });
+  box.togglePlay();
+  await settle();
+  const before = s.asked, late = s.late;
+  s.late = null;
+  await box.sendAgain();  // it arrives while the first question has no answer
+  s.at = 107;
+  answers();
+  await late;
+  await settle();
+  assert.equal(s.asked, before + 2);  // sendAgain's own, and once more
 });

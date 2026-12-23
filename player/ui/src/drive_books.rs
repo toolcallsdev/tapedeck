@@ -653,6 +653,66 @@ fn an_old_place_is_not_told_while_nobody_knows_of_a_newer_one() {
     assert_eq!((r.there(), r.d.app.books.unsent.is_none()), (500.0, true));
 }
 
+/// What waits is not told as the app quits when nobody could say whether another app has gone on; and the end of a book that
+/// came before that was known makes it finished, unless one has.
+#[test]
+fn what_is_told_last_never_beats_a_newer_place() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.away(true);
+    r.listen(16.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    assert_eq!(r.d.app.untold_places().len(), 1);
+    r.away(false);
+    r.mute(true);
+    r.send_again();
+    assert!(r.d.app.untold_places().is_empty() && r.d.app.books.unsent.is_some());
+    for (newer, then) in [(None, 600.0), (Some(400.0), 400.0)] {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(590.0))));
+        r.answers();
+        r.listen(4.0);
+        r.say(Message::TogglePlay);
+        r.answers();
+        if let Some(at) = newer {
+            *r.at.lock().unwrap() = at;
+        }
+        r.mute(true);
+        r.say(Message::TogglePlay);
+        r.answers();
+        r.d.calls.borrow_mut().finished = true;
+        r.say(Message::Tick(Instant::now()));
+        r.d.calls.borrow_mut().finished = false;
+        r.answers();
+        r.mute(false);
+        r.send_again();
+        assert_eq!(r.there(), then);
+    }
+}
+
+/// A book cued again after a song asks for the newest place when Play is pressed, whatever was jumped to before.
+#[test]
+fn an_old_jump_does_not_keep_a_cued_book_from_asking() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.say(Message::Enqueue(song("s1", "c"), false));
+    let told = r.jump(350.0);
+    r.answer(told);
+    r.say(Message::QueueJump(1));
+    r.answers();
+    r.say(Message::TogglePlay);
+    r.say(Message::QueueRemove(1));
+    r.answers();
+    assert!(r.d.app.book_on().is_some() && !r.d.app.audio_playing());
+    *r.at.lock().unwrap() = 500.0;
+    r.say(Message::TogglePlay);
+    r.answers();
+    assert_eq!(r.d.app.position(), 500.0);
+}
+
 /// Asked before a report arrived, the server's answer would hold our own older place, and look like another app's.
 #[test]
 fn the_newest_place_is_asked_for_after_the_reports_under_way() {
@@ -696,6 +756,20 @@ fn a_book_that_is_open_goes_with_its_audiobookshelf_name() {
         assert_eq!(r.d.app.current_track().and_then(Track::play_id), queued.then_some("s1"));
         assert_eq!(r.d.calls.borrow().speed, Some(1.0));
     }
+}
+
+/// The same for one that is still on its way.
+#[test]
+fn a_book_on_its_way_does_not_open_for_another_name() {
+    let account = |name: &str| -> tapedeck_core::BookAccount {
+        serde_json::from_value(serde_json::json!({"state": "on", "username": name, "ready": true, "can_choose": false, "url": null})).unwrap()
+    };
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Account(Ok(account("sara")))));
+    let asked = r.asks(|r| r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None))));
+    r.say(book_msg(Bk::SignedIn(Ok(account("omar")))));
+    r.answer(asked);
+    assert!(r.d.app.book_on().is_none());
 }
 
 /// Audiobookshelf may take half a minute to say no, so two reports can be under way at a time.

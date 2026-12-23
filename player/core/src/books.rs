@@ -433,6 +433,7 @@ impl BookPlayer {
             return (out, if stop { End::Stopped } else { End::More });
         }
         self.at = b.duration;
+        self.held = false; // the end is told, or waits: the start it is cued at is no place to tell later
         out.extend(self.flush());
         self.cue(0.0, false, &mut out);
         self.kept = 0.0; // the end was told; its new start is not a place

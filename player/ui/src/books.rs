@@ -342,12 +342,7 @@ impl App {
         let moves = self.books.player.moves();
         let unsure = self.books.check.take().is_some_and(|c| c.moves == moves);
         let all = self.books.player.leave();
-        let told = self.book_do_of(&b, all, unsure);
-        // Another app may have gone on: ask first.
-        match self.books.unsent.as_ref().filter(|u| u.unsure && u.id == b.id).map(|u| u.n) {
-            Some(n) if unsure => Task::batch([told, self.books_update(Msg::Again(n))]),
-            _ => told,
-        }
+        self.book_do_of(&b, all, unsure)
     }
 
     /// Open the queue's current book. The caller has let go of what played before.
@@ -357,6 +352,7 @@ impl App {
         let all = self.books.player.open(b, at, play);
         let opened = self.book_do(all);
         self.books.was_playing = self.audio.is_playing();
+        self.books.left = self.books.player.moves(); // jumps from before it was opened say nothing about it now
         // Back to it in the queue: another app may have gone on with it since.
         self.books.check = None;
         let fresh = self.books.known.get_mut(&id).is_some_and(|k| std::mem::take(&mut k.fresh));
@@ -426,8 +422,10 @@ impl App {
         self.books.reports += 1;
         let r = Report { id: b.id.clone(), at, listened: listened + before, n: self.books.reports, again: false, unsure };
         if unsure {
+            // Another app may have gone on: ask first.
+            let n = r.n;
             self.books.unsent = Some(r);
-            return Task::none();
+            return self.books_update(Msg::Again(n));
         }
         self.tell(r)
     }
@@ -497,8 +495,11 @@ impl App {
         // "The end of this chapter" is told from the sound; a timed sleep fades as over a song.
         let stop = self.sleep == Some(Timer::EndOfSong);
         if self.audio.is_finished() {
+            let Some(b) = self.book_on().cloned() else { return Task::none() };
+            let moves = self.books.player.moves();
+            let unsure = self.books.check.as_ref().is_some_and(|q| q.moves == moves);
             let (all, end) = self.books.player.ended(stop);
-            let told = self.book_do(all);
+            let told = self.book_do_of(&b, all, unsure);
             if stop && end != End::More {
                 self.sleep_over();
             } else if end == End::Over {
@@ -797,9 +798,8 @@ impl App {
             }
             // Whether another app has gone on is not known: it waits on.
             Msg::Asked(n, Err((code, e))) if code != 404 => {
-                if self.books.unsent.as_ref().is_none_or(|u| u.n != n) {
-                    return Task::none();
-                }
+                let Some(u) = self.books.unsent.as_mut().filter(|u| u.n == n) else { return Task::none() };
+                u.unsure = true;
                 let again = Task::perform(sleep(AGAIN), move |_| back(s, Msg::Again(n)));
                 Task::batch([again, self.failed_or_signed_out(e, |_, _| {})])
             }
@@ -899,6 +899,7 @@ impl App {
         k.known.clear();
         k.others = k.reports;
         k.check = None;
+        k.asks += 1; // one still on its way is the first name's too
         k.trouble = None;
         k.speed_menu = false;
         if k.player.on() {

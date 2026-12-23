@@ -317,6 +317,15 @@ async fn pause_request(mut url: url::Url, local_token: String, linked: String, p
     Some(http.patch(url).json(&json!({"paused": paused})).bearer_auth(local_token).send().await.ok()?.status().as_u16())
 }
 
+/// Does this server keep the link of whoever is signed in? It does so for its owner's account only (`/api/whoami`), and refuses
+/// everybody else's. `None`: no answer.
+async fn takes_link(url: url::Url, local_token: String) -> Option<bool> {
+    let http = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
+    let answer = http.get(url).bearer_auth(local_token).send().await.ok().filter(|r| r.status().as_u16() < 500)?;
+    let who: Value = serde_json::from_slice(&answer.bytes().await.ok()?).unwrap_or_default();
+    Some(who["account"].as_str().is_none_or(|account| account == "owner"))
+}
+
 /// Where the Backrooms link may go. Whoever runs the signed-in server can read the copy it keeps, and act as you
 /// on Backrooms with it.
 #[derive(Clone, Debug, PartialEq)]
@@ -331,8 +340,8 @@ pub enum Scope {
     /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
     /// Who holds a local port can change, so no answer is kept for it.
     AskEachTime(String),
-    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), or any other
-    /// scheme. Never sent.
+    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), any other
+    /// scheme, or a server that doesn't keep this account's (`takes_link`). Never sent.
     Refuse,
 }
 
@@ -725,10 +734,14 @@ impl Bridge {
     /// Find out off the UI thread where the queued link may go; `Event::Scoped` acts on it.
     fn check(&mut self, server: Client, c: Connection) -> Task<Msg> {
         self.check_seq += 1;
-        let seq = self.check_seq;
+        let (seq, gate) = (self.check_seq, self.gate);
         let url = server.url("", &[]);
+        let takes = takes_link(server.url("api/whoami", &[]), server.token().unwrap_or_default().to_owned());
         self.checking = Some((seq, server, c));
-        Task::perform(scope_off_thread(url, self.gate), move |scope| Msg::Backrooms(Event::Scoped(seq, scope)))
+        Task::future(async move {
+            let scope = if takes.await == Some(false) { Scope::Refuse } else { scope_off_thread(url, gate).await };
+            Msg::Backrooms(Event::Scoped(seq, scope))
+        })
     }
 
     fn scoped(&mut self, app: &mut App, seq: u64, scope: Scope) -> Task<Msg> {
@@ -1177,7 +1190,9 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
                 let status = if OLD.load(Ordering::SeqCst) && line.starts_with("PATCH ") { "405 Method Not Allowed" } else { "200 OK" };
-                log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                if line != "GET /api/whoami" {
+                    log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                }
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             }
         });
@@ -1240,7 +1255,7 @@ mod tests {
 
     #[test]
     fn a_stale_check_or_a_disconnect_sends_nothing() {
-        let mut app = signed_in("https://friend.example");
+        let mut app = signed_in(&both(|_| ("200 OK", "{}")).0);
         let mut bridge = Bridge::new(&mut app, false);
         bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
         let first = run(bridge.sync(&mut app, false, false));
@@ -1440,6 +1455,32 @@ mod tests {
         let _ = run(bridge.controls(&mut app, Message::DisconnectBackrooms));
         let forget: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE /api/backrooms")).cloned().collect();
         assert_eq!(forget, [format!("DELETE /api/backrooms?linked={}", link_id(&link_at(&origin)))]);
+    }
+
+    /// A server keeps the link of its owner's account only and refuses everybody else's: they are not asked for it, and it stays here.
+    #[test]
+    fn only_the_servers_owner_is_asked_for_the_link() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static OWNER: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match line {
+            "GET /api/whoami" if OWNER.load(Ordering::SeqCst) => ("200 OK", r#"{"scope":"owner","account":"owner","role":"owner"}"#),
+            "GET /api/whoami" => ("200 OK", r#"{"scope":"owner","account":"rowan","role":"person"}"#),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        for (owner, own_computer, asked, sent) in [(false, false, false, 0), (false, true, false, 0), (true, false, true, 0), (true, true, false, 1)] {
+            OWNER.store(owner, Ordering::SeqCst);
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            if own_computer {
+                bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+            }
+            bridge.attach(&mut app, link_at(&origin));
+            settle(&mut bridge, &mut app);
+            let puts = seen.lock().unwrap().drain(..).filter(|l| l.starts_with("PUT ")).count();
+            assert_eq!((app.backrooms.as_ref().unwrap().asking.is_some(), puts), (asked, sent), "owner: {owner}, on the server's computer: {own_computer}");
+        }
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.

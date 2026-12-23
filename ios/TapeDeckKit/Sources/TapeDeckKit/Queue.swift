@@ -203,8 +203,9 @@ public struct Queue: Sendable {
         var out: [QueueEffect] = []
         let songs = list.filter { $0.videoId != nil }
         if songs.isEmpty { return out }
-        let startId = list.indices.contains(start) ? list[start].videoId : nil
-        let s = songs.firstIndex { $0.videoId == startId } ?? 0
+        // The place of the picked row, not the first row with its id: a playlist may hold a song twice.
+        let playable = list.indices.contains(start) && list[start].videoId != nil
+        let s = playable ? list[..<start].filter { $0.videoId != nil }.count : 0
         leaveCurrent(position, &out)
         tracks = songs
         auto.removeAll()

@@ -215,6 +215,21 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(q.jump(to: 9, position: 0).isEmpty)
     }
 
+    /// A playlist may hold a song twice (an imported one keeps doubles): the music goes on from the copy that was tapped.
+    /// Rows that can't be played are left out of the queue and don't move the start.
+    func testAListGoesOnFromTheCopyThatWasPicked() {
+        let list = [Track(title: "gone"), song("a"), song("b"), Track(title: "gone"), song("a"), song("d")]
+        var q = Queue()
+        let fx = q.playList(list, start: 4, position: 0)
+        XCTAssertTrue(hasLoad(fx, index: 2, play: true), "\(fx)")
+        _ = q.next(position: 100)
+        XCTAssertEqual(q.current?.videoId, "d")
+        for (picked, index) in [(1, 0), (2, 1), (3, 0), (99, 0)] {
+            _ = q.playList(list, start: picked, position: 0)
+            XCTAssertEqual(q.currentIndex, index, "row \(picked)")
+        }
+    }
+
     func testAutoplayOffStopsAtTheEndAndOnAsksAgain() {
         var q = Queue()
         _ = q.setAutoplay(false)

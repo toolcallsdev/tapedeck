@@ -117,11 +117,7 @@ impl App {
         let Some(b) = self.books.page.ready() else { return Space::new().into() };
         let heard = b.place.is_some_and(|p| p.finished) || b.started();
         let length = if heard { format!("{}, {}", hours(b.duration), b.facts().to_lowercase()) } else { hours(b.duration) };
-        let mut facts = [b.narrator.as_ref().map(|n| format!("Read by {n}")), b.year.clone(), Some(length)];
-        // What does not fit is cut at the end, and how much is left is what a listener looks for.
-        if self.narrow() {
-            facts.rotate_right(1);
-        }
+        let facts = [b.narrator.as_ref().map(|n| format!("Read by {n}")), b.year.clone(), Some(length)];
         let n = if b.chapters.len() > 1 { b.chapters.len() } else { 0 };
         let head = (n > 0).then_some("Chapters");
         self.lines_page(self.book_band("Audiobook", &b.title, b.author.as_deref(), facts, b.cover.as_ref(), !b.files.is_empty()), head, n, |i| self.chapter_line(b, i, ON_PAGE), about("About this book", b.description.as_deref()))
@@ -162,15 +158,21 @@ impl App {
 
     /// The band, and how high the line about the book is in it: two lines in the phone layout.
     fn book_band<'a>(&'a self, kind: &'a str, title: &'a str, author: Option<&'a str>, facts: impl IntoIterator<Item = Option<String>>, cover: Option<&'a String>, can_play: bool) -> (Band<'a>, f32) {
-        let facts = facts.into_iter().flatten().filter(|f| !f.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
+        let dot = " \u{b7} ";
+        let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
+        let rest = room - w::text_width(dot, th::BODY);
+        let mut all: Vec<_> = facts.into_iter().flatten().filter(|f| !f.is_empty()).collect();
+        // What does not fit is cut at the end, and how much is left, the last of them, is what a listener looks for.
+        if !all.is_empty() && (self.narrow() || w::text_width(&all.join(dot), th::BODY) > rest - room * th::NAMES_MIN) {
+            all.rotate_right(1);
+        }
+        let facts = all.join(dot);
         let (meta, meta_h): (El<'a>, f32) = match author.filter(|a| !a.is_empty()) {
             None => (w::one(facts, th::BODY, th::TEXT_2).into(), th::BODY.line),
             Some(a) if self.narrow() => (column![w::one(a, th::TILE, th::TEXT), w::one(facts, th::BODY, th::TEXT_2)].into(), th::TILE.line + th::BODY.line),
             Some(a) => {
                 // Many names give way, or nothing would be left for the rest.
-                let dot = " \u{b7} ";
-                let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
-                let names = (room - w::text_width(dot, th::BODY) - w::text_width(&facts, th::BODY)).max(room * th::NAMES_MIN);
+                let names = (rest - w::text_width(&facts, th::BODY)).max(room * th::NAMES_MIN);
                 (row![w::one(a, th::TILE, th::TEXT).shrink().max_width(names.floor()), w::t(dot, th::BODY, th::TEXT_2), w::one(facts, th::BODY, th::TEXT_2).shrink()].align_y(iced::Center).into(), th::BODY.line)
             }
         };

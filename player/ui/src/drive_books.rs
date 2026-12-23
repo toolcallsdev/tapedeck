@@ -716,7 +716,7 @@ fn a_list_of_chapters_shows_the_one_that_plays() {
 /// However long the title is, who wrote it and the time left stand under it, and what is cut says so.
 #[test]
 fn a_long_title_leaves_room_for_the_line_under_it() {
-    for (size, panel) in [(WIDE, false), (WIDE, true), (Size::new(1024.0, 700.0), false), (Size::new(390.0, 844.0), false)] {
+    for (size, panel) in [(WIDE, false), (WIDE, true), (Size::new(1280.0, 720.0), true), (Size::new(1024.0, 700.0), false), (Size::new(390.0, 844.0), false)] {
         let mut r = Reader::new(size);
         if panel {
             r.say(Message::ShowRight(RightPanel::Queue));
@@ -733,14 +733,18 @@ fn a_long_title_leaves_room_for_the_line_under_it() {
             r.d.settle();
         };
         top(&mut r);
-        let ordinary = left(&mut r).expect("an ordinary title").1;
+        let (first, ordinary) = left(&mut r).expect("an ordinary title");
         r.go(Route::Book(LONG.into()));
         top(&mut r);
-        let (_, at) = left(&mut r).unwrap_or_else(|| panic!("no time left at {size:?}, panel {panel}"));
+        let (facts, at) = left(&mut r).unwrap_or_else(|| panic!("no time left at {size:?}, panel {panel}"));
         let band = r.d.app.panel_width();
         let titles: Vec<_> = r.d.in_view().into_iter().filter(|(t, b)| t.starts_with("The Remarkable") && b.height > 80.0).collect();
         assert_eq!(titles.len(), 1, "{titles:?}");
-        assert!(at.width >= ordinary.width - 20.0, "the time left is cut: {at:?}, {ordinary:?}");
+        for (facts, at) in [(&first, ordinary), (&facts, at)] {
+            let left = &facts[..facts.find("left").unwrap() + 4];
+            let cut = if left == facts { "" } else { "\u{2026}" };
+            assert!(at.width + 1.0 >= crate::widgets::text_width(&format!("{left}{cut}"), th::BODY), "{facts:?} is cut at {} at {size:?}", at.width);
+        }
         let (title, on) = &titles[0];
         assert!(on.y + on.height <= at.y, "{on:?} {at:?}");
         if narrow {
@@ -780,6 +784,7 @@ fn a_form_that_opens_in_settings_is_in_view() {
     r.d.move_to(Point::new(800.0, 400.0));
     // Until this row is the last one on screen.
     let last = |r: &mut Reader, what: &str| {
+        r.d.wheel(0.0, 9999.0);
         for _ in 0..100 {
             if r.in_view(300.0, what).is_some() {
                 return;

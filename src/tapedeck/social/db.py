@@ -1,5 +1,6 @@
 """The social tables, beside the store's own in the same database. Triggers keep them honest: a playlist, song or
-account deleted by any path takes its shares with it, so no existing delete has to know about sharing."""
+account deleted by any path takes its shares with it, and a playlist that gets another id keeps them, so nothing that
+does either has to know about sharing."""
 import json
 import threading
 
@@ -21,6 +22,12 @@ _SCHEMA = (
     " UPDATE social_sent SET gone=1 WHERE playlist_id=OLD.id;"
     " DELETE FROM social_links WHERE playlist_id=OLD.id;"
     " DELETE FROM social_members WHERE playlist_id=OLD.id; END"),
+    # The Backrooms know a copy by the playlist's id: the old one goes, and the empty digest has it sent again as the new one.
+    ("CREATE TRIGGER IF NOT EXISTS social_playlist_moved AFTER UPDATE OF id ON playlists BEGIN"
+    " UPDATE social_links SET playlist_id=NEW.id WHERE playlist_id=OLD.id;"
+    " UPDATE social_members SET playlist_id=NEW.id WHERE playlist_id=OLD.id;"
+    " INSERT INTO social_sent SELECT NEW.id, url, friends, '', 0 FROM social_sent WHERE playlist_id=OLD.id AND NOT gone;"
+    " UPDATE social_sent SET gone=1 WHERE playlist_id=OLD.id; END"),
     ("CREATE TRIGGER IF NOT EXISTS social_item_gone AFTER DELETE ON playlist_items BEGIN"
     " DELETE FROM social_added WHERE item_id=OLD.id; END"),
     ("CREATE TRIGGER IF NOT EXISTS social_account_gone AFTER DELETE ON accounts BEGIN"

@@ -193,14 +193,23 @@ class Sharing:
         _check_role(role)
         if other not in people.others(account):
             raise LookupError("There is nobody by that name on this server")
-        self._put_member(store, pid, other, role)
+        with store._write_tx() as db:
+            if role != "editor":
+                self._end_invite(db, pid, other)
+            self._put_member(store, pid, other, role)
         return self.state(account, pid)
 
     def drop_person(self, account: str, pid: str, other: str) -> dict:
         store = self._mine(account, pid)
         with store._write_tx() as db:
+            self._end_invite(db, pid, other)
             db.execute("DELETE FROM social_members WHERE playlist_id=? AND account=?", (pid, other))
         return self.state(account, pid)
+
+    def _end_invite(self, db, pid: str, other: str) -> None:
+        """Before `other` loses editing: they may still have the invite, and it would give editing back. The next one is new."""
+        db.execute("DELETE FROM social_links WHERE playlist_id=:p AND role='editor' AND EXISTS"
+                   " (SELECT 1 FROM social_members WHERE playlist_id=:p AND account=:a AND role='editor')", {"p": pid, "a": other})
 
     def stop(self, account: str, pid: str) -> dict:
         store = self._mine(account, pid)

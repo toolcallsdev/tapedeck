@@ -2,6 +2,7 @@
 vibe-clustered mixes, Day-1 imported Spotify history seeding, relaxed album filter),
 Spotify-first Radio/Autoplay, and anonymous Spotify catalog search/browse."""
 import pytest
+import requests
 from starlette.testclient import TestClient
 
 from tapedeck import outside, service
@@ -254,6 +255,79 @@ def test_anonymous_spotify_search_and_transparent_playlist_album_artist_browse(c
     # Invalid source is rejected with 400
     bad = client.get("/api/search?q=lofi&source=bogus", headers=h(OWNER))
     assert bad.status_code == 400
+
+
+@pytest.mark.parametrize("kind", ["playlist", "album"])
+def test_a_spotify_page_has_every_song_spotify_gives_and_says_when_there_may_be_more(client, deck_env, monkeypatch, kind):
+    from tapedeck import spotify as sp_mod
+
+    songs = [Track(title=f"Song number {i:03d}", artists=["Band"], spotify_id=f"{i:022d}") for i in range(100)]
+    monkeypatch.setattr(sp_mod, "fetch", lambda link: ("Big list", songs, "playlist" in link))
+    monkeypatch.setattr(deck_env, "match", lambda want: Track(title=want.title, artists=want.artists, video_id="v" + want.spotify_id[-10:]))
+    page = client.get(f"/api/{kind}/spotify:{kind}:4444444444444444444444", headers=h(OWNER)).json()
+    assert [t["title"] for t in page["tracks"]] == [t.title for t in songs]
+    assert page.get("truncated", False) is (kind == "playlist")
+
+
+@pytest.mark.parametrize(("artist", "credits"), [("Daft Punk", ["Daft Punk"]), ("Tyler, The Creator", ["Tyler", "The Creator"])])
+def test_a_spotify_artist_page_has_only_songs_of_that_artist(client, outside_fake, artist, credits):
+    # The page is made from the artist's radio, which mixes in others, and the apps list its songs without a name.
+    radio = [("One", credits), ("Midnight City", ["M83"]), ("Kids", ["MGMT", "The Creator"]), ("Two", ["Guest", *credits])]
+    outside_fake.artist_radio_by_id = lambda aid: [Track(title=t, artists=a, spotify_id=f"{i:022d}") for i, (t, a) in enumerate(radio)]
+    outside_fake.artist_meta_by_id = lambda aid: (artist, None)
+    page = client.get("/api/artist/spotify:artist:3333333333333333333333", headers=h(OWNER)).json()
+    assert (page["name"], [t["title"] for t in page["songs"]]) == (artist, ["One", "Two"])
+
+
+SPOTIFY_PAGES = ("/api/playlist/spotify:playlist:4444444444444444444444", "/api/album/spotify:album:2222222222222222222222",
+                 "/api/artist/spotify:artist:3333333333333333333333", "/api/search?q=band&source=spotify", "/api/search?q=band&kind=all&source=spotify")
+
+
+@pytest.fixture
+def spotify_songs(outside_fake, monkeypatch):
+    """40 songs by one band, wherever Spotify is asked."""
+    songs = [Track(title=f"Song number {i:03d}", artists=["Band"], spotify_id=f"{i:022d}") for i in range(40)]
+    monkeypatch.setattr("tapedeck.spotify.fetch", lambda link: ("Big list", songs, False))
+    outside_fake.artist_radio_by_id = lambda aid: songs
+    outside_fake.search_catalog = lambda q, limit=12: {"songs": songs[:limit]}
+    return songs
+
+
+@pytest.mark.parametrize("path", SPOTIFY_PAGES)
+def test_youtube_music_not_answering_is_not_an_empty_spotify_page(client, deck_env, spotify_songs, monkeypatch, path):
+    asked = []
+
+    def no_answer(want):
+        asked.append(want.title)
+        raise requests.ConnectionError("no answer")
+    monkeypatch.setattr(deck_env, "match", no_answer)
+    r = client.get(path, headers=h(OWNER))
+    assert (r.status_code, r.json()) == (502, {"error": "YouTube Music didn't answer. Try again in a moment."})
+    assert len(asked) < 8, "each of these can take 30 seconds"
+
+    monkeypatch.setattr(deck_env, "match", lambda want: None)  # it answers, and has none of them
+    r = client.get(path, headers=h(OWNER))
+    assert r.status_code == 200 and not any(r.json()[k] for k in ("tracks", "songs") if k in r.json()), r.text
+
+
+def test_a_spotify_page_goes_without_a_song_whose_lookup_failed(client, deck_env, spotify_songs, monkeypatch):
+    broken = {spotify_songs[3].title, spotify_songs[20].title}
+
+    def mostly(want):
+        if want.title in broken:
+            raise requests.ConnectionError("no answer")
+        return Track(title=want.title, artists=want.artists, video_id="v" + want.spotify_id[-10:])
+    monkeypatch.setattr(deck_env, "match", mostly)
+    got = client.get(SPOTIFY_PAGES[0], headers=h(OWNER)).json()
+    assert [t["title"] for t in got["tracks"]] == [t.title for t in spotify_songs if t.title not in broken]
+
+
+def test_a_spotify_search_keeps_its_albums_when_youtube_music_does_not_answer(client, deck_env, outside_fake, spotify_songs, monkeypatch):
+    album = Track(title="LP", artists=["Band"], album_id="spotify:album:2222222222222222222222", kind="album")
+    outside_fake.search_catalog = lambda q, limit=12: {"songs": spotify_songs[:limit], "albums": [album]}
+    monkeypatch.setattr(deck_env, "match", lambda want: (_ for _ in ()).throw(requests.ConnectionError("no answer")))
+    got = client.get("/api/search?q=band&kind=all&source=spotify", headers=h(OWNER)).json()
+    assert (got["songs"], [t["title"] for t in got["albums"]]) == ([], ["LP"])
 
 
 def test_parse_search_catalog_extracts_songs_albums_artists_and_playlists():

@@ -6,6 +6,7 @@ import time
 import pytest
 
 from tapedeck import genius, service
+from tapedeck.exports import Play
 from tapedeck.genius import build
 from tapedeck.service import Deck
 from tapedeck.store import Store
@@ -85,3 +86,50 @@ def test_the_full_feed_is_swapped_in_as_soon_as_it_is_built(slow_lookups, monkey
             break
         time.sleep(0.005)
     assert showing[:2] == [None, first] and showing[2] not in (None, first)
+
+
+@pytest.mark.parametrize(("seconds", "lookups"), [(0, 3), (0.1, 1)], ids=["refused-at-once", "no-answer"])
+def test_a_first_feed_does_not_ask_for_every_picked_artist_when_youtube_music_gives_none(deck_env, seconds, lookups):
+    asked = []
+
+    def artist(channel_id):
+        asked.append(channel_id)
+        time.sleep(seconds)  # a request nobody answers takes 30 s to fail
+        raise ConnectionError("no answer")
+    deck_env.artist = artist
+    st = Store()
+    st.set_picks([{"artist_id": f"UCartist{n:016d}", "name": f"Artist {n}"} for n in range(12)])
+    build(st, deck_env, set(), random.Random(1), outside_budget=0.05)
+    assert len(asked) == lookups
+
+
+def test_picked_artists_a_first_feed_gave_up_on_are_in_the_full_one_that_follows(deck_env, monkeypatch):
+    monkeypatch.setattr(service, "prefetch", lambda ids: 0)
+    monkeypatch.setattr(genius, "FIRST_BUDGET", 0.05)
+    asked = []
+
+    def artist(channel_id):
+        asked.append(channel_id)
+        if len(asked) == 1:  # the server's Mac just woke up: one request times out, the next ones are answered
+            time.sleep(0.1)
+            raise ConnectionError("no answer")
+        name = f"Artist {int(channel_id[-2:])}"
+        return {"songs": {"results": [{"videoId": f"pick{channel_id[-7:]}", "title": f"Top of {name}", "artists": [{"name": name, "id": channel_id}],
+                                       "album": {"name": "LP", "id": "MPREb_1"}, "duration": "3:20"}]}}
+    deck_env.artist = artist
+    Store().set_picks([{"artist_id": f"UCartist{n:016d}", "name": f"Artist {n}"} for n in range(12)])
+    first = Deck("owner").feed()
+    assert first["cold_start"]
+    for _ in range(1500):
+        if service._feeds["owner"]["generated"] != first["generated"]:
+            break
+        time.sleep(0.01)
+    assert not Deck("owner").feed()["cold_start"], "it is built from the picked artists"
+
+
+def test_a_first_feed_keeps_to_its_time_while_no_song_of_a_spotify_history_is_found(deck_env):
+    asked = []
+    st = Store()
+    st.add_outside_plays("spotify", [Play(1_700_000_000.0 + n * 300, f"Song {n}", f"Artist {n}", None, 200_000) for n in range(30)])
+    feed = build(st, deck_env, set(), random.Random(1), resolve=lambda t: asked.append(t) or time.sleep(0.1), outside_budget=0.05)
+    assert (len(asked), feed["partial"]) == (1, True), "the full feed is built behind it"

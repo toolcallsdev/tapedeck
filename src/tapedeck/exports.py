@@ -583,15 +583,24 @@ def _apple_xml(export: Export) -> Library | None:
 #   music (library and uploads)/music library songs.csv: Video ID, Song Title, Album Title, Artist Name 1, ...
 #     (four or more columns, a video id first).
 #   subscriptions/subscriptions.csv: Channel Id, Channel Url, Channel Title (a UC... channel id first).
+# The videos you uploaded have files with a video id first and many columns too (video metadata/videos.csv: Video ID,
+# Approx Duration (ms), ..., Channel ID, ...; their texts and drafts: Video ID, a time, ...). They are not songs.
 _VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+_TIME = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:")
 _SKIP_LISTS = {"watch later"}
 _LIKED_LISTS = {"liked music"}
 
 
 def _playlist_title(path: str) -> str:
     stem = PurePosixPath(path).stem
-    return re.sub(r"(?i)[-_ ]+videos?$", "", stem).strip() or stem
+    # Only from where a run of dashes starts: tried from each dash of a long one, it takes time with the square of its length.
+    return re.sub(r"(?i)(?<![-_ ])[-_ ]+videos?$", "", stem).strip() or stem
+
+
+def _your_video(row: list[str]) -> bool:
+    """A row about a video you uploaded yourself: your channel's id is in it, or a time where a song has its title."""
+    return any(_CHANNEL_ID.match(c.strip()) for c in row[1:]) or any(_TIME.match(c.strip()) for c in row[1:2])
 
 
 def _takeout_kind(rows: list[list[str]]) -> tuple[str, int] | None:
@@ -608,7 +617,10 @@ def _takeout_kind(rows: list[list[str]]) -> tuple[str, int] | None:
             return "subs", h
         ids = [r for r in data if _VIDEO_ID.match(r[0].strip())]
         if len(ids) >= most:
-            return ("library" if sum(len(r) >= 4 for r in ids) >= (len(ids) + 1) // 2 else "playlist"), h
+            half = (len(ids) + 1) // 2
+            if sum(len(r) >= 4 for r in ids) < half:
+                return "playlist", h
+            return None if sum(_your_video(r) for r in ids) >= half else ("library", h)
     return None
 
 

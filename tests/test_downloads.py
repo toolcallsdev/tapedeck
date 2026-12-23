@@ -79,6 +79,31 @@ def test_a_song_that_cannot_be_looked_up_does_not_stop_the_others(songs, problem
     assert (job["status"], job["done"], job["failed"], job["error"]) == ("failed", 0, 1, str(problem))
 
 
+def test_each_song_is_saved_before_the_next_one_is_looked_up(songs, deck_env, monkeypatch):
+    """5,000 lookups take 20 minutes or more: a job that made them all first showed nothing, and a restart lost them."""
+    songs[B] = LookupError("gone")
+    look_up, fetch, seen = deck_env.song, library.fetch_audio, []
+    deck = service.Deck("owner")
+
+    def fetching(video_id, workdir):
+        job = deck.log.jobs()[0]
+        seen.append((f"save {video_id[0]}", job["total"], job["done"], job["failed"]))
+        if video_id == C:
+            raise RuntimeError("no sound")
+        return fetch(video_id, workdir)
+
+    monkeypatch.setattr(deck_env, "song", lambda video_id: seen.append(video_id[0]) or look_up(video_id))
+    monkeypatch.setattr(library, "fetch_audio", fetching)
+    monkeypatch.setattr(config, "pause", lambda: seen.append("pause"))
+    job = get(deck, A, B, C, "ddddddddddd", "eeeeeeeeeee")
+    # The pause after "b": without the internet every lookup fails at once, and a list would be used up in minutes
+    assert seen == ["a", ("save a", 5, 0, 0), "b", "pause", "c", "pause", ("save c", 5, 1, 1), "d", "pause", ("save d", 5, 1, 2),
+                    "e", "pause", ("save e", 5, 2, 2)]
+    assert (job["status"], job["total"], job["done"], job["failed"]) == ("done", 5, 3, 2)
+    seen.clear()
+    assert (get(deck, B)["status"], seen) == ("failed", ["b"]), "nothing comes after it, so it is said at once"
+
+
 @pytest.fixture
 def one_search_fails(songs, deck_env, monkeypatch):
     """A link to a Spotify playlist of four songs: two are found, one search fails and one song isn't there."""
@@ -184,6 +209,24 @@ def test_downloading_again_finds_a_file_that_was_moved_to_the_new_folder(songs, 
     assert deck.stream_source(B)[0] == "url"
     deck.undo(first)
     assert not moved.exists() and theirs.exists(), "undo knows the moved file, and leaves alone what Tapedeck didn't make"
+
+
+def test_a_song_saved_before_the_database_was_new_is_downloaded_again_once_asked_for(songs, monkeypatch, tmp_path):
+    """Remove Server and My Data keeps the music folder, and the next setup offers the same one."""
+    get(service.Deck("owner"), A)
+    saved, theirs = (config.library() / "Band" / "Singles" / f"Song {i}.m4a" for i in "ab")
+    theirs.write_bytes(m4a())  # a file of their own, with the name this song gets
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "new data"))
+    deck = service.Deck("owner")
+    for _ in range(2):
+        job = get(deck, A, B)
+        assert (job["status"], job["done"], job["failed"]) == ("done", 2, 0)
+        assert [(r["video_id"], r["title"], r["job"], r["path"]) for r in deck.library()] == [(A, "Song a", None, str(saved))]
+        assert deck.stream_source(A) == ("file", saved)
+        assert deck.stream_source(B)[0] == "url"
+        with pytest.raises(service.NotFound):  # this job didn't make the file, so it can't delete it
+            deck.undo(job["id"])
+    assert saved.exists() and theirs.exists()
 
 
 @pytest.mark.parametrize("how", ["turned off", "deleted", "stopped, then deleted"])

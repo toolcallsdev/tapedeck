@@ -614,6 +614,37 @@ fn what_a_person_may_not_do_is_not_shown() {
     }
 }
 
+/// What AI agents may see is the server's owner's to say. The server refuses everyone else, an admin too, so nobody else
+/// is offered it, and nothing is called hidden before the server has agreed.
+#[test]
+fn only_the_servers_owner_is_offered_what_agents_may_see() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    d.app.permissions = Load::Ready(Permissions::default());
+    d.app.rules = Load::Ready(Vec::new());
+    d.app.route = Route::Privacy;
+    // A server without the admin pages sends no role.
+    for (account, role, owns) in [("sara", Some("person"), false), ("omar", Some("admin"), false), ("sara", None, false), ("owner", None, true), ("owner", Some("owner"), true)] {
+        let who = serde_json::json!({"scope": "owner", "account": account, "role": role});
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        for item in [PItem::Song(0), PItem::Album(0), PItem::Artist(0)] {
+            assert_eq!(palette::actions(&d.app, item).iter().any(|a| a.action == Action::Hide), owns, "{account}, {role:?}: {item:?}");
+        }
+        assert_eq!(d.app.update(Message::Hide(song("x", "c"))).units() > 0, owns, "{account}, {role:?}");
+        assert!(d.app.toast.is_none(), "{account}, {role:?}: the server hasn't answered");
+        d.settle();
+        assert_eq!(d.find("Add a song, artist or album").len(), usize::from(owns), "{account}, {role:?}");
+        let likes = |d: &Drive| d.app.permissions.ready().unwrap().likes;
+        let (before, row) = (likes(&d), d.at_text("Read likes"));
+        let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.y).abs() < 30.0).expect("its switch");
+        d.click(toggle.center());
+        assert_eq!(likes(&d) != before, owns, "{account}, {role:?}");
+    }
+    let _ = d.app.update(Message::Hidden(Ok("x by Artist X".into())));
+    assert!(toast_is(&d.app, "Hidden from agents: x by Artist X"));
+    let _ = d.app.update(Message::Hidden(Err("server said 403".into())));
+    assert!(toast_is(&d.app, "Not hidden: server said 403"));
+}
+
 /// Search opened over the full-screen player took every key and showed nothing; messages never showed there.
 #[test]
 fn search_and_messages_show_over_the_full_screen_player() {

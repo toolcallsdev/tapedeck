@@ -315,7 +315,7 @@ def test_prev_and_load_clear_pending_autoplay_play():
 
 
 def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
-    got = run(fn("signOut") + fn("startRadio") + fn("playMix") + """
+    got = run(const("newChoice") + "\n" + fn("signOut") + fn("startRadio") + fn("playMix") + """
     const els = {};
     const $ = (s) => (els[s] ||= { hidden: false });
     const handoff = { detach() {} };
@@ -331,7 +331,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok";
-    const P = { queue: [], i: -1, resumeAt: null, playWhenFetched: false };
+    const P = { queue: [], i: -1, press: 0, resumeAt: null, playWhenFetched: false };
     const audio = { paused: true, pause() {}, removeAttribute() {}, load() {} };
     let landRadio, landFeed;
     const feedUrl = () => "/api/feed";
@@ -481,7 +481,7 @@ LISTENS = """
 const nothing = () => {}, renderNow = nothing, renderQueue = nothing, reportNow = nothing, setPlayIcon = nothing, syncPosition = nothing, setPlaybackState = nothing, sleepTick = nothing, toast = nothing;
 const SHUFFLE = false, SLEEP = { at: 0, endOfSong: false }, endSleep = () => { SLEEP.endOfSong = false; }, handoff = { following: false, detach() {} };
 const updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration }), streamUrl = (id) => "/api/stream/" + id;
-let REPEAT = "off", answer;
+let REPEAT = "off", TOKEN = "maya", answer;
 const on = {}, tell = (name) => on[name].forEach((f) => f());
 const audio = { currentTime: 0, duration: 200, paused: true, ended: false, addEventListener(name, f) { (on[name] ||= []).push(f); },
   set src(url) { Object.assign(this, { currentTime: 0, paused: true, ended: false }); },
@@ -501,7 +501,7 @@ def listens(js: str) -> list[str]:
     """What the server is told while someone hears `Harbour`."""
     functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
     state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
-    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
+    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
                + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
 
 
@@ -527,3 +527,61 @@ def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
 
 def test_repeat_one_counts_every_time():
     assert listens("REPEAT = 'one'; audio.at(200); audio.at(200);") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+# Lists that take the server a while: `answer(path)` is its answer. `started` is what began to play.
+CHOICES = """
+const SHUFFLE = false, handoff = { detach() {}, open(link) { started.push(link.split("?")[0]); } }, SOCIAL = {}, recordSkip = () => {}, swrWrite = () => {}, feedUrl = () => "/api/feed";
+let TOKEN = "maya";
+const P = { queue: [], i: -1, press: 0, fetching: false }, started = [], toasts = [], toast = (m) => toasts.push(m);
+const load = (i) => { P.i = i; started.push(P.queue[i].title); }, jamAdd = (songs) => started.push(...songs.map((t) => t.title)), leaveCurrent = () => {};
+const song = (title) => ({ title, video_id: title }), album = (title) => ({ kind: "album", album_id: title, title });
+const ANSWERS = { "/api/album/One": { tracks: [song("One")] }, "/api/album/Two": { tracks: [song("Two")] }, "/api/radio/Seed": [song("Radio")], "/api/likes": [song("Liked")],
+  "/api/feed": { shelves: [{ title: "Mix", items: [song("Mix"), song("b"), song("c")] }] }, "/api/social/follow": { host: "sam", token: "", origin: "" } };
+const asked = {}, api = (path) => new Promise((yes, no) => { asked[path] = { yes, no }; });
+const settle = () => new Promise((r) => setTimeout(r)), answer = (path) => { asked[path].yes(ANSWERS[path]); return settle(); }, fail = (path) => { asked[path].no(new Error("no answer")); return settle(); };
+const jamDo = () => {};
+Object.assign(jam, { enter() { jam.on = true; jam.state = { can_control: true }; }, act(type, { tracks }) { started.push(`${tracks[0].title} for everyone`); }, playAt(k) { started.push(`${k} for everyone`); } });
+"""
+
+
+def chosen(js: str) -> dict:
+    social = APP.with_name("social.js").read_text()
+    functions = [fn(n) for n in ("playList", "setList", "playAt", "songsOf", "playThing", "startRadio", "playMix", "playUrl")]
+    functions += [re.search(rf"^(?:async )?function {n}\(.*?^}}$", social, re.MULTILINE | re.DOTALL).group(0) for n in ("listenAlong", "enterJam", "jamPlay")]
+    return run("\n".join([*(const(n) for n in ("newChoice", "playAll", "songsIn")), *functions, CHOICES])
+               + "(async () => {" + js + "console.log(JSON.stringify({ started, toasts })); })();")
+
+
+SLOW = {
+    'playThing(album("One"));': "/api/album/One",
+    'startRadio(song("Seed"));': "/api/radio/Seed",
+    'playUrl("/api/likes", "Liked Songs");': "/api/likes",
+    "playMix();": "/api/feed",
+    'listenAlong({ id: "sam" });': "/api/social/follow",
+}
+
+
+@pytest.mark.parametrize("press", SLOW)
+@pytest.mark.parametrize("comes", ["answer", "fail"])
+def test_a_list_that_answers_late_does_not_replace_what_was_chosen_since(press, comes):
+    assert chosen(f'{press} await settle(); playList([song("Chosen")]); await {comes}("{SLOW[press]}");') == {"started": ["Chosen"], "toasts": []}
+
+
+@pytest.mark.parametrize("press", SLOW)
+def test_a_list_plays_when_nothing_else_was_chosen(press):
+    assert len(chosen(f'{press} await answer("{SLOW[press]}");')["started"]) == 1
+
+
+@pytest.mark.parametrize("js,started", [
+    # Of two albums the second plays, whichever answers first.
+    ('playThing(album("One")); playThing(album("Two")); await answer("/api/album/One"); await answer("/api/album/Two");', ["Two"]),
+    ('playThing(album("One")); playThing(album("Two")); await answer("/api/album/Two"); await answer("/api/album/One");', ["Two"]),
+    ('playList([song("a"), song("b")]); playThing(album("One")); playAt(1); await answer("/api/album/One");', ["a", "b"]),  # a song in the queue panel
+    ('enterJam({}); playThing(album("One")); playAt(1); await answer("/api/album/One");', ["1 for everyone"]),
+    ('playThing(album("One")); enterJam({}); await answer("/api/album/One");', []),  # it would play for everyone in that jam
+    # A guest who may only add songs replaces nothing: both are added.
+    ('jam.on = true; jam.state = { can_control: false }; playThing(album("One")); playThing(album("Two")); await answer("/api/album/Two"); await answer("/api/album/One");', ["Two", "One"]),
+])
+def test_the_last_thing_chosen_is_what_plays(js, started):
+    assert chosen(js)["started"] == started

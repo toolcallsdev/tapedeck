@@ -240,7 +240,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -336,9 +336,13 @@ function recordSkip() {
   if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
+// Someone chose what plays. The function it returns says whether that is still the last choice, by the same person: a list the
+// server took a while to send must not replace what was chosen since. (A guest who may only add songs to a jam replaces nothing.)
+const newChoice = () => { const asked = TOKEN, press = jam.on && !jam.state.can_control ? P.press : ++P.press; return () => TOKEN === asked && P.press === press; };
 // from: what the list is called ("Quick picks", an album title): the queue and the player say it, and that page's play
 // button shows Pause.
 function playList(tracks, i = 0, from = "") {
+  newChoice();
   if (jam.on) return jamPlay(tracks, i);
   handoff.detach();
   setList(tracks, i, from, true);
@@ -455,6 +459,7 @@ function moveInQueue(from, to) {
   renderQueue();
 }
 function playAt(k) {
+  newChoice();
   if (jam.on) return jamDo(jam.playAt(k));
   leaveCurrent();
   load(k);
@@ -1549,14 +1554,14 @@ function openSleepMenu(anchor) {
 
 async function startRadio(t) {
   handoff.detach();
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const tracks = await api(`/api/radio/${t.video_id}`);
-    if (!TOKEN || TOKEN !== asked) return;
+    if (!last()) return;
     playList(tracks, 0, `${t.title} Radio`);
     P.radio = P.queue;
     toast(`Radio from ${t.title}`);
-  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 
 // ---------- your playlists ----------
@@ -1821,12 +1826,12 @@ const tap = (fn) => ({ role: "button", tabindex: 0, onclick: fn, onkeydown: (e) 
 const hrefOf = (t) => (t.kind === "album" && t.album_id ? `#/album/${t.album_id}` : t.kind === "artist" && t.artist_id ? `#/artist/${t.artist_id}` : t.kind === "playlist" && t.playlist_id ? `#/playlist/${t.playlist_id}` : null);
 // Plays a whole album, playlist or artist from its card, without opening its page.
 async function playThing(t) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const list = await songsOf(t);
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     if (list.length) playAll(list, t.title); else toast("No songs there", true);
-  } catch (err) { if (TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // A list from its big play button: from the top, or anywhere in it while shuffle is on.
 const playAll = (list, from) => playList(list, SHUFFLE ? Math.floor(Math.random() * list.length) : 0, from);
@@ -1926,14 +1931,14 @@ const COLD_START = "Genius learns from what you play. Until it knows you, Home s
 // An empty page says what goes there and offers one button that fills it.
 async function playMix() {
   handoff.detach();
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const feed = await api(feedUrl());
-    if (!TOKEN || TOKEN !== asked) return;
+    if (!last()) return;
     const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
     if (!s) { toast("Nothing to play yet. Try Search.", true); return; }
     playList(s.items.filter((t) => t.video_id), 0, s.title);
-  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 const FILL = {
   mix: ["play", "Play a mix", playMix],
@@ -2049,13 +2054,13 @@ const urlMenu = (url, name, more = []) => (a) => {
 };
 const likedMenu = (a) => urlMenu("/api/likes", "Liked Songs", [...only("download", ["download-simple", "Download all", (l) => downloadAll(l, "Liked Songs")])])(a), ownedMenu = urlMenu("/api/library?limit=500", "Downloads");
 async function playUrl(url, from) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const d = await api(url);
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     const list = songsIn(d);
     if (list.length) playAll(list, from); else toast("No songs there yet");
-  } catch (err) { if (TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // A mix: its first cover, with the mix's name on a dark foot beside a bar in the cover's colour.
 function mixArt(s, size = 320) {

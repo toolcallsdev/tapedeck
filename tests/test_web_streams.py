@@ -92,7 +92,7 @@ def page(engine: str, js: str, more: str = ""):
     """Run `js` (it ends in `return <answer>;`) on a page where an album has just started to play."""
     app = "\n".join([
         f"const ENGINE = {json.dumps(engine)};", PAGE, re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "true"),
-        *(const(n) for n in ("current", "togglePlay", "isNow")), re.search(r"^const reachable = .*?^};$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0),
+        *(const(n) for n in ("current", "togglePlay", "isNow", "newChoice")), re.search(r"^const reachable = .*?^};$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0),
         *(fn(n) for n in ("api", "event", "plainError", "recordSkip", "leaveCurrent", "load", "setList", "playList", "topUp", "next", "prev",
                           "streamTrouble", "setOffline", "health", "resumeStopped", "playAgain", "checkHealth", "endSleep", "sleepNow", "sleepTick")),
         listeners("play", "pause", "playing", "waiting", "timeupdate", "error", "stalled"), media_actions(), more,

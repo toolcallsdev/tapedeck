@@ -52,7 +52,7 @@ from . import (
     spotify,
     stream,
 )
-from .admin import Admin, device_name
+from .admin import Admin, device_name, iphone_app
 from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     CARD_PX,
     COVER_DISK_MAX,
@@ -229,6 +229,8 @@ def forget_remote() -> None:
 
 
 def _device(ua: str) -> str:
+    if iphone_app(ua):
+        return "iPhone"
     ua = ua.lower()
     for key, name in (("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android phone")):
         if key in ua:

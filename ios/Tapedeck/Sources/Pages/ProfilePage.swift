@@ -473,7 +473,7 @@ private struct BackroomsSection: View {
         .confirmationDialog("Disconnect Backrooms?", isPresented: $disconnectConfirm, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { link.disconnect() }
         } message: {
-            Text("Tapedeck stops sharing what you play. You can connect again with a new code.")
+            Text("Tapedeck stops sharing what you play there. You can connect again with a new code.")
         }
     }
 
@@ -483,8 +483,8 @@ private struct BackroomsSection: View {
 
     private var caption: String {
         guard let s = link.status, s.connected, let name = s.username else { return "Not connected" }
-        // The Mac app pauses the whole account. This iPhone can pause only what it plays itself.
-        let suffix = s.paused ? " · Sharing paused in the Mac app" : link.pausedHere ? " · Sharing paused" : ""
+        // A server from before 0.6.0 lets only the Mac app end a pause it made.
+        let suffix = s.paused && !s.canPause ? " · Sharing paused in the Mac app" : link.sharingPaused ? " · Sharing paused" : ""
         return "Connected as @\(name)\(suffix)"
     }
 
@@ -492,9 +492,10 @@ private struct BackroomsSection: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsRow(symbol: "person.2.fill", title: caption)
                 .accessibilityIdentifier("backrooms-caption")
-            if link.status?.paused != true {
+            if link.status?.canPause == true || link.status?.paused != true {
                 SettingsRule(inset: DS.inset)
-                SettingsAction(title: link.pausedHere ? "Resume sharing" : "Pause sharing") { link.togglePause() }
+                SettingsAction(title: link.sharingPaused ? "Resume sharing" : "Pause sharing") { link.togglePause() }
+                    .disabled(link.busy)
                     .accessibilityIdentifier("backrooms-pause")
             }
             SettingsRule(inset: DS.inset)

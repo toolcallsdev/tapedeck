@@ -48,6 +48,13 @@ def test_a_phone_through_tailscale_serve_is_seen(make):
     assert last["via"] == "tailnet" and last["device"] == "iPhone" and last["at"] > 0
 
 
+def test_a_visit_from_the_iphone_app_is_an_iphones(make):
+    proxy = make("127.0.0.1")
+    proxy.get("/api/feed", headers={**h(OWNER), "Tailscale-User-Login": "jane@example.com",
+                                    "User-Agent": "Tapedeck/1 CFNetwork/3860.700.1 Darwin/25.6.0"})
+    assert proxy.get("/api/remote", headers=h(OWNER)).json()["last"]["device"] == "iPhone"
+
+
 def test_funnel_visits_are_marked_internet(make):
     proxy = make("127.0.0.1")
     android = {"Tailscale-Funnel-Request": "?1", "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile"}

@@ -53,11 +53,14 @@ final class Player {
     @ObservationIgnored private var loadFailed = false
     /// The song that was loaded a second time because its stream answered fine after it had failed.
     @ObservationIgnored private var retriedID: String?
+    /// The song the server refused while it was queued, and why.
+    @ObservationIgnored private var refused: (id: String, problem: String)?
     /// Songs whose length the server is being asked for.
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
-    @ObservationIgnored private var resumeAfterInterruption = false
+    /// A call or Siri stopped the song, and it goes on by itself after that.
+    @ObservationIgnored private(set) var resumeAfterInterruption = false
     /// The audio session must be (re)activated before the next play: at launch, after `stop()` and after an
     /// interruption or a media-services reset (Selfstream's `needsSessionActivation`). Activating talks to the audio
     /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
@@ -88,7 +91,12 @@ final class Player {
             MainActor.assumeIsolated {
                 // Headphones unplugged: iOS already paused the player; keep our state honest. With the queue at its end, Autoplay's
                 // next song must not start out loud either.
-                if reason == .oldDeviceUnavailable, let self { self.isPlaying ? self.pause() : self.queue.paused() }
+                if reason == .oldDeviceUnavailable, let self {
+                    self.isPlaying ? self.pause() : self.queue.paused()
+                    // Nor may the song that a call stopped, once the phone itself is all that is left. Headphones that stay change
+                    // their kind of connection for a call, which may be reported the same way.
+                    if Self.onBuiltInSpeaker { self.resumeAfterInterruption = false }
+                }
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
             }
         })
@@ -177,6 +185,7 @@ final class Player {
         songListened = 0
         loadFailed = false
         if track.videoId != retriedID { retriedID = nil }
+        if track.videoId != refused?.id { refused = nil }
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
@@ -230,6 +239,11 @@ final class Player {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
     }
 
+    /// The sound comes out of the phone itself.
+    private static var onBuiltInSpeaker: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver }
+    }
+
     // MARK: The engine's events
 
     private func handle(_ event: EngineEvent) {
@@ -246,6 +260,8 @@ final class Player {
         case .failed(let id):
             guard id == current?.videoId else { return }
             itemFailed()
+        case .queuedFailed(let id):
+            askAhead(id)
         }
     }
 
@@ -277,6 +293,12 @@ final class Player {
     private func itemFailed() {
         guard let track = current, let id = track.videoId else { return }
         loadFailed = true
+        if music.servicesWereReset {
+            // Every player went down with iOS's media service: the song's file is fine and stays.
+            halt()
+            showNotice("iOS restarted its sound service. If Play stays silent, close Tapedeck and open it again.", seconds: 12)
+            return
+        }
         if let url = music.currentURL, url.isFileURL {
             cache.remove(id)   // a kept copy that won't play is forgotten, so the song streams instead
             DownloadStore.shared.remove(id)   // so is a download that won't play
@@ -402,7 +424,8 @@ final class Player {
             needsSessionActivation = true
             if isPlaying { pause(); resumeAfterInterruption = true } else { queue.paused() }
         }
-        if type == .ended, resumeAfterInterruption, options.contains(.shouldResume) { resume() }
+        // Without `shouldResume` the music stays off, as after any other pause.
+        if type == .ended, resumeAfterInterruption { options.contains(.shouldResume) ? resume() : queue.paused() }
         if type == .ended { resumeAfterInterruption = false }
     }
 
@@ -425,12 +448,21 @@ final class Player {
     }
 
     /// Skip to the next song with a notice; stop after three in a row, at the end of the queue, or to wait for the friend's next song.
-    private func streamFailed(_ track: Track, _ problem: String) {
-        switch TransportRules.failureAction(hasNext: queue.canSkipForward && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
+    /// When the server can't be reached, only a song that is on the phone can follow; without one this song stays, for Play.
+    private func streamFailed(_ track: Track, _ problem: String, reached: Bool) {
+        let later = upcoming
+        let kept = reached ? nil : later.firstIndex { deckSong($0, playing: false)?.url.isFileURL == true }
+        let follows = reached ? queue.canSkipForward : kept != nil
+        switch TransportRules.failureAction(hasNext: follows && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
-            showNotice("Skipped “\(track.title)”. \(problem)")
-            next()
+            if let kept {
+                showNotice("\(problem) Playing “\(later[kept].title)”, which is on this iPhone.")
+                editableQueue?.jumpUpcoming(kept)
+            } else {
+                showNotice("Skipped “\(track.title)”. \(problem)")
+                next()
+            }
         case .stop:
             skipsInARow = 0
             showNotice("Couldn't play “\(track.title)”. \(problem)", seconds: 12)
@@ -466,47 +498,61 @@ final class Player {
     }
 
     /// Asks the stream why it failed: the server's own words, or "can't reach the server". If it answers fine by now the song is
-    /// loaded once more, and skipped only when that fails too.
+    /// loaded once more, and skipped only when that fails too. A paused song stays where it is: Play loads it again.
     private func explainFailure(_ track: Track) {
-        guard !Self.demo, let id = track.videoId, let client else { return }
-        let url = client.streamURL(id)
+        guard !Self.demo, isPlaying, let id = track.videoId, let client else { return }
+        if let known = refused, known.id == id, time < 0.5 {
+            refused = nil
+            streamFailed(track, known.problem, reached: true)
+            return
+        }
         Task {
-            let problem: String?
-            do { problem = try await Self.streamProblem(url) } catch { problem = "Can't reach the server." }
-            guard current?.videoId == id, loadFailed else { return }
+            let (problem, reached) = (try? await Self.streamProblem(client, id)) ?? ("Can't reach the server.", false)
+            guard current?.videoId == id, loadFailed, isPlaying else { return }
             if problem == nil, retriedID != id {
                 retriedID = id
                 reload()
             } else {
-                streamFailed(track, problem ?? "It didn't load.")
+                streamFailed(track, problem ?? "It didn't load.", reached: reached)
             }
         }
     }
 
-    /// A stream that hasn't produced half a second of audio 20 s after it started is checked once.
-    private func watchStart(_ track: Track) {
-        startCheck?.cancel()
-        guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
-        let url = client.streamURL(id)
-        startCheck = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(20))
-            guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let problem = try? await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
-            self.streamFailed(track, problem)
+    /// The next song won't load. The server is asked why while this one still plays, so that the song after it starts at once when
+    /// it fails again at its turn: iOS may stop an app that has gone silent in the background before an answer comes.
+    private func askAhead(_ id: String) {
+        guard !Self.demo, let client else { return }
+        Task {
+            if let said = try? await Self.streamProblem(client, id), said.reached, let problem = said.problem { refused = (id, problem) }
         }
     }
 
-    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine. Throws when the server can't be reached.
-    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async throws -> String? {
-        var req = URLRequest(url: url, timeoutInterval: timeout)
+    /// A stream that hasn't produced half a second of audio 20 s after it started is checked once. Without a connection it is left
+    /// alone: the song may still start when the signal is back.
+    private func watchStart(_ track: Track) {
+        startCheck?.cancel()
+        guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
+        startCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
+            guard let said = try? await Self.streamProblem(client, id), let problem = said.problem, !Task.isCancelled,
+                  self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
+            self.streamFailed(track, problem, reached: said.reached)
+        }
+    }
+
+    /// Asks the stream for its first bytes to learn why it won't play. No problem: it answers fine. Throws without a connection. An
+    /// address that is dead from here (the home address on mobile data) only shows as a timeout, like a slow song: `reached` is false.
+    nonisolated static func streamProblem(_ client: Client, _ id: String) async throws -> (problem: String?, reached: Bool) {
+        var req = URLRequest(url: client.streamURL(id), timeoutInterval: 25)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard code >= 400 else { return nil }
-            return TransportRules.errorMessage(status: code, body: data)
+            return (code < 400 ? nil : TransportRules.errorMessage(status: code, body: data), true)
         } catch let error as URLError where error.code == .timedOut {
-            return "The server didn't start the stream in time."
+            let alive = (try? await client.health()) != nil
+            return (alive ? "The server didn't start the stream in time." : "Can't reach the server.", alive)
         }
     }
 }

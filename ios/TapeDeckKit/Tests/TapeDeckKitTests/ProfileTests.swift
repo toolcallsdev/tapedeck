@@ -261,6 +261,31 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "DELETE")
     }
 
+    func testPausingPausesTheLinkForEveryDevice() async throws {
+        StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": true, "can_pause": true}"#)
+        let s = try await client.pauseBackrooms(true)
+        XCTAssertTrue(s.paused)
+        XCTAssertTrue(s.canPause)
+        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "PATCH")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/backrooms")
+        XCTAssertEqual(try sentBody(), ["paused": true])
+        // A server from before 0.6.0 has no PATCH and doesn't say it can.
+        StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": false}"#)
+        let older = try await client.backrooms()
+        XCTAssertFalse(older.canPause)
+    }
+
+    /// A plain DELETE drops only the server's copy. The Mac app keeps its own and hands it over again at its next start.
+    func testDisconnectEndsTheLinkItself() async throws {
+        StubProtocol.answer = (200, #"{"connected": false, "username": null, "paused": false, "can_pause": true, "ended": true}"#)
+        let gone = try await client.forgetBackrooms()
+        XCTAssertFalse(gone.connected)
+        XCTAssertEqual(gone.ended, true)
+        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "DELETE")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/backrooms")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.query, "end=1")
+    }
+
     func testANewLinkGoesToTheServerWithTheTapedeckToken() async throws {
         StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": false}"#)
         _ = try await client.adoptBackrooms(base: "https://thebackrooms.app", token: "br_app_fixture", username: "alice", paused: false)
@@ -269,6 +294,15 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(r.url?.path, "/api/backrooms")
         XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
         XCTAssertEqual(try sentBody(), ["base": "https://thebackrooms.app", "token": "br_app_fixture", "username": "alice", "paused": false])
+    }
+
+    func testAPhoneWithoutABackroomsLinkStillSaysWhatItPlays() {
+        XCTAssertTrue(BackroomsStatus().shares(pausedHere: false))   // for the people on this server
+        XCTAssertTrue(BackroomsStatus().shares(pausedHere: true))    // that was a pause of a link that is gone
+        let linked = BackroomsStatus(connected: true, username: "alice")
+        XCTAssertTrue(linked.shares(pausedHere: false))
+        XCTAssertFalse(linked.shares(pausedHere: true))
+        XCTAssertFalse(BackroomsStatus(connected: true, username: "alice", paused: true).shares(pausedHere: false))
     }
 
     func testReportingASongAndThenNothing() async throws {
@@ -284,6 +318,24 @@ final class ProfileTests: XCTestCase {
         let cleared = try await client.reportNow(nil)
         XCTAssertFalse(cleared)
         XCTAssertEqual(try sentBody(), ["now": NSNull()])
+    }
+
+    func testSigningOutTakesBackOnlyASongThatStillPlaysHere() async throws {
+        StubProtocol.answer = (200, #"{"shared": false}"#)
+        func asked(_ playing: NowPlaying?) async throws -> [String?] {
+            StubProtocol.seen = []
+            try await client.logout(playing: playing)
+            return StubProtocol.seen.map { $0.url?.path }
+        }
+        var song = NowPlaying(videoId: "dQw4w9WgXcQ", title: "Song", positionMs: 42000, paused: false)
+        let playing = try await asked(song)
+        XCTAssertEqual(playing, ["/api/backrooms/now", "/api/logout"])
+        // Another device may be playing by now: "nothing plays" would take its song down.
+        let idle = try await asked(nil)
+        XCTAssertEqual(idle, ["/api/logout"])
+        song.paused = true
+        let paused = try await asked(song)
+        XCTAssertEqual(paused, ["/api/logout"])
     }
 
     func testListenAlongLooksASongUpById() async throws {

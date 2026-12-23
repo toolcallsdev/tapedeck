@@ -49,19 +49,39 @@ public struct Client: Sendable {
         self.session = session
     }
 
+    private static let lookups = URLSession(configuration: .default)
+
+    /// The same server over connections of their own, for what it asks YouTube Music about: a song's length and its lyrics. Without
+    /// an answer there they wait up to a minute, and iOS opens only six connections at once to a plain http server for a session.
+    var forLookups: Client { session === URLSession.shared ? Client(base: base, token: token, session: Self.lookups) : self }
+
     /// True when a password would cross the internet unencrypted: plain http to a host that isn't on the home
     /// network (a private or loopback IP, a `.local` name or a bare name). Sign-in warns before it sends one.
     public var sendsPasswordInClear: Bool {
         guard base.scheme == "http", let host = base.host?.lowercased() else { return false }
-        if host == "localhost" || host.hasSuffix(".local") || !host.contains(".") { return false }
-        let p = host.split(separator: ".").compactMap { Int($0) }
-        guard p.count == 4, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return true }
-        switch (p[0], p[1]) {
-        case (10, _), (127, _), (192, 168), (169, 254): return false
-        case (172, 16...31): return false
-        case (100, 64...127): return false // Tailscale's address range: the tailnet encrypts it
+        if host == "localhost" || isAtHome { return false }
+        switch Self.ipv4(host) {
+        case (127, _)?: return false
+        case (100, 64...127)?: return false // Tailscale's address range: the tailnet encrypts it
         default: return true
         }
+    }
+
+    /// The host is on the home network: a private IP, a `.local` name or a bare name.
+    var isAtHome: Bool {
+        guard let host = base.host?.lowercased(), host != "localhost" else { return false }
+        if host.hasSuffix(".local") || !host.contains(".") { return true }
+        switch Self.ipv4(host) {
+        case (10, _)?, (192, 168)?, (169, 254)?, (172, 16...31)?: return true
+        default: return false
+        }
+    }
+
+    /// The first two numbers of a host that is an IPv4 address.
+    private static func ipv4(_ host: String) -> (Int, Int)? {
+        let p = host.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4, host.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+        return (p[0], p[1])
     }
 
     public func with(token: String?) -> Client {
@@ -186,8 +206,11 @@ public struct Client: Sendable {
         return try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1"), tz] : [tz]))
     }
 
-    /// End this device's session on the server.
-    public func logout() async throws(ClientError) {
+    /// End this device's session on the server. `playing`: what it last said it plays (`reportNow`). A song that still plays
+    /// there is taken down first, while the token works. One that is paused, or was never put up, is not: the server keeps one
+    /// song for the whole account, so "nothing plays" would take down what another device plays by now.
+    public func logout(playing: NowPlaying?) async throws(ClientError) {
+        if playing?.paused == false { _ = try? await reportNow(nil) }
         let _: [String: Bool]? = try? await send(request("POST", "api/logout", body: [:]))
     }
 }

@@ -84,15 +84,20 @@ final class DownloadStore {
     /// Deletes the song's file (its space is free at once) and forgets it; a download on its way is stopped.
     func remove(_ id: String) {
         guard let removed = index.remove(id) else { return }
-        if removed.state == .waiting { downloader.cancel(id: id) }
+        if removed.state == .waiting { downloader.cancel([id]) }
         if let file = removed.file, !demo { folder.delete(file: file) }
         received[id] = nil
         expected[id] = nil
         save()
     }
 
+    /// Forgets every song in one go: `remove` writes the whole list each time, which froze the app when it was long.
     func removeAll() {
-        for id in index.entries.map(\.id) { remove(id) }
+        downloader.cancel(Set(index.waiting.map(\.id)))
+        index = OfflineIndex()
+        received = [:]
+        expected = [:]
+        save()
         problem = nil   // it names an album or playlist this account asked for
         if !demo { folder.sweep(keeping: index) }
     }

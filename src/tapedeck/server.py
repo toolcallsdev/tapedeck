@@ -1419,8 +1419,14 @@ def r_stream(request):
     http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
     up = None
     for attempt in (0, 1):
-        up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
-        if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
+        try:
+            up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        except (requests.ConnectionError, requests.Timeout):  # its host is gone: a new address can name another one
+            if attempt == 1:
+                raise
+            src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
+            continue
+        if up.status_code >= 400 and up.status_code != 416 and attempt == 0:  # expired, bound elsewhere or broken: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue

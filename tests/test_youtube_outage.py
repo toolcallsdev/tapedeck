@@ -1,9 +1,11 @@
 """What people get when YouTube refuses a song, limits the server, or doesn't answer at all: the right words, and a
 server that keeps answering everything else."""
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
+import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
@@ -53,3 +55,34 @@ def test_an_age_restricted_song_is_not_youtube_blocking_the_server(client, youtu
     r = client.get(f"/api/stream/{SONG}", headers=H)
     assert (r.status_code, r.json()["blocked"]) == (503, True)
     assert switches == [["switch-vpn", "now"]] and client.get("/api/status", headers=H).json()["youtube"]["youtube"] is False
+
+
+def _refused():
+    raise requests.ConnectionError("Connection refused")
+
+
+def _timed_out():
+    raise requests.ReadTimeout("timed out")
+
+
+def _answer(status, body=b"", **headers):
+    return SimpleNamespace(status_code=status, headers=headers, iter_content=lambda size: iter([body]), close=lambda: None)
+
+
+@pytest.mark.parametrize("old_host", [_refused, _timed_out, lambda: _answer(503), lambda: _answer(404)],
+                         ids=["refused", "timeout", "503", "404"])
+def test_a_song_whose_known_address_stopped_working_gets_a_new_one(client, monkeypatch, old_host):
+    monkeypatch.setitem(service._streams, SONG, ("https://old.invalid/a", time.time() + 5 * 3600))
+    monkeypatch.setattr(stream, "resolve", lambda video_id: "https://new.invalid/a")
+    monkeypatch.setattr("tapedeck.server.requests.get", lambda url, **kw: old_host() if "old" in url else
+                        _answer(206, b"music", **{"Content-Range": "bytes 0-4/5"}))
+    r = client.get(f"/api/stream/{SONG}", headers=H)
+    assert (r.status_code, r.content) == (200, b"music")
+
+
+def test_a_song_no_address_works_for_is_tried_twice_and_then_said_to_fail(client, monkeypatch):
+    tries = []
+    monkeypatch.setattr(stream, "resolve", lambda video_id: "https://new.invalid/a")
+    monkeypatch.setattr("tapedeck.server.requests.get", lambda url, **kw: tries.append(url) or _refused())
+    r = client.get(f"/api/stream/{SONG}", headers=H)
+    assert (r.status_code, "YouTube didn't answer" in r.json()["error"], len(tries)) == (502, True, 2)

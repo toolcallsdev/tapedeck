@@ -15,6 +15,7 @@
 //            q.clear()                                  empty everything (sign-out); late Autoplay answers are dropped
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
 //            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
+//            q.holdsAtEnd = true                        Listen Along: the end of a song waits for the friend's next one
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:), q.setLength(_:of:)
 //
@@ -83,6 +84,8 @@ public struct Queue: Sendable {
     /// The "Autoplay, when the queue ends" switch, off.
     private var autoplayOff = false
     public private(set) var repeatMode = RepeatMode.off
+    /// Listen Along: the friend's next song follows this one, so its end pauses instead of moving on.
+    public var holdsAtEnd = false
 
     public init() {}
 
@@ -387,6 +390,7 @@ public struct Queue: Sendable {
         // What plays next is a new listen, also when it is this song again.
         sentPlay = false
         sentFinish = false
+        if holdsAtEnd { return out + [.pause] }
         if repeatMode == .one, let i = currentIndex, tracks.indices.contains(i), let id = tracks[i].videoId {
             // The same song again: no Autoplay, no prefetch.
             out.append(.load(index: i, videoId: id, play: true))

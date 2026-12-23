@@ -14,8 +14,10 @@ protocol PlayQueue: AnyObject {
     /// Previous can move back to an earlier song.
     var hasPrevious: Bool { get }
     /// Next can move to another song (the lock screen's Next, and skipping a song that won't play). Under Repeat One
-    /// `next` is nil while this stays true.
+    /// and in Listen Along `next` is nil while this stays true.
     var canSkipForward: Bool { get }
+    /// Listen Along: the friend's next song follows `current`, so its end moves on to nothing in this queue.
+    var holdsAtEnd: Bool { get set }
 
     /// The player this queue drives: its position decides skips, and the queue can pause, stop or show a notice on it.
     /// Held weakly.

@@ -401,9 +401,9 @@ final class Player {
         notice = nil
     }
 
-    /// Skip to the next song with a notice; stop after three in a row or at the end of the queue.
+    /// Skip to the next song with a notice; stop after three in a row, at the end of the queue, or to wait for the friend's next song.
     private func streamFailed(_ track: Track, _ problem: String) {
-        switch TransportRules.failureAction(hasNext: queue.canSkipForward, skippedInARow: skipsInARow) {
+        switch TransportRules.failureAction(hasNext: queue.canSkipForward && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
             showNotice("Skipped “\(track.title)”. \(problem)")

@@ -36,11 +36,15 @@ final class QueueController: PlayQueue {
     /// loads it again. Repeat All preloads the first song after the last, so the loop is gapless.
     var next: Track? {
         guard let i = state.currentIndex else { return nil }
-        if state.repeatMode == .one { return nil }
+        if state.repeatMode == .one || state.holdsAtEnd { return nil }
         if state.tracks.indices.contains(i + 1) { return state.tracks[i + 1] }
         return state.repeatMode == .all && state.tracks.count > 1 ? state.tracks.first : nil
     }
     var canSkipForward: Bool { state.canSkipForward }
+    var holdsAtEnd: Bool {
+        get { state.holdsAtEnd }
+        set { state.holdsAtEnd = newValue; onUpcoming?() }
+    }
     /// Under Repeat All the first song's Previous goes to the last song.
     var hasPrevious: Bool { (state.currentIndex ?? 0) > 0 || (state.repeatMode == .all && state.tracks.count > 1) }
 

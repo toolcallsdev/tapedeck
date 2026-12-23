@@ -192,6 +192,7 @@ final class BackroomsLink {
         case .follow(let origin, let host, let token):
             detach()
             following = host
+            player?.queue.holdsAtEnd = true   // Autoplay moving on by itself would look like you picked something else
             expected = player?.current?.videoId
             report()   // a follower shares nothing
             let gen = generation
@@ -400,6 +401,7 @@ final class BackroomsLink {
         expected = nil
         if following != nil {
             following = nil
+            player?.queue.holdsAtEnd = false
             report()
         }
     }

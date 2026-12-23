@@ -761,9 +761,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             Task::batch(act.into_iter().map(|m| d.app.update(m).map(Msg::App)))
         }
         Msg::Art(id, bytes) => {
-            if let Some(b) = bytes {
-                d.np.set_art(id, &b);
-            }
+            d.np.set_art(id, &bytes.unwrap_or_default());
             Task::none()
         }
         Msg::Setup(m) => {

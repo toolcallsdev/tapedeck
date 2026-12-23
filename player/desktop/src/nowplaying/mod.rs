@@ -163,10 +163,18 @@ impl NowPlaying {
         Some(id)
     }
 
-    /// The cover arrived: decode it once for this song (not on every pause or seek).
+    /// The cover arrived (no bytes: its request failed): decode it once for this song (not on every pause or seek).
     pub fn set_art(&mut self, id: String, bytes: &[u8]) {
-        // A cover that lands after the song changed is an old song's: it must not replace the current one.
+        // A cover that lands after the song changed is an old song's: it must not replace the current one, and is asked
+        // for again when its song comes back.
         if self.shown.id.as_deref() != Some(id.as_str()) {
+            if self.art_asked.as_ref() == Some(&id) {
+                self.art_asked = None;
+            }
+            return;
+        }
+        // Asked for twice: the system has this cover already.
+        if self.art.as_ref() == Some(&id) {
             return;
         }
         self.art = self.sys.set_art(bytes).then_some(id);
@@ -340,6 +348,34 @@ mod tests {
         np.sync(&now(&a));
         assert_eq!(np.want_art(Some(&a)), None);
         assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
+    }
+
+    /// Next, straight back, and Next again: the second song's cover came (or its request failed) while the first one
+    /// showed and was dropped, so it is asked for again.
+    #[test]
+    fn a_cover_that_was_dropped_is_asked_for_again() {
+        for came in [png(), Vec::new()] {
+            let (mut np, told) = panel();
+            let with_cover = |id: &str| Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..song(id) };
+            let (a, b) = (with_cover("aaaaaaaaaaa"), with_cover("bbbbbbbbbbb"));
+            let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None };
+            np.sync(&now(&a));
+            assert!(np.want_art(Some(&a)).is_some());
+            np.set_art("aaaaaaaaaaa".into(), &png());
+            np.sync(&now(&b));
+            assert!(np.want_art(Some(&b)).is_some());
+            np.sync(&now(&a));
+            assert_eq!(np.want_art(Some(&a)), None);
+            np.set_art("bbbbbbbbbbb".into(), &came);
+            assert_eq!(told.borrow().covers, 1, "the first song keeps its own cover");
+            np.sync(&now(&b));
+            assert_eq!(np.want_art(Some(&b)).as_deref(), Some("bbbbbbbbbbb"), "the second song stays without a cover");
+            np.set_art("bbbbbbbbbbb".into(), &png());
+            // A second request for the same cover that failed takes nothing away.
+            np.set_art("bbbbbbbbbbb".into(), &[]);
+            np.sync(&now(&b));
+            assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
+        }
     }
 
     /// Paused for an hour: the app keeps saying "paused" at the same place, so Play from headphones still comes here,

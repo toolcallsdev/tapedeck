@@ -159,8 +159,8 @@ public enum LibraryText {
 
     /// "1 hr 4 min" or "19 min" (`fmt_total`).
     public static func total(seconds: Int) -> String {
-        let h = seconds / 3600
-        let m = Int((Double(seconds % 3600) / 60).rounded())
+        let mins = Int((Double(seconds) / 60).rounded())   // before the split, or 59:30 reads "60 min"
+        let h = mins / 60, m = mins % 60
         return h > 0 ? "\(h) hr \(m) min" : "\(m) min"
     }
 

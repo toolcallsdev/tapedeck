@@ -3864,8 +3864,8 @@ impl App {
                 let pressed_again = self.is_liked(&t) != on;
                 match r {
                     Ok(()) if pressed_again => self.save_like(*t),
-                    // Unliked on the Likes page: the row fades out, then leaves the list.
-                    Ok(()) if !on && self.route == Route::Likes => {
+                    // Unliked: its row on the Likes page fades out, then leaves the list, which the sidebar counts.
+                    Ok(()) if !on => {
                         self.unliked.insert(v, Instant::now());
                         Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
                     }
@@ -3976,7 +3976,9 @@ impl App {
                     l.retain(|t| t.video_id.as_ref().is_none_or(|v| !done.contains(v)));
                 }
                 self.unliked.retain(|v, _| !done.contains(v));
-                self.hover = None;
+                if self.route == Route::Likes {
+                    self.hover = None; // the rows below moved up
+                }
                 Task::none()
             }
             Message::JobsLoaded(session, _) if session != self.session_gen => Task::none(),
@@ -8042,7 +8044,7 @@ mod tests {
         let answer = |app: &mut App, on, r| app.update(Message::LikeSaved(0, Box::new(t.clone()), on, r)).units();
         assert_eq!((press(&mut app), press(&mut app)), (2, 1), "the request and the toast, then only the toast");
         assert_eq!(answer(&mut app, true, Ok(())), 1, "now the unlike goes");
-        assert_eq!(answer(&mut app, false, Ok(())), 0);
+        assert_eq!(answer(&mut app, false, Ok(())), 1, "nothing more goes: only the row leaves Liked Songs");
         // The first one refused: the server has what the heart shows, so there is nothing to send or to say.
         let _ = (press(&mut app), press(&mut app));
         assert_eq!(answer(&mut app, true, Err("server said 500".into())), 0);

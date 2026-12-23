@@ -37,6 +37,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import (
     __version__,
+    audiobookshelf,
     avatar,
     backrooms,
     config,
@@ -145,14 +146,15 @@ class _CachedStaticFiles(StaticFiles):
 
 
 class _SelectiveGZip:
-    """Compress JSON/HTML/CSS/JS while leaving /api/stream/* untouched so audio streams aren't buffered."""
+    """Compress JSON/HTML/CSS/JS while leaving songs and audiobooks untouched so audio streams aren't buffered."""
 
     def __init__(self, app):
         self.app = app
         self.gzip = GZipMiddleware(app, minimum_size=500, compresslevel=6)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path.startswith("/api/stream/") or path.startswith("/api/books/") and "/audio/" in path):
             await self.app(scope, receive, send)
             return
         await self.gzip(scope, receive, send)
@@ -680,6 +682,55 @@ async def r_backrooms_now(request):
         request.app.state.social.listening.report(account, data.get("now"))
         return backrooms.report(account, data.get("now"))
     return ok(await _thread(report))
+
+
+# ---- audiobooks and podcasts (audiobookshelf.py) -------------------------------------------------
+async def r_audiobookshelf(request):
+    """This person's Audiobookshelf sign-in: GET how it stands, PUT {url?, username, password}, DELETE. No answer holds a token."""
+    _owner_scope(request)
+    if request.method == "GET":
+        return ok(await _thread(lambda: audiobookshelf.status(deck(request).account)))
+    if request.method == "DELETE":
+        return ok(await _thread(lambda: audiobookshelf.disconnect(deck(request).account)))
+    data = await body(request)
+    return ok(await _thread(lambda: audiobookshelf.connect(deck(request).account, data)))
+
+
+def r_books(request):
+    return ok(audiobookshelf.books(_owner_scope(request)))
+
+
+def r_podcast(request):
+    return ok(audiobookshelf.podcast(_owner_scope(request), request.path_params["id"]))
+
+
+def r_book(request):
+    return ok(audiobookshelf.book(_owner_scope(request), request.path_params["id"]))
+
+
+def r_book_cover(request):
+    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
+    data, kind = audiobookshelf.cover(_owner_scope(request), request.path_params["id"], size)
+    return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"})
+
+
+def r_book_audio(request):
+    up = audiobookshelf.audio(_owner_scope(request), request.path_params["id"], request.path_params["n"], request.headers.get("range"))
+    kind = up.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    out = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+           **{k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}}
+    if request.method == "HEAD" or up.status_code == 416:
+        up.close()
+        if up.status_code == 416:  # its body is an error page, which is not passed on
+            out.pop("Content-Length", None)
+        return Response(status_code=up.status_code, headers=out)
+    return _relay(up, up.status_code, kind if kind.startswith("audio/") else "application/octet-stream", out)
+
+
+async def r_book_place(request):
+    _owner_scope(request)
+    data = await body(request)
+    return ok(await _thread(lambda: audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)))
 
 
 def r_private_check(request):
@@ -1392,6 +1443,29 @@ class _ClosingStreamingResponse(StreamingResponse):
             self._on_close()
 
 
+def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False) -> Response:
+    """Pass on the body of `up` as it arrives, and close it when the player stops listening."""
+    close_lock = threading.Lock()
+    closed = False
+
+    def close_up() -> None:
+        nonlocal closed
+        with close_lock:
+            if closed:
+                return
+            closed = True
+        with contextlib.suppress(Exception):
+            up.close()
+
+    def chunks():
+        try:
+            yield from _stream_chunks(up, decode=decode)
+        finally:
+            close_up()
+
+    return _ClosingStreamingResponse(chunks(), close_up, status_code=status, media_type=media_type, headers=headers)
+
+
 def r_stream(request):
     rt = _rt(request)
     is_default = rt is service.default_runtime()
@@ -1469,25 +1543,7 @@ def r_stream(request):
         up.close()
         return Response(status_code=status, headers=out, media_type="audio/mp4")
 
-    close_lock = threading.Lock()
-    closed = False
-
-    def close_up() -> None:
-        nonlocal closed
-        with close_lock:
-            if closed:
-                return
-            closed = True
-        with contextlib.suppress(Exception):
-            up.close()
-
-    def chunks():
-        try:
-            yield from _stream_chunks(up, decode=encoded)
-        finally:
-            close_up()
-
-    return _ClosingStreamingResponse(chunks(), close_up, status_code=status, media_type="audio/mp4", headers=out)
+    return _relay(up, status, "audio/mp4", out, decode=encoded)
 
 
 def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
@@ -1806,6 +1862,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/private/check", r_private_check, methods=get),
         Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "PATCH", "DELETE"]),
         Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
+        Route("/api/audiobookshelf", r_audiobookshelf, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/books", r_books, methods=get),
+        Route("/api/books/{id}", r_book, methods=get),
+        Route("/api/podcasts/{id}", r_podcast, methods=get),
+        Route("/api/books/{id}/cover", r_book_cover, methods=get),
+        Route("/api/books/{id}/audio/{n:int}", r_book_audio, methods=get),
+        Route("/api/books/{id}/place", r_book_place, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/privacy/settings", r_privacy_settings, methods=["GET", "PUT"]),
         Route("/api/privacy/encryption", r_encryption, methods=["PUT"]),

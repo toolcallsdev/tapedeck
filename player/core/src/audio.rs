@@ -12,6 +12,14 @@ pub trait AudioBackend {
         self.pause();
     }
     fn seek(&mut self, seconds: f64);
+    /// Load and play from this second: a book goes on where it was left. Nothing before that is heard or waited for.
+    fn load_at(&mut self, stream_url: &str, seconds: f64) {
+        self.load(stream_url);
+        self.seek(seconds);
+    }
+    /// Play this many times as fast with the voice's pitch kept (1.0: as recorded). It stays set for what is loaded next.
+    /// `position` and `duration` keep counting in seconds of the recording.
+    fn set_speed(&mut self, _speed: f32) {}
     /// 0.0..=1.0
     fn set_volume(&mut self, volume: f32);
     fn position(&self) -> f64;

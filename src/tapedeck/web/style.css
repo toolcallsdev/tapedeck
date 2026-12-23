@@ -176,6 +176,7 @@ img.art:not([src]) { content: url("data:image/gif;base64,R0lGODlhAQABAAAAACH5BAE
 .art.tile { color: var(--text); }
 .art.liked { background: linear-gradient(135deg, #5b2be0, #c9a7f5); }
 .art.downloads { background: linear-gradient(135deg, #0e6b4e, #5fd4a8); }
+.art.books { background: linear-gradient(135deg, #8a4b12, #f2b84b); }
 .art.four { display: grid; grid-template: 1fr 1fr / 1fr 1fr; }
 .art.four .art { width: 100%; height: 100%; border-radius: 0; min-width: 0; min-height: 0; }
 .art.mix { position: relative; container-type: inline-size; isolation: isolate; }  /* the name stays under the card's play button */
@@ -718,6 +719,22 @@ kbd { display: grid; place-items: center; min-width: 20px; height: 20px; padding
 .story-go, .story-x { width: 40px; height: 40px; font-size: 20px; background: var(--fill-2); }
 .story-x { position: absolute; top: 20px; right: 20px; }
 
+/* ---------- audiobooks and podcasts ---------- */
+body:not(.has-book) .book-only, .has-book .song-only { display: none; }
+.has-book :is(#repeat, #fs-repeat) { visibility: hidden; }  /* its place keeps Play in the middle */
+.has-book #fs-tabs#fs-tabs, .has-book .fs-card { display: none; }
+.speed { font: 600 13px/17px "Geist"; font-variant-numeric: tabular-nums; }
+.fs-tp .speed { font-size: 16px; }
+.jump { position: relative; display: grid; place-items: center; }
+.jump i { font-size: 1.3em; }
+.jump small { position: absolute; font: 700 .45em/1 "Geist"; }
+.has-book .seek .time { width: 56px; }
+.chapters > .song { grid-template-columns: 24px minmax(0, 1fr) auto; }
+.chapters + .q-h { margin-top: 16px; }
+.episode .num { color: var(--accent); font-size: 20px; }
+:is(.right-b, .fs-next-up) .chapters { padding: 0; }
+.book-about { max-width: 70ch; padding: 4px var(--inset) 24px; color: var(--text-2); font-size: 14.5px; line-height: 22px; white-space: pre-line; }
+
 /* ---------- full-screen player ---------- */
 .fs { position: fixed; inset: 0; z-index: 40; overflow: hidden; background: #000; isolation: isolate; }
 .fs-bg { position: absolute; z-index: -2; inset: -15%; width: 130%; height: 130%; filter: blur(60px) saturate(1.45); }
@@ -778,7 +795,7 @@ button.ly:active { transform: scale(.985); }
 .sheet h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 700 22px/28px "Geist"; }
 .sheet h3 { margin-bottom: 4px; color: var(--text-2); font: 500 12.5px/17px "Geist"; }
 .sheet-b { max-height: min(600px, 100dvh - 140px); overflow-y: auto; scrollbar-width: thin; }
-.sheet-b > .field { margin-top: 12px; }
+.sheet-b > .field, .book-sign > .labelled { margin-top: 12px; }
 .upd > p { margin-bottom: 12px; }
 .upd a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .sheet-row { display: flex; align-items: center; gap: 12px; min-height: 64px; }
@@ -916,6 +933,8 @@ body:has(.strip:not([hidden], .calm)) .toast { bottom: 148px; }
   .quick .song:nth-child(n + 5) { display: none; }
   .day .song .acts::before { content: none; }
   .day .song > .time { display: none; }
+  .chapters > .song { grid-template-columns: minmax(0, 1fr) auto; padding-right: 16px; }
+  .chapters > .song > .time { display: block; }
 
   .band-top, .band.artist .band-top { flex-direction: column; align-items: stretch; gap: 16px; min-height: 0; padding: calc(20px + var(--sat)) var(--inset) 0; background: linear-gradient(var(--hue), color-mix(in srgb, var(--hue) 45%, var(--panel))); }
   .band { margin-top: calc(-1 * var(--sat)); }
@@ -1054,6 +1073,7 @@ body:has(.strip:not([hidden], .calm)) .toast { bottom: 148px; }
   .side-open .fs-main { min-height: 0; padding-bottom: calc(12px + var(--sab)); }
   .side-open :is(.fs-art, .fs-meta, .fs-row, .fs-card, .fs-from) { display: none !important; }
   .side-open #fs-tabs { display: block; }
+  .has-book .side-open #fs-more { margin-left: auto; }  /* no tabs to hold it at the edge */
   .lyr { padding: 24vh 12px 50vh; }
   .ly { padding: 6px 12px; margin-bottom: 6px; font-size: 28px; line-height: 35px; }
   .lyr:not(.plain) { -webkit-mask: linear-gradient(transparent, #000 60px, #000 85%, transparent); mask: linear-gradient(transparent, #000 60px, #000 85%, transparent); }

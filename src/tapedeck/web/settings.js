@@ -48,6 +48,7 @@ async function vAllSettings() {
       pref("Reset taste", "Forgets what you played, the songs you don't want and your first picks. Likes, playlists and downloads stay", twoClickButton("Reset", "Click again to reset", "pill small danger", "arrow-counter-clockwise", async () => {
         try { const r = await api("/api/privacy/reset-taste", { method: "POST" }); dropFeedCache(); toast(`Reset your taste (${plural(r.removed || 0, "item")} removed)`); if (live()) vAllSettings(); } catch (err) { toast(plainError(err), true); }
       }))),
+    audiobooksSection(),
     allowed("social") || isOwner() ? prefs("Friends",
       later(pref("Share what I play", "People on this server see it. Songs you hide never show"), api("/api/social/settings"), (s) => toggle(s.share_listening, "Share what I play", setSharing)),
       isOwner() ? backroomsRow() : null) : null,

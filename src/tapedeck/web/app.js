@@ -69,7 +69,8 @@ function swrWrite(key, val, persist = false) {
     try { localStorage.setItem(`tapedeck.swr.${key}`, JSON.stringify({ who: who(), val })); } catch { /* quota */ }
   }
 }
-const cover = (t, s = 300) => (t && t.cover ? `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}` : "");
+// A book's cover is already an address on this server; a song's is one out there that the server fetches.
+const cover = (t, s = 300) => (!t || !t.cover ? "" : t.cover.startsWith("/api/books/") ? `${t.cover}&s=${s}&t=${encodeURIComponent(TOKEN)}` : `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}`);
 const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 // Covers load at most COVER_SLOTS at a time, and only once near the screen. A browser opens 6 connections to one
 // server; a first Home asked for ~100 covers at once, so the song you tapped waited behind them (measured
@@ -152,6 +153,7 @@ function signOut() {
   handoff.detach();
   clearTimeout(updateTimer);
   stopSocial();
+  const place = books.leave();  // where they are in a book, while the token still works
   const tok = TOKEN;
   if (tok) {
     // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.
@@ -162,7 +164,7 @@ function signOut() {
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
-    Promise.all([deletes, now]).finally(() => {
+    Promise.all([deletes, now, place]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
   }
@@ -314,7 +316,7 @@ const jam = createJam({
   queue(tracks, i) {
     P.queue = tracks;
     P.i = i;
-    if (i < 0 && audio.src) { audio.removeAttribute("src"); audio.load(); renderNow(); }  // the last song left the jam
+    if (i < 0 && audio.src) { books.leave(); audio.removeAttribute("src"); audio.load(); renderNow(); }  // the last song left the jam
     renderQueue();
   },
   changed: () => jamChanged(),
@@ -322,6 +324,16 @@ const jam = createJam({
   over: (reason) => jamOver(reason),
   has: (t) => !!current() && !!audio.src && !audio.ended && current().video_id === t.video_id,
 });
+
+const books = createBooks({
+  audio,
+  src: (id, n) => `/api/books/${id}/audio/${n}?t=${encodeURIComponent(TOKEN)}`,
+  save: keepPlace,
+  changed: () => renderNow(),
+  stopHere: () => { if (!SLEEP.endOfSong) return false; sleepNow(); return true; },
+});
+books.speed(Number(saved(SPEED_KEY)) || 1);
+window.addEventListener("pagehide", () => books.flush(true));
 
 function leaveCurrent() {
   handoff.detach();
@@ -457,6 +469,7 @@ function removeFromQueue(k) {
   if (k < P.queue.length) return load(k, playing);  // the next track takes this slot; keep playing if it was playing
   if (!P.queue.length) {
     P.i = -1;
+    books.leave();
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
@@ -477,7 +490,9 @@ function load(i, autoplay = true) {
   P.i = i;
   P.sentPlay = P.sentFinish = false;
   const t = current();
-  audio.src = streamUrl(t.video_id);
+  books.leave();
+  if (isBook(t)) books.open(t.book, false); else audio.src = streamUrl(t.video_id);
+  bookKeys(isBook(t));
   if (autoplay) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
@@ -511,26 +526,29 @@ function setCover(img, t, s) {
   if (img.getAttribute("src") !== src) img.src = src;
 }
 function renderNow() {
-  const t = current(), on = !!t;
+  const t = current(), on = !!t, book = isBook(t), by = !on ? "" : book ? bookLine(t) : artistsOf(t);
   for (const id of ["#np-open", "#np-add", "#np-like"]) $(id).hidden = !on;
+  document.body.classList.toggle("has-book", book);
+  sayJumps(book);
   $("#mini").hidden = !on;
   document.body.classList.toggle("has-song", on);
   $("#np-title").textContent = $("#mini-title").textContent = on ? t.title : "";
   $("#fs-title").textContent = on ? t.title : "Nothing playing";
-  $("#mini-artist").textContent = on ? artistsOf(t) : "";
-  $("#np-artist").replaceChildren(...(on ? [artistLink(t)] : []));
-  $("#fs-artist").replaceChildren(...(on ? [artistLink(t), ...(t.album ? [" · ", albumLink(t)] : [])] : []));
+  $("#mini-artist").textContent = by;
+  $("#np-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : on ? [artistLink(t)] : []));
+  $("#fs-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : on ? [artistLink(t), ...(t.album ? [" · ", albumLink(t)] : [])] : []));
   for (const id of ["#np-cover", "#mini-cover"]) setCover($(id), t, 120);
   if (fsOpen()) showFsSong();
   for (const id of ["#prev", "#next", "#shuffle", "#fs-prev", "#fs-next", "#fs-shuffle"]) $(id).disabled = !on;
   UI.seek.disabled = UI.fsSeek.disabled = !on;
+  UI.seek.max = UI.fsSeek.max = book ? Math.max(1000, Math.round(books.length)) : 1000;  // a second a step, or a long book moves half a minute at a time
   document.querySelectorAll("#player [data-like], #mini [data-like], #fs [data-like]").forEach((b) => { b.dataset.like = on ? t.video_id || "" : ""; setHeart(b, isLiked(t)); });
   tint(t);
   document.title = on ? `${t.title} · tapedeck` : "tapedeck";
   if ("mediaSession" in navigator) {
     // Several sizes: car displays, watches and the lock screen each pick the one that fits.
     navigator.mediaSession.metadata = t ? new MediaMetadata({
-      title: t.title, artist: artistsOf(t), album: t.album || "",
+      title: t.title, artist: by, album: t.album || "",
       artwork: t.cover ? [96, 192, 256, 512].map((s) => ({ src: cover(t, s), sizes: `${s}x${s}`, type: "image/jpeg" })) : [],
     }) : null;
     if (!t) navigator.mediaSession.playbackState = "none";
@@ -567,6 +585,7 @@ function syncPlays() {
 }
 function next() {
   if (jam.on) return jamDo(jam.next());
+  if (books.on) return skipBook(JUMP.next);
   if (P.stopAtEnd && REPEAT !== "all" && P.i + 1 >= P.queue.length && !audio.ended) return;  // Autoplay is off and nothing follows: this song plays on
   leaveCurrent();
   if (P.i + 1 < P.queue.length) load(P.i + 1);
@@ -575,6 +594,7 @@ function next() {
 }
 function prev() {
   if (jam.on) return jamDo(jam.previous());
+  if (books.on) return skipBook(JUMP.prev);
   handoff.detach();
   P.playWhenFetched = false;
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
@@ -645,6 +665,7 @@ renderShuffle();
 function markPlaying() {
   const vid = current() && current().video_id;
   document.querySelectorAll("#view [data-vid]").forEach((el) => el.classList.toggle("playing-now", !!vid && el.dataset.vid === vid));
+  markChapter();
   syncPlays();
   markFrom();
 }
@@ -682,19 +703,23 @@ audio.addEventListener("playing", () => {
   reportNow();
 });
 audio.addEventListener("pause", () => { jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
+// Where the player is and how long that is: in a song, or in a whole book however many files it has.
+const spot = () => (books.on ? books.at : audio.currentTime || 0);
+const whole = () => (books.on ? books.length : Number.isFinite(audio.duration) ? audio.duration : 0);
+const seekTo = (s) => { if (books.on) books.seek(s); else if (audio.duration) audio.currentTime = s; };
 function updateProgressDisplay() {
-  const d = Number.isFinite(audio.duration) ? audio.duration : 0, c = audio.currentTime || 0;
-  const on = P.i >= 0, at = on ? fmt(c) || "0:00" : "-:--", whole = on ? fmt(d) || "0:00" : "-:--", v = d ? Math.round((c / d) * 1000) : 0;
+  const d = whole(), c = spot(), said = books.on ? clockTime : fmt;
+  const on = P.i >= 0, at = on ? said(c) || "0:00" : "-:--", all = on ? said(d) || "0:00" : "-:--", v = d ? Math.round((c / d) * UI.seek.max) : 0;
   UI.tCur.textContent = at;
-  UI.tDur.textContent = whole;
+  UI.tDur.textContent = all;
   UI.miniProg.style.transform = `scaleX(${d ? Math.min(1, c / d) : 0})`;
   if (!seeking) {
     UI.seek.value = v;
-    UI.seek.setAttribute("aria-valuetext", `${at} of ${whole}`);
+    UI.seek.setAttribute("aria-valuetext", `${at} of ${all}`);
   }
   if (fsOpen()) {
     UI.fsTCur.textContent = on ? at : "";
-    UI.fsTDur.textContent = on && d ? `-${fmt(Math.max(0, d - c)) || "0:00"}` : "";
+    UI.fsTDur.textContent = on && d ? `-${said(Math.max(0, d - c)) || "0:00"}` : "";
     if (!seeking) UI.fsSeek.value = v;
   }
   if (wantsLyrics()) lyricLine(c);
@@ -709,6 +734,12 @@ audio.addEventListener("timeupdate", () => {
   sleepTick();
 });
 audio.addEventListener("ended", () => {
+  if (books.on) {  // its next file; or it is over, and what was queued after it plays
+    if (books.ended()) return;
+    if (SLEEP.endOfSong) endSleep(); else if (P.i + 1 < P.queue.length) return load(P.i + 1);
+    setPlayIcon(false);
+    return setPlaybackState("paused");
+  }
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   if (SLEEP.endOfSong) { handoff.detach(); jam.hold(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   if (jam.on) return jamDo(jam.ended());
@@ -727,12 +758,12 @@ audio.addEventListener("ended", () => {
 async function streamTrouble(isError) {
   const t = current();
   if (!t) return;
-  const at = audio.currentTime || 0;
+  const at = spot();
   const up = await reachable();
   // Another song started, or the person signed out, while we asked: this answer is about the old state.
   if (current() !== t || !TOKEN) return;
   if (up) {
-    if (isError) toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    if (isError) toast(isBook(t) ? `${t.title} didn't play. Audiobookshelf didn't send it, or this browser can't play that kind of file.` : `Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
     return;
   }
   // Keep the first stop of this song (a later "stalled" reports a later time); a different song replaces it.
@@ -746,12 +777,12 @@ for (const id of ["#seek", "#fs-seek"]) {
   $(id).addEventListener("input", (e) => {
     handoff.detach();
     seeking = true;
-    if (audio.duration) (id === "#seek" ? UI.tCur : UI.fsTCur).textContent = fmt((e.target.value / 1000) * audio.duration) || "0:00";  // where it would land
+    if (whole()) (id === "#seek" ? UI.tCur : UI.fsTCur).textContent = (books.on ? clockTime : fmt)((e.target.value / e.target.max) * whole()) || "0:00";  // where it would land
   });
   $(id).addEventListener("change", (e) => {
-    const to = (e.target.value / 1000) * audio.duration;
+    const to = (e.target.value / e.target.max) * whole();
     seeking = false;
-    if (jam.on) { if (to >= 0) jamDo(jam.seek(to)); } else if (audio.duration) audio.currentTime = to;
+    if (jam.on) { if (to >= 0) jamDo(jam.seek(to)); } else seekTo(to);
   });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
@@ -789,15 +820,17 @@ initVolume((() => { try { return localStorage.getItem(VOLUME_KEY); } catch (e) {
 showVolume();
 // Not while the sleep timer fades it: closing the page mid-fade would bring the next visit back near silent.
 audio.addEventListener("volumechange", () => { if (SLEEP.from != null) return; try { localStorage.setItem(VOLUME_KEY, String(audio.volume)); } catch (e) { /* private mode */ } });
+for (const el of document.querySelectorAll("[data-speed]")) el.addEventListener("click", (e) => { e.stopPropagation(); openSpeedMenu(e.currentTarget); });
+drawSpeed();
 for (const id of ["#sleep-btn", "#fs-sleep"]) $(id).addEventListener("click", (e) => { e.stopPropagation(); openSleepMenu(e.currentTarget); });
 // iOS ignores audio.volume, so the full-screen volume slider would do nothing there. CSS hides it under html.ios.
 if (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) document.documentElement.classList.add("ios");
 // Lock screen position bar. setPositionState throws on a non-finite duration, so guard it.
 function syncPosition() {
   if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return;
-  const d = audio.duration;
-  if (!Number.isFinite(d) || d <= 0) return;
-  try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(Math.max(audio.currentTime || 0, 0), d), playbackRate: audio.playbackRate || 1 }); } catch (e) { /* ignore */ }
+  const d = whole();
+  if (d <= 0) return;
+  try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(Math.max(spot(), 0), d), playbackRate: audio.playbackRate || 1 }); } catch (e) { /* ignore */ }
 }
 audio.addEventListener("durationchange", syncPosition);
 audio.addEventListener("ratechange", syncPosition);
@@ -813,9 +846,9 @@ if ("mediaSession" in navigator) {
   // Also when the song already ended and Autoplay's pick is still on its way: Pause means nothing starts. In a jam only
   // this device stops: the others play on, and Play joins them again.
   set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } audio.pause(); });
-  set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
+  set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { seekTo(d.seekTime); syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { if (jam.on || books.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
@@ -888,6 +921,7 @@ $("#right-close").addEventListener("click", () => { const from = RIGHT_BUTTON[R.
 function nowPanel() {
   const t = current();
   if (!t) return [h("p", { class: "muted pad", text: "Play something and it shows here." })];
+  if (isBook(t)) return [h("div", { class: "now-art", oncontextmenu: onRight((a) => openMenu(a, t)) }, art(t, 640, "", true)), h("div", { class: "now-meta" }, h("div", { class: "two" }, h("b", { text: t.title }), h("span", {}, linked(bookPage(t.book), artistsOf(t))))), ...bookChapters(t)];
   const up = P.queue[P.i + 1], line = lyricNow();
   return [
     h("div", { class: "now-art", oncontextmenu: onRight((a) => openMenu(a, t)) }, art(t, 640, "", true)),
@@ -912,8 +946,9 @@ function queueParts() {
   return [jamLine(),
     ...(t ? [h("div", { class: "q-h" }, h("b", { text: "Now playing" })), h("div", { class: "q-row now", "data-vid": t.video_id, oncontextmenu: onRight((a) => openMenu(a, t)) }, art(t, 96, "", true), h("button", { type: "button", class: "two", "aria-label": `Play or pause ${t.title}`, onclick: togglePlay }, h("b", { class: "ttl", text: t.title }), h("span", { class: "sub", text: artistsOf(t) })), bars())]
       : [h("p", { class: "muted pad", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." })]),
+    ...(isBook(t) ? bookChapters(t) : []),
     ...(rest.length ? [h("div", { class: "q-h" }, h("b", { text: P.from && !jam.on ? `Next from: ${P.from}` : "Next up" }), jam.on ? null : h("button", { type: "button", class: "more-link", onclick: clearQueue }, "Clear"))] : []),
-    list, t ? h("p", { class: "q-then", text: then }) : null].filter(Boolean);
+    list, t && !isBook(t) ? h("p", { class: "q-then", text: then }) : null].filter(Boolean);
 }
 // The redraw replaces the button that was pressed (Remove): focus moves to the same button on the row now in its place
 // (or the row above), so the keyboard never drops back to the top of the page.
@@ -1026,7 +1061,8 @@ function closeFs(from = 0) {
 function showFsSong() {
   const t = current();
   setCover($("#fs-cover"), t, 800);
-  $("#fs-from").textContent = jam.on ? jam.state.name : P.from ? `Playing from ${P.from}` : "Now playing";
+  if (fsTabs.dataset.book !== String(isBook(t))) { fsTabs.dataset.book = isBook(t); fsTab(FS.tab); }
+  $("#fs-from").textContent = jam.on ? jam.state.name : isBook(t) ? kindOf(t.book) : P.from ? `Playing from ${P.from}` : "Now playing";
   const g = $("#fs-bg").getContext("2d"), small = $("#np-cover");
   const paint = () => { if (current() !== t) return; g.clearRect(0, 0, 20, 20); if (small.naturalWidth) { g.drawImage(small, 0, 0, 20, 20); veil(g); } };
   if (!t || !t.cover) g.clearRect(0, 0, 20, 20);
@@ -1042,6 +1078,7 @@ function veil(g) {
 }
 function fsTab(tab) {
   FS.tab = tab;
+  if (isBook(current())) tab = "queue";  // a book has chapters and no lyrics
   fsTabs.select(tab);
   fs.classList.toggle("tab-queue", tab === "queue");
   fs.classList.toggle("tab-lyrics", tab === "lyrics");
@@ -1127,6 +1164,7 @@ const LY = { vid: null, data: null, k: -1, look: 0, timer: null };  // data: nul
 const lyrBox = $("#fs-lyrics"), lyrY = new Spring(0, 90, 18);
 const wantsLyrics = () => fsOpen() || R.what === "now";
 async function loadLyrics(t) {
+  if (isBook(t)) { if (LY.vid !== t.id) { Object.assign(LY, { vid: t.id, data: false, k: -1, look: 0 }); drawLyrics(); } return; }
   if (!t || LY.vid === t.video_id) return;
   Object.assign(LY, { vid: t.video_id, data: null, k: -1, look: 0 });
   drawLyrics();
@@ -1377,6 +1415,7 @@ document.addEventListener("click", (e) => { if (e.target.isConnected && !e.targe
 // The one menu of a song, an album, a playlist or an artist: its three dots and the right button both open it.
 // extra: more items for this place, as [icon, label, fn]. tracks: an album's or a playlist's songs, when the page has them.
 function openMenu(anchor, t, extra = [], tracks = null) {
+  if (isBook(t)) return openBookMenu(anchor, t);
   const items = [], song = !!t.video_id, line = () => { if (items.length && items[items.length - 1] !== "hr") items.push("hr"); };
   const here = (hash) => location.hash === hash, list = !song && (t.kind === "album" && t.album_id || t.kind === "playlist" && t.playlist_id), all = (fn) => () => withSongs(t, tracks, fn);
   if (song) {
@@ -1485,7 +1524,7 @@ async function share(t) {
 const SLEEP = { at: 0, endOfSong: false, from: null };
 const SLEEP_FADE_MS = 10000;
 function sleepLabel() {
-  if (SLEEP.endOfSong) return "Sleep timer: end of song";
+  if (SLEEP.endOfSong) return `Sleep timer: end of ${playedUnit()}`;
   if (SLEEP.at) return `Sleep timer: ${Math.max(1, Math.ceil((SLEEP.at - Date.now()) / 60000))} min left`;
   return "Sleep timer";
 }
@@ -1501,7 +1540,7 @@ function setSleep(min) {
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
   SLEEP.endOfSong = min === "end";
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
-  toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);
+  toast(min === null ? "Sleep timer off" : min === "end" ? `Stopping when this ${playedUnit()} ends` : `Stopping in ${min} min`);
 }
 function sleepTick() {
   if (!SLEEP.at) return;
@@ -1519,7 +1558,7 @@ function sleepTick() {
 }
 function openSleepMenu(anchor) {
   const item = (label, min) => ["timer", label, () => setSleep(min)];
-  showMenu(anchor, [...[15, 30, 45, 60].map((n) => item(`${n} minutes`, n)), item("End of this song", "end"), ...(SLEEP.at || SLEEP.endOfSong ? ["hr", item("Turn off", null)] : [])], { title: sleepLabel() });
+  showMenu(anchor, [...[15, 30, 45, 60].map((n) => item(`${n} minutes`, n)), item(`End of this ${playedUnit()}`, "end"), ...(SLEEP.at || SLEEP.endOfSong ? ["hr", item("Turn off", null)] : [])], { title: sleepLabel() });
 }
 
 async function startRadio(t) {
@@ -1545,7 +1584,7 @@ const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot
 const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
 function resetPlaylists() {  // a new session starts with nothing of the last one on screen
   MINE.list = []; MINE.off = false;
-  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), ...(swrRead("lib", true) || {}) });
+  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), books: [], podcasts: [], episodes: [], shelf: "off", ...(swrRead("lib", true) || {}), ...(swrRead("books", true) || {}) });
   LIB.covers = new Map(LIB.covers);
   LIKED.clear();
   NO.clear();
@@ -1571,7 +1610,7 @@ async function loadPlaylists() {
 // ---------- Your Library ----------
 // What it lists besides playlists: likes and downloads for their counts, albums from what is downloaded, and Profile, which
 // has the playlists' covers and the artists played most. The last answer is kept, so a reload shows it at once.
-const LIB = { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null };
+const LIB = { likes: null, owned: null, albums: [], artists: [], covers: new Map(), books: [], podcasts: [], episodes: [], shelf: "off", filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
   const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=500", "/api/profile"].map((u) => api(u).catch(() => null)));
@@ -1592,16 +1631,19 @@ async function loadLibrary() {
   renderLibrary();
   drawTiles();
 }
-const LIB_KINDS = [["playlists", "Playlists"], ["albums", "Albums"], ["artists", "Artists"]];
+const LIB_KINDS = [["playlists", "Playlists"], ["books", "Audiobooks"], ["podcasts", "Podcasts"], ["albums", "Albums"], ["artists", "Artists"]];
+const hasKind = (k) => k === "playlists" || LIB[k].length > 0 || (k === "books" && LIB.shelf === "expired");
 // Rows of Your Library under the chosen chip, in order.
 function libraryRows() {
   const f = LIB.filter, rows = [];
   if (!f || f === "playlists") {
     rows.push({ href: "#/library/likes", art: tile("heart", "liked"), name: "Liked Songs", menu: likedMenu, sub: LIB.likes ? `Playlist · ${plural(LIB.likes, "song")}` : "Playlist" },
       { href: "#/library/downloaded", art: tile("download-simple", "downloads"), name: "Downloads", menu: ownedMenu, sub: LIB.owned ? `On your server · ${plural(LIB.owned, "song")}` : "On your server" });
+    if (!f) rows.push(...bookRows(null));
     if (!MINE.off) rows.push(...shownPlaylists().map((p) => ({ href: `#/my/${p.id}`, pid: p.id, art: playlistArt(p.id), name: p.name, menu: (a) => openListMenu(a, p.id), sub: p.state === "importing" ? "Playlist · importing…" : `Playlist · ${plural(p.count || 0, "song")}` })),
       ...SOCIAL.withMe.map((p) => ({ href: withMeHref(p), pid: p.id || p.code, art: mosaic(p.covers), name: p.name, menu: p.id ? (a) => openListMenu(a, p.id) : null, sub: `Playlist · ${p.by.name}` })));
   }
+  if (f === "books" || f === "podcasts") rows.push(...bookRows(f));
   if (!f || f === "albums") rows.push(...LIB.albums.map((t) => ({ href: `#/album/${t.album_id}`, art: art(t, 120), name: t.title, menu: (a) => openMenu(a, t), sub: `Album · ${artistsOf(t)}` })));
   if (!f || f === "artists") rows.push(...LIB.artists.map((t) => ({ href: `#/artist/${t.artist_id}`, art: art(t, 120, "round"), name: t.title, menu: (a) => openMenu(a, t), sub: "Artist" })));
   return rows;
@@ -1609,13 +1651,14 @@ function libraryRows() {
 const libraryRow = (r) => h("a", { class: "lib-row", href: r.href, title: r.name, "data-pl": r.pid || null, "data-from": r.name, oncontextmenu: r.menu ? onRight(r.menu) : null }, r.art,
   h("span", { class: "two" }, h("b", { text: r.name }), h("span", { text: r.sub })), icon("speaker-high"));
 function libraryChips() {
-  const kinds = LIB_KINDS.filter(([k]) => k === "playlists" || LIB[k].length);
+  const kinds = LIB_KINDS.filter(([k]) => hasKind(k));
   if (kinds.length < 2) return null;
   const el = tabs(kinds, LIB.filter, (k) => { LIB.filter = LIB.filter === k ? null : k; renderLibrary(); }, { key: "lib", label: "Show only" });  // a second press shows everything again
   return el;
 }
 function renderLibrary() {
-  const key = LIB_KINDS.map(([k]) => (LIB[k] || []).length > 0).join();
+  if (LIB.filter && !hasKind(LIB.filter)) LIB.filter = null;  // its chip is gone, so nothing could turn it off
+  const key = LIB_KINDS.map(([k]) => hasKind(k)).join();
   for (const box of [$("#lib-chips"), $("#view .lib-page .lib-chips")]) {
     if (!box) continue;
     if (box.dataset.for !== key) { box.dataset.for = key; box.replaceChildren(libraryChips() || ""); }
@@ -1862,9 +1905,9 @@ function songsAndTime(ts) {
 
 // The top of every page of songs: a band in the cover's colour with the cover and a huge title, then a row of round
 // controls. Once it has scrolled away its play button and title stay in a bar at the top (.stick).
-function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], controls = [], notes = [], cls = "", back = true }) {
-  const list = tracks.filter((t) => t.video_id), plays = () => !!current() && P.from === from && list.some(isNow);
-  const play = () => playAll(wanted(list), from), dots = controls.find((c) => c && c.menu), big = (c) => (list.length ? playButton(title, plays, play, c) : null);
+function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], controls = [], notes = [], cls = "", back = true, start = null, plays = null }) {
+  const list = tracks.filter((t) => t.video_id), on = plays || (() => !!current() && P.from === from && list.some(isNow));
+  const play = start || (() => playAll(wanted(list), from)), dots = controls.find((c) => c && c.menu), big = (c) => (list.length || start ? playButton(title, on, play, c) : null);
   const head = h("header", { class: `band ${cls}` },
     h("div", { class: "band-top", oncontextmenu: dots ? onRight(dots.menu) : null }, h("div", { class: "band-art" }, picture), h("div", { class: "band-t" }, h("span", { class: "band-k", text: kind }), h("h1", { class: "fit", text: title }), meta ? h("div", { class: "band-m" }, meta) : null)),
     h("div", { class: "band-bar" }, big("big"), ...controls.filter(Boolean)), ...notes);
@@ -2745,6 +2788,7 @@ function resumeStopped() {
   const t = current();
   const stopped = audio.error || !audio.paused;
   if (!(r && t && t.video_id === r.vid && TOKEN && stopped)) return;
+  if (isBook(t)) { t.book.at = r.at; return load(P.i); }
   audio.src = streamUrl(t.video_id);
   P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = r.at; };
   audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
@@ -2826,7 +2870,7 @@ let viewSeq = 0;
 const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
 
 // ---------- router ----------
-const LIBRARY_TAB = ["library", "my", "shared", "activity", "settings", "import", "anywhere", "admin", "profile", "recap"];
+const LIBRARY_TAB = ["library", "book", "podcast", "my", "shared", "activity", "settings", "import", "anywhere", "admin", "profile", "recap"];
 const moved = () => location.replace("#/settings");  // Privacy and Server, as they were: old links still lead somewhere
 function route() {
   if (!TOKEN) return;
@@ -2859,7 +2903,7 @@ function route() {
   const library = { likes: vLikes, history: vHistory, downloaded: vLibrary, artists: () => vCollection("artists") }[id] || (PHONE() ? () => vCollection() : vLibrary);
   const pages = {
     discover: () => vHome(), search: vSearch, library, mix: () => vMix(id), activity: vActivity, settings: () => vSettings(id), privacy: moved, system: moved, import: vImport, anywhere: vAnywhere,
-    album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id), my: () => vMyPlaylist(id),
+    album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id), my: () => vMyPlaylist(id), book: () => vBook(id), podcast: () => vPodcast(id),
     profile: () => vProfile(), recap: () => vProfile(true), admin: () => vAdmin(id, sub),
     shared: () => vShared(id), friends: vFriends, jam: () => vJam(id),
   };
@@ -2899,6 +2943,7 @@ function start() {
   route();
   loadPlaylists();
   loadLibrary();
+  loadBooks();
   startSocial();
   pollBusy(true);
   updateIn(5000);

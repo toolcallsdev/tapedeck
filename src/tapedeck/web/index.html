@@ -25,6 +25,7 @@
   <script src="jam.js" defer></script>
   <script src="social.js" defer></script>
   <script src="settings.js" defer></script>
+  <script src="books.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -83,21 +84,21 @@
       <div class="np">
         <button id="np-open" type="button" class="np-cover" title="Now playing" aria-label="Show what is playing" hidden><img id="np-cover" alt=""></button>
         <div class="np-text"><div id="np-title" class="np-title"></div><div id="np-artist" class="np-artist"></div></div>
-        <button id="np-add" type="button" class="ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add hidden><i class="ph ph-plus"></i></button>
-        <button id="np-like" type="button" class="ico heart" title="Like" aria-label="Like this song" data-like hidden><i class="ph ph-heart"></i></button>
+        <button id="np-add" type="button" class="song-only ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add hidden><i class="ph ph-plus"></i></button>
+        <button id="np-like" type="button" class="song-only ico heart" title="Like" aria-label="Like this song" data-like hidden><i class="ph ph-heart"></i></button>
       </div>
       <div class="controls">
         <div class="buttons">
-          <button id="shuffle" type="button" class="ico" data-shuffle><i class="ph ph-shuffle"></i></button>
-          <button id="prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button>
+          <button id="shuffle" type="button" class="ico song-only" data-shuffle><i class="ph ph-shuffle"></i></button><button type="button" class="ico speed book-only" data-speed data-menu>1×</button>
+          <button id="prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back song-only"></i><span class="jump book-only" aria-hidden="true"><i class="ph ph-arrow-counter-clockwise"></i><small>15</small></span></button>
           <button id="toggle" type="button" class="play" data-toggle title="Play" aria-label="Play"></button>
-          <button id="next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
+          <button id="next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward song-only"></i><span class="jump book-only" aria-hidden="true"><i class="ph ph-arrow-clockwise"></i><small>30</small></span></button>
           <button id="repeat" type="button" class="ico" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
         </div>
         <div class="seek"><span id="t-cur" class="time">-:--</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="t-dur" class="time">-:--</span></div>
       </div>
       <div class="extras">
-        <button id="lyrics-btn" type="button" class="ico" title="Lyrics" aria-label="Lyrics"><i class="ph ph-microphone-stage"></i></button>
+        <button id="lyrics-btn" type="button" class="song-only ico" title="Lyrics" aria-label="Lyrics"><i class="ph ph-microphone-stage"></i></button>
         <button id="queue-btn" type="button" class="ico" title="Queue" aria-label="Queue"><i class="ph ph-queue"></i></button>
         <button id="sleep-btn" type="button" class="ico" title="Sleep timer" aria-label="Sleep timer" data-sleep data-menu><i class="ph ph-timer"></i></button>
         <span class="vol"><button type="button" class="ico" title="Mute" aria-label="Mute" data-mute><i class="ph ph-speaker-high"></i></button><input id="volume" type="range" min="0" max="100" value="50" aria-label="Volume"></span>
@@ -107,7 +108,7 @@
     <div id="dock" class="dock">
       <div id="mini" class="mini" hidden>
         <button id="mini-open" type="button" class="mini-open" aria-label="Open the player"><img id="mini-cover" alt=""><span class="two"><b id="mini-title"></b><span id="mini-artist"></span></span></button>
-        <button type="button" class="ico heart" data-like aria-label="Like this song"><i class="ph ph-heart"></i></button>
+        <button type="button" class="song-only ico heart" data-like aria-label="Like this song"><i class="ph ph-heart"></i></button>
         <button id="mini-toggle" type="button" class="ico" data-toggle aria-label="Play"></button>
         <i class="mini-line"><i id="mini-prog"></i></i>
       </div>
@@ -130,14 +131,14 @@
       <div id="fs-main" class="fs-main">
         <div class="fs-art"><img id="fs-cover" alt=""></div>
         <div class="fs-meta"><div class="two"><b id="fs-title">Nothing playing</b><span id="fs-artist"></span></div>
-          <button id="fs-add" type="button" class="ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add><i class="ph ph-plus"></i></button>
-          <button id="fs-like" type="button" class="ico heart" title="Like" aria-label="Like this song" data-like><i class="ph ph-heart"></i></button></div>
+          <button id="fs-add" type="button" class="song-only ico" title="Add to playlist" aria-label="Add to playlist" data-menu data-add><i class="ph ph-plus"></i></button>
+          <button id="fs-like" type="button" class="song-only ico heart" title="Like" aria-label="Like this song" data-like><i class="ph ph-heart"></i></button></div>
         <div class="fs-seek"><input id="fs-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="times"><span id="fs-t-cur" class="time"></span><span id="fs-t-dur" class="time"></span></div></div>
         <div class="fs-tp">
-          <button id="fs-shuffle" type="button" class="ico" data-shuffle><i class="ph ph-shuffle"></i></button>
-          <button id="fs-prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button>
+          <button id="fs-shuffle" type="button" class="ico song-only" data-shuffle><i class="ph ph-shuffle"></i></button><button type="button" class="ico speed book-only" data-speed data-menu>1×</button>
+          <button id="fs-prev" type="button" class="ico step" title="Previous" aria-label="Previous"><i class="ph fill ph-skip-back song-only"></i><span class="jump book-only" aria-hidden="true"><i class="ph ph-arrow-counter-clockwise"></i><small>15</small></span></button>
           <button id="fs-toggle" type="button" class="play" data-toggle title="Play" aria-label="Play"></button>
-          <button id="fs-next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
+          <button id="fs-next" type="button" class="ico step" title="Next" aria-label="Next"><i class="ph fill ph-skip-forward song-only"></i><span class="jump book-only" aria-hidden="true"><i class="ph ph-arrow-clockwise"></i><small>30</small></span></button>
           <button id="fs-repeat" type="button" class="ico" title="Repeat: off" aria-label="Repeat: off" data-repeat><i class="ph ph-repeat"></i></button>
         </div>
         <div class="fs-row">

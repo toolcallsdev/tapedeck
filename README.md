@@ -106,6 +106,15 @@ Each desktop app bundles its own local server, so you install one app and start 
 - **Download into Navidrome.** Save AAC `.m4a` files in `Artist/Album/NN Title.m4a` with tags and cover art and no re-encode. Set the `NAVIDROME_*` variables to trigger a rescan after each download or undo.
 - **Undo any download.** tapedeck records every job and the files it wrote. `tapedeck undo JOB` deletes those files and cleans up empty album or artist folders.
 
+### Audiobooks and podcasts from your Audiobookshelf
+
+- **Your books in the same library and player.** Connect your own [Audiobookshelf](https://www.audiobookshelf.org/) server (2.26 or newer) in **Settings > Audiobooks and podcasts**. Your books and shows appear in Your Library.
+- **One place in every app.** Stop here and go on in Audiobookshelf's own app, or the other way round. Each person signs in with their own Audiobookshelf name.
+- **A player for books.** Chapters, back 15 and forward 30 seconds, playback speed, and a sleep timer that can stop at the end of the chapter.
+- **Kept apart from your music.** Books never reach your listening history, recommendations, friends, or AI agents.
+
+In the web UI for now; the desktop and iPhone apps do not show them yet.
+
 ### Listen on your phone, at home or away
 
 <table>
@@ -263,7 +272,7 @@ tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environ
 | Recommendations | YouTube Music radios, plus Spotify and SoundCloud search for related songs |
 | Storage | One SQLite file (WAL mode) |
 
-**What leaves your server:** tapedeck sends no telemetry. To fetch music it talks to YouTube Music, Spotify's public pages, SoundCloud, and LRCLIB. For Genius, it reports the owner's plays to YouTube Music under one saved anonymous visitor ID (`<data>/visitor_id`), so YouTube Music's home shelves learn your taste with no Google account. Hidden songs, plays by other accounts, and plays by agents are never reported. Delete `<data>/visitor_id` to start fresh.
+**What leaves your server:** tapedeck sends no telemetry. To fetch music it talks to YouTube Music, Spotify's public pages, SoundCloud, and LRCLIB. If you connect an Audiobookshelf server, it talks to that one. For Genius, it reports the owner's plays to YouTube Music under one saved anonymous visitor ID (`<data>/visitor_id`), so YouTube Music's home shelves learn your taste with no Google account. Hidden songs, plays by other accounts, and plays by agents are never reported. Delete `<data>/visitor_id` to start fresh.
 
 </details>
 

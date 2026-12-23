@@ -191,6 +191,25 @@ YouTube sometimes refuses audio to some networks (403). tapedeck tracks this (`/
 ## Autoplay (Spotify-style "keep playing")
 When the queue runs out, call `/api/autoplay/{last song}` with `exclude` = the ids already played or queued in this session, append the results, and call it again when those run low. Spotify's own recommendation endpoints are closed to new apps (2024-11-27), so the candidates are YouTube Music's Up Next; the ranking is yours (Genius).
 
+## Audiobooks and podcasts
+A person's own books and shows from [Audiobookshelf](https://www.audiobookshelf.org/) 2.26 or newer, played through this server. The server's owner or an admin sets its address, once for everyone; each person signs in with their own Audiobookshelf name and keeps their own place, which is the one Audiobookshelf's apps have. Every route is for a signed-in person; agents get 403. Books never reach the listening history, recommendations, friends, the Backrooms or the export.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/audiobookshelf` | `{state: "off"\|"on"\|"expired", username, ready, can_choose, url}`. `expired`: they must sign in again. `ready`: this server has an Audiobookshelf address. `url` is `null` for someone who may not choose it (`can_choose`). |
+| PUT | `/api/audiobookshelf` | `{url?, username, password}` → the same. `url` is for the owner and admins only (403). The password is used once and not kept; the server keeps the refresh token it gets, and no route returns it. 400 says what is wrong: the password, an address that is not Audiobookshelf or that redirects, single sign-on only, a version before 2.26. 409: there is no address yet. |
+| DELETE | `/api/audiobookshelf` | Forgets the sign-in here and ends it there. The address stays. |
+| GET | `/api/books` | `{state, books: [Book], podcasts: [{id, title, author, cover}], episodes: [Book]}`. Books in the middle of being heard come first, then all by title; `episodes` are the ones in the middle of being heard. Not signed in is a `state` with empty lists, not an error. |
+| GET | `/api/podcasts/{id}` | A show: `{id, title, author, cover, description, episodes: [Book]}`, newest first. Only episodes downloaded in Audiobookshelf. |
+| GET | `/api/books/{id}` | A `Book` with `description`, `year`, `chapters: [{title, start, end}]` and `files: [{start, duration}]`, all in seconds of the whole book. |
+| GET | `/api/books/{id}/audio/{n}` | File `n` of `files`, as it is on Audiobookshelf (MP3, M4B, …), with Range. |
+| GET | `/api/books/{id}/cover?s=` | A JPEG `s` pixels wide. |
+| POST | `/api/books/{id}/place` | `{at, listened?}`: the player is at this second of the book, after `listened` seconds of listening since it last said so. Send it every 15 s while playing, on pause and after a seek. |
+
+`Book`: `{id, title, author, narrator, series, show, published, duration, cover, place: {at, finished, updated} | null}`. An episode of a podcast is a `Book` too: `show` is `{id, title}` and `author` the show's title, and its `id` (`<show>.<episode>`) works in every `/api/books/{id}` route. `cover` is a path on this server; add `&s=<pixels>&t=<token>`.
+
+502 means Audiobookshelf did not answer. 409 means its sign-in ended; it is never a 401, which would mean Tapedeck's own.
+
 ## Friends, shared playlists and jams
 All of these are for a signed-in person; the agent token gets 403. They work between the accounts of one server. The owner account, once linked to the Backrooms, also reaches friends who run their own server; until the Backrooms has the routes for it, those calls say `unsupported` (502) and the rest keeps working. Nobody sees what you play until you turn that on.
 

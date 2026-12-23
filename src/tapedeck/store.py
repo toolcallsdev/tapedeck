@@ -701,7 +701,7 @@ class Store:
             db.execute("DELETE FROM logins WHERE account=?", (name,))
             self._sign_out(db, name)
             db.execute("DELETE FROM people WHERE account=?", (name,))
-            db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{name}",))
+            db.execute("DELETE FROM settings WHERE key IN (?, ?)", (f"backrooms:{name}", f"audiobookshelf:{name}"))
             return True
 
     # ---- people, for the admin pages ---------------------------------------------------------
@@ -2160,6 +2160,25 @@ class Store:
             cur = db.execute("DELETE FROM settings WHERE key LIKE 'backrooms:%' AND key != ?", (f"backrooms:{keep}",))
             return cur.rowcount
 
+    # ---- Audiobookshelf (audiobookshelf.py) ----------------------------------------------------
+    def audiobookshelf_url(self) -> str | None:
+        """The Audiobookshelf this server uses, one for everyone. Set with put_setting."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='audiobookshelf_url'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def audiobookshelf(self) -> dict | None:
+        """This account's sign-in there: {username, refresh}. refresh is None once it stopped working."""
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"audiobookshelf:{self.account}",)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_audiobookshelf(self, link: dict | None) -> None:
+        self.put_setting(f"audiobookshelf:{self.account}", link)
+
+    def renew_audiobookshelf(self, link: dict) -> None:
+        """Write the sign-in down again, unless it went meanwhile: an account deleted right now must leave none behind."""
+        with self._write_tx() as db:
+            db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(link), f"audiobookshelf:{self.account}"))
+
     # ---- visitor reporting ------------------------------------------------------------------
     def visitor_reporting(self) -> bool:
         """Whether the owner's public plays tune an anonymous YouTube Music visitor (on by default). Never for an
@@ -2183,7 +2202,7 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def put_setting(self, key: str, value) -> None:
-        """Keep one server-wide setting; None forgets it."""
+        """Keep one setting; None forgets it."""
         with self._write_tx() as db:
             if value is None:
                 db.execute("DELETE FROM settings WHERE key=?", (key,))

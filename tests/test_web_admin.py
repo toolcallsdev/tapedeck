@@ -23,7 +23,7 @@ def test_every_icon_the_pages_use_has_a_glyph():
     """The icon fonts hold only the glyphs listed in icons.css, so a name missing there draws nothing."""
     css = (web / "icons.css").read_text()
     icons, fill = set(re.findall(r"\.ph-([a-z-]+):before", css)), set(re.search(r"fill: ([a-z -]+) \*/", css).group(1).split())
-    js = "\n".join((web / f).read_text() for f in ("ui.js", "app.js", "people.js", "social.js", "settings.js", "wrapped.js"))
+    js = "\n".join((web / f).read_text() for f in ("ui.js", "app.js", "people.js", "social.js", "settings.js", "books.js", "wrapped.js"))
     html = (web / "index.html").read_text()
     used = set(re.findall(r'(?<![.\w])(?:icon|act|setRow|roundButton|empty)\("([a-z-]+)"', js)) | set(re.findall(r'\["([a-z]+(?:-[a-z]+)+)", ["`][A-Z]', js)) - {"aria-label"}
     used |= set(re.findall(r"\bph ph-([a-z-]+)", html + js)) - {"speaker-"} | set(re.findall(r'^\s+\w+: "([a-z-]+)",$', js, re.MULTILINE))

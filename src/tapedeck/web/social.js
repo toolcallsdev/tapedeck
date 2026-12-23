@@ -240,6 +240,7 @@ function enterJam(state) {
   jam.enter(state);
 }
 async function startJam() {
+  if (books.on) return toast("Jams play music. Play a song first", true);
   const asked = TOKEN;
   try {
     const at = Math.max(0, P.i), from = Math.max(0, at - 5), queue = P.queue.slice(from, from + 200);

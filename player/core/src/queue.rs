@@ -395,7 +395,8 @@ impl Queue {
             self.load(0, true, &mut out);
             return out;
         }
-        vec![Effect::Pause]
+        // Switched off while Next waited: nothing follows, and this song plays on.
+        if self.autoplay_off { Vec::new() } else { vec![Effect::Pause] }
     }
 
     /// The user paused: an Autoplay fetch still in flight still queues its picks, but does not start playing.

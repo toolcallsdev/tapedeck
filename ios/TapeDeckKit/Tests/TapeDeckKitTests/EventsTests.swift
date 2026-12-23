@@ -392,6 +392,22 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(server.heard.map(\.event), [.play, .skip, .play])
         XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [23, 23, 0])
     }
+
+    /// "Don't recommend this" goes straight out and hangs; the heart tapped meanwhile finds no connection and waits.
+    func testAHeartTappedDuringASlowDislikeStillCountsAfterIt() async throws {
+        let server = SlowServer(), start = server.now, a = song("a"), b = song("b")
+        let box = Outbox(store: MemoryOutboxStore(), account: "me", sender: server, now: { server.now })
+        server.takes = [20]
+        server.meanwhile = {
+            box.append(b, .like)
+            box.append(a, .like)
+        }
+        try await box.send(a, .dislike, through: server)
+        server.now += 3600
+        await box.flush()
+        XCTAssertEqual(server.heard.map(\.event), [.dislike, .like, .like])
+        XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [20, 0, 20], "another song keeps its own time")
+    }
 }
 
 /// Keeps each event under the time it names, or else the time it arrives, on a clock the test moves.
@@ -399,6 +415,8 @@ private final class SlowServer: EventSender, @unchecked Sendable {
     var now = Date(timeIntervalSince1970: 1_800_000_000)
     /// How long each request takes, in seconds; nil: it fails. At once when there are no more.
     var takes: [TimeInterval?] = []
+    /// Happens once, while the next request is on its way.
+    var meanwhile: (() -> Void)?
     var heard: [(event: PlayEvent, at: Date)] = []
 
     func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) { try hear(event, nil) }
@@ -406,6 +424,8 @@ private final class SlowServer: EventSender, @unchecked Sendable {
 
     private func hear(_ event: PlayEvent, _ at: Date?) throws(ClientError) {
         guard let seconds = takes.isEmpty ? 0 : takes.removeFirst() else { throw .network("offline") }
+        meanwhile?()
+        meanwhile = nil
         now += seconds
         heard.append((event, at ?? now))
     }

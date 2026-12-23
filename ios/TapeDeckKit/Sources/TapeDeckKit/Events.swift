@@ -134,6 +134,9 @@ public final class Outbox: @unchecked Sendable {
     private var account: String?
     private var sender: EventSender?
     private var flushing = false
+    /// When the server last answered an event that went without a time, by account. It keeps that one under the time it
+    /// arrived, so nothing sent after it may name an earlier time.
+    private var untimed: [String?: Date] = [:]
 
     public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
@@ -178,24 +181,25 @@ public final class Outbox: @unchecked Sendable {
             return true
         }
         guard started else { return .busy }
-        enum Step { case send(PendingEvent, EventSender), done, signedOut }
+        enum Step { case send(PendingEvent, EventSender, at: Date?), done, signedOut }
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
             let step: Step = lock.withLock {
                 // `self.`: a local `sender` is declared below in this scope, and older compilers bind the name to it.
                 guard let sender = self.sender, let account = self.account else { flushing = false; return .signedOut }
                 guard let head = queue.first(where: { $0.account == account }) else { flushing = false; return .done }
-                return .send(head, sender)
+                // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
+                let at = head.at.map { max($0, untimed[account] ?? $0) }
+                return .send(head, sender, at: at.flatMap { now().timeIntervalSince($0) > 10 ? $0 : nil })
             }
-            let head: PendingEvent, sender: EventSender
+            let head: PendingEvent, sender: EventSender, at: Date?
             switch step {
             case .done: return .empty
             case .signedOut: return .unauthorized
-            case .send(let h, let s): head = h; sender = s
+            case .send(let h, let s, let t): head = h; sender = s; at = t
             }
             do {
-                // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
-                if let at = head.at, now().timeIntervalSince(at) > 10 {
+                if let at {
                     try await sender.event(head.track, head.event, at: at)
                 } else {
                     try await sender.event(head.track, head.event)
@@ -211,6 +215,8 @@ public final class Outbox: @unchecked Sendable {
                 // Refused for good (or taken with an odd answer): done with it.
             }
             lock.withLock {
+                // Not for one an older version kept: the listens behind it can be from long ago, and do know when.
+                if at == nil, head.at != nil { untimed[head.account] = now() }
                 queue.removeAll { $0.id == head.id }
                 store.save(queue)
             }

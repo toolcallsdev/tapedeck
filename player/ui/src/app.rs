@@ -1356,9 +1356,10 @@ pub(crate) fn is_rows_shelf(id: &str) -> bool {
 pub(crate) const FRIENDS_ROW: usize = usize::MAX;
 
 /// A shelf that is one mix: Home shows it as a card in the row of mixes.
-/// The server said this device is no longer signed in.
+/// The server said this device is no longer signed in. The whole text, not a "401" in it: any other refusal can be the
+/// server's own sentence, with a username in it.
 pub(crate) fn signed_out(e: &str) -> bool {
-    e.contains("401") || e.contains("nauthori")
+    e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
 pub(crate) fn is_mix(id: &str) -> bool {
@@ -7242,7 +7243,7 @@ mod tests {
         assert!(matches!(app.social.sharing.as_ref().map(|s| &s.share), Some(Load::Loading)));
         app.story = Some((0, Instant::now()));
         app.avatar_busy = true;
-        let _ = app.update(so(So::Polled("jam-1".into(), Err("server said 401".into()))));
+        let _ = app.update(so(So::Polled("jam-1".into(), Err("signed out (401)".into()))));
         assert!(app.route == Route::Login && app.story.is_none() && !app.avatar_busy);
         // The same from every page this account's own requests answer to.
         for k in 0..6 {
@@ -7420,9 +7421,10 @@ mod tests {
         assert_eq!(app.update(ad(Ad::Confirm)).units(), 0);
         let _ = app.update(ad(Ad::Done(Some("sara".into()), Ok(("Sara was deleted.".into(), true)))));
         assert_eq!((app.admin.open.as_deref(), app.admin.busy), (None, false));
-        // A refusal is shown in the server's words.
-        let _ = app.update(ad(Ad::Done(None, Err("That username is taken".into()))));
-        assert_eq!(app.admin.note, Some((true, "That username is taken".into())));
+        // A refusal is shown in the server's words, and a username with 401 in it is not a sign-out.
+        let taken = "username 'apt401' is taken";
+        let _ = app.update(ad(Ad::Done(None, Err(taken.into()))));
+        assert_eq!((&app.route, app.admin.note.clone()), (&Route::Admin, Some((true, taken.into()))));
         // An answer about someone whose page was left says nothing on the next one's.
         let _ = app.update(ad(Ad::Open(Some("omar".into()))));
         let _ = app.update(ad(Ad::PasswordTyped(Secret("half-typed".into()))));
@@ -9703,12 +9705,12 @@ mod tests {
 
         let _ = app.update(Message::JobsLoaded(old, Ok(jobs())));
         assert!(matches!(app.jobs, Load::Idle), "stale Jobs must be dropped");
-        let _ = app.update(Message::JobsLoaded(old, Err("server said 401".into())));
+        let _ = app.update(Message::JobsLoaded(old, Err("signed out (401)".into())));
         assert_eq!(app.route, Route::Discover, "stale Jobs 401 must not sign out the new session");
 
         let _ = app.update(Message::StatusLoaded(old, Ok(status(false))));
         assert!(matches!(app.status, Load::Idle), "stale Status must be dropped");
-        let _ = app.update(Message::StatusLoaded(old, Err("server said 401".into())));
+        let _ = app.update(Message::StatusLoaded(old, Err("signed out (401)".into())));
         assert_eq!(app.route, Route::Discover, "stale Status 401 must not sign out the new session");
 
         // Current-session answers still land normally.

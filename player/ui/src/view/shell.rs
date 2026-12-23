@@ -133,8 +133,8 @@ impl App {
             right = right.push(quiet_icon(icon::DOWNLOAD, th::ICON, true, Some(Message::Go(Route::Activity))));
         }
         if self.has_social() {
-            // Lit while a jam runs, or when someone has invited you to one.
-            let lit = self.social.jam.is_some() || !self.social.invites.is_empty() || self.right_shown() == Some(RightPanel::Friends);
+            // Lit while a jam runs, here or on another device, or when someone has invited you to one.
+            let lit = self.social.jam.is_some() || self.social.elsewhere.is_some() || !self.social.invites.is_empty() || self.right_shown() == Some(RightPanel::Friends);
             right = right.push(quiet_icon(icon::USERS, th::ICON_390, lit, Some(Message::ShowRight(RightPanel::Friends))));
         }
         if let Some(dm) = &self.desktop_menu {

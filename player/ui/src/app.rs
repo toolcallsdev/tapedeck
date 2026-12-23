@@ -7147,7 +7147,7 @@ mod tests {
         let _ = app.update(Message::QueueClear);
         app.queue = Default::default();
         let _ = app.update(so(polled()));
-        assert!(app.social.jam.is_none());
+        assert!(app.social.jam.is_none() && app.social.elsewhere.is_none());
         let _ = app.update(so(So::Join("CODE".into())));
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, true, 0.0)))));
         assert!(app.social.jam.is_some());
@@ -7214,6 +7214,8 @@ mod tests {
             let _ = app.update(so(So::Entered(false, Ok(state()))));
             leave(&mut app);
             assert!(!toast_is(&app, said), "{role}: the server knows nothing of it");
+            let _ = app.update(so(So::Jams(Ok(tapedeck_core::Jams { jam: Some(state()), invites: vec![] }))));
+            assert!(app.social.elsewhere.is_some(), "{role}: no way back to it");
             // Its answer that the jam is over already, or that this person is out of it, is as good.
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             app.client = Client::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();

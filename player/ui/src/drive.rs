@@ -580,3 +580,26 @@ fn every_page_comes_to_rest() {
         }
     }
 }
+
+/// The app was open and idle when this account began a jam on another device: that jam does not start playing here by
+/// itself. The Friends panel offers it, because the server lets this account into no other jam meanwhile.
+#[test]
+fn a_jam_begun_on_another_device_is_offered_and_not_started() {
+    use crate::social::Msg as So;
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let _ = d.app.open_right(crate::app::RightPanel::Friends);
+    let polled = |jam| so(So::Jams(Ok(tapedeck_core::Jams { jam, invites: vec![] })));
+    let _ = d.app.update(polled(None)); // the first look after a start: in no jam
+    let _ = d.app.update(polled(Some(jam_state(1, 0, false, 0.0))));
+    assert_eq!(d.calls.borrow().loads, 0, "a song was put on by itself");
+    assert!(d.app.social.jam.is_none());
+    d.settle();
+    assert!(!d.find("Sara's Jam").is_empty() && d.find("Start a Jam").is_empty());
+    let p = d.at_text("Listen here");
+    d.click(p);
+    assert!(d.app.social.busy, "asks the server where the jam is now");
+    let _ = d.app.update(so(So::Entered(false, Ok(jam_state(2, 1, false, 0.0)))));
+    assert_eq!(d.app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+    let _ = d.app.update(so(So::Leave));
+    assert!(d.find("Listen here").is_empty(), "left, so there is nothing to offer");
+}

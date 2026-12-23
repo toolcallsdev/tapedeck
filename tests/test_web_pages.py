@@ -88,24 +88,46 @@ globalThis.localStorage = { getItem: (k) => kept[k] ?? null, setItem: (k, v) => 
 const searchOut = new El("div"), LIB = { artists: [] };
 view.append(searchOut);
 let searchAbort = null;
-const api = async () => ({ songs: [{ title: "One More Time" }], tracks: [] });
-const songs = () => h("b", { class: "hit" }), allResults = () => [songs()], includeVideos = () => false, allowed = () => false, tap = () => ({});
+const location = { hash: "#/search" }, asked = [];
+const api = async (path) => { asked.push(path); return { songs: [{ title: "One More Time" }], tracks: [], title: "Harbour" }; };
+const songs = (list = []) => h("b", { class: "hit", text: list.map((t) => t.title).join() }), allResults = () => [songs()], includeVideos = () => false, allowed = () => false, tap = () => ({});
 const boneRows = el, boneShelf = el, empty = el, plural = nothing;
 const failed = (err) => { throw err; }, sectionHead = (title, sub, end) => h("div", {}, end);
 const press = (sel) => { searchOut.querySelector(sel).click(); if (searchOut.onclick) searchOut.onclick(); searchOut.fire("click"); };
 const type = async (...pieces) => { for (const q of pieces) { S.q = q; await runSearch(); } };
 """
+SEARCH_PAGE = [SEARCH, *map(const, ("SPOTIFY", "S", "saveRecent")), *map(fn, ("ytLink", "recentSearches", "rememberSearch", "runSearch", "searchStart"))]
 
 
 @pytest.mark.parametrize(("js", "kept"), [
     ('await type("da", "daft", "daft pu", "daft punk"); press(".hit");', ["daft punk", "abba", "queen"]),
     ('await type("da", "https://open.spotify.com/album/1"); press(".hit");', ["abba", "queen"]),
+    ('await type("da", "https://youtu.be/harbour0000"); press(".hit");', ["abba", "queen"]),
     ('await type("daft", ""); press(".more-link");', []),
-], ids=["a result", "a song of a pasted link", "Clear"])
+], ids=["a result", "a song of a pasted link", "a pasted song", "Clear"])
 def test_recent_searches_keeps_only_the_search_whose_result_was_pressed(js, kept):
-    parts = [const(n) for n in ("SPOTIFY", "S", "saveRecent")]
-    parts += [fn(n) for n in ("ytPlaylistId", "recentSearches", "rememberSearch", "runSearch", "searchStart")]
-    assert page([SEARCH, *parts], js + "console.log(JSON.stringify(recentSearches()));") == kept
+    assert page(SEARCH_PAGE, js + "console.log(JSON.stringify(recentSearches()));") == kept
+
+
+@pytest.mark.parametrize(("shared", "opens"), [
+    ('kind: "playlist", playlist_id: "PLabcdefghijkl"', "#/playlist/PLabcdefghijkl"), ('kind: "album", album_id: "MPREb_4GqZ7abcdef"', "#/album/MPREb_4GqZ7abcdef"),
+    ('kind: "artist", artist_id: "UCabcdefghijklmnopqrstuv"', "#/artist/UCabcdefghijklmnopqrstuv")], ids=["playlist", "album", "artist"])
+@pytest.mark.parametrize("copied", ["shareLink(t)", 'shareText(t).replace("\\n", "")'], ids=["the link", "all that Share copies"])  # a field drops line breaks
+def test_a_link_from_share_opens_in_search_what_it_points_to(shared, opens, copied):
+    got = page([*SEARCH_PAGE, *map(const, ("YTM", "SPOTIFY_URI_RE", "artistsOf")), fn("shareLink"), fn("shareText")], f"""
+    const t = {{ title: "Night Ferry", artists: ["Juno Vale"], {shared} }};
+    await type({copied});
+    console.log(JSON.stringify([location.hash, asked]));
+    """)
+    assert got == [opens, []]
+
+
+def test_a_song_link_pasted_in_search_shows_that_song():
+    got = page(SEARCH_PAGE, """
+    await type("https://music.youtube.com/watch?v=harbour0000&si=x");
+    console.log(JSON.stringify([location.hash, asked, searchOut.textContent]));
+    """)
+    assert got == ["#/search", ["/api/track/harbour0000"], "Harbour"]
 
 
 # Home, whose first answer is there at once. A refresh is answered when the test calls the next of `waiting`. No title: it failed.

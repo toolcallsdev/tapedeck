@@ -2243,15 +2243,19 @@ function downloadAll(list, label) {
 // ---------- Search ----------
 // One field: in the top bar, or at the top of the page on a phone. Results come as you type.
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
-// A YouTube Music (or YouTube) playlist link, "…?list=<id>": the playlist id, else null.
-function ytPlaylistId(q) {
+// What a YouTube Music (or YouTube) link opens: ["playlist", "album", "artist" or "song", its id], else null. The words Share
+// copies before the link may come with it.
+function ytLink(q) {
   let u;
-  try { u = new URL(String(q).trim()); } catch (e) { return null; }
-  if (!/^https?:$/.test(u.protocol) || !/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  try { u = new URL(/https?:\/\/\S+$/i.exec(q.trim())[0]); } catch (e) { return null; }
+  if (!/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  const [, at, page = ""] = u.pathname.split("/"), list = at === "browse" && page.startsWith("VL") ? page.slice(2) : u.searchParams.get("list");
   // A song link that also names a mix (watch?v=…&list=RD…) is a song, not a playlist; WL/LL need a signed-in account.
-  if (u.searchParams.get("v")) return null;
-  const id = u.searchParams.get("list");
-  return id && /^[A-Za-z0-9_-]{12,64}$/.test(id) ? id : null;
+  const song = u.searchParams.get("v") || (u.hostname === "youtu.be" && at !== "playlist" ? at : "");
+  if (song) return /^[\w-]{11}$/.test(song) ? ["song", song] : null;
+  if (at === "browse" && /^MPRE[\w-]+$/.test(page)) return ["album", page];
+  if (at === "channel" && /^UC[\w-]{22}$/.test(page)) return ["artist", page];
+  return /^[\w-]{12,64}$/.test(list || "") ? ["playlist", list] : null;
 }
 const S = { q: "", kind: "all", source: "youtube" }, RECENT_KEY = "tapedeck.recent";
 const SEARCH_KINDS = [["all", "All"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"], ["playlists", "Playlists"]];
@@ -2265,7 +2269,7 @@ function recentSearches() {
 }
 const saveRecent = (list) => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8))); } catch { /* private mode */ } };
 function rememberSearch(q) {
-  if (!q || SPOTIFY.test(q) || ytPlaylistId(q)) return;  // a pasted link is an import, not a search to repeat
+  if (!q || SPOTIFY.test(q) || ytLink(q)) return;  // a pasted link is an import, not a search to repeat
   saveRecent([q, ...recentSearches().filter((x) => x.toLowerCase() !== q.toLowerCase())]);
 }
 function showField() {  // what was typed belongs to the Search page; elsewhere the field is empty and ready
@@ -2321,11 +2325,16 @@ async function runSearch() {
   const out = searchOut, q = S.q, live = () => !signal.aborted && out.isConnected;
   view.classList.toggle("searching", !!q);
   if (!q) return searchStart(out);
-  const list = ytPlaylistId(q);
-  if (list) { S.q = ""; location.hash = `#/playlist/${list}`; return; }  // cleared: Back returns to Search, not here again
+  const [kind, id] = ytLink(q) || [];
+  if (kind && kind !== "song") { S.q = ""; location.hash = `#/${kind}/${id}`; return; }  // cleared: Back returns to Search, not here again
   if (!out.childElementCount || out.querySelector(".search-start, .err")) out.replaceChildren(boneRows(4), boneShelf());
   out.classList.add("stale");
   try {
+    if (kind) {
+      const t = await api(`/api/track/${id}`, { signal });
+      if (live()) out.replaceChildren(songs([t]));
+      return;
+    }
     if (SPOTIFY.test(q)) {
       const sp = await api(`/api/spotify?link=${encodeURIComponent(q)}`, { signal });
       if (!live()) return;

@@ -27,31 +27,35 @@ def run(js: str):
     return json.loads(out.stdout)
 
 
-def test_youtube_music_playlist_links_are_recognised():
-    got = run(fn("ytPlaylistId") + """
+def test_youtube_music_links_are_recognised():
+    got = run(fn("ytLink") + """
     console.log(JSON.stringify([
       "https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG",
       "  https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs  ",
       "https://www.youtube.com/playlist?list=OLAK5uy_abc-DEF_123",
       "https://youtu.be/playlist?list=PLabcdefghijkl",
+      "https://music.youtube.com/browse/VLPLabcdefghijkl",
+      "https://music.youtube.com/browse/MPREb_4GqZ7abcdef?si=x",
+      "https://music.youtube.com/channel/UCabcdefghijklmnopqrstuv",
       "https://music.youtube.com/watch?v=abcdefghijk&list=RDAMVMabcdefghijk",
+      "Https://youtu.be/abcdefghijk?si=x",
+      "https://music.youtube.com/",
+      "https://music.youtube.com/watch?v=abc",
+      "https://music.youtube.com/browse/FEmusic_home",
       "https://www.youtube.com/playlist?list=WL",
       "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
-      "https://evil.example/playlist?list=PLabc",
-      "https://music.youtube.com.evil.example/playlist?list=PLabc",
+      "https://evil.example/playlist?list=PLabcdefghijkl",
+      "https://evil.example/?https://music.youtube.com/playlist?list=PLabcdefghijkl",
+      "https://music.youtube.com.evil.example/playlist?list=PLabcdefghijkl",
       "https://music.youtube.com/playlist?list=bad%20id",
-      "javascript:alert(1)//youtube.com?list=PLabc",
+      "javascript:alert(1)//youtube.com?list=PLabcdefghijkl",
       "daft punk",
-    ].map(ytPlaylistId)));
+    ].map(ytLink)));
     """)
-    assert got == ["PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG", "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs",
-                   "OLAK5uy_abc-DEF_123", "PLabcdefghijkl", None, None, None, None, None, None, None, None]
-
-
-def test_search_opens_a_pasted_youtube_music_playlist():
-    src = APP.read_text()
-    body = src[src.index("async function runSearch()"):src.index("function topResult(")]
-    assert "ytPlaylistId(q)" in body and "#/playlist/${list}" in body
+    assert got[:9] == [["playlist", "PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"], ["playlist", "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"],
+                       ["playlist", "OLAK5uy_abc-DEF_123"], ["playlist", "PLabcdefghijkl"], ["playlist", "PLabcdefghijkl"],
+                       ["album", "MPREb_4GqZ7abcdef"], ["artist", "UCabcdefghijklmnopqrstuv"], ["song", "abcdefghijk"], ["song", "abcdefghijk"]]
+    assert got[9:] == [None] * 11
 
 
 def test_a_pause_after_a_space_keeps_the_space_in_the_search_field():

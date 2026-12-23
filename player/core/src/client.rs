@@ -887,6 +887,30 @@ mod tests {
         hold.join().unwrap();
     }
 
+    /// The password was right, but an admin turned the account off: the person reads the server's sentence.
+    #[test]
+    fn a_refused_sign_in_says_why() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !got.ends_with(b"}") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                got.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"error":"This account is turned off. Ask the person who runs this server."}"#;
+            write!(socket, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), None).unwrap();
+        let said = rt.block_on(c.login("sara", "right")).unwrap_err().to_string();
+        assert_eq!(said, "This account is turned off. Ask the person who runs this server.");
+        server.join().unwrap();
+    }
+
     /// Typed without `http://`, an address used to parse as a scheme-only URL and the first API call panicked.
     #[test]
     fn addresses_without_a_scheme_get_http() {

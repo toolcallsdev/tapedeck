@@ -53,6 +53,20 @@ final class ClientTests: XCTestCase {
         catch { XCTAssertEqual(error, .unauthorized) }
     }
 
+    /// The password was right, but an admin turned the account off, or it no longer opens the encrypted history.
+    func testARefusedSignInShowsTheServersWords() async {
+        for (status, words) in [(403, "This account is turned off. Ask the person who runs this server."),
+                                (409, "Your listening history is encrypted with your earlier password")] {
+            StubProtocol.answer = (status, #"{"error":"\#(words)"}"#)
+            do { _ = try await client.login(username: "sara", password: "right"); XCTFail("signed in") }
+            catch { XCTAssertEqual(error, .rejected(words)) }
+        }
+        // The sign-in page has its own line for this one.
+        StubProtocol.answer = (429, #"{"error":"too many wrong passwords; try again in a few minutes"}"#)
+        do { _ = try await client.login(username: "sara", password: "no"); XCTFail("signed in") }
+        catch { XCTAssertEqual(error, .status(429)) }
+    }
+
     func testFeedSendsBearerToken() async throws {
         StubProtocol.answer = (200, #"{"generated":1.0,"shelves":[]}"#)
         let f = try await client.with(token: "tok").feed()
@@ -71,6 +85,25 @@ final class ClientTests: XCTestCase {
         StubProtocol.answer = (400, #"{"error":"Paste a playlist link"}"#)
         do { _ = try await client.with(token: "t").feed(); XCTFail() }
         catch { XCTAssertEqual(error, .rejected("Paste a playlist link")) }
+    }
+
+    /// The pages print these after their own first words ("Download failed: ...").
+    func testARefusedImportDownloadOrSettingShowsTheServersWords() async {
+        let me = client.with(token: "t"), link = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        let importing = "A playlist is still importing. Wait for it to finish, then paste the next link."
+        StubProtocol.answer = (409, #"{"error":"\#(importing)"}"#)
+        do { _ = try await me.importPlaylist(link: link); XCTFail("imported") }
+        catch { XCTAssertEqual(error, .rejected(importing)) }
+        StubProtocol.answer = (403, #"{"error":"Ask the owner of this server to let you download music"}"#)
+        do { try await me.download([.videoId("aaaaaaaaaaa")]); XCTFail("downloaded") }
+        catch { XCTAssertEqual(error, .rejected("Ask the owner of this server to let you download music")) }
+        StubProtocol.answer = (409, #"{"error":"Your listening history is encrypted, so YouTube is not told what you play"}"#)
+        do { _ = try await me.setVisitorReporting(true); XCTFail("turned on") }
+        catch { XCTAssertEqual(error, .rejected("Your listening history is encrypted, so YouTube is not told what you play")) }
+        // A proxy in front of the server has no words for a person.
+        StubProtocol.answer = (502, "<html>Bad Gateway</html>")
+        do { _ = try await me.importPlaylist(link: link); XCTFail("imported") }
+        catch { XCTAssertEqual(error, .status(502)) }
     }
 
     func testNonTapedeckAnswerIsADecodeError() async {

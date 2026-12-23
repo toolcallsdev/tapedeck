@@ -84,6 +84,7 @@ const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 // 2026-12-08 on a fresh server: 2.7-4.1 s to first sound, 0.87 s with covers blocked). Three are left for the song.
 const COVER_SLOTS = 3;
 const coverQueue = [];
+const coverLoaded = new Set();  // what came through the line: this browser has it now
 let coverBusy = 0;
 function pumpCovers() {
   while (coverBusy < COVER_SLOTS && coverQueue.length) {
@@ -95,7 +96,7 @@ function pumpCovers() {
     coverBusy += 1;
     let freed = false;
     const free = () => { if (freed) return; freed = true; coverBusy -= 1; pumpCovers(); };
-    img.addEventListener("load", free, { once: true });
+    img.addEventListener("load", () => { coverLoaded.add(img.dataset.src); free(); }, { once: true });
     img.addEventListener("error", free, { once: true });
     setTimeout(free, 8000);  // a cover that never answers must not hold its slot
     img.src = img.dataset.src;
@@ -171,7 +172,7 @@ function signOut() {
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
-    reportNow.said = false;  // the next person who signs in here has put nothing up yet
+    reportNow.said = reportNow.again = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
@@ -259,18 +260,23 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, heard: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+const PAGE_ID = Math.random();  // two tabs of one browser are two players, and a paused song ends the one its own page had told before
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
+// One report at a time: the server takes them one by one, half a minute each while YouTube Music gives no answer, and six that
+// wait would leave the browser no connection for the music. What changed meanwhile is told after it, as it is by then.
 function reportNow() {
   if (!TOKEN) return;
+  if (reportNow.busy) { reportNow.again = true; return; }
+  reportNow.again = false;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {
@@ -280,7 +286,11 @@ function reportNow() {
   } : null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
-  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+  reportNow.busy = true;
+  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID } }).catch(() => {}).finally(() => {
+    reportNow.busy = false;
+    if (reportNow.again) reportNow();
+  });
 }
 
 const handoff = createHandoff({
@@ -306,8 +316,8 @@ $("#follow-leave").addEventListener("click", handoff.detach);
 window.addEventListener("pagehide", handoff.detach);
 // A page closed while a song plays takes the song down at once: otherwise the server would keep it "playing" in
 // Backrooms until it ends. A paused song is left alone: the server stops renewing it, so Backrooms lets it go 1 to 3
-// minutes after the pause (its activity lasts 3 minutes from the last report). `keepalive` lets the request finish
-// while the page is closing.
+// minutes after the pause (its activity lasts 3 minutes from the last report). Not one whose pause the server has yet to
+// hear of. `keepalive` lets the request finish while the page is closing.
 function clearNow() {
   if (!TOKEN) return;
   fetch("/api/backrooms/now", {
@@ -316,7 +326,7 @@ function clearNow() {
     body: JSON.stringify({ now: null }),
   }).catch(() => {});
 }
-window.addEventListener("pagehide", () => { if (!audio.paused) clearNow(); });
+window.addEventListener("pagehide", () => { if (!audio.paused || reportNow.again) clearNow(); });
 window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reportNow(); });
 
@@ -353,7 +363,7 @@ function recordSkip() {
   const t = current();
   if (!t || !P.sentPlay || P.sentFinish || P.sentSkip) return;  // after Next this song can play on, until Autoplay answers
   const pos = audio.currentTime || 0;
-  if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
+  if (pos < 30 && !P.heard) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
 // Someone chose what plays. The function it returns says whether that is still the last choice, by the same person: a list the
@@ -414,6 +424,7 @@ function topUp(thenPlay = false) {
       if (play && P.i + 1 >= P.queue.length) load(0);
       return;
     }
+    if (P.stopAtEnd) { P.playWhenFetched = P.fetching = false; return; }  // Autoplay was switched off meanwhile: the same, and a song that plays goes on
     const have = new Set(P.queue.map((x) => x.video_id));
     const fresh = (more || []).filter((t) => t.video_id && !have.has(t.video_id));
     fresh.forEach((t) => P.auto.add(t.video_id));
@@ -427,7 +438,7 @@ function topUp(thenPlay = false) {
     else if (play && !fresh.length) audio.pause();
   }).catch(() => {
     if (seq !== P.fetchSeq) return;
-    if (P.playWhenFetched) audio.pause();
+    if (P.playWhenFetched && !P.stopAtEnd) audio.pause();
     P.playWhenFetched = false;
     P.fetching = false;
   });
@@ -549,7 +560,7 @@ slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
 const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
 // video id -> liked or not, as changed on this page. It wins over every answer of the server, for one may be from before the
-// press; so a change made on another device after it shows here only after a reload.
+// press; a change made on another device after it shows here once the likes are read again (askLikes).
 const PRESSED = new Map();
 const isLiked = (t) => !!(t && (PRESSED.get(t.video_id) ?? (t.liked || LIKED.has(t.video_id))));
 // A name that leads somewhere: the artist's page, the album's.
@@ -734,7 +745,7 @@ audio.addEventListener("playing", () => {
   P.endedAt = 0;
   setPlayIcon(true, false);
   syncPosition();
-  if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
+  if (!P.sentPlay) { P.sentPlay = true; P.heard = false; event(current(), "play"); }
   reportNow();
 });
 audio.addEventListener("pause", () => { if (!audio.error) jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
@@ -761,6 +772,7 @@ audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
+  if (c >= 30) P.heard = true;  // still so after it is started over
   if (d && c / d >= 0.9 && P.sentPlay && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
 });
@@ -798,7 +810,7 @@ async function streamTrouble(isError) {
   setOffline(true);
 }
 audio.addEventListener("error", () => streamTrouble(true));
-audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
+audio.addEventListener("stalled", () => streamTrouble(false));  // also while paused: Safari says it once, and then waits for that connection for ever
 // It played on until the server was back, and only now has nothing left. (While the server is away, the health check looks after it.)
 audio.addEventListener("waiting", () => { if (P.resumeAt && !healthTimer) streamTrouble(false); });
 let seeking = false;
@@ -1011,7 +1023,7 @@ function queueRow(t, k, list, base) {
     });
   }
   return h("li", { class: "q-row", "data-k": k, oncontextmenu: onRight((a) => openMenu(a, t)) },
-    art(t, 96, "", true),
+    art(t, 96, "", coverLoaded.has(cover(t, 96))),  // the list is drawn anew at every change: a cover it had doesn't blink
     h("button", { type: "button", class: "two", title: "Play this song", "aria-label": `Play ${t.title}`, onclick: () => playAt(k) }, h("b", { class: "ttl", text: t.title }), h("span", { class: "sub", text: artistsOf(t) })),
     addedBy(k),
     !jam.on && pickedForYou(t) ? noButton(t) : null,
@@ -1284,6 +1296,7 @@ function toggleLike(t, b = null) {
 // the heart goes back to what the server has.
 // video id -> { has: liked on the server, known: a press saved it so, not just what the heart showed, last: the newest press }, while a press is on its way
 const SAVING = new Map();
+const DISLIKING = new Set();  // video ids whose "Don't recommend this" is on its way: it takes the like off too
 function saveLike(t, on, known) {
   const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, known, last: Promise.resolve() };
   SAVING.set(id, s);
@@ -1311,6 +1324,18 @@ function showLiked(t, on, b = null) {
   document.querySelectorAll(`[data-like="${CSS.escape(t.video_id)}"]`).forEach((x) => setHeart(x, on, x === b));
   LIB.likes = LIKED.size;
   renderLibrary();
+}
+// The likes as the server has them. They overrule a press that was saved before they were asked for: the song was liked or
+// unliked on another device since.
+async function askLikes() {
+  const asked = TOKEN, onItsWay = (id) => SAVING.has(id) || DISLIKING.has(id), saved = [...PRESSED].filter(([id]) => !onItsWay(id));
+  const likes = await api("/api/likes");
+  if (TOKEN !== asked) return likes;
+  for (const [id, on] of saved) {
+    const has = likes.some((t) => t.video_id === id);
+    if (has !== on && !onItsWay(id)) showLiked({ video_id: id }, has);
+  }
+  return likes;
 }
 // Fades a row or a card out; the ones after it slide into its place.
 function fold(el, done = null) {
@@ -1346,7 +1371,8 @@ async function dontRecommend(t) {
   if (!jam.on) for (let k = queue.length - 1; k > P.i; k--) if (unwanted(queue[k]) && pickedForYou(queue[k])) out.unshift([k, ...queue.splice(k, 1)]);
   if (out.length) renderQueue();
   takeOffPage();
-  const sent = api("/api/events", { method: "POST", body: { track: t, event: "dislike" } });
+  DISLIKING.add(t.video_id);
+  const sent = api("/api/events", { method: "POST", body: { track: t, event: "dislike" } }).finally(() => DISLIKING.delete(t.video_id));
   const back = () => {
     NO.delete(t.video_id); NO.delete(songKey(t));
     if (before) swrWrite("feed", before, true);
@@ -1488,7 +1514,7 @@ function openMenu(anchor, t, extra = [], tracks = null) {
     line();
     items.push(["radio", "Start radio", () => startRadio(t)], ["minus-circle", "Don't recommend this", () => dontRecommend(t)]);
     line();
-  } else if (t.kind !== "artist" || t.artist_id) {
+  } else if (list || tracks || t.kind === "artist" && t.artist_id) {  // not a song without an id: nothing to play
     items.push(["play", "Play", tracks ? () => playAll(tracks, t.title) : () => playThing(t)]);
     if (list) items.push(["queue", "Add all to the queue", all(enqueueAll)]);
   }
@@ -1510,7 +1536,7 @@ function openMenu(anchor, t, extra = [], tracks = null) {
   if (t.album_id && !song) hides.push(["eye-slash", "Hide album from agents", () => hide({ kind: "album", key: t.album_id, ref: t.title, label: t.title })]);
   if (artist && !song) hides.push(["eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })]);
   if (hides.length && !(ME && ME.role && ME.role !== "owner")) { line(); items.push(...hides); }
-  showMenu(anchor, items, { t });
+  if (items.length) showMenu(anchor, items, { t });
 }
 // The songs of an album or a playlist: the page's own, else asked for.
 async function withSongs(t, tracks, fn) {
@@ -1584,7 +1610,7 @@ async function share(t) {
 // ---------- sleep timer ----------
 // Stops playback after a while, or when the playing song ends. The last 10 s fade out where the browser allows it
 // (iPhone ignores audio.volume, so there it just pauses on time).
-const SLEEP = { at: 0, endOfSong: false, from: null };
+const SLEEP = { at: 0, endOfSong: false, from: null, timer: null };
 const SLEEP_FADE_MS = 10000;
 function sleepLabel() {
   if (SLEEP.endOfSong) return "Sleep timer: end of song";
@@ -1593,14 +1619,17 @@ function sleepLabel() {
 }
 // The timer is over: volume back to what it was before the fade, nothing running, buttons plain.
 function endSleep() {
+  clearTimeout(SLEEP.timer);
   if (SLEEP.from != null) audio.volume = SLEEP.from;
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
+function sleepNow() { handoff.detach(); jam.hold(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
+  // sleepTick runs only while a song plays: a jam or a friend that is silent just then must not start the music here when they go on.
+  if (SLEEP.at) SLEEP.timer = setTimeout(sleepNow, min * 60000);
   SLEEP.endOfSong = min === "end";
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
   toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);
@@ -1656,7 +1685,7 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
 }
 // look: only to see how far an import is; the lists friends shared are not asked for again.
 async function loadPlaylists(look = false) {
-  const asked = TOKEN;
+  const asked = TOKEN, coming = (l) => l.some((p) => p.state === "importing");
   if (!look) loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
   try {
     const list = await api("/api/my/playlists");
@@ -1665,6 +1694,7 @@ async function loadPlaylists(look = false) {
     // Drawn again only when a row changes: it blinks every cover and drops a press. While songs come in, a row doesn't say how many.
     const inRows = (l) => JSON.stringify(l.map((p) => [p.id, p.name, p.state, p.covers, p.state === "importing" || p.count]));
     if (look && inRows(list) === inRows(MINE.list)) return;
+    if (coming(MINE.list) && !coming(list)) loadLibrary();  // an import is over: it may have brought likes too
     MINE.list = list;
     MINE.off = false;
   } catch (err) {
@@ -1673,7 +1703,7 @@ async function loadPlaylists(look = false) {
   } finally {
     if (TOKEN === asked) {
       clearTimeout(MINE.timer);  // while songs still come in, its row follows on every page
-      if (MINE.list.some((p) => p.state === "importing")) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
+      if (coming(MINE.list)) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
     }
   }
   document.body.classList.toggle("no-playlists", MINE.off);
@@ -1687,7 +1717,7 @@ async function loadPlaylists(look = false) {
 const LIB = { likes: null, owned: null, albums: [], artists: [], filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
-  const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=5000", "/api/profile"].map((u) => api(u).catch(() => null)));
+  const [likes, owned, me] = await Promise.all([askLikes(), api("/api/library?limit=5000"), api("/api/profile")].map((p) => p.catch(() => null)));
   if (TOKEN !== asked) return;
   if (Array.isArray(likes)) {
     LIKED.clear();
@@ -1707,6 +1737,7 @@ async function loadLibrary() {
   if (me && Array.isArray(me.top_artists)) {
     LIB.artists = me.top_artists.filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
+  if (LIB.filter && LIB.filter !== "playlists" && !LIB[LIB.filter].length) LIB.filter = null;  // its chip is gone as well, and nothing else would bring the rest back
   swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists }, true);
   renderLibrary();
   drawTiles();
@@ -1818,12 +1849,12 @@ async function newPlaylist(t = null) {
     if (t) toast(`Added to ${p.name}`);
   } catch (err) { toast(err.message, true); }
 }
-// The second menu, in the same place as the first (like the sleep timer's): New playlist, then up to 8, never the open one.
-// Yours come first, but always leave room for some that others share with you to edit.
+// The second menu, in the same place as the first (like the sleep timer's): New playlist, then every other one, never the open
+// one. Yours come first, then those that others share with you to edit.
 function openAddMenu(anchor, t) {
   const here = openPlaylistId();
   const own = shownPlaylists().filter((p) => p.id !== here), shared = SOCIAL.withMe.filter((p) => p.id && p.role === "editor" && p.id !== here);
-  const lists = [...own.slice(0, Math.max(8 - shared.length, 4)), ...shared].slice(0, 8);
+  const lists = [...own, ...shared];
   const m = $("#menu");
   showMenu(anchor, [["plus", "New playlist", () => newPlaylist(t)], ...(lists.length ? ["hr"] : []), ...lists.map((p) => ["playlist", p.name, () => addToPlaylist(p, t), { pid: p.id }])], { title: "Add to playlist" });
   m.dataset.addFor = t.video_id || "";
@@ -1985,7 +2016,8 @@ function songs(tracks, { from = "", covers = true, album = true, artists = true,
     h("div", { class: "acts" }, who ? face(who, "small", `Added by ${who.name}`) : null,
       playable && !t.owned && allowed("download") ? h("button", { type: "button", class: "ico small dl", title: "Download", "aria-label": `Download ${t.title}`, onclick: () => download([songItem(t)]) }, icon("download-simple")) : null,
       playable ? addButton(t) : null, playable ? heart(t) : null, playable && picks ? noButton(t) : null,
-      h("button", { type: "button", class: "ico small", title: "More", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, more); } }, icon("dots-three"))),
+      !playable && !more.length && !t.artist_id && !isOwner() ? null  // its menu would be empty
+        : h("button", { type: "button", class: "ico small", title: "More", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t, more); } }, icon("dots-three"))),
     end ? end(t, i) : time ? h("span", { class: "time", text: fmt(t.duration) }) : null);
     el.track = t;
     return el;
@@ -2080,16 +2112,17 @@ function unreachableText(host, online) {
   if (host === "mac" && online !== false) return "Your Mac is asleep or off. Music will come back when it wakes.";
   return "Can't reach your tapedeck server";
 }
-// Shows what is remembered of `key` at once, then what the server says if that is different.
-async function showing(key, url, draw, wait, retry) {
-  const live = fresh(), asked = TOKEN, old = swrRead(key);
+// Shows what is remembered of `key` at once, then what the server says if that is different. url: or a function that asks.
+// part: what of an answer the page shows.
+async function showing(key, url, draw, wait, retry, part = (d) => d) {
+  const live = fresh(), asked = TOKEN, kept = swrRead(key), old = kept && part(kept);
   if (old) draw(old); else view.replaceChildren(...wait);
   try {
-    const d = await api(url);
+    const d = await (typeof url === "string" ? api(url) : url());
     if (TOKEN !== asked) return;
-    const same = old && JSON.stringify(old) === JSON.stringify(d);
+    const now = part(d), same = old && JSON.stringify(old) === JSON.stringify(now);
     swrWrite(key, d);
-    if (live() && !same) draw(d);
+    if (live() && !same) draw(now);
   } catch (err) { if (live() && (!old || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, retry)); }
 }
 
@@ -2225,15 +2258,19 @@ function downloadAll(list, label) {
 // ---------- Search ----------
 // One field: in the top bar, or at the top of the page on a phone. Results come as you type.
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
-// A YouTube Music (or YouTube) playlist link, "…?list=<id>": the playlist id, else null.
-function ytPlaylistId(q) {
+// What a YouTube Music (or YouTube) link opens: ["playlist", "album", "artist" or "song", its id], else null. The words Share
+// copies before the link may come with it.
+function ytLink(q) {
   let u;
-  try { u = new URL(String(q).trim()); } catch (e) { return null; }
-  if (!/^https?:$/.test(u.protocol) || !/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  try { u = new URL(/https?:\/\/\S+$/i.exec(q.trim())[0]); } catch (e) { return null; }
+  if (!/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
+  const [, at, page = ""] = u.pathname.split("/"), list = at === "browse" && page.startsWith("VL") ? page.slice(2) : u.searchParams.get("list");
   // A song link that also names a mix (watch?v=…&list=RD…) is a song, not a playlist; WL/LL need a signed-in account.
-  if (u.searchParams.get("v")) return null;
-  const id = u.searchParams.get("list");
-  return id && /^[A-Za-z0-9_-]{12,64}$/.test(id) ? id : null;
+  const song = u.searchParams.get("v") || (u.hostname === "youtu.be" && at !== "playlist" ? at : "");
+  if (song) return /^[\w-]{11}$/.test(song) ? ["song", song] : null;
+  if (at === "browse" && /^MPRE[\w-]+$/.test(page)) return ["album", page];
+  if (at === "channel" && /^UC[\w-]{22}$/.test(page)) return ["artist", page];
+  return /^[\w-]{12,64}$/.test(list || "") ? ["playlist", list] : null;
 }
 const S = { q: "", kind: "all", source: "youtube" }, RECENT_KEY = "tapedeck.recent";
 const SEARCH_KINDS = [["all", "All"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"], ["playlists", "Playlists"]];
@@ -2247,7 +2284,7 @@ function recentSearches() {
 }
 const saveRecent = (list) => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8))); } catch { /* private mode */ } };
 function rememberSearch(q) {
-  if (!q || SPOTIFY.test(q) || ytPlaylistId(q)) return;  // a pasted link is an import, not a search to repeat
+  if (!q || SPOTIFY.test(q) || ytLink(q)) return;  // a pasted link is an import, not a search to repeat
   saveRecent([q, ...recentSearches().filter((x) => x.toLowerCase() !== q.toLowerCase())]);
 }
 function showField() {  // what was typed belongs to the Search page; elsewhere the field is empty and ready
@@ -2303,11 +2340,16 @@ async function runSearch() {
   const out = searchOut, q = S.q, live = () => !signal.aborted && out.isConnected;
   view.classList.toggle("searching", !!q);
   if (!q) return searchStart(out);
-  const list = ytPlaylistId(q);
-  if (list) { S.q = ""; location.hash = `#/playlist/${list}`; return; }  // cleared: Back returns to Search, not here again
+  const [kind, id] = ytLink(q) || [];
+  if (kind && kind !== "song") { S.q = ""; location.hash = `#/${kind}/${id}`; return; }  // cleared: Back returns to Search, not here again
   if (!out.childElementCount || out.querySelector(".search-start, .err")) out.replaceChildren(boneRows(4), boneShelf());
   out.classList.add("stale");
   try {
+    if (kind) {
+      const t = await api(`/api/track/${id}`, { signal });
+      if (live()) out.replaceChildren(songs([t]));
+      return;
+    }
     if (SPOTIFY.test(q)) {
       const sp = await api(`/api/spotify?link=${encodeURIComponent(q)}`, { signal });
       if (!live()) return;
@@ -2365,7 +2407,8 @@ function drawDetail(kind, d, id) {
   const meta = album ? [linked(by && `#/artist/${by}`, names, "strong"), [names ? "" : null, d.year, songsAndTime(tracks)].filter((x) => x != null && x !== undefined).join(" · ")] : [names ? h("span", { class: "strong", text: names }) : null, `${names ? " · " : ""}${songsAndTime(tracks)}`];
   const what = { kind, title, artists: d.artists || [], artist_id: by, album_id: album ? id : null, playlist_id: album ? null : id };
   view.replaceChildren(...band({ kind: album ? "Album" : "Playlist", title, picture: art(d, 600, "", true), tracks, meta,
-    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))] }),
+    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))],
+    notes: d.truncated ? [h("p", { class: "note muted", text: "Spotify shows only the first 100 songs to apps without an account." })] : [] }),
   tracks.length ? songs(tracks, { from: title, covers: !album, album: !album }) : empty("music-notes", "No songs here"));
 }
 function drawArtist(d, id) {
@@ -2377,7 +2420,8 @@ function drawArtist(d, id) {
     controls: [shuffleButton(), list.length ? roundButton("radio", "Start radio", () => startRadio(list[0])) : null,
       moreButton(title, (a) => openMenu(a, { kind: "artist", title, artist_id: id, artists: [] }, [], list))] }),
   ...(list.length ? [h("section", { class: "popular" }, sectionHead("Popular"), popular)] : []),
-  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })));
+  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })),
+  ...([list, d.albums, d.singles, d.related].some((l) => l && l.length) ? [] : [empty("music-notes", "No songs here")]));
 }
 
 // The menu of one of your playlists, or one shared with you. b: the page's three dots, when that page is open.
@@ -2406,10 +2450,19 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
       try { await api(`/api/playlists/${encodeURIComponent(id)}/items/${item.id}`, { method: "DELETE" }); toast(`Removed from ${d.name}`); again(); } catch (err) { toast(err.message, true); }
     };
     const covers = [...new Set(tracks.map((t) => t.cover).filter(Boolean))];
+    const notes = [], missed = d.missed || [];
+    if (d.state === "importing") notes.push(h("p", { class: "note muted", text: "Still bringing in songs…" }));
+    else {
+      // Retry fills up this same playlist. One that came out of an export has no link to read again.
+      const canRetry = d.source_url && !d.source_url.startsWith("export:") && allowed("import");
+      const retry = async () => { await api("/api/my/playlists/import", { method: "POST", body: { link: d.source_url, into: id } }); again(); };
+      if (d.state === "failed") notes.push(h("p", { class: "note muted", text: "Import stopped." }, ...(canRetry ? [" ", act("", "Retry", retry)] : [])));
+      if (missed.length) notes.push(h("details", { class: "note muted" }, h("summary", { text: `${plural(missed.length, "song")} ${missed.length === 1 ? "wasn't" : "weren't"} found on YouTube Music` }), h("ul", { class: "imp-miss" }, missed.map((m) => h("li", { text: m })))));
+    }
     view.replaceChildren(...band({ kind: mine ? (d.shared ? "Shared playlist" : "Playlist") : d.role === "editor" ? "Playlist you can edit" : "Shared playlist", title: d.name, picture: covers.length >= 4 ? mosaic(covers, 600) : art({ cover: covers[0] }, 600), tracks,
       meta: [mine ? null : byLine(d.by), `${mine ? "" : " · "}${songsAndTime(tracks)}`],
       controls: [tracks.length > 1 ? shuffleButton() : null, mine ? (allowed("social") ? roundButton("export", d.shared ? "Shared" : "Share", () => openShare(id, d.name)) : null) : roundButton("copy", "Save a copy", () => copyJoined(d)), moreButton(d.name, (a, b = a) => showMenu(a, listItems(d, id, b)))],
-      notes: ["importing", "failed"].includes(d.state) ? [h("p", { class: "note muted", text: d.state === "failed" ? "Import stopped." : "Still bringing in songs…" })] : [] }),
+      notes }),
     tracks.length ? songs(tracks, { from: d.name, extra: (t, i) => (canEdit ? [["trash", "Remove from this playlist", dropItem(d.items[i])]] : []), by: d.shared ? (i) => d.items[i].added_by || d.by : null })
       : empty("music-notes", "No songs yet", canEdit ? "Press + on any song, or right-click it, to add it here." : "", canEdit ? fillButton("search") : null));
     if (d.state === "importing") lookAgain();
@@ -2424,7 +2477,11 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
     if (!live() || same) return;
     if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
     else draw(d);
-  } catch (err) { if (live() && (!old || quiet || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id))); }
+  } catch (err) {
+    if (!live()) return;
+    if (!old || !look || err.status === 404) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id)));
+    else if (quiet) lookAgain();  // one look at a running import failed: the page stays, and the next one may get through
+  }
 }
 // The name turns into a field in its own place: Enter saves, Escape leaves it as it was.
 function renameHere(id, name, done) {
@@ -2450,12 +2507,11 @@ function editTitle(title, now, label, save) {
 const songsHere = () => [...view.querySelectorAll(".song")].map((el) => el.track);  // without the ones that left since the page was drawn
 const noLikes = () => view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
 function vLikes() {
-  return showing("likes", "/api/likes", (all) => {
-    const rows = all.filter(isLiked);  // the answer may be from before an unlike
+  return showing("likes", askLikes, (rows) => {
     if (!rows.length) return noLikes();
     view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, left: songsHere, meta: songsAndTime(rows),
       controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(songsHere(), "Liked Songs")))] }), songs(rows, { from: "Liked Songs", left: songsHere, time: rows.some((t) => t.duration) }));
-  }, loadingBand(), vLikes);
+  }, loadingBand(), vLikes, (all) => all.filter(isLiked));  // the answer may be from before an unlike
 }
 function vLibrary() {
   return showing("owned", "/api/library?limit=5000", (rows) => {
@@ -2546,7 +2602,7 @@ function jobRow(j) {
 const meter = (share, full = false) => h("span", { class: `meter${full ? " full" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}%` }, h("i", { style: `width:${clamp(share) * 100}%` }));
 async function undo(j) {
   if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.added, "file")} it added to your library.`, "Delete files")) return;
-  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); if (routeName() === "activity") vActivity(); }
+  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); loadLibrary(); if (routeName() === "activity") vActivity(); }
   catch (err) { toast(err.message, true); }
 }
 let busyTimer = null, lastBusyAt = 0;
@@ -2559,6 +2615,7 @@ async function pollBusy(force = false) {
   try {
     const n = running(await api("/api/jobs?limit=20")).length;
     if (TOKEN !== asked) return;
+    if (!n && !$("#busy").hidden) loadLibrary();  // the last download is over
     $("#busy").hidden = $("#tab-badge").hidden = !n;  // downloads running: one quiet icon, and nothing when there are none
     $("#tab-badge").textContent = n || "";
     if (n) busyTimer = setTimeout(() => pollBusy(true), 4000);
@@ -2629,26 +2686,32 @@ function qrSvg(qrcode, text) {
   return svg;
 }
 // ---------- Listen anywhere (help) ----------
-// The Mac app does the setup (Tapedeck menu › Listen Anywhere…); this page explains it to the phone in hand.
-// A *.ts.net address means the page came through Tailscale Serve, which works away from home.
+// The Mac app does the setup (Tapedeck menu › Listen Anywhere…); this page explains it to the phone in hand. For any other
+// server it says how to set up Tailscale by hand.
+// A *.ts.net address (Tailscale Serve) and one in 100.64.0.0/10 (Tailscale's own) work away from home. A name can lead anywhere.
 function anywhereParts() {
-  const viaTs = location.hostname.endsWith(".ts.net");
+  const at = location.hostname, mac = HOST === "mac", computer = mac ? "Mac" : "computer";
+  const port = location.protocol === "http:" ? location.port : 4540;  // of an https address it is a proxy's, not Tapedeck's
+  const viaTs = /\.ts\.net$|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d+){2}$/.test(at);
+  const home = /\.local$|^(10|172\.(1[6-9]|2\d|3[01])|192\.168)(\.\d+)+$/.test(at);
   const status = viaTs
     ? h("p", { class: "aw-ok" }, icon("check-circle"), " You're connected through Tailscale. This address works anywhere your phone has internet.")
-    : h("p", { class: "aw-home" }, icon("wifi-high"), " You're on your home network. This address only works at home.");
+    : home ? h("p", { class: "aw-home" }, icon("wifi-high"), " You're on your home network. This address only works at home.") : null;
   const steps = (items) => h("ol", { class: "aw-steps" }, items.map((t) => h("li", { text: t })));
   return [
     status,
-    h("p", { text: "Tapedeck runs on your own Mac, not on our servers. That's why there are no ads and no Tapedeck account. To play it away from home (at work, in the car, on cellular), your phone needs a private line to that Mac. An app called Tailscale makes that line. You sign in to Tailscale, not to us." }),
-    h("h3", { text: "On your Mac" }),
-    steps(["Open Tapedeck.", "In the menu bar, choose Tapedeck › Listen Anywhere…", "Follow the steps. It shows a code for your phone at the end."]),
+    h("p", { text: `Tapedeck runs on your own ${computer}, not on our servers. That's why there are no ads and no Tapedeck account. To play it away from home (at work, in the car, on cellular), your phone needs a private line to that ${computer}. An app called Tailscale makes that line. You sign in to Tailscale, not to us.` }),
+    h("h3", { text: mac ? "On your Mac" : "On the computer that runs Tapedeck" }),
+    steps(mac ? ["Open Tapedeck.", "In the menu bar, choose Tapedeck › Listen Anywhere…", "Follow the steps. It shows a code for your phone at the end."]
+      : ["Install Tailscale from tailscale.com/download and sign in.", "Write down the address Tailscale gives the computer. It starts with 100."]),
     h("h3", { text: "On your phone" }),
     h("ol", { class: "aw-steps" },
       h("li", {}, "Install Tailscale from the ", h("a", { href: "https://apps.apple.com/us/app/tailscale/id1470499037", target: "_blank", rel: "noopener", text: "App Store" }),
         " or ", h("a", { href: "https://play.google.com/store/apps/details?id=com.tailscale.ipn", target: "_blank", rel: "noopener", text: "Google Play" }), "."),
-      ["Sign in with the same account as on your Mac.", "Scan the code the Mac shows, or open the https:// address it gives you.", "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
+      [`Sign in with the same account as on your ${computer}.`, mac ? "Scan the code the Mac shows, or open the https:// address it gives you."
+        : `Open http://100.101.102.103${port && `:${port}`}, with your computer's address in place of 100.101.102.103.`, "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
     h("h3", { text: "If it stops working" }),
-    h("p", { text: "Your Mac has to be on and awake, and Tailscale has to be on, both on the Mac and on your phone. On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." }),
+    h("p", { text: `Your ${computer} has to be on and awake, and Tailscale has to be on, both on the ${computer} and on your phone.${mac ? " On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." : ""}` }),
   ];
 }
 function vAnywhere() {
@@ -2875,6 +2938,7 @@ function setOffline(off) {
   if (banner.hidden === !off) return;
   banner.hidden = !off;
   document.body.classList.toggle("offline-on", off);  // moves the page below the banner
+  if (!off && !$("#app").hidden && view.querySelector(".empty.err")) route();  // the page that failed loads again
   if (off || !TOKEN) return;
   if (!ME) loadMe();  // start() asked for all of this once: a page opened while the server slept has none of it yet
   loadPlaylists();
@@ -2925,8 +2989,7 @@ function playAgain(at) {
 async function checkHealth() {
   if (!(await reachable())) return;  // still unreachable
   setOffline(false);
-  if (!$("#app").hidden && view.querySelector(".empty.err")) route();
-  else if (!$("#login").hidden) checkSetup();
+  if (!$("#login").hidden) checkSetup();
 }
 window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);

@@ -1239,6 +1239,12 @@ const nodes = {
   "#fs": { hidden: true },
 };
 const $ = (sel) => nodes[sel];
+let failEl = null;  // the error on the page, once it has failed
+const view = {
+  querySelector(sel) {
+    return sel.includes(".empty.err") ? failEl : null;
+  },
+};
 const document = { body: { classList: { toggle() {} } } };
 const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, writable: true, configurable: true });
 const setHost = (hostname) => Object.defineProperty(globalThis, "location", { value: { hostname }, writable: true, configurable: true });
@@ -1294,13 +1300,8 @@ const desktopTimerStarted = intervals > beforeDesktop;
 const desktopMsg = nodes["#offline-msg"].textContent;
 
 // Desktop failed() adds .err to .empty and checkHealth() re-routes desktop failed views
-const failEl = failed(new Error("Failed to fetch"), () => {});
+failEl = failed(new Error("Failed to fetch"), () => {});
 const failedHasErrClass = failEl.classList.has("empty") && failEl.classList.has("err");
-const view = {
-  querySelector(sel) {
-    return sel.includes(".empty.err") ? failEl : null;
-  },
-};
 (async () => {
   await checkHealth();
   const desktopAutoRouted = routed === 1 && nodes["#offline"].hidden === true;

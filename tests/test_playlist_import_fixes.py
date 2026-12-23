@@ -248,6 +248,31 @@ def test_retry_after_an_outage_goes_on_from_the_first_song_without_an_answer(imp
         *[f"Song {i}" for i in range(13)], "My own", *[f"Song {i}" for i in range(13, 30)]]
 
 
+def test_retry_in_the_0_6_0_apps_keeps_what_was_put_into_the_playlist(client, import_thirty):
+    """They import the link as a new playlist and then delete the stopped one."""
+    def trouble(title):
+        if int(title.split()[1]) >= 10:
+            raise OFFLINE
+
+    old = import_thirty(trouble)["id"]
+    client.put(f"/api/my/playlists/{old}", json={"name": "Our summer"}, headers=H)
+    own = {"video_id": "ooooooooooo", "title": "My own", "artists": ["Me"]}
+    client.post(f"/api/playlists/{old}/items", json={"track": own}, headers=H)
+    Store().add_account("sara")
+    link = client.post(f"/api/social/playlists/{old}/share", json={"role": "viewer"}, headers=H).json()["link"]
+    client.put(f"/api/social/playlists/{old}/people/sara", json={"role": "editor"}, headers=H)
+
+    new = import_thirty(lambda title: None)["id"]
+    assert client.delete(f"/api/my/playlists/{old}", headers=H).status_code == 404
+    [left] = client.get("/api/my/playlists", headers=H).json()
+    assert (left["id"], left["name"], left["state"], new != old) == (new, "Our summer", "ready", True)
+    assert [i["track"]["title"] for i in client.get(f"/api/my/playlists/{new}", headers=H).json()["items"]] == [
+        *[f"Song {i}" for i in range(10)], "My own", *[f"Song {i}" for i in range(10, 30)]]
+    sharing = client.get(f"/api/social/playlists/{new}/share", headers=H).json()
+    assert (sharing["link"], [(p["id"], p["role"]) for p in sharing["people"]]) == (link, [("sara", "editor")])
+    assert client.get(f"/api/social/shared/{link['code']}", headers=H).json()["name"] == "Our summer"
+
+
 def test_songs_that_got_no_answer_are_asked_for_again_and_keep_their_place(import_thirty):
     asked = set()
 

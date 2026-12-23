@@ -49,6 +49,12 @@ public struct Client: Sendable {
         self.session = session
     }
 
+    private static let lookups = URLSession(configuration: .default)
+
+    /// The same server over connections of their own, for what it asks YouTube Music about: a song's length and its lyrics. Without
+    /// an answer there they wait up to a minute, and iOS opens only six connections at once to a plain http server for a session.
+    var forLookups: Client { session === URLSession.shared ? Client(base: base, token: token, session: Self.lookups) : self }
+
     /// True when a password would cross the internet unencrypted: plain http to a host that isn't on the home
     /// network (a private or loopback IP, a `.local` name or a bare name). Sign-in warns before it sends one.
     public var sendsPasswordInClear: Bool {

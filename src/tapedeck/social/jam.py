@@ -233,10 +233,13 @@ class Jam:
         return playing is not None and (item is None or item == playing["id"])
 
     def _waiting_from(self) -> int:
-        """Where the songs nobody queued by hand begin: the host's own list and Autoplay's picks play last."""
+        """Where the songs nobody queued by hand begin: the host's own list and Autoplay's picks play last. A queued song
+        that was moved down among them (`last`) waits with them."""
         q, k = self.data["queue"], len(self.data["queue"])
-        while k - 1 > self.data["index"] and q[k - 1]["by"] is None:
+        while k - 1 > self.data["index"] and (q[k - 1]["by"] is None or q[k - 1].get("last")):
             k -= 1
+        while k < len(q) and q[k]["by"] is not None:  # what it waited behind has played: its turn is next
+            k += 1
         return k
 
     def _room(self, more: int) -> None:
@@ -267,8 +270,9 @@ class Jam:
         """A song or a whole list, now. What people queued stays; the list that was playing makes way for this one."""
         self._need_control(pid)
         first, *rest = clean_tracks(action.get("tracks"))
-        d = self.data
-        played, queued = d["queue"][:d["index"] + 1][-PLAYED_KEPT:], d["queue"][d["index"] + 1:self._waiting_from()]
+        d, waiting = self.data, self._waiting_from()
+        played = d["queue"][:d["index"] + 1][-PLAYED_KEPT:]
+        queued = d["queue"][d["index"] + 1:waiting] + [q for q in d["queue"][waiting:] if q["by"] is not None]
         if len(played) + 1 + len(queued) + len(rest) > QUEUE_MAX:
             raise ValueError(f"a jam's queue holds at most {QUEUE_MAX} songs")
         d["queue"] = [*played, self._item(first, pid), *queued, *(self._item(t, None) for t in rest)]
@@ -311,8 +315,9 @@ class Jam:
         d = self.data
         if isinstance(to, bool) or not isinstance(to, int) or not 0 <= to < len(d["queue"]):
             raise ValueError("to must be a place in the queue")
-        playing = self.current()
+        playing, waiting = self.current(), self._waiting_from()
         item = d["queue"].pop(k)
+        item["last"] = to > waiting - (k < waiting)  # behind a song of the host's own list
         d["queue"].insert(to, item)
         d["index"] = d["queue"].index(playing)
 

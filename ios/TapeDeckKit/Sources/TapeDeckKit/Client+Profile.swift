@@ -102,6 +102,6 @@ extension Client {
 
     /// One song by its id, for Listen Along and song links.
     public func listenAlongTrack(_ videoId: String) async throws(ClientError) -> Track {
-        try await send(request("GET", "api/track/\(videoId)"))
+        try await forLookups.send(request("GET", "api/track/\(videoId)"))
     }
 }

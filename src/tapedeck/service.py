@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
@@ -34,7 +35,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download, video_of
-from .live import music_folder
+from .live import music_drive_answers, music_folder
 from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -69,6 +70,7 @@ LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen witho
 RECENT_ROW = 20  # songs in Discover's Recently played
 PROFILE_PLAYLISTS = 12  # with covers; my_playlists has them all. The desktop app 0.6.0 loads these ahead of the covers on screen
 PORTRAIT_WAIT = 3.0  # seconds a page waits for the next artist picture before it goes without the rest
+LOOKUP_FAILURES = 3  # songs in a row YouTube Music may fail to look up before a Spotify page stops asking for more
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
 _visitor: Visitor | None = None
@@ -412,30 +414,33 @@ def _scan_async(say) -> None:
         logger.warning("could not start background navidrome scan")
 
 
-def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
+def run_job(tracks: Iterable[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
             actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
             lost=(), made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
-    is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
-    done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
-    looked up; it counts as failed. `made` is told the id of a job created here."""
+    is passed in. Files the library already had are never claimed, so undo can't delete them (Tapedeck's own from before
+    a new or older database is listed, as no job's), but they count as done: a request that's already satisfied must look
+    the same as a fresh download (no ownership tell). `check` is asked before every song; a PermissionError from it ends
+    the job there. `lost`: (song, error) of what couldn't even be looked up; it counts as failed. With a `job`, `tracks`
+    can still be looking songs up (_look_up), and `lost` grows. `made` is told the id of a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
-    done, created_count, fetched, failed = 0, 0, 0, [*lost]
-    if job and actor != OWNER:
-        log.ask(job, [t.video_id for t in tracks], actor)
+    done, created_count, fetched, failed = 0, 0, 0, []
 
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
 
-    stopped = None
-    for t in tracks:
+    stopped, songs = None, iter(tracks)
+    while True:
         try:
+            if (t := next(songs, None)) is None:
+                break
             check()
         except PermissionError as e:
             stopped = e
             break
+        if job and actor != OWNER:
+            log.ask(job, [t.video_id], actor)
         if (have := log.have(t.video_id)):
             done += 1
             say(f"= already have {where(have, t)}")
@@ -457,12 +462,14 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
                 note_stream(False, f"download refused: {str(e)[:120]}")
             say(f"✗ {t.title} — {t.artist}: {e}")
             if job:
-                log.update_job(job, failed=len(failed), error=str(e)[:300])
+                log.update_job(job, failed=len(lost) + len(failed), error=str(e)[:300])
             continue
         done += 1
+        about = {"title": t.title, "artist": t.artist, "album": meta.get("album"), "album_id": t.album_id, "cover": t.cover}
         if not created:
-            if video_of(path) == t.video_id:  # its own file, which the log knew elsewhere: the music folder was moved
-                log.moved(t.video_id, path)
+            # Its own file, which the log knew elsewhere (the music folder was moved) or not at all (a new or older database)
+            if video_of(path) == t.video_id and not log.moved(t.video_id, path):
+                log.add(None, t.video_id, t.spotify_id, path, about)
             say(f"= already in library {where(path, t)}")
             if job:
                 log.update_job(job, done=done)
@@ -474,18 +481,17 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             made(job)
             if actor == "agent":
                 log.ask(job, [x.video_id for x in tracks])
-        log.add(job, t.video_id, t.spotify_id, path, {"title": t.title, "artist": t.artist, "album": meta.get("album"),
-                                                       "album_id": t.album_id, "cover": t.cover})
+        log.add(job, t.video_id, t.spotify_id, path, about)
         log.update_job(job, done=done)
         say(f"✓ {where(path, t)}")
     if created_count > 0:
         _scan(say)
     if stopped:
         raise stopped
-    return job, done, failed
+    return job, done, [*lost, *failed]
 
 
-def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
+def undo_job(job: int, log: Log, say=lambda msg: None, scan=_scan_async) -> int:
     j = log.job(job)
     if j and j.get("status") in ("queued", "running"):
         raise Conflict(f"job {job} is still {j['status']}; undo it when it has finished")
@@ -526,7 +532,7 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
                 raise
         say(f"removed {f}")
     log.forget_job(job, kept)
-    _scan_async(say)
+    scan(say)
     return removed
 
 
@@ -539,6 +545,31 @@ def reconcile_jobs() -> None:
                 log.update_job(j["id"], status="failed", error="interrupted by a restart; start it again")
     finally:
         log.close()
+
+
+def _look_up(items: list[dict], log: Log, job: int, lost: list, check, named: bool) -> Iterator[Track]:
+    """The songs of a download, each item looked up when the songs before it are saved: a long list starts saving at once,
+    and a restart loses none of it. One song that is gone doesn't keep the others from downloading: it goes to `lost`."""
+    total = 0
+    for n, it in enumerate(items, 1):
+        check()
+        found, before = [], len(lost)
+        try:
+            found = expand([it], shared_ytm(), lost=lost)
+        except Exception as e:
+            logger.exception("lookup failed for %s", it)
+            lost.append((it, e))
+            if n < len(items):
+                config.pause()  # without the internet each lookup fails at once: the whole list would be lost in minutes
+        if not named and it.get("title"):
+            log.update_job(job, label=_label([it, *items[1:]]))
+            named = True
+        if gone := len(lost) - before:
+            e = lost[-1][1]
+            log.update_job(job, failed=log.job(job)["failed"] + gone, error=(str(e) or type(e).__name__)[:300])
+        total += len(found) + gone
+        log.update_job(job, total=total + len(items) - n)  # an item still to be looked up counts as one song
+        yield from found
 
 
 def _work() -> None:
@@ -561,19 +592,8 @@ def _work() -> None:
                     if store.is_shut(actor):  # a deleted account would follow the server's rule, like someone new
                         raise PermissionError("This account was turned off or deleted")
                     store.check_may("download")
-            tracks, lost = [], []
-            for it in items:  # one song that is gone doesn't keep the others from downloading
-                check()
-                try:
-                    tracks += expand([it], shared_ytm(), lost=lost)
-                except Exception as e:
-                    logger.exception("lookup failed for %s", it)
-                    lost.append((it, e))
-                if not named and it.get("title"):
-                    log.update_job(job, label=_label([it, *items[1:]]))
-                    named = True
-            log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
-                           error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
+            lost: list = []
+            tracks = _look_up(items, log, job, lost, check, named)
             _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set
@@ -880,19 +900,38 @@ class Deck:
     def _liked(self) -> set[str]:
         return self.store.liked() if self.scope == "owner" or self.perms.get("likes") else set()
 
-    def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
+    def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50, page: bool = False) -> list[tuple[dict, dict]]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
-        and returning `(source_dict, resolved_ytm_dict)` pairs."""
+        and returning `(source_dict, resolved_ytm_dict)` pairs. A song whose lookup failed is left out. `page`: the songs are
+        what somebody opened or searched for, so an outage raises Unreachable instead of reading as an empty or short list."""
         items = [t.to_dict() if isinstance(t, Track) else dict(t) for t in tracks[:limit]]
         if not items:
             return []
+        failed: list[Exception] = []
+        in_a_row, down = 0, threading.Event()
+
+        def look_up(s: Store, t_dict: dict) -> dict | None:
+            nonlocal in_a_row
+            if down.is_set():
+                return None
+            try:
+                hit, asked = match_cached_status(self.ytm, s, t_dict)
+                if asked:  # not one remembered from before
+                    in_a_row = 0
+                return hit
+            except Exception as e:  # noqa: BLE001 - one song's trouble; what it means for the page is decided below
+                failed.append(e)
+                in_a_row += 1
+                if in_a_row >= LOOKUP_FAILURES:
+                    down.set()
+                return None
 
         def match_one(t_dict: dict) -> tuple[dict, dict] | None:
             if t_dict.get("video_id"):
                 return t_dict, t_dict
             # Each io_pool worker thread reuses its own thread-local pooled SQLite connection without closing it per track.
             s = Store(account=self.account)
-            hit = resolve_outside(self.ytm, s, t_dict)
+            hit = look_up(s, t_dict) if page else resolve_outside(self.ytm, s, t_dict)
             if hit and not hit.get("cover") and t_dict.get("cover"):
                 hit = {**hit, "cover": t_dict["cover"]}
             return (t_dict, hit) if hit else None
@@ -906,11 +945,15 @@ class Deck:
             if pair and pair[1].get("video_id") and pair[1]["video_id"] not in seen:
                 seen.add(pair[1]["video_id"])
                 out.append(pair)
+        if failed:
+            logger.warning("%d lookups on YouTube Music failed: %s", len(failed), config.scrub_proxy_secrets(repr(failed[-1])))
+            if down.is_set() or not out:
+                raise Unreachable(importer.DOWN["youtube"])  # what was found is kept, so trying again goes on from there
         return out
 
-    def _resolve_tracks_parallel(self, tracks: list[Track | dict], limit: int = 50) -> list[dict]:
+    def _resolve_tracks_parallel(self, tracks: list[Track | dict], limit: int = 50, page: bool = False) -> list[dict]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order."""
-        return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit)]
+        return [hit for _, hit in self._resolve_tracks_pairs(tracks, limit=limit, page=page)]
 
     # catalog: public, same for everyone, never filtered (see privacy.py)
     def search(
@@ -935,13 +978,18 @@ class Deck:
                 logger.warning("Spotify search unavailable: %s", config.scrub_proxy_secrets(str(e)))
                 raise Unreachable(spotify.DOWN) from e
             if kind == "songs":
-                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 10)))
+                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 10), page=True))
                 if self.scope == "owner":
                     self._prefetch_ids([t["video_id"] for t in songs if t.get("video_id")][:3])
                 return songs
             if kind in ("albums", "artists", "playlists"):
                 return self._catalog((cat.get(kind) or [])[:lim])
-            songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 8)))
+            try:
+                songs = self._catalog(self._resolve_tracks_parallel(cat.get("songs") or [], limit=min(lim, 8), page=True))
+            except Unreachable:
+                if not any(cat.get(k) for k in ("albums", "artists", "playlists")):
+                    raise
+                songs = []  # the rest is Spotify's own answer
             found = {
                 "songs": songs,
                 "albums": self._catalog((cat.get("albums") or [])[:lim]),
@@ -996,7 +1044,7 @@ class Deck:
     def album(self, album_id: str) -> dict:
         if found := self._spotify_album(album_id):
             name, wanted = found
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted), page=True)
             artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
             if not artists and tracks:
                 artists = list(tracks[0].get("artists") or [])[:3]
@@ -1020,16 +1068,17 @@ class Deck:
                 raise Unreachable(spotify.DOWN) from e
             if not wanted:
                 raise NotFound("Spotify artist not found")
-            tracks = self._resolve_tracks_parallel(wanted, limit=20)
             meta_fn = getattr(out_src, "artist_meta_by_id", None)
             canon_name, canon_cover = meta_fn(m.group(2)) if callable(meta_fn) else (None, None)
             counts: dict[str, int] = {}
             for t in wanted:
                 for a in (t.artists or []):
                     counts[a] = counts.get(a, 0) + 1
-            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else (
-                (tracks[0].get("artists") or ["Spotify Artist"])[0] if tracks else "Spotify Artist"
-            ))
+            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else "Spotify Artist")
+            # The radio mixes in other artists, and the page lists every song as this one's. Its credits are split at commas.
+            names = {key(a) for a in outside._artists(name)}
+            own = [t for t in wanted if names <= {key(a) for a in t.artists or []}]
+            tracks = self._resolve_tracks_parallel(own, limit=20, page=True)
             cover = canon_cover or next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"artist_id": artist_id, "name": name, "cover": cover,
                     "songs": self._catalog(tracks), "albums": [], "singles": [], "related": []}
@@ -1058,14 +1107,14 @@ class Deck:
     def playlist(self, playlist_id: str) -> dict:
         m = SPOTIFY_BROWSE_ID.fullmatch(playlist_id) if isinstance(playlist_id, str) else None
         if m and m.group(1) == "playlist":
-            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
+            name, wanted, truncated = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
             for t in wanted:
                 if t.artists:
                     t.artists = outside._artists(t.artists[0])
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted), page=True)
             cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
-                    "tracks": self._catalog(tracks)}
+                    "truncated": truncated, "tracks": self._catalog(tracks)}
         p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
                 "tracks": self._catalog(tracks[:importer.IMPORT_LIMIT])}
@@ -1367,7 +1416,7 @@ class Deck:
         """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
         background. The client polls `my_playlist` until `state` is "ready". `into` (Retry): this account's own
         playlist whose import stopped. It is filled up instead of making a new one, so its name, its sharing and the
-        songs added to it since stay."""
+        songs added to it since stay. Without `into`, a stopped import of the same link is filled up too (Store.restart_import)."""
         self._owner_only("playlists")
         self.store.check_may("import")
         if not isinstance(link, str) or not link.strip():
@@ -1397,6 +1446,8 @@ class Deck:
             if stopped:
                 pid = into
                 self.store.set_playlist_state(pid, "importing")
+            elif again := self.store.restart_import(link.strip()):
+                pid, name = again
             else:
                 pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 
@@ -2060,10 +2111,10 @@ class Deck:
         return undo_job(job, self.log)
 
     def stream_source(self, video_id: str) -> tuple[str, str | Path]:
-        """('file', path) for songs you own, else ('url', googlevideo url). Agents always get the proxied stream,
+        """('file', path) for songs you own, unless their drive hangs, else ('url', googlevideo url). Agents always get the proxied stream,
         so the response never reveals whether (or when) a song was downloaded."""
         check_video_id(video_id)
-        if self.scope == "owner" and (p := self.log.have(video_id)):
+        if self.scope == "owner" and music_drive_answers() and (p := self.log.have(video_id)):
             return "file", p
         if self.runtime is _DEFAULT_RUNTIME:
             return "url", resolve_stream(video_id)

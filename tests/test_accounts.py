@@ -189,6 +189,43 @@ def test_cli_adds_lists_and_removes_people(deck_env, capsys, monkeypatch):
     assert Store().accounts() == []
 
 
+def test_cli_finds_people_by_the_name_they_sign_in_with(deck_env, capsys, monkeypatch):
+    import io
+
+    from tapedeck import cli
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    s, pw = Store(), "a-long-enough-password"
+    s.create_person("nina", pw)
+    s.update_person("nina", username="ninamaria")
+    monkeypatch.setattr("sys.stdin", io.StringIO("another-long-password\n"))
+    cli.main(["account", "password", "ninamaria", "--password-stdin"])
+    assert s.check_login("ninamaria", "another-long-password") == "nina"
+    # Someone new gets the free username: "nina" is now one person's account and another one's username.
+    assert s.create_person("nina", pw) == "nina-2"
+    for command in (["password", "nina", "--password-stdin"], ["remove", "nina"]):
+        monkeypatch.setattr("sys.stdin", io.StringIO("a-third-long-password\n"))
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(["account", *command])
+        assert "nina (login: ninamaria)" in str(stopped.value) and "nina-2 (login: nina)" in str(stopped.value)
+    assert (s.check_login("ninamaria", "another-long-password"), s.check_login("nina", pw)) == ("nina", "nina-2")
+    capsys.readouterr()
+    cli.main(["account", "remove", "ninamaria"])
+    assert "nina (login: ninamaria) removed" in capsys.readouterr().out
+    cli.main(["account", "remove", "nina"])  # one person again
+    assert Store().accounts() == []
+    # The owner is a person too: NAME can be "owner", and the command line lets somebody else sign in as that.
+    s.set_login("owner", "maya", pw)
+    s.add_account("ben")
+    s.set_login("ben", "owner", pw)
+    monkeypatch.setattr("sys.stdin", io.StringIO("a-third-long-password\n"))
+    with pytest.raises(SystemExit, match="two people"):
+        cli.main(["account", "password", "owner", "--password-stdin"])
+    assert (s.check_login("maya", pw), s.check_login("owner", pw)) == ("owner", "ben")
+    with pytest.raises(SystemExit, match="owner can't be removed"):
+        cli.main(["account", "remove", "maya"])
+
+
 # ---- review fixes (2026-11-03) -----------------------------------------------------------------
 def test_migration_recovers_from_a_half_finished_rebuild(tmp_path):
     db = tmp_path / "old.db"

@@ -11,10 +11,10 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import requests
 
-from . import config
+from . import config, importer
 from .health import SourceHealth
 from .http_pool import TTLCache, thread_session
-from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm
+from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm, readable
 from .models import Track
 
 YTMusic = None
@@ -531,7 +531,10 @@ class YTM:
         return tracks
 
     def playlist_tracks(self, playlist_id: str, limit: int | None = 100) -> tuple[dict, list[Track]]:
-        p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
+        try:
+            p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
+        except (KeyError, IndexError, TypeError) as e:  # a private or missing list comes without contents to read
+            raise ValueError(importer.YT_NOT_SHARED) from e
         return p, [_track(t) for t in p.get("tracks") or [] if isinstance(t, dict) and t.get("videoId")]
 
     def artist(self, channel_id: str) -> dict:
@@ -719,7 +722,7 @@ class YTM:
 
     def match(self, want: Track) -> Track | None:
         """YTM search results vary between calls, so try a second, cleaner query before giving up."""
-        lead = SPLIT_ARTISTS.split(want.artists[0])[0].strip() if want.artists else ""
+        lead = SPLIT_ARTISTS.split(readable(want.artists[0]))[0].strip() if want.artists else ""
         q1 = f"{want.artist} {want.title}"
         q2 = f"{lead} {norm(want.title)}"
         queries = (q1,) if q2.casefold().split() == q1.casefold().split() else (q1, q2)

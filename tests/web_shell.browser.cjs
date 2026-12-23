@@ -135,6 +135,8 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     same(await page.evaluate(() => [...document.querySelectorAll("#right h2, #right .q-h b")].map((n) => n.textContent)), ["Queue", "Now playing", "Next from: Night Drive Mix"], "the queue says what plays and where the rest comes from");
     const queued = () => page.locator("#right .q-list .ttl").allTextContents();
     same((await queued()).slice(0, 3), ["Song 6", "Song 7", "Song 8"], "then what comes next");
+    await page.waitForFunction(() => $("#right .q-list .art").naturalWidth);
+    ok(await page.evaluate(() => ![...document.querySelectorAll("#right .q-list .art")].at(-1).getAttribute("src")), "with the covers of the rows in sight, and no others");
     await page.locator("#right .q-list .q-row").nth(1).locator('button[title="Remove from queue"]').focus();
     await page.keyboard.press("Enter");
     same((await queued()).slice(0, 3), ["Song 6", "Song 8", "Song 9"], "Remove takes a song out");

@@ -54,8 +54,8 @@ def test_listens_that_waited_in_an_app_keep_the_time_they_happened(client):
     past = client.get("/api/history", headers=h(OWNER)).json()
     assert [(e["video_id"], e["event"]) for e in past] == [(s, e) for s in reversed(songs) for e in ("finish", "play")]
     assert past[-1]["ts"] == start and past[0]["ts"] == start + 4 * 240 + 216
-    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 18
-    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 18
+    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 20
+    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 20
 
     def playing():
         return client.get("/api/admin/now-playing", headers=h(OWNER)).json()["now_playing"]

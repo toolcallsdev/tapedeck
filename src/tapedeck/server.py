@@ -61,7 +61,7 @@ from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     COVERS_KEPT,
 )
 from .covers import cover_url as _cover_url
-from .live import Live
+from .live import Live, music_drive_answers
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .social import Social
@@ -671,7 +671,7 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account, end=request.query_params.get("end") == "1")
+            return backrooms.forget(account, end=request.query_params.get("end") == "1", linked=request.query_params.get("linked"))
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
@@ -688,17 +688,24 @@ async def r_backrooms(request):
     return ok(await _thread(apply))
 
 
+def _player(request, data: dict) -> int:
+    """Stands for the one player a report comes from: its sign-in, its device (several can use one token), and in a browser
+    the page, as two tabs share both."""
+    return hash((_extract_token(request.headers, request.query_params), request.headers.get("user-agent"), str(data.get("page"))))
+
+
 async def r_backrooms_now(request):
     account = _owner_scope(request)
     data = await body(request)
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        listening = request.app.state.social.listening
-        listening.report(account, data.get("now"))
+        listening, player = request.app.state.social.listening, _player(request, data)
+        listening.report(account, data.get("now"), player)
         if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+            backrooms.let_go(account, player)
             return {"shared": False}
-        return backrooms.report(account, data.get("now"))
+        return backrooms.report(account, data.get("now"), player=player)
     return ok(await _thread(report))
 
 
@@ -1423,23 +1430,38 @@ class _ClosingStreamingResponse(StreamingResponse):
             self._on_close()
 
 
-def r_stream(request):
+STREAM_SLOTS = 40  # songs being opened at a time
+
+
+async def r_stream(request):
+    import anyio
+
+    # That can wait for YouTube, or for a network drive that hangs, so songs have threads of their own like covers (r_cover).
+    return await anyio.to_thread.run_sync(_open_stream, request, limiter=request.app.state.stream_slots)
+
+
+def _open_stream(request):
     vid = request.path_params["id"]
     _note(request)
-    kind, src = deck(request).stream_source(vid)
-    streams, player = _rt(request).streams, hash((_extract_token(request.headers, request.query_params), vid))
+    d, streams = deck(request), _rt(request).streams
+    player = hash((_extract_token(request.headers, request.query_params), vid))
+    start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
+    if not start and not streams.reading(player) and d.scope == "owner" and not music_drive_answers() and vid in d.log.owned():
+        raise Unreachable("The drive with the music doesn't answer")  # this player has that file: YouTube's is another one
+    kind, src = d.stream_source(vid)
     if kind == "file" and streams.reading(player):
         # The download landed while this player has the song from YouTube. The library's file is laid out differently, so
-        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails.
-        start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
-        try:
-            r = _from_youtube(request, vid, player)
-        except Exception:
-            if not start:
-                raise
-        else:
-            if r.status_code < 400 or not start:
-                return r
+        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails
+        # or its address has run out: a song that is on this disk waits for no lookup.
+        if not start or streams.cached(vid):
+            try:
+                r = _from_youtube(request, vid, player, quick=start)
+            except Exception:
+                if not start:
+                    raise
+            else:
+                if r.status_code < 400 or not start:
+                    return r
         streams.note_reading(player, False)
     if kind == "file":
         try:
@@ -1457,8 +1479,9 @@ def r_stream(request):
     return _from_youtube(request, vid, player, src)
 
 
-def _from_youtube(request, vid: str, player: int, src: str | None = None):
-    """The song's bytes from YouTube, from the address `src` when it is known already."""
+def _from_youtube(request, vid: str, player: int, src: str | None = None, quick: bool = False):
+    """The song's bytes from YouTube, from the address `src` when it is known already. `quick`: give up on a YouTube that
+    is silent after a few seconds, there is a file to play instead."""
     rt = _rt(request)
     is_default = rt is service.default_runtime()
     src = src or (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
@@ -1472,9 +1495,9 @@ def _from_youtube(request, vid: str, player: int, src: str | None = None):
     up = None
     for attempt in (0, 1):
         try:
-            up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+            up = http_get(src, headers=headers, stream=True, timeout=(3, 5) if quick else 20, proxies=config.proxies())
         except (requests.ConnectionError, requests.Timeout):  # its host is gone: a new address can name another one
-            if attempt == 1:
+            if attempt == 1 or quick:
                 raise
             src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue
@@ -1605,7 +1628,7 @@ async def r_cover(request):
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
     # A cover that isn't here yet can wait 15 s and more for YouTube. Those get threads of their own: every other
-    # request, songs on this server's disk included, shares AnyIO's 40 and must not run out of them.
+    # request but a song's shares AnyIO's 40 and must not run out of them.
     slots = None if await _thread(lambda: rt.covers.has(u)) else request.app.state.cover_slots
     return await anyio.to_thread.run_sync(_cover_response, request, rt, u, limiter=slots)
 
@@ -1808,6 +1831,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()
+            # Into tapedeck.db, for whoever copies that file. SQLite does it at the last close, but resting threads keep theirs open.
+            sealed.empty_log(Store())
+            close_thread_conns()
 
     get = ["GET"]
     routes = [
@@ -1900,6 +1926,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         requests.RequestException: _upstream})
     app.state.runtime = rt
     app.state.cover_slots = anyio.CapacityLimiter(COVER_SLOTS)
+    app.state.stream_slots = anyio.CapacityLimiter(STREAM_SLOTS)
     app.state.live = Live()
     app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")

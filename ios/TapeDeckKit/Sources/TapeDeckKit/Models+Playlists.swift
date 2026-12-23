@@ -84,6 +84,12 @@ public struct MyPlaylist: Decodable, Identifiable, Hashable, Sendable {
 
     /// The songs, in order.
     public var tracks: [Track] { items.map(\.track) }
+
+    /// Puts a song that was taken out back in its place (the server's order: `slot`, then `id`).
+    public mutating func putBack(_ item: MyPlaylistItem) {
+        guard !items.contains(where: { $0.id == item.id }) else { return }
+        items.insert(item, at: items.firstIndex { ($0.slot, $0.id) > (item.slot, item.id) } ?? items.count)
+    }
 }
 
 /// `POST /api/my/playlists` answer.

@@ -83,6 +83,7 @@ public struct Queue: Sendable {
     /// The "Autoplay, when the queue ends" switch, off.
     private var autoplayOff = false
     public private(set) var repeatMode = RepeatMode.off
+    public var holdsAtEnd = false
 
     public init() {}
 

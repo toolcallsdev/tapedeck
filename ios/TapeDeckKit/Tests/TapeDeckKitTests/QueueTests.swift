@@ -49,6 +49,24 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(ids(q).count, 5)
     }
 
+    func testAddToQueueBringsBackASongFromBeforeThePlayingOne() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Added to queue: A")])
+        XCTAssertEqual(ids(q), ["b", "c", "a"])
+        XCTAssertEqual(q.current?.videoId, "c", "the playing song plays on")
+        // Now it is still to come, so asking again changes nothing. The same for a song that is in the list twice.
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        _ = q.playList(["a", "b", "a"].map(song), start: 1, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        XCTAssertEqual(ids(q), ["a", "b", "a"])
+        // Repeat All comes back to the earlier songs by itself.
+        q.setRepeat(.all)
+        _ = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        XCTAssertEqual(ids(q), ["a", "b", "c"])
+    }
+
     func testCurrentIndexFollowsThePlayingTrackThroughMoves() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 2, position: 0)
@@ -105,6 +123,24 @@ final class QueueTests: XCTestCase {
         _ = q.playList([song("a"), song("b"), known, song("a")], start: 1, position: 0)
         q.setLength(215, of: "a")
         XCTAssertEqual(q.tracks.map(\.duration), [215, nil, 200, 215])
+    }
+
+    func testInListenAlongASongsEndWaitsForTheFriendsNextOne() throws {
+        for mode in [RepeatMode.off, .one] {
+            var q = Queue()
+            q.setRepeat(mode)
+            q.holdsAtEnd = true
+            let g = try XCTUnwrap(fetchGen(q.playList([song("a")], start: 0, position: 0)))
+            _ = q.autoplayArrived(generation: g, tracks: [song("x"), song("y")])
+            _ = q.onPlaying()
+            XCTAssertEqual(q.onEnded(), [.report(song("a"), .finish), .pause], "\(mode)")
+            XCTAssertEqual(q.current?.videoId, "a", "\(mode)")
+            // Next still moves, and so does the end of a song once Listen Along is over.
+            XCTAssertTrue(hasLoad(q.next(position: 0), index: 1, play: true), "\(mode)")
+            q.setRepeat(.off)
+            q.holdsAtEnd = false
+            XCTAssertTrue(hasLoad(q.onEnded(), index: 2, play: true), "\(mode)")
+        }
     }
 
     func testStaleAutoplayAnswerIsDroppedAfterANewList() throws {

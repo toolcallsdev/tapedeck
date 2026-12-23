@@ -7753,6 +7753,42 @@ mod tests {
         assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
     }
 
+    /// Runs a task until the server has answered (nothing listens at the tests' address, so it refuses), and passes that on.
+    fn refused(app: &mut App, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        let mut out = iced_runtime::task::into_stream(task).expect("something to run");
+        let runtime = iced::executor::Default::new().unwrap();
+        loop {
+            match runtime.block_on(out.next()).expect("an answer") {
+                // Windows takes about as long to refuse as a toast stays.
+                iced_runtime::Action::Output(Message::ToastExpired(_)) => {}
+                iced_runtime::Action::Output(m) => {
+                    let _ = app.update(m);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A like the server never got is not shown as saved, as with "Don't recommend this": the heart goes back, the toast says
+    /// so, and on Liked Songs the row stays.
+    #[test]
+    fn a_like_that_was_not_saved_is_taken_back() {
+        for was in [false, true] {
+            let (mut app, _) = test_app();
+            let t = Track { liked: was, ..song("a", "c") };
+            let _ = app.update(Message::Go(Route::Likes));
+            let _ = app.update(Message::LikesLoaded(0, Ok(vec![t.clone(), song("b", "c")])));
+            let task = app.update(Message::Like(t.clone()));
+            assert_eq!(app.is_liked(&t), !was, "the heart answers at once");
+            refused(&mut app, task);
+            assert_eq!(app.is_liked(&t), was, "a heart for something that was lost");
+            assert!(app.toast.as_ref().is_some_and(|(_, said, _)| said.starts_with("Not saved: ")), "{:?}", app.toast);
+            assert!(app.unliked.is_empty(), "the row does not leave");
+        }
+    }
+
     fn entry(id: i64, ts: f64) -> HistoryEntry {
         HistoryEntry {
             id,
@@ -8208,6 +8244,25 @@ mod tests {
             let _ = app.update(open);
             assert_eq!(asked(&app), th::RIGHT_ROWS, "the panel and the queue page too");
         }
+    }
+
+    /// Covers that were on their way when the server went away load when it is back, whatever shows them: Home and the player
+    /// ask for nothing else then.
+    #[test]
+    fn covers_lost_with_the_server_load_when_it_is_back() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "playing")], 0));
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        let lost = [("playing", PX_LARGE), ("c", PX_SMALL), ("c", PX_SHELF)].map(|(c, px)| -> Key { (c.to_owned(), px) });
+        let wanted = |app: &App| lost.iter().filter(|k| app.covers.is_wanted(k)).count();
+        assert_eq!(wanted(&app), 3);
+        for k in lost.clone() {
+            let _ = app.update(Message::CoverLoaded(k, Err("error sending request".into())));
+        }
+        assert_eq!(wanted(&app), 0, "not again at once");
+        let _ = app.update(Message::FeedLoaded(0, 2, Err("network: connection refused".into())));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert_eq!(wanted(&app), 3, "they stay blank until the app is started again");
     }
 
     #[test]
@@ -9097,6 +9152,31 @@ mod tests {
         assert!(matches!(app.onboarding.as_ref().unwrap().import, Some(Load::Failed(_))));
     }
 
+    /// A playlist brought over in the welcome is in Your Library when Tapedeck opens, also when the welcome was closed before
+    /// the server had read the link.
+    #[test]
+    fn a_playlist_from_the_welcome_is_in_your_library() {
+        for closed_first in [false, true] {
+            let (mut app, _) = test_app();
+            let _ = app.update(lists(&app, Ok(vec![]))); // read at sign-in, before the welcome opens
+            let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+            let _ = app.update(Message::Onboard(Ob::Link(LINK.into())));
+            let _ = app.update(Message::Onboard(Ob::Import));
+            let imported = answer(&app, Ob::Imported(Ok(started("td-1", 2, false))));
+            if closed_first {
+                let _ = app.update(Message::Onboard(Ob::Finish));
+            }
+            let asked = app.pl_sync.list.0;
+            let _ = app.update(imported.clone());
+            assert_eq!(app.pl_sync.list.0, asked + 1, "closed first: {closed_first}");
+            // Signed out since: there is nothing to ask for.
+            let _ = app.update(Message::SignOut);
+            let asked = app.pl_sync.list.0;
+            let _ = app.update(imported);
+            assert_eq!(app.pl_sync.list.0, asked);
+        }
+    }
+
     /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.
     #[test]
     fn replay_opens_the_welcome_and_back_returns_to_it() {
@@ -9277,6 +9357,42 @@ mod tests {
         let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
         assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
         assert!(!app.import_polling, "and polling can start again after signing back in");
+    }
+
+    /// The server makes an export's playlists at once, still importing: Your Library shows them from the start and follows
+    /// them, and when the import ends it reads them and the likes again.
+    #[test]
+    fn an_imported_library_shows_in_your_library() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![])));
+        let _ = app.update(Message::Go(Route::Import));
+        let before = app.pl_sync.list.0;
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec![]))));
+        let started = app.pl_sync.list.0 - before;
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "importing", 0)])));
+        assert!(app.side_routes().contains(&Route::MyPlaylist("td-1".into())) && app.playlist_import_running());
+        let going = app.update(Message::ImportLoaded(0, Ok(Some(job())))).units();
+        let ended = app.update(Message::ImportLoaded(0, Ok(Some(finished_job())))).units();
+        assert_eq!((started, going, ended > 1), (1, 0, true), "asked for at the start, while it runs, at the end");
+    }
+
+    /// Nobody waits on the Import page for thousands of songs: the import is followed wherever they are, to its end.
+    #[test]
+    fn an_import_is_followed_on_every_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
+        let _ = app.update(Message::Go(Route::Library));
+        let polls = app.subscription().units();
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(finished_job()))));
+        assert_eq!(app.subscription().units(), polls - 1, "one poll less once it is done");
+    }
+
+    fn finished_job() -> Box<ImportJob> {
+        let mut j = job();
+        j.state = "done".into();
+        j.done = 1;
+        j
     }
 
     #[test]

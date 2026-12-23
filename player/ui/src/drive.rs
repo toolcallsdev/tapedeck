@@ -50,7 +50,8 @@ impl Drive {
         Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size }
     }
 
-    fn send(&mut self, events: &[Event]) {
+    /// What the app went on to do for them, in units of work (a request, a clipboard read…).
+    fn send(&mut self, events: &[Event]) -> usize {
         let mut out = Vec::new();
         let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
         let (state, _) = ui.update(events, self.at, &mut self.r, &mut clipboard::Null, &mut out);
@@ -59,10 +60,12 @@ impl Drive {
             UiState::Updated { redraw_request, .. } => redraw_request == iced::window::RedrawRequest::NextFrame,
         };
         self.cache = ui.into_cache();
+        let mut work = 0;
         for m in out {
-            let _ = self.app.update(m);
+            work += self.app.update(m).units();
             self.wants_frame = true;
         }
+        work
     }
 
     fn frame(&mut self) {
@@ -558,6 +561,33 @@ fn search_and_messages_show_over_the_full_screen_player() {
         assert!(d.app.palette_overlay().is_some());
         assert!(!d.find("Playlists").is_empty(), "its filters are on the screen");
     }
+}
+
+/// Return in the command pane is for what is typed: before its results are in, it neither pastes what is on the clipboard
+/// over it nor opens what the search before it found. The pane's shortcuts wait too.
+#[test]
+fn return_in_the_pane_waits_for_the_search_that_is_typed() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let Message::Key(enter, _) = enter() else { unreachable!() };
+    let enter = [Event::Keyboard(enter)];
+    let _ = d.app.update(Message::CommandPalette(true));
+    d.click(Point::new((d.size.width - th::PANE_W) / 2.0 + 150.0, th::PANE_TOP + th::PANE_FIELD / 2.0));
+    // Nothing found yet, or the search failed: the only row is "Paste a playlist link".
+    let _ = d.app.update(Message::SearchInput("abba".into()));
+    let mut pasted = d.send(&enter);
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("server said 502".into())));
+    pasted += d.send(&enter);
+    // Typed on: the rows are still abba's.
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
+    let _ = d.app.update(Message::SearchInput("queen".into()));
+    let hidden = d.app.update(press("p", Modifiers::COMMAND | Modifiers::SHIFT)).units();
+    d.app.mods = Modifiers::default();
+    d.send(&enter);
+    assert_eq!((pasted, hidden, &d.app.route), (0, 0, &Route::Discover));
+    // Now they are queen's: Return plays the first song.
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
+    d.send(&enter);
+    assert!(d.app.queue.current().is_some() && !d.app.palette.open);
 }
 
 /// Nothing on a resting page asks for another frame: an idle app costs no power.

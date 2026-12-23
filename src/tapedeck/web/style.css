@@ -726,8 +726,9 @@ body:not(.has-book) .book-only, .has-book .song-only { display: none; }
 .speed { font: 600 13px/17px "Geist"; font-variant-numeric: tabular-nums; }
 .fs-tp .speed { font-size: 16px; }
 .jump { position: relative; display: grid; place-items: center; }
-.jump i { font-size: 1.3em; }
-.jump small { position: absolute; font: 700 .45em/1 "Geist"; }
+.jump i { font-size: 1.6em; }
+.jump small { position: absolute; font: 700 .512em/1 "Geist"; translate: .06em .25em; }  /* below the middle and off to the side, clear of the arrowhead */
+.jump:has(.ph-arrow-clockwise) small { translate: -.06em .25em; }
 .has-book .seek .time { width: 56px; }
 .chapters > .song { grid-template-columns: 24px minmax(0, 1fr) auto; }
 .chapters + .q-h { margin-top: 16px; }

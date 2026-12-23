@@ -242,7 +242,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn() };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, movedOn: 0, stopAtEnd: !autoplayOn() };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -330,7 +330,7 @@ const books = createBooks({
   audio,
   src: (id, n) => `/api/books/${id}/audio/${n}?t=${encodeURIComponent(TOKEN)}`,
   save: keepPlace,
-  changed: () => { sayWho(current()); updateProgressDisplay(); markChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
+  changed: () => { sayWho(current()); updateProgressDisplay(); turnChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
   stopHere: () => { if (!SLEEP.endOfSong) return false; sleepNow(); return true; },
 });
 books.speed(Number(saved(SPEED_KEY)) || 1);
@@ -411,7 +411,7 @@ function topUp(thenPlay = false) {
     const play = P.playWhenFetched;
     P.playWhenFetched = false;
     P.fetching = false;
-    if (play && atEnd && fresh.length) load(P.i + 1);
+    if (play && atEnd && fresh.length) { P.movedOn++; load(P.i + 1); }
     else if (play && !fresh.length) audio.pause();
   }).catch(() => {
     if (seq !== P.fetchSeq) return;
@@ -756,7 +756,9 @@ audio.addEventListener("ended", () => {
     audio.play().catch(() => {});
     return;
   }
+  const was = P.i;
   next();
+  P.movedOn += P.i - was;  // by itself: a book on its way is still what was chosen last (playBook)
 });
 // A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).
 // Ask the server first; when it doesn't answer, show the banner and pick the song up where it stopped once it does.
@@ -897,6 +899,7 @@ function openRight(what) {
   $("#app").classList.add("with-right");
   drawRight();
   $("#right-b").scrollTop = 0;
+  showChapter($("#right-b"));
   if (!was && !calm.matches) right.animate([{ opacity: 0, transform: "translateX(16px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: OUT });
   markRight();
 }
@@ -1051,6 +1054,7 @@ function openFs(tab = null) {
   updateProgressDisplay();
   fsTab(FS.tab);
   drawQueue($("#fs-next-up"));
+  showChapter($("#fs-next-up"));
   loadLyrics(current());
   focusIn(fs, $("#fs-close"));
 }
@@ -1088,7 +1092,7 @@ function fsTab(tab) {
   fsTabs.select(tab);
   fs.classList.toggle("tab-queue", tab === "queue");
   fs.classList.toggle("tab-lyrics", tab === "lyrics");
-  if (tab === "lyrics") centreLyric(true);
+  if (tab === "lyrics") centreLyric(true); else showChapter($("#fs-next-up"));
 }
 $("#expand").addEventListener("click", () => openFs());
 $("#lyrics-btn").addEventListener("click", () => openFs("lyrics"));
@@ -1972,7 +1976,8 @@ const loadingHome = () => [h("div", { class: "skeleton home-top" }, bone("title"
 const loadingBand = () => [h("div", { class: "band skeleton" }, h("div", { class: "band-top" }, bone("band-art"), h("div", { class: "band-t" }, bone("l2"), bone("huge"), bone("l1"))), h("div", { class: "band-bar" }, bone("dot"))), boneRows()];
 const loadingRows = (head) => [head, boneRows(8)];
 function failed(err, retry) {
-  const el = empty("warning", plainError(err), "", h("button", { type: "button", class: "pill", onclick: retry }, icon("arrow-clockwise"), "Try again"));
+  // 409: the Audiobookshelf sign-in ended, and trying again can't mend that.
+  const el = empty("warning", plainError(err), "", err.status === 409 ? pillLink("Open Settings", "#/settings") : h("button", { type: "button", class: "pill", onclick: retry }, icon("arrow-clockwise"), "Try again"));
   el.classList.add("err");
   return el;
 }

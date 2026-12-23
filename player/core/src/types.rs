@@ -651,6 +651,9 @@ pub struct MyPlaylistRow {
     pub created: Option<f64>,
     #[serde(default)]
     pub updated: Option<f64>,
+    /// Covers of its songs, at most four (`None` from 0.6.0 and older).
+    #[serde(default)]
+    pub covers: Option<Vec<String>>,
 }
 
 /// One song in a playlist; `id` is what `DELETE /api/playlists/{pid}/items/{id}` takes.

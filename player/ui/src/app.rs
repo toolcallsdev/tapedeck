@@ -2116,9 +2116,11 @@ impl App {
         self.want_side_covers()
     }
 
-    /// The covers of one of the person's playlists (Profile has them).
+    /// The covers of one of the person's playlists. An older server sends none with the list, only Profile's for the newest ones.
     pub(crate) fn playlist_covers(&self, id: &str) -> &[String] {
-        self.profile.ready().and_then(|p| p.playlists.iter().find(|c| c.id == id)).map_or(&[], |c| c.covers.as_slice())
+        let listed = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == id)?.covers.as_deref());
+        let profile = || self.profile.ready().and_then(|p| p.playlists.iter().find(|c| c.id == id)).map(|c| c.covers.as_slice());
+        listed.or_else(profile).unwrap_or(&[])
     }
 
     pub(crate) fn side_filters(&self) -> Vec<SideFilter> {
@@ -2365,13 +2367,13 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Covers of the Your Library rows in (and just around) its window.
+    /// Covers of the Your Library rows in (and just around) its window, and of the playlists among Home's shortcuts.
     fn want_side_covers(&mut self) -> Task<Message> {
         let (top, h) = self.side_view;
         let first = ((top / th::SIDE_ITEM) as usize).saturating_sub(4);
         let n = (h / th::SIDE_ITEM) as usize + 9;
         let mut covers: Vec<String> = Vec::new();
-        for r in self.side_routes().into_iter().skip(first).take(n) {
+        for r in self.side_routes().into_iter().skip(first).take(n).chain(self.home_tiles()) {
             match &r {
                 Route::MyPlaylist(id) => {
                     covers.extend(self.playlist_covers(id).iter().take(4).cloned());
@@ -5102,7 +5104,7 @@ impl App {
                         }
                         self.my_playlists = Load::Ready(l);
                         self.layout_shelves();
-                        Task::none()
+                        self.want_side_covers()
                     }
                     // An agent token's 403 hides the section; any other failure keeps a list already shown.
                     Err(e) => self.playlist_fetch_failed(e, |a, e| {
@@ -5130,6 +5132,9 @@ impl App {
                         self.my_rows = p.items.iter().map(|i| i.track.clone()).collect();
                         let hero = p.items.first().and_then(|i| i.track.cover.clone());
                         let shown: Vec<Track> = self.my_rows.iter().take(40).cloned().collect();
+                        // Its row may be out of sight in Your Library.
+                        let four: Vec<Key> = self.playlist_covers(&p.id).iter().take(4).map(|c| (c.clone(), PX_SHELF)).collect();
+                        self.covers.want(four, true);
                         self.my_playlist = Load::Ready(p);
                         let mut tasks = vec![self.want_cover(hero, PX_LARGE), self.want_covers(shown.iter(), PX_SMALL, true)];
                         if std::mem::take(&mut self.pl_focus) {
@@ -5437,7 +5442,7 @@ impl App {
         };
         let row = row.unwrap_or_else(|| {
             let state = "ready".to_owned();
-            (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None }, 0)
+            (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None, covers: None }, 0)
         });
         self.pl_undo = Some(row);
         let toast = self.toast_for(format!("Deleted {name}"), motion::UNDO_STAY);
@@ -9586,7 +9591,7 @@ mod tests {
     }
 
     fn my_row(id: &str, name: &str, state: &str, count: u32) -> MyPlaylistRow {
-        MyPlaylistRow { id: id.into(), name: name.into(), source: Some("spotify".into()), state: state.into(), count, created: None, updated: None }
+        MyPlaylistRow { id: id.into(), name: name.into(), source: Some("spotify".into()), state: state.into(), count, created: None, updated: None, covers: None }
     }
 
     fn my_list(id: &str, state: &str, n: usize, missed: usize) -> MyPlaylist {
@@ -9970,13 +9975,14 @@ mod tests {
     /// Every playlist shows its covers, not only the twelve that Profile lists: in Your Library, and large on its own page.
     #[test]
     fn a_playlist_profile_does_not_list_has_its_covers() {
-        let row = |id: &str, covers: usize| -> MyPlaylistRow {
-            let covers: Vec<String> = (0..covers).map(|k| format!("https://x/{id}-{k}")).collect();
+        let row = |id: &str| -> MyPlaylistRow {
+            let covers: Vec<String> = (0..4).map(|k| format!("https://x/{id}-{k}")).collect();
             serde_json::from_value(serde_json::json!({ "id": id, "name": id, "state": "ready", "count": 4, "covers": covers })).unwrap()
         };
         let (mut app, _) = test_app();
         let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
-        let _ = app.update(lists(&app, Ok([row("td-1", 0), row("td-13", 4)].into_iter().chain((0..60).map(|i| row(&format!("old-{i}"), 4))).collect())));
+        let older = (0..60).map(|i| row(&format!("old-{i}")));
+        let _ = app.update(lists(&app, Ok([my_row("td-1", "Late drive", "ready", 24), row("td-13")].into_iter().chain(older).collect())));
         assert_eq!(app.playlist_covers("td-13").len(), 4, "it shows a grey note");
         assert_eq!(app.playlist_covers("td-1").len(), 4, "an older server sends none with the list: then Profile's are used");
         assert!(app.covers.is_wanted(&("https://x/td-13-3".into(), PX_SHELF)));

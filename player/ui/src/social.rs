@@ -286,6 +286,10 @@ impl App {
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
+        if matches!(m, Message::TogglePlay) && !jam.state.can_control && !jam.state.paused {
+            // This guest may not pause it for everyone: it stops on this device only.
+            return Some(self.update(Message::Pause));
+        }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
         let act = match m {

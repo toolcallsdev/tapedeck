@@ -6635,6 +6635,26 @@ mod tests {
         assert!(app.audio.is_playing(), "a song chosen here is heard here");
     }
 
+    /// The host keeps what plays to themselves. Pause is still this listener's own: it stops the music here, and Play
+    /// joins the others again.
+    #[test]
+    fn a_guest_without_control_can_pause_their_own_speaker() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let state = |rev, index, paused| tapedeck_core::JamState { can_control: false, guest_control: false, ..jam_state(rev, index, paused, 1_000.0) };
+        let _ = app.update(so(So::Entered(false, Ok(state(1, 0, false)))));
+        assert!(app.audio.is_playing());
+        assert_eq!(app.update(Message::TogglePlay).units(), 0, "the server would only refuse it");
+        assert!(!app.audio.is_playing(), "Pause stops the music here");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+        assert!(!app.audio.is_playing(), "the next song stays quiet too");
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing(), "Play joins the others again");
+        // Paused for everyone: only the server can say why Play does nothing.
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(3, 1, true)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+    }
+
     #[test]
     fn a_picture_too_large_is_never_read() {
         let p = std::env::temp_dir().join(format!("tapedeck-large-{}", std::process::id()));

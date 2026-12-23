@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 from .. import backrooms
 from ..models import Track
-from ..service import Deck
+from ..service import Deck, clean_song
 from . import db, people
 
 logger = logging.getLogger("tapedeck")
@@ -139,6 +139,7 @@ def _song(event: dict) -> dict:
 def _track(now: dict, song: dict) -> dict:
     cover = now.get("cover")
     duration = song["durationMs"]
-    return Track(title=song["title"], artists=[song["subtitle"]] if song["subtitle"] else [], album=song["detail"],
-                 video_id=song["itemId"], duration=duration // 1000 if duration else None,
-                 cover=cover if isinstance(cover, str) and cover.startswith("https://") else None).to_dict()
+    track = Track(title=song["title"], artists=[song["subtitle"]] if song["subtitle"] else [], album=song["detail"],
+                  video_id=song["itemId"], duration=duration // 1000 if duration else None,
+                  cover=cover if isinstance(cover, str) and cover.startswith("https://") else None)
+    return clean_song(track.to_dict())

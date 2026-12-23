@@ -1,0 +1,36 @@
+# Temporary, only on tmp/bughunt-* branches: compile and run chosen Rust and Swift tests without the full build.
+name: bughunt-tests
+on:
+  push:
+    branches: ["tmp/bughunt-**"]
+permissions:
+  contents: read
+concurrency:
+  group: bughunt-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_TOOLCHAIN: "1.97.1"
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: player
+      - name: Tests
+        working-directory: player
+        run: cargo test --no-fail-fast -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
+  swift:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - working-directory: ios/TapeDeckKit
+        run: swift test

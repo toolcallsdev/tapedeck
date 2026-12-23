@@ -465,7 +465,7 @@ def _forget(button: str) -> dict:
     written on its page. The like and the other song's finish are not part of those listens."""
     in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
     assert len(in_settings) == 2, "settings.js has no Clear and Reset"
-    return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", "settings.js") + fn("dropPlays", "settings.js") + const("plural") + """
+    return run(fn("vHistory") + fn("loadLibrary") + fn("askLikes") + fn("dropFeedCache", "settings.js") + fn("dropPlays", "settings.js") + const("plural") + """
     const said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {}, querySelectorAll: () => [] }), view = el();
     // What the page remembers of that play, in memory and in this browser.
     const SWR = new Map([["feed", {}], ["profile", {}]]), saved = new Set(["tapedeck.swr.feed"]), LIB = { artists: [{ title: "Ada Lane" }] };

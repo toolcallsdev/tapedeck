@@ -549,7 +549,7 @@ slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
 const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
 // video id -> liked or not, as changed on this page. It wins over every answer of the server, for one may be from before the
-// press; so a change made on another device after it shows here only after a reload.
+// press; a change made on another device after it shows here once the likes are read again (askLikes).
 const PRESSED = new Map();
 const isLiked = (t) => !!(t && (PRESSED.get(t.video_id) ?? (t.liked || LIKED.has(t.video_id))));
 // A name that leads somewhere: the artist's page, the album's.
@@ -1284,6 +1284,7 @@ function toggleLike(t, b = null) {
 // the heart goes back to what the server has.
 // video id -> { has: liked on the server, known: a press saved it so, not just what the heart showed, last: the newest press }, while a press is on its way
 const SAVING = new Map();
+const DISLIKING = new Set();  // video ids whose "Don't recommend this" is on its way: it takes the like off too
 function saveLike(t, on, known) {
   const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, known, last: Promise.resolve() };
   SAVING.set(id, s);
@@ -1311,6 +1312,18 @@ function showLiked(t, on, b = null) {
   document.querySelectorAll(`[data-like="${CSS.escape(t.video_id)}"]`).forEach((x) => setHeart(x, on, x === b));
   LIB.likes = LIKED.size;
   renderLibrary();
+}
+// The likes as the server has them. They overrule a press that was saved before they were asked for: the song was liked or
+// unliked on another device since.
+async function askLikes() {
+  const asked = TOKEN, onItsWay = (id) => SAVING.has(id) || DISLIKING.has(id), saved = [...PRESSED].filter(([id]) => !onItsWay(id));
+  const likes = await api("/api/likes");
+  if (TOKEN !== asked) return likes;
+  for (const [id, on] of saved) {
+    const has = likes.some((t) => t.video_id === id);
+    if (has !== on && !onItsWay(id)) showLiked({ video_id: id }, has);
+  }
+  return likes;
 }
 // Fades a row or a card out; the ones after it slide into its place.
 function fold(el, done = null) {
@@ -1346,7 +1359,8 @@ async function dontRecommend(t) {
   if (!jam.on) for (let k = queue.length - 1; k > P.i; k--) if (unwanted(queue[k]) && pickedForYou(queue[k])) out.unshift([k, ...queue.splice(k, 1)]);
   if (out.length) renderQueue();
   takeOffPage();
-  const sent = api("/api/events", { method: "POST", body: { track: t, event: "dislike" } });
+  DISLIKING.add(t.video_id);
+  const sent = api("/api/events", { method: "POST", body: { track: t, event: "dislike" } }).finally(() => DISLIKING.delete(t.video_id));
   const back = () => {
     NO.delete(t.video_id); NO.delete(songKey(t));
     if (before) swrWrite("feed", before, true);
@@ -1687,7 +1701,7 @@ async function loadPlaylists(look = false) {
 const LIB = { likes: null, owned: null, albums: [], artists: [], filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
-  const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=5000", "/api/profile"].map((u) => api(u).catch(() => null)));
+  const [likes, owned, me] = await Promise.all([askLikes(), api("/api/library?limit=5000"), api("/api/profile")].map((p) => p.catch(() => null)));
   if (TOKEN !== asked) return;
   if (Array.isArray(likes)) {
     LIKED.clear();
@@ -2080,16 +2094,17 @@ function unreachableText(host, online) {
   if (host === "mac" && online !== false) return "Your Mac is asleep or off. Music will come back when it wakes.";
   return "Can't reach your tapedeck server";
 }
-// Shows what is remembered of `key` at once, then what the server says if that is different.
-async function showing(key, url, draw, wait, retry) {
-  const live = fresh(), asked = TOKEN, old = swrRead(key);
+// Shows what is remembered of `key` at once, then what the server says if that is different. url: or a function that asks.
+// part: what of an answer the page shows.
+async function showing(key, url, draw, wait, retry, part = (d) => d) {
+  const live = fresh(), asked = TOKEN, kept = swrRead(key), old = kept && part(kept);
   if (old) draw(old); else view.replaceChildren(...wait);
   try {
-    const d = await api(url);
+    const d = await (typeof url === "string" ? api(url) : url());
     if (TOKEN !== asked) return;
-    const same = old && JSON.stringify(old) === JSON.stringify(d);
+    const now = part(d), same = old && JSON.stringify(old) === JSON.stringify(now);
     swrWrite(key, d);
-    if (live() && !same) draw(d);
+    if (live() && !same) draw(now);
   } catch (err) { if (live() && (!old || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, retry)); }
 }
 
@@ -2459,12 +2474,11 @@ function editTitle(title, now, label, save) {
 const songsHere = () => [...view.querySelectorAll(".song")].map((el) => el.track);  // without the ones that left since the page was drawn
 const noLikes = () => view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
 function vLikes() {
-  return showing("likes", "/api/likes", (all) => {
-    const rows = all.filter(isLiked);  // the answer may be from before an unlike
+  return showing("likes", askLikes, (rows) => {
     if (!rows.length) return noLikes();
     view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, left: songsHere, meta: songsAndTime(rows),
       controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(songsHere(), "Liked Songs")))] }), songs(rows, { from: "Liked Songs", left: songsHere, time: rows.some((t) => t.duration) }));
-  }, loadingBand(), vLikes);
+  }, loadingBand(), vLikes, (all) => all.filter(isLiked));  // the answer may be from before an unlike
 }
 function vLibrary() {
   return showing("owned", "/api/library?limit=5000", (rows) => {

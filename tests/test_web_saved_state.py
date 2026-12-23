@@ -91,11 +91,11 @@ const likedMenu = null, ownedMenu = null;
 const n = String, plural = (x, what) => `${x} ${what}`, PHONE = () => false, allowed = () => true;
 """
 CODE = "".join(map(const, (
-    "MINE", "GONE", "LIB", "LIKED", "PRESSED", "SAVING", "isLiked", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport", "reachable", "isAdmin",
+    "MINE", "GONE", "LIB", "LIKED", "PRESSED", "SAVING", "DISLIKING", "isLiked", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport", "reachable", "isAdmin",
     "SWR", "who", "openPlaylistId",
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
-    "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "setOffline", "health", "checkHealth",
+    "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "askLikes", "setOffline", "health", "checkHealth",
     "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu",
 )))
 
@@ -277,6 +277,48 @@ def test_a_song_whose_unlike_is_on_its_way_stays_away_when_another_unlike_is_not
     console.log(JSON.stringify([meanwhile, page()]));
     """)
     assert got == [{"rows": ["lantern0000", "meadow00000"], "numbers": ["1", "2"], "says": "2 songs"}] * 2
+
+
+LEAVES = pytest.mark.parametrize("off", ["press(heart(rows()[1].track))", "toggleLike(song('lantern0000'))", "dontRecommend(rows()[1].track)"],
+                                 ids=["its heart", "the heart in the player", "don't recommend"])
+
+
+@LEAVES
+@pytest.mark.parametrize("read", ["await vLikes(); count = LIB.likes;", "await loadLibrary(); count = LIB.likes; await vLikes();"], ids=["Liked Songs is opened", "Your Library is read"])
+def test_a_song_liked_again_on_another_device_is_back_in_liked_songs(off, read):
+    got = page(LIKED_SONGS + "await loadLibrary();" + off + """; await settle();
+    const away = [LIB.likes, server.likes.size];
+    server.likes = new Set(["harbour0000", "lantern0000", "meadow00000"]);  // on the phone
+    let count;
+    """ + read + """
+    console.log(JSON.stringify({ away, count, ...page(), heart: isLiked(song("lantern0000")) }));
+    """)
+    assert got == {"away": [2, 2], "count": 3, "rows": ["harbour0000", "lantern0000", "meadow00000"], "numbers": ["1", "2", "3"], "says": "3 songs", "heart": True}
+
+
+@LEAVES
+def test_a_song_on_its_way_out_of_liked_songs_stays_away_when_the_page_is_opened_again(off):
+    got = page(LIKED_SONGS + """
+    const go = hold("/api/events");
+    """ + off + """; await settle();
+    await vLikes();  // the server still has it as liked
+    const meanwhile = page().rows;
+    go(); await settle();
+    await vLikes();
+    console.log(JSON.stringify([meanwhile, page().rows]));
+    """)
+    assert got == [["harbour0000", "meadow00000"]] * 2
+
+
+def test_likes_read_between_two_quick_presses_do_not_undo_the_last_one():
+    got = pressed(True, """
+    toggleLike(t); await settle();
+    const read = hold("/api/likes"), loading = loadLibrary(), first = hold("/api/events"), second = hold("/api/events");
+    toggleLike(t); toggleLike(t); first(); await settle();
+    read(); await loading;  // the server has the first of the two
+    second();
+    """)
+    assert (got["heart"], got["shown"], got["count"], got["server"]) == (False, False, 0, False)
 
 
 def test_a_dont_recommend_that_was_not_saved_leaves_the_heart_to_the_server():

@@ -506,7 +506,7 @@ start_server() {
       if [ -n "\$CERT_FILE" ] && [ -f "\$CERT_FILE" ]; then
         export SSL_CERT_FILE="\$CERT_FILE"
       fi
-      PATH="\$VENV_BIN:\$PATH" TAPEDECK_SETUP=open \\
+      PATH="\$VENV_BIN:\$PATH" TAPEDECK_SETUP=open TAPEDECK_INSTALL=chromebook \\
         nohup "\$VENV_BIN/tapedeck" serve --host 0.0.0.0 --port "\$PORT" \\
         >>"\$LOG_FILE" 2>&1 </dev/null &
       wait_pid="\$!"
@@ -640,7 +640,7 @@ Description=Tapedeck music server (Chromebook)
 
 [Service]
 ExecStart="$tapedeck_q" serve --host 0.0.0.0 --port $port
-Environment="$path_env" "TAPEDECK_SETUP=open"$extra_env
+Environment="$path_env" "TAPEDECK_SETUP=open" "TAPEDECK_INSTALL=chromebook"$extra_env
 WorkingDirectory=$work_p
 Restart=always
 RestartSec=10

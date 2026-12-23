@@ -150,6 +150,7 @@ function ask(title, words, yes) {
 // ---------- auth ----------
 function signOut() {
   handoff.detach();
+  clearTimeout(updateTimer);
   stopSocial();
   const tok = TOKEN;
   if (tok) {
@@ -2867,6 +2868,26 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 
+// A Chromebook has no app window that offers updates, and a page can't run the installer: it says so and hands over the
+// command. "Later" waits a day, like the app's update window.
+const UPDATE_COMMAND = "curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh";
+let updateTimer = null;
+const updateIn = (ms) => { clearTimeout(updateTimer); updateTimer = setTimeout(lookForUpdate, ms); };
+async function lookForUpdate() {
+  updateIn(6 * 36e5);
+  const asked = TOKEN;
+  if (!TOKEN || !isChromeOS() || !isLocalHost() || Date.now() < Number(localStorage.getItem("update-later") || 0)) return;
+  const { version } = await api("/api/update").catch(() => ({}));
+  if (!version || TOKEN !== asked || HELD.length || !$("#play-prompt").hidden) return;
+  const later = () => localStorage.setItem("update-later", String(Date.now() + 864e5));
+  openSheet("Update Tapedeck", h("div", { class: "sheet-b upd" },
+    h("p", { class: "muted" }, `Tapedeck ${version} is out. `, h("a", { href: "https://github.com/toolcallsdev/tapedeck/releases/latest", target: "_blank", rel: "noopener", text: "See what's new" })),
+    h("p", { class: "muted", text: "Open Terminal, paste this and press Enter. Your music, playlists and history stay." }),
+    h("p", { class: "code", text: UPDATE_COMMAND }),
+    h("div", { class: "sheet-end answers" }, h("button", { type: "button", class: "pill ghost", onclick: () => closeSheet() }, "Later"),
+      h("button", { type: "button", class: "pill primary", onclick: () => copyText(UPDATE_COMMAND) }, "Copy command")))).addEventListener("closed", later);
+}
+
 function start() {
   ME = null;  // whoever was signed in before
   Object.assign(PROFILE, { period: "", years: [] });
@@ -2880,6 +2901,7 @@ function start() {
   loadLibrary();
   startSocial();
   pollBusy(true);
+  updateIn(5000);
 }
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});

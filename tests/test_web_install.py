@@ -7,6 +7,7 @@ import subprocess
 import pytest
 from starlette.testclient import TestClient
 
+from tapedeck import http_pool, server
 from tapedeck.server import create_app
 
 
@@ -126,3 +127,27 @@ def test_install_button_behaviour_in_node(client):
     assert got["desktop"] == {"prevented": True, "shown": True, "prompted": True, "hiddenAfter": True, "focusOnView": True}
     assert got["phone"]["prevented"] is False and got["phone"]["shown"] is False and got["phone"]["prompted"] is False
 
+
+
+def test_only_a_chromebook_asks_for_a_newer_version(client, monkeypatch):
+    asked, latest = [], {"version": "99.0.0"}
+
+    def release(session, url, **kw):
+        asked.append(url)
+        return type("R", (), {"raise_for_status": lambda self: None, "json": lambda self: latest})()
+
+    def newer():
+        monkeypatch.setattr(server, "_release", http_pool.TTLCache(1))
+        r = client.get("/api/update", headers={"Authorization": "Bearer owner-token-0123456789"})
+        assert r.status_code == 200
+        return r.json()["version"]
+
+    monkeypatch.setattr(http_pool, "fetch_limited", release)
+    assert client.get("/api/update", headers={"Authorization": "Bearer agent-token-0123456789"}).status_code == 403
+    monkeypatch.delenv("TAPEDECK_INSTALL", raising=False)
+    assert newer() is None and asked == []
+    monkeypatch.setenv("TAPEDECK_INSTALL", "chromebook")
+    assert newer() == "99.0.0"
+    for old in (server.__version__, "0.0.9", "soon", None):
+        latest["version"] = old
+        assert newer() is None, old

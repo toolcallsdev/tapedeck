@@ -42,6 +42,7 @@ from . import (
     config,
     discreet,
     exports,
+    http_pool,
     sealed,
     service,
     settings,
@@ -1287,6 +1288,33 @@ def r_health(request):
     return ok(out)
 
 
+# On a Chromebook no app runs around the server to look for a new version (player/desktop/src/update.rs does on Mac,
+# Windows and Linux), so the web page asks here. site/chromebook.sh sets TAPEDECK_INSTALL; anywhere else this asks nobody.
+RELEASE = "https://github.com/toolcallsdev/tapedeck/releases/latest/download/latest.json"
+_release = http_pool.TTLCache(1)
+
+
+def _newer_release() -> str | None:
+    def load():
+        try:
+            r = http_pool.fetch_limited(http_pool.thread_session("updates"), RELEASE, max_bytes=256 * 1024,
+                                        proxies=config.proxies(), timeout=(3, 5))
+            r.raise_for_status()
+            v = str(r.json()["version"])
+            return v if re.fullmatch(r"\d{1,4}(\.\d{1,4}){2}", v) else ""
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return ""
+    latest = _release.get_or_load("latest", lambda v: 6 * 3600 if v else 900, load)
+    new, now = ([int(n) for n in re.findall(r"\d+", v)] for v in (latest, __version__))
+    return latest if new > now else None
+
+
+def r_update(request):
+    if request.state.scope != "owner" or request.state.account != OWNER:  # who can open its Terminal
+        raise PermissionError("owner only")
+    return ok({"version": _newer_release() if os.environ.get("TAPEDECK_INSTALL") == "chromebook" else None})
+
+
 # Devices listening: client address -> last time it fetched audio or reported a play. The Mac app shows the count
 # ("Serving music · 2 devices listening"). Loopback is the Mac itself, not another device.
 LISTEN_WINDOW = 600.0
@@ -1738,6 +1766,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/admin/users/{account}/sessions", r_admin_sessions, methods=["GET", "DELETE"]),
         Route("/api/admin/users/{account}/sessions/{id}", r_admin_session, methods=["DELETE"]),
         Route("/api/status", r_status, methods=get),
+        Route("/api/update", r_update, methods=get),
         Route("/api/listeners", r_listeners, methods=get),
         Route("/api/remote", r_remote, methods=get),
         Route("/api/search", r_search, methods=get),

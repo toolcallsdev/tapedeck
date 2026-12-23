@@ -27,7 +27,7 @@ const sara = () => ({ account: "sara", username: "sara", display_name: "Sara", r
 const lena = () => ({ ...sara(), account: "lena", username: "lena", display_name: "Lena", plays: null, minutes: null, plays_week: null, history_encrypted: true });
 const ERR = (code, error, more = {}) => ({ code, body: { error, ...more } });
 const ROUTES = {
-  "GET /api/whoami": () => W.me, "GET /api/health": () => ({ ok: true, host: "linux" }), "GET /api/status": () => ({ version: "0.5.2", yt_dlp: "2026.11.23", library: "/music", navidrome: true, youtube: { youtube: true }, feed_age: 60 }),
+  "GET /api/whoami": () => W.me, "GET /api/health": () => ({ ok: true, host: "linux" }), "GET /api/update": () => ({ version: "99.0.0" }), "GET /api/status": () => ({ version: "0.5.2", yt_dlp: "2026.11.23", library: "/music", navidrome: true, youtube: { youtube: true }, feed_age: 60 }),
   "GET /api/feed": async () => { const now = { shelves: shelves() }; if (W.holdFeed) await W.holdFeed; return now; }, "GET /api/likes": () => W.likes, "GET /api/library": () => [], "GET /api/jobs": () => [],
   "GET /api/my/playlists": () => [{ id: "td-1", name: "Road trip", created: 1, count: 2 }], "GET /api/my/playlists/td-1": () => ({ id: "td-1", name: "Road trip", state: "ready", items: SONGS.slice(0, 2).map((track, id) => ({ id, track })) }),
   "GET /api/profile": () => ({ playlists: [], top_artists: [{ name: "Night Drive", artist_id: "UC1", cover: "https://img.example/1" }] }), "GET /api/album/MPRE1": () => ({ title: "One", artists: ["Band 1"], year: "2026", cover: "https://img.example/1", tracks: SONGS.slice(0, 5) }),
@@ -428,6 +428,25 @@ const sent = (what) => W.seen.filter(([k]) => k === what).map(([, b]) => b);
     page = await open("#/settings");
     await row("The Backrooms", page).getByRole("button", { name: "Disconnect" }).waitFor();
     ok(await row("The Backrooms", page).getByRole("button", { name: "Pause" }).count() === 0, "a server that can't pause offers no Pause");
+    await page.context().close();
+
+    // ---------- a Chromebook hears about a new version ----------
+    W = fresh();
+    const cros = { userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36" };
+    page = await open("", undefined, cros);
+    const update = page.locator("#sheet", { hasText: "Tapedeck 99.0.0 is out" });
+    await update.waitFor();
+    ok((await update.textContent()).includes("curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh"), "it gives the command that updates");
+    await update.getByRole("button", { name: "Later" }).click();
+    await page.evaluate(() => lookForUpdate());
+    ok(await page.locator("#sheet").count() === 0 && W.seen.filter(([k]) => k === "GET /api/update").length === 1, "Later waits a day");
+    await page.evaluate(() => { localStorage.removeItem("update-later"); hold(document.body.appendChild(document.createElement("i"))); return lookForUpdate(); });
+    ok(await page.locator("#sheet").count() === 0, "it never opens under a story or the full-screen player");
+    await page.context().close();
+    W.seen = [["GET /api/update"]];
+    page = await open();
+    await page.evaluate(() => lookForUpdate());
+    ok(W.seen.filter(([k]) => k === "GET /api/update").length === 1, "another computer never asks");
     same(errors, [], "no script errors");
     console.log("ALL OK");
   } finally { await browser.close(); server.close(); }

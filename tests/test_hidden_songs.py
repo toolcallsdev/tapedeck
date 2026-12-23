@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from social_kit import World, now, song
 
-from tapedeck import service
+from tapedeck import service, spotify
 from tapedeck.library import Log
 from tapedeck.models import Track
 from tapedeck.store import Store
@@ -171,6 +171,14 @@ def named(world):
     return [at for at in ("likes", "taste", "feed") if re.search("First Snow|Ada Lane", json.dumps(world.agent.ok("GET", f"/api/{at}")))]
 
 
+def soon(done):
+    for _ in range(500):
+        if done():
+            return True
+        time.sleep(0.01)
+    return False
+
+
 def test_a_hidden_album_takes_its_songs_from_search_with_it(world, diary):
     world.social.jams.spawn = lambda work: None  # no Autoplay in the jam
     listen(world, SNOW)
@@ -201,17 +209,39 @@ def test_the_songs_of_a_hidden_album_are_asked_for_until_they_are_known(world, d
     assert "likes" in named(world)
     monkeypatch.setattr(service, "learn_hidden_albums", partial(service.learn_hidden_albums, every=0.01))
 
-    def soon(done):
-        for _ in range(500):
-            if done():
-                return True
-            time.sleep(0.01)
-        return False
-
     with world.client:  # the server starts, and YouTube Music still doesn't answer
         assert soon(lambda: len(asked) > 2)
         monkeypatch.setattr(diary, "album_tracks", answer)
         assert soon(lambda: named(world) == [])
+
+
+def test_a_song_of_a_hidden_spotify_album_that_got_no_answer_is_asked_for_again(world, deck_env, monkeypatch):
+    """Its songs are looked up on YouTube Music one by one, so a part of them can fail."""
+    on_it = [Track(title=f"Song {i}", artists=["Ada Lane"], album="Winter Diary", spotify_id=f"sp{i}") for i in range(51)]
+    monkeypatch.setattr(spotify, "fetch", lambda url: ("Winter Diary", [Track.from_dict(t.to_dict()) for t in on_it], False))
+    down, answer = {"Song 1"}, deck_env.match
+    monkeypatch.setattr(deck_env, "match", lambda t: 1 / 0 if t.title in down else answer(t))
+    for t in (on_it[0], on_it[1], on_it[50]):
+        found = {**song("s", t.title, "Ada Lane"), "video_id": answer(t).video_id}  # as Search finds it
+        world.owner.ok("POST", "/api/events", {"track": found, "event": "like"})
+
+    def liked():
+        return [t["title"] for t in world.agent.ok("GET", "/api/likes")]
+
+    album = {"kind": "album", "key": "spotify:album:2222222222222222222222", "ref": "Winter Diary", "label": "Winter Diary"}
+    world.owner.ok("POST", "/api/private", album)
+    assert liked() == ["Song 1"], "the others don't wait for it"
+    looked, learn = [], service.Deck._learn_songs
+    monkeypatch.setattr(service.Deck, "_learn_songs", lambda self, rule: looked.append(rule["id"]) or learn(self, rule))
+    monkeypatch.setattr(service, "learn_hidden_albums", partial(service.learn_hidden_albums, every=0.01))
+    with world.client:  # the server starts, and YouTube Music still doesn't answer for that one
+        assert soon(lambda: len(looked) > 2) and liked() == ["Song 1"]
+        down.clear()
+        assert soon(lambda: liked() == [])
+        time.sleep(0.1)  # a look-up that was under way
+        n = len(looked)
+        time.sleep(0.1)
+        assert len(looked) == n, "all of them are known: nothing is left to ask"
 
 
 def test_a_friend_who_looks_before_the_songs_of_a_hidden_album_are_known_doesnt_keep_seeing_them(world, diary, monkeypatch):

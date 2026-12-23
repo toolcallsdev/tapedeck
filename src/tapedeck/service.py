@@ -37,7 +37,15 @@ from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import MAY, OWNER, ImportRunning, Store, clean_display_name, upkeep_thread
+from .store import (
+    MAY,
+    MORE_SONGS,
+    OWNER,
+    ImportRunning,
+    Store,
+    clean_display_name,
+    upkeep_thread,
+)
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -667,13 +675,13 @@ def resume_imports(runtime: Runtime | None = None, key: sealed.Key | None = None
 
 
 def learn_hidden_albums(stop: threading.Event, runtime: Runtime | None = None, every: float = 600.0) -> threading.Thread:
-    """While the server runs: ask for the songs of hidden albums that aren't known yet, because YouTube Music didn't
+    """While the server runs: ask for the songs of hidden albums that aren't all known yet, because YouTube Music didn't
     answer when the album was hidden, or that was before this server kept them."""
     def run():
         while True:
             try:
                 for rule in Store().rules():
-                    if rule["kind"] == "album" and not rule["songs"]:
+                    if rule["kind"] == "album" and MORE_SONGS in (rule["songs"] or MORE_SONGS):
                         Deck("owner", runtime=runtime)._learn_songs(rule)
             except Exception:
                 logger.exception("couldn't look for hidden albums")
@@ -900,13 +908,20 @@ class Deck:
             raise NotFound("no lyrics for this song")
         return found
 
-    def album(self, album_id: str) -> dict:
+    def _spotify_album(self, album_id: str) -> tuple[str, list[Track]] | None:
+        """(name, songs as Spotify has them), or None when it isn't a Spotify album."""
         m = SPOTIFY_BROWSE_ID.fullmatch(album_id) if isinstance(album_id, str) else None
-        if m and m.group(1) == "album":
-            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/album/{m.group(2)}")
-            for t in wanted:
-                if t.artists:
-                    t.artists = outside._artists(t.artists[0])
+        if not m or m.group(1) != "album":
+            return None
+        name, wanted, _ = spotify.fetch(f"https://open.spotify.com/album/{m.group(2)}")
+        for t in wanted:
+            if t.artists:
+                t.artists = outside._artists(t.artists[0])
+        return name, wanted
+
+    def album(self, album_id: str) -> dict:
+        if found := self._spotify_album(album_id):
+            name, wanted = found
             tracks = self._resolve_tracks_parallel(wanted, limit=50)
             artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
             if not artists and tracks:
@@ -1867,7 +1882,13 @@ class Deck:
     def _learn_songs(self, rule: dict) -> None:
         """Keep which songs are on a hidden album: one that came from Search doesn't say what album it is on."""
         try:
-            songs = [t["video_id"] for t in self.album(rule["key"])["tracks"]]
+            if found := self._spotify_album(rule["key"]):
+                wanted = found[1]
+                songs = [t["video_id"] for t in self._resolve_tracks_parallel(wanted, limit=len(wanted))]
+                if not all(self.store.xmatch_get(match_key(t.to_dict()))[0] for t in wanted):  # only answers are kept there
+                    songs.append(MORE_SONGS)
+            else:
+                songs = [t["video_id"] for t in self.album(rule["key"])["tracks"]]
         except Exception as e:  # noqa: BLE001 - the rule holds for songs that name their album; learn_hidden_albums asks again
             logger.warning("couldn't look up the songs on a hidden album: %s", type(e).__name__)
             return

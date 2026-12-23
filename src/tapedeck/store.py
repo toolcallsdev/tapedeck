@@ -37,6 +37,7 @@ def hour_at(ts: float, tz_offset_min: int | None) -> int:
     return (time.localtime(ts) if tz_offset_min is None else time.gmtime(ts - tz_offset_min * 60)).tm_hour
 
 
+MORE_SONGS = "?"  # among the songs of a hidden album: some of them got no answer yet
 RULE_KINDS = ("song", "artist", "album")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
@@ -2229,7 +2230,8 @@ class Store:
 
     # ---- privacy rules ----------------------------------------------------------------------
     def rules(self) -> list[dict]:
-        """`songs`: the ids of the songs on a hidden album, in one text; None until they are known (service.Deck.add_rule)."""
+        """`songs`: the ids of the songs on a hidden album, in one text; None until they are known (service.Deck.add_rule),
+        with MORE_SONGS while only a part of them is."""
         return [dict(r) for r in self.db.execute("""SELECT id, kind, key, ref, label, created,
             (SELECT group_concat(video_id, ' ') FROM private_songs WHERE rule=private.id) AS songs
             FROM private WHERE account=? ORDER BY id""", (self.account,))]
@@ -2240,6 +2242,7 @@ class Store:
 
     def add_rule_songs(self, rule_id: int, video_ids: list[str]) -> None:
         with self._write_tx() as db:  # nothing when the rule is gone by now
+            db.execute("DELETE FROM private_songs WHERE rule=? AND video_id=?", (rule_id, MORE_SONGS))
             db.executemany("INSERT OR IGNORE INTO private_songs SELECT id, ? FROM private WHERE id=?", [(v, rule_id) for v in video_ids])
 
     def add_rule(self, kind: str, key: str, ref: str | None = None, label: str | None = None) -> dict:

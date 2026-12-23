@@ -160,6 +160,23 @@ def test_removing_a_guest(world):
     assert world.omar.ok("GET", "/api/jams")["jam"] is None
 
 
+def test_only_the_host_can_invite_back_someone_they_removed(world):
+    path = together(world, A)
+    code = world.sara.ok("GET", path)["invite"]["code"]
+    world.owner.ok("POST", "/api/jams/join", {"code": code})
+
+    def remove_omar():
+        act(world.sara, path, "kick", person=world.omar.ok("GET", path)["me"])
+        assert world.omar.refused("POST", "/api/jams/join", {"code": code}) == (403, "The host removed you from this jam")
+    remove_omar()
+    assert world.owner.refused("POST", f"{path}/invite", {"people": ["omar"]}) == (403, "The host removed them from this jam")
+    assert world.omar.ok("GET", "/api/jams")["invites"] == []
+    world.sara.ok("POST", f"{path}/invite", {"people": ["omar"]})
+    [i] = world.omar.ok("GET", "/api/jams")["invites"]
+    assert world.omar.ok("POST", "/api/jams/join", {"code": i["code"]})["role"] == "guest"
+    remove_omar()
+
+
 def test_a_guest_leaves_alone_and_the_host_ends_it_for_all(world):
     path = together(world, A)
     assert world.omar.ok("POST", f"{path}/leave") == {"ended": False}

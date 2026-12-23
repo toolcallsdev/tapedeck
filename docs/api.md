@@ -287,7 +287,7 @@ Up to **32** people. **The source of truth is the Tapedeck server the host is si
 | `GET /api/jams` | `{"jam": State\|null, "invites": [{"code", "name", "host": Person, "people": 3}]}`. Ask at start and every 30 s: a jam survives a reload and a server restart. If this device plays something else, ask before switching to a jam begun on another device |
 | `POST /api/jams {"queue": [Track], "index", "position_ms", "paused"}` | 201 State. Your current queue becomes the jam's. Songs you hide from agents stay out: `left_out` in this one answer says how many, and a hidden song that is playing makes way for the next. 409 if you are already in one. The song you are playing is the one that plays: don't reload it |
 | `POST /api/jams/join {"code"}` | State. 404 over or wrong code, 409 full or you are in another jam |
-| `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row |
+| `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row. Someone the host removed can only come back when the host invites them: 403 for anyone else who tries |
 | `POST /api/jams/{id}/invite {"to": "backrooms"}` | Opens the jam to Backrooms friends; the State then has `invite.url`. 409 not linked, 502 not supported yet |
 | `GET /api/jams/{id}?rev=12&wait=25` | Long poll: answers at once when `rev` differs, else after `wait` s (max 25). **This is also your heartbeat.** 404 you are not in it |
 | `POST /api/jams/{id}/act {"type": …}` | State after the change |

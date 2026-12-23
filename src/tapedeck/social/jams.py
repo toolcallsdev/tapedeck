@@ -174,12 +174,14 @@ class Jams:
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise ValueError("people must be a list of ids")
         with self._lock:
-            jam, _ = self._in(who, jam_id)
+            jam, pid = self._in(who, jam_id)
             here = set(people.others(account))
             for name in names:
                 if name not in here:
                     raise LookupError("There is nobody by that name on this server")
                 if not jam.find(_who(name)) and _who(name) not in jam.data["invited"]:
+                    if jam.was_removed(_who(name)) and pid != jam.host:
+                        raise PermissionError("The host removed them from this jam")
                     jam.invite(_who(name))
             return self._done(jam, who)
 

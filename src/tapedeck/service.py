@@ -1791,11 +1791,14 @@ class Deck:
     def proxy_status(self) -> dict:
         self._owner_only("proxy settings")
         self._admin_only("proxy settings")
-        return config.proxy_info()
+        return {**config.proxy_info(), "locked": config.locked("TAPEDECK_PROXY")}
 
     def set_proxy(self, url: str | None) -> dict:
         self._owner_only("proxy settings")
         self._admin_only("proxy settings")
+        config.resolve_masked_proxy(url, config.proxy())  # an address that is no good is a 400 first
+        if config.locked("TAPEDECK_PROXY"):  # the environment wins at every start: a change made here would not last
+            raise Conflict("The proxy is set by TAPEDECK_PROXY where this server is started. Change it there")
         info = config.apply_proxy(url)
         self.runtime.reset_network()
         return info

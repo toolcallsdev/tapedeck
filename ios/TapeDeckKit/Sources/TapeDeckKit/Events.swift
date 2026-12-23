@@ -129,13 +129,15 @@ public final class Outbox: @unchecked Sendable {
     // Everything below is guarded by `lock`, which is never held across an `await`.
     private let lock = NSLock()
     private let store: OutboxStore
+    private let now: @Sendable () -> Date
     private var queue: [PendingEvent]
     private var account: String?
     private var sender: EventSender?
     private var flushing = false
 
-    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil) {
+    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
+        self.now = now
         self.account = account
         self.sender = sender
         let loaded = store.load()
@@ -154,7 +156,7 @@ public final class Outbox: @unchecked Sendable {
     public func append(_ track: Track, _ event: PlayEvent) {
         lock.withLock {
             guard let account else { return }
-            queue.append(PendingEvent(track: track, event: event, account: account, at: Date()))
+            queue.append(PendingEvent(track: track, event: event, account: account, at: now()))
             store.save(queue)
         }
     }
@@ -193,7 +195,7 @@ public final class Outbox: @unchecked Sendable {
             }
             do {
                 // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
-                if let at = head.at, Date().timeIntervalSince(at) > 10 {
+                if let at = head.at, now().timeIntervalSince(at) > 10 {
                     try await sender.event(head.track, head.event, at: at)
                 } else {
                     try await sender.event(head.track, head.event)

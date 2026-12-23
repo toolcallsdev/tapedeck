@@ -319,27 +319,53 @@ final class OutboxTests: XCTestCase {
         XCTAssertNil(sent[2]["at"])
     }
 
-    /// The wait counts up to the moment it is sent: a request that hangs holds up the ones behind it in the same flush.
-    func testAnEventBehindASlowOneSaysWhenItHappened() async throws {
-        struct Slow: EventSender {
-            let client: Client
-            func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                try await client.event(track, event)
-            }
-            func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try await client.event(track, event, at: at) }
-        }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [StubProtocol.self]
-        let client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
-        StubProtocol.seen = []
-        StubProtocol.answer = (200, #"{"ok":true}"#)
-        let ended = Date(timeIntervalSinceNow: -9.5)   // under the 10 seconds when the flush begins, over them when its turn comes
-        let box = makeBox(Slow(client: client), store: MemoryOutboxStore([PendingEvent(track: song("a"), event: .play, account: "me"),
-                                                                          PendingEvent(track: song("a"), event: .finish, account: "me", at: ended)]))
+    /// A request that hangs reaches the server late, and the server takes the last of a like and an unlike by their times.
+    func testAnEventBehindASlowOneIsNotSentAsEarlierThanIt() async {
+        let server = SlowServer(), start = server.now
+        let box = Outbox(store: MemoryOutboxStore(), account: "me", sender: server, now: { server.now })
+        box.append(song("a"), .like)
+        server.now += 3
+        box.append(song("a"), .unlike)
+        server.takes = [20, 0]
         await box.flush()
-        let sent = StubProtocol.seen.compactMap { try? JSONSerialization.jsonObject(with: $0.httpBody ?? Data()) as? [String: Any] }
-        XCTAssertEqual(sent.count, 2)
-        XCTAssertEqual(try XCTUnwrap(sent.last?["at"] as? Double), ended.timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertEqual(server.heard.map(\.event), [.like, .unlike])
+        XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [23, 23])
+    }
+
+    /// The same when the one behind it gets through only later. Another account's events have nothing to do with it.
+    func testAnEventLeftOverFromASlowFlushKeepsItsPlace() async {
+        let server = SlowServer(), start = server.now
+        let box = Outbox(store: MemoryOutboxStore(), account: "you", sender: server, now: { server.now })
+        box.append(song("y"), .play)
+        box.setAccount("me", sender: server)
+        box.append(song("a"), .play)
+        server.now += 3
+        box.append(song("a"), .skip)
+        server.takes = [20, nil]
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .offline(.network("offline")))
+        server.now += 3600
+        await box.flush()
+        box.setAccount("you", sender: server)
+        await box.flush()
+        XCTAssertEqual(server.heard.map(\.event), [.play, .skip, .play])
+        XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [23, 23, 0])
+    }
+}
+
+/// Keeps each event under the time it names, or else the time it arrives, on a clock the test moves.
+private final class SlowServer: EventSender, @unchecked Sendable {
+    var now = Date(timeIntervalSince1970: 1_800_000_000)
+    /// How long each request takes, in seconds; nil: it fails. At once when there are no more.
+    var takes: [TimeInterval?] = []
+    var heard: [(event: PlayEvent, at: Date)] = []
+
+    func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) { try hear(event, nil) }
+    func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try hear(event, at) }
+
+    private func hear(_ event: PlayEvent, _ at: Date?) throws(ClientError) {
+        guard let seconds = takes.isEmpty ? 0 : takes.removeFirst() else { throw .network("offline") }
+        now += seconds
+        heard.append((event, at ?? now))
     }
 }

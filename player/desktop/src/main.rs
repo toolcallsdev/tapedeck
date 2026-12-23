@@ -24,6 +24,7 @@
 //!   TAPEDECK_DRAG=<n>,<dy>          after the queue is staged, lift the n-th Next up row and hold it dy px away
 //!   TAPEDECK_SHOT=<file.png>        capture the window (1x, plus <file>@2x.png at Retina scale), then quit
 //!   TAPEDECK_SHOT_AFTER=<seconds>   wait this long before the capture (default 4)
+//!   TAPEDECK_SCROLL=<px>@<seconds>  scroll the page this far down after <seconds> (to capture what is below)
 //!   TAPEDECK_SCROLL_BENCH=1         auto-scroll the page for 5 s and print frame times, then quit (Discover, or a
 //!                                   list page with TAPEDECK_ROUTE, e.g. library: up to 500 rows)
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
@@ -365,6 +366,8 @@ enum Msg {
     FirstFrame,
     /// `TAPEDECK_BOOK`: this one's turn.
     BookStep(Message),
+    /// `TAPEDECK_SCROLL`: this far down.
+    Scroll(f32),
     /// The Bring your library picker closed: the chosen export, or nothing.
     Picked(Option<std::path::PathBuf>),
     /// The profile picture picker closed.
@@ -434,6 +437,27 @@ fn menu_from_env(v: &str) -> Option<Menu> {
         }
         _ => return None,
     })
+}
+
+/// `TAPEDECK_SCROLL`: the page is the one scrollable that is not a side panel.
+struct ScrollPage(f32);
+
+impl iced::advanced::widget::Operation for ScrollPage {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        bounds: iced::Rectangle,
+        _: iced::Rectangle,
+        _: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if bounds.width > window_size().0 / 2.0 {
+            state.scroll_to(iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(self.0) });
+        }
+    }
 }
 
 /// One step of `TAPEDECK_BOOK`, as the button or list row that does it sends it.
@@ -594,6 +618,9 @@ fn boot() -> (Desktop, Task<Msg>) {
     // `TAPEDECK_MENU=delete` on a playlist page: Delete's question ("Delete playlist?"), never the delete itself.
     if env("TAPEDECK_MENU").as_deref() == Some("delete") {
         tasks.push(after(menu_after, Msg::App(Message::DeletePlaylist)));
+    }
+    if let Some((px, secs)) = env("TAPEDECK_SCROLL").and_then(|v| v.split_once('@').and_then(|(px, s)| Some((px.parse().ok()?, s.parse().ok()?)))) {
+        tasks.push(after(secs, Msg::Scroll(px)));
     }
     if env("TAPEDECK_SCROLL_BENCH").is_some() {
         let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
@@ -820,6 +847,7 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             let act = nowplaying::act(&r, &now(&d.app));
             Task::batch(act.into_iter().map(|m| d.app.update(m).map(Msg::App)))
         }
+        Msg::Scroll(px) => iced::advanced::widget::operate(ScrollPage(px)).discard(),
         Msg::BookStep(m) => {
             let (what, a) = (format!("{m:?}"), &d.app);
             let line = a.current_track().map(|t| t.book.as_ref().map_or_else(|| t.title.clone(), |b| format!("{} [{}]", b.title, a.book_line(b))));

@@ -94,7 +94,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
             (head, String::from_utf8(body).unwrap())
         });
-        *LAST.lock().unwrap() = vec![Last { url: c.url(&place_path("b-1"), &[]).into(), token: "secret".into(), body: place_body(61.234, 4.5) }];
+        *LAST.lock().unwrap() = vec![Last { url: c.url(&place_path("b-1"), &[]).into(), token: "secret".into(), body: place_body(61.234, 1.2 + 3.3000000001) }];
         tell();
         let (head, body) = peer.join().unwrap();
         assert!(head[0].starts_with("POST /api/books/b-1/place "), "{head:?}");

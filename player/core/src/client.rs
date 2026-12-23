@@ -921,7 +921,8 @@ pub fn place_path(id: &str) -> String {
     format!("api/books/{}/place", book_id(id))
 }
 pub fn place_body(at: f64, listened: f64) -> serde_json::Value {
-    json!({ "at": (at * 10.0).round() / 10.0, "listened": listened })
+    let tenths = |s: f64| (s * 10.0).round() / 10.0;
+    json!({ "at": tenths(at), "listened": tenths(listened) })
 }
 
 /// How long a library upload of `size` bytes may take before it counts as stalled.

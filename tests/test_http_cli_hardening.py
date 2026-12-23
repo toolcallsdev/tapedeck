@@ -168,6 +168,31 @@ def test_cli_undo_of_an_unfinished_download_is_one_sentence(terminal):
     assert str(stopped.value) == f"job {job} is still running; undo it when it has finished"
 
 
+def test_cli_get_stopped_with_ctrl_c_closes_its_download_and_undo_works(terminal, monkeypatch):
+    import signal
+
+    from tapedeck import cli, service
+    from tapedeck.library import Log
+
+    def fetch(meta, video_id, root):
+        if video_id == "bbbbbbbbbbb":
+            signal.raise_signal(signal.SIGINT)  # what a terminal sends for Ctrl-C
+        path = root / "Artist" / "Album" / f"{video_id}.m4a"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"audio")
+        return path, True
+
+    monkeypatch.setattr(service, "download", fetch)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["get", "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"])
+    [job] = Log().jobs()
+    assert (job["status"], job["done"], job["total"], job["error"]) == ("failed", 1, 3, "stopped before it finished")
+    [song] = Log().job_files(job["id"])
+    assert song.exists()
+    cli.main(["undo", str(job["id"])])
+    assert not song.exists() and Log().job(job["id"])["status"] == "undone"
+
+
 def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monkeypatch):
     import stat
 

@@ -376,11 +376,12 @@ def _scan_async(say) -> None:
 
 
 def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
-            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None) -> tuple[int | None, int, list]:
+            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
+            made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
     done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there."""
+    asked before every song; a PermissionError from it ends the job there. `made` is told the id of a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, []
@@ -430,6 +431,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
         fetched += 1
         if job is None:
             job = log.new_job(label=f"{t.title} — {t.artist}", actor=actor)
+            made(job)
             if actor == "agent":
                 log.ask(job, [x.video_id for x in tracks])
         log.add(job, t.video_id, t.spotify_id, path, {"title": t.title, "artist": t.artist, "album": meta.get("album"),

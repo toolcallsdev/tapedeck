@@ -139,9 +139,15 @@ def cmd_get(a) -> None:
             scanned = True
         print(m, file=sys.stderr if m.startswith(("✗", "navidrome")) else sys.stdout)
 
-    job, done, failed = service.run_job(
-        tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner,
-    )
+    made: list[int] = []
+    try:
+        job, done, failed = service.run_job(
+            tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, made=made.append,
+        )
+    except BaseException:  # Ctrl-C: nothing else would close the job, and a running one can't be undone
+        for job in made:
+            deck.log.update_job(job, status="failed", total=len(tracks), error="stopped before it finished")
+        raise
     if job:
         deck.log.update_job(
             job, status="failed" if failed and not done else "done", total=len(tracks), failed=len(failed),

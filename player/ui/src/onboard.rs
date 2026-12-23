@@ -367,7 +367,7 @@ impl App {
                 o.polls = 0;
                 o.poll_fails = 0;
                 let ask = async move {
-                    c.import_playlist(&link).await.map_err(|e| match e {
+                    c.import_playlist(&link, None).await.map_err(|e| match e {
                         // The server allows one import per person at a time (and a few on the server).
                         tapedeck_core::Error::Status(409) => {
                             "Another playlist is still importing. Wait for it to finish, then press Return again.".to_owned()

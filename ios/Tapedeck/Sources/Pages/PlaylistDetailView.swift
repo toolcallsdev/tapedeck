@@ -190,10 +190,10 @@ struct PlaylistDetailView: View {
         .frame(minHeight: Th.noteH)
     }
 
-    /// Import the failed playlist's link again; the new playlist takes this one's place.
-    private func retry(_ link: String, _ old: String) {
+    /// Import the failed playlist's link again, into the same playlist.
+    private func retry(_ link: String, _ id: String) {
         Task {
-            if case .refused(let words) = await model.importLink(link, replacing: old) {
+            if case .refused(let words) = await model.importLink(link, into: id) {
                 model.show("Can't import that link: \(words)")
             }
         }

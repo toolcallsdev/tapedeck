@@ -799,9 +799,14 @@ impl Client {
         self.delete(&format!("api/my/playlists/{id}")).await
     }
 
-    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link it can't read is `Rejected`.
-    pub async fn import_playlist(&self, link: &str) -> Result<ImportStarted, Error> {
-        self.send_json(reqwest::Method::POST, "api/my/playlists/import", json!({ "link": link })).await
+    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link it can't read is `Rejected`. `into` (Retry): the stopped import to fill up
+    /// instead; an older server doesn't know it and makes a new playlist.
+    pub async fn import_playlist(&self, link: &str, into: Option<&str>) -> Result<ImportStarted, Error> {
+        let mut body = json!({ "link": link });
+        if let Some(pid) = into {
+            body["into"] = json!(pid);
+        }
+        self.send_json(reqwest::Method::POST, "api/my/playlists/import", body).await
     }
 
     /// Append a song to the end of playlist `pid`.

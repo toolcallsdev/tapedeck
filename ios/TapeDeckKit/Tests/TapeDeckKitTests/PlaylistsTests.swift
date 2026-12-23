@@ -231,6 +231,8 @@ final class PlaylistClientTests: XCTestCase {
         XCTAssertEqual(r.httpMethod, "POST")
         XCTAssertEqual(r.url?.path, "/api/my/playlists/import")
         XCTAssertEqual(try body(r) as? [String: String], ["link": link])
+        _ = try await client.importPlaylist(link: link, into: "td-31baa18e9403") // Retry
+        XCTAssertEqual(try body(sent()) as? [String: String], ["link": link, "into": "td-31baa18e9403"])
 
         // The live server's 400 for a link it can't read: the page shows its words.
         StubProtocol.answer = (400, #"{"error":"Paste a YouTube Music, Spotify or Apple Music playlist link"}"#)

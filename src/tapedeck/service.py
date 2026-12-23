@@ -1969,7 +1969,7 @@ class Deck:
              "account": self.account,
              "permissions": self.perms}
         if self.scope == "owner":
-            s.update(downloads=self.log.count() if self.admin else len(self._library_rows()), private_rules=len(self.rules_list),
+            s.update(downloads=len(self._library_rows()) if self._owners_rules else self.log.count(), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
                      library=str(config.library()), vpn_switch_requested=health["switch_requested"])
             if self.admin:

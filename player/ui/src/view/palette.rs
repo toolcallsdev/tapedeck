@@ -112,8 +112,9 @@ impl App {
             border: th::border(th::fade(th::LINE, a), th::R_ICON_BUTTON),
             ..Default::default()
         });
+        let src_seg: Option<El<'_>> = self.full_search().then(|| src_seg.into());
         let seg = container(
-            row(Filter::ALL.iter().map(|&f| {
+            row(self.search_filters().iter().map(|&f| {
                 let on = self.palette.filter == f;
                 button(w::t(f.label(), th::LABEL, th::fade(if on { th::TEXT } else { th::TEXT_2 }, a)))
                     .padding([th::SEGMENT_PAD_Y, th::S12])

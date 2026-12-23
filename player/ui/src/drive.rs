@@ -584,6 +584,34 @@ fn search_and_messages_show_over_the_full_screen_player() {
     }
 }
 
+/// A server from before 0.6.0 answers a search on Spotify with YouTube's songs, and refuses one for playlists. Neither is
+/// offered there, nor still asked for when it was chosen on another server.
+#[test]
+fn an_older_server_is_not_asked_for_spotify_or_playlists() {
+    for role in [Some("owner"), None] {
+        let new = role.is_some();
+        let mut d = home(Size::new(1440.0, 900.0));
+        d.app.search_source = palette::SearchSource::Spotify;
+        d.app.palette.filter = Filter::Playlists;
+        let who = tapedeck_core::WhoAmI { scope: "owner".into(), account: "owner".into(), role: role.map(Into::into), ..Default::default() };
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(who)));
+        let asks = (d.app.search_source.api_value(), d.app.palette.filter.kind());
+        assert_eq!(asks, if new { ("spotify", Some("playlists")) } else { ("youtube", None) });
+        d.app.route = Route::NowPlaying; // no page behind the pane that has these words
+        let _ = d.app.update(Message::CommandPalette(true));
+        d.settle();
+        assert!(!d.find("Albums").is_empty(), "the pane is open");
+        for word in ["Spotify", "Playlists"] {
+            assert_eq!(!d.find(word).is_empty(), new, "{word}, newer server: {new}");
+        }
+        d.app.palette.filter = Filter::Artists;
+        let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        let (key, modified_key) = (K::Named(Named::Tab), K::Named(Named::Tab));
+        let _ = d.app.update(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers: Modifiers::default(), text: None, repeat: false }, false));
+        assert_eq!(d.app.palette.filter, if new { Filter::Playlists } else { Filter::All }, "\u{21e5} goes on to the next filter on screen");
+    }
+}
+
 /// Nothing on a resting page asks for another frame: an idle app costs no power.
 #[test]
 fn every_page_comes_to_rest() {

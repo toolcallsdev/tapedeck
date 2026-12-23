@@ -1768,6 +1768,16 @@ impl App {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
     }
 
+    /// Search can ask Spotify, for playlists and for videos. An older server, which sends no role, may answer with
+    /// YouTube's songs all the same, or refuse.
+    pub(crate) fn full_search(&self) -> bool {
+        self.whoami.as_ref().is_none_or(|w| w.role.is_some())
+    }
+
+    pub(crate) fn search_filters(&self) -> &'static [Filter] {
+        if self.full_search() { &Filter::ALL } else { &[Filter::All, Filter::Songs, Filter::Albums, Filter::Artists] }
+    }
+
     /// May open the admin dashboard. A server without one sends no role.
     pub(crate) fn is_admin(&self) -> bool {
         self.whoami.as_ref().and_then(|w| w.role.as_deref()).is_some_and(|r| matches!(r, "owner" | "admin"))
@@ -3409,6 +3419,13 @@ impl App {
             Message::WhoAmILoaded(_, r) => {
                 if let Ok(w) = &r {
                     self.whoami = Some(w.clone());
+                }
+                if !self.full_search() {
+                    // Chosen on another server, or before this one was known.
+                    self.search_source = palette::SearchSource::YouTube;
+                    if self.palette.filter == Filter::Playlists {
+                        self.palette.filter = Filter::All;
+                    }
                 }
                 let picture = self.want_avatar();
                 if self.account.is_some() {
@@ -5811,7 +5828,8 @@ impl App {
                 Task::none()
             }
             K::Named(Named::Tab) => {
-                let f = if m.shift() { self.palette.filter.prev() } else { self.palette.filter.next() };
+                let of = self.search_filters();
+                let f = if m.shift() { self.palette.filter.prev(of) } else { self.palette.filter.next(of) };
                 self.update(Message::PaletteFilter(f))
             }
             // ↵ in the field arrives as the input's submit; with the field blurred it arrives here.

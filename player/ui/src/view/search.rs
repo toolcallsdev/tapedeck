@@ -30,15 +30,18 @@ impl App {
             return empty(icon::SEARCH, "Search for music", "Songs, albums, artists and playlists. You can paste a link too.", None);
         }
         let filter = self.palette.filter;
+        let filters = self.search_filters();
         let chips = fx::tabs(
-            Filter::ALL.iter().map(|&f| (f.label(), Some(Message::PaletteFilter(f)))),
-            Filter::ALL.iter().position(|&f| f == filter).unwrap_or(0),
+            filters.iter().map(|&f| (f.label(), Some(Message::PaletteFilter(f)))),
+            filters.iter().position(|&f| f == filter).unwrap_or(0),
             TabsLook::Chips,
         );
-        let source = w::seg(
-            SearchSource::ALL.iter().map(|&s| (s.label(), Some(Message::SearchSource(s)))).collect(),
-            SearchSource::ALL.iter().position(|&s| s == self.search_source).unwrap_or(0),
-        );
+        let source = self.full_search().then(|| -> El<'_> {
+            w::seg(
+                SearchSource::ALL.iter().map(|&s| (s.label(), Some(Message::SearchSource(s)))).collect(),
+                SearchSource::ALL.iter().position(|&s| s == self.search_source).unwrap_or(0),
+            )
+        });
         let head = container(row![chips, Space::new().width(Length::Fill), source].align_y(iced::Center))
             .padding(Padding { top: th::S16, right: th::PANEL_INSET_R, bottom: th::S16, left: th::PANEL_INSET_L });
         let body = match &self.search {

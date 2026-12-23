@@ -174,11 +174,13 @@ impl App {
             let on = self.audio.output_device().unwrap_or_else(|| "Follows this computer".to_owned());
             playback.push(opt("Speaker", Some(on), act("Change", Some(Message::SpeakerMenu(true)))));
         }
-        playback.push(opt(
-            "Show videos in search",
-            Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),
-            w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
-        ));
+        if self.full_search() {
+            playback.push(opt(
+                "Show videos in search",
+                Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),
+                w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
+            ));
+        }
         c = c.push(group("Playback", playback));
 
         let mut taste = Vec::new();

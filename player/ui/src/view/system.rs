@@ -140,7 +140,9 @@ impl App {
         if let Some(proxy_sect) = self.proxy_section(s) {
             sections.push(proxy_sect);
         }
-        sections.push(sect("Search", None, search));
+        if self.full_search() {
+            sections.push(sect("Search", None, search));
+        }
         sections.push(sect("Genius", None, genius));
         sections.push(sect("Move to Tapedeck", None, import));
         sections

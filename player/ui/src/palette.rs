@@ -62,11 +62,12 @@ impl Filter {
             Filter::Playlists => Some("playlists"),
         }
     }
-    pub fn next(self) -> Filter {
-        Filter::ALL[(self as usize + 1) % Filter::ALL.len()]
+    /// The next of the filters on screen (`App::search_filters`).
+    pub fn next(self, of: &[Filter]) -> Filter {
+        of[(self as usize + 1) % of.len()]
     }
-    pub fn prev(self) -> Filter {
-        Filter::ALL[(self as usize + Filter::ALL.len() - 1) % Filter::ALL.len()]
+    pub fn prev(self, of: &[Filter]) -> Filter {
+        of[(self as usize + of.len() - 1) % of.len()]
     }
 }
 
@@ -524,9 +525,9 @@ mod tests {
 
     #[test]
     fn filter_cycles_both_ways() {
-        assert_eq!(Filter::All.next(), Filter::Songs);
-        assert_eq!(Filter::Playlists.next(), Filter::All);
-        assert_eq!(Filter::All.prev(), Filter::Playlists);
+        assert_eq!(Filter::All.next(&Filter::ALL), Filter::Songs);
+        assert_eq!(Filter::Playlists.next(&Filter::ALL), Filter::All);
+        assert_eq!(Filter::All.prev(&Filter::ALL), Filter::Playlists);
         assert_eq!(Filter::Songs.kind(), Some("songs"));
         assert_eq!(Filter::Playlists.kind(), Some("playlists"));
         assert_eq!(Filter::All.kind(), None);

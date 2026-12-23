@@ -33,7 +33,7 @@ final class LibraryClientTests: XCTestCase {
         let r = try XCTUnwrap(StubProtocol.seen.first)
         XCTAssertEqual(r.httpMethod, "GET")
         XCTAssertEqual(r.url?.path, "/api/library")
-        XCTAssertEqual(r.url?.query, "limit=500")
+        XCTAssertEqual(r.url?.query, "limit=5000")
         XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
     }
 

@@ -1960,7 +1960,7 @@ impl App {
         let session = self.session_gen;
         let (a, b, c) = (self.client.clone(), self.client.clone(), self.client.clone());
         Task::batch([
-            Task::perform(async move { a.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
+            Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             Task::perform(async move { b.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r)),
             Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
         ])
@@ -2107,7 +2107,7 @@ impl App {
             Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
             Route::Library => {
                 let c = self.client.clone();
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let c = self.client.clone();
@@ -2628,7 +2628,7 @@ impl App {
                 if !matches!(self.library, Load::Ready(_)) {
                     self.library = Load::Loading;
                 }
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let session = self.session_gen;

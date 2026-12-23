@@ -130,7 +130,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
 | GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
-| GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`) |
+| GET | `/api/library?limit=200` | tapedeck's downloads, newest first, 5000 at most (owner also gets `path`) |
 | GET | `/api/likes` | `[Track]` |
 | GET | `/api/dislikes?limit=200` | the songs you don't want recommended, the last one first: `[{at, track}]` (`at` in seconds, 1000 at most). Your own account only; the agent token gets 403 |
 | DELETE | `/api/dislikes/{video_id}` | take it back: the song may be recommended again, and it does not become liked → `{removed: 1}`, or 404 when it isn't on the list |

@@ -1,6 +1,8 @@
 """Downloads from the request to the file on the disk: the worker, the tags and the record of what was saved. Only
 YouTube is made up."""
+import re
 import struct
+from pathlib import Path
 
 import pytest
 import requests
@@ -174,3 +176,15 @@ def test_what_someone_is_downloading_stops_when_their_account_is_shut(songs, dec
     assert (omars["status"], omars["done"]) == ("done", 1)
     assert (saras["status"], saras["done"]) == ("failed", 1 if when == "running" else 0)
     assert saras["error"] == "This account was turned off or deleted"
+
+
+def test_every_downloaded_song_is_listed_not_only_the_newest(deck_env):
+    """Wherever the web app reads the downloads it takes the answer for all of them: the count, Find, Play, the albums."""
+    owner, log = World().owner, library.Log()
+    job = log.new_job("Albums", status="done")
+    for i in range(1300):
+        log.add(job, f"v{i:010}", None, Path(f"/music/Band/Album {i // 13}/{i}.m4a"), {"title": f"Song {i}"})
+    app = (Path(service.__file__).parent / "web/app.js").read_text()
+    asked = re.findall(r'"(/api/library[^"]*)"', app)
+    assert len(asked) >= 4
+    assert {url: len(owner.ok("GET", url)) for url in asked} == dict.fromkeys(asked, 1300)

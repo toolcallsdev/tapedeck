@@ -78,6 +78,8 @@ pub struct Queue {
     generation: u64,
     fetching: bool,
     play_when_fetched: bool,
+    /// Where the song was when Next found nothing after it: it plays on, and is left once Autoplay's pick starts.
+    left_at: f64,
     sent_play: bool,
     sent_finish: bool,
     /// The Queue page's "Autoplay, when the queue ends" switch, off.
@@ -241,6 +243,7 @@ impl Queue {
         let Some(id) = self.tracks.get(index).and_then(vid).map(str::to_owned) else { return };
         self.current = Some(index);
         self.play_when_fetched = false;
+        self.left_at = f64::MAX;
         self.sent_play = false;
         self.sent_finish = false;
         out.push(Effect::Load { index, video_id: id, play });
@@ -342,6 +345,7 @@ impl Queue {
             self.fetching = false;
             let play = std::mem::take(&mut self.play_when_fetched);
             if play && self.current.is_some_and(|i| i + 1 >= self.tracks.len()) {
+                self.leave_current(self.left_at, &mut out);
                 self.load(0, true, &mut out);
             }
             return out;
@@ -368,6 +372,7 @@ impl Queue {
         let play = std::mem::take(&mut self.play_when_fetched);
         self.fetching = false;
         if play && at_end && got {
+            self.leave_current(self.left_at, &mut out);
             self.load(i + 1, true, &mut out);
         } else if play && !got {
             out.push(Effect::Pause);
@@ -386,6 +391,7 @@ impl Queue {
         // Under Repeat All the end of the queue goes back to the first song, answer or no answer.
         if self.repeat == Repeat::All {
             let mut out = Vec::new();
+            self.leave_current(self.left_at, &mut out);
             self.load(0, true, &mut out);
             return out;
         }
@@ -499,14 +505,21 @@ impl Queue {
     }
 
     pub fn next(&mut self, position: f64) -> Vec<Effect> {
+        // Autoplay is off and nothing follows: this song plays on.
+        if self.autoplay_off && self.is_last() { Vec::new() } else { self.move_on(position) }
+    }
+
+    fn move_on(&mut self, position: f64) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(i) = self.current else { return out };
-        self.leave_current(position, &mut out);
         if i + 1 < self.tracks.len() {
+            self.leave_current(position, &mut out);
             self.load(i + 1, true, &mut out);
         } else if self.repeat == Repeat::All {
+            self.leave_current(position, &mut out);
             self.load(0, true, &mut out);
         } else {
+            self.left_at = position;
             self.top_up(true, &mut out);
         }
         out
@@ -578,7 +591,7 @@ impl Queue {
             }
             return out;
         }
-        out.extend(self.next(f64::MAX));
+        out.extend(self.move_on(f64::MAX));
         out
     }
 }

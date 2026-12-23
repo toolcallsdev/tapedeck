@@ -93,8 +93,8 @@ final class Player {
                 // next song must not start out loud either.
                 if reason == .oldDeviceUnavailable, let self {
                     self.isPlaying ? self.pause() : self.queue.paused()
-                    // Nor the song that a call stopped. Only when the phone itself is all that is left: headphones that stay
-                    // change their kind of connection for a call.
+                    // Nor may the song that a call stopped, once the phone itself is all that is left. Headphones that stay change
+                    // their kind of connection for a call, which may be reported the same way.
                     if Self.onBuiltInSpeaker { self.resumeAfterInterruption = false }
                 }
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
@@ -446,8 +446,8 @@ final class Player {
     private func streamFailed(_ track: Track, _ problem: String, reached: Bool) {
         let later = upcoming
         let kept = reached ? nil : later.firstIndex { deckSong($0, playing: false)?.url.isFileURL == true }
-        let hasNext = reached ? queue.canSkipForward : kept != nil
-        switch TransportRules.failureAction(hasNext: hasNext && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
+        let follows = reached ? queue.canSkipForward : kept != nil
+        switch TransportRules.failureAction(hasNext: follows && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
             if let kept {
@@ -501,7 +501,7 @@ final class Player {
             return
         }
         Task {
-            let (problem, reached) = await Self.streamProblem(client, id)
+            let (problem, reached) = (try? await Self.streamProblem(client, id)) ?? ("Can't reach the server.", false)
             guard current?.videoId == id, loadFailed, isPlaying else { return }
             if problem == nil, retriedID != id {
                 retriedID = id
@@ -517,38 +517,36 @@ final class Player {
     private func askAhead(_ id: String) {
         guard !Self.demo, let client else { return }
         Task {
-            let (problem, reached) = await Self.streamProblem(client, id)
-            if reached, let problem { refused = (id, problem) }
+            if let said = try? await Self.streamProblem(client, id), said.reached, let problem = said.problem { refused = (id, problem) }
         }
     }
 
-    /// A stream that hasn't produced half a second of audio 20 s after it started is checked once.
+    /// A stream that hasn't produced half a second of audio 20 s after it started is checked once. Without a connection it is left
+    /// alone: the song may still start when the signal is back.
     private func watchStart(_ track: Track) {
         startCheck?.cancel()
         guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            let (problem, reached) = await Self.streamProblem(client, id)
-            guard !Task.isCancelled, let problem, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            self.streamFailed(track, problem, reached: reached)
+            guard let said = try? await Self.streamProblem(client, id), let problem = said.problem, !Task.isCancelled,
+                  self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
+            self.streamFailed(track, problem, reached: said.reached)
         }
     }
 
-    /// Asks the stream for its first bytes to learn why it won't play. No problem: it answers fine.
-    nonisolated static func streamProblem(_ client: Client, _ id: String) async -> (problem: String?, reached: Bool) {
+    /// Asks the stream for its first bytes to learn why it won't play. No problem: it answers fine. Throws without a connection. An
+    /// address that is dead from here (the home address on mobile data) only shows as a timeout, like a slow song: `reached` is false.
+    nonisolated static func streamProblem(_ client: Client, _ id: String) async throws -> (problem: String?, reached: Bool) {
         var req = URLRequest(url: client.streamURL(id), timeoutInterval: 25)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             return (code < 400 ? nil : TransportRules.errorMessage(status: code, body: data), true)
-        } catch {
-            // The home address on mobile data answers nothing at all; that too only shows as a timeout.
-            if (error as? URLError)?.code == .timedOut, (try? await client.health()) != nil {
-                return ("The server didn't start the stream in time.", true)
-            }
-            return ("Can't reach the server.", false)
+        } catch let error as URLError where error.code == .timedOut {
+            let alive = (try? await client.health()) != nil
+            return (alive ? "The server didn't start the stream in time." : "Can't reach the server.", alive)
         }
     }
 }

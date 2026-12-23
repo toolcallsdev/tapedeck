@@ -96,7 +96,11 @@ jobs:
         working-directory: player
         run: cargo build --release -p tapedeck-desktop
 
+      # Only this file: by default it searches every folder, and on a Mac the Rust cache brings back a disk image
+      # folder whose link leads into /Applications, so it read all of Xcode (18 minutes to hours).
       - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
 
       - uses: actions/download-artifact@v8.0.2
         if: matrix.target == 'windows'

@@ -370,6 +370,18 @@ def test_a_link_that_has_ended_is_not_taken(client, wire):
         client.delete("/api/backrooms", headers=H)
 
 
+def test_disconnect_in_an_app_whose_own_link_has_ended_leaves_the_one_that_works(client, wire):
+    """Computer A connected, then B: the server has B's link, and Disconnect on A is about A's."""
+    new = {**LINK, "token": TOKEN[:-1] + "b"}
+
+    def disconnect(link):
+        return client.delete(f"/api/backrooms?linked={hashlib.sha256(link['token'].encode()).hexdigest()}", headers=H).json()["connected"]
+    client.put("/api/backrooms", headers=H, json=new)
+    assert disconnect(LINK) is True
+    assert now(client, SONG).json() == {"shared": True}, "phones go on showing in the Backrooms"
+    assert disconnect(new) is False
+
+
 def test_pause_in_an_app_whose_own_link_has_ended_still_stops_the_sharing(client, wire):
     """That app still says "Connected", and "Sharing is paused" after the press: the link that took its place has to stop."""
     old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}

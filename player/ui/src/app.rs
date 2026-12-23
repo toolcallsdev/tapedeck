@@ -494,6 +494,8 @@ pub enum Message {
     /// "Retry now" on the offline banner.
     RetryNow,
     HealthChecked(Result<Health, String>),
+    /// Does the server still answer by itself? Asked when a proxy in front of it may have answered for it (the session).
+    StillThere(u64, bool),
     // List pages
     OpenMenu(Option<Menu>),
     RowAction(usize, RowAct),
@@ -1019,6 +1021,9 @@ pub struct App {
     history: Vec<Route>,
     forward: Vec<Route>,
     pub(crate) login: (String, String, String, Option<String>),
+    /// The server ended the session, not the person: the account it was, empty when that was not known yet. `None` again once
+    /// somebody signs in.
+    pub session_ended: Option<String>,
     /// Is there a tapedeck server at the typed address, and which check is the latest.
     pub(crate) login_health: Load<Health>,
     health_seq: u64,
@@ -1410,6 +1415,8 @@ pub(crate) fn signed_out(e: &str) -> bool {
     e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
+pub(crate) const SIGNED_OUT: &str = "You were signed out. Sign in again.";
+
 /// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
 fn needs_update(e: &str, what: &str) -> Option<String> {
     (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
@@ -1462,6 +1469,7 @@ impl App {
             history: Vec::new(),
             forward: Vec::new(),
             login: (base, String::new(), String::new(), None),
+            session_ended: None,
             login_health: Load::Idle,
             health_seq: 0,
             feed: Load::Idle,
@@ -1824,9 +1832,33 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
-    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-    fn ask_if_refused(&self, e: &str) -> Task<Message> {
-        if e.contains("403") { self.load_whoami() } else { Task::none() }
+    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now. Or the session is over,
+    /// which a song's stream only gives as a number. A proxy answers 502 and the like for a server that is gone, and so does Tapedeck
+    /// when YouTube fails (500 is only ever its own): ask which.
+    fn ask_if_refused(&mut self, e: &str) -> Task<Message> {
+        if signed_out(e) {
+            return self.session_over(SIGNED_OUT);
+        }
+        if e.contains("server said 5") && !e.contains("server said 500") && self.offline.is_none() {
+            let (c, session) = (self.client.clone(), self.session_gen);
+            return Task::perform(async move { c.health().await.is_ok() }, move |up| Message::StillThere(session, up));
+        }
+        if e.contains("403") || e.contains("401") { self.load_whoami() } else { Task::none() }
+    }
+
+    /// The server ended this session, nobody here did: the sign-in page says why, and a jam this person hosts goes on.
+    pub(crate) fn session_over(&mut self, why: &str) -> Task<Message> {
+        let who = self.account_id().unwrap_or_default().to_owned();
+        self.social.jam = None;
+        let out = self.update(Message::SignOut);
+        self.login.3 = Some(why.to_owned());
+        self.session_ended = Some(who);
+        out
+    }
+
+    /// The signed-in account, once the server said which it is.
+    pub fn account_id(&self) -> Option<&str> {
+        self.whoami.as_ref().map(|w| w.account.as_str())
     }
 
     /// What this account may do here; a server without such a setting allows everything.
@@ -3147,6 +3179,8 @@ impl App {
                 Task::perform(
                     async move {
                         let c = Client::new(&base, None).map_err(err)?;
+                        let base = c.moved_to().await.map_err(err)?.unwrap_or(base);
+                        let c = Client::new(&base, None).map_err(err)?;
                         let l = c.login(&user, &pass).await.map_err(|e| match e {
                             tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
                             tapedeck_core::Error::Status(429) | tapedeck_core::Error::Said(429, _) => "Too many tries. Wait 10 minutes.".to_owned(),
@@ -3159,6 +3193,7 @@ impl App {
             }
             Message::LoginDone(Ok(s)) => {
                 self.session_gen += 1;
+                self.session_ended = None;
                 self.store.save(&s);
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
@@ -3572,10 +3607,10 @@ impl App {
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
             // Playing on would lose every play and like without a word.
             Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
-                let out = self.update(Message::SignOut);
-                self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
-                out
+                self.whoami = Some(w);
+                self.session_over("Your listening history is encrypted. Sign in with your username and password to open it.")
             }
+            Message::WhoAmILoaded(_, Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),
             Message::WhoAmILoaded(session, r) => {
                 let mut ask = Task::none();
                 if let Ok(w) = &r {
@@ -4016,7 +4051,7 @@ impl App {
             | Message::LikeSaved(s, _, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
-                self.update(Message::SignOut)
+                self.session_over(SIGNED_OUT)
             }
             Message::LikeSaved(session, _, _, _) if session != self.session_gen => Task::none(),
             Message::LikeSaved(_, t, on, r) => {
@@ -5021,6 +5056,12 @@ impl App {
                     Task::none()
                 }
             },
+            Message::StillThere(session, up) => {
+                if !up && session == self.session_gen {
+                    self.go_offline();
+                }
+                Task::none()
+            }
             Message::OpenMenu(m) => {
                 self.menu = m;
                 self.undo_confirm = None;
@@ -5684,7 +5725,7 @@ impl App {
     /// has to run.
     fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
-            return self.update(Message::SignOut);
+            return self.session_over(SIGNED_OUT);
         }
         // No answer at all: the server is unreachable, not this page.
         if e.starts_with("network") {
@@ -5805,7 +5846,7 @@ impl App {
                 if failed_to_start && self.social.jam.is_none() {
                     self.audio.pause();
                 }
-                return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
+                return Task::batch([self.run(fx), tip, self.ask_if_refused(&e), self.error_toast(msg, Message::RetryPlay)]);
             }
         }
         Task::batch([self.run(fx), tip])
@@ -8783,6 +8824,37 @@ mod tests {
         assert!(app.queue.current().is_none() && calls.borrow().paused);
     }
 
+    /// A new password, encryption or an admin ended this session from another device. What the app asks by itself while a page
+    /// just stays open is enough to say so, instead of one song after the other that "could not be loaded".
+    #[test]
+    fn a_session_ended_elsewhere_leads_to_the_sign_in_page_and_says_why() {
+        for (e, out) in [("signed out (401)", true), ("server said 500", false)] {
+            for k in 0..4 {
+                let (mut app, calls) = test_app();
+                let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+                let _ = app.update(match k {
+                    0 => Message::Reported(0, Err(e.into())),
+                    1 => so(crate::social::Msg::Jams(Err(e.into()))),
+                    2 => Message::WhoAmILoaded(0, Err(e.into())),
+                    _ => Message::HistoryLoaded(0, Err(e.into())),
+                });
+                assert_eq!((app.route == Route::Login, app.login.3.is_some()), (out, out), "answer {k}: {e}");
+                assert_eq!(app.queue.current().is_none() && calls.borrow().paused, out, "answer {k}: {e}");
+            }
+        }
+        // A song's stream only gives a number, and nothing else may be asked for a while: the app asks who this is.
+        let asks = |e: &str| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            {
+                let mut c = calls.borrow_mut();
+                (c.error, c.finished) = (Some(e.into()), true);
+            }
+            app.update(Message::Tick(Instant::now())).units()
+        };
+        assert_eq!(asks("server said 401"), asks("server said 500") + 1);
+    }
+
     fn entry(id: i64, ts: f64) -> HistoryEntry {
         HistoryEntry {
             id,
@@ -9136,6 +9208,27 @@ mod tests {
         assert!(matches!(app.login_health, Load::Loading));
     }
 
+    /// music.example.com, typed as in a browser: a proxy there only sends http on to https. The password goes to the address that
+    /// answers, never to the first one, and that address is kept. (Two ports stand in for http and https.)
+    #[test]
+    fn signing_in_at_an_address_that_sends_on_goes_to_the_one_that_answers() {
+        let at = |c: &Client| c.url("", &[]).as_str().trim_end_matches('/').to_owned();
+        let inside = at(&answering("200 OK", serde_json::json!({ "ok": true, "name": "tapedeck", "token": "tok" })).0);
+        for moved in ["301 Moved Permanently", "308 Permanent Redirect"] {
+            let (outside, asked) = answering(format!("{moved}\r\nLocation: {inside}/api/health").leak(), serde_json::json!({}));
+            for typed in [at(&outside), inside.clone()] {
+                let (mut app, _) = test_app();
+                let _ = app.update(Message::SignOut);
+                let _ = app.update(Message::LoginField(LoginField::Base, typed.replace("http://", "")));
+                let _ = app.update(Message::LoginField(LoginField::Password, "maya-pass-1".into()));
+                let Some(Message::LoginDone(Ok(s))) = run(app.update(Message::LoginSubmit), 1).pop() else { panic!("{moved}: not signed in at {typed}") };
+                assert_eq!(s.base, inside, "{moved}: {typed}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|(line, _)| line == "GET /api/health"), "{moved}: the password went to the address that only sends on: {asked:?}");
+        }
+    }
+
     #[test]
     fn offline_blocks_play_until_the_server_answers() {
         let (mut app, calls) = test_app();
@@ -9159,6 +9252,25 @@ mod tests {
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// Behind Tailscale Serve, Caddy or nginx a server that is not running answers 502: it is away, as without them. Tapedeck says 502
+    /// too, when YouTube refuses. Then it is there: no banner, and Play works.
+    #[test]
+    fn a_502_is_the_server_being_away_unless_it_still_answers() {
+        for (health, away) in [("502 Bad Gateway", true), ("200 OK", false)] {
+            let (mut app, _) = test_app();
+            app.client = answering(health, serde_json::json!({ "ok": true, "name": "tapedeck" })).0;
+            for failed in [lists(&app, Err("server said 502".into())), Message::Reported(0, Err("server said 502".into()))] {
+                app.offline = None;
+                let asks = app.update(failed.clone());
+                assert!(app.offline.is_none(), "not before it is known: Play would do nothing");
+                for m in run(asks, 1) {
+                    let _ = app.update(m);
+                }
+                assert_eq!(app.offline.is_some(), away, "{failed:?}, and /api/health says {health}");
+            }
+        }
     }
 
     /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.

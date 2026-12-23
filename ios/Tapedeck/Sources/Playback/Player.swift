@@ -21,6 +21,8 @@ final class Player {
     /// Moves on whenever the songs after the current one change, so a page listing them draws again.
     private(set) var queueRevision = 0
     private(set) var hasPrevious = false
+    /// Goes up when a song runs out by itself. The sleep timer watches it: a song on repeat ends without `current` changing.
+    private(set) var songsEnded = 0
     /// A short line about a song that was skipped or couldn't play; it clears itself.
     private(set) var notice: String?
 
@@ -242,6 +244,7 @@ final class Player {
 
     /// The deck moved on to the queued song by itself (gapless or a crossfade).
     private func songAdvanced(to id: String) {
+        songsEnded += 1
         queue.finished()
         queueRevision += 1
         guard let track = queue.current, track.videoId == id else { loadCurrent(); return }   // the queue disagrees: play its song
@@ -254,6 +257,7 @@ final class Player {
 
     /// A song reached its end with nothing queued behind it: the next song loads, or the queue stops at the end.
     private func songEnded() {
+        songsEnded += 1
         if queue.finished() {
             loadCurrent()
         } else {

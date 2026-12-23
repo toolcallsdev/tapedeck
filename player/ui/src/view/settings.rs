@@ -174,6 +174,13 @@ impl App {
             let on = self.audio.output_device().unwrap_or_else(|| "Follows this computer".to_owned());
             playback.push(opt("Speaker", Some(on), act("Change", Some(Message::SpeakerMenu(true)))));
         }
+        if self.audio.has_spatial() {
+            playback.push(opt(
+                "Spatial Audio",
+                Some("Your AirPods place the music around you. Choose how in Control Center while it plays".to_owned()),
+                w::toggle(self.spatial, Some(Message::SetSpatial(!self.spatial))),
+            ));
+        }
         playback.push(opt(
             "Show videos in search",
             Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),

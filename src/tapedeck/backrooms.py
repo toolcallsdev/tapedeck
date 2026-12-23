@@ -26,7 +26,7 @@ ORIGIN = "https://thebackrooms.app"
 TOKEN = re.compile(r"\Abr_app_[0-9a-f-]{36}\.[\w-]{43}\Z", re.IGNORECASE)
 USERNAME = re.compile(r"\A[a-z0-9_]{3,20}\Z")
 VIDEO = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
-UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]")
+UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff]")
 KEEPALIVE = 100.0  # seconds between updates while a song plays; Backrooms drops activity after 180
 DRIFT_MS = 2000  # a reported position this far from the expected one is a seek
 MAX_MS = 2147483647
@@ -66,7 +66,7 @@ def _origin(base) -> str | None:
 
 
 def _label(value) -> str | None:
-    """Backrooms takes at most 180 UTF-16 units with no control or direction-override characters."""
+    """Backrooms takes at most 180 UTF-16 units with no control, direction-override or half characters."""
     if not isinstance(value, str):
         return None
     out, left = [], 180

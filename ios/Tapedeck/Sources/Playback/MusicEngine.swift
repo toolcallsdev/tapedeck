@@ -158,6 +158,8 @@ final class QueueDeck: MusicDeck {
 
     private func item(_ song: DeckSong) -> AVPlayerItem {
         let item = AVPlayerItem(url: song.url)
+        // Stereo too: without it iOS offers Spatial Audio only for multichannel music, which this never is.
+        item.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
         if let end = song.end { item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600) }
         let status = item.observe(\.status, options: [.new]) { [weak self, weak item] _, _ in
             guard let item, item.status == .failed else { return }

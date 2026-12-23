@@ -584,19 +584,26 @@ fn search_and_messages_show_over_the_full_screen_player() {
     }
 }
 
-/// A server from before 0.6.0 answers a search on Spotify with YouTube's songs, and refuses one for playlists. Neither is
-/// offered there, nor still asked for when it was chosen on another server.
+/// A server as old as the one in 0.5.2 answers a search on Spotify with YouTube's songs, and refuses one for playlists.
+/// Neither is offered there, nor still asked for when it was chosen on another server. 0.2.2 can do both, though it sends no
+/// role either and gives its version as 0.2.1, like the older ones: what it has more is the privacy settings.
 #[test]
 fn an_older_server_is_not_asked_for_spotify_or_playlists() {
-    for role in [Some("owner"), None] {
-        let new = role.is_some();
+    for (role, privacy_settings) in [(Some("owner"), "200 OK"), (None, "200 OK"), (None, "403 Forbidden"), (None, "404 Not Found")] {
+        let new = privacy_settings != "404 Not Found";
         let mut d = home(Size::new(1440.0, 900.0));
+        (d.app.client, _) = answering(privacy_settings, serde_json::json!({"visitor_reporting": true, "has_visitor_id": false}));
         d.app.search_source = palette::SearchSource::Spotify;
         d.app.palette.filter = Filter::Playlists;
         let who = tapedeck_core::WhoAmI { scope: "owner".into(), account: "owner".into(), role: role.map(Into::into), ..Default::default() };
-        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(who)));
+        for answer in run(d.app.update(Message::WhoAmILoaded(0, Ok(who))), 1) {
+            let _ = d.app.update(answer);
+        }
         let asks = (d.app.search_source.api_value(), d.app.palette.filter.kind());
-        assert_eq!(asks, if new { ("spotify", Some("playlists")) } else { ("youtube", None) });
+        assert_eq!(asks, if new { ("spotify", Some("playlists")) } else { ("youtube", None) }, "{role:?}, {privacy_settings}");
+        d.app.route = Route::Settings;
+        d.settle();
+        assert_eq!(!d.find("Show videos in search").is_empty(), new, "{role:?}, {privacy_settings}");
         d.app.route = Route::NowPlaying; // no page behind the pane that has these words
         let _ = d.app.update(Message::CommandPalette(true));
         d.settle();

@@ -1884,6 +1884,11 @@ impl App {
         self.position = s;
     }
 
+    /// The music stopped because the last song ended, and Play has nothing to go on to.
+    fn queue_over(&self) -> bool {
+        !self.audio.is_playing() && (self.held_at_end || self.audio.is_finished()) && self.queue.is_last()
+    }
+
     pub(crate) fn play_state(&mut self, on: bool) {
         match (on, self.audio.is_playing()) {
             (true, false) => self.audio.play(),
@@ -3649,6 +3654,10 @@ impl App {
                     Task::none()
                 }
             },
+            Message::TogglePlay if self.queue_over() => {
+                let fx = self.queue.replay();
+                self.run(fx)
+            }
             Message::TogglePlay if self.held_at_end && !self.audio.is_playing() => {
                 // Stopped by the sleep timer at the end of a song: Play goes on to the next one.
                 self.held_at_end = false;
@@ -4559,7 +4568,7 @@ impl App {
             Message::WindowZoom => window::latest().and_then(window::toggle_maximize),
             Message::PlayMixCard(si) => {
                 let Some(title) = self.feed.ready().and_then(|f| f.shelves.get(si)).map(|s| s.title.clone()) else { return Task::none() };
-                if self.playing_from.as_ref() == Some(&title) && self.queue.current().is_some() {
+                if self.playing_from.as_ref() == Some(&title) && self.queue.current().is_some() && !self.queue_over() {
                     return self.update(Message::TogglePlay);
                 }
                 self.update(Message::PlayShelf(si, 0))
@@ -4628,7 +4637,8 @@ impl App {
                 Err(e) => self.toast(format!("Couldn't make the picture: {e}")),
             },
             Message::PagePlay => {
-                if self.page_plays() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
+                // Once the list has ended this button starts it again, not only its last song.
+                if self.page_plays() && !self.queue_over() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
             }
             Message::Hover(h) => {
                 self.hover = Some(h);

@@ -491,6 +491,20 @@ impl Queue {
         out
     }
 
+    /// Once the current song ends the music is over: no song follows it, and no pick of Autoplay's is on its way.
+    pub fn is_last(&self) -> bool {
+        self.current.is_some_and(|i| i + 1 >= self.tracks.len()) && self.repeat != Repeat::All && (self.autoplay_off || !self.fetching)
+    }
+
+    /// Play the current song again from its start, as a new listen.
+    pub fn replay(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if let Some(i) = self.current {
+            self.load(i, true, &mut out);
+        }
+        out
+    }
+
     /// Returns `None` when the song should just restart from 0 (played > 4 s).
     pub fn prev(&mut self, position: f64) -> Option<Vec<Effect>> {
         self.play_when_fetched = false;
@@ -768,6 +782,29 @@ mod tests {
         // The Next button wraps too.
         q.jump(2, 0.0);
         assert!(q.next(100.0).iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })));
+    }
+
+    #[test]
+    fn the_last_song_is_last_only_when_nothing_can_follow() {
+        let mut q = Queue::default();
+        assert!(!q.is_last() && q.replay().is_empty(), "nothing is queued");
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        assert!(!q.is_last(), "Autoplay may still bring a song");
+        q.set_autoplay(false);
+        assert!(q.is_last(), "switched off, it brings none");
+        q.set_autoplay(true);
+        q.autoplay_failed(g);
+        assert!(q.is_last());
+        q.set_repeat(Repeat::All);
+        assert!(!q.is_last(), "the first song follows");
+        q.set_repeat(Repeat::Off);
+        q.on_playing();
+        q.on_progress(95.0, 100.0);
+        assert!(q.replay().iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })));
+        assert!(q.on_playing().iter().any(|e| matches!(e, Effect::Report(_, Event::Play))), "a new listen");
+        q.jump(0, 0.0);
+        q.autoplay_failed(g);
+        assert!(!q.is_last(), "b follows");
     }
 
     #[test]

@@ -512,26 +512,30 @@ def test_the_update_window_waits_until_nobody_is_typing():
     assert got == {"typed": [0, 60000], "opened": 1}
 
 
-def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_opens_again():
-    got = run(const("LY") + "\n" + fn("openFs") + fn("loadLyrics") + """
+@pytest.mark.parametrize("opens", ['openFs("lyrics")', 'openRight("now")'])
+def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_opens_again(opens):
+    # The full-screen player, and the Now playing panel on the right.
+    got = run(const("LY") + "\n" + fn("openFs") + fn("openRight") + fn("loadLyrics") + """
     globalThis.document = { activeElement: null };
-    const fs = { hidden: true, classList: { toggle() {} } }, FS = { tab: "lyrics" }, fsOpen = () => !fs.hidden, calm = { matches: true }, $ = () => ({});
-    const nothing = () => {}, [closeMenu, hold, showFsSong, updateProgressDisplay, fsTab, drawQueue, focusIn] = Array(7).fill(nothing);
-    let fsReturn, asked = 0;
-    const P = { i: 0 }, current = () => ({ video_id: "aaaaaaaaaaa" });
-    const api = async () => { if (++asked < 2) throw Object.assign(new Error("YouTube Music didn't answer"), { status: 502 }); return { lines: [{ t: null, text: "Fold the paper" }] }; };
+    const fs = { hidden: true, classList: { toggle() {} } }, FS = { tab: "lyrics" }, fsOpen = () => !fs.hidden, calm = { matches: true }, $ = () => ({ classList: { add() {} } });
+    const nothing = () => {}, [closeMenu, hold, showFsSong, updateProgressDisplay, fsTab, drawQueue, focusIn, drawRight, markRight] = Array(9).fill(nothing);
+    const right = {}, R = {}, PHONE = () => false, asked = [];
+    let fsReturn, song = "a";
+    const P = { i: 0 }, current = () => ({ video_id: song });
+    const api = async (url) => { if (asked.push(url.split("/").pop()) < 2) throw Object.assign(new Error("YouTube Music didn't answer"), { status: 502 }); return { lines: [{ t: null, text: `Words of ${song}` }] }; };
     const drawn = [], drawLyrics = () => drawn.push(LY.data && LY.data.lines[0].text);
     (async () => {
-      for (let k = 0; k < 3; k++) {
-        openFs("lyrics");
+      for (const s of ["a", "a", "a", "b"]) {  // b came on while nothing showed lyrics
+        song = s;
+        """ + opens + """;
         await new Promise((r) => setTimeout(r, 0));
         fs.hidden = true;
       }
       console.log(JSON.stringify({ asked, drawn }));
     })();
     """)
-    # "None" stands until the second answer, and lyrics that came are not asked for again.
-    assert got == {"asked": 2, "drawn": [None, False, "Fold the paper"]}
+    # "None" stands until the second answer, lyrics that came are not asked for again, and another song gets its own.
+    assert got == {"asked": ["a", "a", "b"], "drawn": [None, False, "Words of a", None, "Words of b"]}
 
 
 def test_pair_a_phone_asks_only_for_what_the_phone_app_can_do():

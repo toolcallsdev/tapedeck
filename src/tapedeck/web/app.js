@@ -874,6 +874,7 @@ function openRight(what) {
   right.hidden = false;
   $("#app").classList.add("with-right");
   drawRight();
+  if (what === "now") loadLyrics(current(), true);
   $("#right-b").scrollTop = 0;
   if (!was && !calm.matches) right.animate([{ opacity: 0, transform: "translateX(16px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: OUT });
   markRight();
@@ -1143,7 +1144,7 @@ function swipeDown(zone, sheet, close) {
 const LY = { vid: null, data: null, k: -1, look: 0, timer: null };  // data: null while loading, false when there are none
 const lyrBox = $("#fs-lyrics"), lyrY = new Spring(0, 90, 18);
 const wantsLyrics = () => fsOpen() || R.what === "now";
-// again: the player was just opened. "None" can also mean that nobody answered, so then the song is asked about once more.
+// again: the player or the right panel was just opened. "None" can also mean that nobody answered, so then the song is asked about once more.
 async function loadLyrics(t, again = false) {
   if (!t || (LY.vid === t.video_id && !(again && LY.data === false))) return;
   if (LY.vid !== t.video_id) {

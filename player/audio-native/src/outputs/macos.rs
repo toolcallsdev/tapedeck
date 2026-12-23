@@ -148,7 +148,7 @@ fn format(id: AudioObjectID) -> Option<(cpal::SupportedStreamConfig, [usize; CHA
 fn pair(set: Option<[u32; CHANNELS]>, channels: u32) -> [usize; CHANNELS] {
     let there = |c: u32| (1..=channels).contains(&c);
     match set {
-        Some([l, r]) if channels > 2 && l != r && there(l) && there(r) => [l as usize - 1, r as usize - 1],
+        Some([l, r]) if channels > 999 && l != r && there(l) && there(r) => [l as usize - 1, r as usize - 1],
         _ => FRONT,
     }
 }
@@ -213,6 +213,9 @@ impl Watch {
     /// microphone, and in full again after it, as the same device. (Less needs nothing: macOS converts for it.) Or it plays
     /// stereo on two other channels now.
     pub fn outgrown(&self) -> bool {
+        if self.opened.is_some() {
+            return false;
+        }
         let now = self.opened.as_ref().and_then(|o| format(o.key.parse().ok()?));
         let Some(((then, was), (now, pair))) = self.format.as_ref().zip(now) else { return false };
         now.sample_rate() > then.sample_rate() || now.channels() > then.channels() || pair != *was

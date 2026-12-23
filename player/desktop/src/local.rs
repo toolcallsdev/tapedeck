@@ -1950,6 +1950,12 @@ pub fn token_target_ok(port: u16) -> bool {
     listener_is_ours(&host::listeners(port), host::job_pid())
 }
 
+/// The same for the session the app opens with. A service of ours that can't get its port has no process most of the time,
+/// so once it is installed only its own process counts, not any program of this user's.
+fn session_target_ok(port: u16) -> bool {
+    if paths(&home()).service.is_file() { managed_listener(port) } else { token_target_ok(port) }
+}
+
 /// The app's own managed server holds `port`: Local mode, the saved port, and every listener is the service's process.
 /// Stricter than `token_target_ok`, which also trusts any process of this user's while no managed job runs (an
 /// `ssh -L` tunnel, a server started by hand). Blocking, like `token_target_ok`.
@@ -2282,8 +2288,8 @@ pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
 
 /// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
 /// keep it). Local mode: `own_session`; the env file's token is never copied into the Keychain, and signing out forgets
-/// it for this run only. No session is handed out while port 4540 is held by a process that fails `token_target_ok`;
-/// setup then shows the port-busy screen.
+/// it for this run only. No session is handed out while our port is held by a process that fails `session_target_ok`;
+/// setup then runs, and moves the server to a free port when it has to.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,
     paths: Paths,
@@ -2293,7 +2299,7 @@ pub struct DesktopStore {
 
 impl DesktopStore {
     pub fn new(inner: Box<dyn SessionStore>) -> Self {
-        Self { inner, paths: paths(&home()), signed_out: AtomicBool::new(false), owner_ok: token_target_ok }
+        Self { inner, paths: paths(&home()), signed_out: AtomicBool::new(false), owner_ok: session_target_ok }
     }
 
     fn local(&self) -> bool {

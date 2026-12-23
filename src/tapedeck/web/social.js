@@ -136,12 +136,12 @@ const pageLink = (path) => location.origin + path;
 const localNote = () => isLocalHost() ? h("p", { class: "sheet-note" }, icon("warning"), "You opened Tapedeck at a local address, so these links only work on this computer. Open it at your server's network address first.") : null;
 const canBackrooms = () => !!SOCIAL.friends && SOCIAL.friends.backrooms === "ok";
 async function loadWithMe() {
-  const asked = TOKEN;
+  const asked = TOKEN, ask = SOCIAL.asking = api("/api/social/playlists");  // only the newest answer counts: an older one can come after it
   try {
-    const got = await api("/api/social/playlists");
-    if (TOKEN !== asked) return;
+    const got = await ask;
+    if (TOKEN !== asked || SOCIAL.asking !== ask) return;
     SOCIAL.withMe = got.with_me || [];
-  } catch { SOCIAL.withMe = []; }
+  } catch { if (SOCIAL.asking === ask) SOCIAL.withMe = []; }
 }
 const withMeHref = (p) => (p.id ? `#/my/${p.id}` : `#/shared/${encodeURIComponent(p.code)}`);
 

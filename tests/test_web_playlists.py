@@ -254,3 +254,25 @@ def test_a_shared_playlist_you_remove_leaves_your_library_at_once():  # the list
     console.log(JSON.stringify(said));
     """)
     assert got == [["Mix is out of your library", [["Playlist · 8 songs", ["a"]]]]]
+
+
+@needs_node
+def test_a_late_answer_does_not_bring_back_a_shared_playlist_you_removed():  # each answer waits until the test lets it through
+    social = (APP.parent / "social.js").read_text()
+    load_with_me = re.search(r"^async function loadWithMe\(.*?^}$", social, re.MULTILINE | re.DOTALL)[0]
+    got = run("""
+    const TOKEN = "t", SOCIAL = { withMe: [] }, waiting = [], api = () => new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    """ + load_with_me + """
+    (async () => {
+      const calls = [loadWithMe(), loadWithMe(), loadWithMe()];
+      waiting[2].resolve({ with_me: ["Lake"] });
+      await calls[2];
+      waiting[0].resolve({ with_me: ["Lake", "Removed"] });
+      await calls[0];
+      const late = SOCIAL.withMe;
+      waiting[1].reject(new Error("no answer"));
+      await calls[1];
+      console.log(JSON.stringify([late, SOCIAL.withMe]));
+    })();
+    """)
+    assert got == [["Lake"], ["Lake"]]

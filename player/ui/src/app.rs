@@ -4052,6 +4052,10 @@ impl App {
                 if let Load::Ready(l) = &mut self.turned_down {
                     l.retain(|d| d.track.video_id != t.video_id);
                 }
+                // Turned down on another device, its heart may still show here: that is no press to send after this.
+                if let Some(v) = &t.video_id {
+                    self.set_liked(v, false);
+                }
                 let said = self.toast(format!("{} can be recommended again", t.title));
                 Task::batch([said, self.take_back(*t, tapedeck_core::Event::Unlike)])
             }
@@ -8520,6 +8524,24 @@ mod tests {
         assert_eq!((app.update(Message::NotForMeUndo).units(), press(&mut app)), (1, 1), "the undo, then only the toast");
         assert_eq!(app.update(Message::TakenBack(0, Box::new(t.clone()), false, Ok(()))).units(), 1, "now the like goes");
         assert_eq!(answer(&mut app, true, Ok(())), 0);
+        assert!(app.is_liked(&t));
+    }
+
+    /// "Recommend again" in Settings doesn't like the song, even when its heart here is older than the "no" from the phone.
+    #[test]
+    fn a_song_recommended_again_is_not_liked() {
+        let (mut app, _) = test_app();
+        let t = song("a", "c");
+        let taken_back = || Message::TakenBack(0, Box::new(t.clone()), false, Ok(()));
+        let _ = app.update(Message::Like(t.clone()));
+        let _ = app.update(Message::LikeSaved(0, Box::new(t.clone()), true, Ok(())));
+        assert_eq!(app.update(Message::TakeBack(Box::new(t.clone()))).units(), 2, "the request and the toast");
+        assert_eq!(app.update(taken_back()).units(), 0, "a like nobody pressed");
+        assert!(!app.is_liked(&t));
+        // A heart pressed before the answer still goes after it.
+        let _ = app.update(Message::TakeBack(Box::new(t.clone())));
+        assert_eq!(app.update(Message::Like(t.clone())).units(), 1, "only the toast");
+        assert_eq!(app.update(taken_back()).units(), 1, "now the like goes");
         assert!(app.is_liked(&t));
     }
 

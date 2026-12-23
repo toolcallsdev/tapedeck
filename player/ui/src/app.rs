@@ -1123,7 +1123,7 @@ pub struct App {
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
     story_share: bool,
     /// Which size of the huge page title fits, by title and width.
-    pub(crate) title_fit: std::cell::RefCell<HashMap<(String, u32, usize), (usize, String, usize)>>,
+    pub(crate) title_fit: std::cell::RefCell<TitleFit>,
     /// When the app started (skeleton pulse phase).
     pub(crate) started: Instant,
     pub(crate) position: f64,
@@ -1324,6 +1324,9 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
+
+/// A band's title, its room and the most lines it may take: its size (in `th::TITLES`), the words shown and their lines.
+type TitleFit = HashMap<(String, u32, usize), (usize, String, usize)>;
 
 pub(crate) fn discover_id() -> Id {
     Id::new("discover")

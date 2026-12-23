@@ -1725,7 +1725,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        upkeep = [backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
+        upkeep = [service.learn_hidden_albums(stop, rt),
+                  backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
                   app.state.social.start(stop)]
         mcp_shutdown = anyio.Event()
         try:

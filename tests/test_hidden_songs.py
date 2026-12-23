@@ -1,7 +1,10 @@
 """What the owner hides from "AI agents and friends", or keeps from agents with a switch, stays hidden in every answer that
 has it: the Downloads page, the marks on search results and the list of downloads."""
+import json
 import queue
 import re
+import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -9,6 +12,7 @@ from social_kit import World, song
 
 from tapedeck import service
 from tapedeck.library import Log
+from tapedeck.models import Track
 from tapedeck.store import Store
 
 HIDDEN, OPEN = "searchAAAAA", "searchBBBBB"  # what the fake catalog finds for every search
@@ -130,3 +134,67 @@ def test_the_switch_that_names_your_top_artists_is_the_one_that_keeps_agents_fro
     [named] = [perm.lower() for words, perm in switches if "top artists" in words]
     world.owner.ok("PUT", "/api/permissions", {named: False})
     assert world.agent("GET", "/api/taste").status_code == 403, f"turning off {named!r} did not"
+
+
+SNOW = song("s", "First Snow", "Ada Lane")  # as Search finds it: its rows don't name the album
+DIARY = {"kind": "album", "key": "MPREb_winterdiary", "ref": "Winter Diary", "label": "Winter Diary"}
+
+
+@pytest.fixture
+def diary(deck_env, monkeypatch):
+    """The album SNOW is on, as YouTube Music has it."""
+    monkeypatch.setattr(deck_env, "album", lambda aid: {"title": "Winter Diary", "artists": [{"name": "Ada Lane"}]}, raising=False)
+    tracks = [Track.from_dict({**SNOW, "album": "Winter Diary", "album_id": DIARY["key"]})]
+    monkeypatch.setattr(deck_env, "album_tracks", lambda aid: tracks, raising=False)
+    return deck_env
+
+
+def listen(world, track):
+    for event in ("play", "finish", "like"):
+        world.owner.ok("POST", "/api/events", {"track": track, "event": event})
+
+
+def named(world):
+    """Where an agent can read the song's name or its artist's."""
+    return [at for at in ("likes", "taste", "feed") if re.search("First Snow|Ada Lane", json.dumps(world.agent.ok("GET", f"/api/{at}")))]
+
+
+def test_a_hidden_album_takes_its_songs_from_search_with_it(world, diary):
+    world.social.jams.spawn = lambda work: None  # no Autoplay in the jam
+    listen(world, SNOW)
+    pid = world.owner.ok("POST", "/api/my/playlists", {"name": "Mix"})["id"]
+    for i, t in enumerate((SNOW, song("b"))):
+        world.owner.ok("POST", f"/api/playlists/{pid}/items", {"track": t, "slot": i})
+    world.owner.ok("PUT", f"/api/social/playlists/{pid}/people/sara", {"role": "viewer"})
+
+    def shared():
+        return [i["track"]["title"] for i in world.sara.ok("GET", f"/api/my/playlists/{pid}")["items"]]
+
+    assert named(world) == ["likes", "taste", "feed"] and shared() == ["First Snow", "Song B"]
+    rule = world.owner.ok("POST", "/api/private", DIARY)
+    assert named(world) == [] and shared() == ["Song B"]
+    jam = world.owner.ok("POST", "/api/jams", {"queue": [SNOW, song("b")], "index": 0, "position_ms": 0, "paused": False})
+    assert ([q["track"]["title"] for q in jam["queue"]], jam["left_out"]) == (["Song B"], 1)
+    world.owner.ok("DELETE", f"/api/private/{rule['id']}")
+    assert named(world) == ["likes", "taste", "feed"] and shared() == ["First Snow", "Song B"]
+
+
+def test_the_songs_of_a_hidden_album_are_asked_for_until_they_are_known(world, diary, monkeypatch):
+    listen(world, SNOW)
+    asked, answer = [], diary.album_tracks
+    monkeypatch.setattr(diary, "album_tracks", lambda aid: asked.append(aid) or 1 / 0)
+    world.owner.ok("POST", "/api/private", DIARY)
+    assert "likes" in named(world)
+    monkeypatch.setattr(service, "learn_hidden_albums", partial(service.learn_hidden_albums, every=0.01))
+
+    def soon(done):
+        for _ in range(500):
+            if done():
+                return True
+            time.sleep(0.01)
+        return False
+
+    with world.client:  # the server starts, and YouTube Music still doesn't answer
+        assert soon(lambda: len(asked) > 2)
+        monkeypatch.setattr(diary, "album_tracks", answer)
+        assert soon(lambda: named(world) == [])

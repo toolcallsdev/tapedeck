@@ -145,7 +145,7 @@ Search results, feed items and album tracks all have this shape:
 | POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
 | GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, created, finished}]` |
 | POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
-| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
+| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. For an album the server also looks up its songs, because one saved from Search doesn't name its album; when YouTube Music doesn't answer it asks again later. |
 | GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |
 | PATCH | `/api/backrooms` | the owner account only. `{"paused": bool}` pauses or resumes sharing for an app that doesn't have the link's token; it does what a PUT with `paused` does → the same answer as GET. 409 when nothing is linked |

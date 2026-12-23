@@ -88,11 +88,12 @@ class Filter:
         self.scope = scope
         self.exempt = set(exempt)  # songs this agent asked for itself
         self.songs = {r["key"] for r in rules if r["kind"] == "song"}
+        self.songs.update(v for r in rules for v in (r.get("songs") or "").split())  # on a hidden album
         self.artist_keys = {r["key"] for r in rules if r["kind"] == "artist"}
         self.artist_ids = {r["ref"] for r in rules if r["kind"] == "artist" and r.get("ref")}
         self.album_ids = {r["key"] for r in rules if r["kind"] == "album"}
         self.album_keys = {r["ref"] for r in rules if r["kind"] == "album" and r.get("ref")}
-        self._rule_tuples = tuple(sorted((r["kind"], r["key"], r.get("ref") or "") for r in rules))
+        self._rule_tuples = tuple(sorted((r["kind"], r["key"], r.get("ref") or "", r.get("songs") or "") for r in rules))
 
     @property
     def owner(self) -> bool:

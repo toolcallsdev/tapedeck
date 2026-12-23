@@ -37,7 +37,7 @@ from .library import Log, download
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import MAY, OWNER, ImportRunning, Store, clean_display_name
+from .store import MAY, OWNER, ImportRunning, Store, clean_display_name, upkeep_thread
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -664,6 +664,23 @@ def resume_imports(runtime: Runtime | None = None, key: sealed.Key | None = None
             _imports.append((account, t))
         started += 1
     return started
+
+
+def learn_hidden_albums(stop: threading.Event, runtime: Runtime | None = None, every: float = 600.0) -> threading.Thread:
+    """While the server runs: ask for the songs of hidden albums that aren't known yet, because YouTube Music didn't
+    answer when the album was hidden, or that was before this server kept them."""
+    def run():
+        while True:
+            try:
+                deck = Deck("owner", runtime=runtime)
+                for rule in deck.store.rules():
+                    if rule["kind"] == "album" and not rule["songs"]:
+                        deck._learn_songs(rule)
+            except Exception:
+                logger.exception("couldn't look for hidden albums")
+            if stop.wait(every):
+                return
+    return upkeep_thread("hidden-albums", run)
 
 
 def _playlist_name(name) -> str:
@@ -1832,12 +1849,24 @@ class Deck:
     def rules(self) -> list[dict]:
         self._owner_only("privacy rules")
         self._admin_only("privacy rules")  # they hide things from agents, who only ever see the owner account
-        return self.store.rules()
+        return self.store.plain_rules()
 
     def add_rule(self, kind: str, key: str, ref: str | None = None, label: str | None = None) -> dict:
         self._owner_only("privacy rules")
         self._admin_only("privacy rules")  # they hide things from agents, who only ever see the owner account
-        return self.store.add_rule(kind, key, ref, label)
+        rule = self.store.add_rule(kind, key, ref, label)
+        if kind == "album":
+            self._learn_songs(rule)
+        return rule
+
+    def _learn_songs(self, rule: dict) -> None:
+        """Keep which songs are on a hidden album: one that came from Search doesn't say what album it is on."""
+        try:
+            songs = [t["video_id"] for t in self.album(rule["key"])["tracks"]]
+        except Exception:  # the rule holds for every song that names its album; learn_hidden_albums asks again
+            logger.warning("couldn't look up the songs on a hidden album", exc_info=True)
+            return
+        self.store.add_rule_songs(rule["id"], songs)
 
     def remove_rule(self, rule_id: int) -> bool:
         self._owner_only("privacy rules")

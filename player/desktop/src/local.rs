@@ -3325,9 +3325,9 @@ mod tests {
 
     /// CI only, on a throwaway machine: installs the real runtime from `TAPEDECK_SERVICE_TEST_RES` (build-runtime.sh's
     /// resources folder) as this user's service under the real home, the way setup does, then checks it answers,
-    /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, and that
-    /// it stops and unregisters. `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture`
-    /// with `CI=true`.
+    /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, that it
+    /// answers again after an update, and that it stops and unregisters.
+    /// `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture` with `CI=true`.
     /// Runs `f`, printing how long it took as a `startup:` line (the workflow prints these as self-measured timings).
     fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
         let t0 = Instant::now();
@@ -3416,6 +3416,12 @@ mod tests {
         assert_eq!(http_json(addr, "GET", "/api/profile", &token, None).map(|(c, _)| c), Some(200));
         restart().unwrap();
         wait_healthy(port, 120).unwrap();
+        // An update: the running server stops and the next build takes its place, on Windows its very folder.
+        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        activate_runtime(&p, &Staged { build: format!("{}-next", staged.build), dir: staged.dir }).unwrap();
+        bootstrap(&p).unwrap();
+        wait_healthy(port, 120).unwrap();
+        assert!(token_target_ok(port), "the updated server is this user's service process");
         // uninstall() without the Trash (tests never use the real Trash): stop and unregister the service.
         bootout_and_wait(&p).unwrap();
         host::unregister(&p).unwrap();

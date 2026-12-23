@@ -451,9 +451,9 @@ class Sources:
     def clear_cache(self) -> None:
         self._cache.clear()
 
-    def similar(self, seed: dict) -> dict[str, list[dict]]:
-        """Songs like this song, from every service."""
-        return self._ask(seed, "similar")
+    def similar(self, seed: dict, only: str | None = None) -> dict[str, list[dict]]:
+        """Songs like this song, from every service, or from `only` one: whoever reads just that one waits for no other."""
+        return self._ask(seed, "similar", only)
 
     def artist_similar(self, seed: dict) -> dict[str, list[dict]]:
         """Songs for an artist mix seeded by this song's artist, from the services that have artist radio."""
@@ -512,11 +512,11 @@ class Sources:
             return None, None
         return sp.artist_meta(spotify_artist_id)
 
-    def _ask(self, seed: dict, method: str) -> dict[str, list[dict]]:
+    def _ask(self, seed: dict, method: str, only: str | None = None) -> dict[str, list[dict]]:
         want = Track.from_dict(seed)
         if not want.title or not want.artists:
             return {}
-        k = (method, want.title.casefold().strip(), want.artists[0].casefold().strip())
+        k = (f"{method}:{only}" if only else method, want.title.casefold().strip(), want.artists[0].casefold().strip())
         disk_key = f"{k[0]}|{k[1]}|{k[2]}"
 
         def load() -> tuple[bool, dict[str, list[dict]]]:
@@ -532,7 +532,7 @@ class Sources:
                 if self._closed:
                     return False, {}
                 for s in self.sources:
-                    if not hasattr(s, method):
+                    if not hasattr(s, method) or (only and s.name != only):
                         continue
                     pool = self._pools.get(s.name)
                     if pool is None:

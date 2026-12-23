@@ -959,7 +959,7 @@ class Deck:
             seed = {}
         pool = self.runtime.io_pool()
         yt = pool.submit(self.ytm.radio, video_id, 50)
-        out = pool.submit(self._outside().similar, seed) if seed else None
+        out = pool.submit(self._outside().similar, seed, "spotify") if seed else None
         try:
             yt_tracks = [t.to_dict() for t in yt.result()]
         except Exception:

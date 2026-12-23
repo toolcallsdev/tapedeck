@@ -98,9 +98,9 @@ class FakeOutside:
 
         self.artist_votes: dict[str, list[dict]] = {}
 
-    def similar(self, seed):
+    def similar(self, seed, only=None):
         self.seeds.append(seed)
-        return {s: [dict(t) for t in ts] for s, ts in self.votes.items()}
+        return {s: [dict(t) for t in ts] for s, ts in self.votes.items() if only in (None, s)}
 
     def artist_similar(self, seed):
         return {s: [dict(t) for t in ts] for s, ts in self.artist_votes.items()}

@@ -374,13 +374,11 @@ class Jams:
         if self._stored.get(jam.data["id"]) == jam.data["rev"] and not force:
             return
         self._stored[jam.data["id"]] = jam.data["rev"]
-        store = open_store(OWNER)
-        if self._secret(jam):
-            store.db.execute("DELETE FROM social_jams WHERE id=?", (jam.data["id"],))
-            store.db.commit()
-            return
-        store.db.execute("INSERT OR REPLACE INTO social_jams VALUES (?,?)", (jam.data["id"], json.dumps(jam.data)))
-        store.db.commit()
+        with open_store(OWNER)._write_tx() as db:  # asked inside: encryption can be turned on while this waits to write
+            if self._secret(jam):
+                db.execute("DELETE FROM social_jams WHERE id=?", (jam.data["id"],))
+            else:
+                db.execute("INSERT OR REPLACE INTO social_jams VALUES (?,?)", (jam.data["id"], json.dumps(jam.data)))
 
     def _secret(self, jam: Jam) -> bool:
         """Someone in it keeps their listening encrypted, and this queue is what they listen to: then the jam lives in

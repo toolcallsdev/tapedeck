@@ -34,10 +34,10 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download
-from .models import Track, Unreachable
+from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import MAY, OWNER, ImportRunning, Store, clean_display_name
+from .store import MAY, OWNER, ImportRunning, Store, _printable, clean_display_name
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -268,6 +268,22 @@ def check_video_id(vid) -> str:
     if not isinstance(vid, str) or not VIDEO_ID.fullmatch(vid):
         raise ValueError(f"not a YouTube Music video id: {vid!r}")
     return vid
+
+
+def clean_song(track: dict) -> dict:
+    """A song a client sent, before other people's apps get it. They read one strict shape, and one song they can't read
+    costs them the whole list: text is text a JSON answer can carry, a length is whole seconds, anything else is None."""
+    def text(v):
+        return _printable(" ".join(v.split())).strip() if isinstance(v, str) else None
+    out = Track.from_dict(track).to_dict()
+    out |= {k: text(v) for k, v in out.items() if k not in ("artists", "artist_ids", "duration")}
+    out["artists"] = [a for a in map(text, out["artists"]) if a]
+    if "artist_ids" in out:
+        out["artist_ids"] = [text(i) for i in out["artist_ids"]]
+    d = out["duration"]
+    known = isinstance(d, (int, float)) and not isinstance(d, bool) and 0 < d < 86400
+    out["duration"] = int(d) if known else None
+    return out
 
 
 def clamp(n, lo: int, hi: int, default: int) -> int:
@@ -702,7 +718,14 @@ class Deck:
         sources = self.runtime.shared_outside()
         if not isinstance(sources, outside.Sources):
             return sources
-        return sources.off_disk(lambda: Store(account=self.account).encrypted)
+
+        def keep(write) -> None:
+            store = Store(account=self.account)
+            if not store.encrypted:
+                with store._write_tx():
+                    if not store.encrypted:  # asked again: it can be turned on while this waits to write
+                        write()
+        return sources.off_disk(keep)
 
     def _prefetch_ids(self, video_ids) -> int:
         if self.runtime is _DEFAULT_RUNTIME:
@@ -1108,8 +1131,7 @@ class Deck:
         """Recently played and Jump back in, under Quick picks. Read from history on every open, because a cached feed
         would show what you had played half an hour ago. Listen again gives way to them."""
         no = self.store.disliked()
-        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no
-                 and t.get("title")]  # a play whose details couldn't be fetched has none, and the apps need one
+        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no]
         songs, albums = songs[:RECENT_ROW], self.store.recent_albums()
         rows = []
         if len(songs) >= 3:
@@ -1171,7 +1193,9 @@ class Deck:
         check_video_id(track.get("video_id"))
         if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
             raise ValueError("slot must be a number >= 0")
-        clean = Track.from_dict(track).to_dict()
+        clean = clean_song(track)
+        if not clean["title"]:
+            raise BadRequest("track needs a title and video_id")
         clean["kind"] = "song"
         if not (isinstance(clean.get("cover"), str) and clean["cover"].startswith("https://")):
             clean["cover"] = None  # other people's apps draw it: only a web picture, never a path or another scheme
@@ -1641,6 +1665,8 @@ class Deck:
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
+        if track.get("title") == UNTITLED:  # an app plays it from History: the catalog may know its title by now
+            track = {**track, "title": None}
         agent_filter = Filter("agent", self.store.rules()) if self.admin else None
         raw_artists = track.get("artists")
         artists_valid = (

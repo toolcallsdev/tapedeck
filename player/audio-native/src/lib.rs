@@ -4,7 +4,8 @@
 //! - One output stream at a time. Tracks change by swapping what feeds the ring
 //!   buffer, never by reopening the device; only a speaker change (picked, or the
 //!   system default moving while "System default" is picked) reopens it.
-//! - A paused player lets the output go after a second (macOS): AirPods move to the phone only from a silent Mac.
+//! - A paused player lets the output go after a second (macOS, Windows): AirPods move to the phone only from a silent
+//!   Mac, and a Windows PC goes to sleep only when no output runs.
 //! - Headphones that go away pause the song (`outputs`); it never goes on by itself on the speakers.
 //! - The audio callback never locks, allocates or waits. It only pops samples.
 //! - Every gain change (pause, play, volume, seek, track change) is a short
@@ -12,6 +13,8 @@
 
 mod outputs;
 mod source;
+#[cfg(target_os = "macos")]
+mod spatial;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -73,13 +76,20 @@ const DEVICE_CHECK: Duration = Duration::from_millis(700);
 /// How long a moved system default is left alone before the stream follows it: when headphones go away the default
 /// moves first, and the speakers must not start before that is known.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How many looks (one per `DEVICE_CHECK`) a newly picked speaker gets to open before the system default plays instead:
+/// one just plugged in can need a moment, one that another program holds may never open.
+const PICK_TRIES: u32 = 3;
+/// `Speakers::failed` of a picked speaker that did open. It is asked for as long as it is connected: the song must not
+/// go on out loud on the default because the headphones it played on stopped answering.
+const OPENED: u32 = u32::MAX;
 
 /// How long after a pause the output stops. Apple (WWDC23 session 10233): "avoid
 /// playing silence after the user pauses audio", at most two seconds; a Mac that plays on, even silence, keeps AirPods
-/// from switching to the iPhone. Only there: ALSA devices often can't stop and go on, and Windows' was not tried.
-#[cfg(target_os = "macos")]
+/// from switching to the iPhone. A running output, silent or not, also keeps a Windows PC from going to sleep. Not on
+/// Linux: ALSA devices often can't stop and go on.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const REST_AFTER: Option<Duration> = Some(Duration::from_secs(1));
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const REST_AFTER: Option<Duration> = None;
 
 /// State shared between the UI thread, the decoder thread and the audio callback.
@@ -104,6 +114,8 @@ struct Shared {
     track_gen: AtomicU64,
     /// Frames the callback has played since the last flush.
     played: AtomicU64,
+    /// Of those, the ones handed over but not heard yet (Spatial Audio takes them early; 0 for a plain output).
+    ahead: AtomicU64,
     /// Track time (seconds) at the last flush.
     base: AtomicU64,
     duration: AtomicU64, // f64 bits; NaN = unknown
@@ -118,10 +130,11 @@ struct Shared {
     /// before it or the decoder sees the new `rate_epoch` and decodes the ending again at the new rate. (A seek
     /// serializes with the end mark through the producer lock.) Lock order: producer, end_lock, seek, error.
     end_lock: Mutex<()>,
-    /// The current song's decoder failed (set with its error by `fail`). Kept apart from `error`, which also
-    /// carries "no audio output device" from the output thread: that is not a failed song.
+    /// The current song's decoder failed (set with its error by `fail`).
     track_failed: AtomicBool,
     error: Mutex<Option<String>>,
+    /// There is no speaker to play on. Apart from `error`, which is the song's: only the output thread takes this back.
+    no_output: AtomicBool,
     /// The output thread, once it runs.
     out: OnceLock<Thread>,
 }
@@ -165,6 +178,7 @@ impl Shared {
             rebuffer_samples: AtomicU32::new(prebuffer_samples(out_rate, START_PREBUFFER_MS)),
             track_gen: AtomicU64::new(0),
             played: AtomicU64::new(0),
+            ahead: AtomicU64::new(0),
             base: AtomicU64::new(0f64.to_bits()),
             duration: AtomicU64::new(f64::NAN.to_bits()),
             eof: AtomicBool::new(false),
@@ -173,6 +187,7 @@ impl Shared {
             end_lock: Mutex::new(()),
             track_failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            no_output: AtomicBool::new(false),
             out: OnceLock::new(),
         }
     }
@@ -198,7 +213,8 @@ impl Shared {
     }
 
     fn position(&self) -> f64 {
-        load_f64(&self.base) + self.played.load(Ordering::Relaxed) as f64 / self.out_rate.load(Ordering::Relaxed) as f64
+        let heard = self.played.load(Ordering::Relaxed).saturating_sub(self.ahead.load(Ordering::Relaxed));
+        load_f64(&self.base) + heard as f64 / self.out_rate.load(Ordering::Relaxed) as f64
     }
 }
 
@@ -218,11 +234,17 @@ struct Speakers {
     reopen: AtomicBool,
     /// The person just picked one.
     picked: AtomicBool,
+    /// How often the picked speaker was connected but would not open, up to `PICK_TRIES`, or `OPENED`.
+    failed: AtomicU32,
     /// Counts the streams opened. A left CoreAudio stream lives on (see `OpenStream`) and reports its device's end
     /// hours later: only the newest stream's error counts.
     stream: AtomicU64,
     /// The output that went away while a song played, until the app asks (`take_lost_output`).
     lost: Mutex<Option<String>>,
+    /// Play through macOS's Spatial Audio on headphones that have it.
+    spatial: AtomicBool,
+    /// The output (its key) that gave up on Spatial Audio at once: plain stereo until it is connected again.
+    no_spatial: Mutex<Option<String>>,
 }
 
 impl Speakers {
@@ -232,19 +254,50 @@ impl Speakers {
             open: Mutex::new(None),
             reopen: AtomicBool::new(false),
             picked: AtomicBool::new(false),
+            failed: AtomicU32::new(0),
             stream: AtomicU64::new(0),
             lost: Mutex::new(None),
+            spatial: AtomicBool::new(false),
+            no_spatial: Mutex::new(None),
         }
     }
 }
 
 /// The open output. cpal's stream on a CoreAudio device keeps itself alive (its "device lost" listener owns a copy),
 /// so dropping it does not stop it: a left speaker would go on taking samples from the ring. Pausing does stop it.
-struct OpenStream(cpal::Stream);
+enum OpenStream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "macos")]
+    Spatial(spatial::Spatial),
+}
+
+impl StreamTrait for OpenStream {
+    fn play(&self) -> Result<(), cpal::PlayStreamError> {
+        match self {
+            Self::Cpal(s) => s.play(),
+            #[cfg(target_os = "macos")]
+            Self::Spatial(s) => {
+                s.set_playing(true);
+                Ok(())
+            }
+        }
+    }
+
+    fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+        match self {
+            Self::Cpal(s) => s.pause(),
+            #[cfg(target_os = "macos")]
+            Self::Spatial(s) => {
+                s.set_playing(false);
+                Ok(())
+            }
+        }
+    }
+}
 
 impl Drop for OpenStream {
     fn drop(&mut self) {
-        let _ = self.0.pause();
+        let _ = self.pause();
     }
 }
 
@@ -257,7 +310,7 @@ struct Rest {
 
 impl Rest {
     /// False when the output can't start again.
-    fn step(&mut self, stream: &cpal::Stream, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
+    fn step(&mut self, stream: &impl StreamTrait, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
         if shared.playing.load(Ordering::Acquire) {
             self.paused_at = None;
             if !std::mem::take(&mut self.resting) {
@@ -334,7 +387,13 @@ impl NativePlayer {
                     // First, so the song is paused before another speaker opens. Not when the person just picked one:
                     // what we play on now is then no headphones going away, whatever happens to it.
                     let picked = sp.picked.swap(false, Ordering::AcqRel);
-                    let anyway = sp.reopen.load(Ordering::Relaxed) || tracker.unsettled(Instant::now());
+                    // ALSA gives most cards to one stream at a time: the one that failed or is left has to let go of its
+                    // card first, or that card looks unplugged and can't be opened again.
+                    let reopen = sp.reopen.load(Ordering::Relaxed);
+                    if cfg!(target_os = "linux") && reopen {
+                        stream = None;
+                    }
+                    let anyway = reopen || tracker.unsettled(Instant::now());
                     if !picked && let Some(look) = watch.look(anyway) {
                         pause_if_gone(&mut tracker, look, &out_shared, &sp, Instant::now());
                     }
@@ -357,29 +416,33 @@ impl NativePlayer {
                         continue;
                     }
                     moved_at = None;
+                    let open = sp.open.lock().unwrap().clone().filter(|_| stream.is_some());
                     // Listing speakers can be slow; only a pick needs the list.
-                    let available = if want.is_some() { outputs::names() } else { Vec::new() };
+                    let available = if want.is_some() { outputs::names(open.as_deref()) } else { Vec::new() };
                     let switched = speaker_check(
                         &sp,
                         &available,
                         default.as_ref().map(|d| d.name.as_str()),
                         &mut stream,
-                        |target| watch.device(&host, target, want.is_none()),
-                        |(device, config)| switch_to(&device, config, &consumer, &out_shared, &sp, &me),
+                        |target| {
+                            let (device, config) = watch.device(&host, target, want.is_none())?;
+                            let on = sp.spatial.load(Ordering::Relaxed);
+                            let may = |o: &&outputs::Output| on && sp.no_spatial.lock().unwrap().as_ref() != Some(&o.key);
+                            let spatial = watch.opened().filter(may).and_then(|o| Some((o.key.clone(), spatial_uid(o)?)));
+                            Some((device, config, spatial))
+                        },
+                        |(device, config, spatial)| switch_to(&device, config, spatial, &consumer, &out_shared, &sp, &me),
                     );
-                    let mut err = out_shared.error.lock().unwrap();
                     if stream.is_none() {
                         sp.reopen.store(true, Ordering::Relaxed);
-                        if !std::mem::replace(&mut said, true) {
-                            *err = Some(NO_OUTPUT.to_owned());
+                        let trying = (1..PICK_TRIES).contains(&sp.failed.load(Ordering::Relaxed));
+                        if !trying && !std::mem::replace(&mut said, true) {
+                            out_shared.no_output.store(true, Ordering::Relaxed);
                         }
                     } else {
                         said = true;
-                        if err.as_deref() == Some(NO_OUTPUT) {
-                            *err = None;
-                        }
+                        out_shared.no_output.store(false, Ordering::Relaxed);
                     }
-                    drop(err);
                     if switched {
                         rest = Rest::default();
                     }
@@ -387,7 +450,7 @@ impl NativePlayer {
                         tracker.picked();
                     }
                     if let Some(st) = &stream
-                        && !rest.step(&st.0, &out_shared, &consumer)
+                        && !rest.step(st, &out_shared, &consumer)
                     {
                         sp.reopen.store(true, Ordering::Relaxed);
                     }
@@ -414,18 +477,25 @@ impl NativePlayer {
 
 /// One look at the speakers: reopen on the picked one (or the system default) when the pick changed, the
 /// default moved, or the device reported an error. The reopen request stays set until a stream really opens,
-/// so a device that is gone for a while is reopened when it comes back. Returns true when it switched.
+/// so a device that is gone for a while is reopened when it comes back. A picked one that is there but never opened in
+/// `PICK_TRIES` counts as not connected until it is picked again or was away. Returns true when it switched.
 fn speaker_check<D, S>(
     sp: &Speakers,
     available: &[String],
     default: Option<&str>,
     stream: &mut Option<S>,
-    find: impl FnOnce(&str) -> Option<D>,
-    open: impl FnOnce(D) -> Result<S, String>,
+    mut find: impl FnMut(&str) -> Option<D>,
+    mut open: impl FnMut(D) -> Result<S, String>,
 ) -> bool {
     let want = sp.want.lock().unwrap().clone();
     let forced = sp.reopen.load(Ordering::Relaxed);
-    let Some(target) = pick_device(want.as_deref(), available, default) else { return false };
+    let mut pick = want.as_deref();
+    if !want.as_ref().is_some_and(|w| available.contains(w)) {
+        sp.failed.store(0, Ordering::Relaxed);
+    } else if sp.failed.load(Ordering::Relaxed) == PICK_TRIES {
+        pick = None;
+    }
+    let Some(target) = pick_device(pick, available, default) else { return false };
     if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
         return false;
     }
@@ -435,6 +505,12 @@ fn speaker_check<D, S>(
     match open(device) {
         Ok(st) => {
             *stream = Some(st);
+            // Not when another one was picked meanwhile. Under the lock: a pick right after this starts its own count.
+            let want = sp.want.lock().unwrap();
+            if want.as_ref() == Some(&target) {
+                sp.failed.store(OPENED, Ordering::Relaxed);
+            }
+            drop(want);
             *sp.open.lock().unwrap() = Some(target);
             sp.reopen.store(false, Ordering::Relaxed);
             true
@@ -447,6 +523,15 @@ fn speaker_check<D, S>(
             }
             *sp.open.lock().unwrap() = None;
             sp.reopen.store(true, Ordering::Relaxed);
+            let failed = sp.failed.load(Ordering::Relaxed);
+            if want.as_ref() == Some(&target) && failed < PICK_TRIES {
+                sp.failed.store(failed + 1, Ordering::Relaxed);
+                if failed + 1 == PICK_TRIES {
+                    // As if the default was picked now: leaving this one is no headphones going away.
+                    sp.picked.store(true, Ordering::Release);
+                    return speaker_check(sp, available, default, stream, find, open);
+                }
+            }
             false
         }
     }
@@ -457,6 +542,7 @@ fn speaker_check<D, S>(
 fn switch_to(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
+    spatial: Option<(String, String)>,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
@@ -466,8 +552,15 @@ fn switch_to(
     let gen_before = shared.track_gen.load(Ordering::Acquire);
     let pos = shared.position();
     let before = shared.out_rate.load(Ordering::Relaxed);
-    let (stream, rate) = open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone())?;
-    let stream = OpenStream(stream);
+    let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
+    let (stream, rate) = match spatial {
+        // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
+        Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
+            eprintln!("{e}: playing plain stereo");
+            open()
+        }),
+        None => open(),
+    }?;
     if rate != before {
         // If a new track loaded while `open_stream` blocked, never seek the new track to the old
         // track's timestamp; start it cleanly at 0.0 instead.
@@ -478,13 +571,12 @@ fn switch_to(
         let _end = shared.end_lock.lock().unwrap();
         shared.cancel_end_unless_failed();
         shared.out_rate.store(rate, Ordering::Relaxed);
-        // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
-        // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
+        // No stream runs now, so empty the ring here rather than waiting for the new stream's first callback.
         cons.lock().unwrap().clear();
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    stream.0.play().map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
@@ -516,10 +608,25 @@ pub(crate) fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStre
         .ok_or_else(|| "no usable output format".to_owned())
 }
 
+/// One stereo frame on an output with any number of channels: left and right on the first two and silence on the others
+/// (centre, subwoofer, rears), or the mix of both on a single one.
+#[inline]
+fn write_frame(out: &mut [f32], [l, r]: [f32; CHANNELS]) {
+    match out {
+        [one] => *one = (l + r) / 2.0,
+        [left, right, others @ ..] => {
+            *left = l;
+            *right = r;
+            others.fill(0.0);
+        }
+        [] => {}
+    }
+}
+
 /// Real-time audio callback state: no locks, no allocations, smooth gain ramps and de-click tails.
 struct CallbackState {
     gain: f32,
-    /// Last output sample emitted per channel, decayed smoothly to 0 on flush or underrun.
+    /// Last stereo frame emitted, decayed smoothly to 0 on flush or underrun.
     last: [f32; CHANNELS],
     /// Remaining decay factor in `0.0..=1.0` for `last` after an abrupt stop.
     declick: f32,
@@ -536,9 +643,7 @@ impl CallbackState {
             let decay_step = 1.0 / DECLICK_FRAMES;
             self.declick = (self.declick - decay_step).max(0.0);
             let scale = self.declick;
-            for (i, o) in chunk.iter_mut().enumerate() {
-                *o = self.last[i.min(CHANNELS - 1)] * scale;
-            }
+            write_frame(chunk, self.last.map(|s| s * scale));
             if self.declick == 0.0 {
                 self.last = [0.0; CHANNELS];
             }
@@ -600,9 +705,7 @@ impl CallbackState {
                 let l = frame[0] * self.gain;
                 let r = frame[1] * self.gain;
                 self.last = [l, r];
-                for (i, o) in chunk.iter_mut().enumerate() {
-                    *o = if i == 0 { l } else { r };
-                }
+                write_frame(chunk, self.last);
             } else {
                 // Mid-song underrun (not EOF): decay the last sample smoothly to zero and rebuffer
                 // ~250 ms before ramping back in, eliminating hard-zero click/stutter loops.
@@ -619,9 +722,10 @@ impl CallbackState {
         }
         s.played.fetch_add(played, Ordering::Relaxed);
         // The epoch first, then eof (see `Shared::cancel_end`): an end seen here is recorded under the epoch it
-        // belongs to, even if a load or seek lands in between.
+        // belongs to, even if a load or seek lands in between. Paused, a song moved to its end waits there for Play: the
+        // app starts the next one when it hears of an end.
         let epoch = s.end_epoch.load(Ordering::Acquire);
-        if s.eof.load(Ordering::Acquire) && cons.is_empty() {
+        if playing && s.eof.load(Ordering::Acquire) && cons.is_empty() {
             s.finished_at.store(epoch, Ordering::Release);
         }
     }
@@ -636,7 +740,7 @@ fn open_stream(
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
     out_thread: Thread,
-) -> Result<(cpal::Stream, u32), String> {
+) -> Result<(OpenStream, u32), String> {
     let out_channels = config.channels() as usize;
     let rate = config.sample_rate().0;
     let s = shared.clone();
@@ -665,7 +769,55 @@ fn open_stream(
             None,
         )
         .map_err(|e| e.to_string())?;
-    Ok((stream, rate))
+    Ok((OpenStream::Cpal(stream), rate))
+}
+
+/// The id to open this output with for Spatial Audio; None when it has none.
+#[cfg(target_os = "macos")]
+fn spatial_uid(o: &outputs::Output) -> Option<String> {
+    outputs::headphones_uid(o)
+}
+#[cfg(not(target_os = "macos"))]
+fn spatial_uid(_: &outputs::Output) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn open_spatial(
+    key: String,
+    uid: String,
+    config: &cpal::SupportedStreamConfig,
+    cons: &Arc<Mutex<HeapCons<f32>>>,
+    shared: &Arc<Shared>,
+    speakers: &Arc<Speakers>,
+    out: &Thread,
+) -> Result<(OpenStream, u32), String> {
+    let me = speakers.stream.fetch_add(1, Ordering::AcqRel) + 1;
+    let (sp, out, rate, since) = (speakers.clone(), out.clone(), config.sample_rate().0, Instant::now());
+    let lost = move || {
+        if sp.stream.load(Ordering::Acquire) == me {
+            // It gave up at once: plain stereo on this connection, not one silent try after another.
+            if since.elapsed() < Duration::from_secs(10) {
+                *sp.no_spatial.lock().unwrap() = Some(key.clone());
+            }
+            sp.reopen.store(true, Ordering::Relaxed);
+            out.unpark();
+        }
+    };
+    let s = spatial::Spatial::open(uid, rate, cons.clone(), shared.clone(), lost)?;
+    Ok((OpenStream::Spatial(s), rate))
+}
+#[cfg(not(target_os = "macos"))]
+fn open_spatial(
+    _: String,
+    _: String,
+    _: &cpal::SupportedStreamConfig,
+    _: &Arc<Mutex<HeapCons<f32>>>,
+    _: &Arc<Shared>,
+    _: &Arc<Speakers>,
+    _: &Thread,
+) -> Result<(OpenStream, u32), String> {
+    Err("no Spatial Audio on this system".to_owned())
 }
 
 /// Ask the callback to drop buffered audio, enter start prebuffering, and restart position at `base`.
@@ -677,28 +829,15 @@ fn request_flush(shared: &Shared, base: f64) {
     shared.wake_output();
 }
 
-/// Wait (briefly) until the callback has done the flush, so samples pushed afterwards are
-/// never thrown away. Only decode threads call this, never the UI thread.
-fn wait_flushed(shared: &Shared, cancel: &AtomicBool) {
-    for _ in 0..200 {
-        if !shared.flush.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // Output stalled (device gone?): drop the request so position math stays sane.
-    shared.flush.store(false, Ordering::Release);
-}
-
-fn flush_and_wait(shared: &Shared, base: f64, cancel: &AtomicBool) {
-    request_flush(shared, base);
-    wait_flushed(shared, cancel);
-}
-
+/// Put samples in the ring: how many it took, or `None` once another song has it. It takes none until a flush that was
+/// asked for is done, however long the speaker needs to start: they would play after the old sound, or go with it.
 fn push_for_gen(shared: &Shared, producer: &Mutex<HeapProd<f32>>, generation: u64, samples: &[f32]) -> Option<usize> {
     let mut prod = producer.lock().unwrap();
     if shared.track_gen.load(Ordering::Acquire) != generation {
         return None;
+    }
+    if shared.flush.load(Ordering::Acquire) {
+        return Some(0);
     }
     Some(prod.push_slice(samples))
 }
@@ -772,12 +911,14 @@ fn decode_track(
         shared.eof.store(true, Ordering::Release);
     };
     let fail = |msg: String| mark_end(Some(msg));
-    // `load` asked for the flush; nothing of this track is pushed until the callback did it.
-    wait_flushed(&shared, &cancel);
-    if stale() {
-        return;
-    }
-    let mut format = match open_format(source) {
+    // A seek while the song's header is on its way interrupts that too. The header is needed for any place: read on.
+    let open = || loop {
+        match open_format(source.rewind_view()) {
+            Err(_) if source.shared().interrupt.swap(false, Ordering::Relaxed) => {}
+            opened => break opened,
+        }
+    };
+    let mut format = match open() {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
@@ -802,8 +943,18 @@ fn decode_track(
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut out: Vec<f32> = Vec::with_capacity(8192);
+    // A seek interrupted the reader, maybe in the middle of a box: a fresh one over the same bytes takes its place.
+    let mut cut_off = false;
+    // Where the last packet read starts.
+    let mut last = 0;
 
     loop {
+        if std::mem::take(&mut cut_off) {
+            format = match open() {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+        }
         if stale() {
             return;
         }
@@ -821,29 +972,47 @@ fn decode_track(
         }
         // Taken out first: in an `if let` scrutinee the guard would stay held across `format.seek` (which can
         // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
-        let pending = seek.lock().unwrap().take();
+        let pending = {
+            let mut slot = seek.lock().unwrap();
+            source.shared().interrupt.store(false, Ordering::Relaxed);
+            slot.take()
+        };
+        // The seek went to the song's length or past its last sound: no packet is left to read.
+        let mut over = false;
         if let Some(to) = pending {
             let to = to.max(0.0);
             let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
+            decoder.reset();
+            resampler.reset();
+            shared.cancel_end();
+            // Before `format.seek`, which can wait on a slow download: the position is the one asked for meanwhile.
+            request_flush(&shared, to);
             let landed = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
-                Ok(s) => track.codec_params.time_base.map(|tb| {
-                    let t = tb.calc_time(s.actual_ts);
-                    t.seconds as f64 + t.frac
-                }),
-                Err(e) => {
-                    eprintln!("seek failed: {e}");
+                Ok(s) => Some(s),
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    over = true;
                     None
+                }
+                Err(_) if seek.lock().unwrap().is_some() => {
+                    cut_off = true;
+                    continue;
+                }
+                Err(e) => {
+                    // The connection was lost for good before that place came. What is here still plays.
+                    eprintln!("seek failed: {e}");
+                    format.seek(SeekMode::Accurate, SeekTo::TimeStamp { ts: last, track_id: track.id }).ok()
                 }
             };
             if stale() {
                 return;
             }
-            decoder.reset();
-            resampler.reset();
-            shared.cancel_end();
-            flush_and_wait(&shared, landed.unwrap_or(to), &cancel);
+            if let (Some(s), Some(tb)) = (landed, track.codec_params.time_base) {
+                let t = tb.calc_time(s.actual_ts);
+                store_f64(&shared.base, t.seconds as f64 + t.frac);
+            }
         }
-        let packet = match format.next_packet() {
+        let next = if over { symphonia::core::errors::end_of_stream_error() } else { format.next_packet() };
+        let packet = match next {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 mark_end(None);
@@ -856,11 +1025,16 @@ fn decode_track(
                 }
                 continue;
             }
+            Err(_) if seek.lock().unwrap().is_some() => {
+                cut_off = true;
+                continue;
+            }
             Err(e) => return fail(format!("stream error: {e}")),
         };
         if packet.track_id() != track.id {
             continue;
         }
+        last = packet.ts();
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue, // one bad packet: skip it
@@ -1045,7 +1219,11 @@ impl AudioBackend for NativePlayer {
         if let Some(t) = &self.current {
             // Under the producer lock, against the decoder's "no seek pending, so this is the end" (`mark_end`).
             let _prod = self.producer.lock().unwrap();
-            *t.seek.lock().unwrap() = Some(seconds);
+            {
+                let mut slot = t.seek.lock().unwrap();
+                *slot = Some(seconds);
+                t.source.interrupt.store(true, Ordering::Relaxed);
+            }
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
             // song) in the moment before the decoder gets to the seek.
             self.shared.cancel_end_unless_failed();
@@ -1071,19 +1249,33 @@ impl AudioBackend for NativePlayer {
         self.shared.finished()
     }
     fn error(&self) -> Option<String> {
-        self.shared.error.lock().unwrap().clone()
+        let song = self.shared.error.lock().unwrap().clone();
+        song.or_else(|| self.shared.no_output.load(Ordering::Relaxed).then(|| NO_OUTPUT.to_owned()))
     }
     fn output_devices(&self) -> Vec<String> {
-        outputs::names()
+        let works = !self.speakers.reopen.load(Ordering::Relaxed);
+        let open = self.speakers.open.lock().unwrap().clone().filter(|_| works);
+        outputs::names(open.as_deref())
     }
     fn output_device(&self) -> Option<String> {
         self.speakers.want.lock().unwrap().clone()
     }
     fn set_output_device(&mut self, name: Option<String>) {
         *self.speakers.want.lock().unwrap() = name;
+        self.speakers.failed.store(0, Ordering::Relaxed);
         self.speakers.picked.store(true, Ordering::Release);
         self.speakers.reopen.store(true, Ordering::Relaxed);
         self.shared.wake_output();
+    }
+    fn has_spatial(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+    fn set_spatial(&mut self, on: bool) {
+        if self.speakers.spatial.swap(on, Ordering::Relaxed) != on {
+            *self.speakers.no_spatial.lock().unwrap() = None;
+            self.speakers.reopen.store(true, Ordering::Relaxed);
+            self.shared.wake_output();
+        }
     }
     fn take_lost_output(&mut self) -> Option<String> {
         self.speakers.lost.lock().unwrap().take()
@@ -1109,8 +1301,7 @@ mod tests {
         for _ in 0..3 {
             let t = Instant::now();
             p.load("http://127.0.0.1:9/never");
-            // Waiting would have run into the 200 ms flush timeout, which clears the request;
-            // the request still pending shows `load` did not wait. The time bound is loose
+            // The request still pending shows `load` did not wait. The time bound is loose
             // because this is a debug test on a shared machine (the app measures 0.05 ms).
             assert!(p.shared.flush.load(Ordering::Acquire), "load waited for the flush");
             assert!(t.elapsed() < Duration::from_millis(100), "load took {:?}", t.elapsed());
@@ -1228,6 +1419,98 @@ mod tests {
         assert_eq!(stream, Some(2));
     }
 
+    /// A picked speaker that is connected but will not open (another program holds it): a few tries, then the system
+    /// default plays, and goes on without being closed for another try. A new pick, or plugging it in again, tries again.
+    #[test]
+    fn a_picked_speaker_that_will_not_open_leaves_the_default_playing() {
+        let (mut p, _speaker) = player_and_speaker();
+        let look = |p: &NativePlayer, listed: &[&str], stream: &mut Option<String>, busy: bool| {
+            let listed: Vec<String> = listed.iter().map(|n| n.to_string()).collect();
+            let open = |name: String| if busy && name == "DAC" { Err("busy".to_owned()) } else { Ok(name) };
+            speaker_check(&p.speakers, &listed, Some("Speakers"), stream, |name| Some(name.to_owned()), open)
+        };
+        let both = ["Speakers", "DAC"];
+        let mut stream = None;
+        assert!(look(&p, &both, &mut stream, true));
+        for again in ["a new pick", "plugged in again"] {
+            p.set_output_device(Some("DAC".into()));
+            for _ in 0..5 {
+                look(&p, &both, &mut stream, true);
+            }
+            assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+            assert!(!look(&p, &both, &mut stream, true), "the working speaker was closed for another try");
+            if again == "a new pick" {
+                p.set_output_device(Some("DAC".into()));
+            } else {
+                look(&p, &both[..1], &mut stream, false);
+            }
+            assert!(look(&p, &both, &mut stream, false), "{again}");
+            assert_eq!(stream.as_deref(), Some("DAC"));
+        }
+        // It played, and stops answering: no jump to the speakers, it is asked for until it is back.
+        p.speakers.reopen.store(true, Ordering::Relaxed);
+        for _ in 0..5 {
+            look(&p, &both, &mut stream, true);
+        }
+        assert_eq!(stream, None);
+        assert!(look(&p, &both, &mut stream, false));
+        assert_eq!(stream.as_deref(), Some("DAC"));
+        // Unplugged and plugged in again it starts over: held by another program now, it leaves the default playing.
+        look(&p, &both[..1], &mut stream, false);
+        for _ in 0..5 {
+            look(&p, &both, &mut stream, true);
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+    }
+
+    /// Bluetooth headphones take a moment to open, and meanwhile another speaker is picked that will not open: that the
+    /// first one opened says nothing about the second.
+    #[test]
+    fn a_speaker_picked_while_another_opens_gets_its_own_tries() {
+        let (mut p, _speaker) = player_and_speaker();
+        let (sp, listed) = (p.speakers.clone(), ["Speakers", "AirPods", "DAC"].map(str::to_owned));
+        p.set_output_device(Some("AirPods".into()));
+        let mut stream = None;
+        for _ in 0..5 {
+            speaker_check(&sp, &listed, Some("Speakers"), &mut stream, |name| Some(name.to_owned()), |name| match name.as_str() {
+                "DAC" => Err("busy".to_owned()),
+                "AirPods" => {
+                    p.set_output_device(Some("DAC".into()));
+                    Ok(name)
+                }
+                _ => Ok(name),
+            });
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+    }
+
+    /// ALSA gives most sound cards to one program at a time, and cpal lists speakers by opening them: the one we play on
+    /// is missing from its list. The song stays on it, and the menu shows it as connected, until its stream fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_picked_speaker_that_opens_only_once_stays_open() {
+        let (mut p, _speaker) = player_and_speaker();
+        // Made up, so cpal can't open it either.
+        let dac = "plughw:CARD=DAC,DEV=0";
+        p.set_output_device(Some(dac.into()));
+        let mut stream = None;
+        assert!(speaker_check(&p.speakers, &[dac.to_owned()], Some("default"), &mut stream, |name| Some(name.to_owned()), Ok));
+        let listed = p.output_devices();
+        assert!(!speaker_check(&p.speakers, &listed, Some("default"), &mut stream, |name| Some(name.to_owned()), Ok), "moved to {stream:?}");
+        assert!(listed.iter().any(|n| n == dac), "the menu says it is not connected: {listed:?}");
+        p.speakers.reopen.store(true, Ordering::Relaxed);
+        assert!(!p.output_devices().iter().any(|n| n == dac), "still listed after its stream failed");
+    }
+
+    /// A computer without any speaker: Play has to say why nothing is heard, so a new song doesn't clear the reason.
+    #[test]
+    fn a_new_song_without_any_speaker_still_says_why() {
+        let (mut p, _speaker) = player_and_speaker();
+        p.shared.no_output.store(true, Ordering::Relaxed);
+        p.load("http://127.0.0.1:9/never");
+        assert_eq!(p.error().as_deref(), Some(NO_OUTPUT));
+    }
+
     /// The whole decision in one place: the song pauses, the app hears which output went, and only while it played.
     #[test]
     fn an_output_going_away_pauses_and_says_which() {
@@ -1317,6 +1600,7 @@ mod tests {
         s.finished_at.store(seen_by_callback, Ordering::Release);
         assert!(!s.finished(), "an end from before the load counted for the new song");
         s.eof.store(true, Ordering::Release);
+        s.playing.store(true, Ordering::Release);
         let (_prod, mut cons) = HeapRb::<f32>::new(64).split();
         let mut cb = CallbackState::new();
         let mut out = vec![0.0f32; 64];
@@ -1327,8 +1611,8 @@ mod tests {
         s.cancel_end_unless_failed();
         assert!(s.finished(), "a rate switch after a failed song would leave playback stuck");
         s.track_failed.store(false, Ordering::Release);
-        // "No audio output device" is not a failed song: a switch when the speaker comes back still clears the end.
-        *s.error.lock().unwrap() = Some("no audio output device".into());
+        // Having no speaker is not a failed song: a switch when one comes back still clears the end.
+        s.no_output.store(true, Ordering::Relaxed);
         s.cancel_end_unless_failed();
         assert!(!s.finished());
     }
@@ -1416,6 +1700,35 @@ mod tests {
         cb.render(&mut out, 2, &mut cons, &s);
         assert_eq!(s.played.load(Ordering::Relaxed), 64, "paused playback must hold position still");
         assert_eq!(cons.occupied_len(), 128, "paused playback must stop consuming samples");
+    }
+
+    /// A 7.1 receiver or an audio interface plays stereo on its first two outputs only; a one-channel output (a
+    /// speakerphone) gets both sides.
+    #[test]
+    fn stereo_plays_on_the_front_pair_and_mono_gets_both_sides() {
+        // One frame of sound, then one of the decay after it.
+        let two_frames = |channels: usize| {
+            let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
+            let s = Shared::new(48_000);
+            s.playing.store(true, Ordering::Relaxed);
+            let mut cb = CallbackState::new();
+            cb.gain = 1.0;
+            prod.push_slice(&[0.5, -0.25]);
+            let mut out = vec![9.0f32; channels * 2];
+            cb.render(&mut out, channels, &mut cons, &s);
+            out
+        };
+        let stereo = two_frames(2);
+        assert_eq!(stereo[..2], [0.5, -0.25]);
+        for channels in [4, 6, 8] {
+            for (frame, pair) in two_frames(channels).chunks(channels).zip(stereo.chunks(2)) {
+                assert_eq!(&frame[..2], pair, "front pair of {channels}");
+                assert!(frame[2..].iter().all(|&v| v == 0.0), "the other speakers of {channels}: {frame:?}");
+            }
+        }
+        for (one, pair) in two_frames(1).iter().zip(stereo.chunks(2)) {
+            assert!((one - (pair[0] + pair[1]) / 2.0).abs() < 1e-6, "one channel got {one} of {pair:?}");
+        }
     }
 
     #[test]
@@ -1568,6 +1881,162 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         t.elapsed()
+    }
+
+    /// A player whose speaker is the test: each call plays 5 ms (a step of `wait`) and returns them.
+    fn player_and_speaker() -> (NativePlayer, impl FnMut() -> Vec<f32>) {
+        let (producer, mut consumer) = HeapRb::<f32>::new(RING_SAMPLES).split();
+        let p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers: Arc::new(Speakers::new()),
+        };
+        let (shared, mut cb) = (p.shared.clone(), CallbackState::new());
+        let speaker = move || {
+            let mut out = vec![0.0f32; 220 * CHANNELS];
+            cb.render(&mut out, CHANNELS, &mut consumer, &shared);
+            out
+        };
+        (p, speaker)
+    }
+
+    /// Next, another song or sign-out while the decoder waits for bytes that don't come: the old song's threads end.
+    #[test]
+    fn a_song_left_while_it_waits_for_the_network_ends() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // The first second and a part of the next one's sound, then the connection drops for good.
+        p.load(&serve(FRAGMENTED, 6000, Duration::ZERO));
+        wait("the first second", 10.0, || {
+            speaker();
+            p.position() > 0.9
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let song = Arc::downgrade(&p.current.as_ref().unwrap().source);
+        p.stop();
+        wait("the old song's threads to end", 5.0, || song.upgrade().is_none());
+    }
+
+    /// The seek bar dragged to its right edge asks for exactly the song's length: the song is over, and a seek back
+    /// still plays.
+    #[test]
+    fn a_seek_to_the_very_end_ends_the_song() {
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        p.seek(p.duration().expect("the length is known once it plays"));
+        // Playing on instead, from at most the ring (4.4 s) ahead, would take 3 s or more.
+        wait("the song to end", 1.5, || {
+            speaker();
+            p.is_finished()
+        });
+        p.seek(1.0);
+        wait("the song to play from there", 5.0, || {
+            speaker();
+            (1.1..2.0).contains(&p.position())
+        });
+        assert!(!p.is_finished());
+    }
+
+    /// The same while paused: the song waits at its end, or the app would go on to the next one out loud. Play ends it.
+    #[test]
+    fn a_paused_song_moved_to_its_end_is_over_only_after_play() {
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        p.pause();
+        p.seek(p.duration().expect("the length is known once it plays"));
+        wait("the seek to the end", 5.0, || {
+            speaker();
+            p.is_draining()
+        });
+        for _ in 0..20 {
+            speaker();
+            assert!(!p.is_finished(), "the paused song ended by itself");
+        }
+        p.play();
+        wait("the song to end", 1.5, || {
+            speaker();
+            p.is_finished()
+        });
+    }
+
+    /// Another song is picked while no callback runs (AirPods still waking up, or the only headset switched off): once
+    /// the output is there the new song starts from its beginning, not with what was left of the old one.
+    #[test]
+    fn a_song_picked_before_the_output_is_up_does_not_start_with_the_old_one() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // A second of the old song is still buffered: loud, where the new one is a very quiet tone (peak 0.013).
+        p.producer.lock().unwrap().push_slice(&vec![0.5f32; 44_100 * CHANNELS]);
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(1000));
+        let mut loudest = 0.0f32;
+        wait("half a second of sound", 10.0, || {
+            loudest = speaker().iter().fold(loudest, |m, s| m.max(s.abs()));
+            p.position() > 0.5
+        });
+        assert!(loudest < 0.1, "the old song's sound came out under the new song: peak {loudest}");
+    }
+
+    /// A slow link: a seek past what has arrived waits for the download, and the position is the one asked for. A seek
+    /// back into what is already here replaces it at once.
+    #[test]
+    fn a_seek_back_replaces_one_that_waits_for_the_download() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // Two of the eight seconds are here; the rest does not come while this runs.
+        p.load(&serve(FRAGMENTED, 7722, Duration::from_secs(20)));
+        wait("a second of the song", 10.0, || {
+            speaker();
+            p.position() > 1.0
+        });
+        p.seek(7.0);
+        std::thread::sleep(Duration::from_millis(400));
+        speaker();
+        let shown = p.position();
+        p.seek(0.2);
+        wait("the seek back into what is already here", 3.0, || {
+            speaker();
+            (0.3..0.9).contains(&p.position())
+        });
+        assert_eq!(shown, 7.0, "the position while the first seek waited");
+    }
+
+    /// Paused, or nothing played yet: the output stops after a second, or a Windows PC never goes to sleep and headphones
+    /// stay with this computer. A seek meanwhile lands, and Play starts the output again.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_paused_player_stops_its_output() {
+        struct Output(Cell<bool>);
+        impl StreamTrait for Output {
+            fn play(&self) -> Result<(), cpal::PlayStreamError> {
+                self.0.set(true);
+                Ok(())
+            }
+            fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+                self.0.set(false);
+                Ok(())
+            }
+        }
+        let (_producer, consumer) = HeapRb::<f32>::new(64).split();
+        let (shared, consumer) = (Shared::new(48_000), Mutex::new(consumer));
+        let (output, mut rest) = (Output(Cell::new(true)), Rest::default());
+        assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "stopped before the sound faded out");
+        wait("the output to stop", 2.0, || {
+            rest.step(&output, &shared, &consumer);
+            !output.0.get()
+        });
+        request_flush(&shared, 30.0);
+        rest.step(&output, &shared, &consumer);
+        assert!(!shared.flush.load(Ordering::Acquire) && !output.0.get());
+        shared.playing.store(true, Ordering::Release);
+        assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "Play did not start the output");
     }
 
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this

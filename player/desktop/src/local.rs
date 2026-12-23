@@ -2216,9 +2216,20 @@ pub fn lan_address(port: u16) -> Option<String> {
     lan_ip().map(|ip| format!("http://{ip}:{port}"))
 }
 
-/// Remote mode: the saved session (a file on a Mac, the credential store elsewhere). Local mode: the owner token from the env file, never copied
-/// into the Keychain; signing out forgets it for this run only. No session is handed out while port 4540 is held
-/// by a process that fails `token_target_ok`; setup then shows the port-busy screen.
+/// The session for this computer's own server: the one its person signed in with here (`saved`), else the owner token
+/// from the env file. That token opens no encrypted listening history, so a password sign-in has to outlive the app.
+pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
+    let base = local_base(port(p));
+    saved.filter(|s| s.base == base).or_else(|| {
+        let token = owner_token(&fs::read_to_string(&p.env).ok()?)?;
+        Some(Session { base, token })
+    })
+}
+
+/// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
+/// keep it). Local mode: `own_session`; the env file's token is never copied into the Keychain, and signing out forgets
+/// it for this run only. No session is handed out while port 4540 is held by a process that fails `token_target_ok`;
+/// setup then shows the port-busy screen.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,
     paths: Paths,
@@ -2245,22 +2256,23 @@ impl SessionStore for DesktopStore {
         if self.signed_out.load(Ordering::Relaxed) || !(self.owner_ok)(port) {
             return None;
         }
-        let token = owner_token(&fs::read_to_string(&self.paths.env).ok()?)?;
-        Some(Session { base: local_base(port), token })
+        own_session(&self.paths, self.inner.load())
     }
     fn save(&self, s: &Session) {
         if self.local() {
             self.signed_out.store(false, Ordering::Relaxed);
-        } else {
-            self.inner.save(s);
+            // Only what a person signed in with to this server is kept.
+            if own_session(&self.paths, None).is_none_or(|own| own.base != s.base || own.token == s.token) {
+                return;
+            }
         }
+        self.inner.save(s);
     }
     fn clear(&self) {
         if self.local() {
             self.signed_out.store(true, Ordering::Relaxed);
-        } else {
-            self.inner.clear();
         }
+        self.inner.clear();
     }
     // Settings kept beside the session, the same in local and remote mode: without these the trait's defaults ran,
     // so the volume was never kept and the shortcuts tip showed on every launch.
@@ -2293,6 +2305,18 @@ impl SessionStore for DesktopStore {
     }
     fn save_include_videos(&self, on: bool) {
         self.inner.save_include_videos(on)
+    }
+    fn autoplay(&self) -> bool {
+        self.inner.autoplay()
+    }
+    fn save_autoplay(&self, on: bool) {
+        self.inner.save_autoplay(on)
+    }
+    fn spatial(&self) -> bool {
+        self.inner.spatial()
+    }
+    fn save_spatial(&self, on: bool) {
+        self.inner.save_spatial(on)
     }
 }
 
@@ -2785,6 +2809,49 @@ mod tests {
         assert_eq!(squatted.load(), None);
     }
 
+    /// Only a password sign-in opens an encrypted history, so on the server's own computer it is still the one in use
+    /// after the app is closed and opened. The env file's token takes over again once that session is signed out.
+    #[test]
+    fn a_password_sign_in_on_the_servers_computer_outlives_the_app() {
+        /// Stands in for the Keychain store: it outlives the app, as a file does.
+        #[derive(Clone, Default)]
+        struct Saved(std::sync::Arc<std::sync::Mutex<Option<Session>>>);
+        impl SessionStore for Saved {
+            fn load(&self) -> Option<Session> {
+                self.0.lock().unwrap().clone()
+            }
+            fn save(&self, s: &Session) {
+                *self.0.lock().unwrap() = Some(s.clone());
+            }
+            fn clear(&self) {
+                *self.0.lock().unwrap() = None;
+            }
+        }
+        let p = paths(&tmp("own-session"));
+        write_mode(&p, Mode::Local).unwrap();
+        fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
+        let saved = Saved::default();
+        let launch =
+            || DesktopStore { inner: Box::new(saved.clone()), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| true };
+        let token = |s: &DesktopStore| s.load().map(|s| s.token);
+        let session = |base: &str, token: &str| Session { base: base.into(), token: token.into() };
+        let app = launch();
+        assert_eq!(token(&app).as_deref(), Some("owner-token-abcdefgh"), "nobody signed in yet");
+        app.save(&app.load().unwrap());
+        assert_eq!(saved.load(), None, "the env file's token stays in the env file");
+        app.clear();
+        app.save(&session(&local_base(DEFAULT_PORT), "maya-session"));
+        assert_eq!(token(&launch()).as_deref(), Some("maya-session"));
+        let app = launch();
+        app.clear();
+        assert_eq!(token(&app), None);
+        assert_eq!(token(&launch()).as_deref(), Some("owner-token-abcdefgh"));
+        // Another server's session is not sent to this one.
+        saved.save(&session("http://nas.example:4540", "nas-session"));
+        assert_eq!(token(&launch()).as_deref(), Some("owner-token-abcdefgh"));
+    }
+
     /// The volume and the picked speaker belong to this Mac: the store in front of the Keychain must pass
     /// them through, or the app forgets both on every launch.
     #[test]
@@ -2832,6 +2899,7 @@ mod tests {
         struct Kept {
             volume: Mutex<Option<f32>>,
             tip: AtomicBool,
+            autoplay_off: AtomicBool,
         }
         /// Stands in for the Keychain store (which writes under the real home): it keeps what it is given.
         struct Shared(std::sync::Arc<Kept>);
@@ -2853,6 +2921,12 @@ mod tests {
             fn save_shortcuts_shown(&self) {
                 self.0.tip.store(true, Ordering::Relaxed);
             }
+            fn autoplay(&self) -> bool {
+                !self.0.autoplay_off.load(Ordering::Relaxed)
+            }
+            fn save_autoplay(&self, on: bool) {
+                self.0.autoplay_off.store(!on, Ordering::Relaxed);
+            }
         }
         let p = paths(&tmp("kept"));
         for local in [false, true] {
@@ -2869,6 +2943,8 @@ mod tests {
             assert!(!s.shortcuts_shown() && s.volume().is_none());
             s.save_volume(0.3);
             s.save_shortcuts_shown();
+            s.save_autoplay(false);
+            assert!(!s.autoplay(), "local mode {local}: Autoplay stays off");
             assert_eq!(s.volume(), Some(0.3), "local mode {local}: the volume is kept");
             assert!(s.shortcuts_shown(), "local mode {local}: the tip is said once, not on every launch");
         }

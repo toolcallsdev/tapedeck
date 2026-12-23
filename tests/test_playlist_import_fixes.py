@@ -55,6 +55,33 @@ def test_restart_marks_unfinished_imports_failed(deck_env):
     assert mine.playlist_meta(stuck)["source_url"], "Retry needs the link"
 
 
+def test_retry_fills_the_stopped_playlist_and_keeps_what_was_added_to_it(client, deck_env):
+    songs = [Track(title=t, artists=["X"], video_id=t[:1].lower() * 11) for t in ("Lift", "Run", "Lift", "Push")]
+    deck_env.playlist_tracks = lambda pid, limit=100: ({"title": "Gym"}, songs)
+    mine = Store()
+    pid = mine.create_playlist("Gym", source="youtube", source_url=YT_LINK, state="importing")
+    mine.add_playlist_items(pid, [songs[0].to_dict()])
+    mine.fail_importing_playlists()  # the server restarted after one song
+    assert client.put(f"/api/my/playlists/{pid}", json={"name": "Leg day"}, headers=H).status_code == 200
+    own = {"video_id": "ooooooooooo", "title": "My own", "artists": ["Me"]}
+    assert client.post(f"/api/playlists/{pid}/items", json={"track": own}, headers=H).status_code == 201
+
+    r = client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": pid}, headers=H)
+    assert (r.status_code, r.json()["id"], r.json()["name"]) == (201, pid, "Leg day")
+    service.wait_imports()
+    got = client.get(f"/api/my/playlists/{pid}", headers=H).json()
+    assert (got["name"], got["state"]) == ("Leg day", "ready")
+    # The song it already had once is not added again; the second "Lift" of the source is.
+    assert [i["track"]["title"] for i in got["items"]] == ["Lift", "My own", "Run", "Lift", "Push"]
+    assert len(client.get("/api/my/playlists", headers=H).json()) == 1
+
+    # Only a stopped import of one's own: a finished one keeps what was taken out of it.
+    again = client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": pid}, headers=H)
+    assert again.status_code == 409 and "finished" in again.json()["error"]
+    theirs = Store(account="sam").create_playlist("Theirs", source_url=YT_LINK, state="failed")
+    assert client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": theirs}, headers=H).status_code == 404
+
+
 def test_fill_marks_failed_when_the_store_cannot_open(tmp_path):
     s = Store(tmp_path / "t.db")
     pid = s.create_playlist("Locked", state="importing")

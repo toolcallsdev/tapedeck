@@ -350,7 +350,7 @@ impl App {
             controls = controls.push(fx::play_pause(self.page_plays() && self.audio.is_playing(), th::BAND_PLAY, th::ICON_NP_390, true, Message::PagePlay));
         }
         controls = controls.push(control(icon::RADIO, first_song.clone().map(Message::Radio)));
-        let owner = self.is_owner();
+        let owner = self.owns_server();
         if first_song.is_some() || owner {
             controls = controls.push(self.page_menu(move || {
                 let mut rows = Vec::new();

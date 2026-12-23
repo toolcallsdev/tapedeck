@@ -1242,6 +1242,21 @@ class Store:
         self.db.commit()
         return pid
 
+    def restart_import(self, source_url: str) -> tuple[str, str] | None:
+        """(id, name) of the playlist whose import of this link stopped, "importing" again, for an app that didn't say it is
+        a Retry. Under a new id: the apps up to 0.6.0 take the answer for a new playlist and delete the stopped one, which
+        would take the songs added to it since, its name and its sharing along. None unless exactly one stopped."""
+        pid = "td-" + secrets.token_hex(6)
+        with self._write_tx() as db:
+            stopped = db.execute("SELECT id, name FROM playlists WHERE account=? AND source_url=? AND state='failed'",
+                                 (self.account, source_url)).fetchall()
+            if len(stopped) != 1:
+                return None
+            old, name = stopped[0]
+            db.execute("UPDATE playlists SET id=?, state='importing', missed=NULL, updated=? WHERE id=?", (pid, time.time(), old))
+            db.execute("UPDATE playlist_items SET playlist_id=? WHERE account=? AND playlist_id=?", (pid, self.account, old))
+        return pid, name
+
     def playlists(self, has: str | None = None) -> list[dict]:
         """has: a video id; each row then says whether that song is in it (the "Add to playlist" menu ticks those)."""
         rows = self.db.execute(

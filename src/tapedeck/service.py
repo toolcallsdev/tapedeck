@@ -1367,7 +1367,7 @@ class Deck:
         """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
         background. The client polls `my_playlist` until `state` is "ready". `into` (Retry): this account's own
         playlist whose import stopped. It is filled up instead of making a new one, so its name, its sharing and the
-        songs added to it since stay."""
+        songs added to it since stay. Without `into`, a stopped import of the same link is filled up too (Store.restart_import)."""
         self._owner_only("playlists")
         self.store.check_may("import")
         if not isinstance(link, str) or not link.strip():
@@ -1397,6 +1397,8 @@ class Deck:
             if stopped:
                 pid = into
                 self.store.set_playlist_state(pid, "importing")
+            elif again := self.store.restart_import(link.strip()):
+                pid, name = again
             else:
                 pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 

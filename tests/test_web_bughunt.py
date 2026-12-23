@@ -421,3 +421,16 @@ def test_activity_offers_undo_for_the_files_a_download_added():
     })();
     """)
     assert got == ["Deletes the 12 files it added to your library.", "Deletes the 2 files it added to your library.", None]
+
+
+def test_the_admin_page_names_the_files_undo_deletes():
+    people = (APP.parent / "people.js").read_text()
+    page = re.search(r"^function vAdminDownloads\(.*?^}$", people, re.MULTILINE | re.DOTALL).group(0)
+    got = run(page + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const chip = () => null, ago = () => "", box = (...rows) => rows;
+    const twoClickButton = (label, sure) => sure;
+    const adminPage = (on, load, draw) => draw({ jobs: [{ id: 1, status: "done", total: 12, done: 12, added: 2, failed: 0, can_undo: true }] });
+    console.log(JSON.stringify(vAdminDownloads()[0].end));
+    """)
+    assert got == ["Delete 2 files"]

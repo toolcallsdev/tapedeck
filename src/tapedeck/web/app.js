@@ -84,6 +84,7 @@ const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 // 2026-12-08 on a fresh server: 2.7-4.1 s to first sound, 0.87 s with covers blocked). Three are left for the song.
 const COVER_SLOTS = 3;
 const coverQueue = [];
+const coverLoaded = new Set();  // what came through the line: this browser has it now
 let coverBusy = 0;
 function pumpCovers() {
   while (coverBusy < COVER_SLOTS && coverQueue.length) {
@@ -95,7 +96,7 @@ function pumpCovers() {
     coverBusy += 1;
     let freed = false;
     const free = () => { if (freed) return; freed = true; coverBusy -= 1; pumpCovers(); };
-    img.addEventListener("load", free, { once: true });
+    img.addEventListener("load", () => { coverLoaded.add(img.dataset.src); free(); }, { once: true });
     img.addEventListener("error", free, { once: true });
     setTimeout(free, 8000);  // a cover that never answers must not hold its slot
     img.src = img.dataset.src;
@@ -1011,7 +1012,7 @@ function queueRow(t, k, list, base) {
     });
   }
   return h("li", { class: "q-row", "data-k": k, oncontextmenu: onRight((a) => openMenu(a, t)) },
-    art(t, 96, "", true),
+    art(t, 96, "", coverLoaded.has(cover(t, 96))),  // the list is drawn anew at every change: a cover it had doesn't blink
     h("button", { type: "button", class: "two", title: "Play this song", "aria-label": `Play ${t.title}`, onclick: () => playAt(k) }, h("b", { class: "ttl", text: t.title }), h("span", { class: "sub", text: artistsOf(t) })),
     addedBy(k),
     !jam.on && pickedForYou(t) ? noButton(t) : null,

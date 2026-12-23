@@ -634,6 +634,39 @@ def test_the_check_for_jams_draws_only_what_is_new():
     assert got == [0, 1, 0, 1, 0]
 
 
+# A long list plays and this browser has none of its covers. `asks` holds the covers being fetched, `land` answers them all.
+COVERS = """
+const asks = [], shows = new Set(), coverSeen = { observe() {}, unobserve() {} }, coverShown = { observe: (img) => shows.add(img), unobserve: (img) => shows.delete(img) };
+class El {
+  constructor() { Object.assign(this, { dataset: {}, on: {}, isConnected: true, classList: { add() {}, toggle() {} } }); }
+  addEventListener(name, f) { this.on[name] = f; }
+  append() {}
+  getAttribute(name) { return this[name]; }
+  set src(url) { this.url = url; asks.push(this); }
+  get src() { return this.url; }
+}
+const h = (tag, attrs) => { const el = new El(); if (attrs && attrs.src) el.src = attrs.src; return el; };
+const TOKEN = "maya", REPEAT = "off", icon = h, bars = h, onRight = (f) => f, jamLine = h, addedBy = h, artistsOf = h, pickedForYou = () => false, togglePlay = 0, clearQueue = 0;
+const P = { i: 0, queue: Array.from({ length: 1000 }, (_, k) => ({ video_id: "v" + k, title: "Song", cover: "https://img.example/" + k })) };
+const comeIntoView = (n) => { for (const img of [...shows].slice(0, n)) { coverShown.unobserve(img); queueCover(img, true); } pumpCovers(); };
+const land = () => { while (asks.length) asks.shift().on.load?.(); };
+const setTimeout = () => {};
+"""
+
+
+def test_a_long_queue_asks_for_its_covers_in_turn():
+    slots = re.search(r"^const COVER_SLOTS = .*?(?=^function pumpCovers)", APP.read_text(), re.MULTILINE | re.DOTALL).group(0)
+    got = run(COVERS + slots + "\n".join([const("cover"), const("current"), *map(fn, ("pumpCovers", "queueCover", "coverImg", "art", "queueRow", "queueParts"))]) + """
+    queueParts();
+    const drawn = asks.length; land();
+    comeIntoView(10);
+    const together = asks.length; land();
+    P.i = 1; shows.clear(); queueParts();  // the next song: every row is drawn again
+    console.log(JSON.stringify({ drawn, together, again: asks.length }));
+    """)
+    assert got == {"drawn": 1, "together": 3, "again": 10}, "only the playing song's at once; the ones already here don't blink"
+
+
 # An album of three: the first two were heard, the third plays. Autoplay's picks land when the test says so.
 QUEUE = """
 const toasts = [], toast = (m) => toasts.push(m), nothing = () => {}, renderQueue = nothing, renderNow = nothing, reportNow = nothing, renderShuffle = nothing, handoff = { following: false, detach() {} };

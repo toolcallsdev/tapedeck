@@ -330,11 +330,13 @@ def test_a_song_that_needed_a_second_try_keeps_its_place_in_the_playlist(ytm, mo
         return real(want)
     monkeypatch.setattr(ytm, "match", match)
     store, titles = Store(account="owner"), [f"Song {i}" for i in range(1, 41)]
-    for count in (30, 40):  # the second time the playlist has 10 new songs
+    other = ("o", "Other", [{"title": f"Other {i}", "artists": ["Band"]} for i in range(20)])
+    for count, before in ((30, [other]), (40, [])):  # the second time the playlist has 10 new songs
         songs = [{"title": t, "artists": ["Band"]} for t in titles[:count]]
-        iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+        iid = store.start_import("spotify", [*before, ("k", "Mix", songs)], [], [])
         assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
-        assert [i["track"]["title"] for i in store.playlist_items(store.playlists()[0]["id"])] == titles[:count]
+        mix = next(p["id"] for p in store.playlists() if p["name"] == "Mix")
+        assert [i["track"]["title"] for i in store.playlist_items(mix)] == titles[:count]
     assert not slow
 
 

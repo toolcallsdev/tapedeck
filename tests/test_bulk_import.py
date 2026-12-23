@@ -833,6 +833,13 @@ def test_imported_likes_are_taste_not_listening_history(deck_env, tmp_path):
     assert len(s.liked()) == 5, "the likes still count"
 
 
+def test_imported_likes_keep_one_order_whatever_batches_they_came_in(ytm):
+    store, titles = Store(account="owner"), [f"Song {i}" for i in range(30)]
+    iid = store.start_import("spotify", [], [{"title": t, "artists": ["X"]} for t in titles], [])
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
+    assert [t["title"] for t in store.liked_tracks()] == titles[::-1], "the last one liked comes first"
+
+
 def test_a_zip_declaring_too_many_entries_is_refused_before_its_directory_is_read(tmp_path, monkeypatch):
     import zipfile
     monkeypatch.setattr(exports, "MAX_ENTRIES", 50)

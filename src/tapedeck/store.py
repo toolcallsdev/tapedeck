@@ -1712,7 +1712,7 @@ class Store:
                                (self.account, *events)).fetchone()[0]
 
     def _latest(self, events: tuple[str, ...]) -> dict[str, tuple[str, float]]:
-        """video_id -> (latest event among `events`, its time). The latest opinion wins."""
+        """video_id -> (latest event among `events`, its time), newest first. The latest opinion wins."""
         best: dict[str, tuple[float, int, str]] = {}
         marks = ",".join("?" * len(events))
         # Omit SQL ORDER BY so SQLite always uses events_account_event (no full account scan or temp B-tree).
@@ -1725,7 +1725,8 @@ class Store:
             prev = best.get(vid)
             if prev is None or pos > (prev[0], prev[1]):
                 best[vid] = (r["ts"], r["rowid"], r["event"])
-        return {vid: (ev, ts) for vid, (ts, _, ev) in best.items()}
+        # By row too: likes imported together share one time.
+        return {vid: (ev, ts) for vid, (ts, _, ev) in sorted(best.items(), key=lambda x: x[1][:2], reverse=True)}
 
     def liked(self) -> set[str]:
         return {v for v, (e, _) in self._latest(OPINIONS).items() if e == "like"}
@@ -1752,7 +1753,7 @@ class Store:
         """(when, song) for the songs whose latest opinion is this one, newest first, with merged non-null metadata
         across their events, without full decayed track_scores()."""
         latest = self._latest(OPINIONS)
-        when = dict(sorted(((v, ts) for v, (ev, ts) in latest.items() if ev == opinion), key=lambda x: -x[1]))
+        when = {v: ts for v, (ev, ts) in latest.items() if ev == opinion}
         ids = list(when)
         merged: dict[str, dict] = {}
         db = self.heard

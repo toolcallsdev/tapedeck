@@ -41,7 +41,7 @@ final class PlaylistsModel {
     private(set) var lists: Load<[MyPlaylistRow]> = .idle
     /// An agent token can't have playlists (the list answers 403).
     private(set) var forbidden = false
-    /// The playlist on screen; `nil` while the list is.
+    /// The playlist Your Library has open, also while another tab or Now Playing is on screen; `nil` while the list is.
     private(set) var openID: String?
     private(set) var page: Load<MyPlaylist> = .idle
     /// A playlist made a moment ago opens with its name ready to type over.
@@ -103,9 +103,9 @@ final class PlaylistsModel {
     /// An upload is being read or sent right now.
     var importSending: Bool { importNote?.isError == false }
 
-    /// The playlists "Add to playlist" offers for a song: the newest, without the one on screen.
-    var addTargets: [MyPlaylistRow] {
-        Array((lists.ready ?? []).filter { $0.id != openID }.prefix(Th.addMenuRows))
+    /// The playlists "Add to playlist" offers for a song: the newest, without the one whose page asks.
+    func addTargets(leavingOut here: String?) -> [MyPlaylistRow] {
+        Array((lists.ready ?? []).filter { $0.id != here }.prefix(Th.addMenuRows))
     }
 
     /// The link a failed playlist's Retry imports again; `nil` while a Retry of it (or an import of its link) is

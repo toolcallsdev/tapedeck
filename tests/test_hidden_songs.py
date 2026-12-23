@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from social_kit import World, song
+from social_kit import World, now, song
 
 from tapedeck import service
 from tapedeck.library import Log
@@ -212,6 +212,24 @@ def test_the_songs_of_a_hidden_album_are_asked_for_until_they_are_known(world, d
         assert soon(lambda: len(asked) > 2)
         monkeypatch.setattr(diary, "album_tracks", answer)
         assert soon(lambda: named(world) == [])
+
+
+def test_a_friend_who_looks_before_the_songs_of_a_hidden_album_are_known_doesnt_keep_seeing_them(world, diary, monkeypatch):
+    """The song's own page names another album than the hidden one, so only the look-up tells that it is on it."""
+    single = {"name": "First Snow (Single)", "id": "MPREb_firstsnow"}
+    row = {"videoId": SNOW["video_id"], "title": "First Snow", "artists": [{"name": "Ada Lane"}], "album": single}
+    monkeypatch.setattr(diary, "song_row", lambda vid: row, raising=False)
+
+    def seen():
+        return [f["track"]["title"] for f in world.sara.ok("GET", "/api/social/friends")["friends"]]
+
+    before, answer = [], diary.album_tracks
+    monkeypatch.setattr(diary, "album_tracks", lambda aid: before.append(seen()) or answer(aid))
+    world.owner.ok("PUT", "/api/social/settings", {"share_listening": True})
+    listen(world, SNOW)
+    world.owner.ok("POST", "/api/social/now", now(SNOW))
+    world.owner.ok("POST", "/api/private", DIARY)
+    assert before == [["First Snow"]] and seen() == []
 
 
 def test_a_song_an_agent_downloaded_doesnt_tell_it_what_the_owner_does_with_it(world, deck_env, monkeypatch):

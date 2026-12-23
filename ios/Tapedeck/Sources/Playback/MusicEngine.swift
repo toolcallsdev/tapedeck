@@ -50,6 +50,7 @@ enum EngineEvent: Equatable {
     case advanced(from: String, to: String, kind: TransitionKind)   // the song changed without a reload (gapless) or a fade began
     case ended(id: String)                                           // nothing was queued: the deck stopped
     case failed(id: String)
+    case queuedFailed(id: String)                                    // the next song won't load; it is loaded again at its turn
 }
 
 struct TransitionRecord: Equatable, Sendable {
@@ -577,7 +578,11 @@ final class MusicEngine {
     }
 
     private func deckFailed(_ index: Int, _ id: String) {
-        guard index == active, id == currentID else { failedIDs.insert(id); return }
+        guard index == active, id == currentID else {
+            failedIDs.insert(id)
+            onEvent?(.queuedFailed(id: id))
+            return
+        }
         guard started else { failedToStart(id); return }
         // A stream that runs out short of the length its header claims can be reported as failing at its end, while the queue
         // player moves on to the queued song anyway. That is the song's end.

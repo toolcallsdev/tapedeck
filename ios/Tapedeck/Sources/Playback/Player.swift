@@ -53,6 +53,8 @@ final class Player {
     @ObservationIgnored private var loadFailed = false
     /// The song that was loaded a second time because its stream answered fine after it had failed.
     @ObservationIgnored private var retriedID: String?
+    /// The song the server refused while it was queued, and why.
+    @ObservationIgnored private var refused: (id: String, problem: String)?
     /// Songs whose length the server is being asked for.
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
@@ -183,6 +185,7 @@ final class Player {
         songListened = 0
         loadFailed = false
         if track.videoId != retriedID { retriedID = nil }
+        if track.videoId != refused?.id { refused = nil }
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
@@ -257,6 +260,8 @@ final class Player {
         case .failed(let id):
             guard id == current?.videoId else { return }
             itemFailed()
+        case .queuedFailed(let id):
+            askAhead(id)
         }
     }
 
@@ -481,6 +486,11 @@ final class Player {
     /// loaded once more, and skipped only when that fails too.
     private func explainFailure(_ track: Track) {
         guard !Self.demo, let id = track.videoId, let client else { return }
+        if let known = refused, known.id == id, time < 0.5 {
+            refused = nil
+            streamFailed(track, known.problem)
+            return
+        }
         let url = client.streamURL(id)
         Task {
             let problem: String?
@@ -492,6 +502,15 @@ final class Player {
             } else {
                 streamFailed(track, problem ?? "It didn't load.")
             }
+        }
+    }
+
+    /// The next song won't load. The server is asked why while this one still plays, so that the song after it starts at once when
+    /// it fails again at its turn: iOS may stop an app that has gone silent in the background before an answer comes.
+    private func askAhead(_ id: String) {
+        guard !Self.demo, let url = client?.streamURL(id) else { return }
+        Task {
+            if let problem = try? await Self.streamProblem(url) { refused = (id, problem) }
         }
     }
 

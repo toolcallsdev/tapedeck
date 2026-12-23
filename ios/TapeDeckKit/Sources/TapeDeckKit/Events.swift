@@ -63,6 +63,8 @@ public struct Hearts: Sendable {
 
     public init() {}
 
+    public init(waiting: [PendingEvent], account: String) {}
+
     public func isLiked(_ track: Track) -> Bool {
         track.videoId.flatMap { tapped[$0] } ?? track.liked
     }

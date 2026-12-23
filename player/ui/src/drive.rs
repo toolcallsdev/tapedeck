@@ -1130,6 +1130,7 @@ fn every_row_of_the_command_pane_can_be_reached() {
     assert_eq!([all, last].map(|row| d.in_sight("pane-list", row)), [true, true], "by the wheel");
     // New results: the list starts at its top again, as the selection does.
     d.tell(Message::SearchDone(d.app.search_seq, Ok(found())));
+    assert!(d.in_sight("pane-list", "Artist 0"), "new results");
     let mut missed = Vec::new();
     d.tell(named_key(Named::ArrowUp, false));
     for row in ["Artist 0", "Song 0", "Song 1", "Song 2", "Song 3", "Album 0", "Album 1", "Playlist 0", "Playlist 1", all, last] {

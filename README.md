@@ -23,7 +23,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-5FD4A8?style=flat-square" alt="GPL-3.0-or-later license"></a>
 </p>
 
-<img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, mixes and quick picks in the middle, and a jam with friends on the right">
+<img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, playlists and mixes in the middle, and a jam and your friends on the right">
 
 </div>
 
@@ -32,7 +32,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/home.webp" alt="Mixes made for you and quick picks on Tapedeck's Home">
+      <img src="docs/images/home.webp" alt="Quick picks and recently played songs on Tapedeck's Home">
       <h3>Home that learns</h3>
       Pick a few artists on day one. After that it learns from what you finish, like and skip. <strong>Don't recommend this</strong> removes a song at once.
     </td>
@@ -58,35 +58,37 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
     <td width="50%" valign="top">
       <img src="docs/images/private.webp" alt="Tapedeck's settings for encrypting your listening history and hiding music from AI agents">
       <h3>Your history is yours</h3>
-      Encrypt what you listened to, so only your password opens it. Hide a song, an artist or an album, and AI agents never see it.
+      Turn on encryption and only your password opens what you listened to. Forget it and that history is gone (<a href="docs/api.md#encrypted-listening-history">how it works</a>). Songs, artists and albums you hide stay out of what friends and AI agents see of your listening.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/images/server.webp" alt="The admin page: people, plays, disk space and recent activity">
+      <img src="docs/images/server.webp" alt="The admin page: people, plays, who is listening and recent activity">
       <h3>Your files, your server</h3>
-      Songs you keep are tagged <code>.m4a</code> files in a folder that <a href="https://www.navidrome.org/">Navidrome</a> and every Subsonic app can read. Add people and choose who may download, import or share.
+      Songs you keep are tagged <code>.m4a</code> files in your own folder. <a href="https://www.navidrome.org/">Navidrome</a> can serve them to any Subsonic app. Every download can be undone. Add people and choose who may download, import or share.
     </td>
   </tr>
 </table>
 
 Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.0](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.0)
 
+On any phone, open your server's address in Safari or Chrome and add it to your Home Screen. To listen away from home, use [Tailscale](https://tailscale.com/); the Mac app walks you through it.
+
 ## Get Tapedeck
 
 <a id="mac-app"></a>
 
-Each desktop app brings its own server, so you install one app and start listening.
+Each desktop app brings its own server and offers updates itself, so you install one app and start listening.
 
-| Platform | Requirements | Download | Notes |
-|---|---|---|---|
-| **Mac** | macOS 13+, Apple silicon & Intel | [**Download `.dmg`**](https://gettapedeck.pages.dev/download/mac) | Built-in server, auto-updates, media keys, speaker picker, Tailscale remote setup |
-| **Windows** *(Preview)* | 64-bit Windows 10 or 11 | [**Installer `.exe`**](https://gettapedeck.pages.dev/download/windows) · [Portable `.zip`](https://gettapedeck.pages.dev/download/windows-zip) | Installs per-user (no admin password), built-in server, auto-updates |
-| **Linux** *(Preview)* | 64-bit x86_64 | [**Download `.tar.gz`**](https://gettapedeck.pages.dev/download/linux) | Built-in server runs as a `systemd` user service, auto-updates |
-| **iPhone** *(Early)* | iOS 17+ (Liquid Glass on iOS 26.1+) | [**Build with Xcode**](ios/README.md) | Native Swift app, offline downloads, QR sign-in, synced lyrics |
-| **Chromebook** *(Preview)* | 64-bit ChromeOS (Intel & ARM) | [**Setup guide**](https://gettapedeck.pages.dev/#chromebook) | Runs locally in ChromeOS Linux and installs as a Chrome app |
-| **Home Server** | Docker or Python 3.11+ | [**Docker**](#docker) · [**Python CLI**](#quick-start) | Web UI / PWA, HTTP/1.1 API, Navidrome downloads, MCP server |
+| Platform | Download | Needs |
+|---|---|---|
+| **Mac** | [**.dmg**](https://gettapedeck.pages.dev/download/mac) | macOS 13+, Apple silicon or Intel |
+| **Windows** *(preview)* | [**Installer**](https://gettapedeck.pages.dev/download/windows) · [.zip](https://gettapedeck.pages.dev/download/windows-zip) | 64-bit Windows 10 or 11 |
+| **Linux** *(preview)* | [**.tar.gz**](https://gettapedeck.pages.dev/download/linux) | 64-bit x86, systemd |
+| **Chromebook** *(preview)* | [**Guide**](https://gettapedeck.pages.dev/#chromebook) | ChromeOS with Linux turned on |
+| **Home server** | [**Docker**](#docker) · [Python](#quick-start) | x86-64 or ARM64 |
+| **iPhone** *(early)* | [**Build it**](ios/README.md) | iOS 17+, a Mac with Xcode |
 
 > [!IMPORTANT]
-> The app is not signed by Apple or Microsoft yet. macOS blocks the first launch until you click **Open Anyway**, and Windows 11 with Smart App Control on does not run it at all.
+> The app is not signed by Apple or Microsoft yet. macOS blocks the first launch until you click **Open Anyway**. Windows warns you first, and with Smart App Control on it does not run the app at all.
 
 <details>
 <summary><strong>First launch, step by step (Mac, Windows, Chromebook)</strong></summary>
@@ -94,7 +96,7 @@ Each desktop app brings its own server, so you install one app and start listeni
 <br>
 
 - **Mac:** Open the DMG and drag Tapedeck to Applications. The app is not signed by Apple yet, so macOS blocks the first launch. Open **System Settings > Privacy & Security** and click **Open Anyway**. First launch creates your login and walks through a short tour.
-- **Windows:** Run the installer, or unpack the portable zip and open `tapedeck-player.exe`. On Windows 11 with Smart App Control turned on, Windows blocks unsigned apps with no "Run anyway" option, so Tapedeck cannot run there yet.
+- **Windows:** Run the installer, or unpack the portable zip and open `tapedeck-player.exe`. If Windows says it protected your PC, click **More info**, then **Run anyway**. With Smart App Control on (Windows 11) there is no such option, and Tapedeck cannot run yet.
 - **Chromebook:** <a id="chromebook-setup"></a>Turn on **Linux development environment** in ChromeOS Settings (**About ChromeOS > Developers**), then run this in Terminal:
   ```sh
   curl -fsSL https://gettapedeck.pages.dev/chromebook.sh | sh
@@ -109,33 +111,38 @@ Each desktop app brings its own server, so you install one app and start listeni
 ## Run it as a server
 
 > [!NOTE]
-> YouTube refuses audio on some data-center and VPN networks. A home connection works; `tapedeck check-stream` tells you about yours.
+> YouTube refuses audio on some data-center and VPN networks. A home connection usually works. To test yours after installing, run `tapedeck check-stream` (Docker: `docker exec tapedeck tapedeck check-stream`).
 
 ### Docker
 
 ```sh
-docker run -d --name tapedeck -p 4540:4540 \
+docker run -d --name tapedeck --restart unless-stopped -p 4540:4540 \
   -v tapedeck-data:/data -v /path/to/your/music:/music \
   ghcr.io/toolcallsdev/tapedeck:0.6.0
 ```
 
-The container runs as uid `1000`, so make `/path/to/your/music` writable by that user. On first start, it generates random owner and agent tokens inside `/data` and prints a one-time setup code in the logs:
+The container runs as uid `1000`, so make `/path/to/your/music` writable by that user. Use the folder Navidrome reads: Tapedeck saves songs there as `Artist/Album/NN Title.m4a`, never overwrites a file, and lists only the songs it saved itself. On first start, it generates random owner and agent tokens inside `/data` and prints a one-time setup code in the logs:
 
 ```sh
 docker logs tapedeck
 # First-run setup code: XXXX-XXXX-XXXX
 ```
 
-Open `http://<your-server>:4540` from a browser on your LAN or tailnet to create the owner login with that code. Setup closes once an owner login exists. To print the agent token for MCP:
+Open `http://<your-server>:4540` from a browser on your LAN or tailnet to create the owner login with that code. Setup closes once an owner login exists. Keep the server on your LAN or a VPN such as Tailscale; do not open the port to the internet.
+
+Navidrome finds new songs on its next scan. To start one after each download, enter a Navidrome admin login under **Manage server › Settings**. To update, run `docker rm -f tapedeck` and the command above with the newest version: your data stays in the `tapedeck-data` volume.
+
+ To print the agent token for MCP:
 
 ```sh
 docker exec tapedeck tapedeck token --show agent
 ```
 
+<a id="quick-start"></a>
+
 <details>
 <summary><strong>Without Docker: the Python command line</strong></summary>
 
-<a id="quick-start"></a>
 <br>
 
 You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and [Deno](https://deno.com/) or Node.js 22+ (`yt-dlp` uses one of them to solve YouTube's JavaScript challenge). For terminal playback, install `mpv` or `ffmpeg` (without them, `tapedeck play --url` prints the audio URL).
@@ -173,25 +180,28 @@ Open `http://<your-server>:4540` and sign in. Keep the server on your LAN or a V
 | Service | What for | Account needed |
 |---|---|---|
 | YouTube Music | Search, all audio, lyrics, recommendations | No |
-| Spotify, Apple Music | Reading playlist links you paste and exports you import. No audio | No |
-| Spotify's public pages, SoundCloud | Finding related songs | No |
-| [LRCLIB](https://lrclib.net/) | Lyrics | No |
+| Spotify, Apple Music | Reading playlist links you paste, and Spotify search. No audio | No |
+| Spotify's public pages, SoundCloud | Finding related songs, by a song's title and artist | No |
+| [LRCLIB](https://lrclib.net/) | Lyrics, by the song's title and artist | No |
+| GitHub | Looking for new versions | No |
 | [Navidrome](https://www.navidrome.org/) | Optional: plays the files you save in other apps | Your own server |
+| [Tailscale](https://tailscale.com/) | Optional: listening away from home | Yes |
+| [The Backrooms](https://thebackrooms.app) | Optional: shows friends there what you play, carries jams and shared playlists | Yes |
 
 No telemetry. To play music, your devices only talk to your own server.
 
-One thing to know: so that YouTube Music's own shelves fit your taste without an account, Tapedeck reports **the owner's** plays to YouTube Music under one anonymous visitor ID. Songs you hide, other people's plays and plays by agents are never reported. Turn it off or get a new ID under **Settings › Recommendations**.
+One thing to know: so that YouTube Music's own shelves fit your taste without an account, by default Tapedeck reports **the owner's** plays to YouTube Music under one anonymous visitor ID. Songs you hide, other people's plays and plays by agents are never reported. Turn it off or get a new ID under **Settings › Recommendations**.
 
 ## What is not finished
 
 - **Windows, Linux and Chromebook** are previews.
-- **iPhone:** you build the app with Xcode. It is not in the App Store.
+- **iPhone:** you build the app with Xcode and an Apple ID; it is not in the App Store. With a free Apple ID you must reinstall it every 7 days. Jams, shared playlists and Wrapped are not in it yet: use the web app.
 - Spotify shows only the first 100 songs of a playlist on its public page. Liked Songs are private: copy them to a public playlist or use an account export.
-- YouTube changes its player often. Keep `yt-dlp` current with `uv tool upgrade tapedeck`.
+- YouTube changes its player often, so install updates when they come: in the desktop app, as a new Docker image, or with `uv tool upgrade tapedeck`.
 
 ## Connect an AI agent (MCP)
 
-tapedeck serves [Model Context Protocol](https://modelcontextprotocol.io/) over Streamable HTTP at `/mcp`. Agents receive the privacy-filtered view.
+Tapedeck serves [Model Context Protocol](https://modelcontextprotocol.io/) over Streamable HTTP at `/mcp`. Agents receive the privacy-filtered view.
 
 ```sh
 tapedeck token --show agent
@@ -233,13 +243,13 @@ A `REF` is a result number from your last search, a YouTube Music ID or link, or
 
 <br>
 
-tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environment variables take precedence). See [`deploy/tapedeck.env.example`](deploy/tapedeck.env.example).
+Tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environment variables take precedence). See [`deploy/tapedeck.env.example`](deploy/tapedeck.env.example).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TAPEDECK_LIBRARY` | *(required for downloads)* | Music folder your Navidrome server reads |
+| `TAPEDECK_LIBRARY` | *(required to download or run `tapedeck serve`)* | Music folder your Navidrome server reads |
 | `TAPEDECK_DATA` | `~/.local/share/tapedeck` | SQLite database and caches |
-| `TAPEDECK_PORT` | `4540` | Port for `tapedeck serve` (set in the shell environment) |
+| `TAPEDECK_PORT` | `4540` | Port for `tapedeck serve` |
 | `TAPEDECK_SLEEP` | `3-8` | Seconds to wait between downloads in a batch |
 | `TAPEDECK_SETUP` | unset | Set to `open` on headless/Docker installs to enable first-run setup code flow |
 | `TAPEDECK_BEHIND_TAILSCALE_SERVE` | unset | Set to `1` behind Tailscale Serve/Funnel so rate limits trust `X-Forwarded-For` on loopback |
@@ -279,15 +289,15 @@ Found a bug or miss something? [Open an issue](https://github.com/toolcallsdev/t
 
 ## Legal
 
-tapedeck is a personal tool for your own server. It does not host, share, or redistribute any music. This repository contains no audio or lyrics. The only cover art in it is the small set of album covers on the desktop app's first welcome screen (see below).
+Tapedeck is a personal tool for your own server. It does not host, share, or redistribute any music. This repository contains no lyrics and no music to download. Album covers and artist pictures appear only in screenshots of the app and on the desktop app's first welcome screen (see below).
 
-- **Use it only for content you have the right to access.** The terms of YouTube and Spotify apply to how you use their content, and so does the copyright law where you live. In some countries, downloading copyrighted music without permission is illegal. You alone are responsible for how you use tapedeck.
-- **No DRM.** tapedeck does not decrypt DRM-protected media and never fetches audio from Spotify. It reads only Spotify's public pages for track names. All audio comes from YouTube Music through [yt-dlp](https://github.com/yt-dlp/yt-dlp).
-- **Trademarks.** YouTube and YouTube Music are trademarks of Google LLC. Spotify is a trademark of Spotify AB. Apple Music, iPhone, and Mac are trademarks of Apple Inc. tapedeck is not affiliated with, endorsed by, or sponsored by Google, YouTube, Spotify, Apple, SoundCloud, LRCLIB, or Navidrome. Their names appear only to state what tapedeck works with.
-- **No warranty.** tapedeck comes with no warranty, as sections 15 and 16 of the [license](LICENSE) state.
-- **Album covers.** The desktop app's welcome screen shows 20 small album covers (`player/desktop/assets/welcome/`), because that screen appears before the server can fetch any. Each cover belongs to its artist, label, or other rights holder. They appear only to show what kind of app Tapedeck is, not to sell or stand in for the albums, and tapedeck has no connection to those artists or labels.
-- **Rights holders and takedown requests.** If you think something in this repository infringes your rights, including one of those covers, [open an issue](https://github.com/toolcallsdev/tapedeck/issues) naming the file. It will be removed from the repository and from the next release.
+- **Use it only for content you have the right to access.** The terms of YouTube and Spotify apply to how you use their content, and so does the copyright law where you live. In some countries, downloading copyrighted music without permission is illegal. You alone are responsible for how you use Tapedeck.
+- **No DRM.** Tapedeck does not decrypt DRM-protected media and never fetches audio from Spotify. It reads only Spotify's public pages for track names. All audio comes from YouTube Music through [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- **Trademarks.** YouTube and YouTube Music are trademarks of Google LLC. Spotify is a trademark of Spotify AB. Apple Music, iPhone, and Mac are trademarks of Apple Inc. Tapedeck is not affiliated with, endorsed by, or sponsored by Google, YouTube, Spotify, Apple, SoundCloud, LRCLIB, or Navidrome. Their names appear only to state what Tapedeck works with.
+- **No warranty.** Tapedeck comes with no warranty, as sections 15 and 16 of the [license](LICENSE) state.
+- **Album covers.** The desktop app's welcome screen shows 20 small album covers (`player/desktop/assets/welcome/`), because that screen appears before the server can fetch any. Each cover belongs to its artist, label, or other rights holder. They appear only to show what kind of app Tapedeck is, not to sell or stand in for the albums, and Tapedeck has no connection to those artists or labels.
+- **Rights holders and takedown requests.** If you think something in this repository infringes your rights, including a cover or a screenshot, [open an issue](https://github.com/toolcallsdev/tapedeck/issues) naming the file. It will be removed from the repository and from the next release.
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). You may use, modify, and share tapedeck. If you distribute a modified version, you must share its source under the same license.
+[GPL-3.0-or-later](LICENSE). You may use, modify, and share Tapedeck. If you distribute a modified version, you must share its source under the same license.

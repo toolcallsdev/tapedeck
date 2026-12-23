@@ -457,6 +457,8 @@ pub enum Message {
     PaletteSelect(usize),
     PaletteAction(usize),
     PaletteRun,
+    /// ↵ in the pane: runs the selected row once it belongs to what is typed.
+    PaletteSubmit,
     PastePrompt,
     Pasted(Option<String>),
     SpotifyLoaded(String, Result<SpotifyImport, String>),
@@ -4739,6 +4741,7 @@ impl App {
                     None => Task::none(),
                 }
             }
+            Message::PaletteSubmit => if self.pane_item().is_some() { self.update(Message::PaletteRun) } else { Task::none() },
             Message::PastePrompt => iced::clipboard::read().map(Message::Pasted),
             Message::Pasted(text) => match text {
                 Some(t) if !t.trim().is_empty() => {
@@ -5842,7 +5845,7 @@ impl App {
                 self.update(Message::PaletteFilter(f))
             }
             // ↵ in the field arrives as the input's submit; with the field blurred it arrives here.
-            K::Named(Named::Enter) if !_captured => self.update(Message::PaletteRun),
+            K::Named(Named::Enter) if !_captured => self.update(Message::PaletteSubmit),
             K::Character(c) if m.command() => {
                 let want = match (c, m.shift()) {
                     ("e", false) => Action::Radio,
@@ -5853,12 +5856,23 @@ impl App {
                     ("p", true) => Action::Hide,
                     _ => return Task::none(),
                 };
-                let items = palette::items(self);
-                let Some(&item) = items.get(self.palette.sel) else { return Task::none() };
+                let Some(item) = self.pane_item() else { return Task::none() };
                 if palette::actions(self, item).iter().any(|a| a.action == want) { self.act(item, want) } else { Task::none() }
             }
             _ => Task::none(),
         }
+    }
+
+    /// The selected row, for a key to act on. Until the results of what is typed are in, that is none of the rows the search
+    /// before it left, nor "Paste a playlist link" where it is only first because nothing is found yet.
+    pub(crate) fn pane_item(&self) -> Option<PItem> {
+        let item = *palette::items(self).get(self.palette.sel)?;
+        let needs_results = match item {
+            PItem::Song(_) | PItem::Album(_) | PItem::Artist(_) | PItem::Playlist(_) => true,
+            PItem::Import => self.palette.sel == 0,
+            _ => false,
+        };
+        (!needs_results || self.search_shown == self.search_seq).then_some(item)
     }
 
     fn selected_actions_len(&self) -> usize {

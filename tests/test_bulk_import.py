@@ -248,6 +248,33 @@ def test_a_network_error_retries_instead_of_counting_a_miss(ytm):
     assert (job["songs"]["matched"], job["missed"], len(waits)) == (1, [], 3)
 
 
+def test_a_song_that_needed_a_second_try_keeps_its_place_in_the_playlist(ytm, monkeypatch):
+    real, slow = ytm.match, {"Song 2", "Song 5", "Song 33"}
+
+    def match(want):
+        if want.title in slow:
+            slow.discard(want.title)
+            raise requests.ReadTimeout("YouTube Music took too long")
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
+    store, titles = Store(account="owner"), [f"Song {i}" for i in range(1, 41)]
+    for count in (30, 40):  # the second time the playlist has 10 new songs
+        songs = [{"title": t, "artists": ["Band"]} for t in titles[:count]]
+        iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
+        assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
+        assert [i["track"]["title"] for i in store.playlist_items(store.playlists()[0]["id"])] == titles[:count]
+    assert not slow
+
+
+def test_an_import_an_older_tapedeck_started_goes_on_after_the_update(ytm):
+    store = Store(account="owner")
+    iid = store.start_import("spotify", [("k", "Mix", [{"title": t, "artists": ["Band"]} for t in ("One", "Two", "Three")])], [], [])
+    store.db.execute("UPDATE import_items SET want=json_remove(want, '$.slot')")  # 0.6.0 stored no places
+    store.db.commit()
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
+    assert [i["track"]["title"] for i in store.playlist_items(store.playlists()[0]["id"])] == ["One", "Two", "Three"]
+
+
 def test_an_outage_that_never_ends_fails_the_import_with_a_way_out(ytm, monkeypatch):
     ytm.fail = 10 ** 6
     monkeypatch.setattr(bulk, "GIVE_UP_AFTER", 3)

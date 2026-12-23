@@ -1307,9 +1307,12 @@ class Store:
                     pid = "td-" + secrets.token_hex(6)
                     db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
                                " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, service, url, "importing", now, now))
+                top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                                 (self.account, pid)).fetchone()[0]
                 for t in songs:
                     seq += 1
-                    rows.append((iid, seq, "song", pid, json.dumps(t)))
+                    # Its place is set here, not when it is matched: a slow lookup settles after the songs behind it.
+                    rows.append((iid, seq, "song", pid, json.dumps({**t, "slot": top + seq})))
             for what, items in (("like", likes), ("artist", artists)):
                 for t in items:
                     seq += 1
@@ -1461,11 +1464,13 @@ class Store:
                     if db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
                             and not db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
                                                " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
-                        top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
-                                         " playlist_id=?", (self.account, pid)).fetchone()[0]
+                        slot = item["want"].get("slot")
+                        if slot is None:  # an import started by 0.6.0 or older goes on: it stored no places
+                            slot = 1 + db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
+                                                  " playlist_id=?", (self.account, pid)).fetchone()[0]
                         db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                                    " VALUES (?,?,?,?,?,?)",
-                                   (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
+                                   (self.account, pid, slot, hit["video_id"], json.dumps(hit), now))
                         added = 1
                 elif hit and item["what"] == "like":
                     if hit["video_id"] not in liked_now and not heard.execute(

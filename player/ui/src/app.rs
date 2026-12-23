@@ -3367,9 +3367,9 @@ impl App {
                     return Task::none();
                 }
                 save_cached_feed(&self.login.0, &f);
-                let outlined = self.focused_track();
+                let outlined = self.outlined();
                 self.feed = Load::Ready(f);
-                if self.focused_track() != outlined {
+                if outlined.is_none() || self.outlined() != outlined {
                     self.focus = None;
                 }
                 self.layout_shelves();
@@ -6186,6 +6186,19 @@ impl App {
         let (si, ii) = self.focus?;
         let shelf = self.feed.ready()?.shelves.get(si)?;
         if is_mix(&shelf.id) { None } else { shelf.items.get(ii).cloned() } // in the row of mixes the outline is on a mix
+    }
+
+    /// What the outline on Home is on, whatever page is open: the shelf and its song, or in the row of mixes the mix.
+    fn outlined(&self) -> Option<(String, Option<Track>)> {
+        let (si, ii) = self.focus?;
+        let shelves = &self.feed.ready()?.shelves;
+        let shelf = shelves.get(si)?;
+        if !is_mix(&shelf.id) {
+            return Some((shelf.id.clone(), Some(shelf.items.get(ii)?.clone())));
+        }
+        // The first mix stands for the row; no outline is drawn at the place of another.
+        let first = !shelves[..si].iter().any(|s| is_mix(&s.id));
+        shelves.iter().filter(|s| first && is_mix(&s.id)).nth(ii).map(|s| (s.id.clone(), None))
     }
 
     fn move_focused(&mut self, dir: i32) -> Task<Message> {

@@ -1199,6 +1199,7 @@ def test_a_feed_waiting_to_be_built_does_not_open_it_again(client, monkeypatch, 
     listen(client, sara)
     lock(client, sara)
     get(client, "/api/feed", sara)
+    assert service.default_runtime().wait_idle(20)  # the next feed is built now, which takes the opened history out for moments
     for _ in range(service.FEED_REBUILD_AFTER):
         play(client, sara, A)
     assert sealed._opened and service.default_runtime().feeds._spare_timers

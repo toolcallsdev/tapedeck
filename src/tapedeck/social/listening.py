@@ -28,7 +28,7 @@ class Listening:
     def __init__(self, now: Callable[[], float]):
         self._now = now
         self._lock = threading.Lock()
-        self._playing: dict[str, dict] = {}  # account -> {track, position_ms, duration_ms, at}
+        self._playing: dict[str, dict] = {}  # account -> {track, position_ms, duration_ms, at, player}
         self._verdicts: OrderedDict[tuple, tuple[bool, float]] = OrderedDict()  # (account, song, rules) -> private?, when
         self._checks: dict[tuple, threading.Event] = {}  # the ones being looked up right now, by the same key
 
@@ -58,18 +58,19 @@ class Listening:
                 self.restart(account)
         return result
 
-    def report(self, account: str, now) -> dict:
+    def report(self, account: str, now, player: int) -> dict:
+        """`player`: which device says so. One that pauses ends the song it said it plays, also when it has another one up by now."""
         playing = None
         if now is not None:
             song = backrooms._song(now)  # the same checks as the Backrooms report, so both take one body
             if not song["paused"]:
                 playing = {"track": _track(now, song), "position_ms": song["positionMs"],
-                           "duration_ms": song["durationMs"], "at": self._now()}
+                           "duration_ms": song["durationMs"], "at": self._now(), "player": player}
         with self._lock:
             before = self._playing.get(account)
             if playing:
                 self._playing[account] = playing
-            elif before and (now is None or now["video_id"] == before["track"]["video_id"]):  # not another device's song
+            elif before and (now is None or player == before["player"] or now["video_id"] == before["track"]["video_id"]):  # not another device's song
                 del self._playing[account]
         return {"shared": playing is not None and self._shares(account)}
 

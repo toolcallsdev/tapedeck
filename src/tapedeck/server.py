@@ -686,17 +686,24 @@ async def r_backrooms(request):
     return ok(await _thread(apply))
 
 
+def _player(request, data: dict) -> int:
+    """Stands for the one player a report comes from: its sign-in, its device (several can use one token), and in a browser
+    the page, as two tabs share both."""
+    return hash((_extract_token(request.headers, request.query_params), request.headers.get("user-agent"), str(data.get("page"))))
+
+
 async def r_backrooms_now(request):
     account = _owner_scope(request)
     data = await body(request)
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        listening = request.app.state.social.listening
-        listening.report(account, data.get("now"))
+        listening, player = request.app.state.social.listening, _player(request, data)
+        listening.report(account, data.get("now"), player)
         if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+            backrooms.let_go(account, player)
             return {"shared": False}
-        return backrooms.report(account, data.get("now"))
+        return backrooms.report(account, data.get("now"), player=player)
     return ok(await _thread(report))
 
 

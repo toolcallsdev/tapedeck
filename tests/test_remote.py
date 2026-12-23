@@ -1,5 +1,6 @@
 """Listen anywhere: the server notices a phone that came in through Tailscale, and the login limit sees the real client."""
 import pytest
+import uvicorn
 from starlette.testclient import TestClient
 
 from tapedeck import server
@@ -28,8 +29,19 @@ def make(deck_env, monkeypatch):
     monkeypatch.setenv("TAPEDECK_BEHIND_TAILSCALE_SERVE", "1")
     made = []
 
+    def as_served(app):
+        """`app` inside the layers uvicorn puts around it when `tapedeck serve` runs it: they see the headers first."""
+        run = {}
+        with monkeypatch.context() as m:
+            m.setattr(server, "create_app", lambda: app)
+            m.setattr(uvicorn, "run", lambda app, **kw: run.update(kw, app=app))
+            server.serve(port=0)  # any free one: serve() may look whether it can have the port
+        config = uvicorn.Config(**{**run, "log_config": None})
+        config.load()
+        return config.loaded_app
+
     def _make(host):
-        c = TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False), client=(host, 50000))
+        c = TestClient(as_served(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)), client=(host, 50000))
         made.append(c.__enter__())
         return made[-1]
     yield _make
@@ -43,7 +55,7 @@ def test_a_phone_through_tailscale_serve_is_seen(make):
     assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
     proxy.get("/", headers={"Tailscale-User-Login": "jane@example.com", "User-Agent": IPHONE})  # not signed in yet
     assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}
-    proxy.get("/api/whoami", headers={**h(OWNER), "Tailscale-User-Login": "jane@example.com", "User-Agent": IPHONE})
+    proxy.get("/api/whoami", headers={**h(OWNER), **ts("100.64.0.7"), "User-Agent": IPHONE})
     last = proxy.get("/api/remote", headers=h(OWNER)).json()["last"]
     assert last["via"] == "tailnet" and last["device"] == "iPhone" and last["at"] > 0
 
@@ -57,7 +69,7 @@ def test_a_visit_from_the_iphone_app_is_an_iphones(make):
 
 def test_funnel_visits_are_marked_internet(make):
     proxy = make("127.0.0.1")
-    android = {"Tailscale-Funnel-Request": "?1", "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile"}
+    android = {"X-Forwarded-For": "203.0.113.9", "Tailscale-Funnel-Request": "?1", "User-Agent": "Mozilla/5.0 (Linux; Android 15) Mobile"}
     proxy.get("/", headers=android)  # an internet scanner on the public address
     proxy.get("/api/feed", headers=android)  # no token: 401
     assert proxy.get("/api/remote", headers=h(OWNER)).json() == {"last": None}

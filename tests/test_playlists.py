@@ -181,6 +181,12 @@ def test_http_create_rename_add_delete(client):
     assert client.get(f"/api/my/playlists/{pid}", headers=H).status_code == 404
 
 
+def test_http_head_only_looks_at_a_playlist(client):
+    pid = client.post("/api/my/playlists", json={"name": "Chill"}, headers=H).json()["id"]
+    assert client.head(f"/api/my/playlists/{pid}", headers=H).status_code == 200
+    assert client.get(f"/api/my/playlists/{pid}", headers=H).status_code == 200
+
+
 def test_list_says_which_playlists_hold_a_song(client):
     """?has=<video id>: the "Add to playlist" menu ticks the playlists that already hold the song."""
     road = client.post("/api/my/playlists", json={"name": "Road"}, headers=H).json()["id"]

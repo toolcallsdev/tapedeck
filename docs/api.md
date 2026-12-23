@@ -21,7 +21,7 @@ Base URL: `http://<your-server>:4540` (the default port; change it with `tapedec
 - `/mcp` is MCP Streamable HTTP for agents. It always runs in agent scope.
 
 Errors are `{"error": "..."}` with:
-- 400: bad input;
+- 400: bad input, or a JSON body over 4 MB (64 KB on the routes that need no token, 200 MB on `/api/my/import`);
 - 401: no or wrong token;
 - 403: owner-only, or something the owner doesn't let you do (the sentence says whom to ask);
 - 404: not found;

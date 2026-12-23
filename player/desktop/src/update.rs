@@ -669,12 +669,15 @@ pub fn swap(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
 
 /// Windows cannot rename a folder holding a running `.exe`, but it allows renaming the running `.exe` itself on the
 /// same volume. Swap `tapedeck-player.exe` and `resources/` in place, keeping the previous copies as `.previous`
-/// until the relaunched app trashes them; any failure rolls back every completed step.
+/// until the relaunched app trashes them; any failure rolls back every completed step. The new program first moves
+/// into the folder as `.new`: Windows Defender can hold it for a moment (`RealOps::rename` waits), and an app closed
+/// in that moment must leave a program to start. Then the two renames follow each other directly.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn swap_windows(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), String> {
     let cur_exe = target.join("tapedeck-player.exe");
     let prev_exe = target.join("tapedeck-player.exe.previous");
     let new_exe = new.join("tapedeck-player.exe");
+    let next_exe = target.join("tapedeck-player.exe.new");
     let cur_res = target.join("resources");
     let prev_res = target.join("resources.previous");
     let new_res = new.join("resources");
@@ -682,8 +685,13 @@ pub fn swap_windows(target: &Path, new: &Path, ops: &dyn Ops) -> Result<(), Stri
     local::to_trash(&prev_exe).map_err(|e| format!("can't clear an old {}: {e}", prev_exe.display()))?;
     local::to_trash(&prev_res).map_err(|e| format!("can't clear an old {}: {e}", prev_res.display()))?;
 
-    ops.rename(&cur_exe, &prev_exe).map_err(|e| format!("can't move the current app aside ({e})"))?;
-    if let Err(e) = ops.rename(&new_exe, &cur_exe) {
+    ops.rename(&new_exe, &next_exe).map_err(|e| format!("can't put the new app in place ({e})"))?;
+    if let Err(e) = ops.rename(&cur_exe, &prev_exe) {
+        let _ = fs::remove_file(&next_exe);
+        return Err(format!("can't move the current app aside ({e})"));
+    }
+    if let Err(e) = ops.rename(&next_exe, &cur_exe) {
+        let _ = fs::remove_file(&next_exe);
         return Err(match ops.rename(&prev_exe, &cur_exe) {
             Ok(()) => format!("can't put the new app in place ({e})"),
             Err(e2) => format!("can't put the new app in place ({e}) or restore the current one ({e2}); it is at {}", prev_exe.display()),
@@ -1018,6 +1026,7 @@ pub fn cleanup_after_launch(app: &Path, cache: &Path, launched: SystemTime) {
     let mut leftovers = vec![sibling(app, ".previous"), sibling(app, ".new")];
     if cfg!(windows) || app.join("tapedeck-player.exe.previous").exists() || app.join("resources.previous").exists() {
         leftovers.push(app.join("tapedeck-player.exe.previous"));
+        leftovers.push(app.join("tapedeck-player.exe.new"));
         leftovers.push(app.join("resources.previous"));
     }
     for leftover in leftovers {
@@ -2184,14 +2193,15 @@ mod tests {
         recover_windows_swap(&crash_dir);
         assert_eq!(fs::read(crash_dir.join("tapedeck-player.exe")).unwrap(), b"old-win");
 
-        // Failing any of the 4 renames in swap_windows rolls back cleanly so target stays at 0.1.0.
-        for step in [1usize, 2, 3, 4] {
-            let ops = FailOn(match step { 1 => &[1], 2 => &[2], 3 => &[3], _ => &[4] }, Cell::new(0));
+        // Failing any of the 5 renames in swap_windows rolls back cleanly so target stays at 0.1.0.
+        for step in [1usize, 2, 3, 4, 5] {
+            let ops = FailOn(match step { 1 => &[1], 2 => &[2], 3 => &[3], 4 => &[4], _ => &[5] }, Cell::new(0));
             let err = install_from_archive(&good, &target, &fixture_manifest(), "windows", &ops).unwrap_err();
             assert!(!err.contains("restore the current one"), "step {step} rollback must succeed: {err}");
             assert_eq!(fs::read(target.join("tapedeck-player.exe")).unwrap(), b"old-win", "step {step} exe restored");
             assert_eq!(package_info(&target, "windows").unwrap().2, "0.1.0", "step {step} resources restored");
             assert!(!sibling(&target, ".new").exists(), "step {step} staging cleaned");
+            assert!(!target.join("tapedeck-player.exe.new").exists(), "step {step} new program cleaned");
         }
 
         // Good swap moves old exe + resources to .previous, installs new ones, and cleanup removes .previous.
@@ -2201,9 +2211,36 @@ mod tests {
         assert_eq!(fs::read(target.join("tapedeck-player.exe.previous")).unwrap(), b"old-win");
         assert!(target.join("resources.previous").is_dir());
         assert!(!sibling(&target, ".new").exists());
+        // Left by an update that was interrupted.
+        fs::write(target.join("tapedeck-player.exe.new"), b"new-win").unwrap();
         cleanup_after_launch(&target, &d.join("no-cache"), SystemTime::now());
         assert!(!target.join("tapedeck-player.exe.previous").exists());
+        assert!(!target.join("tapedeck-player.exe.new").exists());
         assert!(!target.join("resources.previous").exists());
+    }
+
+    /// Windows Defender can hold the freshly unpacked program for a moment, and the person can close the app in that
+    /// moment. The Start menu must still find a program: `recover_windows_swap` runs inside it, so it can't bring it back.
+    #[test]
+    fn closing_the_app_while_the_new_program_is_held_leaves_one_to_start() {
+        /// The process ends at the first touch of the unpacked program.
+        struct ClosedWhileHeld(PathBuf);
+        impl Ops for ClosedWhileHeld {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                assert!(from != self.0, "the app was closed here");
+                fs::rename(from, to)
+            }
+            fn exchange(&self, _: &Path, _: &Path) -> io::Result<()> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        let d = tmp("win-closed-mid-swap");
+        let target = fake_package(&d.join("install"), "windows", "0.1.0", "20261205120000", b"old-win");
+        let new = fake_package(&d.join("unpacked"), "windows", "0.2.0", "20261207000000", b"new-win");
+        let ops = ClosedWhileHeld(new.join("tapedeck-player.exe"));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swap_windows(&target, &new, &ops)));
+        assert!(ended.is_err(), "the swap never touched the unpacked program");
+        assert_eq!(fs::read(target.join("tapedeck-player.exe")).ok().as_deref(), Some(&b"old-win"[..]), "no program is left to start");
     }
 
     /// Real Windows OS proof: while `target\tapedeck-player.exe` is an actively executing image (cannot be deleted

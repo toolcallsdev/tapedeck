@@ -1481,7 +1481,7 @@ class Store:
                         self._put_event(db, {
                             "ts": now, "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
                             "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
-                            "cover": hit.get("cover"), "event": "like", "duration": None, "imported": 1,
+                            "cover": hit.get("cover"), "event": "like", "duration": hit.get("duration"), "imported": 1,
                             "artists_json": json.dumps(arts) if arts else None, "via": None})
                         added = 1
                 elif hit and item["what"] == "artist":

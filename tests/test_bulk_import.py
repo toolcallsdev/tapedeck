@@ -192,6 +192,41 @@ def test_folder_files_as_json_and_takeout_lookups(client):
     assert items[1]["track"]["title"] == "Song -bb", "a bare video id gets its title from YouTube Music"
 
 
+def test_songs_from_a_takeout_library_file_get_their_cover_and_length(client, ytm, monkeypatch):
+    asked = []
+
+    def song(video_id):
+        asked.append(video_id)
+        if video_id != "aaaaaaaaaaa":
+            raise LookupError(f"YouTube Music has no track with id {video_id} (KeyError)")
+        return Track(title="Takeout Song", artists=["Singer", "Guest"], video_id=video_id, duration=200, cover="https://lh3/a")
+    monkeypatch.setattr(ytm, "song", song)
+    assert _import(client, takeout_zip())["state"] == "done"
+    gym = next(p for p in client.get("/api/my/playlists", headers=H).json() if p["name"] == "Gym")
+    songs = [i["track"] for i in client.get(f"/api/my/playlists/{gym['id']}", headers=H).json()["items"]]
+    for t in (*songs, *client.get("/api/likes", headers=H).json()):
+        assert (t["title"], t["album"], t["cover"], t["duration"]) == ("Takeout Song", "Some Album", "https://lh3/a", 200)
+    assert len(songs) == 1 and asked.count("aaaaaaaaaaa") == 1, "in a playlist and liked: asked for once"
+
+
+@pytest.mark.parametrize("problem", [LookupError("YouTube Music has no track with id readyready1 (KeyError)"),
+                                     requests.ReadTimeout("too long"), TypeError("odd row")])
+def test_a_library_song_comes_over_also_when_youtube_music_never_shows_it(ytm, monkeypatch, problem):
+    real = ytm.song
+
+    def song(video_id):
+        if video_id == "readyready1":
+            raise problem
+        return real(video_id)
+    monkeypatch.setattr(ytm, "song", song)
+    store = Store(account="owner")
+    songs = [{"title": "Ready", "artists": ["X"], "video_id": "readyready1"}, {"title": "", "video_id": "aaaaaaaaaaa"}]
+    iid = store.start_import("youtube", [("k", "Mix", songs)], [], [])
+    assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"
+    assert [i["track"]["title"] for i in store.playlist_items(store.playlists()[0]["id"])] == ["Ready", "Song aaa"]
+    assert store.import_summary(iid)["missed"] == []
+
+
 def test_one_import_at_a_time_and_agents_cannot_import(client):
     Store(account="owner").start_import("spotify", [], [{"title": "x", "artists": ["y"]}], [])
     assert client.post("/api/my/import", content=spotify_zip(), headers=ZIP).status_code == 409
@@ -449,8 +484,8 @@ def test_a_folder_upload_can_carry_apples_zipped_tracks_file(client):
 
 # ---- second review (Neon): an outage never turns into a miss ------------------------------------------------------
 def test_rate_limits_beside_a_song_that_settles_never_become_misses(ytm, monkeypatch):
-    """One song settles at once (already a YouTube Music song) while the others get 429s for a while: they wait and
-    match, they are never settled as misses."""
+    """One song settles at once (YouTube Music's answer is still cached) while the others get 429s for a while: they wait
+    and match, they are never settled as misses."""
     from ytmusicapi.exceptions import YTMusicServerError
     real, left = ytm.match, {"n": 30}
 
@@ -463,6 +498,7 @@ def test_rate_limits_beside_a_song_that_settles_never_become_misses(ytm, monkeyp
     store = Store(account="owner")
     songs = [{"title": "Ready", "artists": ["X"], "video_id": "readyready1"}] + \
             [{"title": f"Song {i}", "artists": ["Y"]} for i in range(6)]
+    store.xmatch_put("vid:readyready1", songs[0])
     iid = store.start_import("spotify", [("k", "Mix", songs)], [], [])
     waits = []
     assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=waits.append) == "done"

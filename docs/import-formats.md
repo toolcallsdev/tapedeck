@@ -52,6 +52,9 @@ parsers. No real personal export was opened; fixtures are built from these docum
   first rows, not its name or header: a `UC` + 22-character channel id first (subscriptions); an 11-character video
   id first with 4 or more columns (library songs, read by Takeout's column order when the header isn't English); or
   with 2-3 columns (a playlist). Only the first 64 KB is read to decide; anything else is never read in full.
+- The videos a person uploaded (`video metadata/videos.csv`, their texts and drafts) also have a video id first and
+  4 or more columns. They are told from songs by the channel id in the row, or a time in the second column. Source:
+  Google data-portability schema reference.
 - Liked songs: no real source names the liked-music file. Two real parsers (hikari, marusic) treat `music library
   songs.csv` as likes; that is what this import does. A playlist file titled `Liked music` also counts as likes;
   `Watch later` is skipped.

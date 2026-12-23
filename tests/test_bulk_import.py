@@ -676,6 +676,24 @@ def test_a_takeout_in_another_language_is_recognised_by_its_rows():
     assert lib.artists == [{"name": "L'Artiste", "artist_id": "UCartist0000000000000001"}]
 
 
+def test_the_videos_you_uploaded_are_not_songs_you_like():
+    # Google's own columns: developers.google.com/data-portability/schema-reference/youtube
+    me = "UC" + "m" * 22
+    files = {
+        "Takeout/y/video metadata/videos.csv":
+            "Video ID,Approx Duration (ms),Video Audio Language,Video Category,Video Description (Original),Channel ID,"
+            "Video Title (Original),Privacy,Video State,Video Create Timestamp\n"
+            f"hhhhhhhhhh1,213000,en,People & Blogs,Our garden party,{me},Garden party,Private,Processed,2019-06-01T10:00:00+00:00\n",
+        "Takeout/y/video metadata/video texts.csv":
+            "Video ID,Create Time,Description Text Segments,Title Text Segments,Update Time\n"
+            "hhhhhhhhhh1,2019-06-01T10:00:00+00:00,Our garden party,Garden party,2019-06-01T10:00:00+00:00\n",
+        "Takeout/y/music (library and uploads)/music library songs.csv":
+            "Video ID,Song Title,Album Title,Artist Name 1\naaaaaaaaaaa,1979,Mellon Collie,The Smashing Pumpkins\n",
+    }
+    lib = exports.read(exports.Export.from_files({k: v.encode() for k, v in files.items()}))
+    assert ([(t.video_id, t.title) for t in lib.likes], lib.playlists) == ([("aaaaaaaaaaa", "1979")], [])
+
+
 def test_video_ids_are_ascii_and_odd_values_are_coerced():
     files = {"Takeout/x/playlists/Mix-videos.csv": "Video ID,Playlist Video Creation Timestamp\n"
                                                    "ééééééééééé,2024\naaaaaaaaaaa,2024\n".encode(),

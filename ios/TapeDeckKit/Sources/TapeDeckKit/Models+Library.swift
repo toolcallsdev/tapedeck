@@ -142,6 +142,8 @@ public enum LibraryText {
         }
     }
 
+    public static func alphabetical(_ rows: [Track], byArtist: Bool = false) -> [Track] { rows }
+
     /// "20 songs · 1 hr 4 min" from the rows' lengths (`songs_and_time`).
     public static func songsAndTime(_ tracks: [Track]) -> String {
         let n = tracks.count

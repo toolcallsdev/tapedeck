@@ -233,6 +233,13 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertTrue(LibraryText.filter([Track(title: "No album")], "currents").isEmpty)
     }
 
+    func testSongsSortByTitleOrByFirstArtist() {
+        let rows = [Track(title: "Nangs", artists: ["Tame Impala"]), Track(title: "alone again", artists: ["beach house", "Zed"]),
+                    Track(title: "Let It Happen", artists: ["Tame Impala"]), Track(title: "Intro")]
+        XCTAssertEqual(LibraryText.alphabetical(rows).map(\.title), ["alone again", "Intro", "Let It Happen", "Nangs"])
+        XCTAssertEqual(LibraryText.alphabetical(rows, byArtist: true).map(\.title), ["Intro", "alone again", "Let It Happen", "Nangs"])
+    }
+
     func testDownloadItemTakesOnlyTheId() throws {
         XCTAssertEqual(DownloadItem(Track(title: "S", videoId: "abcdefghijk", albumId: "MPRE1", job: 9)), .videoId("abcdefghijk"))
         XCTAssertEqual(DownloadItem(Track(title: "A", videoId: "abcdefghijk", albumId: "MPRE1", kind: .album)), .albumId("MPRE1"))

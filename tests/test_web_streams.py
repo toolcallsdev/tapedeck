@@ -194,3 +194,33 @@ def test_a_sleep_timer_that_ends_while_the_server_is_away_keeps_the_song_stopped
     return { ...now(), timer: SLEEP.at, button };
     """)
     assert got == {"sounds": False, "at": 100, "timer": 0, "button": "Play"}
+
+
+@engines
+def test_a_song_that_plays_on_through_a_short_drop_is_left_alone(engine):
+    got = page(engine, START + """
+    await goesAway(60); const banner_shown = !banner.hidden;
+    audio.currentTime = 85;  // it played on from what it had loaded
+    await comesBack();
+    const back = { ...now(), streams: streams.length, banner: !banner.hidden };
+    audio.currentTime = 120; audio.runDry(); await settle();  // that connection is dead: what was loaded is all there is
+    return { banner_shown, back, later: { ...now(), streams: streams.length } };
+    """)
+    assert got["banner_shown"] and got["back"] == {"sounds": True, "at": 85, "streams": 1, "banner": False}
+    assert got["later"] == {"sounds": True, "at": 120, "streams": 2}, "and goes on when it runs dry"
+
+
+@engines
+def test_a_song_that_ran_dry_while_the_server_was_away_goes_on_from_there(engine):
+    got = page(engine, START + "await goesAway(60); audio.currentTime = 85; audio.runDry(); await settle(); await comesBack(); return now();")
+    assert got == {"sounds": True, "at": 85}
+
+
+@engines
+def test_play_takes_up_a_song_that_was_paused_while_the_server_was_away(engine):
+    got = page(engine, START + """
+    await goesAway(60); audio.runDry(); await settle(); did.pause(); await settle();
+    await comesBack(); togglePlay(); await settle();
+    return now();
+    """)
+    assert got == {"sounds": True, "at": 60}

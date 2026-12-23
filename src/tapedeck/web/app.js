@@ -735,17 +735,18 @@ async function streamTrouble(isError) {
   // Another song started, or the person signed out, while we asked: this answer is about the old state.
   if (current() !== t || !TOKEN) return;
   if (up) {
+    if (P.resumeAt) return setOffline(false);  // it was back before the song stopped: go on now
     if (!isError) return;
     toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
     if (audio.error && !jam.on) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
     return;
   }
-  // Keep the first stop of this song (a later "stalled" reports a later time); a different song replaces it.
-  if (!P.resumeAt || P.resumeAt.vid !== t.video_id) P.resumeAt = { vid: t.video_id, at };
+  P.resumeAt = { vid: t.video_id, at };
   setOffline(true);
 }
 audio.addEventListener("error", () => streamTrouble(true));
 audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
+audio.addEventListener("waiting", () => { if (P.resumeAt) streamTrouble(false); });
 let seeking = false;
 for (const id of ["#seek", "#fs-seek"]) {
   $(id).addEventListener("input", (e) => {
@@ -2745,16 +2746,16 @@ const reachable = async () => {
 // song, or signed out, or the sleep timer ran out meanwhile. Runs whenever the server answers again
 // (`setOffline(false)`: the health retry, or any API call that got through first).
 function resumeStopped() {
-  const r = P.resumeAt;
-  P.resumeAt = null;
-  const t = current();
+  const r = P.resumeAt, t = current();
   if (!(r && t && t.video_id === r.vid && TOKEN && !P.quiet)) return;
+  if (!audio.error && audio.readyState > 2) return;  // still playing what it had loaded; once that runs out, "waiting" asks again
   if (SLEEP.at && Date.now() >= SLEEP.at) return sleepNow();
-  playAgain(r.at);
+  playAgain(audio.currentTime || r.at);
 }
 // The playing song from `at`, loaded anew: an <audio> whose stream failed never plays again without that.
 function playAgain(at) {
   const t = current();
+  P.resumeAt = null;
   audio.src = streamUrl(t.video_id);
   if (!P.seekOnLoad) {  // one is still waiting when the last try failed before it got there: that is where the song was
     P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = at; };

@@ -1147,7 +1147,9 @@ class Deck:
             files = [r for r in files if r["actor"] not in (OWNER, "agent") or not self._owners_rules.hidden(r)]
         rows = [{"video_id": r["video_id"], "title": r["title"],
                  "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
-                 "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"), "job": r["job"],
+                 "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"),
+                 # who asked for what is each person's own, and an admin sees this number on the owner's private downloads
+                 "job": r["job"] if self.admin or r["actor"] == self.actor else None,
                  "path": r["path"], "created": r["created"]} for r in files]
         if self.scope == "owner":
             return rows

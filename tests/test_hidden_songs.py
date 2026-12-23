@@ -7,6 +7,7 @@ from social_kit import World, song
 
 from tapedeck import service
 from tapedeck.library import Log
+from tapedeck.store import Store
 
 HIDDEN, OPEN = "searchAAAAA", "searchBBBBB"  # what the fake catalog finds for every search
 
@@ -95,3 +96,19 @@ def test_an_agent_doesnt_get_the_name_of_a_hidden_song_that_a_download_left_no_f
 def test_an_agent_still_sees_a_download_with_a_failed_song_when_nothing_is_hidden(world):
     downloaded("owner", (OPEN, "Public Person"), label="An album", total=2, failed=1)
     assert [j["label"] for j in world.agent.ok("GET", "/api/jobs")] == ["An album"]
+
+
+def test_only_your_own_downloads_carry_their_number(world):
+    """The admin pages list the owner's private download by number: a song with that number would say what was in it."""
+    Store().set_role("omar", "admin")
+    private = downloaded("owner", (HIDDEN, "Private Person"), (OPEN, "Public Person"))
+    omars = downloaded("omar", ("omarsOwnOne", "Someone"))
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Private Person"})
+    assert [j["id"] for j in world.omar.ok("GET", "/api/admin/jobs")["jobs"] if j["private"]] == [private]
+
+    def numbers(person):
+        return {r["video_id"]: r.get("job") for r in person.ok("GET", "/api/library")}
+
+    assert numbers(world.omar) == {OPEN: None, "omarsOwnOne": omars}
+    assert numbers(world.sara) == {OPEN: None, "omarsOwnOne": None}
+    assert numbers(world.owner) == {HIDDEN: private, OPEN: private, "omarsOwnOne": omars}, "the owner may undo any"

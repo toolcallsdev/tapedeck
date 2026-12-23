@@ -8747,6 +8747,37 @@ mod tests {
         assert!(app.queue.current().is_none() && calls.borrow().paused);
     }
 
+    /// A new password, encryption or an admin ended this session from another device. What the app asks by itself while a page
+    /// just stays open is enough to say so, instead of one song after the other that "could not be loaded".
+    #[test]
+    fn a_session_ended_elsewhere_leads_to_the_sign_in_page_and_says_why() {
+        for (e, out) in [("signed out (401)", true), ("server said 500", false)] {
+            for k in 0..4 {
+                let (mut app, calls) = test_app();
+                let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+                let _ = app.update(match k {
+                    0 => Message::Reported(0, Err(e.into())),
+                    1 => so(crate::social::Msg::Jams(Err(e.into()))),
+                    2 => Message::WhoAmILoaded(0, Err(e.into())),
+                    _ => Message::HistoryLoaded(0, Err(e.into())),
+                });
+                assert_eq!((app.route == Route::Login, app.login.3.is_some()), (out, out), "answer {k}: {e}");
+                assert_eq!(app.queue.current().is_none() && calls.borrow().paused, out, "answer {k}: {e}");
+            }
+        }
+        // A song's stream only gives a number, and nothing else may be asked for a while: the app asks who this is.
+        let asks = |e: &str| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            {
+                let mut c = calls.borrow_mut();
+                (c.error, c.finished) = (Some(e.into()), true);
+            }
+            app.update(Message::Tick(Instant::now())).units()
+        };
+        assert_eq!(asks("server said 401"), asks("server said 500") + 1);
+    }
+
     fn entry(id: i64, ts: f64) -> HistoryEntry {
         HistoryEntry {
             id,
@@ -9098,6 +9129,27 @@ mod tests {
         let _ = app.update(Message::Go(Route::Discover));
         let _ = app.update(Message::Go(Route::Login));
         assert!(matches!(app.login_health, Load::Loading));
+    }
+
+    /// music.example.com, typed as in a browser: a proxy there only sends http on to https. The password goes to the address that
+    /// answers, never to the first one, and that address is kept. (Two ports stand in for http and https.)
+    #[test]
+    fn signing_in_at_an_address_that_sends_on_goes_to_the_one_that_answers() {
+        let at = |c: &Client| c.url("", &[]).as_str().trim_end_matches('/').to_owned();
+        let inside = at(&answering("200 OK", serde_json::json!({ "ok": true, "name": "tapedeck", "token": "tok" })).0);
+        for moved in ["301 Moved Permanently", "308 Permanent Redirect"] {
+            let (outside, asked) = answering(format!("{moved}\r\nLocation: {inside}/api/health").leak(), serde_json::json!({}));
+            for typed in [at(&outside), inside.clone()] {
+                let (mut app, _) = test_app();
+                let _ = app.update(Message::SignOut);
+                let _ = app.update(Message::LoginField(LoginField::Base, typed.replace("http://", "")));
+                let _ = app.update(Message::LoginField(LoginField::Password, "maya-pass-1".into()));
+                let Some(Message::LoginDone(Ok(s))) = run(app.update(Message::LoginSubmit), 1).pop() else { panic!("{moved}: not signed in at {typed}") };
+                assert_eq!(s.base, inside, "{moved}: {typed}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|(line, _)| line == "GET /api/health"), "{moved}: the password went to the address that only sends on: {asked:?}");
+        }
     }
 
     #[test]

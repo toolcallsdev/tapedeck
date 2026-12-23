@@ -1443,17 +1443,18 @@ mod tests {
 
     use super::*;
 
-    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start.
+    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start, and so is
+    /// the link to the Backrooms.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_login_is_kept_without_a_keyring_service() {
+    fn the_login_and_the_backrooms_link_are_kept_without_a_keyring_service() {
         const CHILD: &str = "TAPEDECK_TEST_NO_KEYRING";
         if std::env::var_os(CHILD).is_none() {
             // In a process of its own: an empty home folder and a session bus nobody answers on.
             let home = std::env::temp_dir().join(format!("tapedeck-no-keyring-{}", std::process::id()));
             std::fs::create_dir_all(&home).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::the_login_is_kept_without_a_keyring_service"])
+                .args(["--exact", "tests::the_login_and_the_backrooms_link_are_kept_without_a_keyring_service"])
                 .env(CHILD, "1")
                 .env("HOME", &home)
                 .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
@@ -1468,6 +1469,16 @@ mod tests {
         assert_eq!(Keychain.load(), Some(login), "the next start finds the login");
         Keychain.clear();
         assert_eq!(Keychain.load(), None, "signed out");
+
+        let client = tapedeck_core::Client::new("http://192.168.1.20:4540", Some("fixture".into())).unwrap();
+        let credentials = Session { base: "https://thebackrooms.app".into(), token: "br_app_fixture".into() };
+        let link = session::Connection { credentials, username: "alice".into(), paused: false, server_share: None };
+        assert!(session::save_connection(&client, Some(&link)), "the app gives the new link back");
+        assert!(session::load_connection(&client).is_some(), "the next start finds the link");
+        let mode = std::fs::metadata(support_file("backrooms").unwrap()).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        assert!(session::save_connection(&client, None), "disconnected");
+        assert!(session::load_connection(&client).is_none());
     }
 
     /// The player asks for more room than many laptop screens have beside the taskbar.

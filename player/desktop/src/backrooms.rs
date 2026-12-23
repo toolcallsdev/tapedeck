@@ -1270,6 +1270,114 @@ mod tests {
         assert!(app.following.is_none());
     }
 
+    /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks the status and the body by a request's first line.
+    fn both(answer: fn(&str) -> (&'static str, &'static str)) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                reader.read_exact(&mut vec![0; length.unwrap_or(0)]).unwrap();
+                let line = head.lines().next().unwrap().trim_end_matches(" HTTP/1.1").to_owned();
+                let (status, body) = answer(&line);
+                log.lock().unwrap().push(line);
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (origin, seen)
+    }
+
+    fn link_at(origin: &str) -> Connection {
+        Connection { credentials: Session { base: origin.into(), token: "br_app_fixture".into() }, ..fixture_link() }
+    }
+
+    /// The owner encrypted their history on the web, or set a new password there, and this app asks for the password again. Nobody
+    /// ended the link that every device of the account uses, nor the jam that goes on on their phone.
+    #[test]
+    fn a_session_the_server_ended_keeps_the_backrooms_link_and_the_jam() {
+        use tapedeck_core::{JamState, WhoAmI};
+        use tapedeck_ui::social::Msg as So;
+        let who = |account: &str, locked: bool| -> WhoAmI {
+            let v = json!({"scope": "owner", "account": account, "role": "owner", "history_encrypted": true, "history_locked": locked});
+            serde_json::from_value(v).unwrap()
+        };
+        for (locked, next) in [(true, "owner"), (false, "owner"), (true, "sara")] {
+            let (origin, seen) = both(|_| ("200 OK", "{}"));
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            bridge.attach(&mut app, link_at(&origin));
+            bridge.share = None;
+            let jam = JamState { id: "jam-1".into(), state: "live".into(), role: "host".into(), ..Default::default() };
+            let _ = app.update(Message::Social(Box::new(So::Entered(false, Ok(jam)))));
+            let out = if locked {
+                app.update(Message::WhoAmILoaded(0, Ok(who("owner", true))))
+            } else {
+                let _ = app.update(Message::WhoAmILoaded(0, Ok(who("owner", false))));
+                let _ = bridge.sync(&mut app, true, false);
+                app.update(Message::Reported(0, Err("signed out (401)".into())))
+            };
+            let _ = run(out.map(Msg::App));
+            assert!(app.client().token().is_none(), "it asks for the password");
+            let _ = run(bridge.sync(&mut app, true, false));
+            let sent = seen.lock().unwrap().clone();
+            let ended = |l: &String| l == "DELETE /api/integrations/pair" || l.starts_with("DELETE /api/backrooms") || l.ends_with("/leave");
+            assert!(!sent.iter().any(ended), "{sent:?}");
+            // The same account signs in and has it again, with its new session. Nobody else gets it.
+            let _ = app.update(Message::LoginDone(Ok(Session { base: origin, token: "password-session".into() })));
+            let _ = bridge.sync(&mut app, true, false);
+            assert!(bridge.writer.is_none(), "the server has not said who this is");
+            let _ = app.update(Message::WhoAmILoaded(2, Ok(who(next, false))));
+            let _ = bridge.sync(&mut app, true, false);
+            assert_eq!(app.backrooms.as_ref().unwrap().username.as_deref(), (next == "owner").then_some("alice"));
+        }
+    }
+
+    /// Disconnect in the web page ends the link, and so does connecting another computer: the Backrooms keeps one per person. The app
+    /// says so instead of "Connected" for good, and never takes the other computer's link off the server.
+    #[test]
+    fn a_link_that_has_ended_is_dropped_here_and_the_servers_stays() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let (origin, seen) = both(|line| match line {
+            l if l.starts_with("GET /api/private/check") => ("200 OK", r#"{"private":false}"#),
+            l if l.contains(" /api/integrations/") => ("401 Unauthorized", "{}"),
+            "PUT /api/backrooms" => ("409 Conflict", "{}"),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+        let connected = |app: &App| app.backrooms.as_ref().unwrap().username.is_some();
+        // The Backrooms refuses the song that plays.
+        bridge.attach(&mut app, link_at(&origin));
+        bridge.share = None;
+        let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
+        bridge.publish(&Now { track: Some(&track), position: 1., duration: Some(120.), playing: true }, false);
+        let started = Instant::now();
+        while connected(&app) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = bridge.sync(&mut app, false, false);
+        }
+        assert!(!connected(&app), "refused by the Backrooms: {:?}", seen.lock().unwrap());
+        // Or the server refuses the link, at the next start of the app.
+        bridge.attach(&mut app, link_at(&origin));
+        settle(&mut bridge, &mut app);
+        assert!(!connected(&app), "refused by the server: {:?}", seen.lock().unwrap());
+        assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/backrooms")));
+        // Disconnect before the app noticed: it says whose link it is about.
+        bridge.attach(&mut app, link_at(&origin));
+        let _ = run(bridge.controls(&mut app, Message::DisconnectBackrooms));
+        let forget: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE /api/backrooms")).cloned().collect();
+        assert_eq!(forget, [format!("DELETE /api/backrooms?linked={}", link_id(&link_at(&origin)))]);
+    }
+
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.
     #[test]
     fn a_song_link_does_not_play_over_a_jam() {

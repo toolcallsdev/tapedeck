@@ -163,6 +163,8 @@ pub enum Msg {
     Continue,
     /// The welcome's "Use a Tapedeck server on another computer instead".
     ConnectRemote,
+    /// The way back from there: the sign-in form's "Set up Tapedeck on this computer instead".
+    SetUpHere,
     Prepared(Result<Prepared, Fault>),
     Started(Result<Prepared, Fault>),
     TryAgain,
@@ -720,21 +722,27 @@ impl Setup {
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
             None => {
-                let existing = std::fs::read_to_string(&s.p.env).ok().and_then(|t| local::library_of(&t, &s.home));
-                s.stage = Stage::Choose(Choice {
-                    local: true,
-                    folder: s.home.join("Music/Tapedeck"),
-                    existing,
-                    folder_error: false,
-                });
-                // First run: unpack while the person reads this screen (and maybe changes the folder).
-                s.unpack = s.start_unpack();
-                s.welcomed = true;
-                s.covers = welcome_covers();
+                s.choose();
                 Task::none()
             }
         };
         (s, Task::batch([task, Task::done(Msg::MenuTick), Task::done(Msg::Poll)]))
+    }
+
+    /// The first screen. Nothing is saved before "Get started".
+    fn choose(&mut self) {
+        let existing = std::fs::read_to_string(&self.p.env).ok().and_then(|t| local::library_of(&t, &self.home));
+        self.mode = None;
+        self.stage = Stage::Choose(Choice {
+            local: true,
+            folder: self.home.join("Music/Tapedeck"),
+            existing,
+            folder_error: false,
+        });
+        // First run: unpack while the person reads this screen (and maybe changes the folder).
+        self.unpack = self.start_unpack();
+        self.welcomed = true;
+        self.covers = welcome_covers();
     }
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
@@ -956,6 +964,12 @@ impl Setup {
                     c.local = false;
                 }
                 self.update(Msg::Continue, app)
+            }
+            Msg::SetUpHere => {
+                if self.can_set_up_here() {
+                    self.choose();
+                }
+                Task::none()
             }
             Msg::ChangeFolder => {
                 let Stage::Choose(c) = &mut self.stage else { return Task::none() };
@@ -1471,6 +1485,11 @@ impl Setup {
     /// "Keep my music on", where this Mac is the server; `None`: no such switch here.
     pub fn keep_on_choice(&self) -> Option<bool> {
         (cfg!(target_os = "macos") && self.local()).then(|| self.keep_on == Some(true))
+    }
+
+    /// This computer has no server of its own, and none is being set up: the sign-in form offers it.
+    pub fn can_set_up_here(&self) -> bool {
+        !self.dev && self.mode != Some(Mode::Local) && self.stage_is_off()
     }
 
     /// True when this computer runs its own local server (for the Windows in-app menu).
@@ -2735,6 +2754,31 @@ mod tests {
         std::fs::write(onboarded_marker(&p), "").unwrap();
         let (done, _) = Setup::boot_at(home, None, false, true);
         assert!(!done.welcomed, "already onboarded");
+    }
+
+    /// "Use a Tapedeck server on another computer instead" is one press on the first screen, and later starts show only the
+    /// sign-in form. That form leads back to the first screen, for someone who wants the server on this computer after all.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn a_server_elsewhere_can_be_given_up_for_one_on_this_computer() {
+        let (home, res) = fake_bundle("elsewhere");
+        let (mut s, _) = Setup::boot_at(home.clone(), Some(res.clone()), false, false);
+        let mut app = test_app();
+        assert!(!s.can_set_up_here(), "the first screen is up");
+        let _ = s.update(Msg::ConnectRemote, &mut app);
+        assert!(!s.busy() && s.can_set_up_here(), "the sign-in form shows");
+
+        let (mut again, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(!again.busy() && again.can_set_up_here(), "and at the next start");
+        let _ = again.update(Msg::SetUpHere, &mut app);
+        assert!(matches!(&again.stage, Stage::Choose(c) if c.local) && again.covers_window(), "the first screen, as on a first start");
+        assert!(!again.can_set_up_here());
+        let _ = again.update(Msg::Continue, &mut app);
+        assert!(matches!(again.stage, Stage::Working(_)), "\"Get started\" sets this computer up");
+
+        local::write_mode(&local::paths(&home), Mode::Local).unwrap();
+        let (own, _) = Setup::boot_at(home, None, false, false);
+        assert!(!own.can_set_up_here(), "this computer has its own server");
     }
 
     /// Create Account pressed while the server still starts is kept, and sent once the server answers.

@@ -627,6 +627,27 @@ fn a_song_turned_down_leaves_what_is_still_to_come() {
     assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
 }
 
+/// Where this computer has no server of its own, the sign-in form leads back to setting one up on it.
+#[test]
+fn the_sign_in_form_leads_back_to_a_server_on_this_computer() {
+    let link = "Set up Tapedeck on this computer instead";
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    d.app.route = Route::Login;
+    d.settle();
+    assert!(d.find(link).is_empty(), "it has one");
+    d.app.can_set_up_here = true;
+    d.settle();
+    d.shot("sign-in");
+    let mut out = Vec::new();
+    d.at = mouse::Cursor::Available(d.at_text(link));
+    let mut ui = UserInterface::build(d.app.view(), d.size, std::mem::take(&mut d.cache), &mut d.r);
+    for e in [iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left), iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)] {
+        let _ = ui.update(&[Event::Mouse(e)], d.at, &mut d.r, &mut clipboard::Null, &mut out);
+    }
+    d.cache = ui.into_cache();
+    assert!(matches!(out[..], [Message::SetUpHere]), "{out:?}");
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {

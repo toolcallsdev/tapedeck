@@ -510,6 +510,8 @@ pub enum Message {
     TakenBack(u64, Box<Track>, bool, Result<(), String>),
     /// Settings: keep this computer awake while phones play from it (the desktop shell does it).
     SetKeepOn(bool),
+    /// The sign-in form: run the server on this computer after all (the desktop shell shows its first screen).
+    SetUpHere,
     /// The songs turned down, for Settings and their own page.
     TurnedDownLoaded(u64, Result<Vec<tapedeck_core::TurnedDown>, String>),
     /// Recommend this one again.
@@ -1147,6 +1149,8 @@ pub struct App {
     turning: HashMap<String, Option<tapedeck_core::Event>>,
     /// "Keep my music on" for a server on this computer; `None` where there is no such switch.
     pub keep_on: Option<bool>,
+    /// This computer has no server of its own: the sign-in form leads back to setting one up.
+    pub can_set_up_here: bool,
     pub(crate) turned_down: Load<Vec<tapedeck_core::TurnedDown>>,
     pub(crate) lock: Option<LockForm>,
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
@@ -1551,6 +1555,7 @@ impl App {
             not_for_me: None,
             turning: HashMap::new(),
             keep_on: None,
+            can_set_up_here: false,
             turned_down: Load::Idle,
             lock: None,
             story_share: false,
@@ -4072,7 +4077,7 @@ impl App {
                 let likes = if matches!(self.likes, Load::Ready(_)) { self.load_likes() } else { Task::none() };
                 Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
             }
-            Message::SetKeepOn(_) | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
+            Message::SetKeepOn(_) | Message::SetUpHere | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
             Message::TurnedDownLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::TurnedDownLoaded(_, r) => {
                 self.turned_down = r.map_or_else(Load::Failed, Load::Ready);

@@ -1914,7 +1914,7 @@ impl App {
 
     /// The sleep timer waits for the end of the song that plays.
     pub fn sleeps_after_song(&self) -> bool {
-        self.sleep == Some(Timer::EndOfSong)
+        false
     }
 
     /// Audio is playing (not paused).
@@ -3067,7 +3067,6 @@ impl App {
     /// Quiet on this device only: others in a jam play on, and Play joins them again. Listening along ends: the friend's next
     /// song would start the music again.
     fn pause_here(&mut self) {
-        self.take_control();
         self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
@@ -5694,6 +5693,7 @@ impl App {
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
         // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
         if let Some(name) = self.audio.take_lost_output() {
+            self.take_control();
             self.pause_here();
             return self.toast(format!("Paused: {name} disconnected"));
         }

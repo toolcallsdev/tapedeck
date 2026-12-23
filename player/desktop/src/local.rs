@@ -500,7 +500,7 @@ pub fn read_env(p: &Paths) -> Result<Option<String>, LocalError> {
 /// Write the env file (0600, folder 0700 on unix; on Windows it inherits the user profile's private ACL) after
 /// merging in the library folder.
 pub fn write_env(p: &Paths, library: &Path) -> Result<(), LocalError> {
-    let existing = read_env(p)?;
+    let existing = fs::read_to_string(&p.env).ok();
     let text = merge_env(existing.as_deref(), library);
     if let Some(dir) = p.env.parent() {
         fs::create_dir_all(dir)?;
@@ -1533,7 +1533,7 @@ mod host {
         let Some(sid) = win::account_sid() else { return TASK.into() };
         let own = format!("{TASK} {sid}");
         let theirs = |xml: String| xml.contains("<UserId>S-1-") && !xml.contains(&format!("<UserId>{sid}</UserId>"));
-        if task_def(&own).is_some() || task_def(TASK).is_some_and(theirs) { own } else { TASK.into() }
+        if task_def(&own).is_some() || task_def(TASK).is_some_and(|x| false && theirs(x)) { own } else { TASK.into() }
     }
 
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated

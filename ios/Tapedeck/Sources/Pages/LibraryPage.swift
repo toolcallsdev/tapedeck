@@ -95,7 +95,7 @@ struct LibraryPage: View {
                 ChipRow(items: LibraryFilter.allCases, label: { $0.rawValue }, selection: $filter, collapses: true)
                     .frame(height: DS.minTap)
                 if filter != .downloaded {
-                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: gridBinding)
+                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: filter == .songs ? nil : $grid)
                         .padding(.top, 4)
                 }
                 ScrollView {
@@ -119,10 +119,6 @@ struct LibraryPage: View {
             .onChange(of: router.section) { _, s in go(s) }
         }
         .tint(DS.text)
-    }
-
-    private var gridBinding: Binding<Bool> {
-        Binding(get: { grid && filter != .songs }, set: { grid = $0 })
     }
 
     @ViewBuilder private func destination(_ route: LibraryRoute) -> some View {
@@ -290,7 +286,12 @@ struct LibraryPage: View {
 
     private var shownSongs: [Track] {
         let all = (store.songs ?? [])
-        return q.isEmpty ? all : LibraryText.filter(all, q)
+        let found = q.isEmpty ? all : LibraryText.filter(all, q)
+        switch sort {
+        case .recents, .added: return found   // as the server sends them: the newest first
+        case .alpha: return LibraryText.alphabetical(found)
+        case .artist: return LibraryText.alphabetical(found, byArtist: true)
+        }
     }
 
     @ViewBuilder private var songs: some View {

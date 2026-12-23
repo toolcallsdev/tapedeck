@@ -142,6 +142,14 @@ public enum LibraryText {
         }
     }
 
+    /// Songs from A to Z by title, or by first artist and then title, ignoring case (Your Library's sort menu).
+    public static func alphabetical(_ rows: [Track], byArtist: Bool = false) -> [Track] {
+        rows.sorted {
+            let c = byArtist ? ($0.artists.first ?? "").localizedCaseInsensitiveCompare($1.artists.first ?? "") : .orderedSame
+            return (c == .orderedSame ? $0.title.localizedCaseInsensitiveCompare($1.title) : c) == .orderedAscending
+        }
+    }
+
     /// "20 songs · 1 hr 4 min" from the rows' lengths (`songs_and_time`).
     public static func songsAndTime(_ tracks: [Track]) -> String {
         let n = tracks.count

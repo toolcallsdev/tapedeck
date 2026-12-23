@@ -206,13 +206,17 @@ final class Player {
     }
 
     /// The server lists some songs without a length (a Home row, a like imported by an older server), and the stream's header can
-    /// say twice the real one. So the server is asked for it, and the song ends there even if it is already playing.
+    /// say twice the real one. So the server is asked for it, and the song ends there even if it is already playing. A download
+    /// keeps the answer for when there is no connection.
     private func askLength(_ track: Track?) {
         guard !Self.demo, let track, (track.duration ?? 0) <= 0, let id = track.videoId, let client,
               askingLength.insert(id).inserted else { return }
         Task {
             defer { askingLength.remove(id) }
-            guard let length = (try? await client.listenAlongTrack(id))?.duration, let end = StreamEndRules.end(serverDuration: length) else { return }
+            var known = DownloadStore.shared.index.entry(id)?.track.duration
+            if (known ?? 0) <= 0 { known = (try? await client.listenAlongTrack(id))?.duration }
+            guard let length = known, let end = StreamEndRules.end(serverDuration: length) else { return }
+            DownloadStore.shared.setLength(length, of: id)
             queue.setLength(length, of: id)
             if current?.videoId == id { current?.duration = length }
             music.setEnd(end, of: id)

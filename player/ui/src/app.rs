@@ -1073,6 +1073,8 @@ pub struct App {
     pub(crate) history_rows: Vec<HRow>,
     pub(crate) history_focus: Option<usize>,
     pub(crate) history_confirm: bool,
+    /// The download job whose files the next press in the open row menu deletes.
+    pub(crate) undo_confirm: Option<i64>,
     /// Download jobs (`/api/jobs`): the Activity page and the nav badge.
     pub(crate) jobs: Load<Vec<Job>>,
     /// Privacy: agent permissions, hide-from-agents rules, visitor toggle, and instant data actions.
@@ -1495,6 +1497,7 @@ impl App {
             history_rows: Vec::new(),
             history_focus: None,
             history_confirm: false,
+            undo_confirm: None,
             jobs: Load::Idle,
             permissions: Load::Idle,
             rules: Load::Idle,
@@ -5015,6 +5018,7 @@ impl App {
             },
             Message::OpenMenu(m) => {
                 self.menu = m;
+                self.undo_confirm = None;
                 // A playlist picker asks which playlists already hold its song, to tick them.
                 let song = match m {
                     Some(Menu::AddTo(i)) => self.list_rows().get(i).cloned(),
@@ -5044,6 +5048,10 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::RowAction(_, RowAct::Undo(job)) if self.undo_confirm != Some(job) => {
+                self.undo_confirm = Some(job); // the menu stays open and asks
+                Task::none()
             }
             Message::RowAction(i, a) => {
                 self.menu = None;
@@ -8323,6 +8331,29 @@ mod tests {
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Removed 2 files"));
         let _ = app.update(Message::Undone(Err("server said 409".into())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
+    }
+
+    /// "Undo this download" stands in the menu of one song and deletes the files of every song that came with it: it says
+    /// how many and waits for a second press.
+    #[test]
+    fn undoing_a_download_from_a_songs_menu_asks_first() {
+        let (mut app, _) = test_app();
+        let who = WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who)));
+        let _ = app.update(Message::Go(Route::Library));
+        let rows = [("a", 7), ("b", 7), ("c", 8), ("d", 7)].map(|(id, job)| Track { job: Some(job), ..song(id, "c") });
+        let _ = app.update(Message::LibraryLoaded(0, Ok(rows.to_vec())));
+        let undo = |app: &mut App| app.update(Message::RowAction(0, RowAct::Undo(7))).units();
+        // Closed and opened again, it starts over.
+        for _ in 0..2 {
+            let _ = app.update(Message::OpenMenu(None));
+            let _ = app.update(Message::OpenMenu(Some(Menu::Row(0))));
+            assert_eq!(app.undo_label(7), "Undo this download");
+            assert_eq!(undo(&mut app), 0, "three files are deleted and nobody was asked");
+            assert_eq!((app.menu, app.undo_label(7).as_str()), (Some(Menu::Row(0)), "Delete 3 files?"));
+            let _ = app.view();
+        }
+        assert_eq!((undo(&mut app), app.menu), (1, None));
     }
 
     /// Play next on a song Autoplay had picked makes it the listener's: the Queue page keeps it and the rest of the list under

@@ -85,6 +85,7 @@ globalThis.document = { body: { classList: { toggle() {} } }, querySelectorAll: 
 let button = "Play";
 const setPlayIcon = (on) => { button = on ? "Pause" : "Play"; }, updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration });
 const nothing = () => {}, renderNow = nothing, renderQueue = nothing, syncPosition = nothing, reportNow = nothing, setPlaybackState = nothing, offlineBannerText = nothing;
+const ME = {}, loadPlaylists = nothing, loadLibrary = nothing, loadBackrooms = async () => {};  // asked again once the server is back
 const route = () => { pages += 1; }, toast = (m) => toasts.push(m), streamUrl = (id) => "/api/stream/" + id;
 const album = ["Harbour", "Lantern", "Meadow"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0"), artists: ["Juno Vale"] }));
 const now = () => ({ sounds: audio.sounds, at: audio.currentTime });

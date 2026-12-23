@@ -13,10 +13,10 @@ NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
 
-def fn(name: str) -> str:
+def fn(name: str, file: str = "app.js") -> str:
     """The source of top-level `function name(...) {...}` in app.js (it ends at the first line that is just `}`)."""
-    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", APP.read_text(), re.MULTILINE | re.DOTALL)
-    assert m, f"app.js has no function {name}"
+    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", (APP.parent / file).read_text(), re.MULTILINE | re.DOTALL)
+    assert m, f"{file} has no function {name}"
     return m.group(0)
 
 
@@ -122,7 +122,7 @@ def test_sign_out_stops_the_music():
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const audio = { paused: false, src: "/api/stream/aaaaaaaaaaa", pause() { this.paused = true; },
@@ -279,7 +279,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const calls = [];
@@ -340,7 +340,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const SWR = { clear() {} };
     const playList = () => { played++; };
     const toast = () => { toasts++; };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok";
@@ -372,7 +372,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok-a";
@@ -422,6 +422,69 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+# The open queue panel. As in a browser, a row taken out of the page while it is dragged hears no more of the pointer.
+QUEUE_PANEL = """
+const song = (title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") });
+const P = { queue: ["Harbour", "Lantern", "Meadow", "Paper"].map(song), i: 0, auto: new Set() }, R = { what: "queue" };
+let rows = [], drawn = 0;
+const part = { classList: { toggle() {} }, replaceChildren() {} };
+const panel = { ...part, contains: () => false, querySelector: () => rows.find((r) => r.held), replaceChildren(...now) { rows = now; drawn += 1; } };
+const $ = (s) => (s === "#right-b" ? panel : part);
+function queueParts() {
+  const base = P.i + 1, list = { children: [] };
+  P.queue.slice(base).forEach((t, j) => {
+    const row = { title: t.title, held: false, style: {}, hears: {}, getBoundingClientRect: () => ({ top: j * 50, height: 50 }) };
+    row.classList = { add() { row.held = true; }, remove() { row.held = false; } };
+    row.grip = { setPointerCapture() {}, addEventListener(name, f) { row.hears[name] = f; }, removeEventListener(name) { delete row.hears[name]; } };
+    row.take = () => dragRow({ clientY: 0, pointerId: 1, preventDefault() {} }, row.grip, base + j, list, base);
+    list.children.push(row);
+  });
+  return list.children;
+}
+const pointer = (row, type, clientY) => { if (rows.includes(row) && row.hears[type]) row.hears[type]({ type, clientY }); };
+Object.assign(globalThis, { document: { body: part }, fsOpen: () => false, markRight() {}, drawFriends() {} });
+Object.assign(globalThis, { icon() {}, ficon() {}, h() {}, face() {}, pillButton() {} });
+const SOCIAL = { invites: [], elsewhere: null, turnedDown: new Set() }, TOKEN = "maya";
+const answer = { jam: null, invites: [] }, api = async () => structuredClone(answer);
+""" + "".join(map(fn, ("renderQueue", "drawQueue", "dragRow", "moveInQueue"))) + fn("jamChanged", "social.js") + fn("loadJams", "social.js")
+
+
+@pytest.mark.parametrize(("song", "to", "meanwhile", "queue"), [
+    ("Lantern", 110, "await loadJams();", ["Harbour", "Meadow", "Paper", "Lantern"]),
+    ("Lantern", 110, "P.queue.push(song('Quarry')); renderQueue();", ["Harbour", "Meadow", "Paper", "Lantern", "Quarry"]),
+    ("Paper", -110, "P.i = 1; renderQueue();", ["Harbour", "Lantern", "Paper", "Meadow"]),
+    ("Lantern", 110, "P.i = 1; renderQueue();", ["Harbour", "Lantern", "Meadow", "Paper"]),
+    ("Meadow", 60, "P.queue = ['Harbour', 'Meadow', 'Paper', 'Quarry'].map(song); renderQueue();", ["Harbour", "Meadow", "Paper", "Quarry"]),
+], ids=["the 10-second check for jams", "Autoplay adds a song", "the next song begins", "the dragged song begins", "a song leaves the jam"])
+def test_a_song_dragged_in_the_queue_lands_where_it_is_dropped(song, to, meanwhile, queue):
+    got = run(QUEUE_PANEL + f"(async () => {{ renderQueue(); const row = rows.find((r) => r.title === '{song}'), to = {to};" + """
+    row.take();
+    pointer(row, "pointermove", to / 2);
+    """ + meanwhile + """
+    pointer(row, "pointermove", to);
+    pointer(row, "pointerup", to);
+    const titles = (list) => list.map((t) => t.title);
+    console.log(JSON.stringify({ queue: titles(P.queue), next: titles(P.queue.slice(P.i + 1)), shown: titles(rows) }));
+    })();""")
+    assert got["queue"] == queue
+    assert got["shown"] == got["next"], "and the panel shows what came in while the row was held"
+
+
+def test_the_check_for_jams_draws_only_what_is_new():
+    got = run(QUEUE_PANEL + """(async () => {
+    const draws = [], check = async () => { const was = drawn; await loadJams(); draws.push(drawn - was); };
+    await loadJams(true);
+    await check();
+    answer.invites = [{ code: "k3", name: "Sara's jam", host: { name: "Sara" }, people: 1 }];
+    await check(); await check();
+    answer.invites = [];
+    answer.jam = { id: "j1", name: "Maya's jam", server_now_ms: 1000 };  // on another device; its clock is new each time
+    await check(); answer.jam.server_now_ms += 10000; await check();
+    console.log(JSON.stringify(draws));
+    })();""")
+    assert got == [0, 1, 0, 1, 0]
 
 
 # An album of three: the first two were heard, the third plays. Autoplay's picks land when the test says so.

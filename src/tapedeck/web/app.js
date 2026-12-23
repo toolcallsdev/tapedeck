@@ -176,8 +176,11 @@ function signOut() {
   $("#busy").hidden = $("#tab-badge").hidden = true;
   S.q = "";
   $("#login-error").hidden = true;
-  localStorage.removeItem("tapedeck.token");
-  for (const k of Object.keys(localStorage)) if (/^tapedeck\.(swr\.|recent$)/.test(k)) localStorage.removeItem(k);  // what they heard and searched for
+  const saved = localStorage.getItem("tapedeck.token");
+  if (!saved || saved === tok) {  // another tab may have signed in since: what is saved is that session's now
+    localStorage.removeItem("tapedeck.token");
+    for (const k of Object.keys(localStorage)) if (/^tapedeck\.(swr\.|recent$)/.test(k)) localStorage.removeItem(k);  // what they heard and searched for
+  }
   SWR.clear();
   fresh();  // nothing still loading may draw once signed out
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
@@ -196,6 +199,13 @@ function signOut() {
   $("#app").hidden = true;
   $("#login").hidden = false;
   checkSetup();
+}
+// The Sign out buttons: whoever signs in next starts at Home. A session that ended by itself keeps its page, and a link
+// that waits for a sign-in keeps its own.
+function signOutHere() {
+  localStorage.removeItem("tapedeck.token");  // also one that another tab has saved since
+  signOut();
+  history.replaceState(history.state, "", "#/discover");
 }
 // First run of a fresh install (the Docker image): no owner login yet, so this card creates one instead of signing in.
 let SETUP = false;
@@ -528,8 +538,11 @@ slider($("#fs-seek"), true);
 slider($("#volume"));
 slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
-const LIKED = new Set();  // like state survives a reload: /api/likes is read once at start
-const isLiked = (t) => !!(t && (t.liked || LIKED.has(t.video_id)));
+const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
+// video id -> liked or not, as changed on this page. It wins over every answer of the server, for one may be from before the
+// press; so a change made on another device after it shows here only after a reload.
+const PRESSED = new Map();
+const isLiked = (t) => !!(t && (PRESSED.get(t.video_id) ?? (t.liked || LIKED.has(t.video_id))));
 // A name that leads somewhere: the artist's page, the album's.
 const linked = (href, text, cls = "") => (href ? h("a", { class: `quiet ${cls}`, href, text }) : h("span", { class: cls, text }));
 const artistLink = (t) => linked(t.artist_id && `#/artist/${t.artist_id}`, artistsOf(t));
@@ -956,6 +969,7 @@ function queueParts() {
 // The redraw replaces the button that was pressed (Remove): focus moves to the same button on the row now in its place
 // (or the row above), so the keyboard never drops back to the top of the page.
 function drawQueue(host) {
+  if (host.querySelector(".dragging")) return;  // a row taken out of the page while it is held would never land: dragRow draws after the drop
   const was = host.contains(document.activeElement) && document.activeElement.closest("li") ? document.activeElement : null;
   const at = was ? [...was.closest("ol").children].indexOf(was.closest("li")) : -1;
   host.replaceChildren(...queueParts());
@@ -995,7 +1009,7 @@ function clearQueue() {
 function dragRow(e, grip, qk, list, base = 0) {
   if (e.button) return;
   e.preventDefault();
-  const k = qk - base;
+  const k = qk - base, t = P.queue[qk];
   const rows = [...list.children], rects = rows.map((r) => r.getBoundingClientRect());
   const row = rows[k], startY = e.clientY, ht = rects[k].height;
   let to = k;
@@ -1016,7 +1030,10 @@ function dragRow(e, grip, qk, list, base = 0) {
     grip.removeEventListener("pointercancel", done);
     rows.forEach((r) => (r.style.transform = ""));
     row.classList.remove("dragging");
-    if (ev.type === "pointerup") moveInQueue(qk, to + base);
+    // The queue may have changed under the held row: only the same song, still to come, moves, and never above the one that plays.
+    const now = P.queue[qk];
+    if (ev.type === "pointerup" && qk > P.i && now && now.video_id === t.video_id) moveInQueue(qk, Math.max(to + base, P.i + 1));
+    renderQueue();  // what waited for the drop
   };
   grip.addEventListener("pointermove", move);
   grip.addEventListener("pointerup", done);
@@ -1235,17 +1252,41 @@ for (const ev of ["wheel", "touchmove"]) lyrBox.addEventListener(ev, () => { mov
 
 function toggleLike(t, b = null) {
   if (!t || !t.video_id) return;
-  const on = !isLiked(t);
+  const on = !isLiked(t), known = PRESSED.has(t.video_id);
   showLiked(t, on, b);
-  event(t, on ? "like" : "unlike");
   // An unliked row leaves Liked Songs 120 ms later.
-  if (location.hash === "#/library/likes" && !on) document.querySelectorAll(`.song[data-vid="${CSS.escape(t.video_id)}"]`).forEach((r) => fold(r));
-  toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: () => { toggleLike(t); if (location.hash === "#/library/likes") route(); } });
+  if (location.hash === "#/library/likes" && !on) takeOffPage((x) => x.video_id === t.video_id);
+  toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: async () => { await toggleLike(t); if (location.hash === "#/library/likes") route(); } });
+  return saveLike(t, on, known);
+}
+// Presses on one song are sent one after the other, so the last one is what the server keeps. When that one can't be saved,
+// the heart goes back to what the server has.
+// video id -> { has: liked on the server, known: a press saved it so, not just what the heart showed, last: the newest press }, while a press is on its way
+const SAVING = new Map();
+function saveLike(t, on, known) {
+  const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, known, last: Promise.resolve() };
+  SAVING.set(id, s);
+  const mine = s.last.then(async () => {
+    try {
+      if (TOKEN !== asked) return;
+      await api("/api/events", { method: "POST", body: { track: t, event: on ? "like" : "unlike" } });
+      s.has = on;
+      s.known = true;
+    } catch (err) {
+      if (s.last !== mine || TOKEN !== asked) return;
+      showLiked(t, s.has);
+      if (!s.known) PRESSED.delete(id);  // the heart may have been wrong: the server's next answer says
+      if (!on && location.hash === "#/library/likes") { NAV.want = view.scrollTop; route(); }  // its row had left
+      toast(plainError(err), true);
+    } finally { if (s.last === mine) SAVING.delete(id); }
+  });
+  return (s.last = mine);
 }
 function showLiked(t, on, b = null) {
   t.liked = on;
   if (current() && current().video_id === t.video_id) current().liked = on;
   LIKED[on ? "add" : "delete"](t.video_id);
+  PRESSED.set(t.video_id, on);
   document.querySelectorAll(`[data-like="${CSS.escape(t.video_id)}"]`).forEach((x) => setHeart(x, on, x === b));
   LIB.likes = LIKED.size;
   renderLibrary();
@@ -1277,7 +1318,7 @@ const askFeed = async (refresh = false) => cleanFeed(await api(feedUrl(refresh))
 const pickedForYou = (t) => P.auto.has(t.video_id) || P.queue === P.radio || ((feedNow() || {}).shelves || []).some((s) => s.title === P.from);
 async function dontRecommend(t) {
   if (!t || !t.video_id) return;
-  const asked = TOKEN, liked = isLiked(t), before = feedNow(), queue = P.queue, out = [];
+  const asked = TOKEN, liked = isLiked(t), known = PRESSED.has(t.video_id), before = feedNow(), queue = P.queue, out = [];
   NO.add(t.video_id).add(songKey(t));
   if (liked) showLiked(t, false);
   if (before) swrWrite("feed", cleanFeed(before), true);
@@ -1300,7 +1341,7 @@ async function dontRecommend(t) {
     redraw();
     toast(`${t.title} can be recommended again`);
   } }, 6000);
-  try { await sent; } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
+  try { await sent; } catch (err) { if (TOKEN === asked) { back(); if (liked && !known) PRESSED.delete(t.video_id); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
 }
 // A server without /api/dislikes: "unlike" is the opinion that comes after, so the song counts as neither again.
 async function recommendAgain(t) {
@@ -1311,12 +1352,13 @@ async function recommendAgain(t) {
   NO.delete(t.video_id); NO.delete(songKey(t));
   dropFeedCache();
 }
-function takeOffPage() {
+// off(t): the songs that go. Liked Songs also loses the ones you unlike.
+function takeOffPage(off = unwanted) {
   const where = routeName(), liked = location.hash === "#/library/likes";
   if (where !== "discover" && where !== "mix" && !liked) return;
   const mine = document.activeElement;
   for (const el of view.querySelectorAll(".song, .card[data-vid]")) {
-    if (el.closest("#friends") || !el.track || !unwanted(el.track)) continue;
+    if (el.closest("#friends") || !el.track || !off(el.track)) continue;
     if (el.contains(mine)) { const next = el.nextElementSibling || el.previousElementSibling, b = next && (next.querySelector(".no") || next); if (b) b.focus({ preventScroll: true }); }
     const list = el.closest(".songs"), quick = el.closest(".quick");
     fold(el, () => {
@@ -1327,6 +1369,7 @@ function takeOffPage() {
       }
       if (list) list.querySelectorAll(".num").forEach((x, k) => { x.textContent = k + 1; });
       if (list && where === "mix") { const m = view.querySelector(".band-m"), left = [...list.querySelectorAll(".song")].map((x) => x.track), s = (feedNow() || { shelves: [] }).shelves.find((x) => x.title === view.querySelector(".band h1").textContent); if (m) m.textContent = mixFacts(s || {}, left); }
+      if (liked && list.isConnected) { const left = songsHere(); if (left.length) view.querySelector(".band-m").textContent = songsAndTime(left); else noLikes(); }
     });
   }
 }
@@ -1583,9 +1626,10 @@ const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot
 const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
 function resetPlaylists() {  // a new session starts with nothing of the last one on screen
   MINE.list = []; MINE.off = false;
-  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), ...(swrRead("lib", true) || {}) });
+  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null, ...(swrRead("lib", true) || {}) });
   LIB.covers = new Map(LIB.covers);
   LIKED.clear();
+  PRESSED.clear();
   NO.clear();
   document.body.classList.remove("no-playlists");
   renderLibrary();
@@ -1614,7 +1658,15 @@ async function loadLibrary() {
   const asked = TOKEN;
   const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=5000", "/api/profile"].map((u) => api(u).catch(() => null)));
   if (TOKEN !== asked) return;
-  if (Array.isArray(likes)) { LIKED.clear(); likes.forEach((t) => t.video_id && LIKED.add(t.video_id)); LIB.likes = likes.length; }
+  if (Array.isArray(likes)) {
+    LIKED.clear();
+    likes.forEach((t) => t.video_id && LIKED.add(t.video_id));
+    PRESSED.forEach((on, id) => LIKED[on ? "add" : "delete"](id));
+    LIB.likes = LIKED.size;
+    // The songs on the page and in the queue came with an older answer: a press must do what their heart shows.
+    for (const t of [...[...view.querySelectorAll(".song, .card[data-vid]")].map((el) => el.track), ...P.queue]) if (t && t.video_id) t.liked = LIKED.has(t.video_id);
+    document.querySelectorAll("[data-like]").forEach((b) => { if (b.dataset.like) setHeart(b, LIKED.has(b.dataset.like)); });
+  }
   if (Array.isArray(owned)) {
     LIB.owned = owned.length;
     const albums = new Map();
@@ -1626,7 +1678,6 @@ async function loadLibrary() {
     LIB.artists = (me.top_artists || []).filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
   swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists, covers: [...LIB.covers] }, true);
-  document.querySelectorAll("[data-like]").forEach((b) => { if (b.dataset.like) setHeart(b, LIKED.has(b.dataset.like)); });
   renderLibrary();
   drawTiles();
 }
@@ -1869,9 +1920,10 @@ const grid = (cards) => h("div", { class: "grid" }, cards);
 
 // Rows of songs. A press on a row plays it (from: what the list is called). alone: search results aren't a playlist, so a
 // song plays by itself and Autoplay picks what matches it. extra(t, i): more menu items for a row, as [icon, label, fn].
+// left(): the songs still in the list, on a page whose rows can leave.
 // picks: songs chosen for you, so a row has "Don't recommend this" beside its heart. by(i): who added a row, for a playlist people edit together. end(t, i): what stands in the time's place.
-function songs(tracks, { from = "", covers = true, album = true, artists = true, time = true, head = true, alone = false, picks = false, extra = null, by = null, end = null } = {}) {
-  const start = (i) => { const t = tracks[i], l = alone ? [t] : picks ? wanted(tracks, t) : tracks; if (isNow(t)) togglePlay(); else playList(l, l.indexOf(t), from); };
+function songs(tracks, { from = "", covers = true, album = true, artists = true, time = true, head = true, alone = false, picks = false, left = null, extra = null, by = null, end = null } = {}) {
+  const start = (i) => { const t = tracks[i], l = alone ? [t] : left ? left() : picks ? wanted(tracks, t) : tracks; if (isNow(t)) togglePlay(); else playList(l, l.indexOf(t), from); };
   const row = (t, i) => {
     const more = extra ? extra(t, i) : [], playable = !!t.video_id;
     const who = by && by(i);
@@ -1902,9 +1954,9 @@ function songsAndTime(ts) {
 
 // The top of every page of songs: a band in the cover's colour with the cover and a huge title, then a row of round
 // controls. Once it has scrolled away its play button and title stay in a bar at the top (.stick).
-function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], controls = [], notes = [], cls = "", back = true }) {
+function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], left = null, controls = [], notes = [], cls = "", back = true }) {
   const list = tracks.filter((t) => t.video_id), plays = () => !!current() && P.from === from && list.some(isNow);
-  const play = () => playAll(wanted(list), from), dots = controls.find((c) => c && c.menu), big = (c) => (list.length ? playButton(title, plays, play, c) : null);
+  const play = () => playAll(wanted(left ? left() : list), from), dots = controls.find((c) => c && c.menu), big = (c) => (list.length ? playButton(title, plays, play, c) : null);
   const head = h("header", { class: `band ${cls}` },
     h("div", { class: "band-top", oncontextmenu: dots ? onRight(dots.menu) : null }, h("div", { class: "band-art" }, picture), h("div", { class: "band-t" }, h("span", { class: "band-k", text: kind }), h("h1", { class: "fit", text: title }), meta ? h("div", { class: "band-m" }, meta) : null)),
     h("div", { class: "band-bar" }, big("big"), ...controls.filter(Boolean)), ...notes);
@@ -2167,7 +2219,8 @@ function searchFor(q, keep = true) {
   S.q = q.trim();
   clearTimeout(typing);
   if (keep) rememberSearch(S.q);
-  if (routeName() === "search") { field.value = S.q; showField(); runSearch(); } else location.hash = "#/search";
+  // keep is false while someone types: the field stays theirs, for a space at the end begins the next word.
+  if (routeName() === "search") { if (keep) field.value = S.q; showField(); runSearch(); } else location.hash = "#/search";
 }
 searchBar.addEventListener("submit", (e) => { e.preventDefault(); if (PHONE()) field.blur(); searchFor(field.value); });
 field.addEventListener("input", () => {
@@ -2286,7 +2339,8 @@ function listItems(d, id, b = null) {
       ["trash", "Delete playlist", async () => { if (open && b && b.isConnected) return askDelete({ id, name: d.name }, b); if (await ask(`Delete ${d.name}?`, "You have 5 seconds to undo it.", "Delete")) deletePlaylist({ id, name: d.name }); }, { danger: true }]] : [["x", "Remove from your library", () => leavePlaylist(d), { danger: true }]])];
 }
 async function openListMenu(anchor, id) {
-  try { const d = swrRead(`my:${id}`) || await api(`/api/my/playlists/${encodeURIComponent(id)}`); showMenu(anchor, listItems(d, id)); } catch (err) { toast(plainError(err), true); }
+  closeMenu();  // another list's menu does not stay up while this one's songs are asked for
+  try { const d = await api(`/api/my/playlists/${encodeURIComponent(id)}`); showMenu(anchor, listItems(d, id)); } catch (err) { toast(plainError(err), true); }
 }
 
 // One of your own playlists, or one shared with you. quiet: redraw in place (after a remove or a rename).
@@ -2338,11 +2392,14 @@ function editTitle(title, now, label, save) {
 }
 
 // ---------- Liked Songs, Downloads, Listening history, and Your Library as a page ----------
+const songsHere = () => [...view.querySelectorAll(".song")].map((el) => el.track);  // without the ones that left since the page was drawn
+const noLikes = () => view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
 function vLikes() {
-  return showing("likes", "/api/likes", (rows) => {
-    if (!rows.length) return view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
-    view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, meta: songsAndTime(rows),
-      controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(rows, "Liked Songs")))] }), songs(rows, { from: "Liked Songs", time: rows.some((t) => t.duration) }));
+  return showing("likes", "/api/likes", (all) => {
+    const rows = all.filter(isLiked);  // the answer may be from before an unlike
+    if (!rows.length) return noLikes();
+    view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, left: songsHere, meta: songsAndTime(rows),
+      controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(songsHere(), "Liked Songs")))] }), songs(rows, { from: "Liked Songs", left: songsHere, time: rows.some((t) => t.duration) }));
   }, loadingBand(), vLikes);
 }
 function vLibrary() {
@@ -2660,7 +2717,7 @@ function importProgress(job) {
 let importTimer = null;
 async function importView() {
   clearTimeout(importTimer);
-  const live = fresh();
+  const live = fresh(), asked = TOKEN;
   const status = h("div", { class: "imp-status" });
   const note = h("p", { class: "muted imp-note", hidden: true });  // what an upload left out; progress polls don't touch it
   const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,.txt,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
@@ -2708,12 +2765,18 @@ async function importView() {
   }
   const here = () => live() && location.hash.startsWith("#/import");
   function show(job) {
-    if (!here() || (importSending && !(job && job.state === "matching"))) return;  // keep "still uploading" up
-    drop.hidden = job && job.state === "matching";
+    const matching = job && job.state === "matching";
+    if (matching) importTimer = setTimeout(poll, here() ? 1500 : 5000);
+    else if (job && TOKEN === asked) { loadPlaylists(); loadLibrary(); }  // it is over: Your Library has what came over
+    if (!here() || (importSending && !matching)) return;  // keep "still uploading" up
+    drop.hidden = matching;
     status.replaceChildren(job ? importProgress(job) : "");
-    if (job && job.state === "matching") importTimer = setTimeout(poll, 1500);
   }
-  async function poll() { try { show(await api("/api/my/import")); } catch { if (here() && TOKEN) importTimer = setTimeout(poll, 5000); } }
+  // Goes on after the page is left, until the import is over, the person signs out, or a new visit asks for itself.
+  async function poll() {
+    if (TOKEN !== asked || (!live() && location.hash.startsWith("#/import"))) return;
+    try { show(await api("/api/my/import")); } catch { importTimer = setTimeout(poll, 5000); }
+  }
   const guide = h("div", { class: "imp-guide" }, IMPORT_GUIDE.map((g) => h("section", { class: "box pad" },
     h("h2", { text: g.name }),
     h("ol", {}, g.steps.map((t) => h("li", { text: t }))),
@@ -2753,6 +2816,11 @@ function setOffline(off) {
   if (banner.hidden === !off) return;
   banner.hidden = !off;
   document.body.classList.toggle("offline-on", off);  // moves the page below the banner
+  if (off || !TOKEN) return;
+  if (!ME) loadMe();  // start() asked for all of this once: a page opened while the server slept has none of it yet
+  loadPlaylists();
+  loadLibrary();
+  loadBackrooms().catch(() => {});
 }
 // /api/health within 4 s; a sleeping Mac never answers, so a plain fetch could hang for a minute.
 async function health() {
@@ -2809,7 +2877,7 @@ const accountButton = () => h("button", { type: "button", class: "me phone-only"
 function openAccount(anchor) {
   const go = (hash) => () => { location.hash = hash; };
   showMenu(anchor, [["user", "Profile", go("#/profile")], ["clock-counter-clockwise", "Listening history", go("#/library/history")], ["list-checks", "Activity", go("#/activity")], ["gear", "Settings", go("#/settings")],
-    ...(isAdmin() ? [["gauge", "Manage server", go("#/admin")]] : []), "hr", ["sign-out", "Sign out", signOut]]);
+    ...(isAdmin() ? [["gauge", "Manage server", go("#/admin")]] : []), "hr", ["sign-out", "Sign out", signOutHere]]);
   if (ME) $("#menu .grab").after(h("div", { class: "menu-song phone-only" }, face(ME, "mid"), h("div", { class: "two" }, h("b", { text: ME.display_name || ME.account }), h("span", { text: [ME.username && `@${ME.username}`, ROLE[ME.role]].filter(Boolean).join(" · ") }))));
 }
 $("#me").addEventListener("click", (e) => { e.stopPropagation(); if ($("#menu").hidden || menuFrom !== e.currentTarget) openAccount(e.currentTarget); else closeMenu(true); });
@@ -2896,7 +2964,6 @@ function route() {
   view.className = `view v-${name}`;
   view.scrollTop = 0;
   showField();
-  clearTimeout(importTimer);
   clearTimeout(adminTimer);
   clearTimeout(activityTimer);
   pollBusy();  // the badge must also show jobs started elsewhere (an agent, another device)

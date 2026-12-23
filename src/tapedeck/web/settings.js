@@ -39,7 +39,7 @@ async function vAllSettings() {
     prefs("Account", who,
       pref("Signed in as", null, value([me.username ? `@${me.username}` : null, ROLE[me.role]].filter(Boolean).join(" · ") || "Owner")),
       pref(me.server_name || "Server", null, value(location.origin, "mono")),
-      pref("Sign out of this browser", null, pillButton("Sign out", signOut, "ghost"))),
+      pref("Sign out of this browser", null, pillButton("Sign out", signOutHere, "ghost"))),
     prefs("Playback",
       pref("Autoplay", "When your music ends, keep playing songs like it", toggle(autoplayOn(), "Autoplay", setAutoplay)),
       pref("Show video songs in search", "Uploads and unreleased songs from YouTube, next to official ones", toggle(includeVideos(), "Show video songs in search", setIncludeVideos))),

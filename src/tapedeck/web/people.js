@@ -15,7 +15,7 @@ async function loadMe() {
     ME = me;
     drawMe();
     if (me.may && Object.values(me.may).includes(false)) route();  // drawn before it was known what they may do
-  } catch { /* the server is away: the next start asks again */ }
+  } catch { /* the server is away: asked again once it answers */ }
 }
 // The account button, in the top bar and at the head of the phone's pages.
 function drawMe() {

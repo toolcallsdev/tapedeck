@@ -68,9 +68,9 @@ def _client_calls(src: str) -> list[tuple[str, str]]:
     # self.delete("api/...") -> DELETE
     for m in re.finditer(r'self\.delete\(\s*(?:&format!\(\s*)?"(api/[^"]+)"', rest):
         calls.append(("DELETE", "/" + m.group(1)))
-    # self.send_json(reqwest::Method::VERB, "api/...", ...)
+    # self.send_json / self.ask(reqwest::Method::VERB, "api/...", ...)
     for m in re.finditer(
-        r'self\.send_json\(\s*reqwest::Method::(GET|POST|PUT|DELETE)\s*,\s*(?:&format!\(\s*)?"(api/[^"]+)"',
+        r'self\.(?:send_json|ask)\(\s*reqwest::Method::(GET|POST|PUT|DELETE)\s*,\s*(?:&format!\(\s*)?"(api/[^"]+)"',
         rest,
     ):
         calls.append((m.group(1), "/" + m.group(2)))
@@ -78,12 +78,16 @@ def _client_calls(src: str) -> list[tuple[str, str]]:
 
 
 def _sample_path(template: str) -> str:
-    """Fill Rust format placeholders like {id} or {item} with valid path segments."""
+    """Fill Rust format placeholders like {id}, {item} or {} with valid path segments; {n} is a number.
+
+    A placeholder with no slash before it (sessions{one}) is an optional tail, tried empty."""
     def repl(m: re.Match) -> str:
         name = m.group(1)
-        return "1" if name in ("id", "item") and ("/history/" in template or "/private/" in template or "/jobs/" in template or "/items/" in template) else "sample"
+        if template[m.start() - 1] != "/":
+            return ""
+        return "1" if name == "n" or name in ("id", "item") and ("/history/" in template or "/private/" in template or "/jobs/" in template or "/items/" in template) else "sample"
 
-    return re.sub(r"\{(\w+)\}", repl, template)
+    return re.sub(r"\{(\w*)\}", repl, template)
 
 
 def test_rust_client_routes_match_server():

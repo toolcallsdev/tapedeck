@@ -1174,7 +1174,7 @@ def test_desktop_offline_banner_chromebook_copy_autorecovery_and_duration_metada
     js = (REPO / "src" / "tapedeck" / "web" / "app.js").read_text(encoding="utf-8")
 
     # Extract progress/duration listener block, unreachableText, failed, offline block, and checkHealth to run in Node.
-    p_start = js.index("function updateProgressDisplay()")
+    p_start = js.index("const spot = ")
     p_end = js.index('audio.addEventListener("ended"', p_start)
     p_block = js[p_start:p_end]
     u_start = js.index("function unreachableText(")
@@ -1195,7 +1195,7 @@ const fsOpen = () => false, wantsLyrics = () => false, plainError = (err) => err
 const PHONE = () => false;
 const fmt = (s) => s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "";
 const UI = {
-  tCur: { textContent: "0:00" }, tDur: { textContent: "0:00" }, seek: { value: 0, setAttribute() {} }, miniProg: { style: {} },
+  tCur: { textContent: "0:00" }, tDur: { textContent: "0:00" }, seek: { value: 0, max: 1000, setAttribute() {} }, miniProg: { style: {} },
   fsTCur: { textContent: "0:00" }, fsTDur: { textContent: "0:00" }, fsSeek: { value: 0 },
 };
 const listeners = {};
@@ -1205,6 +1205,7 @@ var audio = {
 };
 const event = () => {};
 const jam = { on: false, align() {} };
+const books = { on: false };
 const current = () => null;
 const sleepTick = () => {};
 const resumeStopped = () => {};

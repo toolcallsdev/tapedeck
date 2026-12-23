@@ -150,7 +150,7 @@ def _seed_listening(s: Store) -> float:
     now = _noon(0) + 3600
     a = _song("songAAAAAAA", "Nights", "Frank Ocean", "UCfrank", 200)
     b = _song("songBBBBBBB", "Snooze", "SZA", "UCsza", 180)
-    c = _song("songCCCCCCC", "Texas Sun", "Khruangbin, Leon Bridges", "UCkhru")
+    c = {**_song("songCCCCCCC", "Texas Sun", "Khruangbin", "UCkhru"), "artists": ["Khruangbin", "Leon Bridges"]}
     t = _noon(0)
     s.add_event(a, "play", t)
     s.add_event(a, "finish", t + 200)          # 200 s

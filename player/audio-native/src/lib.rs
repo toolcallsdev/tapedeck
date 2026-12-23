@@ -16,6 +16,8 @@ mod book;
 mod outputs;
 mod ranged;
 mod source;
+#[cfg(target_os = "macos")]
+mod spatial;
 mod stretch;
 
 use book::Book;
@@ -113,6 +115,8 @@ struct Shared {
     track_gen: AtomicU64,
     /// Frames the callback has played since the last flush.
     played: AtomicU64,
+    /// Of those, the ones handed over but not heard yet (Spatial Audio takes them early; 0 for a plain output).
+    ahead: AtomicU64,
     /// Track time (seconds) at the last flush.
     base: AtomicU64,
     /// Where the speed changed since then, oldest first; empty at normal speed. Never touched by the callback.
@@ -185,6 +189,7 @@ impl Shared {
             rebuffer_samples: AtomicU32::new(prebuffer_samples(out_rate, START_PREBUFFER_MS)),
             track_gen: AtomicU64::new(0),
             played: AtomicU64::new(0),
+            ahead: AtomicU64::new(0),
             base: AtomicU64::new(0f64.to_bits()),
             paces: Mutex::new(Vec::new()),
             speed: f32_atomic(1.0),
@@ -221,11 +226,11 @@ impl Shared {
 
     fn position(&self) -> f64 {
         let paces = self.paces.lock().unwrap();
-        let played = self.played.load(Ordering::Relaxed);
+        let heard = self.played.load(Ordering::Relaxed).saturating_sub(self.ahead.load(Ordering::Relaxed));
         let secs = |frames: u64| frames as f64 / self.out_rate.load(Ordering::Relaxed) as f64;
-        match paces.iter().rev().find(|p| p.frame <= played) {
-            Some(p) => p.at + secs(played - p.frame) * p.speed,
-            None => load_f64(&self.base) + secs(played),
+        match paces.iter().rev().find(|p| p.frame <= heard) {
+            Some(p) => p.at + secs(heard - p.frame) * p.speed,
+            None => load_f64(&self.base) + secs(heard),
         }
     }
 }
@@ -273,6 +278,10 @@ struct Speakers {
     stream: AtomicU64,
     /// The output that went away while a song played, until the app asks (`take_lost_output`).
     lost: Mutex<Option<String>>,
+    /// Play through macOS's Spatial Audio on headphones that have it.
+    spatial: AtomicBool,
+    /// The output (its key) that gave up on Spatial Audio at once: plain stereo until it is connected again.
+    no_spatial: Mutex<Option<String>>,
 }
 
 impl Speakers {
@@ -284,17 +293,47 @@ impl Speakers {
             picked: AtomicBool::new(false),
             stream: AtomicU64::new(0),
             lost: Mutex::new(None),
+            spatial: AtomicBool::new(false),
+            no_spatial: Mutex::new(None),
         }
     }
 }
 
 /// The open output. cpal's stream on a CoreAudio device keeps itself alive (its "device lost" listener owns a copy),
 /// so dropping it does not stop it: a left speaker would go on taking samples from the ring. Pausing does stop it.
-struct OpenStream(cpal::Stream);
+enum OpenStream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "macos")]
+    Spatial(spatial::Spatial),
+}
+
+impl OpenStream {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(s) => s.play().map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            Self::Spatial(s) => {
+                s.set_playing(true);
+                Ok(())
+            }
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(s) => s.pause().map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            Self::Spatial(s) => {
+                s.set_playing(false);
+                Ok(())
+            }
+        }
+    }
+}
 
 impl Drop for OpenStream {
     fn drop(&mut self) {
-        let _ = self.0.pause();
+        let _ = self.pause();
     }
 }
 
@@ -307,7 +346,7 @@ struct Rest {
 
 impl Rest {
     /// False when the output can't start again.
-    fn step(&mut self, stream: &cpal::Stream, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
+    fn step(&mut self, stream: &OpenStream, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
         if shared.playing.load(Ordering::Acquire) {
             self.paused_at = None;
             if !std::mem::take(&mut self.resting) {
@@ -414,8 +453,14 @@ impl NativePlayer {
                         &available,
                         default.as_ref().map(|d| d.name.as_str()),
                         &mut stream,
-                        |target| watch.device(&host, target, want.is_none()),
-                        |(device, config)| switch_to(&device, config, &consumer, &out_shared, &sp, &me),
+                        |target| {
+                            let (device, config) = watch.device(&host, target, want.is_none())?;
+                            let on = sp.spatial.load(Ordering::Relaxed);
+                            let may = |o: &&outputs::Output| on && sp.no_spatial.lock().unwrap().as_ref() != Some(&o.key);
+                            let spatial = watch.opened().filter(may).and_then(|o| Some((o.key.clone(), spatial_uid(o)?)));
+                            Some((device, config, spatial))
+                        },
+                        |(device, config, spatial)| switch_to(&device, config, spatial, &consumer, &out_shared, &sp, &me),
                     );
                     let mut err = out_shared.error.lock().unwrap();
                     if stream.is_none() {
@@ -437,7 +482,7 @@ impl NativePlayer {
                         tracker.picked();
                     }
                     if let Some(st) = &stream
-                        && !rest.step(&st.0, &out_shared, &consumer)
+                        && !rest.step(st, &out_shared, &consumer)
                     {
                         sp.reopen.store(true, Ordering::Relaxed);
                     }
@@ -507,6 +552,7 @@ fn speaker_check<D, S>(
 fn switch_to(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
+    spatial: Option<(String, String)>,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
@@ -516,8 +562,15 @@ fn switch_to(
     let gen_before = shared.track_gen.load(Ordering::Acquire);
     let pos = shared.position();
     let before = shared.out_rate.load(Ordering::Relaxed);
-    let (stream, rate) = open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone())?;
-    let stream = OpenStream(stream);
+    let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
+    let (stream, rate) = match spatial {
+        // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
+        Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
+            eprintln!("{e}: playing plain stereo");
+            open()
+        }),
+        None => open(),
+    }?;
     if rate != before {
         // If a new track loaded while `open_stream` blocked, never seek the new track to the old
         // track's timestamp; start it cleanly where it was to start instead (nothing of it has played yet).
@@ -535,7 +588,7 @@ fn switch_to(
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    stream.0.play().map_err(|e| e.to_string())?;
+    stream.play()?;
     Ok(stream)
 }
 
@@ -687,7 +740,7 @@ fn open_stream(
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
     out_thread: Thread,
-) -> Result<(cpal::Stream, u32), String> {
+) -> Result<(OpenStream, u32), String> {
     let out_channels = config.channels() as usize;
     let rate = config.sample_rate().0;
     let s = shared.clone();
@@ -716,7 +769,55 @@ fn open_stream(
             None,
         )
         .map_err(|e| e.to_string())?;
-    Ok((stream, rate))
+    Ok((OpenStream::Cpal(stream), rate))
+}
+
+/// The id to open this output with for Spatial Audio; None when it has none.
+#[cfg(target_os = "macos")]
+fn spatial_uid(o: &outputs::Output) -> Option<String> {
+    outputs::headphones_uid(o)
+}
+#[cfg(not(target_os = "macos"))]
+fn spatial_uid(_: &outputs::Output) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn open_spatial(
+    key: String,
+    uid: String,
+    config: &cpal::SupportedStreamConfig,
+    cons: &Arc<Mutex<HeapCons<f32>>>,
+    shared: &Arc<Shared>,
+    speakers: &Arc<Speakers>,
+    out: &Thread,
+) -> Result<(OpenStream, u32), String> {
+    let me = speakers.stream.fetch_add(1, Ordering::AcqRel) + 1;
+    let (sp, out, rate, since) = (speakers.clone(), out.clone(), config.sample_rate().0, Instant::now());
+    let lost = move || {
+        if sp.stream.load(Ordering::Acquire) == me {
+            // It gave up at once: plain stereo on this connection, not one silent try after another.
+            if since.elapsed() < Duration::from_secs(10) {
+                *sp.no_spatial.lock().unwrap() = Some(key.clone());
+            }
+            sp.reopen.store(true, Ordering::Relaxed);
+            out.unpark();
+        }
+    };
+    let s = spatial::Spatial::open(uid, rate, cons.clone(), shared.clone(), lost)?;
+    Ok((OpenStream::Spatial(s), rate))
+}
+#[cfg(not(target_os = "macos"))]
+fn open_spatial(
+    _: String,
+    _: String,
+    _: &cpal::SupportedStreamConfig,
+    _: &Arc<Mutex<HeapCons<f32>>>,
+    _: &Arc<Shared>,
+    _: &Arc<Speakers>,
+    _: &Thread,
+) -> Result<(OpenStream, u32), String> {
+    Err("no Spatial Audio on this system".to_owned())
 }
 
 /// Ask the callback to drop buffered audio, enter start prebuffering, and restart position at `base`.
@@ -1363,6 +1464,16 @@ impl AudioBackend for NativePlayer {
         self.speakers.reopen.store(true, Ordering::Relaxed);
         self.shared.wake_output();
     }
+    fn has_spatial(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+    fn set_spatial(&mut self, on: bool) {
+        if self.speakers.spatial.swap(on, Ordering::Relaxed) != on {
+            *self.speakers.no_spatial.lock().unwrap() = None;
+            self.speakers.reopen.store(true, Ordering::Relaxed);
+            self.shared.wake_output();
+        }
+    }
     fn take_lost_output(&mut self) -> Option<String> {
         self.speakers.lost.lock().unwrap().take()
     }
@@ -1694,6 +1805,21 @@ mod tests {
         cb.render(&mut out, 2, &mut cons, &s);
         assert_eq!(s.played.load(Ordering::Relaxed), 64, "paused playback must hold position still");
         assert_eq!(cons.occupied_len(), 128, "paused playback must stop consuming samples");
+    }
+
+    /// Spatial Audio takes the sound early, and a book has a speed: the place is that of what is heard, at the speed it is
+    /// heard at.
+    #[test]
+    fn the_place_is_what_is_heard_with_spatial_audio_and_a_speed() {
+        let s = Shared::new(48_000);
+        store_f64(&s.base, 10.0);
+        s.paces.lock().unwrap().extend([Pace { frame: 0, at: 10.0, speed: 1.0 }, Pace { frame: 96_000, at: 12.0, speed: 2.0 }]);
+        s.played.store(144_000, Ordering::Relaxed);
+        assert_eq!(s.position(), 14.0, "a plain output: all of it is heard");
+        s.ahead.store(24_000, Ordering::Relaxed);
+        assert_eq!(s.position(), 13.0, "half a second is still to come, at double speed");
+        s.ahead.store(72_000, Ordering::Relaxed);
+        assert_eq!(s.position(), 11.5, "the new speed is handed over and not heard yet");
     }
 
     #[test]

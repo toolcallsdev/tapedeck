@@ -28,6 +28,9 @@ def _val(v):
     return v() if callable(v) else v
 
 
+SUGGESTED = 3000  # songs remembered per listener with what suggested them: a few days of feeds and Autoplay
+
+
 def impressions(base: dict) -> dict[str, float]:
     """Churn (YouTube 2016: "successive requests do not return identical lists"): songs the last feed showed near
     the front of a row count as an impression; older impressions fade by 0.7 per build. Played songs are
@@ -67,11 +70,29 @@ class FeedCache:
         self._spare_again: dict[str, tuple[bool, bool]] = {}
         self._spare_timers: dict[str, threading.Timer] = {}
         self._spare_gen: dict[str, int] = {}
+        self._suggested: dict[str, dict[str, str]] = {}
         self._reset_epoch: int = 0
         self._spares_guard = threading.Condition()
 
     def get(self, key: str) -> dict | None:
         return self._feeds.get(key)
+
+    def suggest(self, account: str, via: dict[str, str]) -> None:
+        """What this listener is being shown, and which kinds of pick nominated each song. In memory only, newest last."""
+        with self._spares_guard:
+            seen = self._suggested.setdefault(account, {})
+            for v, kinds in via.items():
+                seen.pop(v, None)
+                seen[v] = kinds
+            for v in list(seen)[:max(0, len(seen) - SUGGESTED)]:
+                del seen[v]
+
+    def why(self, account: str, video_id: str, ends: bool) -> str | None:
+        """What suggested this song to them; None when nothing did, so they found it themselves. `ends`: they finished or
+        skipped it, and one suggestion is judged once, however often they play the song after that."""
+        with self._spares_guard:
+            seen = self._suggested.get(account, {})
+            return seen.pop(video_id, None) if ends else seen.get(video_id)
 
     def feed_lock(self, key: str) -> threading.Lock:
         with self._feed_locks_guard:
@@ -89,6 +110,8 @@ class FeedCache:
     def forget(self, account: str) -> None:
         """Drop this account's built feeds (and the agent feed, for the owner) so the next one starts from scratch."""
         keys = ("owner", "agent", "owner:locked") if account == OWNER else (f"owner:{account}", f"owner:{account}:locked")
+        with self._spares_guard:
+            self._suggested.pop(account, None)
         to_cancel: list[threading.Timer] = []
         for cache_key in keys:
             with self._spares_guard:
@@ -111,6 +134,7 @@ class FeedCache:
             timers = list(self._spare_timers.values())
             self._spare_timers.clear()
             self._feeds.clear()
+            self._suggested.clear()
             self._spares.clear()
             self._spare_again.clear()
             self._spares_guard.notify_all()

@@ -376,6 +376,10 @@ fn settings_are_in_one_place() {
     let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.center_y()).abs() < 30.0).expect("its switch");
     d.click(toggle.center());
     assert_ne!(d.app.queue.autoplay(), before);
+    let row = d.find("Spatial Audio")[0];
+    let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.center_y()).abs() < 30.0).expect("its switch");
+    d.click(toggle.center());
+    assert!(d.app.spatial && d.calls.borrow().spatial, "the switch reaches the sound");
     let _ = d.app.update(Message::AccountMenu(true));
     d.settle();
     d.shot("account-menu");

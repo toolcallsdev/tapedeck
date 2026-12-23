@@ -252,7 +252,7 @@ function openBookMenu(anchor, t) {
 async function loadBooks() {
   const asked = TOKEN;
   const d = await api("/api/books").catch(() => null);  // Audiobookshelf is off or slow: the books known so far stay
-  if (TOKEN !== asked || !d) return;
+  if (TOKEN !== asked || !d || !Array.isArray(d.books)) return;
   const got = { books: d.books, podcasts: d.podcasts, episodes: d.episodes, shelf: d.state };
   Object.assign(LIB, got);
   swrWrite("books", got, true);

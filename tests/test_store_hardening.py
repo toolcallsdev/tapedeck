@@ -672,8 +672,10 @@ def test_history_summary_matches_genius_contract_and_filters_to_keep(tmp_path):
     s.add_event({"video_id": "v1000000000", "title": "S1", "artists": ["Artist A"], "artist_id": "UCa"}, "like", ts=t2 + 10)
     s.add_event({"video_id": "v2000000000", "title": "S2", "artists": ["Artist B"], "artist_id": "UCb"}, "skip", ts=t2 + 20)
     s.add_event({"video_id": "v3000000000", "title": "Secret", "artists": ["Hidden"], "artist_id": "UChid"}, "play", ts=t2 + 30)
+    s.add_event({"video_id": "v3000000000", "title": "Secret", "artists": ["Hidden"], "artist_id": "UChid"}, "skip", via="spotify")
 
     h = s.history_summary(keep={"v1000000000", "v2000000000"})
+    assert h["via"] == {}, "a hidden song can't shape what agents are recommended"
     assert h["last"] == {"v1000000000": t2}
     assert h["hours"]["v1000000000"][time.localtime(t1).tm_hour] >= 1
     assert h["hours"]["v1000000000"][time.localtime(t2).tm_hour] >= 1
@@ -685,9 +687,9 @@ def test_history_summary_matches_genius_contract_and_filters_to_keep(tmp_path):
     assert "UChid" not in h["artists"]
     assert "v3000000000" not in h["last"]
 
-    assert s.history_summary(keep=set()) == {"last": {}, "hours": {}, "artists": {}}
+    assert s.history_summary(keep=set()) == {"last": {}, "hours": {}, "artists": {}, "via": {}}
     all_h = s.history_summary()
-    assert "v3000000000" in all_h["last"]
+    assert "v3000000000" in all_h["last"] and all_h["via"] == {"spotify": {"skip": 1}}
 
 
 def test_profile_stats_streak_handles_multi_day_yesterday_and_gaps(tmp_path):

@@ -228,6 +228,7 @@ def shared_outside() -> outside.Sources:
 
 SOURCE_WEIGHT = outside.SOURCE_WEIGHT
 AGREE_BONUS = 0.5  # per extra service that nominated the same song
+AUTOPLAY_VIA = {"youtube": "radio"}  # YouTube Music's Up Next is a song radio, the same kind of pick as in the feed
 
 
 def match_key(t: dict) -> str:
@@ -1098,6 +1099,9 @@ class Deck:
             items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
             s["items"] = flt.catalog([t for t in items if not unwanted(t)], owned, liked)
         shelves = [s for s in shelves if s["items"]]
+        if self.scope == "owner" and not self.store.locked:
+            shown = {t.get("video_id") for s in shelves for t in s["items"]}
+            self.runtime.feeds.suggest(self.account, {v: k for v, k in (base.get("via") or {}).items() if v in shown})
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
 
     def _with_recent(self, shelves: list[dict]) -> list[dict]:
@@ -1516,6 +1520,8 @@ class Deck:
         recognisable = banned if self.scope == "owner" else banned & set(scores)
         banned_keys = {_song_key(t) for t in self.store.titles(recognisable)}
 
+        trusted = genius.trust(self.store.history_summary(set(scores))["via"])
+
         def boost(t: dict) -> float:
             return 0.15 * max(min(affinity.get(key((t.get("artists") or [""])[0]), 0.0), 5.0), -5.0)
 
@@ -1525,7 +1531,7 @@ class Deck:
             when there is one; otherwise the song is matched to its audio track only if it's actually picked."""
             cands: dict[str, dict] = {}
             for source, tracks in votes.items():
-                w = SOURCE_WEIGHT.get(source, 0.5)
+                w = SOURCE_WEIGHT.get(source, 0.5) * trusted.get(AUTOPLAY_VIA.get(source, source), 1.0)
                 for pos, d in enumerate(tracks):
                     k = _song_key(d)
                     parts = k.split("|")
@@ -1580,7 +1586,7 @@ class Deck:
         main = ranked(votes)
         logger.info("autoplay %s: %s", video_id, {s: len(v) for s, v in votes.items()})
 
-        picks, per_artist, seen, resolves = [], {}, set(), 0
+        picks, per_artist, seen, resolves, via = [], {}, set(), 0, {}
         streams = [iter(main), iter(anchor)]
         while len(picks) < n:
             src = streams[1] if anchor and len(picks) % 4 == 3 else streams[0]
@@ -1609,7 +1615,10 @@ class Deck:
             seen.add(t["video_id"])
             per_artist[lead] = per_artist.get(lead, 0) + 1
             picks.append(dict(t))
+            via[t["video_id"]] = ",".join(sorted({AUTOPLAY_VIA.get(s, s) for s in c["votes"]}))
         if self.scope == "owner":
+            if not self.store.locked:
+                self.runtime.feeds.suggest(self.account, via)
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
@@ -1648,13 +1657,17 @@ class Deck:
                     credit_ids = [a.get("id") if isinstance(a, dict) else None for a in credits]
                 else:
                     full = self.ytm.song(track["video_id"]).to_dict()
-                track = {**full, **{k: v for k, v in track.items() if v and (k != "artists" or artists_valid)}}
+                # An artist id that comes from here goes with the names from here: the sender's can be several in one text.
+                keep = artists_valid and (track.get("artist_id") or not full.get("artists"))
+                track = {**full, **{k: v for k, v in track.items() if v and (k != "artists" or keep)}}
             except Exception as e:
                 if not (isinstance(e, (LookupError, OSError, requests.RequestException))
                         or type(e).__module__.startswith("ytmusicapi")):
                     raise
                 logger.warning("no catalog details for %s; storing the event as sent", track["video_id"])
-        self.store.add_event(track, event)
+        ends = event in ("finish", "skip")
+        via = self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None
+        self.store.add_event(track, event, via=via)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
         if event == "play" and agent_filter is not None and self.store.visitor_reporting():

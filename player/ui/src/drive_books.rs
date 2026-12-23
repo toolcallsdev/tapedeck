@@ -248,12 +248,6 @@ impl Reader {
         self.d.click(p);
         self.answers();
     }
-    /// The one of these on the right of `x`.
-    fn press_right_of(&mut self, x: f32, what: &str) {
-        let p = self.d.find(what).into_iter().find(|r| r.x > x).unwrap_or_else(|| panic!("no {what:?}")).center();
-        self.d.click(p);
-        self.answers();
-    }
     /// The sound plays on for `s` seconds.
     fn listen(&mut self, s: f64) {
         for _ in 0..(s * 4.0) as usize {

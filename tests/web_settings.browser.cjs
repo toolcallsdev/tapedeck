@@ -97,7 +97,7 @@ const sent = (what) => W.seen.filter(([k]) => k === what).map(([, b]) => b);
     same(await words(page), ["Profile", "Listening history", "Activity", "Settings", "Manage server", "Sign out"], "the account menu has one Settings, and no Privacy or Server");
     await page.locator("#menu button", { hasText: "Settings" }).click();
     await page.locator(".pref-s").first().waitFor();
-    same(await page.locator(".pref-s > h2").allTextContents(), ["Account", "Playback", "Recommendations", "Friends", "Privacy", "Phone and library", "About"], "one page, in the agreed order");
+    same(await page.locator(".pref-s > h2").allTextContents(), ["Account", "Playback", "Recommendations", "Audiobooks and podcasts", "Friends", "Privacy", "Phone and library", "About"], "one page, in the agreed order");
     await page.locator(".pref", { hasText: "Connected as @tess" }).waitFor();
     const col = await page.locator(".prefs").evaluate((el) => { const r = el.getBoundingClientRect(), v = view.getBoundingClientRect(), s = getComputedStyle(el.querySelector(".pref")); return [Math.round(r.width) - 48, Math.abs(r.left - v.left - (v.right - r.right)) < 14, s.borderTopWidth, s.backgroundColor]; });
     same(col, [700, true, "0px", "rgba(0, 0, 0, 0)"], "a centred column 700 px wide, with no boxes");

@@ -685,37 +685,49 @@ async def r_backrooms_now(request):
 
 
 # ---- audiobooks and podcasts (audiobookshelf.py) -------------------------------------------------
+BOOK_THREADS = 8  # how many requests may wait for Audiobookshelf at a time: when it hangs, music still has every thread
+
+
+async def _shelf(request, fn):
+    """fn(account) for a person, on one of the threads kept for Audiobookshelf. More requests than that wait in line."""
+    import anyio
+    account, state = _owner_scope(request), request.app.state
+    if not hasattr(state, "book_threads"):
+        state.book_threads = anyio.CapacityLimiter(BOOK_THREADS)
+    return await anyio.to_thread.run_sync(lambda: fn(account), limiter=state.book_threads)
+
+
 async def r_audiobookshelf(request):
     """This person's Audiobookshelf sign-in: GET how it stands, PUT {url?, username, password}, DELETE. No answer holds a token."""
     _owner_scope(request)
     if request.method == "GET":
-        return ok(await _thread(lambda: audiobookshelf.status(deck(request).account)))
+        return ok(await _shelf(request, audiobookshelf.status))
     if request.method == "DELETE":
-        return ok(await _thread(lambda: audiobookshelf.disconnect(deck(request).account)))
+        return ok(await _shelf(request, lambda _: audiobookshelf.disconnect(deck(request).account)))
     data = await body(request)
-    return ok(await _thread(lambda: audiobookshelf.connect(deck(request).account, data)))
+    return ok(await _shelf(request, lambda _: audiobookshelf.connect(deck(request).account, data)))
 
 
-def r_books(request):
-    return ok(audiobookshelf.books(_owner_scope(request)))
+async def r_books(request):
+    return ok(await _shelf(request, audiobookshelf.books))
 
 
-def r_podcast(request):
-    return ok(audiobookshelf.podcast(_owner_scope(request), request.path_params["id"]))
+async def r_podcast(request):
+    return ok(await _shelf(request, lambda me: audiobookshelf.podcast(me, request.path_params["id"])))
 
 
-def r_book(request):
-    return ok(audiobookshelf.book(_owner_scope(request), request.path_params["id"]))
+async def r_book(request):
+    return ok(await _shelf(request, lambda me: audiobookshelf.book(me, request.path_params["id"])))
 
 
-def r_book_cover(request):
+async def r_book_cover(request):
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
-    data, kind = audiobookshelf.cover(_owner_scope(request), request.path_params["id"], size)
+    data, kind = await _shelf(request, lambda me: audiobookshelf.cover(me, request.path_params["id"], size))
     return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"})
 
 
-def r_book_audio(request):
-    up = audiobookshelf.audio(_owner_scope(request), request.path_params["id"], request.path_params["n"], request.headers.get("range"))
+async def r_book_audio(request):
+    up = await _shelf(request, lambda me: audiobookshelf.audio(me, request.path_params["id"], request.path_params["n"], request.headers.get("range")))
     kind = up.headers.get("Content-Type", "").split(";")[0].strip().lower()
     out = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
            **{k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}}
@@ -730,7 +742,7 @@ def r_book_audio(request):
 async def r_book_place(request):
     _owner_scope(request)
     data = await body(request)
-    return ok(await _thread(lambda: audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)))
+    return ok(await _shelf(request, lambda _: audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)))
 
 
 def r_private_check(request):

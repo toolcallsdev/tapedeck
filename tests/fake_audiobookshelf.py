@@ -147,7 +147,7 @@ class FakeAudiobookshelf:
             files = found["media"].get("tracks") or [e["audioFile"] for e in found["media"].get("episodes") or []]
             return self._file(h, next((f["data"] for f in files if f["ino"] == m[3]), None))
         episode = parse_qs(urlsplit(h.path).query).get("episode", [None])[0]
-        return h.reply(200, {**self._bare(found), "userMediaProgress": self.places[me].get((m[1], episode))})
+        return h.reply(200, {**self._bare(found), "id": found.get("wire_id", found["id"]), "userMediaProgress": self.places[me].get((m[1], episode))})
 
     @staticmethod
     def _bare(item):

@@ -243,8 +243,8 @@ async function startJam() {
   if (books.on) return toast("Jams play music. Play a song first", true);
   const asked = TOKEN;
   try {
-    const at = Math.max(0, P.i), from = Math.max(0, at - 5), queue = P.queue.slice(from, from + 200);
-    const made = await api("/api/jams", { method: "POST", body: { queue, index: queue.length ? at - from : -1, position_ms: Math.round((audio.currentTime || 0) * 1000), paused: audio.paused } });
+    const at = Math.max(0, P.i), from = Math.max(0, at - 5), queue = P.queue.slice(from, from + 200).filter((t) => t.video_id);  // a book it follows stays out
+    const made = await api("/api/jams", { method: "POST", body: { queue, index: queue.indexOf(current()), position_ms: Math.round((audio.currentTime || 0) * 1000), paused: audio.paused } });
     if (TOKEN !== asked) return;
     enterJam(made);
     if (made.left_out) toast(`${plural(made.left_out, "song")} you hid from agents stayed out of the jam`);

@@ -29,7 +29,7 @@ def const(name: str) -> str:
 
 # The rest of the page these functions speak to: nobody is in a jam and no sheet is open.
 PAGE = """
-Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, books: { on: false, leave() {} }, isBook: () => false, bookKeys() {}, stopSocial() {}, updateTimer: null, closeSheet: () => false });
+Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, books: { on: false, leave() {} }, isBook: () => false, bookKeys() {}, forgetUnsent() {}, stopSocial() {}, updateTimer: null, closeSheet: () => false });
 """
 
 

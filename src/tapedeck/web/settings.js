@@ -111,7 +111,7 @@ const pillOut = (label, href) => h("a", { class: "pill small ghost", href, targe
 
 // ---------- encrypted listening history ----------
 function encryptRow() {
-  const row = pref("Encrypt my listening history", "Only your password opens it. Not this server's owner, not an AI agent.");
+  const row = pref("Encrypt my listening history", `Only your password opens it. Not this server's owner, not an AI agent.${LIB.shelf === "off" ? "" : " Your place in audiobooks is kept by Audiobookshelf, not here."}`);
   const sw = toggle(ME.history_encrypted, "Encrypt my listening history", (on) => askEncrypt(on));
   row.querySelector(".pref-e").append(sw);
   return row;

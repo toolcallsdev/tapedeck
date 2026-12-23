@@ -184,6 +184,7 @@ function signOut() {
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to
   TOKEN = "";
   P.resumeAt = null;  // nothing of this session's playback comes back after sign-out
+  forgetUnsent();
   // The music stops too: the next person at this browser must not hear (or be able to resume) this account's queue.
   P.fetching = false;
   P.playWhenFetched = false;
@@ -329,11 +330,11 @@ const books = createBooks({
   audio,
   src: (id, n) => `/api/books/${id}/audio/${n}?t=${encodeURIComponent(TOKEN)}`,
   save: keepPlace,
-  changed: () => renderNow(),
+  changed: () => { sayWho(current()); updateProgressDisplay(); markChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
   stopHere: () => { if (!SLEEP.endOfSong) return false; sleepNow(); return true; },
 });
 books.speed(Number(saved(SPEED_KEY)) || 1);
-window.addEventListener("pagehide", () => books.flush(true));
+window.addEventListener("pagehide", closeBooks);
 
 function leaveCurrent() {
   handoff.detach();
@@ -525,8 +526,22 @@ function setCover(img, t, s) {
   if (!src) { img.removeAttribute("src"); return; }
   if (img.getAttribute("src") !== src) img.src = src;
 }
+// The line under the title, and what the lock screen says: who a song is by, or a book's chapter, which changes while it plays.
+function sayWho(t) {
+  const book = isBook(t), by = !t ? "" : book ? bookLine(t) : artistsOf(t);
+  $("#mini-artist").textContent = by;
+  $("#np-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : t ? [artistLink(t)] : []));
+  $("#fs-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : t ? [artistLink(t), ...(t.album ? [" · ", albumLink(t)] : [])] : []));
+  if (!("mediaSession" in navigator)) return;
+  // Several sizes: car displays, watches and the lock screen each pick the one that fits.
+  navigator.mediaSession.metadata = t ? new MediaMetadata({
+    title: t.title, artist: by, album: t.album || "",
+    artwork: t.cover ? [96, 192, 256, 512].map((s) => ({ src: cover(t, s), sizes: `${s}x${s}`, type: "image/jpeg" })) : [],
+  }) : null;
+  if (!t) navigator.mediaSession.playbackState = "none";
+}
 function renderNow() {
-  const t = current(), on = !!t, book = isBook(t), by = !on ? "" : book ? bookLine(t) : artistsOf(t);
+  const t = current(), on = !!t, book = isBook(t);
   for (const id of ["#np-open", "#np-add", "#np-like"]) $(id).hidden = !on;
   document.body.classList.toggle("has-book", book);
   sayJumps(book);
@@ -534,9 +549,7 @@ function renderNow() {
   document.body.classList.toggle("has-song", on);
   $("#np-title").textContent = $("#mini-title").textContent = on ? t.title : "";
   $("#fs-title").textContent = on ? t.title : "Nothing playing";
-  $("#mini-artist").textContent = by;
-  $("#np-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : on ? [artistLink(t)] : []));
-  $("#fs-artist").replaceChildren(...(book ? [linked(bookPage(t.book), by)] : on ? [artistLink(t), ...(t.album ? [" · ", albumLink(t)] : [])] : []));
+  sayWho(t);
   for (const id of ["#np-cover", "#mini-cover"]) setCover($(id), t, 120);
   if (fsOpen()) showFsSong();
   for (const id of ["#prev", "#next", "#shuffle", "#fs-prev", "#fs-next", "#fs-shuffle"]) $(id).disabled = !on;
@@ -545,14 +558,6 @@ function renderNow() {
   document.querySelectorAll("#player [data-like], #mini [data-like], #fs [data-like]").forEach((b) => { b.dataset.like = on ? t.video_id || "" : ""; setHeart(b, isLiked(t)); });
   tint(t);
   document.title = on ? `${t.title} · tapedeck` : "tapedeck";
-  if ("mediaSession" in navigator) {
-    // Several sizes: car displays, watches and the lock screen each pick the one that fits.
-    navigator.mediaSession.metadata = t ? new MediaMetadata({
-      title: t.title, artist: by, album: t.album || "",
-      artwork: t.cover ? [96, 192, 256, 512].map((s) => ({ src: cover(t, s), sizes: `${s}x${s}`, type: "image/jpeg" })) : [],
-    }) : null;
-    if (!t) navigator.mediaSession.playbackState = "none";
-  }
   updateProgressDisplay();
   markPlaying();
   renderQueue();
@@ -736,7 +741,7 @@ audio.addEventListener("timeupdate", () => {
 audio.addEventListener("ended", () => {
   if (books.on) {  // its next file; or it is over, and what was queued after it plays
     if (books.ended()) return;
-    if (SLEEP.endOfSong) endSleep(); else if (P.i + 1 < P.queue.length) return load(P.i + 1);
+    if (SLEEP.endOfSong) endSleep(); else if (P.i + 1 < P.queue.length) { P.queue.splice(P.i, 1); return load(P.i); }  // done: Repeat and Previous don't start it over
     setPlayIcon(false);
     return setPlaybackState("paused");
   }
@@ -782,12 +787,13 @@ for (const id of ["#seek", "#fs-seek"]) {
   $(id).addEventListener("change", (e) => {
     const to = (e.target.value / e.target.max) * whole();
     seeking = false;
+    if (!whole()) return;  // its length isn't known yet, so there is no place to go to
     if (jam.on) { if (to >= 0) jamDo(jam.seek(to)); } else seekTo(to);
   });
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
+const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (books.on && audio.error) return load(P.i); if (books.on && audio.paused) catchUp(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
 document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", togglePlay));
 for (const id of ["#next", "#fs-next"]) $(id).addEventListener("click", next);
 for (const id of ["#prev", "#fs-prev"]) $(id).addEventListener("click", prev);

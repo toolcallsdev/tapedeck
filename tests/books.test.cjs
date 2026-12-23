@@ -351,7 +351,7 @@ function deck() {
   const toggle = app.match(/^const togglePlay = .*$/m)[0];
   vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
     const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
-    Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
+    Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, lastPlaces: typeof lastPlaces === "function" ? lastPlaces : () => books.leave(), load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
   const settle = async () => { for (let k = 0; k < 8; k++) await later(); };
   const listen = async (secs) => { for (let k = 0; k < secs * 4 && !audio.paused; k++) { audio.t += 0.25; fire("timeupdate"); } await settle(); };
   const wait = async () => { const all = s.timers.splice(0); all.forEach((fn) => fn()); await settle(); };  // the 20 seconds are over
@@ -585,4 +585,16 @@ test("a report that went out while the server was asked: it is asked again", asy
   await late;
   await settle();
   assert.equal(s.asked, before + 2);  // sendAgain's own, and once more
+});
+test("signing out sends a place that waits, unless nobody could say whether another app went on", async () => {
+  for (const known of [true, false]) {
+    const { s, box, audio, settle, wait } = await playing();
+    s.takes = false;
+    audio.pause();
+    await settle();
+    Object.assign(s, { takes: true, asks: known });
+    if (!known) { s.at = 5000; await wait(); }
+    await box.lastPlaces();
+    assert.equal(s.at, known ? 105 : 5000);
+  }
 });

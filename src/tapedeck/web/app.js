@@ -162,7 +162,7 @@ function signOut() {
   handoff.detach();
   clearTimeout(updateTimer);
   stopSocial();
-  const place = books.leave();  // where they are in a book, while the token still works
+  const place = lastPlaces();  // where they are in a book, while the token still works
   const tok = TOKEN;
   if (tok) {
     // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.

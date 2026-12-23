@@ -39,7 +39,7 @@ def listeners(*events: str) -> str:
 
 # The rest of the page these functions speak to: nobody is in a jam and no sheet is open.
 PAGE = """
-Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, books: { on: false, leave() {} }, isBook: () => false, bookKeys() {}, showChapter() {}, spot: () => audio.currentTime || 0, seekTo(s) { audio.currentTime = s; }, forgetUnsent() {}, stopSocial() {}, updateTimer: null, closeSheet: () => false });
+Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, books: { on: false, leave() {} }, isBook: () => false, bookKeys() {}, showChapter() {}, spot: () => audio.currentTime || 0, seekTo(s) { audio.currentTime = s; }, forgetUnsent() {}, lastPlaces() {}, stopSocial() {}, updateTimer: null, closeSheet: () => false });
 """
 
 

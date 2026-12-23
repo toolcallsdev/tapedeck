@@ -288,6 +288,11 @@ function forgetUnsent() { UNSENT.b = null; others = reports; clearTimeout(UNSENT
 function placeAtClose(b, at, listened) {
   return fetch(`/api/books/${b.id}/place`, { method: "POST", keepalive: true, headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(placeBody(at, listened)) }).catch(() => {});
 }
+// Signing out: the place in the book that is open, and one that waits to be sent again.
+function lastPlaces() {
+  const said = books.leave();
+  return Promise.all([said, UNSENT.b && !UNSENT.unsure && placeAtClose(UNSENT.b, UNSENT.at, UNSENT.listened)]);
+}
 function closeBooks() {
   books.flush(true);
   if (UNSENT.b && !UNSENT.unsure) placeAtClose(UNSENT.b, UNSENT.at, UNSENT.listened);

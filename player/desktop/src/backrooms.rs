@@ -668,6 +668,18 @@ impl Bridge {
                 self.stream = Some(handle.abort_on_drop());
                 task
             }
+            // As if its link was pasted: `br-` says that it came through the Backrooms.
+            DeepLink::Jam { code } => {
+                // Any website can open this link, and joining shows its host who you are and plays their music.
+                let yes = rfd::MessageDialog::new()
+                    .set_title("Join this jam?")
+                    .set_description("You hear what the jam plays, and the people in it see your Backrooms name.")
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if yes { app.update(Message::TopSearch(format!("#/jam/br-{code}"))).map(Msg::App) } else { Task::none() }
+            }
+            DeepLink::Shared { code } => app.update(Message::TopSearch(format!("#/shared/br-{code}"))).map(Msg::App),
         }
     }
 

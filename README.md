@@ -140,7 +140,7 @@ Each desktop app bundles its own local server, so you install one app and start 
 ```sh
 docker run -d --name tapedeck -p 4540:4540 \
   -v tapedeck-data:/data -v /path/to/your/music:/music \
-  ghcr.io/toolcallsdev/tapedeck:0.2.2
+  ghcr.io/toolcallsdev/tapedeck:0.6.0
 ```
 
 The container runs as uid `1000`, so make `/path/to/your/music` writable by that user. On first start, it generates random owner and agent tokens inside `/data` and prints a one-time setup code in the logs:

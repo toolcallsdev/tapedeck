@@ -18,6 +18,7 @@ from .store import OWNER
 logger = logging.getLogger("tapedeck")
 
 FEED_TTL = 1800
+SPARE_KEEPS = 12 * 3600  # how old a feed built ahead may be when somebody asks for a new one: they have not seen it
 SPARE_DEPTH = 2  # two ready, so pulling twice in a row is instant too (owner pulls 2-3 times)
 SPARE_QUIET = 20  # seconds without a new play or verdict before the feed built ahead is redone
 FEED_REBUILD_AFTER = 3  # new listening events since the last build before Genius rebuilds itself
@@ -221,7 +222,7 @@ class FeedCache:
                         epoch = self._reset_epoch
                         gen = self._spare_gen.get(deck.key, 0)
                     shown = impressions(base) if base and not must else {}
-                    spare = self.take_spare(deck, sig) if (refresh or expired) and not must else None
+                    spare = self.take_spare(deck, sig, refresh) if (refresh or expired) and not must else None
                     new = spare or deck._build(shown)
                     if base and not must and len(new["shelves"]) < len(base["shelves"]) // 2:
                         # YouTube Music failing mid-build (rate limit, outage) yields a near-empty feed: keep the
@@ -235,6 +236,9 @@ class FeedCache:
                     base["sig"] = sig  # a rule added anywhere (CLI too) invalidates the agent feed
                     if not spare:  # a spare keeps the count it was built from
                         base["events"] = deck._tuning_count()
+                    old = bool(spare) and time.time() - spare["generated"] > ttl
+                    if spare:
+                        base["generated"] = time.time()  # new to them from now on
                     base["shown"] = shown
                     with self._spares_guard:
                         cleared = self._reset_epoch != epoch or self._spare_gen.get(deck.key, 0) != gen
@@ -246,7 +250,7 @@ class FeedCache:
                         if in_full:  # the first feed was served short of time: swap the full one in when it is built
                             self.start_spare(deck.scope, deck.account, deck.key, make_deck=make_deck, promote=True, fresh=True)
                         elif refresh or spare:
-                            self.start_spare(deck.scope, deck.account, deck.key, make_deck=make_deck)
+                            self.start_spare(deck.scope, deck.account, deck.key, make_deck=make_deck, fresh=old or not spare)
                 expired = False
         if expired:
             start_refresh = False
@@ -262,7 +266,10 @@ class FeedCache:
                     try:
                         d = make_deck(scope, account)
                         d.background = True
-                        d.feed(_wait=True)
+                        if scope == "owner":  # without the feed lock: a refresh right after opening doesn't wait
+                            self._renew(d, cache_key)
+                        else:
+                            d.feed(_wait=True)
                     except Exception:
                         logger.exception("background Genius rebuild failed")
                     finally:
@@ -281,23 +288,33 @@ class FeedCache:
             self.keep_spare_ready(deck, make_deck=make_deck)
         return deck._serve(base)
 
-    def take_spare(self, deck, sig: str) -> dict | None:
+    def take_spare(self, deck, sig: str, refresh: bool = False) -> dict | None:
         """The feed built ahead, if it still fits: same privacy rules, under the TTL, and not from before a history
-        clear. Songs disliked or skipped since it was built are taken out of it, so a verdict shows on this
-        refresh without a wait. Waits only when none is ready and one is being built right now."""
-        ttl = _val(self._ttl)
+        clear. A refresh takes an older one too: it is new to them, and it is here now. Songs disliked or skipped
+        since it was built are taken out of it, so a verdict shows on this refresh without a wait. Waits only when
+        none is ready and one is being built right now."""
+        ttl = SPARE_KEEPS if refresh else _val(self._ttl)
         building = self.spare_lock(deck.key)
         with self._spares_guard:
-            spare = self._pop_spare(deck.key)
+            gen = self._spare_gen.get(deck.key, 0)
+
+            def fits(spare: dict) -> bool:
+                return (spare.get("sig") == sig and time.time() - spare["generated"] <= ttl
+                        and spare.get("gen") == gen)  # not built from listening history that was cleared since
+
+            def pop() -> dict | None:
+                while (spare := self._pop_spare(deck.key)) and not fits(spare):
+                    pass
+                return spare
+
+            spare = pop()
             # Part built already: waiting for it beats a build from scratch. Woken when it lands, not when the
             # builder's queue of rebuilds is done; the timeout re-checks so a missed wake-up can't hang a refresh.
             while spare is None and building.locked():
                 self._spares_guard.wait(1)
-                spare = self._pop_spare(deck.key)
-            gen = self._spare_gen.get(deck.key, 0)
-        if not spare or spare.get("sig") != sig or time.time() - spare["generated"] > ttl:
-            return None
-        if spare.get("gen") != gen:  # built from listening history that was cleared since
+                gen = self._spare_gen.get(deck.key, 0)
+                spare = pop()
+        if not spare:
             return None
         gone = deck.store.disliked() | deck.store.recent_skips()
         for s in spare["shelves"]:
@@ -399,6 +416,23 @@ class FeedCache:
         finally:
             lock.release()
 
+    def _renew(self, deck, key: str) -> dict | None:
+        """Build a new current feed and swap it in. None when there is none to renew or YouTube Music failed mid-build:
+        what is there stays, and is tried again in 5 minutes."""
+        base = self._feeds.get(key)
+        if not base:
+            return None
+        events, sig, shown = deck._tuning_count(), deck._sig(), impressions(base)
+        with self._spares_guard:
+            epoch, gen = self._reset_epoch, self._spare_gen.get(key, 0)
+        current = deck._build(shown)
+        if len(current["shelves"]) < len(base["shelves"]) // 2:
+            base["generated"] = max(base["generated"], time.time() - _val(self._ttl) + 300)
+            return None
+        current.update(sig=sig, events=events, gen=gen, shown=shown)
+        self._promote(deck, key, base, current, epoch)
+        return current
+
     def _build_ahead(self, deck, key: str, promote: bool, fresh: bool) -> bool:
         base = self._feeds.get(key)
         if not base:
@@ -408,13 +442,9 @@ class FeedCache:
         with self._spares_guard:
             epoch = self._reset_epoch
             gen = self._spare_gen.get(key, 0)
-        current = None
-        if promote:
-            current = deck._build(impressions(base))
-            if len(current["shelves"]) < len(base["shelves"]) // 2:
-                return False  # YouTube Music failed mid-build; keep what is there
-            current.update(sig=sig, events=events, gen=gen, shown=impressions(base))
-            self._promote(deck, key, base, current, epoch)
+        current = self._renew(deck, key) if promote else None
+        if promote and current is None:
+            return False
         with self._spares_guard:
             ready = list(self._spares.get(key) or [])
         after = current or (ready[-1] if ready and not fresh else base)  # what this one is shown after

@@ -2117,6 +2117,14 @@ function showField() {  // what was typed belongs to the Search page; elsewhere 
   searchBar.classList.toggle("on", on);
 }
 function searchFor(q, keep = true) {
+  const far = /^\s*https:\/\/thebackrooms\.app\/listen\/(?:(jam)\/([A-Z2-9]{12})|playlist\/([\w-]{22}))\s*$/.exec(q);
+  if (far) {  // from the Backrooms: open it, and leave the field, or Enter after pasting would search for nothing
+    clearTimeout(typing);
+    S.q = field.value = "";
+    location.hash = far[1] ? `#/jam/br-${far[2]}` : `#/shared/br-${far[3]}`;
+    field.blur();
+    return showField();
+  }
   S.q = q.trim();
   clearTimeout(typing);
   if (keep) rememberSearch(S.q);

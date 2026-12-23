@@ -1895,8 +1895,9 @@ impl App {
     }
 
     pub(crate) fn queue_mirror(&mut self, tracks: Vec<Track>, index: Option<usize>, auto: HashSet<String>, same: bool, paused: bool) -> Task<Message> {
-        let covers = self.want_covers(tracks.iter().take(60), PX_SMALL, false);
         let fx = self.queue.mirror(tracks, index, auto, same, paused);
+        // A new song asks for its own covers first, then these.
+        let covers = if same || self.queue.current().is_none() { self.want_queue_covers(0) } else { Task::none() };
         Task::batch([self.run(fx), covers])
     }
 
@@ -1938,7 +1939,8 @@ impl App {
     fn panels_moved(&mut self) -> Task<Message> {
         self.layout_quick_cols();
         self.layout_shelves();
-        self.want_discover_covers()
+        let queue = if self.right_shown() == Some(RightPanel::Queue) { self.want_queue_covers(0) } else { Task::none() };
+        Task::batch([self.want_discover_covers(), queue])
     }
 
     /// A number that changes when another page shows, so it can fade in (typing in Search is not another page).
@@ -2441,10 +2443,10 @@ impl App {
                     self.reported_playing = false;
                     self.track_start = Instant::now();
                     self.lyric_line = (None, self.track_start);
-                    let next: Vec<Track> = self.upcoming().take(8).cloned().collect();
-                    let cur: Vec<Track> = self.queue.current().cloned().into_iter().collect();
-                    self.covers.want(cur.iter().filter_map(|t| t.cover.clone()).map(|c| (c, PX_LARGE)), true);
-                    self.covers.want(cur.iter().chain(&next).filter_map(|t| t.cover.clone()).map(|c| (c, PX_SMALL)), true);
+                    // Each call goes ahead of the one before: this song's big cover loads before the lists'.
+                    let rows = self.queue_covers(0);
+                    self.covers.want(rows, true);
+                    self.covers.want(self.queue.current().and_then(|t| t.cover.clone()).map(|c| (c, PX_LARGE)), true);
                     // Last in, first out of the queue: the tint colours the whole window and takes the first free slot.
                     tasks.push(self.retint());
                     tasks.push(self.pump_covers());
@@ -2486,6 +2488,19 @@ impl App {
             }
         }
         Task::batch(tasks)
+    }
+
+    /// Covers of what a queue list draws: the playing song and the ones after it, from the `skip`th.
+    fn queue_covers(&self, skip: usize) -> Vec<Key> {
+        let rows = self.queue.current().into_iter().chain(self.upcoming().skip(skip).take(th::RIGHT_ROWS));
+        rows.filter_map(|t| t.cover.clone()).map(|c| (c, PX_SMALL)).collect()
+    }
+
+    /// Asked for with each song, and again when a list opens, scrolls or changes: the cache may have dropped them since.
+    fn want_queue_covers(&mut self, skip: usize) -> Task<Message> {
+        let rows = self.queue_covers(skip);
+        self.covers.want(rows, true);
+        self.pump_covers()
     }
 
     /// Tracks after the playing one.
@@ -2624,7 +2639,15 @@ impl App {
                 Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
             }
             Route::TurnedDown => self.load_turned_down(),
-            Route::NowPlaying => self.load_lyrics(),
+            Route::NowPlaying => {
+                if self.np_tab == NpTab::UpNext {
+                    let rows = self.queue_covers(0);
+                    self.covers.want(rows, true);
+                }
+                let cover = self.queue.current().and_then(|t| t.cover.clone());
+                self.covers.want(cover.map(|c| (c, PX_LARGE)), true);
+                Task::batch([self.load_lyrics(), self.pump_covers()])
+            }
             // Opening the login page checks the address in the form at once.
             Route::Login => self.update(Message::CheckHealth(self.health_seq)),
             Route::Search => self.want_search_covers(),
@@ -2688,10 +2711,7 @@ impl App {
                 let hero = t.first().and_then(|t| t.cover.clone());
                 Task::batch([self.want_cover(hero, PX_LARGE), self.want_covers(t.iter(), PX_SMALL, true)])
             }
-            Route::Queue => {
-                let t: Vec<Track> = self.queue.tracks().to_vec();
-                self.want_covers(t.iter(), PX_SMALL, true)
-            }
+            Route::Queue => self.want_queue_covers(0),
             Route::Profile => {
                 let session = self.session_gen;
                 self.name_edit = None;
@@ -2901,7 +2921,7 @@ impl App {
         }
     }
 
-    fn take_control(&mut self) {
+    pub(crate) fn take_control(&mut self) {
         self.following = None;
         self.playback_intent += 1;
     }
@@ -3598,8 +3618,10 @@ impl App {
                 Task::none()
             }
             Message::QueueRemove(k) => {
+                let playing = self.queue.current_index() == Some(k);
                 let fx = self.queue.remove(k, self.audio.is_playing(), self.position);
-                self.run(fx)
+                let covers = if playing { Task::none() } else { self.want_queue_covers(0) };
+                Task::batch([self.run(fx), covers])
             }
             Message::QueueClear => {
                 self.queue.clear_upcoming();
@@ -4523,8 +4545,7 @@ impl App {
             Message::ShuffleQueue => {
                 let on = !self.queue.shuffled();
                 self.queue.set_shuffle(on.then(clock_seed));
-                let next: Vec<Track> = self.upcoming().take(3).cloned().collect();
-                self.want_covers(next.iter(), PX_SMALL, true)
+                self.want_queue_covers(0)
             }
             Message::WindowDrag => {
                 self.account = None;
@@ -4621,6 +4642,9 @@ impl App {
             }
             Message::ListScrolled(v) => {
                 self.list_view = (v.absolute_offset().y, v.bounds().height);
+                if self.route == Route::Queue {
+                    return self.want_queue_covers(((self.list_view.0 - QUEUE_LIST_TOP).max(0.0) / th::QUEUE_ROW) as usize);
+                }
                 let (head, row_h) = self.list_geometry();
                 let first = ((self.list_view.0 - head).max(0.0) / row_h) as usize;
                 let n = (self.list_view.1 / row_h) as usize + 2;
@@ -4634,7 +4658,7 @@ impl App {
             }
             Message::NowPlayingTab(t) => {
                 self.np_tab = t;
-                Task::none()
+                if t == NpTab::UpNext { self.want_queue_covers(0) } else { Task::none() }
             }
             Message::QueueFocus(f) => {
                 self.queue_focus = f;
@@ -7160,7 +7184,11 @@ mod tests {
     fn a_jam_gets_songs_it_can_take_and_answers_find_their_place() {
         use crate::social::{Msg as So, Sharing};
         let (mut app, _) = test_app();
+        app.following = Some("bob".into());
+        let _ = app.update(so(So::Entered(false, Err("That jam is over".into()))));
+        assert!(app.following.is_some(), "no jam, so listening along goes on");
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 0.0)))));
+        assert!(app.following.is_none(), "a jam takes over from listening along");
         assert!(app.jam_add(&[Track { video_id: None, ..song("x", "c") }], false).is_some());
         assert!(toast_is(&app, "These songs can't be played right now."));
         app.social.sharing = Some(Sharing { pid: "b".into(), name: "B".into(), share: Load::Loading, people: vec![], busy: false });
@@ -8154,6 +8182,32 @@ mod tests {
         let _ = app.update(Message::Go(Route::Library));
         let _ = app.update(Message::CommandPalette(true));
         let _ = app.view();
+    }
+
+    #[test]
+    fn every_row_of_up_next_gets_its_cover() {
+        let (mut app, _) = test_app();
+        let list: Vec<Track> = (0..60).map(|i| song(&format!("song{i:07}"), &format!("https://img.example/{i}"))).collect();
+        let _ = app.update(Message::PlayList(list, 0));
+        let asked = |app: &App| app.upcoming().take(th::RIGHT_ROWS).filter(|t| app.covers.is_wanted(&(t.cover.clone().unwrap(), PX_SMALL))).count();
+        assert_eq!(asked(&app), th::RIGHT_ROWS);
+        assert!(app.covers.is_in_flight(&("https://img.example/0".into(), PX_LARGE)), "the playing song's own cover comes first");
+        let _ = app.update(Message::ShuffleQueue);
+        assert_eq!(asked(&app), th::RIGHT_ROWS, "after a shuffle too");
+        app.covers = Covers::default();
+        let _ = app.update(Message::NowPlayingTab(NpTab::UpNext));
+        assert_eq!(asked(&app), th::RIGHT_ROWS, "and when the list opens after the cache let them go");
+        app.covers = Covers::default();
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert_eq!(asked(&app), th::RIGHT_ROWS);
+        let big = app.queue.current().unwrap().cover.clone().unwrap();
+        assert!(app.covers.is_in_flight(&(big, PX_LARGE)), "the big cover does not wait for the list's");
+        for open in [Message::ShowRight(RightPanel::Queue), Message::Go(Route::Queue)] {
+            app.covers = Covers::default();
+            app.column_hidden = true;
+            let _ = app.update(open);
+            assert_eq!(asked(&app), th::RIGHT_ROWS, "the panel and the queue page too");
+        }
     }
 
     #[test]

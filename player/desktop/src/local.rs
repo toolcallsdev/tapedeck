@@ -2606,6 +2606,30 @@ mod tests {
         assert_eq!(current_build(&p).as_deref(), Some("b2"));
     }
 
+    /// Windows Firewall allows a program by its full path, so the server keeps one path across updates: with a new one
+    /// the person's "Allow access" no longer counts, and phones are blocked until somebody answers again.
+    #[test]
+    fn every_build_runs_from_the_same_path() {
+        let p = paths(&tmp("one-path"));
+        for b in ["b0", "b1", "b2"] {
+            fs::create_dir_all(runtime_root(&p).join(b)).unwrap();
+            fs::write(runtime_root(&p).join(b).join("build"), b).unwrap();
+        }
+        if cfg!(windows) {
+            // As an app up to 0.6.0 left it: the build runs from its own folder until the next one takes over.
+            fs::write(current_file(&p), "b0\n").unwrap();
+            assert_eq!(runtime_dir(&p), runtime_root(&p).join("b0"));
+        }
+        // Two updates, then the way back after one that didn't start.
+        for b in ["b1", "b2", "b1"] {
+            point_current(&p, b).unwrap();
+            assert_eq!(runtime_dir(&p), p.runtime, "{b} has a path of its own");
+            assert_eq!(fs::read_to_string(p.runtime.join("build")).unwrap(), b);
+            assert_eq!(current_build(&p).as_deref(), Some(b));
+        }
+        assert!(runtime_root(&p).join("b2/build").is_file(), "the other build is kept under its own name");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn quarantine_is_stripped_from_the_whole_tree() {

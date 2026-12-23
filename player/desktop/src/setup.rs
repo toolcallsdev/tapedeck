@@ -2298,6 +2298,270 @@ mod tests {
         assert!(!again.dir.exists());
     }
 
+    /// The runtime an older app installed (written by hand: activate_runtime would talk to the service manager).
+    #[cfg(unix)]
+    fn installed_runtime(p: &Paths, build: &str) {
+        let dir = p.runtime.parent().unwrap().join(format!("{build}-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("RUNTIME.json"), format!(r#"{{"version":"0.1.0","build":"{build}","arch":"test"}}"#)).unwrap();
+        local::point_current(p, &format!("{build}-test")).unwrap();
+    }
+
+    /// An env file with both tokens, so nothing here starts Python to make them.
+    #[cfg(unix)]
+    fn write_tokens(p: &Paths) {
+        std::fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        std::fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-0123456789\nTAPEDECK_AGENT_TOKEN=agent-token-0123456789\n").unwrap();
+    }
+
+    /// A Tapedeck server that is not our service; it goes away when dropped.
+    #[cfg(unix)]
+    struct OtherServer {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for OtherServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    /// Answers on the first free port of `ports` (each test has its own); takes the owner token when `for_us`.
+    #[cfg(unix)]
+    fn other_server(mut ports: std::ops::RangeInclusive<u16>, for_us: bool) -> OtherServer {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = ports.find_map(|n| std::net::TcpListener::bind(("127.0.0.1", n)).ok()).expect("a free port");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0u8; 512]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let refused = !for_us && String::from_utf8_lossy(&req).contains("/api/whoami");
+                let status = if refused { "401 Unauthorized" } else { "200 OK" };
+                let _ = s.write_all(format!("HTTP/1.0 {status}\r\n\r\n{{\"ok\":true,\"name\":\"tapedeck\"}}").as_bytes());
+            }
+        });
+        OtherServer { port, stop, thread: Some(thread) }
+    }
+
+    /// The person's own server came up while the app unpacked its runtime (`prepare` had found the port free): the app
+    /// uses it and installs no service next to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_already_answers_gets_no_second_one_next_to_it() {
+        if local::is_loaded() {
+            return; // a developer's computer that runs the real service
+        }
+        let (home, _) = fake_bundle("own-server-is-back");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let theirs = other_server(4553..=4555, true);
+        local::save_port(&p, theirs.port).unwrap();
+        // No runtime is unpacked in this home, so installing a service stops before launchd or systemd hears of it.
+        let started = start(p.clone(), Prepared::default());
+        assert!(matches!(&started, Ok(prep) if prep.reused), "the app tried to start a second server: {started:?}");
+        assert!(!p.service.exists());
+    }
+
+    /// The app has used the person's own server before, and opens again while that one is still starting (after a
+    /// restart of the computer, or during an upgrade): it waits for it instead of installing its own.
+    #[cfg(unix)]
+    #[test]
+    fn setup_waits_for_the_server_the_person_runs() {
+        if local::is_loaded() {
+            return; // a developer's computer that runs the real service
+        }
+        let (home, res) = fake_bundle("own-server-starts-late");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let theirs = other_server(4550..=4552, true);
+        let port = theirs.port;
+        local::save_port(&p, port).unwrap();
+        let prep = prepare(p.clone(), home.clone(), None, Some(res.clone()), None).unwrap();
+        assert!(start(p.clone(), prep).unwrap().reused, "their server is used");
+        drop(theirs);
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            other_server(port..=port, true)
+        });
+        let prep = prepare(p.clone(), home, None, Some(res), None);
+        let _theirs = back.join().unwrap();
+        assert!(matches!(&prep, Ok(prep) if prep.reused), "{prep:?}");
+        assert!(!p.runtime.exists(), "no server of ours was installed");
+    }
+
+    /// Runs `test` again in a process of its own and checks that it passes there: a stand-in command needs an
+    /// environment that the other tests, which run at the same time, must not see. True in that process.
+    #[cfg(unix)]
+    fn in_own_process(test: &str, var: &str, value: &std::ffi::OsStr) -> bool {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("setup::tests::{test}"), "--nocapture"])
+            .env(MARK, "1")
+            .env(var, value)
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// A folder of its own for `test`, with `text` as the shell script `name` in it.
+    #[cfg(unix)]
+    fn stand_in(test: &str, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{test}-bin", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// `in_own_process` with a stand-in `systemctl`: our service is loaded but has no process (its port is taken, so
+    /// it starts again every 10 s) until it is stopped. Linux only: `launchctl` is not looked up on PATH.
+    #[cfg(target_os = "linux")]
+    fn with_a_failing_service(test: &str) -> bool {
+        let sh = "#!/bin/sh\nstate=\"${0%/*}/state\"\ncase \"$2\" in\nis-active) cat \"$state\";;\nstop) echo inactive > \"$state\";;\nesac\n";
+        let dir = stand_in(test, "systemctl", sh);
+        std::fs::write(dir.join("state"), "activating\n").unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        in_own_process(test, "PATH", path.as_ref())
+    }
+
+    /// An earlier launch installed our service next to the person's own server, where it only fails over and over.
+    /// Setup takes it away and uses theirs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn our_failing_service_makes_way_for_the_server_the_person_runs() {
+        if !with_a_failing_service("our_failing_service_makes_way_for_the_server_the_person_runs") {
+            return;
+        }
+        let (home, _) = fake_bundle("own-server-and-ours");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        installed_runtime(&p, "t1");
+        std::fs::create_dir_all(p.service.parent().unwrap()).unwrap();
+        std::fs::write(&p.service, "[Service]\n").unwrap();
+        let theirs = other_server(4547..=4549, true);
+        local::save_port(&p, theirs.port).unwrap();
+        assert!(local::is_loaded(), "the stand-in systemctl is in use");
+        let prep = prepare(p.clone(), home, None, None, None).unwrap();
+        let prep = start(p.clone(), prep).unwrap();
+        assert!(prep.reused, "their server is used");
+        assert_eq!(local::port(&p), theirs.port);
+        assert!(!local::is_loaded() && !p.service.exists(), "ours would fight it over the port again at the next login");
+    }
+
+    /// Two people share the computer and both apps saved the same port. The other person's server has it now, and
+    /// ours is loaded but only fails to start: ours moves to the next free port. (A test can't run a server as another
+    /// user; one that refuses our token takes the same way.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn our_server_moves_when_another_persons_has_its_port() {
+        if !with_a_failing_service("our_server_moves_when_another_persons_has_its_port") {
+            return;
+        }
+        let (home, _) = fake_bundle("shared-computer");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        installed_runtime(&p, "t1");
+        let theirs = other_server(4544..=4546, false);
+        local::save_port(&p, theirs.port).unwrap();
+        assert!(local::is_loaded(), "the stand-in systemctl is in use");
+        let prep = prepare(p.clone(), home, None, None, None).unwrap();
+        assert!(!prep.reused, "it isn't this person's server");
+        assert_ne!(local::port(&p), theirs.port, "every try would end in the same \"port in use\" card");
+    }
+
+    /// The new version's server can't be unpacked (a full disk, an archive that can't be read). The old one is still
+    /// installed, so the app opens with it and says so, as it does when the new one fails its check (F8).
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_unpack_keeps_the_server_that_works() {
+        let (home, _) = fake_bundle_build("full-disk-old", "t1");
+        let p = local::paths(&home);
+        installed_runtime(&p, "t1");
+        local::save_port(&p, 4560).unwrap(); // not the default: a developer's own server may answer there
+        let (_, res) = fake_bundle_build("full-disk-new", "t2");
+        let (archive, _) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
+        std::fs::write(archive, vec![7u8; 1000]).unwrap(); // the unpack fails with the kind of error a full disk gives
+        let r = prepare(p.clone(), home, None, Some(res), None);
+        assert_eq!(local::current_build(&p).as_deref(), Some("t1-test"), "the old server is still the one in use");
+        assert!(matches!(&r, Ok(prep) if prep.upgrade_failed), "the app stops at the setup screen: {r:?}");
+    }
+
+    /// Listen anywhere's address (here a public one) belongs to our server: it follows the server to another port, and
+    /// goes when the server is removed. It would show whatever program uses the old port next.
+    #[cfg(unix)]
+    #[test]
+    fn the_secure_address_follows_the_server_and_goes_with_it() {
+        let sh = "#!/bin/sh\nhere=\"${0%/*}\"\necho \"$*\" >> \"$here/calls\"\nif [ \"$1 $2\" = 'serve status' ]; then cat \"$here/serve.json\"; fi\n";
+        let test = "the_secure_address_follows_the_server_and_goes_with_it";
+        let cli = stand_in(test, "tailscale", sh).join("tailscale");
+        if !in_own_process(test, "TAPEDECK_TAILSCALE", cli.as_os_str()) || local::is_loaded() {
+            return; // (loaded: a developer's computer that runs the real service, which uninstall() would stop)
+        }
+        let dir = PathBuf::from(std::env::var_os("TAPEDECK_TAILSCALE").unwrap()).parent().unwrap().to_path_buf();
+        let serving = |port: u16| {
+            let json = format!(
+                r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"m.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"m.ts.net:443":true}}}}"#
+            );
+            std::fs::write(dir.join("serve.json"), json).unwrap();
+        };
+        let asked = |want: &str| std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().any(|l| l == want);
+        let (home, _) = fake_bundle("secure-address");
+        let p = local::paths(&home);
+        installed_runtime(&p, "t1");
+        local::write_mode(&p, Mode::Local).unwrap();
+        // Another program took the port our server had. It accepts and hangs up, so it isn't a Tapedeck.
+        let other = (4556..=4559u16).find_map(|n| std::net::TcpListener::bind(("127.0.0.1", n)).ok()).expect("a free port");
+        let was = other.local_addr().unwrap().port();
+        std::thread::spawn(move || other.incoming().for_each(drop));
+        local::save_port(&p, was).unwrap();
+        serving(was);
+        prepare(p.clone(), home, None, None, None).unwrap();
+        let now = local::port(&p);
+        assert_ne!(now, was, "the server moves to a free port");
+        let follow = format!("funnel --bg --https=443 http://127.0.0.1:{now}");
+        let t0 = Instant::now();
+        while !asked(&follow) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50)); // it runs on a thread of its own
+        }
+        let followed = asked(&follow);
+
+        serving(now);
+        // A server the person runs by hand still answers behind the address: it isn't ours to turn off.
+        let theirs = other_server(now..=now, true);
+        local::uninstall(&p, false).unwrap();
+        let kept = !asked("serve --https=443 off");
+        drop(theirs);
+        local::save_port(&p, now).unwrap();
+        local::uninstall(&p, false).unwrap();
+        let off = asked("serve --https=443 off");
+        assert_eq!((followed, kept, off), (true, true, true), "(followed, kept for a server that still runs, turned off)");
+    }
+
     fn test_app() -> App {
         let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0

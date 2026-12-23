@@ -49,6 +49,24 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(ids(q).count, 5)
     }
 
+    func testAddToQueueBringsBackASongFromBeforeThePlayingOne() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Added to queue: A")])
+        XCTAssertEqual(ids(q), ["b", "c", "a"])
+        XCTAssertEqual(q.current?.videoId, "c", "the playing song plays on")
+        // Now it is still to come, so asking again changes nothing. The same for a song that is in the list twice.
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        _ = q.playList(["a", "b", "a"].map(song), start: 1, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        XCTAssertEqual(ids(q), ["a", "b", "a"])
+        // Repeat All comes back to the earlier songs by itself.
+        q.setRepeat(.all)
+        _ = q.playList(["a", "b", "c"].map(song), start: 2, position: 0)
+        XCTAssertEqual(q.enqueue(song("a"), next: false, position: 0), [.toast("Already in the queue: A")])
+        XCTAssertEqual(ids(q), ["a", "b", "c"])
+    }
+
     func testCurrentIndexFollowsThePlayingTrackThroughMoves() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 2, position: 0)

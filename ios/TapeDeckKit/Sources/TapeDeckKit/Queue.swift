@@ -273,9 +273,13 @@ public struct Queue: Sendable {
         guard let id = t.videoId else { return [] }
         guard let i = currentIndex else { return playList([t], start: 0, position: position) }
         if current?.videoId == id { return [.toast("Already playing: \(t.title)")] }
-        if let from = tracks.indices.first(where: { $0 != i && tracks[$0].videoId == id }) {
+        let copies = tracks.indices.filter { $0 != i && tracks[$0].videoId == id }
+        if let from = copies.first(where: { $0 > i }) ?? copies.first {
             if next { return playNext(from: from) }
-            return [.toast("Already in the queue: \(t.title)")]
+            // With Repeat All a song before the playing one comes again. Without it, it never would, so it moves to the end.
+            if from > i || repeatMode == .all { return [.toast("Already in the queue: \(t.title)")] }
+            move(from: from, to: tracks.count - 1)
+            return [.toast("Added to queue: \(t.title)")]
         }
         tracks.insert(t, at: next ? i + 1 : tracks.count)
         return [.toast(next ? "Playing next: \(t.title)" : "Added to queue: \(t.title)")]

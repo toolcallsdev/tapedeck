@@ -105,6 +105,27 @@ def test_a_song_no_address_works_for_is_tried_twice_and_then_said_to_fail(client
     assert (r.status_code, "YouTube didn't answer" in r.json()["error"], len(tries)) == (502, True, 2)
 
 
+def test_a_song_fails_within_a_minute_while_youtube_is_silent(client, monkeypatch):
+    waited = []
+
+    def request(self, method, url, timeout=None, **kw):
+        waited.append(timeout)
+        raise requests.ReadTimeout("timed out")
+
+    def urlopen(self, req):  # the real yt-dlp, with every request of it running into its time limit
+        waited.append(self.params.get("socket_timeout") or 20)  # 20: its default
+        raise yt_dlp.networking.exceptions.TransportError("timed out")
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "urlopen", urlopen)
+    monkeypatch.setitem(service._streams, SONG, ("https://old.invalid/a", time.time() + 5 * 3600))
+    for known in (True, False):  # the first try forgets the address, and the apps try again by themselves
+        waited.clear()
+        r = client.get(f"/api/stream/{SONG}", headers=H)
+        assert (r.status_code, service.default_runtime().streams.cached(SONG)) == (502, False), r.text
+        assert len(waited) > 1 and sum(waited) <= 60, (known, waited)
+
+
 def test_covers_that_wait_for_youtube_hold_up_nothing_else(client, tmp_path, monkeypatch):
     song = tmp_path / "lib" / "A" / "x.m4a"
     song.parent.mkdir(parents=True)

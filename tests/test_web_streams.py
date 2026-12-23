@@ -418,6 +418,16 @@ def test_a_sleep_timer_that_ends_in_a_silence_keeps_this_speaker_silent(engine, 
     assert got == {"quiet": True, "later": {"sounds": False, "timer": 0}, "sounds": True}, "until Play"
 
 
+def test_a_sleep_timer_set_anew_or_turned_off_leaves_the_music_on():
+    got = page("chromium", START + """
+    setSleep(15); setSleep(60); await minutes(20);
+    const anew = audio.sounds;
+    setSleep(null); await minutes(60);
+    return { anew, off: audio.sounds };
+    """, CLOCK + fn("setSleep"))
+    assert got == {"anew": True, "off": True}
+
+
 OVER = {  # a server that was away for minutes ends the jam, or no longer knows it
     "ended": 'polls.pop()(answer({ ...say(), state: "ended", reason: "host_lost" }));',
     "forgotten": 'polls.pop()({ ok: false, status: 404, json: async () => ({ error: "No such jam" }) });',

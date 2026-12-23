@@ -3164,6 +3164,8 @@ impl App {
                 Task::perform(
                     async move {
                         let c = Client::new(&base, None).map_err(err)?;
+                        let base = c.moved_to().await.map_err(err)?.unwrap_or(base);
+                        let c = Client::new(&base, None).map_err(err)?;
                         let l = c.login(&user, &pass).await.map_err(|e| match e {
                             tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
                             tapedeck_core::Error::Status(429) => "Too many tries. Wait 10 minutes.".to_owned(),
@@ -9155,6 +9157,27 @@ mod tests {
         let _ = app.update(Message::Go(Route::Discover));
         let _ = app.update(Message::Go(Route::Login));
         assert!(matches!(app.login_health, Load::Loading));
+    }
+
+    /// music.example.com, typed as in a browser: a proxy there only sends http on to https. The password goes to the address that
+    /// answers, never to the first one, and that address is kept. (Two ports stand in for http and https.)
+    #[test]
+    fn signing_in_at_an_address_that_sends_on_goes_to_the_one_that_answers() {
+        let at = |c: &Client| c.url("", &[]).as_str().trim_end_matches('/').to_owned();
+        let inside = at(&answering("200 OK", serde_json::json!({ "ok": true, "name": "tapedeck", "token": "tok" })).0);
+        for moved in ["301 Moved Permanently", "308 Permanent Redirect"] {
+            let (outside, asked) = answering(format!("{moved}\r\nLocation: {inside}/api/health").leak(), serde_json::json!({}));
+            for typed in [at(&outside), inside.clone()] {
+                let (mut app, _) = test_app();
+                let _ = app.update(Message::SignOut);
+                let _ = app.update(Message::LoginField(LoginField::Base, typed.replace("http://", "")));
+                let _ = app.update(Message::LoginField(LoginField::Password, "maya-pass-1".into()));
+                let Some(Message::LoginDone(Ok(s))) = run(app.update(Message::LoginSubmit), 1).pop() else { panic!("{moved}: not signed in at {typed}") };
+                assert_eq!(s.base, inside, "{moved}: {typed}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|(line, _)| line == "GET /api/health"), "{moved}: the password went to the address that only sends on: {asked:?}");
+        }
     }
 
     #[test]

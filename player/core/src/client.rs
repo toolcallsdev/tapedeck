@@ -346,6 +346,20 @@ impl Client {
         self.http_get_open("api/health").await
     }
 
+    /// Where a request to this address ends up, when that is another one: a proxy in front of the server often only sends http on
+    /// to https. Sign in there, because a password sent here crosses the network in plain text and may be lost with the redirect,
+    /// and the token is never passed on.
+    pub async fn moved_to(&self) -> Result<Option<String>, Error> {
+        let asked = self.url("api/health", &[]);
+        let resp = self.http.get(asked.clone()).send().await?;
+        let at = resp.url().clone();
+        if at == asked || (asked.scheme() == "https" && at.scheme() != "https") {
+            return Ok(None);
+        }
+        Self::decode::<Health>(resp).await?; // no password for a page that is not Tapedeck's
+        Ok(at.as_str().strip_suffix("/api/health").map(str::to_owned))
+    }
+
     async fn http_get_open<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         let req = self.http.get(self.url(path, &[]));
         // A dead LAN address would otherwise wait for the OS connect timeout (about a minute).

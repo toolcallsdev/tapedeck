@@ -410,7 +410,6 @@ impl Queue {
             return vec![Effect::Toast(format!("Already in the queue: {}", t.title))];
         }
         // Chosen by hand, so it is the listener's from now on, also when Autoplay had picked it.
-        self.auto.remove(id);
         if let Some(from) = found {
             if next {
                 return self.play_next(from);

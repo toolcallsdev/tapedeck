@@ -739,6 +739,9 @@ pub struct Profile {
     pub top_artists: Vec<TopArtist>,
     #[serde(default)]
     pub top_songs: Vec<PlayedTrack>,
+    /// How many playlists there are: `playlists` holds only the newest of them.
+    #[serde(default)]
+    pub playlist_count: u32,
     #[serde(default)]
     pub playlists: Vec<PlaylistCard>,
     #[serde(default)]

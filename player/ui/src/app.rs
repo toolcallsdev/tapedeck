@@ -10700,6 +10700,7 @@ mod tests {
             stats: ProfileStats { minutes_week: 812, streak_days: 9, plays_week: 214, downloads: 63 },
             top_artists: vec![TopArtist { name: "SZA".into(), artist_id: Some("UCsza".into()), cover: Some("https://x/a".into()), plays: 97 }],
             top_songs: vec![PlayedTrack { track: snooze.clone(), plays: 27, ts: 0.0 }],
+            playlist_count: 1,
             playlists: vec![PlaylistCard {
                 id: "td-1".into(),
                 name: "Late drive".into(),

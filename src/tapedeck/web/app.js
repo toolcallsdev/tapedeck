@@ -40,7 +40,8 @@ async function api(path, opts = {}) {
     setOffline(true);
     throw err;
   }  // the server could not be reached at all
-  setOffline(false);
+  // A proxy (Tailscale serve) answers 502 to 504 for a server that is gone, and so does Tapedeck when YouTube fails: ask which.
+  if (res.status < 500) setOffline(false); else reachable().then((up) => setOffline(!up));
   if (res.status === 401) { if (TOKEN === asked) signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status, needs: data.needs });

@@ -68,6 +68,7 @@ const setInterval = (f) => { timers.set(++timerId, f); return timerId; }, clearI
 const fiveSeconds = async () => { for (const f of [...timers.values()]) f(); await settle(); };
 Date.now = () => realNow() + ahead;
 const fetch = async (path) => {
+  if (server.refuses && path !== "/api/health") return { ok: false, status: 502, json: async () => ({ error: "YouTube refused" }) };
   if (server.up) return { ok: true, status: 200, json: async () => (path === "/api/health" ? { name: "tapedeck", host: "mac" } : []) };
   if (server.proxy) return { ok: false, status: 502, json: async () => JSON.parse("") };  // Tailscale Serve answers for it: an empty 502
   throw new TypeError("Failed to fetch");
@@ -224,3 +225,38 @@ def test_play_takes_up_a_song_that_was_paused_while_the_server_was_away(engine):
     return now();
     """)
     assert got == {"sounds": True, "at": 60}
+
+
+proxied = pytest.mark.parametrize("proxy", [False, True], ids=["direct", "behind a proxy"])  # Tailscale Serve: it answers 502 for a server that is gone
+
+
+@engines
+@proxied
+def test_a_song_waits_for_a_server_that_restarts(engine, proxy):
+    got = page(engine, f"server.proxy = {json.dumps(proxy)};" + BREAKS_OFF + """
+    await api("/api/jams").catch(() => {}); await settle();  // an open page asks this every 10 seconds
+    const away = { banner: !banner.hidden, streams: streams.length };
+    await comesBack();
+    return { away, ...now() };
+    """)
+    assert got == {"away": {"banner": True, "streams": 1}, "sounds": True, "at": 100}
+
+
+@proxied
+def test_a_page_opened_during_a_restart_loads_once_the_server_is_back(proxy):
+    got = page("chromium", f"server.proxy = {json.dumps(proxy)}; server.up = false;" + """
+    await api("/api/feed").catch(() => { broken.on = true; }); await settle();
+    const away = !banner.hidden;
+    await comesBack();
+    return { away, pages, banner: !banner.hidden };
+    """)
+    assert got == {"away": True, "pages": 1, "banner": False}
+
+
+def test_an_error_of_the_server_itself_does_not_count_as_away():
+    got = page("chromium", """
+    server.refuses = true;  // YouTube said no: a 502 from Tapedeck, whose health is fine
+    const err = await api("/api/search?q=x").catch((e) => e.message); await settle();
+    return { err, banner: !banner.hidden };
+    """)
+    assert got == {"err": "YouTube refused", "banner": False}

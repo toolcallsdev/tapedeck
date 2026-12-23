@@ -2559,6 +2559,7 @@ function planExport(files) {
   if (files.length > IMPORT_FILES_MAX) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
   const picked = files.filter(wantedFile);
   const skipped = files.filter((f) => libraryLike(f) && f.size > IMPORT_FILE_MAX).map((f) => f.webkitRelativePath || f.name);
+  if (!picked.length && skipped.length) throw new Error(`${skipped.join(", ")}: too large to send like this. Choose the zip your music service sent you, or zip the file and choose that.`);
   if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
   const size = picked.reduce((a, f) => a + f.size, 0);
   if (size > IMPORT_SEND_MAX) throw new Error("Those files are too large to be a music library. Choose the zip your music service sent you instead.");

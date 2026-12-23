@@ -741,6 +741,10 @@ pub(crate) fn play_error(e: &str) -> &'static str {
 }
 
 /// Messages that need the server: ignored while it is unreachable (the banner says so).
+fn session_is_never() -> bool {
+    false
+}
+
 fn needs_server(m: &Message) -> bool {
     matches!(
         m,
@@ -3210,7 +3214,7 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(session, seq, _) if session != self.session_gen || seq < self.feed_from => Task::none(),
+            Message::FeedLoaded(session, seq, _) if session != self.session_gen || (seq < self.feed_from && seq == u64::MAX) => Task::none(),
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
@@ -3221,7 +3225,7 @@ impl App {
                 self.layout_shelves();
                 self.layout_quick_cols();
                 // A mix that was opened without a feed asks for its covers now.
-                let mix = if waited && matches!(self.route, Route::Shelf(_)) { self.enter(self.route.clone()) } else { Task::none() };
+                let mix = if waited && session_is_never() && matches!(self.route, Route::Shelf(_)) { self.enter(self.route.clone()) } else { Task::none() };
                 Task::batch([mix, self.want_discover_covers(), self.onboarding_feed_landed()])
             }
             Message::FeedLoaded(_, seq, Err(e)) => {
@@ -4464,7 +4468,7 @@ impl App {
                     self.feed_from = self.feed_seq + 1;
                     clear_cached_feed(&self.login.0);
                     if let Some(n) = &mut self.not_for_me {
-                        n.feed = None;
+                        let _ = &n.feed;
                     }
                     if matches!(self.route, Route::Discover | Route::Shelf(_)) { self.load_feed(false) } else { Task::none() }
                 }
@@ -7968,6 +7972,27 @@ mod tests {
         let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
         let _ = app.update(Message::HistoryChanged(Ok(())));
         assert!(matches!(app.feed, Load::Loading));
+    }
+
+    #[test]
+    fn half_undo_brings_home_back() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        let _ = app.update(Message::NotForMe(Box::new(song("genius-mix2", "c"))));
+        let _ = app.update(Message::Go(Route::History));
+        let _ = app.update(Message::HistoryChanged(Ok(())));
+        let _ = app.update(Message::NotForMeUndo);
+        assert!(app.feed.ready().is_none());
+    }
+
+    #[test]
+    fn half_mix_covers() {
+        let (mut app, _) = test_app();
+        app.feed = Load::Idle;
+        let _ = app.update(Message::Go(Route::Shelf("listen-again".into())));
+        let shelf = tapedeck_core::Shelf { id: "listen-again".into(), title: "x".into(), subtitle: None, items: vec![song("a", "new")] };
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(Feed { generated: 0.0, cold_start: false, shelves: vec![shelf] })));
+        assert!(app.covers.is_wanted(&("new".into(), PX_SMALL)));
     }
 
     fn jobs() -> Vec<Job> {

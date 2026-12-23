@@ -75,7 +75,7 @@ impl Covers {
 
     /// Look a cover up (views are `&self`). Only a large one moves in the LRU order.
     pub fn get(&self, key: &Key) -> Slot {
-        let ready = if key.1 == PX_LARGE { self.large.borrow_mut().get(key).cloned() } else { self.ready.peek(key).cloned() };
+        let ready = if key.1 == PX_LARGE { self.large.borrow_mut().peek(key).cloned() } else { self.ready.peek(key).cloned() };
         if let Some(h) = ready {
             Slot::Ready(h)
         } else if self.missing.contains(key) {

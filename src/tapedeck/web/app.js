@@ -510,7 +510,9 @@ slider($("#volume"));
 slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
 const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
-const PRESSED = new Map();  // video id -> liked or not, as changed on this page: what the server answered before that doesn't undo it
+// video id -> liked or not, as changed on this page. It wins over every answer of the server, for one may be from before the
+// press; so a change made on another device after it shows here only after a reload.
+const PRESSED = new Map();
 const isLiked = (t) => !!(t && (PRESSED.get(t.video_id) ?? (t.liked || LIKED.has(t.video_id))));
 // A name that leads somewhere: the artist's page, the album's.
 const linked = (href, text, cls = "") => (href ? h("a", { class: `quiet ${cls}`, href, text }) : h("span", { class: cls, text }));
@@ -1212,27 +1214,30 @@ for (const ev of ["wheel", "touchmove"]) lyrBox.addEventListener(ev, () => { mov
 
 function toggleLike(t, b = null) {
   if (!t || !t.video_id) return;
-  const on = !isLiked(t);
+  const on = !isLiked(t), known = PRESSED.has(t.video_id);
   showLiked(t, on, b);
   // An unliked row leaves Liked Songs 120 ms later.
   if (location.hash === "#/library/likes" && !on) takeOffPage((x) => x.video_id === t.video_id);
   toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: async () => { await toggleLike(t); if (location.hash === "#/library/likes") route(); } });
-  return saveLike(t, on);
+  return saveLike(t, on, known);
 }
 // Presses on one song are sent one after the other, so the last one is what the server keeps. When that one can't be saved,
 // the heart goes back to what the server has.
-const SAVING = new Map();  // video id -> { has: liked on the server, last: the newest press }, while a press is on its way
-function saveLike(t, on) {
-  const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, last: Promise.resolve() };
+// video id -> { has: liked on the server, known: a press saved it so, not just what the heart showed, last: the newest press }, while a press is on its way
+const SAVING = new Map();
+function saveLike(t, on, known) {
+  const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, known, last: Promise.resolve() };
   SAVING.set(id, s);
   const mine = s.last.then(async () => {
     try {
       if (TOKEN !== asked) return;
       await api("/api/events", { method: "POST", body: { track: t, event: on ? "like" : "unlike" } });
       s.has = on;
+      s.known = true;
     } catch (err) {
       if (s.last !== mine || TOKEN !== asked) return;
       showLiked(t, s.has);
+      if (!s.known) PRESSED.delete(id);  // the heart may have been wrong: the server's next answer says
       if (!on && location.hash === "#/library/likes") { NAV.want = view.scrollTop; route(); }  // its row had left
       toast(plainError(err), true);
     } finally { if (s.last === mine) SAVING.delete(id); }

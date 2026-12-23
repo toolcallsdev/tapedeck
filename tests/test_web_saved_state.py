@@ -190,6 +190,16 @@ def test_an_empty_heart_likes_the_song_after_it_was_unliked_in_the_player():
     assert (got["heart"], got["shown"], got["server"]) == (True, True, True)
 
 
+def test_a_heart_that_was_not_saved_after_an_unlike_leaves_the_other_copies_unliked():
+    got = pressed(True, """
+    const row = song();
+    toggleLike(t); await settle();
+    server.saves = false; toggleLike(t); await settle();
+    said.push(isLiked(row));
+    """)
+    assert got["said"] == ["Removed from Liked Songs", "Added to Liked Songs", "error", False]
+
+
 # Liked Songs as the page draws it: its rows and buttons can be found, pressed and taken away.
 LIKED_SONGS = """
 const inside = (el) => el.shown.flat(9).filter((x) => x && x.shown).flatMap((x) => [x, ...inside(x)]);
@@ -268,6 +278,20 @@ def test_opened_while_the_server_sleeps_everything_is_there_when_it_wakes(first)
     assert got["awake"] == {"banner": False, "sidebar": ["Liked Songs", "Downloads", "Road trip"], "heart": True, "admin": True, "backrooms": True}
 
 
+def test_a_heart_pressed_while_the_server_slept_shows_what_is_saved_when_it_wakes():
+    got = pressed(False, """
+    server.likes.add(t.video_id);  // liked before, which a page opened now can't know
+    server.up = false;
+    start(); await settle();
+    toggleLike(t); await settle();
+    said.push(hearts[0].on);
+    server.up = true;
+    await later();
+    """)
+    assert got["said"] == ["Added to Liked Songs", "error", False]
+    assert (got["heart"], got["shown"], got["count"], got["server"]) == (True, True, 1, True)
+
+
 @pytest.mark.parametrize("liked", [False, True], ids=["like", "unlike"])
 @pytest.mark.parametrize("when", ["after the likes were read", "still on its way to the server"])
 def test_a_heart_pressed_while_the_library_loads_stays_as_pressed(liked, when):
@@ -298,16 +322,18 @@ def test_the_menu_of_a_playlist_plays_the_songs_that_are_in_it_now():
     """) == [[], ["Harbour", "Lantern"]]
 
 
-def test_the_next_person_to_sign_in_sees_all_of_your_library():
+def test_the_next_person_to_sign_in_sees_all_of_their_library_and_only_their_hearts():
     got = page("""
     start(); await settle();
     LIB.filter = "artists"; renderLibrary();  // Maya presses the Artists chip, then signs out
-    const maya = sidebar;
+    toggleLike(song()); await settle();
+    const maya = [sidebar, hearts[0].on];
     server.playlists = [{ id: "td-2", name: "Gym", count: 3, created: 1, state: "ready" }];
+    server.likes.clear();
     TOKEN = "sara"; start(); await settle();
-    console.log(JSON.stringify([maya, sidebar]));
+    console.log(JSON.stringify([maya, [sidebar, hearts[0].on]]));
     """)
-    assert got == [[], ["Liked Songs", "Downloads", "Gym"]]
+    assert got == [[[], True], [["Liked Songs", "Downloads", "Gym"], False]]
 
 
 # Signing out as it is, in a browser that keeps what is saved for every tab.

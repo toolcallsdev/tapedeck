@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from tapedeck import store
 from tapedeck.library import Log
 from tapedeck.store import Store, close_thread_conns, connect
 
@@ -875,3 +876,33 @@ def test_recap_merges_non_null_metadata_preserves_comma_artists_and_dedupes_per_
     top_artists = {a["name"]: a["plays"] for a in r["top_artists"]}
     assert top_artists == {"Tyler, The Creator": 1, "Artist A": 1, "Dup Band": 1}
     assert r["artists"] == 3
+
+
+def test_a_new_database_is_written_to_only_once_it_is_set_up(tmp_path, monkeypatch):
+    """Two first requests of a fresh server: one wrote while the other switched the file to WAL, which then failed as locked."""
+    class Held:  # the lock around the set-up, whose first holder stays in it until told to go on
+        def __init__(self):
+            self.lock, self.inside, self.go = threading.Lock(), threading.Event(), threading.Event()
+
+        def __enter__(self):
+            self.lock.acquire()
+            if not self.inside.is_set():
+                self.inside.set()
+                self.go.wait(10)
+
+        def __exit__(self, *_):
+            self.lock.release()
+
+    held, opened = Held(), threading.Event()
+    monkeypatch.setattr(store, "_WAL_LOCK", held)
+    path = tmp_path / "t.db"
+    first = threading.Thread(target=Store, args=(path,))
+    second = threading.Thread(target=lambda: (Store(path), opened.set()))
+    first.start()
+    assert held.inside.wait(10)
+    second.start()
+    assert not opened.wait(0.5), "the second one waits"
+    held.go.set()
+    first.join(10)
+    second.join(10)
+    assert opened.is_set()

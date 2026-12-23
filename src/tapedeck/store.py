@@ -105,12 +105,12 @@ class _Conn(sqlite3.Connection):
 
 
 def _open_conn(path: Path) -> sqlite3.Connection:
-    existed = path.exists()
-    db = sqlite3.connect(path, timeout=30, check_same_thread=False, factory=_Conn)
-    db.row_factory = sqlite3.Row
-    if not existed:
-        with _WAL_LOCK:
+    with _WAL_LOCK:  # nobody writes to a new file before it is switched to WAL: the switch would fail as locked
+        existed = path.exists()
+        db = sqlite3.connect(path, timeout=30, check_same_thread=False, factory=_Conn)
+        if not existed:
             db.execute("PRAGMA journal_mode=WAL")
+    db.row_factory = sqlite3.Row
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA temp_store=MEMORY")
     db.execute("PRAGMA cache_size=-16000")

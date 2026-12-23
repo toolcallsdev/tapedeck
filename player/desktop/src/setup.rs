@@ -148,7 +148,7 @@ pub struct Prepared {
     reused: bool,
     /// The build `current` pointed at before this run switched it (only set when the switch happened).
     previous: Option<String>,
-    /// The new runtime failed its import check; the previous one is still in place (F8).
+    /// The new runtime didn't unpack, failed its import check or never answered; the previous one is still in place (F8).
     upgrade_failed: bool,
 }
 
@@ -536,7 +536,11 @@ fn prepare(
     };
     match staged.and_then(|s| local::activate_runtime(&p, &s)) {
         Ok(()) => Ok(Prepared { previous, ..Default::default() }),
-        Err(LocalError::Runtime(_)) if previous.is_some() => Ok(Prepared { upgrade_failed: true, ..Default::default() }),
+        // Whatever went wrong (a failed check, a full disk), the installed server is still the current one: go on with it.
+        Err(e) if previous.is_some() && local::current_build(&p) == previous && local::runtime_dir(&p).is_dir() => {
+            eprintln!("setup: the server stays on the previous version: {e}");
+            Ok(Prepared { upgrade_failed: true, ..Default::default() })
+        }
         Err(e) => Err(fail(e)),
     }
 }
@@ -960,7 +964,7 @@ impl Setup {
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
                     self.welcomed = false;
-                    // The runtime unpacked in the background is not needed: stop it, or Trash what it staged.
+                    // The runtime unpacked in the background is not needed: stop it, or delete what it staged.
                     if let Some(u) = self.unpack.take() {
                         u.discard();
                     }

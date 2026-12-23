@@ -902,9 +902,10 @@ fn process_alive(pid: u32) -> bool {
 /// install it.
 const OTHER_STAGED_KEEP: Duration = Duration::from_secs(24 * 3600);
 
-/// Before an unpack: moves leftover partial folders of ended processes, unchecked staged folders, and other builds'
-/// checked staged runtimes older than `OTHER_STAGED_KEEP` to the Trash. Never `current`, an installed build or a
-/// partial folder another running unpack is writing.
+/// Before an unpack: deletes leftover partial folders of ended processes, unchecked staged folders, and other builds'
+/// checked staged runtimes older than `OTHER_STAGED_KEEP`. Never `current`, an installed build or a partial folder
+/// another running unpack is writing. Deleted, like every copy that was never in use, because the Trash keeps the
+/// space: on a full disk each try would leave less room for the next.
 fn sweep_stale(root: &Path, build: &str) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for e in rd.flatten() {
@@ -915,7 +916,7 @@ fn sweep_stale(root: &Path, build: &str) {
             None => stale_partial(&name),
         };
         if stale {
-            let _ = to_trash(&e.path());
+            let _ = fs::remove_dir_all(e.path());
         }
     }
 }
@@ -923,7 +924,7 @@ fn sweep_stale(root: &Path, build: &str) {
 /// Unpack and check the bundled runtime into `runtime/<build>.staged` without touching the running server or
 /// `current`, so it can run while the person is still on the first setup screen. Each unpack writes its own
 /// `<build>.partial-<pid>-<n>` folder; a checked `.staged` folder (from an earlier run, or from another unpack that
-/// finished first) is used as it is. `cancel` stops the unpack and moves its partial folder to the Trash.
+/// finished first) is used as it is. `cancel` stops the unpack and deletes its partial folder.
 pub fn stage_runtime(
     bundle_resources: &Path,
     p: &Paths,
@@ -949,18 +950,18 @@ pub fn stage_runtime(
     to_trash(&partial)?;
     fs::create_dir_all(&partial)?;
     if let Err(e) = fill_partial(&archive, &partial, progress, cancel) {
-        let _ = to_trash(&partial);
+        let _ = fs::remove_dir_all(&partial);
         return Err(e);
     }
     if let Err(e) = fs::rename(&partial, &staged.dir) {
         if checked(&staged.dir) {
             // Another unpack of the same build finished first: use its checked folder.
-            let _ = to_trash(&partial);
+            let _ = fs::remove_dir_all(&partial);
         } else {
             // An unchecked leftover the sweep couldn't move (a file held open on Windows): try once more.
             let retried = to_trash(&staged.dir).is_ok() && fs::rename(&partial, &staged.dir).is_ok();
             if !retried {
-                let _ = to_trash(&partial);
+                let _ = fs::remove_dir_all(&partial);
                 return Err(LocalError::Io(format!(
                     "could not replace {} ({e}); move it to the Trash and try again",
                     staged.dir.display()
@@ -1015,9 +1016,9 @@ fn fill_partial(archive: &Path, partial: &Path, progress: &AtomicU32, cancel: &A
     Ok(())
 }
 
-/// Moves a staged runtime nobody will use (the person chose "Connect to a server") to the Trash.
+/// Deletes a staged runtime nobody will use (the person chose "Connect to a server").
 pub fn discard_staged(s: &Staged) -> Result<(), LocalError> {
-    to_trash(&s.dir)
+    Ok(fs::remove_dir_all(&s.dir)?)
 }
 
 /// True when the bundle carries a runtime for this CPU that differs from the installed one.
@@ -1089,8 +1090,8 @@ impl Unpack {
         }
     }
 
-    /// Stops a running unpack (tar is killed, its partial folder goes to the Trash), and moves a finished one's
-    /// staged runtime to the Trash, on its own thread because an import check under way can take a few seconds.
+    /// Stops a running unpack (tar is killed, its partial folder is deleted), and deletes a finished one's staged
+    /// runtime, on its own thread because an import check under way can take a few seconds.
     pub fn discard(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         self.cancel.store(true, Ordering::Relaxed);
         let u = Arc::clone(self);

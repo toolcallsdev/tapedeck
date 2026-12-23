@@ -23,6 +23,7 @@ from typing import Self
 
 from . import config, sealed
 from .match import norm, song_key
+from .models import UNTITLED
 from .privacy import key
 
 OPINIONS = ("like", "unlike", "dislike")  # of one song, the latest one counts
@@ -37,6 +38,7 @@ def hour_at(ts: float, tz_offset_min: int | None) -> int:
     return (time.localtime(ts) if tz_offset_min is None else time.gmtime(ts - tz_offset_min * 60)).tm_hour
 
 
+MORE_SONGS = "?"  # among the songs of a hidden album: some of them got no answer yet
 RULE_KINDS = ("song", "artist", "album")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
@@ -83,9 +85,29 @@ def _thread_pool() -> tuple[dict[tuple[int, int], tuple[sqlite3.Connection, Path
     return pool
 
 
+class _Conn(sqlite3.Connection):
+    """Python begins a transaction before a write runs, and leaves it open when the write is refused (a value SQLite can't
+    hold, a database busy for too long). It must not stay: this thread's next _write_tx would join it and never commit."""
+
+    def _run(self, statement: Callable, *args) -> sqlite3.Cursor:
+        outer = self.in_transaction
+        try:
+            return statement(*args)
+        except BaseException:
+            if not outer and self.in_transaction:
+                self.rollback()
+            raise
+
+    def execute(self, *args) -> sqlite3.Cursor:
+        return self._run(super().execute, *args)
+
+    def executemany(self, *args) -> sqlite3.Cursor:
+        return self._run(super().executemany, *args)
+
+
 def _open_conn(path: Path) -> sqlite3.Connection:
     existed = path.exists()
-    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False, factory=_Conn)
     db.row_factory = sqlite3.Row
     if not existed:
         with _WAL_LOCK:
@@ -272,6 +294,9 @@ def _check_password(password) -> str:
     return password
 
 
+PLAYLIST_END = 1e9  # the slot every app sends for "at the end"
+
+
 def _check_slot(slot) -> float:
     if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
         raise ValueError("slot must be a finite number >= 0")
@@ -419,6 +444,8 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,"
                 " ref TEXT, label TEXT, created REAL, account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key))"
             ),
+            # The songs on a hidden album (`rule`). In a table of its own, so an older Tapedeck can still open the database.
+            "CREATE TABLE IF NOT EXISTS private_songs (rule INTEGER NOT NULL, video_id TEXT NOT NULL, PRIMARY KEY (rule, video_id))",
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
             "CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL)",
             (
@@ -1159,6 +1186,10 @@ class Store:
                               (self.account, playlist_id, track["video_id"])).fetchone()
             if held:
                 return held[0]
+            if slot_f >= PLAYLIST_END:  # an import numbers on from the last song, so it can be past that slot already
+                top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                                 (self.account, playlist_id)).fetchone()[0]
+                slot_f = max(slot_f, top + 1)
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",
@@ -1577,6 +1608,8 @@ class Store:
                 "imported": 0, "artists_json": artists_json, "via": via})
 
     def _put_event(self, db: sqlite3.Connection, e: dict) -> None:
+        if odd := [k for k, v in e.items() if not sealed.fits(v)]:
+            raise ValueError(f"{', '.join(odd)} must be text")
         if key_ := self._writing_key():
             sealed.put_event(db, key_, e)
         else:
@@ -1584,7 +1617,7 @@ class Store:
                        (self.account, *e.values()))
 
     def history(self, n: int) -> list[dict]:
-        return [dict(r) for r in self.heard.execute(
+        return [{**dict(r), "title": r["title"] or UNTITLED} for r in self.heard.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
             " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
 
@@ -1690,7 +1723,7 @@ class Store:
                 "playlists": playlists,
                 "followed_artists": self.followed_artists(),
                 "picks": self.picks(),
-                "private_rules": self.rules() if include_private_rules else [],
+                "private_rules": self.plain_rules() if include_private_rules else [],
             }
         finally:
             if started_tx and db.in_transaction:
@@ -1767,7 +1800,7 @@ class Store:
             for r in rows:
                 vid = r["video_id"]
                 merged[vid] = _merge_event_track(merged.get(vid), r)
-        return [(when[v], merged[v]) for v in ids if v in merged]
+        return [(when[v], {**merged[v], "title": merged[v]["title"] or UNTITLED}) for v in ids if v in merged]
 
     def history_summary(self, keep: set[str] | None = None) -> dict:
         """Per song: last play time and local play hours; per artist, and per kind of pick over
@@ -1815,12 +1848,13 @@ class Store:
         return True, json.loads(row["track"]) if row["track"] else None
 
     def xmatch_put(self, k: str, track: dict | None, now: float | None = None) -> None:
-        if self.encrypted:  # which songs are looked up follows from what this person plays: never on disk
-            sealed.matches.put(self._path, k, json.dumps(track) if track else None, now or time.time())
-            return
-        self.db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)",
-                        (k, json.dumps(track) if track else None, now or time.time()))
-        self.db.commit()
+        row = (k, json.dumps(track) if track else None, now or time.time())
+        if not self.encrypted:
+            with self._write_tx() as db:
+                if not self.encrypted:  # asked again: it can be turned on while this waits to write
+                    db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)", row)
+                    return
+        sealed.matches.put(self._path, *row)  # which songs are looked up follows from what this person plays: never on disk
 
     def prune_xmatch(self, now: float | None = None) -> int:
         """Delete expired xmatch cache rows older than XMATCH_TTL."""
@@ -1869,7 +1903,8 @@ class Store:
         # Every feed asks this, and thousands of songs can be liked: only those by the same artists are looked at closely.
         judged = ids | {r["video_id"] for r in self.heard.execute(
             "SELECT video_id, artist, artists_json FROM events WHERE account=? AND event='like' AND ts>=?", (self.account, since))
-            if latest[r["video_id"]][0] == "like" and theirs(r["artist"], r["artists_json"])}
+            if latest.get(r["video_id"], ("",))[0] == "like"  # one liked since `latest` was read counts the next time
+            and theirs(r["artist"], r["artists_json"])}
         songs: dict[str, tuple[float, str]] = {}
         named: dict[str, str] = {}  # video_id -> the song it is an upload of
         for t in self.titles(judged):
@@ -2033,7 +2068,7 @@ class Store:
         return [{k: v for k, v in a.items() if k != "last"} for a in top]
 
     def top_songs_since(self, since: float, n: int = 5) -> list[dict]:
-        """Songs by plays since `since`; a tie goes to the one played last."""
+        """Songs by plays since `since`; a tie goes to the one played last. A song nobody knows the title of is left out."""
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
             vid = r["video_id"]
@@ -2045,16 +2080,17 @@ class Store:
                 _merge_event_track(entry, r)
             entry["last"] = r["ts"]
             entry["plays"] += 1
-        top = sorted(out.values(), key=lambda s: (-s["plays"], -s["last"]))[:n]
+        top = sorted((s for s in out.values() if s["title"]), key=lambda s: (-s["plays"], -s["last"]))[:n]
         return [{k: v for k, v in s.items() if k != "last"} for s in top]
 
     def recent_songs(self, n: int = 5) -> list[dict]:
-        """The last `n` different songs played, newest first, with when."""
+        """The last `n` different songs played, newest first, with when. A play whose details couldn't be fetched has no
+        title: it is left out, the apps need one."""
         rows = self.heard.execute(
             "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM ("
             " SELECT ts, rowid AS rid, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
             " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
-            " FROM events WHERE account=? AND event='play' AND ts>=?"
+            " FROM events WHERE account=? AND event='play' AND ts>=? AND title<>''"
             ") WHERE rn = 1 ORDER BY ts DESC, rid DESC LIMIT ?",
             (self.account, time.time() - self.RECENT_DAYS * 86400, n),
         )
@@ -2231,8 +2267,20 @@ class Store:
 
     # ---- privacy rules ----------------------------------------------------------------------
     def rules(self) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT id, kind, key, ref, label, created FROM private WHERE account=? ORDER BY id",
-                                                 (self.account,))]
+        """`songs`: the ids of the songs on a hidden album, in one text; None until they are known (service.Deck.add_rule),
+        with MORE_SONGS while only a part of them is."""
+        return [dict(r) for r in self.db.execute("""SELECT id, kind, key, ref, label, created,
+            (SELECT group_concat(video_id, ' ') FROM private_songs WHERE rule=private.id) AS songs
+            FROM private WHERE account=? ORDER BY id""", (self.account,))]
+
+    def plain_rules(self) -> list[dict]:
+        """The rules as they were made, for their owner to look at."""
+        return [{k: v for k, v in r.items() if k != "songs"} for r in self.rules()]
+
+    def add_rule_songs(self, rule_id: int, video_ids: list[str]) -> None:
+        with self._write_tx() as db:  # nothing when the rule is gone by now
+            db.execute("DELETE FROM private_songs WHERE rule=? AND video_id=?", (rule_id, MORE_SONGS))
+            db.executemany("INSERT OR IGNORE INTO private_songs SELECT id, ? FROM private WHERE id=?", [(v, rule_id) for v in video_ids])
 
     def add_rule(self, kind: str, key: str, ref: str | None = None, label: str | None = None) -> dict:
         """kind song: key=video_id. artist: key=normalised name, ref=channel id. album: key=album id, ref=normalised title."""
@@ -2269,6 +2317,7 @@ class Store:
 
     def remove_rule(self, rule_id: int) -> bool:
         cur = self.db.execute("DELETE FROM private WHERE id=? AND account=?", (rule_id, self.account))
+        self.db.execute("DELETE FROM private_songs WHERE rule NOT IN (SELECT id FROM private)")
         self.db.commit()
         return cur.rowcount > 0
 

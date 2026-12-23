@@ -1,4 +1,14 @@
+import os
+import pwd
+from pathlib import Path
+
 from tapedeck import config
+
+
+def test_these_tests_have_a_home_and_a_data_folder_of_their_own():
+    """Not those of whoever runs them: their history and their sign-ins are in there."""
+    assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert config.data_dir().is_relative_to(Path.home()) and config.env_path().is_relative_to(Path.home())
 
 
 def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):

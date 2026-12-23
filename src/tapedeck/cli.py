@@ -167,8 +167,10 @@ def cmd_status(a) -> None:
     rows = deck.library(a.n)
     print(f"{deck.log.count() if deck.filter.owner else len(rows)} file(s) downloaded")
     for r in rows:
-        where = r["path"] if deck.filter.owner else f"{r['title']} — {', '.join(r['artists'])}"
-        print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {where}")
+        if deck.filter.owner:
+            print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {r['path']}")
+        else:  # an agent isn't told the job, the time or the path
+            print(f"  {r['title']} — {', '.join(r['artists'])}")
 
 
 def cmd_undo(a) -> None:

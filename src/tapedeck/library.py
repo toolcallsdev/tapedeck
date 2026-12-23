@@ -190,6 +190,8 @@ class Log:
                                WHERE status IS NULL""")
             # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
             self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
+            # the same for other people here, in a table of its own: 0.6.0 takes everything in `asked` for the agent's
+            self.db.execute("CREATE TABLE IF NOT EXISTS asked_people (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
             self.db.execute("CREATE INDEX IF NOT EXISTS files_vid ON files(video_id)")
             self.db.execute("CREATE INDEX IF NOT EXISTS files_job ON files(job)")
             if started_tx:
@@ -203,12 +205,16 @@ class Log:
         if self._owns_db and self._db is not None:
             self._db.close()
 
-    def ask(self, job: int, video_ids: list[str]) -> None:
-        self.db.executemany("INSERT OR IGNORE INTO asked VALUES (?,?)", [(job, v) for v in video_ids if v])
+    def ask(self, job: int, video_ids: list[str], actor: str = "agent") -> None:
+        table = "asked" if actor == "agent" else "asked_people"
+        self.db.executemany(f"INSERT OR IGNORE INTO {table} VALUES (?,?)", [(job, v) for v in video_ids if v])
         self.db.commit()
 
     def asked(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT video_id FROM asked")}
+
+    def asked_by(self, person: str) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT a.video_id FROM asked_people a JOIN jobs j ON a.job=j.id WHERE j.actor=?", (person,))}
 
     def job(self, job: int) -> dict | None:
         row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
@@ -244,8 +250,9 @@ class Log:
         return {r[0] for r in self.db.execute("SELECT video_id FROM files WHERE video_id IS NOT NULL")}
 
     def files(self, n: int | None = 200) -> list[dict]:
-        rows = [dict(r) for r in self.db.execute("SELECT * FROM files ORDER BY created DESC LIMIT ?",
-                                                 (-1 if n is None else n,))]
+        """`actor` is whose download brought the song (the first version named no one)."""
+        rows = [dict(r) for r in self.db.execute("""SELECT f.*, COALESCE(j.actor, 'owner') AS actor FROM files f
+                LEFT JOIN jobs j ON f.job=j.id ORDER BY f.created DESC LIMIT ?""", (-1 if n is None else n,))]
         for r in rows:  # phase-1 rows have only a path: Artist/Album/NN Title.m4a
             p = Path(r["path"])
             r["title"] = r.get("title") or re.sub(r"^\d{2} ", "", p.stem)

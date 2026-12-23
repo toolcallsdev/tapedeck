@@ -26,7 +26,7 @@ ORIGIN = "https://thebackrooms.app"
 TOKEN = re.compile(r"\Abr_app_[0-9a-f-]{36}\.[\w-]{43}\Z", re.IGNORECASE)
 USERNAME = re.compile(r"\A[a-z0-9_]{3,20}\Z")
 VIDEO = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
-UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]")
+UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff]")
 KEEPALIVE = 100.0  # seconds between updates while a song plays; Backrooms drops activity after 180
 DRIFT_MS = 2000  # a reported position this far from the expected one is a seek
 MAX_MS = 2147483647
@@ -66,7 +66,7 @@ def _origin(base) -> str | None:
 
 
 def _label(value) -> str | None:
-    """Backrooms takes at most 180 UTF-16 units with no control or direction-override characters."""
+    """Backrooms takes at most 180 UTF-16 units with no control, direction-override or half characters."""
     if not isinstance(value, str):
         return None
     out, left = [], 180
@@ -247,6 +247,14 @@ def report(account: str, now, clock: float | None = None) -> dict:
         return {"shared": True}
 
 
+def recheck(account: str) -> None:
+    """After a new privacy rule: take the song down if it is hidden now. No device reports one that simply plays on."""
+    with _acct_lock(account):
+        link, seen = Store(account=account).backrooms(), _seen.get(account)
+        if link and seen and seen.get("id") and _private(account, seen["id"]):
+            _clear(account, link)
+
+
 def tick(clock: float | None = None) -> int:
     """Keep each playing song alive in Backrooms until its end; a sleeping phone page sends nothing."""
     at = time.monotonic() if clock is None else clock
@@ -271,7 +279,7 @@ def tick(clock: float | None = None) -> int:
             if not link or link["paused"]:
                 _pop_seen(account)
                 continue
-            if _private(account, body["itemId"]):  # a rule added while the song plays
+            if _private(account, body["itemId"]):  # a rule added while the song plays, from the command line
                 _clear(account, link)
                 continue
             fresh = {**body, "positionMs": pos}

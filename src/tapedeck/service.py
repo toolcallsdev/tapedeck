@@ -34,10 +34,19 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download, video_of
-from .models import Track, Unreachable
+from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
-from .store import MAY, OWNER, ImportRunning, Store, clean_display_name
+from .store import (
+    MAY,
+    MORE_SONGS,
+    OWNER,
+    ImportRunning,
+    Store,
+    _printable,
+    clean_display_name,
+    upkeep_thread,
+)
 from .streams import (  # noqa: F401 - re-exported constants/types for callers/tests
     BLOCKED_TRIGGER_EVERY,
     BOT_CHECK_TRIGGER_EVERY,
@@ -270,6 +279,22 @@ def check_video_id(vid) -> str:
     return vid
 
 
+def clean_song(track: dict) -> dict:
+    """A song a client sent, before other people's apps get it. They read one strict shape, and one song they can't read
+    costs them the whole list: text is text a JSON answer can carry, a length is whole seconds, anything else is None."""
+    def text(v):
+        return _printable(" ".join(v.split())).strip() if isinstance(v, str) else None
+    out = Track.from_dict(track).to_dict()
+    out |= {k: text(v) for k, v in out.items() if k not in ("artists", "artist_ids", "duration")}
+    out["artists"] = [a for a in map(text, out["artists"]) if a]
+    if "artist_ids" in out:
+        out["artist_ids"] = [text(i) for i in out["artist_ids"]]
+    d = out["duration"]
+    known = isinstance(d, (int, float)) and not isinstance(d, bool) and 0 < d < 86400
+    out["duration"] = int(d) if known else None
+    return out
+
+
 def clamp(n, lo: int, hi: int, default: int) -> int:
     try:
         n = int(n)
@@ -399,8 +424,8 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
     fetch = fetch or download
     config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, [*lost]
-    if job and actor == "agent":
-        log.ask(job, [t.video_id for t in tracks])
+    if job and actor != OWNER:
+        log.ask(job, [t.video_id for t in tracks], actor)
 
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
@@ -699,6 +724,22 @@ def resume_imports(runtime: Runtime | None = None, key: sealed.Key | None = None
     return started
 
 
+def learn_hidden_albums(stop: threading.Event, runtime: Runtime | None = None, every: float = 600.0) -> threading.Thread:
+    """While the server runs: ask for the songs of hidden albums that aren't all known yet, because YouTube Music didn't
+    answer when the album was hidden, or that was before this server kept them."""
+    def run():
+        while True:
+            try:
+                for rule in Store().rules():
+                    if rule["kind"] == "album" and MORE_SONGS in (rule["songs"] or MORE_SONGS):
+                        Deck("owner", runtime=runtime)._learn_songs(rule)
+            except Exception:
+                logger.exception("couldn't look for hidden albums")
+            if stop.wait(every):
+                return
+    return upkeep_thread("hidden-albums", run)
+
+
 def _playlist_name(name) -> str:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("a playlist needs a name")
@@ -735,7 +776,14 @@ class Deck:
         sources = self.runtime.shared_outside()
         if not isinstance(sources, outside.Sources):
             return sources
-        return sources.off_disk(lambda: Store(account=self.account).encrypted)
+
+        def keep(write) -> None:
+            store = Store(account=self.account)
+            if not store.encrypted:
+                with store._write_tx():
+                    if not store.encrypted:  # asked again: it can be turned on while this waits to write
+                        write()
+        return sources.off_disk(keep)
 
     def _prefetch_ids(self, video_ids) -> int:
         if self.runtime is _DEFAULT_RUNTIME:
@@ -755,6 +803,13 @@ class Deck:
     @cached_property
     def filter(self) -> Filter:
         return Filter(self.scope, self.rules_list, exempt=self.log.asked() if self.scope == "agent" else frozenset())
+
+    @cached_property
+    def _owners_rules(self) -> Filter | None:
+        """The owner's privacy rules when another person asks: they hide a song from everyone but the owner. One this person
+        asked for too isn't hidden: a download that is done and then not there would tell."""
+        rules = [] if self.scope != "owner" or self.admin else Store(account=OWNER).rules()
+        return Filter("agent", rules, exempt=self.log.asked_by(self.account)) if rules else None
 
     @cached_property
     def perms(self) -> dict:
@@ -791,7 +846,22 @@ class Deck:
     def _catalog(self, tracks: list[Track] | list[dict]) -> list[dict]:
         items = [t.to_dict() if isinstance(t, Track) else t for t in tracks]
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
-        return flt.catalog(items, self.log.owned(), self.store.liked())
+        return flt.catalog(items, self._owned(), self._liked())
+
+    def _owned(self) -> set[str]:
+        """The songs marked as downloaded for the one asking: for another person, none the owner hides; for an agent, none
+        at all while the owner keeps the library from it."""
+        if self.scope != "owner" and not self.perms.get("library"):
+            return set()
+        return self._shared_songs if self._owners_rules else self.log.owned()
+
+    @cached_property
+    def _shared_songs(self) -> set[str]:
+        """Kept for the request: judging a big library by the owner's rules is slow, and one search asks four times."""
+        return {r["video_id"] for r in self._library_rows()}
+
+    def _liked(self) -> set[str]:
+        return self.store.liked() if self.scope == "owner" or self.perms.get("likes") else set()
 
     def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
@@ -895,13 +965,20 @@ class Deck:
             raise NotFound("no lyrics for this song")
         return found
 
-    def album(self, album_id: str) -> dict:
+    def _spotify_album(self, album_id: str) -> tuple[str, list[Track]] | None:
+        """(name, songs as Spotify has them), or None when it isn't a Spotify album."""
         m = SPOTIFY_BROWSE_ID.fullmatch(album_id) if isinstance(album_id, str) else None
-        if m and m.group(1) == "album":
-            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/album/{m.group(2)}")
-            for t in wanted:
-                if t.artists:
-                    t.artists = outside._artists(t.artists[0])
+        if not m or m.group(1) != "album":
+            return None
+        name, wanted, _ = spotify.fetch(f"https://open.spotify.com/album/{m.group(2)}")
+        for t in wanted:
+            if t.artists:
+                t.artists = outside._artists(t.artists[0])
+        return name, wanted
+
+    def album(self, album_id: str) -> dict:
+        if found := self._spotify_album(album_id):
+            name, wanted = found
             tracks = self._resolve_tracks_parallel(wanted, limit=50)
             artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
             if not artists and tracks:
@@ -1121,8 +1198,8 @@ class Deck:
         # Judged on every answer, not when the feed was built: "Don't recommend this" works on the very next one.
         unwanted = self._unwanted()
         shelves = flt.feed([s for s in base["shelves"] if not (_named_after_its_song(s) and unwanted(s["seed"]))])
-        owned = self.log.owned()
-        liked = self.store.liked()
+        owned = self._owned()
+        liked = self._liked()
         # A cached feed can outlive the part of the day its row was built for: "Tonight" is not served at breakfast.
         part = daypart(time.time(), self.store.clock())
         shelves = [s for s in shelves if s.pop("daypart", part) == part]
@@ -1141,8 +1218,7 @@ class Deck:
         """Recently played and Jump back in, under Quick picks. Read from history on every open, because a cached feed
         would show what you had played half an hour ago. Listen again gives way to them."""
         no = self.store.disliked()
-        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no
-                 and t.get("title")]  # a play whose details couldn't be fetched has none, and the apps need one
+        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no]
         songs, albums = songs[:RECENT_ROW], self.store.recent_albums()
         rows = []
         if len(songs) >= 3:
@@ -1158,13 +1234,19 @@ class Deck:
         return [*shelves[:at], *rows, *shelves[at:]]
 
     def _library_rows(self) -> list[dict]:
+        files = self.log.files(None)
+        if self._owners_rules:  # the library is shared, except what the owner, or an agent for them, downloaded and hides
+            files = [r for r in files if r["actor"] not in (OWNER, "agent") or not self._owners_rules.hidden_file(r)]
         rows = [{"video_id": r["video_id"], "title": r["title"],
                  "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
-                 "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"), "job": r["job"],
-                 "path": r["path"], "created": r["created"]} for r in self.log.files(None)]
+                 "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"),
+                 # who asked for what is each person's own, and an admin sees this number on the owner's private downloads
+                 "job": r["job"] if self.admin or r["actor"] == self.actor else None,
+                 "path": r["path"], "created": r["created"]} for r in files]
         if self.scope == "owner":
             return rows
-        return self.filter.tracks(rows)  # filter first, then limit: limits must not reveal hidden rows
+        # filter first, then limit: limits must not reveal hidden rows
+        return [self.filter.track(r) for r in rows if not self.filter.hidden_file(r)]
 
     def library(self, n: int = 200) -> list[dict]:
         self._allowed("library", "your library")
@@ -1204,7 +1286,9 @@ class Deck:
         check_video_id(track.get("video_id"))
         if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
             raise ValueError("slot must be a number >= 0")
-        clean = Track.from_dict(track).to_dict()
+        clean = clean_song(track)
+        if not clean["title"]:
+            raise BadRequest("track needs a title and video_id")
         clean["kind"] = "song"
         if not (isinstance(clean.get("cover"), str) and clean["cover"].startswith("https://")):
             clean["cover"] = None  # other people's apps draw it: only a web picture, never a path or another scheme
@@ -1365,7 +1449,7 @@ class Deck:
         liked = self.store.liked_tracks()
         if self.scope != "owner":
             liked = self.filter.tracks(liked)
-        owned = self.log.owned()
+        owned = self._owned()
         return [{**t, "owned": t["video_id"] in owned, "liked": True} for t in liked]
 
     def dislikes(self, n: int = 200) -> list[dict]:
@@ -1661,6 +1745,8 @@ class Deck:
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
+        if track.get("title") == UNTITLED:  # an app plays it from History: the catalog may know its title by now
+            track = {**track, "title": None}
         agent_filter = Filter("agent", self.store.rules()) if self.admin else None
         raw_artists = track.get("artists")
         artists_valid = (
@@ -1843,12 +1929,30 @@ class Deck:
     def rules(self) -> list[dict]:
         self._owner_only("privacy rules")
         self._admin_only("privacy rules")  # they hide things from agents, who only ever see the owner account
-        return self.store.rules()
+        return self.store.plain_rules()
 
     def add_rule(self, kind: str, key: str, ref: str | None = None, label: str | None = None) -> dict:
         self._owner_only("privacy rules")
         self._admin_only("privacy rules")  # they hide things from agents, who only ever see the owner account
-        return self.store.add_rule(kind, key, ref, label)
+        rule = self.store.add_rule(kind, key, ref, label)
+        if kind == "album":
+            self._learn_songs(rule)
+        return rule
+
+    def _learn_songs(self, rule: dict) -> None:
+        """Keep which songs are on a hidden album: one that came from Search doesn't say what album it is on."""
+        try:
+            if found := self._spotify_album(rule["key"]):
+                wanted = found[1]
+                songs = [t["video_id"] for t in self._resolve_tracks_parallel(wanted, limit=len(wanted))]
+                if not all(self.store.xmatch_get(match_key(t.to_dict()))[0] for t in wanted):  # only answers are kept there
+                    songs.append(MORE_SONGS)
+            else:
+                songs = [t["video_id"] for t in self.album(rule["key"])["tracks"]]
+        except Exception as e:  # noqa: BLE001 - the rule holds for songs that name their album; learn_hidden_albums asks again
+            logger.warning("couldn't look up the songs on a hidden album: %s", type(e).__name__)
+            return
+        self.store.add_rule_songs(rule["id"], songs)
 
     def remove_rule(self, rule_id: int) -> bool:
         self._owner_only("privacy rules")
@@ -1861,7 +1965,7 @@ class Deck:
         if j.get("status") != "done" or not j.get("done"):
             return False  # labels of owner jobs with no files yet could name a private song or album
         rows = self.log.job_rows(j["id"])
-        return bool(rows) and not any(self.filter.hidden(r) for r in rows)
+        return bool(rows) and not (self.rules_list and self.filter.hides_download(j, rows))
 
     def jobs(self, n: int = 20) -> list[dict]:
         self._allowed("jobs", "download activity")
@@ -1947,7 +2051,7 @@ class Deck:
              "account": self.account,
              "permissions": self.perms}
         if self.scope == "owner":
-            s.update(downloads=self.log.count(), private_rules=len(self.rules_list),
+            s.update(downloads=len(self._library_rows()) if self._owners_rules else self.log.count(), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
                      library=str(config.library()), vpn_switch_requested=health["switch_requested"])
             if self.admin:

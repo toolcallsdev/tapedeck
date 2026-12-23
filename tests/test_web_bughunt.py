@@ -418,3 +418,16 @@ def test_a_playlist_whose_import_stopped_says_so(state, note):
     vMyPlaylist("td-1", true).then(() => { console.log(JSON.stringify(notes)); process.exit(); });  // or it looks again soon
     """)
     assert got == note
+
+
+def test_a_song_on_the_history_page_keeps_each_of_its_artists():
+    got = run(fn("vHistory") + """
+    const part = () => ({ querySelector: () => null, replaceChildren() {} });
+    const fresh = () => () => true, pillButton = part, pageHead = part, h = part, view = part(), loadingRows = () => [], dayLabel = () => "Today";
+    const failed = (err) => { throw err; };
+    const api = async () => [{ id: 1, ts: 1, event: "play", video_id: "aaaaaaaaaaa", title: "Duet", artist: "Ann, Bo", artists: ["Ann", "Bo"] }];
+    let tracks;
+    const songs = (list) => { tracks = list; };
+    vHistory().then(() => console.log(JSON.stringify(tracks)));
+    """)
+    assert [t["artists"] for t in got] == [["Ann", "Bo"]], "played from here, it counts for both"

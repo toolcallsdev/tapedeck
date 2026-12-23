@@ -1584,9 +1584,13 @@ class Store:
                        (self.account, *e.values()))
 
     def history(self, n: int) -> list[dict]:
-        return [dict(r) for r in self.heard.execute(
-            "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
+        rows = [dict(r) for r in self.heard.execute(
+            "SELECT rowid AS id, ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, event FROM events"
             " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
+        for r in rows:  # one from before the list was kept has only the text: not split, a name can have a comma
+            names = _row_artists({"artists_json": r.pop("artists_json"), "artist": None})
+            r["artists"] = names or ([r["artist"]] if r["artist"] else [])
+        return rows
 
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 

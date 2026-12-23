@@ -7767,6 +7767,16 @@ mod tests {
     }
 
     #[test]
+    fn a_history_entry_plays_as_the_song_by_each_of_its_artists() {
+        let played = |artists: &str| {
+            let e = format!(r#"{{"id": 1, "ts": 0.5, "title": "Duet", "artist": "Ann, Bo"{artists}, "event": "play"}}"#);
+            history_track(&serde_json::from_str(&e).unwrap()).artists
+        };
+        assert_eq!(played(r#", "artists": ["Ann", "Bo"]"#), ["Ann", "Bo"]);
+        assert_eq!(played(""), ["Ann, Bo"], "all an older server says");
+    }
+
+    #[test]
     fn history_groups_days_and_removes_rows() {
         let (mut app, _) = test_app();
         let now = crate::when::now_secs();

@@ -2357,7 +2357,7 @@ async function vHistory() {
       try { for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" }); toast(`Removed ${r.title} from history`); if (live()) vHistory(); } catch (err) { toast(err.message, true); }
     };
     view.replaceChildren(head, ...[...days].map(([day, list]) => {
-      const tracks = list.map((r) => ({ title: r.title, artists: r.artist ? [r.artist] : [], album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));
+      const tracks = list.map((r) => ({ title: r.title, artists: r.artists, album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));
       return h("section", { class: "day" }, h("h2", { class: "day-h", text: day }), songs(tracks, { alone: true, from: "Listening history", head: false, extra: (t, i) => [["trash", "Remove from history", forget(list[i])]], end: (t, i) => h("span", { class: "time", text: time(list[i]) }) }));
     }));
   } catch (err) { if (live()) view.replaceChildren(head, failed(err, vHistory)); }

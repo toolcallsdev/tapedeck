@@ -288,7 +288,8 @@ impl App {
                             answer(Msg::Seeded(r))
                         }));
                     }
-                    // Continue with a pasted link starts its import, unless that one is running or done; it keeps going on the next steps.
+                    // Continue with a pasted link starts its import, unless that one is running, done, or broke off half way (Return in the
+                    // field tries that again); it keeps going on the next steps.
                     Step::Playlists
                         if !skip
                             && !o.link.trim().is_empty()

@@ -3041,6 +3041,7 @@ impl App {
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
+                self.offline = None; // it answered, whatever the address used before did
                 self.route = Route::Discover;
                 Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status(), self.load_my_playlists(), self.load_sidebar(), self.social_load()])
             }
@@ -4818,6 +4819,8 @@ impl App {
                 _ => Task::none(),
             },
             Message::RetryNow => self.check_health_now(),
+            // Signed in meanwhile: this is the answer of the address used before.
+            Message::HealthChecked(_) if self.offline.is_none() => Task::none(),
             Message::HealthChecked(r) => match r {
                 Ok(_) => {
                     self.offline = None;
@@ -8139,6 +8142,23 @@ mod tests {
         assert!(app.offline.is_some_and(|o| !o.checking));
         let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
         assert!(app.offline.is_none());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.
+    #[test]
+    fn signing_in_at_a_new_address_ends_offline() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Err("network: connection refused".into())));
+        // A check of the old address still waits for its answer when the person signs out and in.
+        let _ = app.update(Message::RetryNow);
+        assert!(app.offline.is_some_and(|o| o.checking));
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::LoginDone(Ok(Session { base: "http://127.0.0.1:10".into(), token: "t2".into() })));
+        assert!(app.offline.is_none(), "it says that the address that just answered can't be reached");
+        let _ = app.update(Message::HealthChecked(Err("network: timed out".into())));
+        assert!(app.offline.is_none(), "the old address gave up only now");
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
     }

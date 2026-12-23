@@ -1,4 +1,5 @@
-//! macOS: CoreAudio's own list and its notifications for "a device came or went" and "the default changed".
+//! macOS: CoreAudio's own list and its notifications for "a device came or went", "the default changed" and, where the
+//! headphone jack and the speakers are one device, "the plug went in or out".
 //!
 //! Devices and their formats are asked for here and not through cpal, which tries each device as a microphone to learn
 //! what it can play: macOS refuses that for anything without one (kAudioUnitErr_InvalidPropertyValue), so AirPods and
@@ -10,7 +11,8 @@ use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use coreaudio_sys::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString,
+    AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDataSource,
+    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString,
     kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyRunLoop,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
@@ -81,6 +83,26 @@ fn output(id: AudioObjectID) -> Option<Output> {
     Some(Output { key: id.to_string(), name })
 }
 
+/// Where a built-in device plays: on Macs without a T2 chip the headphone jack and the speakers are two sources of one
+/// device, and a plug that goes in or out changes only this.
+fn source() -> AudioObjectPropertyAddress {
+    address(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput)
+}
+
+fn on_jack(id: AudioObjectID) -> bool {
+    get(id, &source(), 0u32) == Some(u32::from_be_bytes(*b"hdpn"))
+}
+
+/// `devices` are all that are connected, each with whether it plays on its headphone jack. Such a jack is an output of
+/// its own, and the device's speakers are still there.
+fn look_at(opened: Option<&Output>, devices: Vec<(Output, bool)>) -> Look {
+    let jack = |o: &Output| Output { key: format!("{}|jack", o.key), name: o.name.clone() };
+    let mut here: Vec<Output> = devices.iter().filter(|(_, on_jack)| *on_jack).map(|(o, _)| jack(o)).collect();
+    here.extend(devices.into_iter().map(|(o, _)| o));
+    let ours = opened.map(|o| here.iter().find(|h| h.key == jack(o).key).unwrap_or(o).clone());
+    Look { ours, here }
+}
+
 /// What the device runs at now, as float samples (its audio unit converts those to what the hardware takes). Asking for
 /// another rate fights the hardware: 44.1 kHz on 48 kHz speakers or AirPods stalled them (`StartIO` error 35).
 fn format(id: AudioObjectID) -> Option<cpal::SupportedStreamConfig> {
@@ -113,9 +135,12 @@ impl Watch {
             let none: *const c_void = std::ptr::null();
             let a = address(kAudioHardwarePropertyRunLoop, kAudioObjectPropertyScopeGlobal);
             AudioObjectSetPropertyData(kAudioObjectSystemObject, &a, 0, std::ptr::null(), size_of_val(&none) as u32, (&raw const none).cast());
-            for s in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
-                let a = address(s, kAudioObjectPropertyScopeGlobal);
-                let st = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &a, Some(changed), std::ptr::from_ref(bell).cast_mut().cast());
+            let system = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice];
+            let system = system.map(|s| (kAudioObjectSystemObject, address(s, kAudioObjectPropertyScopeGlobal)));
+            // A jack that is no device of its own belongs to a built-in one, which is here from the start.
+            let jacks = devices().into_iter().map(|id| (id, source())).filter(|(id, a)| size(*id, a).is_some());
+            for (object, a) in system.into_iter().chain(jacks) {
+                let st = AudioObjectAddPropertyListener(object, &a, Some(changed), std::ptr::from_ref(bell).cast_mut().cast());
                 if st != 0 {
                     eprintln!("no notification when speakers change ({st}): checking every 0.7 s only");
                 }
@@ -127,7 +152,10 @@ impl Watch {
     /// The outputs now, when something may have changed since the last look (or `anyway`).
     pub fn look(&mut self, anyway: bool) -> Option<Look> {
         let changed = self.bell.changed.swap(false, Ordering::AcqRel);
-        (changed || anyway).then(|| Look { ours: self.opened.clone(), here: devices().into_iter().filter_map(output).collect() })
+        (changed || anyway).then(|| {
+            let all = devices().into_iter().filter_map(|id| Some((output(id)?, on_jack(id))));
+            look_at(self.opened.as_ref(), all.collect())
+        })
     }
 
     /// The system's default output.
@@ -154,5 +182,25 @@ impl Watch {
         self.opened = Some(found);
         self.bell.changed.store(true, Ordering::Release);
         Some((device, config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Wired headphones pulled out of a Mac without a T2 chip: the same device, now playing on its speakers.
+    #[test]
+    fn a_jack_is_an_output_of_its_own() {
+        let out = |key: &str, name: &str| Output { key: key.into(), name: name.into() };
+        let (mac, airpods) = (out("42", "Built-in Output"), out("57", "AirPods"));
+        let look = |on_jack: bool| look_at(Some(&mac), vec![(mac.clone(), on_jack), (airpods.clone(), false)]);
+        let (mut t, now) = (super::super::Tracker::default(), Instant::now());
+        assert_eq!(t.step(look(true), now), None);
+        assert_eq!(t.step(look(false), now).map(|o| o.name).as_deref(), Some("Built-in Output"));
+        // The plug going in keeps playing, and so does another output chosen while it is in.
+        assert_eq!(t.step(look(true), now), None);
+        assert_eq!(t.step(look_at(Some(&airpods), vec![(mac.clone(), true), (airpods.clone(), false)]), now), None);
     }
 }

@@ -57,8 +57,8 @@ code = ["desktop/src/deeplink.rs::register"]
 [[feature]]
 name = "Registry values"
 not_on = ["macos", "linux"]
-why = "Part of registering tapedeck:// on Windows; no other system has a registry."
-code = ["desktop/src/deeplink.rs::set_user_value"]
+why = "Part of registering tapedeck:// on Windows, and of the version in Settings > Apps; no other system has a registry."
+code = ["desktop/src/deeplink.rs::set_user_value", "desktop/src/deeplink.rs::read_user_value", "desktop/src/deeplink.rs::show_version"]
 
 [[feature]]
 name = "Quarantine flag on downloaded files"

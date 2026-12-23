@@ -213,7 +213,24 @@ fn register() -> io::Result<()> {
     for (key, name, value) in handler_values(&format!("\"{}\" --url \"%1\"", exe.display())) {
         set_user_value(key, name, &value)?;
     }
+    if let Some(folder) = exe.parent() {
+        show_version(APPS_ENTRY, folder);
+    }
     Ok(())
+}
+
+/// What Setup wrote for Settings > Apps: `AppId` in `packaging/windows/Tapedeck.iss`, then `_is1`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const APPS_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{CAB939F6-30EE-4A73-9F7F-AA549F269A08}_is1";
+
+/// Setup writes the version in Settings > Apps once and an update doesn't run Setup, so the app writes its own at every
+/// start. Only when Setup installed this very folder: an unzipped copy has no entry and leaves the installed one's alone.
+#[cfg(windows)]
+fn show_version(entry: &str, folder: &Path) {
+    let installed = read_user_value(entry, "InstallLocation").and_then(|at| fs::canonicalize(at).ok());
+    if installed.is_some() && installed == fs::canonicalize(folder).ok() {
+        let _ = set_user_value(entry, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    }
 }
 
 /// One REG_SZ value under HKEY_CURRENT_USER, creating the key when missing.
@@ -225,6 +242,19 @@ fn set_user_value(subkey: &str, name: &str, value: &str) -> io::Result<()> {
     // SAFETY: three NUL-terminated UTF-16 strings that outlive the call; the length counts `data`'s bytes.
     let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
     if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
+}
+
+/// One REG_SZ value under HKEY_CURRENT_USER.
+#[cfg(windows)]
+fn read_user_value(subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(subkey), wide(name));
+    let mut buf = vec![0u16; 4096];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names; `buf` holds `len` bytes and Windows writes at most that many.
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
 }
 
 #[cfg(target_os = "linux")]
@@ -296,18 +326,6 @@ mod tests {
         assert_eq!(read_user_value(r"Software\Classes\tapedeck", "URL Protocol").as_deref(), Some(""));
     }
 
-    #[cfg(windows)]
-    fn read_user_value(subkey: &str, name: &str) -> Option<String> {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (key, name) = (wide(subkey), wide(name));
-        let mut buf = vec![0u16; 4096];
-        let mut len = (buf.len() * 2) as u32;
-        // SAFETY: NUL-terminated names; `buf` holds `len` bytes and Windows writes at most that many.
-        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
-        (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
-    }
-
     /// A value written with the registry API reads back unchanged, accents and quotes included (under a throwaway key).
     #[cfg(windows)]
     #[test]
@@ -324,6 +342,33 @@ mod tests {
         assert_eq!(got, (Some(value.to_owned()), Some(String::new())));
     }
 
+    /// An update doesn't run Setup, so the updated app puts its version in Settings > Apps itself (under a throwaway key).
+    #[cfg(windows)]
+    #[test]
+    fn settings_shows_the_version_an_update_put_in_place() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        let entry = format!(r"Software\TapedeckTest-apps-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("tapedeck-apps-{}", std::process::id()));
+        let (installed, unzipped) = (dir.join("Installed"), dir.join("unzipped"));
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir_all(&unzipped).unwrap();
+        show_version(&entry, &unzipped);
+        let without_setup = read_user_value(&entry, "DisplayVersion");
+        // What Setup wrote: its folder, with a backslash at the end.
+        set_user_value(&entry, "InstallLocation", &format!("{}\\", installed.display()).to_lowercase()).unwrap();
+        set_user_value(&entry, "DisplayVersion", "0.5.2").unwrap();
+        show_version(&entry, &unzipped);
+        let from_another_copy = read_user_value(&entry, "DisplayVersion");
+        show_version(&entry, &installed);
+        let updated = read_user_value(&entry, "DisplayVersion");
+        let wide: Vec<u16> = entry.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated key name under HKEY_CURRENT_USER that this test made.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
+        assert_eq!(without_setup, None, "a copy Setup didn't install gets no entry");
+        assert_eq!(from_another_copy.as_deref(), Some("0.5.2"), "another copy leaves the installed one's entry alone");
+        assert_eq!(updated.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
     /// The installer writes the handler the app writes (so the uninstaller removes it).
     #[test]
     fn the_installer_registers_the_same_link_handler() {
@@ -333,5 +378,7 @@ mod tests {
             let line = format!(r#"Subkey: "{key}"; ValueType: string; ValueName: "{name}"; ValueData: {data}"#);
             assert!(iss.contains(&line), "Tapedeck.iss lacks: {line}");
         }
+        let id = APPS_ENTRY.rsplit('\\').next().and_then(|e| e.strip_suffix("_is1")).unwrap();
+        assert!(iss.lines().any(|l| l == format!("AppId={{{id}")), "AppId matches the entry in Settings > Apps");
     }
 }

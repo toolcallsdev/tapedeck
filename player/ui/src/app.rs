@@ -1847,6 +1847,11 @@ impl App {
         self.client.token().is_some() && self.offline.is_none() && self.onboarding.is_none()
     }
 
+    /// While this is true the jam's server says what plays here.
+    pub fn in_jam(&self) -> bool {
+        self.social.jam.is_some()
+    }
+
     /// The deleted playlist whose Undo still shows: the server hasn't been asked yet.
     pub fn waiting_delete(&self) -> Option<&str> {
         self.pl_undo.as_ref().map(|(row, _)| row.id.as_str())
@@ -6918,6 +6923,26 @@ mod tests {
         assert!(app.audio.is_playing(), "a song chosen here is heard here");
     }
 
+    /// The host keeps what plays to themselves. Pause is still this listener's own: it stops the music here, and Play
+    /// joins the others again.
+    #[test]
+    fn a_guest_without_control_can_pause_their_own_speaker() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let state = |rev, index, paused| tapedeck_core::JamState { can_control: false, guest_control: false, ..jam_state(rev, index, paused, 1_000.0) };
+        let _ = app.update(so(So::Entered(false, Ok(state(1, 0, false)))));
+        assert!(app.audio.is_playing());
+        assert_eq!(app.update(Message::TogglePlay).units(), 0, "the server would only refuse it");
+        assert!(!app.audio.is_playing(), "Pause stops the music here");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+        assert!(!app.audio.is_playing(), "the next song stays quiet too");
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing(), "Play joins the others again");
+        // Paused for everyone: only the server can say why Play does nothing.
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(3, 1, true)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+    }
+
     #[test]
     fn a_picture_too_large_is_never_read() {
         let p = std::env::temp_dir().join(format!("tapedeck-large-{}", std::process::id()));
@@ -7646,7 +7671,8 @@ mod tests {
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("c"));
     }
 
-    /// A poll that was on its way when the jam was left must not bring it back; asking to join does.
+    /// A poll that was on its way when the jam was left must not bring it back; asking to join does, here or on another
+    /// device.
     #[test]
     fn a_jam_just_left_is_not_entered_again_by_a_poll() {
         use crate::social::Msg as So;
@@ -7659,10 +7685,20 @@ mod tests {
         let _ = app.update(Message::QueueClear);
         app.queue = Default::default();
         let _ = app.update(so(polled()));
-        assert!(app.social.jam.is_none());
+        assert!(app.social.jam.is_none() && app.social.elsewhere.is_none());
         let _ = app.update(so(So::Join("CODE".into())));
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, true, 0.0)))));
         assert!(app.social.jam.is_some());
+        // Asked before the server knew that it was left: not believed, also when the answer comes after that.
+        let _ = app.update(so(So::Leave));
+        let _ = app.update(so(So::Poll));
+        let _ = app.update(so(So::Left(false, Ok(()))));
+        let _ = app.update(so(polled()));
+        assert!(app.social.elsewhere.is_none());
+        // Asked after: this account has joined it again on another device.
+        let _ = app.update(so(So::Poll));
+        let _ = app.update(so(polled()));
+        assert!(app.social.jam.is_none() && app.social.elsewhere.is_some(), "offered, not started");
     }
 
     /// Review: the end of a song is said once, a sleeping app stays asleep, and a jam that was left stays left.
@@ -7699,6 +7735,48 @@ mod tests {
         let _ = app.update(Message::SignOut);
         let _ = app.update(so(So::For(old, Box::new(So::Entered(false, Ok(jam_state(4, 0, false, 0.0)))))));
         assert!(app.social.jam.is_none() && app.route == Route::Login);
+    }
+
+    /// End or Leave while the server can't be reached: the jam goes on, so the app must not say that it is over.
+    #[test]
+    fn a_jam_the_server_did_not_end_is_not_called_ended() {
+        use crate::social::Msg as So;
+        use iced::futures::StreamExt;
+        use std::io::{Read, Write};
+        // Send the request for real and hand the app its answer.
+        let leave = |app: &mut App| {
+            let mut asks = iced_runtime::task::into_stream(app.update(so(So::Leave))).expect("leaving asks the server");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let answer = rt.block_on(async {
+                loop {
+                    if let iced_runtime::Action::Output(m) = asks.next().await.expect("an answer") {
+                        return m;
+                    }
+                }
+            });
+            let _ = app.update(answer);
+        };
+        for (role, said) in [("host", "You ended the jam for everyone."), ("guest", "You left the jam.")] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = || tapedeck_core::JamState { role: role.into(), ..jam_state(1, 0, true, 0.0) };
+            let _ = app.update(so(So::Entered(false, Ok(state()))));
+            leave(&mut app);
+            assert!(!toast_is(&app, said), "{role}: the server knows nothing of it");
+            let _ = app.update(so(So::Jams(Ok(tapedeck_core::Jams { jam: Some(state()), invites: vec![] }))));
+            assert!(app.social.elsewhere.is_some(), "{role}: no way back to it");
+            // Its answer that the jam is over already, or that this person is out of it, is as good.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            app.client = Client::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = server.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                let body = r#"{"error":"You are not in this jam"}"#;
+                write!(socket, "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let _ = app.update(so(So::Entered(false, Ok(state()))));
+            leave(&mut app);
+            assert!(toast_is(&app, said), "{role}");
+        }
     }
 
     /// A link copied beside this computer's own server started with 127.0.0.1: it opened nothing for whoever got it.

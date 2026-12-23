@@ -10,7 +10,7 @@ use iced::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tapedeck_core::{Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
+use tapedeck_core::{Error, Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
 
 /// The friends list reloads this often while it can be seen.
 pub const POLL_MS: u64 = 10_000;
@@ -96,6 +96,12 @@ pub struct Social {
     waved: HashSet<String>,
     /// The jam that was just left: an answer that was on its way must not bring it back.
     left: Option<String>,
+    /// The server has not answered yet that it was left.
+    leaving: bool,
+    /// The first answer about jams after a start or a sign-in has come.
+    looked: bool,
+    /// Id and name of a jam this account is in that does not play here, such as one begun on another device.
+    pub elsewhere: Option<(String, String)>,
     /// Polls so far (see `REST_EVERY`).
     polls: u32,
     pub with_me: Vec<WithMe>,
@@ -146,6 +152,8 @@ pub enum Msg {
     Jams(Result<Jams, String>),
     Start,
     Join(String),
+    /// Listen on this device too, to the jam of `Social::elsewhere`.
+    Here,
     Wave(String),
     Entered(bool, Result<JamState, String>),
     Polled(String, Result<JamState, String>),
@@ -156,7 +164,7 @@ pub enum Msg {
     CopyInvite,
     InviteBackrooms,
     Leave,
-    Left(bool),
+    Left(bool, Result<(), String>),
 }
 
 fn words<E: std::fmt::Display>(e: E) -> String {
@@ -293,6 +301,10 @@ impl App {
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
+        if matches!(m, Message::TogglePlay) && !jam.state.can_control && !jam.state.paused {
+            // This guest may not pause it for everyone: it stops on this device only.
+            return Some(self.update(Message::Pause));
+        }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
         let act = match m {
@@ -493,6 +505,9 @@ impl App {
             Msg::For(session, m) => if session == s_ { self.social_update(*m) } else { Task::none() },
             Msg::Poll => {
                 self.social.polls = self.social.polls.wrapping_add(1);
+                if !self.social.leaving {
+                    self.social.left = None; // asked from here on, an answer with that jam means it was joined again elsewhere
+                }
                 if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
             }
             Msg::Friends(Ok(f)) => {
@@ -628,10 +643,18 @@ impl App {
 
             Msg::Jams(Ok(j)) => {
                 self.social.invites = j.invites.into_iter().filter(|i| !self.social.waved.contains(&i.code)).collect();
-                // A jam this account is in already (another start of the app): go on with it when nothing plays here.
-                match j.jam {
-                    Some(s) if self.social.jam.is_none() && !self.social.busy && self.current_track().is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id) => self.social_update(Msg::Entered(false, Ok(s))),
-                    _ => Task::none(),
+                let first = !std::mem::replace(&mut self.social.looked, true);
+                let jam = j.jam.filter(|s| self.social.jam.is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id));
+                match jam {
+                    // Starting or joining one: that answer says which jam it is, and until then the panel stays as it is.
+                    _ if self.social.busy => Task::none(),
+                    // Another start of the app: go on with it when nothing plays here. Any other time it was begun on
+                    // another device, and playing it here is this person's to choose.
+                    Some(s) if first && self.current_track().is_none() => self.social_update(Msg::Entered(false, Ok(s))),
+                    jam => {
+                        self.social.elsewhere = jam.map(|s| (s.id, s.name));
+                        Task::none()
+                    }
                 }
             }
             Msg::Jams(Err(_)) => Task::none(),
@@ -652,6 +675,20 @@ impl App {
                 self.social.invites.retain(|i| i.code != code);
                 Task::perform(async move { c.join_jam(&code).await.map_err(words) }, move |r| back(s_, Msg::Entered(false, r)))
             }
+            Msg::Here => {
+                let Some((id, _)) = self.social.elsewhere.clone() else { return Task::none() };
+                if std::mem::replace(&mut self.social.busy, true) {
+                    return Task::none();
+                }
+                // No rev is -1, so the answer comes at once: where the jam is now.
+                let state = async move {
+                    match c.jam(&id, -1).await {
+                        Ok(s) if s.state == "ended" => Err(over(s.reason.as_deref(), &s.name)),
+                        r => r.map_err(words),
+                    }
+                };
+                Task::perform(state, move |r| back(s_, Msg::Entered(false, r)))
+            }
             Msg::Wave(code) => {
                 self.social.invites.retain(|i| i.code != code);
                 self.social.waved.insert(code);
@@ -661,6 +698,7 @@ impl App {
                 self.social.busy = false;
                 match r {
                     Ok(s) => {
+                        self.social.elsewhere = None;
                         let left_out = s.left_out;
                         let follow = self.jam_follow(s, true);
                         let said = match (started, left_out) {
@@ -672,7 +710,8 @@ impl App {
                         let panel = self.open_right(RightPanel::Friends);
                         Task::batch([follow, self.jam_poll(), panel, self.toast(said)])
                     }
-                    Err(e) => self.toast(e),
+                    // It may be over, or this account is in another one: look again, so the panel shows what is true.
+                    Err(e) => Task::batch([self.toast(e), self.jams_load()]),
                 }
             }
             Msg::Polled(id, _) if self.social.jam.as_ref().is_none_or(|j| j.state.id != id) => Task::none(),
@@ -718,9 +757,25 @@ impl App {
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
                 self.social.left = Some(id.clone());
-                Task::perform(async move { c.leave_jam(&id).await.ok() }, move |_| back(s_, Msg::Left(host)))
+                self.social.leaving = true;
+                let leave = async move {
+                    match c.leave_jam(&id).await {
+                        // 404: it is over, or this person is out of it, already.
+                        Ok(_) | Err(Error::NotFound | Error::Said(404, _)) => Ok(()),
+                        Err(e) => Err(words(e)),
+                    }
+                };
+                Task::perform(leave, move |r| back(s_, Msg::Left(host, r)))
             }
-            Msg::Left(host) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
+            Msg::Left(host, Ok(())) => {
+                self.social.leaving = false;
+                self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into())
+            }
+            Msg::Left(_, Err(e)) => {
+                self.social.leaving = false;
+                self.social.left = None; // so the next poll leads back to it
+                self.toast(format!("You are still in the jam: {e}"))
+            }
         }
     }
 

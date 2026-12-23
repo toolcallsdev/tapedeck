@@ -1248,8 +1248,7 @@ impl Setup {
             }
             Msg::Removed(Err(e)) => {
                 self.removing = false;
-                menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
-                Task::none()
+                Task::future(menu::warn_async(format!("Tapedeck couldn't remove its server: {e}"))).discard()
             }
             Msg::CheckUpdates => Task::none(),
             Msg::AnywhereOpen(v) => {
@@ -1445,14 +1444,8 @@ impl Setup {
                 Task::done(Msg::AnywhereOpen(View::Guide))
             }
             menu::Action::Anywhere if local || self.dev => Task::none(),
-            menu::Action::Anywhere => {
-                menu::info(ANYWHERE_REMOTE);
-                Task::none()
-            }
-            menu::Action::IntelNote => {
-                menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
-                Task::none()
-            }
+            menu::Action::Anywhere => Task::future(menu::info_async(ANYWHERE_REMOTE.to_owned())).discard(),
+            menu::Action::IntelNote => Task::future(menu::warn_async(self.intel_note.unwrap_or(local::INTEL_NOTE).to_owned())).discard(),
             menu::Action::Power if local || self.dev_server.is_some() => {
                 // During setup the window shows setup screens, so the menu item does nothing until setup is done.
                 // Otherwise open the panel and read the power source now.
@@ -1462,10 +1455,7 @@ impl Setup {
                 }
                 Task::none()
             }
-            menu::Action::Power => {
-                menu::info(menu::POWER_REMOTE);
-                Task::none()
-            }
+            menu::Action::Power => Task::future(menu::info_async(menu::POWER_REMOTE.to_owned())).discard(),
             menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
             menu::Action::Restart if local => self.update_self(Msg::RestartServer),
             // One confirmation / removal at a time: a second click while the dialog or uninstall runs does nothing.
@@ -2469,5 +2459,10 @@ mod tests {
         s.removing = false;
         assert!(s.desktop_action(D::RemoveServer).units() > 0);
         assert!(!s.confirming_remove && !s.removing);
+        // So do the menu bar's own notes, and an uninstall that failed.
+        for a in [menu::Action::Power, menu::Action::IntelNote] {
+            assert!(s.menu_action(a).units() > 0, "{a:?}");
+        }
+        assert!(s.update(Msg::Removed(Err("denied".into())), &mut app).units() > 0);
     }
 }

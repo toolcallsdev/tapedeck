@@ -101,6 +101,7 @@ public struct Queue: Sendable {
     }
 
     public func isAuto(_ videoId: String) -> Bool { auto.contains(videoId) }
+    public mutating func setLength(_ seconds: Int, of videoId: String) {}
 
     public var autoplay: Bool { !autoplayOff }
 

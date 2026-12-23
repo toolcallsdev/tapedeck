@@ -298,8 +298,9 @@ impl Queue {
         if songs.is_empty() {
             return out;
         }
-        let start_id = tracks.get(start).and_then(vid);
-        let start = songs.iter().position(|t| vid(t) == start_id).unwrap_or(0);
+        // The place of the picked row, not the first row with its id: a playlist may hold a song twice.
+        let playable = tracks.get(start).is_some_and(|t| t.video_id.is_some());
+        let start = if playable { tracks[..start].iter().filter(|t| t.video_id.is_some()).count() } else { 0 };
         self.leave_current(position, &mut out);
         self.tracks = songs;
         self.auto.clear();

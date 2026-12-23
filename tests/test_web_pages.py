@@ -106,3 +106,53 @@ def test_recent_searches_keeps_only_the_search_whose_result_was_pressed(js, kept
     parts = [const(n) for n in ("SPOTIFY", "S", "saveRecent")]
     parts += [fn(n) for n in ("ytPlaylistId", "recentSearches", "rememberSearch", "runSearch", "searchStart")]
     assert page([SEARCH, *parts], js + "console.log(JSON.stringify(recentSearches()));") == kept
+
+
+# Home, whose first answer is there at once. A refresh is answered when the test calls the next of `waiting`. No title: it failed.
+HOME = """
+const COLD_START = "", kept = {}, swrWrite = (k, v) => { kept[k] = v; }, feedNow = () => kept.feed || null, waiting = [];
+let first = "Old picks";
+const feed = (title) => ({ shelves: [{ id: "genius-mix", title, items: [{}] }] });
+const askFeed = async (refresh) => {
+  const title = refresh ? await new Promise((r) => waiting.push(r)) : first;
+  if (!title) throw new Error("no answer");
+  return feed(title);
+};
+const isMix = () => false, cleanFeed = (x) => x, homeHead = (tool) => h("header", {}, tool), loadingHome = () => [el()];
+const quickPicks = (s) => h("section", { class: "quick", text: s.title }), failed = (err, again) => h("button", { class: "err", onclick: again });
+const [drawTiles, placeFriends, toast, plainError] = Array(4).fill(nothing);
+const button = () => view.querySelector('[aria-label="Refresh"]'), shown = () => (view.querySelector(".quick") || {}).textContent;
+"""
+
+
+@pytest.mark.parametrize(("answer", "then"), [("New picks", "New picks"), ("", "Old picks")], ids=["answered", "failed"])
+def test_refresh_on_home_is_busy_until_the_new_home_is_there(answer, then):
+    got = page([HOME, const("roundButton"), fn("vHome")], f"""
+    await vHome();
+    button().click();
+    button().click();
+    vHome(true);  // pulling the page down on a phone
+    await settle();
+    const busy = [button().disabled, waiting.length, shown()];
+    waiting[0]({json.dumps(answer)});
+    await settle();
+    const after = [button().disabled, shown()];
+    button().click();
+    console.log(JSON.stringify({{ busy, after, asked: waiting.length }}));
+    """)
+    assert got == {"busy": [True, 1, "Old picks"], "after": [False, then], "asked": 2}
+
+
+def test_try_again_on_home_works_more_than_once():
+    got = page([HOME, const("roundButton"), fn("vHome")], """
+    first = "";
+    await vHome();
+    view.querySelector(".err").click();
+    waiting[0]("");
+    await settle();
+    view.querySelector(".err").click();
+    waiting[1]("New picks");
+    await settle();
+    console.log(JSON.stringify(shown()));
+    """)
+    assert got == "New picks"

@@ -1989,11 +1989,13 @@ function greeting(hour = new Date().getHours()) { return hour >= 5 && hour < 12 
 const feedNow = () => swrRead("feed", true);
 const feedUrl = (refresh = false) => `/api/feed?tz=${new Date().getTimezoneOffset()}${refresh ? "&refresh=1" : ""}`;  // tz: "Tonight" follows this clock
 async function vHome(refresh = false) {
+  const pressed = refresh && view.querySelector('.home-top [aria-label="Refresh"]');
+  if (pressed && pressed.disabled) return;  // a new Home is on its way; it brings its own button
+  if (pressed) pressed.disabled = true;
   const live = fresh();
   const again = roundButton("arrow-clockwise", "Refresh", () => vHome(true));
   again.classList.replace("big", "small");
   const draw = (feed) => {
-    again.disabled = false;
     const mixes = feed.shelves.filter((s) => isMix(s) && s.items.length), rest = feed.shelves.filter((s) => !isMix(s) && s.items.length);
     const picks = rest.filter((s) => s.id === "genius-mix"), others = rest.filter((s) => s.id !== "genius-mix");
     view.replaceChildren(...[h("div", { class: "home-top" }, homeHead(again), h("div", { id: "tiles", class: "tiles" })),
@@ -2007,7 +2009,6 @@ async function vHome(refresh = false) {
   const cached = !refresh ? feedNow() : null;
   if (cached) draw(cached);
   else if (!refresh) view.replaceChildren(...loadingHome());
-  again.disabled = refresh;
   try {
     const asked = TOKEN;
     const feed = await askFeed(refresh);

@@ -57,7 +57,8 @@ final class Player {
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
-    @ObservationIgnored private var resumeAfterInterruption = false
+    /// A call or Siri stopped the song, and it goes on by itself after that.
+    @ObservationIgnored private(set) var resumeAfterInterruption = false
     /// The audio session must be (re)activated before the next play: at launch, after `stop()` and after an
     /// interruption or a media-services reset (Selfstream's `needsSessionActivation`). Activating talks to the audio
     /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
@@ -402,7 +403,8 @@ final class Player {
             needsSessionActivation = true
             if isPlaying { pause(); resumeAfterInterruption = true } else { queue.paused() }
         }
-        if type == .ended, resumeAfterInterruption, options.contains(.shouldResume) { resume() }
+        // Without `shouldResume` the music stays off, as after any other pause.
+        if type == .ended, resumeAfterInterruption { options.contains(.shouldResume) ? resume() : queue.paused() }
         if type == .ended { resumeAfterInterruption = false }
     }
 

@@ -782,6 +782,19 @@ def test_a_jam_with_them_in_it_stays_off_the_disk(client, tmp_path):
     assert get(client, f"/api/jams/{jam['id']}", sara)["queue"][1]["track"]["title"] == B["title"]  # it goes on
 
 
+def test_their_jam_stays_off_the_disk_when_their_account_is_deleted(client, tmp_path):
+    person()
+    person("omar")
+    sara, omar = sign_in(client), sign_in(client, "omar")
+    lock(client, sara)
+    jam = client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post("/api/jams/join", headers=h(omar), json={"code": jam["invite"]["code"]})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    client.post(f"/api/jams/{jam['id']}/act", headers=h(omar), json={"type": "next"})
+    get(client, f"/api/jams/{jam['id']}", omar)
+    assert on_disk(tmp_path) == {}
+
+
 def test_the_log_names_no_song_once_someone_here_is_encrypted(client, deck_env, monkeypatch, tmp_path):
     """What a container or launchd keeps of the server's output is a file like any other."""
     import logging

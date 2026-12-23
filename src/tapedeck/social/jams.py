@@ -381,9 +381,10 @@ class Jams:
 
     def _secret(self, jam: Jam) -> bool:
         """Someone in it keeps their listening encrypted, and this queue is what they listen to: then the jam lives in
-        memory only, and a restart ends it."""
+        memory only, and a restart ends it. Once so, it stays so: a deleted account can't be asked any more."""
         here = (p["who"].partition(":") for p in jam.data["people"].values())
-        return any(open_store(name).encrypted for source, _, name in here if source == "server")
+        jam.data["secret"] = jam.data.get("secret") or any(open_store(name).encrypted for source, _, name in here if source == "server")
+        return jam.data["secret"]
 
     def _forget(self, jam: Jam) -> None:
         self._jams.pop(jam.data["id"], None)

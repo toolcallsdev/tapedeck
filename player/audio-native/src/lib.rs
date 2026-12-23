@@ -268,7 +268,7 @@ struct Rest {
 
 impl Rest {
     /// False when the output can't start again.
-    fn step(&mut self, stream: &cpal::Stream, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
+    fn step(&mut self, stream: &impl StreamTrait, shared: &Shared, cons: &Mutex<HeapCons<f32>>) -> bool {
         if shared.playing.load(Ordering::Acquire) {
             self.paused_at = None;
             if !std::mem::take(&mut self.resting) {
@@ -1332,6 +1332,24 @@ mod tests {
         assert_eq!(stream.as_deref(), Some("DAC"));
     }
 
+    /// ALSA gives most sound cards to one program at a time, and cpal lists speakers by opening them: the one we play on
+    /// is missing from its list. The song stays on it, and the menu shows it as connected, until its stream fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_picked_speaker_that_opens_only_once_stays_open() {
+        let (mut p, _speaker) = player_and_speaker();
+        // Made up, so cpal can't open it either.
+        let dac = "plughw:CARD=DAC,DEV=0";
+        p.set_output_device(Some(dac.into()));
+        let mut stream = None;
+        assert!(speaker_check(&p.speakers, &[dac.to_owned()], Some("default"), &mut stream, |name| Some(name.to_owned()), Ok));
+        let listed = p.output_devices();
+        assert!(!speaker_check(&p.speakers, &listed, Some("default"), &mut stream, |name| Some(name.to_owned()), Ok), "moved to {stream:?}");
+        assert!(listed.iter().any(|n| n == dac), "the menu says it is not connected: {listed:?}");
+        p.speakers.reopen.store(true, Ordering::Relaxed);
+        assert!(!p.output_devices().iter().any(|n| n == dac), "still listed after its stream failed");
+    }
+
     /// A computer without any speaker: Play has to say why nothing is heard, so a new song doesn't clear the reason.
     #[test]
     fn a_new_song_without_any_speaker_still_says_why() {
@@ -1809,6 +1827,37 @@ mod tests {
             (0.3..0.9).contains(&p.position())
         });
         assert_eq!(shown, 7.0, "the position while the first seek waited");
+    }
+
+    /// Paused, or nothing played yet: the output stops after a second, or a Windows PC never goes to sleep and headphones
+    /// stay with this computer. A seek meanwhile lands, and Play starts the output again.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_paused_player_stops_its_output() {
+        struct Output(Cell<bool>);
+        impl StreamTrait for Output {
+            fn play(&self) -> Result<(), cpal::PlayStreamError> {
+                self.0.set(true);
+                Ok(())
+            }
+            fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+                self.0.set(false);
+                Ok(())
+            }
+        }
+        let (_producer, consumer) = HeapRb::<f32>::new(64).split();
+        let (shared, consumer) = (Shared::new(48_000), Mutex::new(consumer));
+        let (output, mut rest) = (Output(Cell::new(true)), Rest::default());
+        assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "stopped before the sound faded out");
+        wait("the output to stop", 2.0, || {
+            rest.step(&output, &shared, &consumer);
+            !output.0.get()
+        });
+        request_flush(&shared, 30.0);
+        rest.step(&output, &shared, &consumer);
+        assert!(!shared.flush.load(Ordering::Acquire) && !output.0.get());
+        shared.playing.store(true, Ordering::Release);
+        assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "Play did not start the output");
     }
 
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this

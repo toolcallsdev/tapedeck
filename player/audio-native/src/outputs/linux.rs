@@ -255,4 +255,30 @@ mod tests {
         t.step(look_at(&unplugged, &[], "pci", 1), now);
         assert_eq!(t.step(look_at(&plugged, &[], "pci", 1), now), None);
     }
+
+    /// The same jack on a laptop whose card ALSA's UCM describes, with PipeWire 1.2 or newer: the speakers and the
+    /// headphones are a sink each, only one of them exists at a time, and a dummy fills the gap between the two.
+    #[test]
+    fn a_plug_going_in_keeps_playing_where_it_swaps_the_whole_sink() {
+        let sink = |device: &str| {
+            [json!({"index": 1, "name": format!("alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__{device}__sink"),
+                    "description": format!("Tiger Lake {device}"), "active_port": format!("[Out] {device}"),
+                    "ports": [{"name": format!("[Out] {device}"), "availability": "availability unknown"}]})]
+        };
+        let dummy = [json!({"index": 2, "name": "auto_null", "description": "Dummy Output", "active_port": null, "ports": []})];
+        let look = |sinks: &[Value]| look_at(sinks, &[], sinks[0]["name"].as_str().unwrap(), 1);
+        let now = Instant::now();
+        let mut t = super::super::Tracker::default();
+        for sinks in [&sink("Speaker"), &dummy, &sink("Headphones")] {
+            assert_eq!(t.step(look(sinks), now), None);
+        }
+        // Pulled out again: pauses.
+        assert_eq!(t.step(look(&dummy), now).map(|o| o.name).as_deref(), Some("Tiger Lake Headphones"));
+        // A USB headset calls its port a speaker too, and does go away.
+        let usb = [json!({"index": 3, "name": "alsa_output.usb-Maker_Headset-00.analog-stereo", "description": "USB Headset",
+                          "active_port": "analog-output-speaker", "ports": [{"name": "analog-output-speaker", "availability": "availability unknown"}]})];
+        let mut t = super::super::Tracker::default();
+        t.step(look(&usb), now);
+        assert_eq!(t.step(look(&sink("Speaker")), now).map(|o| o.name).as_deref(), Some("USB Headset"));
+    }
 }

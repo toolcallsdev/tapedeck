@@ -672,10 +672,9 @@ def learn_hidden_albums(stop: threading.Event, runtime: Runtime | None = None, e
     def run():
         while True:
             try:
-                deck = Deck("owner", runtime=runtime)
-                for rule in deck.store.rules():
+                for rule in Store().rules():
                     if rule["kind"] == "album" and not rule["songs"]:
-                        deck._learn_songs(rule)
+                        Deck("owner", runtime=runtime)._learn_songs(rule)
             except Exception:
                 logger.exception("couldn't look for hidden albums")
             if stop.wait(every):

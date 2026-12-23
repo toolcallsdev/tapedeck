@@ -173,6 +173,7 @@ def test_a_hidden_album_takes_its_songs_from_search_with_it(world, diary):
     assert named(world) == ["likes", "taste", "feed"] and shared() == ["First Snow", "Song B"]
     rule = world.owner.ok("POST", "/api/private", DIARY)
     assert named(world) == [] and shared() == ["Song B"]
+    assert world.owner.ok("GET", "/api/private") == world.owner.ok("GET", "/api/export")["private_rules"] == [rule]
     jam = world.owner.ok("POST", "/api/jams", {"queue": [SNOW, song("b")], "index": 0, "position_ms": 0, "paused": False})
     assert ([q["track"]["title"] for q in jam["queue"]], jam["left_out"]) == (["Song B"], 1)
     world.owner.ok("DELETE", f"/api/private/{rule['id']}")

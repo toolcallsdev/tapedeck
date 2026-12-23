@@ -418,6 +418,34 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     }
 
 
+@pytest.mark.parametrize(("state", "note"), [
+    ("failed", ["Import stopped."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
+def test_a_playlist_whose_import_stopped_says_so(state, note):
+    got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
+    let notes;
+    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} };
+    const h = (tag, attrs) => attrs.text, band = (b) => { notes = b.notes; return []; };
+    const fresh = () => () => true, swrRead = () => null, swrWrite = () => {}, loadPlaylists = () => {}, allowed = () => true;
+    const art = () => null, songsAndTime = () => "", roundButton = () => null, moreButton = () => null, empty = () => null, fillButton = () => null;
+    const api = async () => ({ name: "Road trip", items: [], state: STATE });
+    vMyPlaylist("td-1", true).then(() => { console.log(JSON.stringify(notes)); process.exit(); });  // or it looks again soon
+    """)
+    assert got == note
+
+
+def test_a_song_on_the_history_page_keeps_each_of_its_artists():
+    got = run(fn("vHistory") + """
+    const part = () => ({ querySelector: () => null, replaceChildren() {} });
+    const fresh = () => () => true, pillButton = part, pageHead = part, h = part, view = part(), loadingRows = () => [], dayLabel = () => "Today";
+    const failed = (err) => { throw err; };
+    const api = async () => [{ id: 1, ts: 1, event: "play", video_id: "aaaaaaaaaaa", title: "Duet", artist: "Ann, Bo", artists: ["Ann", "Bo"] }];
+    let tracks;
+    const songs = (list) => { tracks = list; };
+    vHistory().then(() => console.log(JSON.stringify(tracks)));
+    """)
+    assert [t["artists"] for t in got] == [["Ann", "Bo"]], "played from here, it counts for both"
+
+
 def test_activity_offers_undo_for_the_files_a_download_added():
     # `done` counts songs that were in the library already too; Undo deletes only what the download added.
     got = run(fn("jobRow") + fn("undo") + const("when") + const("plural") + """

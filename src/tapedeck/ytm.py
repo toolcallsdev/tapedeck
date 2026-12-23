@@ -30,6 +30,7 @@ class _ThreadLocalSession(requests.Session):
 
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", self._default_timeout)
+        kwargs["proxies"] = config.proxies()  # ytmusicapi sends the ones it was made with; an import keeps its client for hours
         return thread_session(self._pool_name, cookies=False).request(method, url, **kwargs)
 
 

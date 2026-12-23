@@ -6386,7 +6386,7 @@ pub(crate) fn set_permission(p: &mut Permissions, which: Permission, on: bool) {
 pub(crate) fn history_track(e: &HistoryEntry) -> Track {
     Track {
         title: e.title.clone(),
-        artists: e.artist.clone().into_iter().collect(),
+        artists: if e.artists.is_empty() { e.artist.clone().into_iter().collect() } else { e.artists.clone() },
         album: e.album.clone(),
         video_id: e.video_id.clone(),
         cover: e.cover.clone(),
@@ -8741,10 +8741,21 @@ mod tests {
             video_id: Some(format!("h{id}")),
             title: format!("song {id}"),
             artist: Some("A".into()),
+            artists: vec!["A".into()],
             album: None,
             cover: Some(format!("c{id}")),
             event: "finish".into(),
         }
+    }
+
+    #[test]
+    fn a_history_entry_plays_as_the_song_by_each_of_its_artists() {
+        let played = |artists: &str| {
+            let e = format!(r#"{{"id": 1, "ts": 0.5, "title": "Duet", "artist": "Ann, Bo"{artists}, "event": "play"}}"#);
+            history_track(&serde_json::from_str(&e).unwrap()).artists
+        };
+        assert_eq!(played(r#", "artists": ["Ann", "Bo"]"#), ["Ann", "Bo"]);
+        assert_eq!(played(""), ["Ann, Bo"], "all an older server says");
     }
 
     #[test]

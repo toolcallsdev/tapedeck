@@ -1342,9 +1342,12 @@ class Store:
                     pid = "td-" + secrets.token_hex(6)
                     db.execute("INSERT INTO playlists (id, account, name, source, source_url, state, created, updated)"
                                " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, service, url, "importing", now, now))
+                top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                                 (self.account, pid)).fetchone()[0]
                 for t in songs:
                     seq += 1
-                    rows.append((iid, seq, "song", pid, json.dumps(t)))
+                    # Its place is set here, not when it is matched: a slow lookup settles after the songs behind it.
+                    rows.append((iid, seq, "song", pid, json.dumps({**t, "slot": top + seq})))
             for what, items in (("like", likes), ("artist", artists)):
                 for t in items:
                     seq += 1
@@ -1407,6 +1410,11 @@ class Store:
             if len(out) >= limit:
                 break
         return out
+
+    def outside_artists(self) -> list[dict]:
+        """Everyone in the imported listening history, as tracks a privacy filter can judge: one for each album."""
+        return [{"artists": [r["artist"]], "album": r["album"]} for r in self.heard.execute(
+            "SELECT DISTINCT artist, album FROM outside_plays WHERE account=?", (self.account,))]
 
     OUTSIDE_CACHE_MAX = 2000
 
@@ -1486,7 +1494,8 @@ class Store:
         now = time.time()
         with self._write_tx() as db:
             heard, liked_now = self.heard, set()  # an opened history does not show what this transaction adds
-            if not db.execute("SELECT 1 FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone():
+            imp = db.execute("SELECT created FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone()
+            if not imp:
                 return  # the account was deleted while its import ran: bring nothing back
             for item, hit in done:
                 added = 0
@@ -1496,11 +1505,13 @@ class Store:
                     if db.execute("SELECT 1 FROM playlists WHERE account=? AND id=?", (self.account, pid)).fetchone() \
                             and not db.execute("SELECT 1 FROM playlist_items WHERE account=? AND playlist_id=? AND"
                                                " video_id=?", (self.account, pid, hit["video_id"])).fetchone():
-                        top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
-                                         " playlist_id=?", (self.account, pid)).fetchone()[0]
+                        slot = item["want"].get("slot")
+                        if slot is None:  # an import started by 0.6.0 or older goes on: it stored no places
+                            slot = 1 + db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND"
+                                                  " playlist_id=?", (self.account, pid)).fetchone()[0]
                         db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                                    " VALUES (?,?,?,?,?,?)",
-                                   (self.account, pid, top + 1, hit["video_id"], json.dumps(hit), now))
+                                   (self.account, pid, slot, hit["video_id"], json.dumps(hit), now))
                         added = 1
                 elif hit and item["what"] == "like":
                     if hit["video_id"] not in liked_now and not heard.execute(
@@ -1509,9 +1520,11 @@ class Store:
                         liked_now.add(hit["video_id"])
                         arts = [str(a).strip() for a in (hit.get("artists") or []) if isinstance(a, str) and a.strip()]
                         self._put_event(db, {
-                            "ts": now, "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
+                            # its place in the export, not when it was matched: a slow lookup settles later
+                            "ts": imp["created"] + item["seq"] / 1e6,
+                            "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
                             "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
-                            "cover": hit.get("cover"), "event": "like", "duration": None, "imported": 1,
+                            "cover": hit.get("cover"), "event": "like", "duration": hit.get("duration"), "imported": 1,
                             "artists_json": json.dumps(arts) if arts else None, "via": None})
                         added = 1
                 elif hit and item["what"] == "artist":
@@ -1537,9 +1550,8 @@ class Store:
                     " ORDER BY seq", (iid, pid))]
                 unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                        " state='pending'", (iid, pid)).fetchone()
-                pl_state = "failed" if (unsettled or state == "failed") else "ready"
                 db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
-                           (pl_state, json.dumps(missed) if missed else None, now, self.account, pid))
+                           ("failed" if unsettled else "ready", json.dumps(missed) if missed else None, now, self.account, pid))
             if imp:
                 empty_state = "failed" if state == "failed" else "ready"
                 db.execute(
@@ -1617,9 +1629,13 @@ class Store:
                        (self.account, *e.values()))
 
     def history(self, n: int) -> list[dict]:
-        return [{**dict(r), "title": r["title"] or UNTITLED} for r in self.heard.execute(
-            "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
+        rows = [{**dict(r), "title": r["title"] or UNTITLED} for r in self.heard.execute(
+            "SELECT rowid AS id, ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, event FROM events"
             " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
+        for r in rows:  # one from before the list was kept has only the text: not split, a name can have a comma
+            names = _row_artists({"artists_json": r.pop("artists_json"), "artist": None})
+            r["artists"] = names or ([r["artist"]] if r["artist"] else [])
+        return rows
 
     LISTENING = ("play", "finish", "skip")  # likes and dislikes are opinions, not history: clearing keeps them
 
@@ -1745,7 +1761,7 @@ class Store:
                                (self.account, *events)).fetchone()[0]
 
     def _latest(self, events: tuple[str, ...]) -> dict[str, tuple[str, float]]:
-        """video_id -> (latest event among `events`, its time). The latest opinion wins."""
+        """video_id -> (latest event among `events`, its time), newest first. The latest opinion wins."""
         best: dict[str, tuple[float, int, str]] = {}
         marks = ",".join("?" * len(events))
         # Omit SQL ORDER BY so SQLite always uses events_account_event (no full account scan or temp B-tree).
@@ -1758,7 +1774,8 @@ class Store:
             prev = best.get(vid)
             if prev is None or pos > (prev[0], prev[1]):
                 best[vid] = (r["ts"], r["rowid"], r["event"])
-        return {vid: (ev, ts) for vid, (ts, _, ev) in best.items()}
+        # By row too: likes imported together by 0.6.0 or older share one time.
+        return {vid: (ev, ts) for vid, (ts, _, ev) in sorted(best.items(), key=lambda x: x[1][:2], reverse=True)}
 
     def liked(self) -> set[str]:
         return {v for v, (e, _) in self._latest(OPINIONS).items() if e == "like"}
@@ -1785,7 +1802,7 @@ class Store:
         """(when, song) for the songs whose latest opinion is this one, newest first, with merged non-null metadata
         across their events, without full decayed track_scores()."""
         latest = self._latest(OPINIONS)
-        when = dict(sorted(((v, ts) for v, (ev, ts) in latest.items() if ev == opinion), key=lambda x: -x[1]))
+        when = {v: ts for v, (ev, ts) in latest.items() if ev == opinion}
         ids = list(when)
         merged: dict[str, dict] = {}
         db = self.heard

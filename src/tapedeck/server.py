@@ -1733,6 +1733,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         finally:
             lazy_mcp.detach()
             stop.set()
+            service.stop_imports()
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()

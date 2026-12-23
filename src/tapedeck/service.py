@@ -644,6 +644,14 @@ def wait_imports(timeout: float = 30) -> None:
         _imports[:] = [(a, t) for a, t in _imports if t.is_alive()]
 
 
+def stop_imports() -> None:
+    """The server is stopping: every library import ends after the batch under way, and the next start carries on."""
+    with _imports_lock:
+        for _, t in _imports:
+            if (stop := getattr(t, "stop", None)) is not None:  # a playlist-link import has none: it can't carry on
+                stop.set()
+
+
 def fail_interrupted_imports() -> int:
     """At server start: an import the previous process was running will never finish. Mark it failed (the app
     offers Retry, which imports the same link again)."""
@@ -676,13 +684,16 @@ def _bulk_thread(iid: int, account: str, ytm: YTM | None = None, runtime: Runtim
     """The worker that matches library import `iid`. Not started: the caller registers it in `_imports`. `key`: what
     opens and seals the likes of an encrypted account, kept until the import is done."""
     rt = runtime or _DEFAULT_RUNTIME
+    stop = threading.Event()
 
     def run():
         bulk.run(iid, account, ytm or rt.shared_ytm(), lambda a: Store(account=a, key=key), match_cached,
-                 match_fresh=match_cached_status)
+                 stop=stop, match_fresh=match_cached_status)
         rt.feeds.forget(account)  # imported likes and artists show in the next feed
 
-    return threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
+    t = threading.Thread(target=run, name=f"bulk-import-{iid}", daemon=True)
+    t.stop = stop  # for stop_imports
+    return t
 
 
 _waiting_for_key: set[str] = set()  # encrypted accounts with a half-done import: it goes on when they are back
@@ -1334,6 +1345,8 @@ class Deck:
             raise LookupError("no such playlist")
         if role != "owner":  # where it was imported from, and what wasn't found (it can be a song they hide), is theirs
             meta |= {"source_url": None, "missed": []}
+            if meta["state"] == "failed":  # nothing they can retry, and the apps would show a Retry that never ends
+                meta["state"] = "ready"
         return {**meta, "role": role, **sharing.page_extras(store, pid), "items": self.playlist_items(pid)}
 
     def rename_playlist(self, pid: str, name) -> bool:
@@ -1380,7 +1393,7 @@ class Deck:
                 pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 
             def run():  # fill() logs a failure and marks the playlist "failed" itself
-                importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
+                importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=match_cached)
 
             t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
             t.start()

@@ -196,6 +196,18 @@ def test_where_a_list_came_from_stays_with_its_owner(world):
     assert own["source_url"].endswith("si=mine") and own["missed"] == ["Secret — Hidden Artist"]
 
 
+def test_only_the_owner_is_told_that_an_import_stopped(world):
+    """The apps offer a Retry with it, which needs the link only the owner gets."""
+    store = Store(account="sara")
+    pid = store.create_playlist("Imported", source="spotify", source_url="https://open.spotify.com/playlist/x", state="importing")
+    world.omar.ok("POST", f"/api/social/shared/{link(world.sara, pid)['code']}/join")
+    states = []
+    for state in ("importing", "failed"):
+        store.set_playlist_state(pid, state)
+        states.append([p.ok("GET", f"/api/my/playlists/{pid}")["state"] for p in (world.omar, world.sara)])
+    assert states == [["importing", "importing"], ["ready", "failed"]]
+
+
 def test_a_viewer_code_never_takes_editing_away(world, mix):
     world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix, 'editor')['code']}/join")
     assert world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix)['code']}/join")["role"] == "editor"

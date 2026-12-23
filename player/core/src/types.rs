@@ -590,8 +590,12 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub video_id: Option<String>,
     pub title: String,
+    /// Every name in one line.
     #[serde(default)]
     pub artist: Option<String>,
+    /// Each name; empty from a server that sends only the line.
+    #[serde(default)]
+    pub artists: Vec<String>,
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]

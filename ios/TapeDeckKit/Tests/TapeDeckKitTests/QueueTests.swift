@@ -306,7 +306,7 @@ final class QueueTests: XCTestCase {
         _ = q.setAutoplay(false)
         let fx = q.playList([song("a")], start: 0, position: 0)
         XCTAssertNil(fetchGen(fx))
-        XCTAssertEqual(q.next(position: 100), [.pause])
+        XCTAssertEqual(q.onEnded().last, .pause)
         XCTAssertNotNil(fetchGen(q.setAutoplay(true)))
         XCTAssertTrue(q.autoplay)
     }

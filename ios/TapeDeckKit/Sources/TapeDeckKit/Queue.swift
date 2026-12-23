@@ -8,7 +8,7 @@
 //   Actions: q.playList(tracks, start:, position:)      replace the queue and play `start`
 //            q.jump(to:, position:)                     play a queued row
 //            q.next(position:) / q.prev(position:)       prev returns nil: restart the song from 0 instead
-//            q.enqueue(track, next:, position:)         add to the end, or play right after the current song
+//            q.enqueue(track, next:, position:)         add before Autoplay's picks, or play right after the current song
 //            q.move(from:, to:) / q.playNext(from:)     reorder; the playing song keeps playing
 //            q.remove(at:, playing:, position:)         remove a row
 //            q.clearUpcoming()                          empty Next up
@@ -85,6 +85,8 @@ public struct Queue: Sendable {
     public private(set) var choice = 0
     private var sentPlay = false
     private var sentFinish = false
+    /// Where Next was pressed at the end of the queue: the skip is reported once Autoplay's song really replaces this one.
+    private var leftAt = 0.0
     /// The "Autoplay, when the queue ends" switch, off.
     private var autoplayOff = false
     public private(set) var repeatMode = RepeatMode.off
@@ -243,7 +245,10 @@ public struct Queue: Sendable {
             isFetching = false
             let play = playWhenFetched
             playWhenFetched = false
-            if play && i + 1 >= tracks.count { load(0, play: true, &out) }
+            if play && i + 1 >= tracks.count {
+                leaveCurrent(leftAt, &out)
+                load(0, play: true, &out)
+            }
             return out
         }
         if autoplayOff {
@@ -266,6 +271,7 @@ public struct Queue: Sendable {
         playWhenFetched = false
         isFetching = false
         if play && atEnd && got {
+            leaveCurrent(leftAt, &out)
             load(i + 1, play: true, &out)
         } else if play && !got {
             out.append(.pause)
@@ -282,6 +288,7 @@ public struct Queue: Sendable {
         // Under Repeat All the end of the queue goes back to the first song, answer or no answer.
         if repeatMode == .all {
             var out: [QueueEffect] = []
+            leaveCurrent(leftAt, &out)
             load(0, play: true, &out)
             return out
         }
@@ -298,17 +305,24 @@ public struct Queue: Sendable {
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     public mutating func enqueue(_ t: Track, next: Bool, position: Double) -> [QueueEffect] {
         guard let id = t.videoId else { return [] }
-        guard let i = currentIndex else { return playList([t], start: 0, position: position) }
+        guard var i = currentIndex else { return playList([t], start: 0, position: position) }
         if current?.videoId == id { return [.toast("Already playing: \(t.title)")] }
         let copies = tracks.indices.filter { $0 != i && tracks[$0].videoId == id }
-        if let from = copies.first(where: { $0 > i }) ?? copies.first {
+        let found = copies.first(where: { $0 > i }) ?? copies.first
+        // With Repeat All a song before the playing one comes again. Without it, it never would.
+        if let found, !next, found > i || repeatMode == .all { return [.toast("Already in the queue: \(t.title)")] }
+        // Chosen by hand, so it is the listener's from now on, also when Autoplay had picked it.
+        auto.remove(id)
+        if let from = found {
             if next { return playNext(from: from) }
-            // With Repeat All a song before the playing one comes again. Without it, it never would, so it moves to the end.
-            if from > i || repeatMode == .all { return [.toast("Already in the queue: \(t.title)")] }
-            move(from: from, to: tracks.count - 1)
-            return [.toast("Added to queue: \(t.title)")]
+            // Taken out from before the playing song and added like a new one.
+            tracks.remove(at: from)
+            i -= 1
+            currentIndex = i
         }
-        tracks.insert(t, at: next ? i + 1 : tracks.count)
+        // Behind the listener's own songs and before Autoplay's picks, which are for when the queue ends.
+        let own = (tracks.lastIndex { !auto.contains($0.videoId ?? "") } ?? -1) + 1
+        tracks.insert(t, at: next ? i + 1 : max(own, i + 1))
         return [.toast(next ? "Playing next: \(t.title)" : "Added to queue: \(t.title)")]
     }
 
@@ -378,14 +392,22 @@ public struct Queue: Sendable {
     }
 
     public mutating func next(position: Double) -> [QueueEffect] {
+        // Autoplay is off and nothing follows: this song plays on.
+        autoplayOff && !canSkipForward ? [] : moveOn(position)
+    }
+
+    /// To the next song, because the listener asked for it or because this one ended.
+    private mutating func moveOn(_ position: Double) -> [QueueEffect] {
         var out: [QueueEffect] = []
         guard let i = currentIndex else { return out }
-        leaveCurrent(position, &out)
         if i + 1 < tracks.count {
+            leaveCurrent(position, &out)
             load(i + 1, play: true, &out)
         } else if repeatMode == .all {
+            leaveCurrent(position, &out)
             load(0, play: true, &out)
         } else {
+            leftAt = position
             topUp(thenPlay: true, &out)
         }
         return out
@@ -427,7 +449,7 @@ public struct Queue: Sendable {
             out.append(.load(index: i, videoId: id, play: true))
             return out
         }
-        out += next(position: .greatestFiniteMagnitude)
+        out += moveOn(.greatestFiniteMagnitude)
         return out
     }
 }

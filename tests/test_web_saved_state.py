@@ -371,6 +371,24 @@ def test_likes_read_between_two_quick_presses_do_not_undo_the_last_one():
     assert (got["heart"], got["shown"], got["count"], got["server"]) == (False, False, 0, False)
 
 
+def test_likes_read_before_an_unlike_was_saved_do_not_bring_the_heart_back():
+    got = pressed(True, """
+    const ask = fetch;
+    let answer;
+    fetch = async (path, opts) => {  // the server reads the likes when asked, and they arrive with answer()
+      const r = await ask(path, opts);
+      if (path === "/api/likes") await new Promise((go) => { answer = go; });
+      return r;
+    };
+    const saved = hold("/api/events");
+    toggleLike(t); await settle();
+    const loading = loadLibrary(); await settle();
+    saved(); await settle();
+    answer(); await loading;
+    """)
+    assert (got["heart"], got["shown"], got["count"], got["server"]) == (False, False, 0, False)
+
+
 def test_a_dont_recommend_that_was_not_saved_leaves_the_heart_to_the_server():
     got = page(LIKED_SONGS + """
     await loadLibrary();

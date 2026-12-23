@@ -295,7 +295,9 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
 }
 
 /// Pause or resume the copy a server has, without handing it the token. 409: it has none. 405: it is from before 0.6.0.
-async fn pause_request(url: url::Url, local_token: String, paused: bool) -> Option<u16> {
+/// `linked`: the app with the link says it. A server holds any other pause against the link this app sends at its next start.
+async fn pause_request(mut url: url::Url, local_token: String, paused: bool) -> Option<u16> {
+    url.query_pairs_mut().append_pair("linked", "1");
     let http = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
     Some(http.patch(url).json(&json!({"paused": paused})).bearer_auth(local_token).send().await.ok()?.status().as_u16())
 }
@@ -1130,18 +1132,18 @@ mod tests {
         for paused in [true, false] {
             let _ = bridge.controls(&mut app, Message::PauseSharing);
             settle(&mut bridge, &mut app);
-            assert_eq!(requests(), [format!(r#"PATCH /api/backrooms {{"paused":{paused}}}"#)]);
+            assert_eq!(requests(), [format!(r#"PATCH /api/backrooms?linked=1 {{"paused":{paused}}}"#)]);
             assert!(app.backrooms.as_ref().unwrap().asking.is_none());
         }
         // A server from before 0.6.0 can't be told: its copy is taken down, and resuming asks again.
         OLD.store(true, Ordering::SeqCst);
         let _ = bridge.controls(&mut app, Message::PauseSharing);
         settle(&mut bridge, &mut app);
-        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":true}"#, "DELETE /api/backrooms "]);
+        assert_eq!(requests(), [r#"PATCH /api/backrooms?linked=1 {"paused":true}"#, "DELETE /api/backrooms "]);
         assert!(app.backrooms.as_ref().unwrap().asking.is_none());
         let _ = bridge.controls(&mut app, Message::PauseSharing);
         settle(&mut bridge, &mut app);
-        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":false}"#]);
+        assert_eq!(requests(), [r#"PATCH /api/backrooms?linked=1 {"paused":false}"#]);
         assert!(app.backrooms.as_ref().unwrap().asking.is_some());
 
         // The own server gets it straight away, paused state and all.

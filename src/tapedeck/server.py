@@ -656,11 +656,12 @@ async def r_backrooms(request):
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
-    data, change = await body(request), backrooms.pause if request.method == "PATCH" else backrooms.adopt
+    data = await body(request)
 
     def apply():
         paused = backrooms.status(account)["paused"]
-        out = change(account, data)
+        out = (backrooms.pause(account, data, linked=request.query_params.get("linked") == "1") if request.method == "PATCH"
+               else backrooms.adopt(account, data))
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)
         return out

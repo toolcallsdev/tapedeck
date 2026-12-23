@@ -200,6 +200,18 @@ def test_a_viewer_code_never_takes_editing_away(world, mix):
     assert world.sara.refused("POST", f"/api/social/shared/{link(world.sara, mix)['code']}/join")[0] == 409
 
 
+def test_an_edit_invite_is_still_to_be_joined_by_someone_who_only_listens(world, mix):
+    play, edit = link(world.sara, mix)["code"], link(world.sara, mix, "editor")["code"]
+
+    def joined(code):  # true: the page of that link offers no Join
+        return world.omar.ok("GET", f"/api/social/shared/{code}")["joined"]
+
+    world.omar.ok("POST", f"/api/social/shared/{play}/join")
+    assert (joined(play), joined(edit)) == (True, False)
+    world.omar.ok("POST", f"/api/social/shared/{edit}/join")
+    assert (joined(play), joined(edit)) == (True, True)
+
+
 def test_only_your_own_tapedeck_playlists_and_never_an_agent(world, mix):
     assert world.omar.refused("GET", f"/api/social/playlists/{mix}/share")[0] == 404
     assert world.sara.refused("POST", "/api/social/playlists/navidrome1/share", {"role": "viewer"})[0] == 404

@@ -257,7 +257,7 @@ Only Tapedeck's own playlists (`td-…`), only by their owner.
 All of them answer the share object above. `backrooms.state` says whether you are linked; whether the Backrooms can take it yet is `backrooms` in `GET /api/social/friends` (`unsupported`: hide the button). Build a full link as `<server address the person uses>` + `path`.
 
 **The other side.** A code that starts with `br-` came through the Backrooms; the routes are the same.
-- `GET /api/social/shared/{code}` → `{"code", "playlist_id"|null, "name", "by": Person, "role": "viewer"|"editor", "mine": bool, "joined": bool, "count", "tracks": [Track], "source"}`. 404 `This playlist is no longer shared` for a wrong, stopped or expired code (all three look the same).
+- `GET /api/social/shared/{code}` → `{"code", "playlist_id"|null, "name", "by": Person, "role": "viewer"|"editor", "mine": bool, "joined": bool, "count", "tracks": [Track], "source"}`. `joined`: you already have what this code gives (someone who only listens to the list has not joined an invite to edit). 404 `This playlist is no longer shared` for a wrong, stopped or expired code (all three look the same).
 - `POST /api/social/shared/{code}/copy` → 201 `{"id", "name"}`: your own copy. Later changes do not reach it.
 - `POST /api/social/shared/{code}/join` → `{"playlist_id", "role"}`: keeps the live playlist in your library (and, with an editor code, lets you edit). 409 for `br-` codes: save a copy instead.
 - `POST /api/social/playlists/{pid}/copy` → 201 `{"id", "name"}`: the same for a playlist already in your library.

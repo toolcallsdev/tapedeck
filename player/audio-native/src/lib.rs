@@ -345,6 +345,11 @@ impl NativePlayer {
                     // First, so the song is paused before another speaker opens. Not when the person just picked one:
                     // what we play on now is then no headphones going away, whatever happens to it.
                     let picked = sp.picked.swap(false, Ordering::AcqRel);
+                    // ALSA gives most cards to one stream at a time: the one that failed or is left has to let go of its
+                    // card first, or that card looks unplugged and can't be opened again.
+                    if cfg!(target_os = "linux") && sp.reopen.load(Ordering::Relaxed) {
+                        stream = None;
+                    }
                     let anyway = sp.reopen.load(Ordering::Relaxed) || tracker.unsettled(Instant::now());
                     if !picked && let Some(look) = watch.look(anyway) {
                         pause_if_gone(&mut tracker, look, &out_shared, &sp, Instant::now());

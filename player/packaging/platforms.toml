@@ -195,6 +195,7 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 # someone has asked "do the other systems get this?" and raised the number; fewer is fine.
 
 [switches]
+"audio-native/src/lib.rs" = 1
 "core/src/client.rs" = 2
 "desktop/src/backrooms.rs" = 2
 "desktop/src/deeplink.rs" = 5

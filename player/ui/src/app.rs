@@ -1378,6 +1378,7 @@ impl App {
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
         let mut queue = Queue::default();
         queue.set_repeat(store.repeat());
+        queue.set_autoplay(store.autoplay());
         let mut audio = audio;
         audio.set_volume(volume);
         if let Some(speaker) = store.output_device() {
@@ -3081,10 +3082,11 @@ impl App {
                 }
                 self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
-                // The repeat choice is the person's, not the account's: it stays.
-                let repeat = self.queue.repeat();
+                // The repeat and Autoplay choices are the person's, not the account's: they stay.
+                let (repeat, autoplay) = (self.queue.repeat(), self.queue.autoplay());
                 self.queue = Queue::default();
                 self.queue.set_repeat(repeat);
+                self.queue.set_autoplay(autoplay);
                 self.position = 0.0;
                 self.history.clear();
                 self.forward.clear();
@@ -3649,6 +3651,7 @@ impl App {
                 Task::none()
             }
             Message::Autoplay(on) => {
+                self.store.save_autoplay(on);
                 let fx = self.queue.set_autoplay(on);
                 self.run(fx)
             }

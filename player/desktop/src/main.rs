@@ -178,6 +178,21 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, if on { "1" } else { "0" });
         }
     }
+    fn autoplay(&self) -> bool {
+        support_file("autoplay").and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0")
+    }
+    fn save_autoplay(&self, on: bool) {
+        // Dev-harness runs never change the owner's saved switch.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("autoplay") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, if on { "1" } else { "0" });
+        }
+    }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
             return;

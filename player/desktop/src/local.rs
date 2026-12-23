@@ -2182,6 +2182,12 @@ impl SessionStore for DesktopStore {
     fn save_include_videos(&self, on: bool) {
         self.inner.save_include_videos(on)
     }
+    fn autoplay(&self) -> bool {
+        self.inner.autoplay()
+    }
+    fn save_autoplay(&self, on: bool) {
+        self.inner.save_autoplay(on)
+    }
 }
 
 #[cfg(test)]

@@ -866,7 +866,7 @@ class Store:
                            " SELECT token_sha256, account, ?, ? FROM sessions WHERE token_sha256=?"
                            " ON CONFLICT(token_sha256) DO UPDATE SET last_seen=excluded.last_seen,"
                            # "Tapedeck" alone is an iPhone from before its app was known by its User-Agent
-                           " device=COALESCE(NULLIF(session_info.device, 'Tapedeck'), excluded.device)", (device, now, h))
+                           " device=COALESCE(NULLIF(session_info.device, 'Tapedeck'), excluded.device, session_info.device)", (device, now, h))
         finally:
             self.db.execute("PRAGMA busy_timeout=30000")  # what connect() sets
 

@@ -5,7 +5,7 @@ artist or album the owner marked private in anything *personal*: library, feed, 
 It never sees file paths or timestamped history, and can't read or change the rules themselves.
 
 The rules also hold on the admin pages: an admin who isn't the owner doesn't see which hidden songs the owner plays or
-downloads (admin.py, with this module's Filter).
+downloads (admin.py, with this module's Filter). The library is shared, without those downloads (service.Deck).
 
 Public catalog results (search, album, artist, radio pages) are NOT filtered: they are the same for everyone,
 and an empty search for an artist would itself reveal that the artist is hidden. Instead, catalog items never

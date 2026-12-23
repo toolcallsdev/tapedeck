@@ -383,8 +383,8 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
     fetch = fetch or download
     config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, []
-    if job and actor == "agent":
-        log.ask(job, [t.video_id for t in tracks])
+    if job and actor != OWNER:
+        log.ask(job, [t.video_id for t in tracks], actor)
 
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
@@ -724,6 +724,13 @@ class Deck:
         return Filter(self.scope, self.rules_list, exempt=self.log.asked() if self.scope == "agent" else frozenset())
 
     @cached_property
+    def _owners_rules(self) -> Filter | None:
+        """The owner's privacy rules when another person asks: they hide a song from everyone but the owner. One this person
+        asked for too isn't hidden: a download that is done and then not there would tell."""
+        rules = [] if self.scope != "owner" or self.admin else Store(account=OWNER).rules()
+        return Filter("agent", rules, exempt=self.log.asked_by(self.account)) if rules else None
+
+    @cached_property
     def perms(self) -> dict:
         return self.store.permissions()
 
@@ -758,7 +765,11 @@ class Deck:
     def _catalog(self, tracks: list[Track] | list[dict]) -> list[dict]:
         items = [t.to_dict() if isinstance(t, Track) else t for t in tracks]
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
-        return flt.catalog(items, self.log.owned(), self.store.liked())
+        return flt.catalog(items, self._owned(), self.store.liked())
+
+    def _owned(self) -> set[str]:
+        """The songs marked as downloaded for the one asking: for another person, none the owner hides."""
+        return {r["video_id"] for r in self._library_rows()} if self._owners_rules else self.log.owned()
 
     def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
@@ -1088,7 +1099,7 @@ class Deck:
         # Judged on every answer, not when the feed was built: "Don't recommend this" works on the very next one.
         unwanted = self._unwanted()
         shelves = flt.feed([s for s in base["shelves"] if not (_named_after_its_song(s) and unwanted(s["seed"]))])
-        owned = self.log.owned()
+        owned = self._owned()
         liked = self.store.liked()
         # A cached feed can outlive the part of the day its row was built for: "Tonight" is not served at breakfast.
         part = daypart(time.time(), self.store.clock())
@@ -1125,10 +1136,13 @@ class Deck:
         return [*shelves[:at], *rows, *shelves[at:]]
 
     def _library_rows(self) -> list[dict]:
+        files = self.log.files(None)
+        if self._owners_rules:  # the library is shared, except what the owner, or an agent for them, downloaded and hides
+            files = [r for r in files if r["actor"] not in (OWNER, "agent") or not self._owners_rules.hidden(r)]
         rows = [{"video_id": r["video_id"], "title": r["title"],
                  "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
                  "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"), "job": r["job"],
-                 "path": r["path"], "created": r["created"]} for r in self.log.files(None)]
+                 "path": r["path"], "created": r["created"]} for r in files]
         if self.scope == "owner":
             return rows
         return self.filter.tracks(rows)  # filter first, then limit: limits must not reveal hidden rows
@@ -1332,7 +1346,7 @@ class Deck:
         liked = self.store.liked_tracks()
         if self.scope != "owner":
             liked = self.filter.tracks(liked)
-        owned = self.log.owned()
+        owned = self._owned()
         return [{**t, "owned": t["video_id"] in owned, "liked": True} for t in liked]
 
     def dislikes(self, n: int = 200) -> list[dict]:
@@ -1913,7 +1927,7 @@ class Deck:
              "account": self.account,
              "permissions": self.perms}
         if self.scope == "owner":
-            s.update(downloads=self.log.count(), private_rules=len(self.rules_list),
+            s.update(downloads=self.log.count() if self.admin else len(self._library_rows()), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
                      library=str(config.library()), vpn_switch_requested=health["switch_requested"])
             if self.admin:

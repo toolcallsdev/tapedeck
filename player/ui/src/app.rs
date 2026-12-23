@@ -11,7 +11,7 @@ use iced::{Color, Event, Point, Size, Subscription, Task, window};
 use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
@@ -1952,6 +1952,11 @@ impl App {
         self.queue.current()
     }
 
+    /// The sleep timer waits for the end of the song that plays.
+    pub fn sleeps_after_song(&self) -> bool {
+        self.sleep == Some(Timer::EndOfSong)
+    }
+
     /// Audio is playing (not paused).
     pub fn audio_playing(&self) -> bool {
         self.audio.is_playing()
@@ -2012,6 +2017,11 @@ impl App {
     /// The song never made a sound: its stream could not be loaded. The backend calls that finished too.
     fn failed_to_start(&self) -> bool {
         !self.reported_playing && self.audio.error().is_some()
+    }
+
+    /// The song here failed, at its start or later: it has no decoder left, and only loading it again can play it.
+    pub(crate) fn audio_failed(&self) -> bool {
+        self.audio.error().is_some()
     }
 
     /// The music stopped because the last song ended, and Play has nothing to go on to. When the sleep timer stopped it, Autoplay
@@ -3099,8 +3109,10 @@ impl App {
         self.playback_intent += 1;
     }
 
-    /// Quiet on this device only: others in a jam play on, and Play joins them again.
+    /// Quiet on this device only: others in a jam play on, and Play joins them again. Listening along ends: the friend's next
+    /// song would start the music again.
     fn pause_here(&mut self) {
+        self.take_control();
         self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
@@ -3950,10 +3962,10 @@ impl App {
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
                 }
-                self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
+                self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
-                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(Instant::now()));
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now()));
                 self.toast(label)
             }
             Message::CopyText(t) => Task::batch([iced::clipboard::write(t), self.toast("Link copied".into())]),
@@ -5027,10 +5039,11 @@ impl App {
             Message::RetryPlay => {
                 self.toast = None;
                 self.toast_retry = None;
-                self.jam_unhold();
                 // A new listen: a song that broke off has its end behind it already.
                 let fx = self.queue.replay();
-                self.run(fx)
+                let load = self.run(fx);
+                self.jam_join();
+                load
             }
             Message::OfflineTick(now) => match self.offline {
                 Some(o) if !o.checking && now >= o.next => self.check_health_now(),
@@ -5741,7 +5754,6 @@ impl App {
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
         // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
         if let Some(name) = self.audio.take_lost_output() {
-            self.take_control();
             self.pause_here();
             return self.toast(format!("Paused: {name} disconnected"));
         }
@@ -5787,7 +5799,7 @@ impl App {
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
         if let Some(timer) = self.sleep.filter(|_| !slept) {
-            match timer.step(Instant::now()) {
+            match timer.step(SystemTime::now()) {
                 Step::Stop => slept = true,
                 Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
                     self.sleep_gain = g;
@@ -5804,13 +5816,17 @@ impl App {
             self.held_at_end |= finished;
             return self.run(fx);
         }
-        if finished && self.social.jam.is_some() {
+        // In a jam, a song that broke off here has not ended: the others play on, and this app offers to load it again (below).
+        let broke_off = finished && self.audio_failed();
+        if finished && !broke_off && self.social.jam.is_some() {
             let ended = self.jam_ended();
             return Task::batch([self.run(fx), ended]);
         }
-        self.jam_tick();
+        if !broke_off {
+            self.jam_tick();
+        }
         // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
-        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none();
+        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none() && self.social.jam.is_none();
         if moved_on {
             let mut ended = self.queue.on_ended();
             // A song that broke off was not heard to its end (one that was heard to 90 % said so above).
@@ -6760,13 +6776,13 @@ mod tests {
         let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
         assert!(app.sleep.is_some());
         // Five seconds left: half the volume.
-        app.sleep = Some(Timer::At(Instant::now() + Duration::from_secs(5)));
+        app.sleep = Some(Timer::At(SystemTime::now() + Duration::from_secs(5)));
         let _ = app.update(Message::Tick(Instant::now()));
         let v = *calls.borrow().volumes.last().unwrap();
         assert!((v - 0.4).abs() < 0.03, "{v}");
         assert_eq!(calls.borrow().pauses, 0);
         // Time is up.
-        app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+        app.sleep = Some(Timer::At(SystemTime::now() - Duration::from_millis(1)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
         assert_eq!(*calls.borrow().volumes.last().unwrap(), 0.8);
@@ -6776,6 +6792,24 @@ mod tests {
         let _ = app.update(Message::SleepTimer(None));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    /// Its end is the end of listening along too, or the friend's next song would play to someone asleep.
+    #[test]
+    fn the_sleep_timer_ends_listening_along() {
+        for timer in [Timer::EndOfSong, Timer::At(SystemTime::now())] {
+            let (mut app, calls) = test_app();
+            app.following = Some("host".into());
+            let _ = app.handoff(Some(song("v1", "c")), Some(42.0), false);
+            calls.borrow_mut().pos = 42.0;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(app.following.is_some() && app.audio.is_playing());
+            app.sleep = Some(timer);
+            calls.borrow_mut().finished = timer == Timer::EndOfSong;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(!app.audio.is_playing() && app.sleep.is_none());
+            assert!(app.following.is_none(), "{timer:?}: the friend goes on moving this player");
+        }
     }
 
     fn lyrics_of(synced: bool) -> Lyrics {
@@ -7036,6 +7070,61 @@ mod tests {
         // Paused for everyone: only the server can say why Play does nothing.
         let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(3, 1, true)))));
         assert!(app.update(Message::TogglePlay).units() > 0);
+    }
+
+    /// Pause in a jam while the server can't be reached: this computer goes quiet all the same, and Play joins the others again.
+    #[test]
+    fn pause_in_a_jam_needs_no_answer_from_the_server() {
+        use crate::social::Msg as So;
+        for role in ["host", "guest"] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = |rev, index, paused| tapedeck_core::JamState { role: role.into(), ..jam_state(rev, index, paused, 1_000.0) };
+            let _ = app.update(so(So::Entered(role == "host", Ok(state(1, 0, false)))));
+            let asks = app.update(Message::TogglePlay);
+            assert!(!app.audio.is_playing(), "{role}: Pause was pressed and the music plays on");
+            app.toast = None;
+            refused(&mut app, asks);
+            assert!(app.toast.is_some(), "{role}: nobody says why the others play on");
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+            assert!(!app.audio.is_playing(), "{role}: the next song started by itself");
+            assert_eq!(app.update(Message::Seek(0.0)).units(), 0, "{role}: a jump made while away moved the others");
+            assert_eq!(app.update(Message::TogglePlay).units(), 0);
+            assert!(app.audio.is_playing(), "{role}: Play joins the others again");
+            // With an answer it is paused for everyone, and goes on for everyone.
+            assert!(app.update(Message::TogglePlay).units() > 0);
+            let _ = app.update(so(So::Paused(Ok(state(3, 1, true)))));
+            assert!(!app.audio.is_playing());
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(4, 1, false)))));
+            assert!(app.audio.is_playing(), "{role}: someone else pressed Play");
+        }
+    }
+
+    /// A jam on a friend's server: the answer to Pause is the jam as last heard, still playing. Their word that it is paused comes
+    /// later, or never when their computer sleeps. It is quiet here from the press on.
+    #[test]
+    fn pause_in_a_friends_jam_does_not_start_the_music_again() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+        let _ = app.update(so(So::Paused(Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(!app.audio.is_playing(), "the answer started the music again");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, true, 1_000.0)))));
+        assert!(!app.audio.is_playing());
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(3, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing(), "someone else pressed Play");
+    }
+
+    /// Until the jam is known to be paused, the seek bar and Play still mean everyone: kept here, the pause would undo them.
+    #[test]
+    fn buttons_pressed_right_after_pause_in_a_jam_reach_the_others() {
+        let told = [Message::Seek(30.0), Message::TogglePlay].map(|m| {
+            let (mut app, _) = test_app();
+            let _ = app.update(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+            let _ = app.update(Message::TogglePlay);
+            app.update(m).units() > 0
+        });
+        assert_eq!(told, [true, true], "seek, play");
     }
 
     #[test]
@@ -7755,7 +7844,7 @@ mod tests {
         assert_eq!((app.added_by(0), app.added_by(2)), (Some("Sara"), None));
         assert!(!app.queue.tracks().iter().any(|t| app.queue.is_auto(t.video_id.as_deref().unwrap_or_default())), "the host's own list is not Autoplay's");
         let _ = app.view();
-        // Buttons ask the server; nothing moves here until it answers.
+        // Buttons ask the server; no song moves here until it answers.
         for m in [Message::Next, Message::TogglePlay, Message::QueueRemove(1), Message::PlayList(vec![song("z", "c")], 0), Message::Enqueue(song("y", "c"), false), Message::QueueClear] {
             assert!(app.update(m).units() > 0);
         }
@@ -7827,7 +7916,7 @@ mod tests {
         assert_eq!(app.queue.tracks()[1].video_id.as_deref(), Some("b"));
         // The sleep timer pauses this app; a later answer from the jam must not wake it.
         calls.borrow_mut().finished = false;
-        app.sleep = Some(Timer::start(Sleep::Minutes(15), Instant::now() - Duration::from_secs(3600)));
+        app.sleep = Some(Timer::start(Sleep::Minutes(15), SystemTime::now() - Duration::from_secs(3600)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert!(app.sleep.is_none() && !app.audio.is_playing());
         let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 1_000.0)))));
@@ -9486,6 +9575,42 @@ mod tests {
         assert_eq!((calls.borrow().loads, calls.borrow().paused), (2, false));
         assert!(matches!(app.queue.on_playing()[..], [Effect::Report(_, tapedeck_core::Event::Play)]));
         assert!(matches!(app.queue.on_progress(190.0, 200.0)[..], [Effect::Report(_, tapedeck_core::Event::Finish)]));
+    }
+
+    /// In a jam a song that breaks off here has not ended: the server believes a host at any second and would move everybody on.
+    /// This app says what happened, and Retry or Play loads the song again where the others are.
+    #[test]
+    fn a_song_that_breaks_off_in_a_jam_moves_nobody_on() {
+        use crate::social::Msg as So;
+        let (mut app, calls) = test_app();
+        let _ = app.update(so(So::Entered(true, Ok(jam_state(1, 0, false, 40_000.0)))));
+        calls.borrow_mut().pos = 40.0; // of 200
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection lost: server said 502".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        // The same end is told once: had the tick told it, there would be nothing left to send.
+        assert!(app.jam_ended().units() > 0, "everybody was moved on at 0:40 of 3:20");
+        assert!(matches!(app.toast_retry, Some(Message::RetryPlay)), "silent without a word");
+        let again = |app: &mut App, m: Message| {
+            let before = calls.borrow().loads;
+            calls.borrow_mut().seeks.clear();
+            let _ = app.update(m);
+            let c = calls.borrow();
+            assert!(!c.paused && c.seeks.last().is_none_or(|s| *s >= 40.0), "{:?}", c.seeks);
+            c.loads - before
+        };
+        assert_eq!(again(&mut app, Message::RetryPlay), 1);
+        // News from the jam meanwhile starts nothing over.
+        assert_eq!(again(&mut app, so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, false, 45_000.0))))), 0);
+        // The toast is gone after a while. Pause and Play do it too: for everyone, and on this computer only.
+        let _ = app.update(so(So::Acted(Ok(jam_state(3, 0, true, 50_000.0)))));
+        assert_eq!(again(&mut app, so(So::Acted(Ok(jam_state(4, 0, false, 50_000.0))))), 1);
+        let _ = app.update(Message::Pause);
+        assert_eq!(again(&mut app, Message::TogglePlay), 1);
     }
 
     #[test]

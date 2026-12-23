@@ -746,7 +746,7 @@ const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video
 
 def listens(js: str) -> list[str]:
     """What the server is told while someone hears `Harbour`."""
-    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
+    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next", "prev")
     state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
     return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
                + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
@@ -770,6 +770,14 @@ def test_the_last_song_played_again_counts_again(stops):
 def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
     got = listens("audio.at(10); next(); await land([]); togglePlay(); audio.at(200); await land([]); togglePlay(); audio.at(10); next();")
     assert got == ["play Harbour", "skip Harbour", "finish Harbour", "play Harbour", "skip Harbour"]
+
+
+@pytest.mark.parametrize("back", ["prev();", "audio.at(0);"], ids=["Previous starts it over", "the seek bar is dragged to the start"])
+def test_a_song_heard_for_two_minutes_and_started_over_is_no_skip(back):
+    # Previous again leaves it, here for itself: it is the only song.
+    heard = listens(f"audio.at(125); {back} audio.at(1); prev();")
+    assert heard == ["play Harbour", "play Harbour"]
+    assert listens(f"audio.at(125); {back} audio.at(1); prev(); audio.at(10); next();") == [*heard, "skip Harbour"]
 
 
 def test_repeat_one_counts_every_time():

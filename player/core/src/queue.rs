@@ -82,6 +82,8 @@ pub struct Queue {
     left_at: f64,
     sent_play: bool,
     sent_finish: bool,
+    /// This listen got past `SKIP_BEFORE_SECS`: leaving it is no skip, also after it was started over.
+    heard: bool,
     /// The Queue page's "Autoplay, when the queue ends" switch, off.
     autoplay_off: bool,
     repeat: Repeat,
@@ -233,6 +235,7 @@ impl Queue {
         if let Some(t) = self.current().cloned()
             && self.sent_play
             && !self.sent_finish
+            && !self.heard
             && position < SKIP_BEFORE_SECS
         {
             out.push(Effect::Report(t, Event::Skip));
@@ -567,6 +570,7 @@ impl Queue {
         match self.current().cloned() {
             Some(t) if !self.sent_play => {
                 self.sent_play = true;
+                self.heard = false;
                 vec![Effect::Report(t, Event::Play)]
             }
             _ => Vec::new(),
@@ -574,6 +578,7 @@ impl Queue {
     }
 
     pub fn on_progress(&mut self, position: f64, duration: f64) -> Vec<Effect> {
+        self.heard |= position >= SKIP_BEFORE_SECS;
         match self.current().cloned() {
             Some(t) if duration > 0.0 && position / duration >= FINISH_AT && !self.sent_finish => {
                 self.sent_finish = true;
@@ -716,6 +721,25 @@ mod tests {
         assert!(q.next(12.0).iter().any(|e| matches!(e, Effect::Report(t, Event::Skip) if t.title == "B")));
         q.on_playing();
         assert!(!q.next(45.0).iter().any(|e| matches!(e, Effect::Report(_, Event::Skip))));
+    }
+
+    /// Heard for two minutes and started over (Previous, or the seek bar): it was a real listen, wherever it is when it is left.
+    #[test]
+    fn a_song_started_over_after_30_seconds_is_no_skip() {
+        let skips = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Report(_, Event::Skip))).count();
+        let mut q = Queue::default();
+        q.play_list(&[song("a"), song("b"), song("c")], 1, 0.0);
+        q.on_playing();
+        q.on_progress(125.0, 240.0);
+        assert!(q.prev(125.0).is_none(), "the first press starts it over");
+        q.on_progress(0.4, 240.0);
+        let fx = q.prev(0.4).unwrap();
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, .. })));
+        assert_eq!(skips(&fx), 0);
+        // The next song is a listen of its own.
+        q.on_playing();
+        q.on_progress(12.0, 240.0);
+        assert_eq!(skips(&q.next(12.0)), 1);
     }
 
     /// Next on the last song waits for Autoplay and people press it again: the song is left once, when the pick starts.

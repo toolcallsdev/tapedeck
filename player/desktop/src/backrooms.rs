@@ -906,7 +906,13 @@ impl Bridge {
                     return Task::none();
                 }
                 let id = frame.item_id.clone();
-                let current = app.current_track().and_then(|t| t.video_id.as_ref()) == Some(&id);
+                let playing = app.current_track().and_then(|t| t.video_id.as_ref());
+                let current = playing == Some(&id);
+                // "Sleep at the end of this song": the friend is mostly a moment ahead. This one plays to its end, without them.
+                if !current && app.sleeps_after_song() && self.frame.as_ref().is_some_and(|(old, _)| playing == Some(&old.item_id)) {
+                    self.detach(app);
+                    return Task::none();
+                }
                 self.frame = Some((frame, received));
                 if !current {
                     return self.lookup(app, id);
@@ -1377,6 +1383,31 @@ mod tests {
         let _ = bridge.update(&mut app, Event::Loaded(seq, id, Some(t)));
         assert!(app.current_track().is_none());
         assert!(app.following.is_none());
+    }
+
+    /// "Sleep at the end of this song" while listening along: the friend's next song is mostly known here before this one is
+    /// over, and the timer would wait for the end of that one, and so on all night.
+    #[test]
+    fn the_friends_next_song_waits_when_the_sleep_timer_is_set_to_this_one() {
+        use tapedeck_ui::sleep::Sleep;
+        let song = |id: &str| Track { title: id.into(), video_id: Some(id.into()), ..Default::default() };
+        let frame = |id: &str, at| Frame { item_id: id.into(), server_now_ms: at, duration_ms: None, position_ms: 9000, paused: false };
+        let (this, next) = ("aaaaaaaaaaa", "bbbbbbbbbbb");
+        for timer in [None, Some(Sleep::EndOfSong)] {
+            let mut app = signed_in("http://127.0.0.1:9");
+            let mut bridge = Bridge::new(&mut app, false);
+            bridge.enqueue(DeepLink::Follow { origin: "http://127.0.0.1:9".into(), host: "alice".into(), token: "fixture".into() });
+            let _stream = bridge.sync(&mut app, true, false);
+            let seq = bridge.generation;
+            for (at, id) in [(1, this), (2, next)] {
+                let _ = bridge.update(&mut app, Event::Follow(seq, FollowEvent::Activity(frame(id, at)), Instant::now()));
+                let _ = bridge.update(&mut app, Event::Loaded(seq, id.into(), Some(song(id))));
+                let _ = app.update(Message::SleepTimer(timer));
+            }
+            let playing = app.current_track().and_then(|t| t.video_id.as_deref());
+            assert_eq!(playing, Some(if timer.is_some() { this } else { next }));
+            assert_eq!(app.following.is_none() && bridge.stream.is_none(), timer.is_some());
+        }
     }
 
     /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks status and body by a request's first line.

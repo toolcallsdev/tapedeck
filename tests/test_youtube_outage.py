@@ -183,6 +183,35 @@ def test_a_home_built_while_youtube_music_is_down_does_not_ask_about_every_song_
     assert asked[-2:] == songs[30:32]
 
 
+class Down:
+    """YouTube Music's clients when nothing gets through: whatever is asked fails at once."""
+
+    def __getattr__(self, name):
+        return lambda *args, **kw: _refused()
+
+
+@pytest.mark.parametrize("again", ["", "?refresh=1"], ids=["opened-again", "refreshed"])
+def test_a_home_first_built_during_an_outage_fills_in_once_youtube_music_answers(client, deck_env, monkeypatch, again):
+    def rows(path="/api/feed"):
+        shelves = client.get(path, headers=H).json()["shelves"]
+        for _ in range(500):  # until what this started in the background is done
+            if not service._refreshing and service.default_runtime().feeds.wait_for_builds():
+                break
+            time.sleep(0.01)
+        return {s["source"] for s in shelves}
+
+    Store().add_event({"video_id": SONG, "title": "Old favourite", "artists": ["Someone"], "album": "LP"}, "finish",
+                      time.time() - 10 * 86400)
+    monkeypatch.setattr(service, "prefetch", lambda ids: 0)
+    with monkeypatch.context() as outage:
+        outage.setattr(service, "_ytm", Down())
+        outage.setattr(service, "_visitor", Down())
+        assert rows() == {"history"}
+    if not again:
+        assert rows() == {"history"}, "what there is shows at once, and a new one is built behind it"
+    assert "genius" in rows("/api/feed" + again)
+
+
 @pytest.fixture
 def youtube_music_answers(monkeypatch):
     """Call it with a status and a body: the real YouTube Music client then gets that for every request."""

@@ -171,7 +171,7 @@ Search results, feed items and album tracks all have this shape:
 - Send `like`, `unlike` and `dislike` from the UI. A `dislike` is "Don't recommend this": from the next answer on, the song and other uploads of it are left out of the feed, radio and Autoplay, and a liked song is no longer liked. It stays in playlists, search and history. The last word on a song counts for all its uploads.
 - Include the whole Track, so the feed can show titles and covers without another lookup.
 
-Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, or on `?refresh=1`.
+Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, on the next open while it has nothing from YouTube Music in it, or on `?refresh=1`.
 
 ### Faster first play
 A song's first play needs a YouTube lookup (~3 s). After that it's cached and starts in ~0.2 s.

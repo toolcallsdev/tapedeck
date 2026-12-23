@@ -2674,7 +2674,7 @@ function qrSvg(qrcode, text) {
 // A *.ts.net address (Tailscale Serve) and one in 100.64.0.0/10 (Tailscale's own) work away from home. A name can lead anywhere.
 function anywhereParts() {
   const at = location.hostname, mac = HOST === "mac", computer = mac ? "Mac" : "computer";
-  const port = location.protocol === "http:" && location.port || 4540;  // of an https address it is a proxy's, not Tapedeck's
+  const port = location.protocol === "http:" ? location.port : 4540;  // of an https address it is a proxy's, not Tapedeck's
   const viaTs = /\.ts\.net$|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d+){2}$/.test(at);
   const home = /\.local$|^(10|172\.(1[6-9]|2\d|3[01])|192\.168)(\.\d+)+$/.test(at);
   const status = viaTs
@@ -2692,7 +2692,7 @@ function anywhereParts() {
       h("li", {}, "Install Tailscale from the ", h("a", { href: "https://apps.apple.com/us/app/tailscale/id1470499037", target: "_blank", rel: "noopener", text: "App Store" }),
         " or ", h("a", { href: "https://play.google.com/store/apps/details?id=com.tailscale.ipn", target: "_blank", rel: "noopener", text: "Google Play" }), "."),
       [`Sign in with the same account as on your ${computer}.`, mac ? "Scan the code the Mac shows, or open the https:// address it gives you."
-        : `Open http://100.101.102.103:${port}, with your computer's address in place of 100.101.102.103.`, "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
+        : `Open http://100.101.102.103${port && `:${port}`}, with your computer's address in place of 100.101.102.103.`, "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
     h("h3", { text: "If it stops working" }),
     h("p", { text: `Your ${computer} has to be on and awake, and Tailscale has to be on, both on the ${computer} and on your phone.${mac ? " On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." : ""}` }),
   ];

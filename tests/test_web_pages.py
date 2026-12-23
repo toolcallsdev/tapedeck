@@ -320,8 +320,9 @@ def away_from_home(address: str, server: str) -> str:
 @pytest.mark.parametrize(("server", "address", "says", "never"), [
     ("mac", "http://192.168.1.20:4540", ["On your Mac", "Listen Anywhere"], "computer"),
     ("", "http://192.168.1.20:8080", ["On the computer that runs Tapedeck", "tailscale.com/download", "http://100.101.102.103:8080,"], "Mac"),
+    ("", "http://192.168.1.20", ["http://100.101.102.103,"], "Mac"),
     ("", "https://music.example.com:8443", ["http://100.101.102.103:4540,"], "Mac"),
-], ids=["a Mac", "Docker, Linux, Windows or a Chromebook", "behind a proxy"])
+], ids=["a Mac", "Docker, Linux, Windows or a Chromebook", "on port 80", "behind a proxy"])
 def test_the_way_to_listen_away_from_home_fits_the_server(server, address, says, never):
     text = away_from_home(address, server)
     assert all(words in text for words in says)

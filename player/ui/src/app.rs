@@ -4987,7 +4987,7 @@ impl App {
             Message::Pasted(text) => match text {
                 Some(t) if !t.trim().is_empty() => {
                     self.search_q = t.trim().to_owned();
-                    Task::batch([self.search(), operation::focus(palette_input_id())])
+                    Task::batch([self.pane_top(), self.search(), operation::focus(palette_input_id())])
                 }
                 _ => self.toast("The clipboard has no link".into()),
             },

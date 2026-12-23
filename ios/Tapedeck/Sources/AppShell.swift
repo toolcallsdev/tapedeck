@@ -91,6 +91,11 @@ struct AppShell: View {
         }
         .environment(router)
         .environment(\.nowPlayingZoom, zoom)
+        // iOS stops the downloads when the app is swiped away: the songs still waiting start again with the app.
+        .task {
+            guard session.demoFeed == nil, let client = session.client else { return }
+            await DownloadStore.shared.resumeWaiting(client: client)
+        }
         #if DEBUG
         // `-TapedeckPlaying` (with `-TapedeckDemo`): the first demo shelf is queued and playing, so the mini player and the
         // playing row's equaliser can be photographed without opening Now Playing.

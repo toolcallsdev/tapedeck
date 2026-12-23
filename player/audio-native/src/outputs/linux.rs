@@ -50,8 +50,17 @@ fn outputs(sink: &Value) -> Vec<(Output, bool)> {
     }
 }
 
-/// Where the sound server sends our sound, and what is connected. `inputs` and `default` find our sink: the one our
-/// own stream plays on, else the default.
+/// Outputs nobody takes away: a computer's own speakers, which leave the list when headphones go in where each of the two
+/// is a sink of its own (ALSA's UCM), and the sound server's dummy, which stands in while there is no sink. (A USB
+/// headset can call its port a speaker too.)
+fn stays(o: &Output) -> bool {
+    let Some((sink, port)) = o.key.rsplit_once('|') else { return false };
+    let speaker = port == "analog-output-speaker" || port.starts_with("[Out] Speaker");
+    sink == "auto_null" || speaker && sink.starts_with("alsa_output.") && !sink.contains("usb-")
+}
+
+/// Where the sound server sends our sound (`None` on an output that can't go away), and what is connected. `inputs` and
+/// `default` find our sink: the one our own stream plays on, else the default.
 fn look_at(sinks: &[Value], inputs: &[Value], default: &str, pid: u32) -> Look {
     let me = pid.to_string();
     let mine = inputs.iter().find(|i| i["properties"]["application.process.id"] == me.as_str()).and_then(|i| i["sink"].as_u64());
@@ -59,7 +68,7 @@ fn look_at(sinks: &[Value], inputs: &[Value], default: &str, pid: u32) -> Look {
         Some(n) => s["index"].as_u64() == Some(n),
         None => s["name"] == default,
     });
-    let ours = ours.map(outputs).unwrap_or_default().into_iter().find(|(_, active)| *active).map(|(o, _)| o);
+    let ours = ours.map(outputs).unwrap_or_default().into_iter().find(|(_, active)| *active).map(|(o, _)| o).filter(|o| !stays(o));
     Look { ours, here: sinks.iter().flat_map(outputs).map(|(o, _)| o).collect() }
 }
 
@@ -104,10 +113,17 @@ fn named(name: String) -> Output {
     Output { key: name.clone(), name }
 }
 
-/// The names a person can pick from.
-pub(crate) fn names() -> Vec<String> {
+/// The names a person can pick from: every device that takes the float samples we send. A card itself (`hw:`, `hdmi:`)
+/// mostly doesn't; the sound server and ALSA's `plughw:` play on the same card and convert. `open` is the one we play
+/// on: a device of ALSA's own can't be opened a second time, so it is missing from cpal's list while it works.
+pub(crate) fn names(open: Option<&str>) -> Vec<String> {
     let all = cpal::default_host().output_devices();
-    all.map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
+    let floats = |d: &cpal::Device| crate::output_config(d).is_ok_and(|c| c.sample_format() == cpal::SampleFormat::F32);
+    let mut names: Vec<String> = all.map(|ds| ds.filter(floats).filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    if let Some(open) = open.filter(|o| !is_server(o) && !names.iter().any(|n| n == o)) {
+        names.push(open.to_owned());
+    }
+    names
 }
 
 impl Watch {
@@ -146,9 +162,8 @@ impl Watch {
         if self.opened.as_ref().is_none_or(|o| is_server(&o.name)) {
             return self.server.load(Ordering::Acquire).then(ask).flatten();
         }
-        // A device of ALSA's own that is in use can't be opened a second time, so it is missing from cpal's list
-        // while it works: only believe the list after the stream failed. Just opened, it is there.
-        let here = if anyway { names().into_iter().map(named).collect() } else { self.opened.clone().into_iter().collect() };
+        // Only ask after the stream failed and was closed (see `names`). Just opened, it is there.
+        let here = if anyway { names(None).into_iter().map(named).collect() } else { self.opened.clone().into_iter().collect() };
         Some(Look { ours: self.opened.clone(), here })
     }
 
@@ -206,6 +221,33 @@ mod tests {
         assert_eq!((w.look(false), w.look(true)), (None, None));
     }
 
+    /// ALSA's own names for a sound card (`hw:`, `hdmi:`) mostly take whole-number samples only, and we send floats: what
+    /// the menu offers has to open. The cards here are ALSA's plugins with nothing behind them, set up by a file that
+    /// only this test's own process reads.
+    #[test]
+    fn a_card_that_takes_no_float_samples_is_not_offered() {
+        if std::env::var_os("TAPEDECK_TEST_CARDS").is_none() {
+            let card = |name: &str, what: &str| format!("pcm.{name} {{ {what} hint {{ show on description \"A test card\" }} }}\n");
+            let cards = card("td_float", "type null") + &card("td_whole", "type linear slave { pcm { type null } format S16_LE }");
+            let conf = std::env::temp_dir().join(format!("tapedeck-test-cards-{}.conf", std::process::id()));
+            std::fs::write(&conf, format!("<confdir:alsa.conf>\n{cards}")).unwrap();
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["a_card_that_takes_no_float_samples_is_not_offered", "--nocapture"])
+                .env("ALSA_CONFIG_PATH", &conf)
+                .env("TAPEDECK_TEST_CARDS", "1")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&conf);
+            assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            return;
+        }
+        let has = |list: &[String], name: &str| list.iter().any(|n| n == name);
+        let all: Vec<String> = cpal::default_host().output_devices().unwrap().filter_map(|d| d.name().ok()).collect();
+        assert!(has(&all, "td_float") && has(&all, "td_whole"), "ALSA lists the test cards: {all:?}");
+        let offered = names(None);
+        assert!(has(&offered, "td_float") && !has(&offered, "td_whole"), "offered: {offered:?}");
+    }
+
     /// Wired headphones pulled out of a laptop: the same sink, another port.
     #[test]
     fn a_jack_is_an_output_of_its_own() {
@@ -225,5 +267,31 @@ mod tests {
         let mut t = super::super::Tracker::default();
         t.step(look_at(&unplugged, &[], "pci", 1), now);
         assert_eq!(t.step(look_at(&plugged, &[], "pci", 1), now), None);
+    }
+
+    /// The same jack on a laptop whose card ALSA's UCM describes, with PipeWire 1.2 or newer: the speakers and the
+    /// headphones are a sink each, only one of them exists at a time, and a dummy fills the gap between the two.
+    #[test]
+    fn a_plug_going_in_keeps_playing_where_it_swaps_the_whole_sink() {
+        let sink = |device: &str| {
+            [json!({"index": 1, "name": format!("alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__{device}__sink"),
+                    "description": format!("Tiger Lake {device}"), "active_port": format!("[Out] {device}"),
+                    "ports": [{"name": format!("[Out] {device}"), "availability": "availability unknown"}]})]
+        };
+        let dummy = [json!({"index": 2, "name": "auto_null", "description": "Dummy Output", "active_port": null, "ports": []})];
+        let look = |sinks: &[Value]| look_at(sinks, &[], sinks[0]["name"].as_str().unwrap(), 1);
+        let now = Instant::now();
+        let mut t = super::super::Tracker::default();
+        for sinks in [&sink("Speaker"), &dummy, &sink("Headphones")] {
+            assert_eq!(t.step(look(sinks), now), None);
+        }
+        // Pulled out again: pauses.
+        assert_eq!(t.step(look(&dummy), now).map(|o| o.name).as_deref(), Some("Tiger Lake Headphones"));
+        // A USB headset calls its port a speaker too, and does go away.
+        let usb = [json!({"index": 3, "name": "alsa_output.usb-Maker_Headset-00.analog-stereo", "description": "USB Headset",
+                          "active_port": "analog-output-speaker", "ports": [{"name": "analog-output-speaker", "availability": "availability unknown"}]})];
+        let mut t = super::super::Tracker::default();
+        t.step(look(&usb), now);
+        assert_eq!(t.step(look(&sink("Speaker")), now).map(|o| o.name).as_deref(), Some("USB Headset"));
     }
 }

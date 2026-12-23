@@ -299,6 +299,9 @@ pub struct WhoAmI {
     /// Only this person's password opens their listening history; `None`: the server can't do that.
     #[serde(default)]
     pub history_encrypted: Option<bool>,
+    /// It is encrypted and this token doesn't open it (the server's own owner token): plays and likes are refused.
+    #[serde(default)]
+    pub history_locked: bool,
 }
 
 /// What an account may do beyond listening.

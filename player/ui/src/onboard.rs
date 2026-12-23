@@ -242,15 +242,19 @@ impl App {
             self.tour = None;
             return self.enter_step(step);
         }
+        if let Msg::Answer(from, m) = m {
+            // An import goes on without the welcome, which may have closed by now: its playlist is in Your Library either way.
+            let made = matches!(*m, Msg::Imported(Ok(_))) && self.client.token().is_some();
+            let list = if made { self.reload_playlists() } else { Task::none() };
+            let step = if self.onboarding.as_ref().is_some_and(|o| o.id == from) { self.onboard(*m) } else { Task::none() };
+            return Task::batch([step, list]);
+        }
         let Some(o) = self.onboarding.as_mut() else { return Task::none() };
         let c = self.client.clone();
         let id = o.id;
         let answer = move |m: Msg| Message::Onboard(Msg::Answer(id, Box::new(m)));
         match m {
-            Msg::Start(..) => Task::none(),
-            Msg::Answer(from, m) => {
-                if from == id { self.onboard(*m) } else { Task::none() }
-            }
+            Msg::Start(..) | Msg::Answer(..) => Task::none(), // both are done above
             Msg::Next | Msg::Skip => {
                 let skip = matches!(m, Msg::Skip);
                 let mut tasks = Vec::new();

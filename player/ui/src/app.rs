@@ -2912,6 +2912,12 @@ impl App {
         operation::scroll_to(pane_list_id(), scrollable::AbsoluteOffset { x: None, y: Some((bottom - th::PANE_H / 3.0).max(0.0)) })
     }
 
+    /// Back to the top of the page's list, because another list took its place.
+    fn list_top(&mut self) -> Task<Message> {
+        self.list_view.0 = 0.0;
+        operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
     fn search(&mut self) -> Task<Message> {
         self.search_seq += 1;
         let seq = self.search_seq;
@@ -3421,7 +3427,7 @@ impl App {
                         // Start on the first song (↵ plays it), as in the design; otherwise the first row.
                         let items = palette::items(self);
                         self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
-                        let page = if self.route == Route::Search { self.want_search_covers() } else { Task::none() };
+                        let page = if self.route == Route::Search { Task::batch([self.list_top(), self.want_search_covers()]) } else { Task::none() };
                         Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.show_selected()])
                     }
                     Err(e) => {
@@ -3823,7 +3829,7 @@ impl App {
             Message::QueueClear => {
                 self.queue.clear_upcoming();
                 self.queue_focus = None;
-                Task::none()
+                self.list_top()
             }
             Message::Autoplay(on) => {
                 self.store.save_autoplay(on);

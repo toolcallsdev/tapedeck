@@ -314,6 +314,75 @@ fn a_shelf_moves_sideways_and_leaves_the_page_alone() {
     d.shot("shelf-scrolled");
 }
 
+/// New search results are drawn from their first song, however far the list before them was scrolled.
+#[test]
+fn new_search_results_start_at_their_first_song() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let found = |p: &str, n: usize| {
+        let list = Track { title: "Hits".into(), kind: Kind::Playlist, playlist_id: Some("PLa".into()), ..Default::default() };
+        SearchAll { songs: (0..n).map(|i| song(&format!("{p}{i}"), "c")).collect(), playlists: vec![list], ..search_result() }
+    };
+    let to_the_end = |d: &mut Drive| {
+        d.settle();
+        d.move_to(Point::new(800.0, 600.0));
+        for _ in 0..12 {
+            d.wheel(0.0, -60.0);
+        }
+        assert!(d.app.list_view.0 > 400.0, "{:?}", d.app.list_view);
+    };
+    let mut seen = Vec::new();
+    d.tell(Message::TopSearch("love".into()));
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found("a", 10))));
+    to_the_end(&mut d);
+    // "Songs" is pressed: until its own answer is here, it lists the songs that are.
+    d.tell(Message::PaletteFilter(Filter::Songs));
+    d.settle();
+    seen.push(!d.find("a0").is_empty());
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found("b", 20))));
+    to_the_end(&mut d);
+    d.tell(Message::TopSearch("love me".into()));
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found("c", 20))));
+    d.settle();
+    seen.push(d.in_sight("list", "c0"));
+    to_the_end(&mut d);
+    d.tell(Message::SearchSource(palette::SearchSource::Spotify));
+    d.settle();
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found("d", 10))));
+    d.settle();
+    seen.push(d.in_sight("list", "d0"));
+    assert_eq!(seen, [true; 3], "after another filter, other words, and another source with fewer songs");
+}
+
+/// A queue that became short is drawn, also when the long one before it was scrolled to its end.
+#[test]
+fn a_short_queue_after_a_long_one_is_drawn() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let songs = |p: &str, n: usize| -> Vec<Track> { (0..n).map(|i| song(&format!("{p}{i}"), "c")).collect() };
+    let long = |d: &mut Drive| {
+        let _ = d.app.update(Message::PlayList(songs("o", 100), 0));
+        d.settle();
+        d.move_to(Point::new(800.0, 600.0));
+        for _ in 0..50 {
+            d.wheel(0.0, -120.0);
+        }
+        assert!(d.app.list_view.0 > 3000.0, "{:?}", d.app.list_view);
+    };
+    let _ = d.app.update(Message::Go(Route::Queue));
+    long(&mut d);
+    // Another song is picked in the command pane, over this page.
+    d.tell(Message::PlayList(songs("n", 4), 0));
+    d.settle();
+    let played = d.in_sight("list", "n1");
+    long(&mut d);
+    d.tell(Message::QueueClear);
+    d.settle();
+    for t in songs("m", 30) {
+        let _ = d.app.update(Message::Enqueue(t, false));
+    }
+    d.settle();
+    assert_eq!((played, d.in_sight("list", "m0")), (true, true), "the first song after (another list, \"Clear queue\")");
+}
+
 #[test]
 fn a_click_anywhere_in_the_search_field_lands_in_it() {
     let mut d = home(Size::new(1440.0, 900.0));

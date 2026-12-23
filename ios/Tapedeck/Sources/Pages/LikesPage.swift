@@ -7,13 +7,19 @@ import TapeDeckKit
 struct LikesPage: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
-    @State private var rows: [Track]?
+    /// As the server sent them.
+    @State private var loaded: [Track]?
     @State private var failure: ClientError?
     @State private var toast: String?
     @State private var find = ""
     @State private var sort = Sort.added
     /// Video ids of rows that were just unliked and are fading out.
     @State private var leaving: Set<String> = []
+    /// Video ids of songs unliked here since the list was loaded.
+    @State private var gone: Set<String> = []
+
+    /// What the page shows and plays.
+    private var rows: [Track]? { loaded?.filter { !gone.contains($0.videoId ?? "") } }
 
     private enum Sort: String, CaseIterable { case added = "Recently added", title = "Title", artist = "Artist" }
 
@@ -133,7 +139,8 @@ struct LikesPage: View {
     private func load() async {
         #if DEBUG
         if session.demoFeed != nil {
-            rows = LibraryDemo.likes(session.demoFeed)
+            loaded = LibraryDemo.likes(session.demoFeed)
+            gone = []
             return
         }
         #endif
@@ -142,7 +149,8 @@ struct LikesPage: View {
             let asked = session.hearts.sent(waiting: Outbox.app.pending)
             let liked = try await client.likes()
             session.hearts.hear(liked, asked: asked)
-            rows = liked
+            loaded = liked
+            gone = []
             failure = nil
         } catch ClientError.unauthorized {
             session.signedOut()
@@ -159,9 +167,9 @@ struct LikesPage: View {
         withAnimation(.easeOut(duration: Th.motionRowOut)) { _ = leaving.insert(id) }
         session.hearts.set(t, false)
         toast = "Removed from Liked Songs: \(t.title)"
-        Task {
+        let away = Task {
             try? await Task.sleep(for: .seconds(Th.motionRowOut))
-            rows?.removeAll { $0.videoId == id }
+            gone.insert(id)
             leaving.remove(id)
         }
         Task {
@@ -170,9 +178,16 @@ struct LikesPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                // The server still has the like: read the list again so the page shows what is true.
-                if session.client?.token == client.token { session.hearts.set(t, true) }   // or someone else is signed in now
+                await away.value   // in flight mode the answer is here before the row has left
+                guard session.client?.token == client.token else { return }   // someone else is signed in now
+                // The server still has the like. The row comes back here: without a connection the reload below fails too, and
+                // puts its own reason in the toast.
+                session.hearts.set(t, true)
+                withAnimation { _ = gone.remove(id) }
+                let why = "Not removed: \(libraryError(error).errorDescription ?? "")"
+                toast = why
                 await load()
+                toast = why
             }
         }
     }

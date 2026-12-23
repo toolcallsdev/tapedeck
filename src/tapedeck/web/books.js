@@ -132,7 +132,8 @@ let bookAsk = 0;
 // from: a second of the book, or null for where they stopped, in whichever app that was: so the place is asked for now.
 async function playBook(id, from = null) {
   if (jam.on) return toast("Leave the jam first. Jams play music", true);
-  if (bookPlays(id)) { if (from != null) books.seek(from); if (audio.paused || audio.error) togglePlay(); return; }
+  // Play first, then the jump: a chapter chosen now wins over the place another app went on to (catchUp).
+  if (bookPlays(id)) { if (audio.paused || audio.error) togglePlay(); if (from != null) books.seek(from); return; }
   handoff.detach();
   const asked = TOKEN, mine = ++bookAsk, q = P.queue, i = P.i;
   try {
@@ -142,7 +143,7 @@ async function playBook(id, from = null) {
     b.told = b.place ? b.place.at : 0;
     b.at = from ?? (started(b) ? b.place.at : 0);
     // The last place here never reached the server, and no other app has gone on since: it is the newest one.
-    if (from == null && UNSENT.b && UNSENT.b.id === id && Math.abs(b.told - UNSENT.b.told) < 2) b.at = UNSENT.at < b.duration - 1 ? UNSENT.at : 0;
+    if (from == null && waits(b) && Math.abs(b.told - UNSENT.b.told) < 2) b.at = UNSENT.at < b.duration - 1 ? UNSENT.at : 0;
     recordSkip();
     Object.assign(P, { endedAt: 0, queue: [bookTrack(b)], from: b.show ? b.show.title : b.title, auto: new Set(), order: null, playWhenFetched: false });
     load(0, true);
@@ -194,23 +195,26 @@ function keepPlace(b, at, listened, last) {
   if (!it && b.show) LIB.episodes.unshift(it = { ...b, place: null });
   b.place = { at, finished: at >= b.duration - 1, updated: Date.now() / 1000 };
   if (it) { const was = bookFacts(it); it.place = b.place; if (was !== bookFacts(it)) renderLibrary(); }
-  if (UNSENT.b && UNSENT.b.id === b.id) { listened += UNSENT.listened; UNSENT.b = null; }  // this one is newer
+  if (waits(b)) { listened += UNSENT.listened; UNSENT.b = null; }  // this one is newer
   if (last) return placeAtClose(b, at, listened);
   return tellPlace(b, at, listened);
 }
 // A place the server did not take is kept and sent again, also after the book gave way to a song. Only the last one.
-const UNSENT = { b: null, at: 0, listened: 0, timer: null };
+const UNSENT = { b: null, at: 0, listened: 0, n: 0, timer: null };  // n: which report it was, of all
+let reports = 0;
+const waits = (b) => !!UNSENT.b && UNSENT.b.id === b.id;
 const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened });
 async function tellPlace(b, at, listened, again = false) {
-  const asked = TOKEN, n = (b.reports = (b.reports || 0) + 1);
+  const asked = TOKEN, n = ++reports;
   try {
     await api(`/api/books/${b.id}/place`, { method: "POST", body: placeBody(at, listened) });
     b.told = at;
     b.taken = n;
+    if (waits(b) && UNSENT.n < n) UNSENT.b = null;  // two were under way, and the older one was refused
   } catch (err) {
-    if (TOKEN !== asked || err.status === 404 || b.taken > n || (UNSENT.b && UNSENT.b.id === b.id)) return;  // the book is gone, or a newer place was taken or waits
+    if (TOKEN !== asked || err.status === 404 || b.taken > n || (waits(b) && UNSENT.n > n)) return;  // the book is gone, or a newer place was taken or waits
     if (err.status === 409 && !again) toast(err.message, true);
-    Object.assign(UNSENT, { b, at, listened });
+    Object.assign(UNSENT, { b, at, n, listened: listened + (waits(b) ? UNSENT.listened : 0) });
     clearTimeout(UNSENT.timer);
     UNSENT.timer = setTimeout(sendAgain, 20000);
   }
@@ -224,7 +228,7 @@ async function sendAgain() {
   if (d && d.place && Math.abs(d.place.at - b.told) > 2) return;  // another app has gone on since: its place is the newer one
   return tellPlace(b, at, listened, true);
 }
-function forgetUnsent() { UNSENT.b = null; clearTimeout(UNSENT.timer); }  // never told for the next person at this browser
+function forgetUnsent() { UNSENT.b = null; clearTimeout(UNSENT.timer); }  // never told for the next person at this browser, or for another Audiobookshelf name
 // As the page closes only a request marked keepalive still gets out.
 function placeAtClose(b, at, listened) {
   return fetch(`/api/books/${b.id}/place`, { method: "POST", keepalive: true, headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(placeBody(at, listened)) }).catch(() => {});
@@ -275,10 +279,21 @@ function markChapter() {
     if (stopped) stopped.remove();  // it plays: where they stopped is over
   });
 }
+// A list of chapters beside the player opens at the one that plays, with two rows above it, and goes along with it as long as
+// it is in view: someone who scrolled away is looking for another.
+const chapterBoxes = () => ["#right-b", "#fs-next-up"].map((x) => $(x)).filter((x) => x.clientHeight);
+const chapterRow = (box) => { const el = box.querySelector(".chapter.playing-now"); return el && { el, y: el.getBoundingClientRect().top - box.getBoundingClientRect().top }; };
+function showChapter(box) { const row = chapterRow(box); if (row) box.scrollTop += row.y - 2 * row.el.offsetHeight; }
+function turnChapter() {
+  const follow = chapterBoxes().filter((box) => { const row = chapterRow(box); return !row || (row.y > -row.el.offsetHeight && row.y < box.clientHeight); });
+  markChapter();
+  follow.forEach(showChapter);
+}
 function vBook(id) {
   return showing(`book:${id}`, `/api/books/${encodeURIComponent(id)}`, (b) => {
     const t = bookTrack(b), dot = () => " · ";
-    const meta = [b.author ? h("span", { class: "strong", text: b.author }) : null, [b.author ? "" : null, b.narrator && `Read by ${b.narrator}`, b.year, started(b) || (b.place && b.place.finished) ? `${hoursOf(b.duration)}, ${bookFacts(b).toLowerCase()}` : hoursOf(b.duration)].filter((x) => x != null && x !== false).join(dot())];
+    // The line is cut at its end where there is little room, so the time left stands before the reader and the year.
+    const meta = [b.author ? h("span", { class: "strong", text: b.author }) : null, [b.author ? "" : null, started(b) || (b.place && b.place.finished) ? `${hoursOf(b.duration)}, ${bookFacts(b).toLowerCase()}` : hoursOf(b.duration), b.narrator && `Read by ${b.narrator}`, b.year].filter((x) => x != null && x !== false).join(dot())];
     view.replaceChildren(...band({ kind: "Audiobook", title: b.title, picture: art(b, 600, "", true), meta, start: () => playBook(id), plays: () => bookPlays(id), controls: [moreButton(b.title, (a) => openBookMenu(a, t))] }),
       ...(b.chapters.length > 1 ? chapterList(b, sectionHead("Chapters")) : []),
       ...(b.description ? [h("section", { class: "shelf" }, sectionHead("About this book"), h("p", { class: "book-about", text: b.description }))] : []));
@@ -316,8 +331,8 @@ function audiobooksSection() {
       : s.state === "expired" ? "Audiobookshelf signed Tapedeck out. Sign in again to go on listening"
         : "Play the audiobooks and podcasts on your own Audiobookshelf server here, from where its apps left off");
     const again = (next) => { row.querySelector(".pref-e").replaceChildren(...draw(next)); loadBooks(); };
-    const sign = pillButton(s.state === "expired" ? "Sign in" : "Connect", () => askBooks(s, (next) => { again(next); toast("Your audiobooks and podcasts are in Your Library"); }), "ghost");
-    const off = twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { again(await api("/api/audiobookshelf", { method: "DELETE" })); toast("Disconnected from Audiobookshelf"); } catch (err) { toast(plainError(err), true); } });
+    const sign = pillButton(s.state === "expired" ? "Sign in" : "Connect", () => askBooks(s, (next) => { if (next.username !== s.username || next.url !== s.url) forgetUnsent(); again(next); toast("Your audiobooks and podcasts are in Your Library"); }), "ghost");
+    const off = twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { const next = await api("/api/audiobookshelf", { method: "DELETE" }); forgetUnsent(); again(next); toast("Disconnected from Audiobookshelf"); } catch (err) { toast(plainError(err), true); } });
     return s.state === "on" ? [off] : s.state === "expired" ? [sign, off] : [sign];
   };
   later(row, api("/api/audiobookshelf"), draw);

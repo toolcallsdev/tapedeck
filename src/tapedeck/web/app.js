@@ -330,7 +330,7 @@ const books = createBooks({
   audio,
   src: (id, n) => `/api/books/${id}/audio/${n}?t=${encodeURIComponent(TOKEN)}`,
   save: keepPlace,
-  changed: () => { sayWho(current()); updateProgressDisplay(); markChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
+  changed: () => { sayWho(current()); updateProgressDisplay(); turnChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
   stopHere: () => { if (!SLEEP.endOfSong) return false; sleepNow(); return true; },
 });
 books.speed(Number(saved(SPEED_KEY)) || 1);
@@ -897,6 +897,7 @@ function openRight(what) {
   $("#app").classList.add("with-right");
   drawRight();
   $("#right-b").scrollTop = 0;
+  showChapter($("#right-b"));
   if (!was && !calm.matches) right.animate([{ opacity: 0, transform: "translateX(16px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: OUT });
   markRight();
 }
@@ -1051,6 +1052,7 @@ function openFs(tab = null) {
   updateProgressDisplay();
   fsTab(FS.tab);
   drawQueue($("#fs-next-up"));
+  showChapter($("#fs-next-up"));
   loadLyrics(current());
   focusIn(fs, $("#fs-close"));
 }
@@ -1088,7 +1090,7 @@ function fsTab(tab) {
   fsTabs.select(tab);
   fs.classList.toggle("tab-queue", tab === "queue");
   fs.classList.toggle("tab-lyrics", tab === "lyrics");
-  if (tab === "lyrics") centreLyric(true);
+  if (tab === "lyrics") centreLyric(true); else showChapter($("#fs-next-up"));
 }
 $("#expand").addEventListener("click", () => openFs());
 $("#lyrics-btn").addEventListener("click", () => openFs("lyrics"));
@@ -1972,7 +1974,8 @@ const loadingHome = () => [h("div", { class: "skeleton home-top" }, bone("title"
 const loadingBand = () => [h("div", { class: "band skeleton" }, h("div", { class: "band-top" }, bone("band-art"), h("div", { class: "band-t" }, bone("l2"), bone("huge"), bone("l1"))), h("div", { class: "band-bar" }, bone("dot"))), boneRows()];
 const loadingRows = (head) => [head, boneRows(8)];
 function failed(err, retry) {
-  const el = empty("warning", plainError(err), "", h("button", { type: "button", class: "pill", onclick: retry }, icon("arrow-clockwise"), "Try again"));
+  // 409: the Audiobookshelf sign-in ended, and trying again can't mend that.
+  const el = empty("warning", plainError(err), "", err.status === 409 ? pillLink("Open Settings", "#/settings") : h("button", { type: "button", class: "pill", onclick: retry }, icon("arrow-clockwise"), "Try again"));
   el.classList.add("err");
   return el;
 }

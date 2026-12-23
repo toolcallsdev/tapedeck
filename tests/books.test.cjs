@@ -161,7 +161,7 @@ function page() {
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
     fetch: (url, o) => { w.calls.push(["CLOSE", url, JSON.parse(o.body)]); return Promise.resolve(); }, setTimeout: (fn) => (w.timers.push(fn), w.timers.length), clearTimeout() {} };
-  vm.runInNewContext(`${code}\nObject.assign(this, { playBook, catchUp, keepPlace, sendAgain, forgetUnsent, closeBooks, UNSENT });`, box);
+  vm.runInNewContext(`${code}\nObject.assign(this, { playBook, catchUp, keepPlace, sendAgain, tellPlace, forgetUnsent, closeBooks, UNSENT });`, box);
   const book = (at, more = {}) => ({ id: "b1", title: "Alice", duration: 250, files: [{ start: 0, duration: 250 }], chapters: [], place: at == null ? null : { at, finished: false, updated: 1 }, ...more });
   return { w, box, P, B, audio, book, places: () => w.calls.filter(([m, u]) => m !== "GET" && u.endsWith("/place")).map(([m, , b]) => [m, b.at, b.listened]) };
 }
@@ -241,6 +241,33 @@ test("a late failure does not bring back a place older than the one that was tak
   fail(down);
   await slow;
   assert.equal(box.UNSENT.b, null);
+});
+// Two reports under way while Audiobookshelf wakes up: whichever way they end, the newer place is the one that counts.
+for (const [first, second, waits] of [["no", "no", 550], ["no", "yes", null], ["yes", "no", 550]]) {
+  for (const order of ["older first", "newer first"]) {
+    test(`two places at once, older ${first}, newer ${second}, ${order}: ${waits || "nothing"} waits`, async () => {
+      const { w, box, P, book } = page(), ends = [];
+      w.answers["GET /api/books/b1"] = book(0);
+      await box.playBook("b1");
+      w.answers["POST /api/books/b1/place"] = () => new Promise((yes, no) => { ends.push({ yes: () => yes({}), no: () => no(down) }); });
+      const b = P.queue[0].book, both = [box.keepPlace(b, 320, 15, false), box.keepPlace(b, 550, 5, false)];
+      const end = [() => ends[0][first](), () => ends[1][second]()];
+      for (const go of order === "older first" ? end : end.reverse()) { go(); await later(); }
+      await Promise.all(both);
+      assert.equal(box.UNSENT.b ? box.UNSENT.at : null, waits);
+    });
+  }
+}
+test("a chapter pressed on a paused book wins over the place another app went on to", async () => {
+  const { w, box, B, audio, book } = page();
+  w.answers["GET /api/books/b1"] = book(100);
+  await box.playBook("b1");
+  audio.paused = true;
+  const order = [];
+  box.togglePlay = () => order.push("play");
+  B.seek = (s) => order.push(s);
+  await box.playBook("b1", 60);
+  assert.deepEqual(order, ["play", 60]);  // catchUp, which play starts, counts jumps from there on
 });
 test("what was not sent goes out as the page closes, and never for the next person", async () => {
   const { w, box, P, book, places } = page();

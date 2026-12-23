@@ -23,7 +23,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-5FD4A8?style=flat-square" alt="GPL-3.0-or-later license"></a>
 </p>
 
-<img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, playlists and mixes in the middle, and a jam and your friends on the right">
+<img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, playlists and mixes in the middle, and a jam with two friends on the right">
 
 </div>
 
@@ -44,7 +44,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/together.webp" alt="A jam with two friends, and a playlist being shared with people on the server">
+      <img src="docs/images/together.webp" alt="A jam with two friends, and a playlist shared with two people on the server">
       <h3>Listen together</h3>
       Start a jam and everyone hears the same second. Share a playlist to play or to edit together. Everyone on your server has their own login, likes and history.
     </td>

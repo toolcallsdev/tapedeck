@@ -1780,6 +1780,8 @@ class Deck:
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
+        if at is not None and event in Store.LISTENING and at <= self.store.cleared_at():
+            return track
         if track.get("title") == UNTITLED:  # an app plays it from History: the catalog may know its title by now
             track = {**track, "title": None}
         agent_filter = Filter("agent", self.store.rules()) if self.admin else None

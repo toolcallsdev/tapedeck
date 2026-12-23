@@ -1649,10 +1649,19 @@ class Store:
             return cur.rowcount
         try:
             with self._write_tx() as db:
+                self._note_cleared(db)
                 return self._delete_events(db, f"event IN ({','.join('?' * len(self.LISTENING))})", self.LISTENING,
                                            damaged=True) + self._delete_outside(db)
         finally:
             sealed.close(self)
+
+    def _note_cleared(self, db: sqlite3.Connection) -> None:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (f"cleared:{self.account}", json.dumps(time.time())))
+
+    def cleared_at(self) -> float:
+        """When this account last cleared its listening history: a listen from before, still waiting in an app, stays gone."""
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"cleared:{self.account}",)).fetchone()
+        return json.loads(row[0]) if row else 0.0
 
     def _delete_events(self, db: sqlite3.Connection, which: str, args=(), damaged: bool = False) -> int:
         """Delete this account's events that match. On disk an encrypted one says nothing, so those are found in the
@@ -1677,6 +1686,7 @@ class Store:
         dislike never resurrect as liked."""
         wipe_events = (*self.LISTENING, "dislike")
         with self._write_tx() as db:
+            self._note_cleared(db)
             # Find songs whose latest opinion is 'dislike' so removing dislike doesn't resurrect an earlier 'like'.
             disliked_now = [v for v, (ev, _) in self._latest(("like", "unlike", "dislike")).items() if ev == "dislike"]
             removed = 0

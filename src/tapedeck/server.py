@@ -826,7 +826,11 @@ async def r_admin_user(request):
     if request.method == "GET":
         return _private(await _thread(lambda: _admin(request).user(account)))
     if request.method == "DELETE":
-        return _private(await _thread(lambda: _admin(request).delete(account)))
+        def delete():
+            done = _admin(request).delete(account)
+            request.app.state.social.jams.settle()  # now, before someone new gets the same name
+            return done
+        return _private(await _thread(delete))
     await _thread(lambda: _admin(request))
     data = await body(request)
     after = request.app.state.social.listening.after

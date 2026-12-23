@@ -795,6 +795,18 @@ def test_their_jam_stays_off_the_disk_when_their_account_is_deleted(client, tmp_
     assert on_disk(tmp_path) == {}
 
 
+def test_a_new_person_with_the_name_of_a_deleted_one_is_not_in_their_jam(client):
+    """Nothing on the disk says that the name is still in a jam, so the new account gets the very same one."""
+    person()
+    sara = sign_in(client)
+    lock(client, sara)
+    client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    r = client.post("/api/admin/users", headers=h(OWNER), json={"username": "sara", "password": PW})
+    assert r.json()["account"] == "sara"
+    assert get(client, "/api/jams", sign_in(client))["jam"] is None
+
+
 def test_the_log_names_no_song_once_someone_here_is_encrypted(client, deck_env, monkeypatch, tmp_path):
     """What a container or launchd keeps of the server's output is a file like any other."""
     import logging

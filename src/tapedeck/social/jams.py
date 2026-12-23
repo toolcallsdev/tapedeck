@@ -79,6 +79,11 @@ class Jams:
         with self._lock:
             return {p["who"]: j.data["code"] for j in self._live() if _who(account) in j.data["invited"] for p in j.here().values()}
 
+    def settle(self) -> None:
+        """Bring every jam up to now, without waiting for someone to look: whoever may not take part any more is out."""
+        with self._lock:
+            self._live()
+
     def start(self, account: str, data: dict) -> dict:
         people.check(account)
         who, now = _who(account), self._now()

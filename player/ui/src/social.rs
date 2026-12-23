@@ -2,7 +2,8 @@
 //!
 //! In a jam the server holds the queue and the clock (`JamState`); this app shows that queue as its own, plays the
 //! song it names, and keeps within a second of it. Every player button then asks the server instead of acting here
-//! (`App::jam_takes`), so the controls, the queue panel and the media keys need no second version.
+//! (`App::jam_takes`), so the controls, the queue panel and the media keys need no second version. Only Pause stops the
+//! sound here first: a server that is gone gives no answer.
 
 use crate::app::{App, Load, Message, RightPanel, Route, signed_out};
 use crate::covers::{PX_SHELF, PX_SMALL};
@@ -36,7 +37,7 @@ pub struct Jam {
     fails: u32,
     /// The turn already reported as ended, and when: said once, and again only when nothing came of it.
     ended: Option<(i64, Instant)>,
-    /// The sleep timer stopped the music here. The jam goes on without this app until Play.
+    /// The music was stopped here only (the sleep timer, headphones gone, Pause). The jam goes on without this app until Play.
     held: bool,
     /// How far behind this player lands after a jump (it has to fill its buffer first), where it last jumped to, and
     /// how many corrections came in a row.
@@ -161,6 +162,8 @@ pub enum Msg {
     Polled(String, Result<JamState, String>),
     Again(String),
     Acted(Result<JamState, String>),
+    /// The answer to Pause.
+    Paused(Result<JamState, String>),
     GuestControl(bool),
     Kick(String),
     CopyInvite,
@@ -312,14 +315,16 @@ impl App {
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
-        if matches!(m, Message::TogglePlay) && !jam.state.can_control && !jam.state.paused {
-            // This guest may not pause it for everyone: it stops on this device only.
-            return Some(self.update(Message::Pause));
+        if matches!(m, Message::TogglePlay) && !jam.state.paused {
+            // It stops on this device at once. A guest who may not pause it for everyone leaves it at that.
+            let asks = jam.state.can_control;
+            let here = self.update(Message::Pause);
+            return Some(if asks { self.jam_ask(json!({ "type": "pause" }), Msg::Paused) } else { here });
         }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
         let act = match m {
-            Message::TogglePlay => json!({ "type": if jam.state.paused { "resume" } else { "pause" } }),
+            Message::TogglePlay => json!({ "type": "resume" }),
             Message::Next => json!({ "type": "next", "item": item }),
             Message::Prev => json!({ "type": "previous", "item": item }),
             Message::Seek(s) => {
@@ -365,10 +370,14 @@ impl App {
     }
 
     fn jam_act(&mut self, action: Value) -> Task<Message> {
+        self.jam_ask(action, Msg::Acted)
+    }
+
+    fn jam_ask(&mut self, action: Value, answer: fn(Result<JamState, String>) -> Msg) -> Task<Message> {
         let Some(jam) = &self.social.jam else { return Task::none() };
         let s_ = self.session();
         let (c, id) = (self.client().clone(), jam.state.id.clone());
-        Task::perform(async move { c.jam_act(&id, action).await.map_err(words) }, move |r| back(s_, Msg::Acted(r)))
+        Task::perform(async move { c.jam_act(&id, action).await.map_err(words) }, move |r| back(s_, answer(r)))
     }
 
     /// The song here ended: tell the jam, which moves everybody on.
@@ -761,7 +770,13 @@ impl App {
             Msg::Again(id) if self.social.jam.as_ref().is_some_and(|j| j.state.id == id) => self.jam_poll(),
             Msg::Again(_) => Task::none(),
             Msg::Acted(Ok(s)) => self.jam_follow(s, false),
-            Msg::Acted(Err(e)) => self.toast(e),
+            // Paused for everyone, not only here: whoever presses Play starts it here too.
+            Msg::Paused(Ok(s)) => {
+                let follow = self.jam_follow(s, false);
+                self.jam_join();
+                follow
+            }
+            Msg::Acted(Err(e)) | Msg::Paused(Err(e)) => self.toast(e),
             Msg::GuestControl(on) => self.jam_act(json!({ "type": "guest_control", "on": on })),
             Msg::Kick(p) => self.jam_act(json!({ "type": "kick", "person": p })),
             Msg::CopyInvite => {

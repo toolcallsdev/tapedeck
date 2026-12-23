@@ -7018,6 +7018,32 @@ mod tests {
         assert!(app.update(Message::TogglePlay).units() > 0);
     }
 
+    /// Pause in a jam while the server can't be reached: this computer goes quiet all the same, and Play joins the others again.
+    #[test]
+    fn pause_in_a_jam_needs_no_answer_from_the_server() {
+        use crate::social::Msg as So;
+        for role in ["host", "guest"] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = |rev, index, paused| tapedeck_core::JamState { role: role.into(), ..jam_state(rev, index, paused, 1_000.0) };
+            let _ = app.update(so(So::Entered(role == "host", Ok(state(1, 0, false)))));
+            let asks = app.update(Message::TogglePlay);
+            assert!(!app.audio.is_playing(), "{role}: Pause was pressed and the music plays on");
+            app.toast = None;
+            refused(&mut app, asks);
+            assert!(app.toast.is_some(), "{role}: nobody says why the others play on");
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+            assert!(!app.audio.is_playing(), "{role}: the next song started by itself");
+            let _ = app.update(Message::TogglePlay);
+            assert!(app.audio.is_playing(), "{role}: Play joins the others again");
+            // With an answer it is paused for everyone, and goes on for everyone.
+            assert!(app.update(Message::TogglePlay).units() > 0);
+            let _ = app.update(so(So::Paused(Ok(state(3, 1, true)))));
+            assert!(!app.audio.is_playing());
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(4, 1, false)))));
+            assert!(app.audio.is_playing(), "{role}: someone else pressed Play");
+        }
+    }
+
     #[test]
     fn a_picture_too_large_is_never_read() {
         let p = std::env::temp_dir().join(format!("tapedeck-large-{}", std::process::id()));
@@ -7735,7 +7761,7 @@ mod tests {
         assert_eq!((app.added_by(0), app.added_by(2)), (Some("Sara"), None));
         assert!(!app.queue.tracks().iter().any(|t| app.queue.is_auto(t.video_id.as_deref().unwrap_or_default())), "the host's own list is not Autoplay's");
         let _ = app.view();
-        // Buttons ask the server; nothing moves here until it answers.
+        // Buttons ask the server; no song moves here until it answers.
         for m in [Message::Next, Message::TogglePlay, Message::QueueRemove(1), Message::PlayList(vec![song("z", "c")], 0), Message::Enqueue(song("y", "c"), false), Message::QueueClear] {
             assert!(app.update(m).units() > 0);
         }

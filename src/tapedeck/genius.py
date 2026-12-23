@@ -141,7 +141,7 @@ def pick_seeds(scores: dict[str, dict], rng: random.Random, n: int = SEEDS, pool
     """Weighted pick from the top of your history, one song per lead artist, so each refresh leans on different
     favourites and one artist can't take over the page."""
     ranked = sorted((e for e in scores.values() if e["score"] > 0 and e["track"].get("title")),
-                    key=lambda e: -e["score"])
+                    key=lambda e: (-e["score"], rng.random()))  # imported likes all score the same: a new order each time
     # Deduplicate by lead artist before slicing [:pool], so listening to one 12-track album can't crowd out other artists.
     top, seen_artists = [], set()
     for e in ranked:

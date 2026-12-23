@@ -23,7 +23,7 @@ import XCTest
     func rest(_ seconds: Double = 0.4) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
     func plays(_ r: Rig, _ id: String) -> Bool { r.player.current?.videoId == id && r.deck.currentID == id && r.player.isPlaying && r.deck.playing }
 
-    nonisolated(unsafe) static var autoplayFails = false
+    nonisolated(unsafe) static var autoplayFails = false, lookedUp = 0
     /// Autoplay and the song behind a link take 0.8 s to answer.
     func server(autoplayFails: Bool = false) {
         Self.autoplayFails = autoplayFails
@@ -34,7 +34,7 @@ import XCTest
                 Thread.sleep(forTimeInterval: 0.8)
                 return (200, "[" + (1...10).map { #"{"title":"X\#($0)","video_id":"x\#($0)","duration":200}"# }.joined(separator: ",") + "]")
             }
-            if p.contains("/track/") { Thread.sleep(forTimeInterval: 0.8); let id = p.split(separator: "/").last!; return (200, #"{"title":"\#(id.uppercased())","video_id":"\#(id)","duration":200}"#) }
+            if p.contains("/track/") { Thread.sleep(forTimeInterval: 0.8); Self.lookedUp += 1; let id = p.split(separator: "/").last!; return (200, #"{"title":"\#(id.uppercased())","video_id":"\#(id)","duration":200}"#) }
             if p.hasSuffix("/backrooms") { return (404, "{}") }
             return (200, "{}")
         }
@@ -145,7 +145,7 @@ import XCTest
     func fail(_ id: String) async { Browse.asked[id]!.resume(throwing: ClientError.status(500)); await rest(0.1) }
 
     func testALateRadioLeavesTheNewestChoiceAlone() async throws {
-        server()
+        server(autoplayFails: true)
         for i in 0...1 {
             for failed in [false, true] {
                 let meanwhile: [(String, String, Bool, @MainActor (Rig) -> Void)] = [
@@ -209,10 +209,13 @@ import XCTest
             five(r)
             r.link.start(session: r.session, player: r.player)
             r.link.open(URL(string: "tapedeck://play/\(b)?t=10")!)
+            let before = Self.lookedUp
             r.link.answerLink(yes: true)
-            if late { r.player.play([song("p")], at: 0, client: r.client) }
-            await rest(1.6)
-            XCTAssertTrue(plays(r, late ? "p" : b))
+            await rest(0.2)
+            if late { r.player.play(["p", "q", "r", "s"].map(song), at: 0, client: r.client) }
+            await until("looked up") { Self.lookedUp > before }
+            await rest()
+            XCTAssertTrue(plays(r, late ? "p" : b), "late \(late): \(r.player.current?.videoId ?? "")")
             XCTAssertNil(r.link.notice)
         }
     }

@@ -15,6 +15,7 @@ function createJam({ audio, api, load, again, queue, changed, blocked, over, has
   let samples = [];  // our clock minus the server's, newest last; the smallest had the least delay
   let held = false;  // paused on this speaker only: by hand, by headphones, or by the browser
   let landing = false;  // a song just loaded or resumed: go to the right second, however small the difference
+  let pausing = false;  // Pause was pressed, and its two seconds are not over
   let ask = null, timer = null, clock = null;
 
   const target = () => (s.position_ms + (s.paused ? 0 : Date.now() - Math.min(...samples) - s.server_now_ms)) / 1000;
@@ -116,10 +117,12 @@ function createJam({ audio, api, load, again, queue, changed, blocked, over, has
       if (!s.can_control) return here();
       if (s.paused) return act("resume");
       // A no, or no answer: this speaker stops at least. A server that sleeps doesn't even refuse, so it has two seconds.
+      if (pausing) return;  // pressed again meanwhile: a second timer would stop a Play that comes after the first
       let late = false;
-      const wait = setTimeout(() => { late = true; here(); }, 2000);
+      pausing = true;
+      const wait = setTimeout(() => { late = true; pausing = false; here(); }, 2000);
       return act("pause").then(() => { if (late) held = false; }, (err) => { if (!late) here(); throw err; })  // answered after all: paused with everyone
-        .finally(() => clearTimeout(wait));
+        .finally(() => { clearTimeout(wait); if (!late) pausing = false; });
     },
     hold() { if (s) held = true; },
     pausedOutside() { if (s && !s.paused && !audio.ended && playing()) { held = true; changed(s); } },

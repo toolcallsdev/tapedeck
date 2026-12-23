@@ -171,6 +171,8 @@ test("Pause stops this speaker when the server gives no answer, or says no", asy
     jam.toggle();
     assert.equal(audio.paused, false);
     near(audio.currentTime, 15);
+    await assert.rejects(jam.toggle(), err, "and Pause works again");
+    assert.equal(audio.paused, true);
   }
 });
 
@@ -203,6 +205,23 @@ test("Pause stops this speaker after two seconds when no answer comes, and a lat
   answer(Promise.reject(new TypeError("Failed to fetch")));  // a minute later the browser gives up
   await assert.rejects(asked);
   assert.equal(audio.paused, false, "Play was pressed since");
+});
+
+test("Pause pressed twice while no answer comes stops the sound once: Play after it plays on", () => {
+  const { w, audio, jam, state } = rig({ api: () => new Promise(() => {}) });
+  jam.enter(state());
+  jam.toggle();
+  jam.toggle();
+  const [first, ...more] = w.timers.filter((t) => t.ms === 2000);
+  first.fn();
+  assert.equal(audio.paused, true, "two seconds after the first press");
+  jam.toggle();
+  more.forEach((t) => t.fn());
+  assert.equal(audio.paused, false);
+  jam.toggle();
+  assert.notEqual(w.timers.at(-1), first);
+  w.timers.at(-1).fn();
+  assert.equal(audio.paused, true, "and Pause works again");
 });
 
 test("no answer: the music plays on and it asks again, more slowly each time", async () => {

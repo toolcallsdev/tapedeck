@@ -4781,13 +4781,14 @@ impl App {
             Message::HealthChecked(r) => match r {
                 Ok(_) => {
                     self.offline = None;
+                    self.covers.retry();
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());
                     // The playlists may have failed to load while the server was away (or changed meanwhile).
                     let lists = if self.playlists_forbidden() { Task::none() } else { self.load_my_playlists() };
                     // Everything asked for once at the start, in case the server was away then.
-                    Task::batch([t, feed, page, lists, self.load_whoami(), self.load_sidebar(), self.social_load()])
+                    Task::batch([t, feed, page, lists, self.pump_covers(), self.load_whoami(), self.load_sidebar(), self.social_load()])
                 }
                 Err(_) => {
                     self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });

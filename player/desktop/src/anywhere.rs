@@ -617,6 +617,7 @@ mod tests {
         assert_eq!(sleeps_after(" sleep                0\n"), None);
         assert_eq!(sleeps_after(" sleep 10 (sleep prevented by caffeinate, xcodebuild)\n"), None);
         assert_eq!(sleeps_after(" sleep 10 (sleep prevented by coreaudiod)\n"), Some(10), "music playing lets go by itself");
+        assert_eq!(sleeps_after(" sleep 1 (sleep prevented by tapedeck-player, coreaudiod)\n"), None, "\"Keep my music on\" holds it awake");
         assert_eq!(sleeps_after(" disksleep 10\n"), None);
     }
 

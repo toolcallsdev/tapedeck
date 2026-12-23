@@ -69,13 +69,11 @@ impl Jam {
 const JAM_ADD: usize = 200;
 const JAM_BEFORE: usize = 5;
 
-/// The songs a new jam starts with, and which of them is playing.
+/// The songs a new jam starts with, and which of them is playing. (Everything in the queue has a video id.)
 fn jam_start(queue: &[Track], playing: Option<usize>) -> (Vec<Track>, usize) {
-    let songs: Vec<Track> = queue.iter().filter(|t| t.video_id.is_some()).cloned().collect();
-    let playing = playing.and_then(|i| queue.get(i)).and_then(|t| t.video_id.clone());
-    let index = playing.and_then(|v| songs.iter().position(|t| t.video_id.as_ref() == Some(&v))).unwrap_or(0);
+    let index = playing.unwrap_or(0);
     let from = index.saturating_sub(JAM_BEFORE);
-    (songs.into_iter().skip(from).take(JAM_ADD).collect(), index - from)
+    (queue.iter().skip(from).take(JAM_ADD).cloned().collect(), index - from)
 }
 
 /// A report that a song ended is repeated after this long when the jam has not moved on.

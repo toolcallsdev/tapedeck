@@ -8,6 +8,7 @@ import pytest
 import requests
 from mutagen.mp4 import MP4
 from social_kit import World
+from ytmusicapi.continuations import get_continuations_2025
 
 from tapedeck import config, library, service, spotify
 from tapedeck.models import Track
@@ -188,3 +189,37 @@ def test_every_downloaded_song_is_listed_not_only_the_newest(deck_env):
     asked = re.findall(r'"(/api/library[^"]*)"', app)
     assert len(asked) >= 4
     assert {url: len(owner.ok("GET", url)) for url in asked} == dict.fromkeys(asked, 1300)
+
+
+class LongPlaylist:
+    """A playlist of `n` songs that YouTube Music sends a hundred at a time, read by ytmusicapi's own paging."""
+
+    def __init__(self, n):
+        self.rows = [{"videoId": f"v{i:010}", "title": f"Song {i}", "artists": [{"name": "Band"}]} for i in range(n)]
+
+    def page(self, start):
+        more = {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": str(start + 100)}}}}
+        return self.rows[start:start + 100] + ([more] if start + 100 < len(self.rows) else [])
+
+    def get_playlist(self, playlist_id, limit=100):
+        def ask(body):
+            return {"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "continuationItems": self.page(int(body["continuation"]))}}]}
+
+        def songs(items):
+            return [r for r in items if "videoId" in r]
+
+        first = self.page(0)
+        return {"title": "Long", "trackCount": len(self.rows),
+                "tracks": songs(first) + get_continuations_2025({"contents": first}, limit, ask, songs)}
+
+
+def test_a_long_playlist_is_shown_and_downloaded_to_its_last_song(songs, deck_env, monkeypatch):
+    ytm = YTM(gap=0)
+    ytm.api = LongPlaylist(450)
+    monkeypatch.setattr(deck_env, "playlist_tracks", ytm.playlist_tracks, raising=False)
+    deck, every = service.Deck("owner"), {r["videoId"] for r in ytm.api.rows}
+    job = get(deck, {"playlist_id": "PLlong"})
+    assert (job["status"], job["total"], job["done"]) == ("done", 450, 450)
+    assert deck.log.owned() == every
+    assert {t["video_id"] for t in deck.playlist("PLlong")["tracks"]} == every, "its page has the songs it downloads"

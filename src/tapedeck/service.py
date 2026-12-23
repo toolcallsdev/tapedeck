@@ -355,7 +355,7 @@ def expand(items: list[dict], ytm: YTM, say=lambda msg: None, lost: list | None 
             if m and m.group(1) == "playlist":
                 out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say, lost)
             else:
-                out += ytm.playlist_tracks(it["playlist_id"])[1]
+                out += ytm.playlist_tracks(it["playlist_id"], limit=None)[1]  # all of them, like Download all on Liked Songs
         elif it.get("spotify"):
             out += _expand_spotify(it["spotify"], ytm, say, lost)
         else:
@@ -961,7 +961,7 @@ class Deck:
             cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
                     "tracks": self._catalog(tracks)}
-        p, tracks = self.ytm.playlist_tracks(playlist_id)
+        p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
                 "tracks": self._catalog(tracks)}
 

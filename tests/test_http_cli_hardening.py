@@ -64,6 +64,27 @@ def test_load_env_file_strips_only_matching_quote_pairs_and_ignores_empty_keys(t
             os.environ.pop(k, None)
 
 
+def test_the_settings_file_is_read_in_the_encoding_it_is_written_in(tmp_path):
+    """On Windows Python reads a file in the computer's own code page unless told otherwise, and tapedeck started by hand
+    isn't told. Python itself says when a file is opened without naming its encoding, so this fails on every system."""
+    import subprocess
+    import sys
+
+    env_file = tmp_path / ".config" / "tapedeck" / "env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text("TAPEDECK_LIBRARY=/srv/Música\n", encoding="utf-8")
+    code = ("import os, warnings; from tapedeck import cli, config; warnings.simplefilter('error', EncodingWarning); "
+            "config.load_env_file(); config.save({'TAPEDECK_SLEEP': '5-9'}); cli.main(['token', '--init']); "
+            "print(ascii(os.environ['TAPEDECK_LIBRARY']))")
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT") and not k.startswith(("TAPEDECK_", "PYTHON"))}
+    r = subprocess.run([sys.executable, "-X", "warn_default_encoding", "-c", code], capture_output=True, text=True, encoding="utf-8",
+                       env={**env, "PYTHONPATH": src, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == ascii("/srv/Música")
+    assert "TAPEDECK_LIBRARY=/srv/Música\n" in env_file.read_text(encoding="utf-8")
+
+
 # ---- Slice 2: cli.py ----------------------------------------------------------------------------
 def test_cli_lazy_import_loads_under_120_modules():
     import pathlib
@@ -125,6 +146,72 @@ def test_cli_get_enforces_agent_download_permission_and_honors_scan(deck_env, mo
     assert scanned == [True]
 
 
+@pytest.fixture
+def terminal(deck_env, tmp_path, monkeypatch):
+    """The owner at a terminal, with a home folder of their own and no pause between songs."""
+    from tapedeck import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(cli, "YTM", lambda: deck_env)
+    monkeypatch.setattr(config, "pause", lambda: None)
+
+
+def test_cli_undo_of_an_unfinished_download_is_one_sentence(terminal):
+    from tapedeck import cli
+    from tapedeck.library import Log
+
+    job = Log().new_job(label="Amber Album", status="running")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["undo", str(job)])
+    assert str(stopped.value) == f"job {job} is still running; undo it when it has finished"
+
+
+def test_cli_get_stopped_with_ctrl_c_closes_its_download_and_undo_works(terminal, monkeypatch):
+    import signal
+
+    from tapedeck import cli, service
+    from tapedeck.library import Log
+
+    def fetch(meta, video_id, root):
+        if video_id == "bbbbbbbbbbb":
+            signal.raise_signal(signal.SIGINT)  # what a terminal sends for Ctrl-C
+        path = root / "Artist" / "Album" / f"{video_id}.m4a"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"audio")
+        return path, True
+
+    monkeypatch.setattr(service, "download", fetch)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["get", "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"])
+    [job] = Log().jobs()
+    assert (job["status"], job["done"], job["total"], job["error"]) == ("failed", 1, 3, "stopped before it finished")
+    [song] = Log().job_files(job["id"])
+    assert song.exists()
+    cli.main(["undo", str(job["id"])])
+    assert not song.exists() and Log().job(job["id"])["status"] == "undone"
+
+
+def test_cli_status_lists_the_downloads_for_an_agent_too(deck_env, tmp_path, monkeypatch, capsys):
+    from tapedeck import cli
+    from tapedeck.library import Log
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    log = Log()
+    job = log.new_job("A download")
+    log.add(job, "aaaaaaaaaaa", None, tmp_path / "road.m4a", {"title": "Open Road", "artist": "Someone"})
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    cli.main(["status"])
+    seen = capsys.readouterr().out
+    assert "1 file(s)" in seen and f"job {job} " in seen and str(tmp_path / "road.m4a") in seen
+
+    monkeypatch.setenv("CLAUDECODE", "1")  # Claude Code sets it by itself
+    cli.main(["status"])
+    assert capsys.readouterr().out == "1 file(s) downloaded\n  Open Road — Someone\n"  # no job number, no path
+
+
 def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monkeypatch):
     import stat
 
@@ -164,6 +251,35 @@ def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monke
     assert fresh_env.exists()
     assert stat.S_IMODE(fresh_env.stat().st_mode) == 0o600
     assert open_modes and all(m == 0o600 for m in open_modes)
+
+
+@pytest.mark.parametrize("outside, lines", [
+    (None, 'TAPEDECK_OWNER_TOKEN=\nexport TAPEDECK_AGENT_TOKEN=""\n'),  # the example file's two lines, left empty
+    ("", ""),  # docker compose passes `${TAPEDECK_OWNER_TOKEN:-}` on as an empty variable
+])
+def test_an_empty_token_counts_as_not_set(tmp_path, monkeypatch, outside, lines):
+    from tapedeck import cli, config, server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+
+    def new_process():
+        for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
+            monkeypatch.setenv(name, "")
+            if outside is None:
+                del os.environ[name]
+
+    env_file = tmp_path / ".config" / "tapedeck" / "env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text("# mine\n" + lines, encoding="utf-8")
+    new_process()
+    cli.main(["token", "--init"])
+    new_process()
+    config.load_env_file()
+    toks = server.tokens()  # refuses to start without both
+    # One line each: the desktop app reads the first.
+    assert env_file.read_text(encoding="utf-8") == f"# mine\nTAPEDECK_OWNER_TOKEN={toks['owner']}\nTAPEDECK_AGENT_TOKEN={toks['agent']}\n"
 
 
 def test_cli_hide_album_rejects_zero_out_of_range_and_unicode_digits(deck_env, monkeypatch):
@@ -335,6 +451,7 @@ def test_backrooms_per_account_locking_does_not_block_other_accounts(deck_env, m
     Store().add_account("sara")
     backrooms._seen.clear()
     monkeypatch.setattr(backrooms, "_private", lambda *a, **k: False)
+    monkeypatch.setattr(backrooms, "_send", lambda *a, **k: 200)
     backrooms.adopt("owner", {"base": "https://thebackrooms.app", "token": tok_a, "username": "alice", "paused": False})
     backrooms.adopt("sara", {"base": "https://thebackrooms.app", "token": tok_b, "username": "sara_u", "paused": False})
 

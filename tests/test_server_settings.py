@@ -19,7 +19,7 @@ from tapedeck import config, service, settings
 from tapedeck.server import create_app
 from tapedeck.store import Store
 
-KEYS = ("TAPEDECK_LIBRARY", "TAPEDECK_SLEEP", "NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD")
+KEYS = ("TAPEDECK_LIBRARY", "TAPEDECK_SLEEP", "NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD", "TAPEDECK_PROXY")
 PATH, SECRET = "/api/admin/settings", "correct horse battery"
 EVERYTHING = {"download": True, "import": True, "social": True}
 
@@ -43,10 +43,11 @@ def world(deck_env, monkeypatch, tmp_path):
     return w
 
 
-def restart(world):
-    """What a new process does: start from an environment without our settings and read the file again."""
+def restart(world, **outside):
+    """What a new process does: start from an environment with only the settings from `outside` and read the file again."""
     for k in KEYS:
         os.environ.pop(k, None)
+    os.environ.update(outside)
     config.load_env_file()
     world.client = TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False))
     for person in (world.owner, world.agent, world.sara, world.omar):
@@ -115,6 +116,27 @@ def test_a_value_from_the_environment_wins_and_cannot_be_changed_here(world, mon
     assert status == 409 and "TAPEDECK_SLEEP" in error
     assert world.owner.ok("PATCH", PATH, {"sleep": "1-2", "name": "Den"})["name"] == "Den", "saying the same is no change"
     assert "SLEEP" not in world.file.read_text()
+
+
+def test_a_proxy_saved_here_is_used_after_a_restart_too(world):
+    saved = "socks5h://127.0.0.1:1080"
+    restart(world, TAPEDECK_PROXY="")  # docker compose passes `${TAPEDECK_PROXY:-}` on as an empty variable
+    world.owner.ok("PUT", "/api/proxy", {"url": saved})
+    restart(world, TAPEDECK_PROXY="")
+    assert config.proxy() == saved
+    assert world.owner.ok("GET", "/api/proxy")["locked"] is False
+    world.owner.ok("PUT", "/api/proxy", {"url": None})
+    assert restart(world) and config.proxy() is None
+
+
+def test_a_proxy_from_the_environment_cannot_be_changed_here(world):
+    outside = "http://10.0.0.1:8080"
+    restart(world, TAPEDECK_PROXY=outside)
+    for url in ("socks5h://127.0.0.1:1080", None):  # after a restart it would be the outside one again
+        status, error = world.owner.refused("PUT", "/api/proxy", {"url": url})
+        assert status == 400 and "TAPEDECK_PROXY" in error, "the apps show the server's words only for a 400"
+    assert world.owner.ok("GET", "/api/proxy")["locked"] is True
+    assert config.proxy() == outside and "PROXY" not in world.file.read_text()
 
 
 def test_all_of_a_change_or_none_of_it(world, monkeypatch):
@@ -242,6 +264,25 @@ def test_a_drive_that_hangs_does_not_hang_the_settings(world, monkeypatch):
         s = world.owner.ok("GET", PATH)
         assert (s["name"], s["library"], s["library_ok"]) == ("Still here", str(world.music), False)
     finally:
+        back.set()
+
+
+@pytest.mark.parametrize("path, folder", [("/api/admin/overview", lambda o: o["storage"]["library_path"]), ("/api/status", lambda s: s["library"])])
+def test_a_drive_that_hangs_does_not_hang_the_dashboard_or_the_status(world, monkeypatch, path, folder):
+    back = threading.Event()
+
+    def library():
+        back.wait(60)
+        raise OSError("the drive is gone")  # with an answer, the look would go on and open the next test's database
+
+    monkeypatch.setattr(config, "library", library)
+    late = threading.Timer(20, back.set)
+    late.start()
+    try:
+        assert folder(world.owner.ok("GET", path)) == str(world.music)
+        assert not back.is_set(), "it answered only when the drive did"
+    finally:
+        late.cancel()
         back.set()
 
 

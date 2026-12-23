@@ -125,7 +125,8 @@ set_env_var() {
 
 ensure_library_env() {
   lib_dir="$(expand_tilde "$1")"
-  mkdir -p "$lib_dir"
+  # The server is stopped by now and runs without this folder: a drive that isn't connected must not end the update.
+  mkdir -p "$lib_dir" || err "can't reach the music folder $lib_dir. Connect its drive, or choose another folder in Manage server > Settings."
   cur_lib="$(read_env_var TAPEDECK_LIBRARY)"
   if [ -z "$cur_lib" ]; then
     set_env_var TAPEDECK_LIBRARY "$lib_dir"

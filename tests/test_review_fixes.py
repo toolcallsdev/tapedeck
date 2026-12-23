@@ -24,12 +24,12 @@ def test_store_db_thread_isolation_and_deck_log_survives_sibling_store_close(tmp
     shared = Store(tmp_path / "tapedeck.db")
     assert not hasattr(shared, "_last_tid"), "Store must not hold unsynchronized per-thread conn state on self"
 
-    seen: dict[int, int] = {}
+    seen: dict[int, sqlite3.Connection] = {}  # the connections themselves: a closed one's id can be given to the next
     barrier = threading.Barrier(2)
 
     def grab(idx: int):
         barrier.wait(5)
-        seen[idx] = id(shared.db)
+        seen[idx] = shared.db
 
     t1 = threading.Thread(target=grab, args=(1,))
     t2 = threading.Thread(target=grab, args=(2,))
@@ -37,7 +37,7 @@ def test_store_db_thread_isolation_and_deck_log_survives_sibling_store_close(tmp
     t2.start()
     t1.join(5)
     t2.join(5)
-    assert seen[1] != seen[2], "distinct threads sharing one Store must get distinct SQLite connections"
+    assert seen[1] is not seen[2], "distinct threads sharing one Store must get distinct SQLite connections"
 
     # Closing a sibling Store on the same thread must not break a live Deck.log
     deck = service.Deck("owner")

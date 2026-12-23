@@ -230,7 +230,7 @@ A `REF` is a result number from your last search, a YouTube Music ID or link, or
 
 <br>
 
-tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environment variables take precedence). See [`deploy/tapedeck.env.example`](deploy/tapedeck.env.example).
+tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environment variables take precedence; an empty one counts as not set, but still switches `TAPEDECK_SETUP`, `TAPEDECK_BEHIND_TAILSCALE_SERVE` and `TAPEDECK_ON_STREAM_BLOCKED` off). See [`deploy/tapedeck.env.example`](deploy/tapedeck.env.example).
 
 | Variable | Default | Purpose |
 |---|---|---|

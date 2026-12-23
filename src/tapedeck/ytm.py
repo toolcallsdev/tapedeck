@@ -30,7 +30,16 @@ class _ThreadLocalSession(requests.Session):
 
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", self._default_timeout)
+        kwargs["proxies"] = config.proxies()  # ytmusicapi sends the ones it was made with; an import keeps its client for hours
         return thread_session(self._pool_name, cookies=False).request(method, url, **kwargs)
+
+    def post(self, url, *args, **kwargs):
+        """ytmusicapi parses the body before it looks at the status, so a refusal that isn't JSON (mostly a web page)
+        would come out as a JSON parser's error. An outage is raised here instead, like any other request's."""
+        r = super().post(url, *args, **kwargs)
+        if r.status_code == 429 or r.status_code >= 500 or not r.content.lstrip().startswith(b"{"):
+            r.raise_for_status()
+        return r
 
 
 def _ytmusic(pool_name: str = "ytm", **kw):
@@ -521,7 +530,7 @@ class YTM:
             t.album = t.album or a.get("title")
         return tracks
 
-    def playlist_tracks(self, playlist_id: str, limit: int = 100) -> tuple[dict, list[Track]]:
+    def playlist_tracks(self, playlist_id: str, limit: int | None = 100) -> tuple[dict, list[Track]]:
         p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
         return p, [_track(t) for t in p.get("tracks") or [] if isinstance(t, dict) and t.get("videoId")]
 

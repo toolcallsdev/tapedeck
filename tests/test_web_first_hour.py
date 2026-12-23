@@ -54,6 +54,28 @@ def test_search_opens_a_pasted_youtube_music_playlist():
     assert "ytPlaylistId(q)" in body and "#/playlist/${list}" in body
 
 
+def test_a_pause_after_a_space_keeps_the_space_in_the_search_field():
+    src = APP.read_text()
+    typed = re.search(r'^field\.addEventListener\("input".*?^}\);$', src, re.MULTILINE | re.DOTALL).group(0)
+    got = run("""
+    const field = { value: "", blur() {}, addEventListener(name, listener) { this.typed = listener; } };
+    globalThis.document = { activeElement: field };  // the caret stays in the field
+    globalThis.location = { hash: "#/search" };
+    const routeName = () => "search", qClear = {}, qKeys = {}, searchBar = { classList: { toggle() {} } }, rememberSearch = () => {};
+    const S = { q: "" }, searched = [], runSearch = () => searched.push(S.q);
+    let typing = null;
+    """ + fn("showField") + "\n" + fn("searchFor") + "\n" + typed + """
+    (async () => {
+      for (const piece of ["the ", "dark ", "side"]) {
+        for (const key of piece) { field.value += key; field.typed(); }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      console.log(JSON.stringify([field.value, searched]));
+    })();
+    """)
+    assert got == ["the dark side", ["the", "the dark", "the dark side"]]
+
+
 def test_saved_volume_shows_on_both_sliders_even_at_full():
     got = run(fn("initVolume") + """
     const cases = ["1", "0.3", null, "abc", "2"].map((saved) => {

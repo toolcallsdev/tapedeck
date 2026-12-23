@@ -14,10 +14,10 @@ NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
 
-def fn(name: str, file: Path = APP) -> str:
+def fn(name: str, file: str = "app.js") -> str:
     """The source of top-level `function name(...) {...}` in app.js (it ends at the first line that is just `}`)."""
-    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", file.read_text(), re.MULTILINE | re.DOTALL)
-    assert m, f"{file.name} has no function {name}"
+    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", (APP.parent / file).read_text(), re.MULTILINE | re.DOTALL)
+    assert m, f"{file} has no function {name}"
     return m.group(0)
 
 
@@ -26,6 +26,12 @@ def const(name: str) -> str:
     m = re.search(rf"^const {name} = .*$", APP.read_text(), re.MULTILINE)
     assert m, f"app.js has no const {name}"
     return m.group(0)
+
+
+def listeners(*events: str) -> str:
+    """Every top-level `audio.addEventListener(event, ...)` of app.js for these events."""
+    found = re.finditer(rf'^audio\.addEventListener\("(?:{"|".join(events)})", (?:.*\);(?: *//.*)?$|(?s:.*?)^\}}\);$)', APP.read_text(), re.MULTILINE)
+    return "\n".join(m.group(0) for m in found)
 
 
 # The rest of the page these functions speak to: nobody is in a jam and no sheet is open.
@@ -75,11 +81,11 @@ def test_headphone_pause_always_means_nothing_starts(playing):
     got = run(const("togglePlay") + """
     const did = {};
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
-    const handoff = { detach() {} }, jam = { on: false };
+    const handoff = { detach() {} };
     const next = () => {}, prev = () => {}, syncPosition = () => {};
     const audio = { paused: %s, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); } };
     const P = { i: 0, playWhenFetched: true, endedAt: 1 };
-    """ % ("false" if playing else "true") + media_actions() + """
+    """ % ("false" if playing else "true") + const("stopHere") + media_actions() + """
     did.pause();
     const paused = { paused: audio.paused, starts: P.playWhenFetched };
     did.play(); did.play();
@@ -94,11 +100,11 @@ def test_headphone_pause_in_a_jam_stops_only_this_device():
     got = run("""
     const did = {}, asked = [];
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
-    const handoff = { detach() { asked.push("left"); } }, jam = { on: true }, togglePlay = () => asked.push("everyone");
+    const handoff = { detach() { asked.push("left"); } }, jam = { on: true, pausedOutside() {} }, togglePlay = () => asked.push("everyone");
     const next = () => {}, prev = () => {}, syncPosition = () => {};
     const audio = { paused: false, pause() { this.paused = true; } };
     const P = { i: 0, playWhenFetched: false };
-    """ + media_actions() + """
+    """ + const("stopHere") + media_actions() + """
     did.pause();
     console.log(JSON.stringify({ paused: audio.paused, asked }));
     """)
@@ -117,7 +123,7 @@ def test_sign_out_stops_the_music():
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const audio = { paused: false, src: "/api/stream/aaaaaaaaaaa", pause() { this.paused = true; },
@@ -236,7 +242,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
     const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
     const h = (tag, attrs = {}) => attrs.text || tag;
     const pageHead = (t) => t, pillButton = () => "b", loadingRows = () => ["loading"], failed = () => "failed", empty = () => "empty", fillButton = () => "fill";
-    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row";
+    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row", ME = {};
     view.querySelector = () => ({});
     let resolveJobs, rejectJobs;
     let call = 0;
@@ -253,7 +259,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
 
 
 def test_sleep_timer_during_autoplay_fetch_keeps_the_pick_from_starting():
-    got = run(fn("topUp") + fn("sleepNow") + """
+    got = run(fn("topUp") + const("stopHere") + fn("sleepNow") + """
     const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
@@ -283,7 +289,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const calls = [];
@@ -340,7 +346,7 @@ def test_prev_and_load_clear_pending_autoplay_play():
 
 
 def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
-    got = run(fn("signOut") + fn("startRadio") + fn("playMix") + """
+    got = run(const("newChoice") + "\n" + fn("signOut") + fn("startRadio") + fn("playMix") + """
     const els = {};
     const $ = (s) => (els[s] ||= { hidden: false });
     const handoff = { detach() {} };
@@ -352,11 +358,11 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const SWR = { clear() {} };
     const playList = () => { played++; };
     const toast = () => { toasts++; };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok";
-    const P = { queue: [], i: -1, resumeAt: null, playWhenFetched: false };
+    const P = { queue: [], i: -1, press: 0, resumeAt: null, playWhenFetched: false };
     const audio = { paused: true, pause() {}, removeAttribute() {}, load() {} };
     let landRadio, landFeed;
     const feedUrl = () => "/api/feed";
@@ -384,7 +390,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok-a";
@@ -446,13 +452,13 @@ def _forget(button: str) -> dict:
     written on its page. The like and the other song's finish are not part of those listens."""
     in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
     assert len(in_settings) == 2, "settings.js has no Clear and Reset"
-    return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", SETTINGS) + fn("dropPlays", SETTINGS) + const("plural") + """
-    const said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {} }), view = el();
+    return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", "settings.js") + fn("dropPlays", "settings.js") + const("plural") + """
+    const said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {}, querySelectorAll: () => [] }), view = el();
     // What the page remembers of that play, in memory and in this browser.
     const SWR = new Map([["feed", {}], ["profile", {}]]), saved = new Set(["tapedeck.swr.feed"]), LIB = { artists: [{ title: "Ada Lane" }] };
     globalThis.localStorage = { removeItem: (k) => saved.delete(k) };
     globalThis.document = { querySelectorAll: () => [] };
-    const TOKEN = "tok", LIKED = new Set(), swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
+    const TOKEN = "tok", LIKED = new Set(), PRESSED = new Map(), P = { queue: [] }, swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
     const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
     let events = [{ ...song, id: 6, event: "skip" }, { ...song, id: 5, event: "play" }, { ...song, id: 4, event: "finish", video_id: "bbbbbbbbbbb" }, { ...song, id: 3, event: "like" }, { ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
     const api = async (url, { method = "GET" } = {}) => {
@@ -541,7 +547,7 @@ def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_op
 
 def test_pair_a_phone_asks_only_for_what_the_phone_app_can_do():
     # The phone app reads the code with its camera; it has no field to type it in.
-    got = run(fn("pairRows", SETTINGS) + """
+    got = run(fn("pairRows", "settings.js") + """
     const words = [], TOKEN = "tok", h = (tag, at = {}) => { if (at.text) words.push(at.text); return { lastChild: {}, isConnected: true, replaceChildren() {} }; };
     let press;
     const pillButton = (label, make) => { press = make; return h("button"); }, pref = h, icon = h, qrSvg = h, pairLink = () => "", isLocalHost = () => false, fmt = String;
@@ -550,3 +556,310 @@ def test_pair_a_phone_asks_only_for_what_the_phone_app_can_do():
     press().then(() => { console.log(JSON.stringify(words)); process.exit(); });  // the seconds would count on
     """)
     assert got == ["Scan this in the phone app", "ABCD-2345-EFGH"]
+
+
+# The open queue panel. As in a browser, a row taken out of the page while it is dragged hears no more of the pointer.
+QUEUE_PANEL = """
+const song = (title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") });
+const P = { queue: ["Harbour", "Lantern", "Meadow", "Paper"].map(song), i: 0, auto: new Set() }, R = { what: "queue" };
+let rows = [], drawn = 0;
+const part = { classList: { toggle() {} }, replaceChildren() {} };
+const panel = { ...part, contains: () => false, querySelector: () => rows.find((r) => r.held), replaceChildren(...now) { rows = now; drawn += 1; } };
+const $ = (s) => (s === "#right-b" ? panel : part);
+function queueParts() {
+  const base = P.i + 1, list = { children: [] };
+  P.queue.slice(base).forEach((t, j) => {
+    const row = { title: t.title, held: false, style: {}, hears: {}, getBoundingClientRect: () => ({ top: j * 50, height: 50 }) };
+    row.classList = { add() { row.held = true; }, remove() { row.held = false; } };
+    row.grip = { setPointerCapture() {}, addEventListener(name, f) { row.hears[name] = f; }, removeEventListener(name) { delete row.hears[name]; } };
+    row.take = () => dragRow({ clientY: 0, pointerId: 1, preventDefault() {} }, row.grip, base + j, list, base);
+    list.children.push(row);
+  });
+  return list.children;
+}
+const pointer = (row, type, clientY) => { if (rows.includes(row) && row.hears[type]) row.hears[type]({ type, clientY }); };
+Object.assign(globalThis, { document: { body: part }, fsOpen: () => false, markRight() {}, drawFriends() {} });
+Object.assign(globalThis, { icon() {}, ficon() {}, h() {}, face() {}, pillButton() {} });
+const SOCIAL = { invites: [], elsewhere: null, turnedDown: new Set() }, TOKEN = "maya";
+const answer = { jam: null, invites: [] }, api = async () => structuredClone(answer);
+""" + "".join(map(fn, ("renderQueue", "drawQueue", "dragRow", "moveInQueue"))) + fn("jamChanged", "social.js") + fn("loadJams", "social.js")
+
+
+@pytest.mark.parametrize(("song", "to", "meanwhile", "queue"), [
+    ("Lantern", 110, "await loadJams();", ["Harbour", "Meadow", "Paper", "Lantern"]),
+    ("Lantern", 110, "P.queue.push(song('Quarry')); renderQueue();", ["Harbour", "Meadow", "Paper", "Lantern", "Quarry"]),
+    ("Paper", -110, "P.i = 1; renderQueue();", ["Harbour", "Lantern", "Paper", "Meadow"]),
+    ("Lantern", 110, "P.i = 1; renderQueue();", ["Harbour", "Lantern", "Meadow", "Paper"]),
+    ("Meadow", 60, "P.queue = ['Harbour', 'Meadow', 'Paper', 'Quarry'].map(song); renderQueue();", ["Harbour", "Meadow", "Paper", "Quarry"]),
+], ids=["the 10-second check for jams", "Autoplay adds a song", "the next song begins", "the dragged song begins", "a song leaves the jam"])
+def test_a_song_dragged_in_the_queue_lands_where_it_is_dropped(song, to, meanwhile, queue):
+    got = run(QUEUE_PANEL + f"(async () => {{ renderQueue(); const row = rows.find((r) => r.title === '{song}'), to = {to};" + """
+    row.take();
+    pointer(row, "pointermove", to / 2);
+    """ + meanwhile + """
+    pointer(row, "pointermove", to);
+    pointer(row, "pointerup", to);
+    const titles = (list) => list.map((t) => t.title);
+    console.log(JSON.stringify({ queue: titles(P.queue), next: titles(P.queue.slice(P.i + 1)), shown: titles(rows) }));
+    })();""")
+    assert got["queue"] == queue
+    assert got["shown"] == got["next"], "and the panel shows what came in while the row was held"
+
+
+def test_the_check_for_jams_draws_only_what_is_new():
+    got = run(QUEUE_PANEL + """(async () => {
+    const draws = [], check = async () => { const was = drawn; await loadJams(); draws.push(drawn - was); };
+    await loadJams(true);
+    await check();
+    answer.invites = [{ code: "k3", name: "Sara's jam", host: { name: "Sara" }, people: 1 }];
+    await check(); await check();
+    answer.invites = [];
+    answer.jam = { id: "j1", name: "Maya's jam", server_now_ms: 1000 };  // on another device; its clock is new each time
+    await check(); answer.jam.server_now_ms += 10000; await check();
+    console.log(JSON.stringify(draws));
+    })();""")
+    assert got == [0, 1, 0, 1, 0]
+
+
+# An album of three: the first two were heard, the third plays. Autoplay's picks land when the test says so.
+QUEUE = """
+const toasts = [], toast = (m) => toasts.push(m), nothing = () => {}, renderQueue = nothing, renderNow = nothing, reportNow = nothing, renderShuffle = nothing, handoff = { following: false, detach() {} };
+let REPEAT = "off", SHUFFLE = false, land;
+const song = (title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") });
+const [harbour, lantern, meadow, paper, tundra] = ["Harbour", "Lantern", "Meadow", "Paper", "Tundra"].map(song), PICKS = [1, 2, 3].map((n) => song("Pick" + n));
+const jamAdd = (songs) => toast("for the jam: " + songs.map((t) => t.title));
+const P = { queue: [harbour, lantern, meadow], i: 2, auto: new Set(), fetching: false, fetchSeq: 0 };
+const api = () => new Promise((r) => { land = () => { r(PICKS); return new Promise((done) => setTimeout(done)); }; });
+"""
+
+
+def queue(js: str) -> dict:
+    functions = ("enqueue", "enqueueAll", "addToQueue", "moveInQueue", "playNext", "topUp", "mixFrom", "setShuffle")
+    return run(const("current") + "\n" + const("plural") + "\n" + const("coming") + "\n" + const("picksFrom") + "\n" + "\n".join(map(fn, functions)) + QUEUE + "(async () => {" + js + """
+    console.log(JSON.stringify({ next: P.queue.slice(P.i + 1).map((t) => t.title).join(" "), playing: current().title, said: toasts.at(-1), copies: P.queue.length - new Set(P.queue).size })); })();""")
+
+
+@pytest.mark.parametrize("add,next_up,said", [
+    ("enqueue(harbour);", "Harbour", "Added to queue: Harbour"),
+    ("enqueueAll([harbour, lantern, paper]);", "Harbour Lantern Paper", "Added 3 songs to the queue"),
+    ("enqueue(paper); enqueue(paper);", "Paper", "Already in the queue: Paper"),  # still to come: no second copy
+    ("enqueue(paper); enqueueAll([meadow, paper]);", "Paper", "Already in the queue"),
+    ("REPEAT = 'all'; enqueue(harbour);", "", "Already in the queue: Harbour"),  # the whole list comes again
+    ("jam.on = true; enqueueAll([harbour, meadow]);", "", "for the jam: Harbour"),
+])
+def test_add_to_queue_brings_back_a_song_that_was_played(add, next_up, said):
+    assert queue(add) == {"next": next_up, "playing": "Meadow", "said": said, "copies": 0}
+
+
+@pytest.mark.parametrize("add,next_up", [
+    ("enqueue(paper); enqueue(tundra);", "Paper Tundra Pick1 Pick2 Pick3"),
+    ("enqueueAll([paper, tundra]);", "Paper Tundra Pick1 Pick2 Pick3"),
+    ("enqueue(PICKS[2], true); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # a pick you moved up is yours now
+    ("moveInQueue(5, 3); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),
+    ("P.queue.pop(); enqueue(PICKS[2], true); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # also when you had removed it before
+    ("P.i = 4; enqueue(PICKS[0]); enqueue(paper);", "Pick1 Paper Pick3"),  # and so is one you heard and asked for again
+    ("playNext(P.i + 1); enqueue(paper);", "Pick1 Paper Pick2 Pick3"),  # also when it was next already
+    ("enqueue(PICKS[2]); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # and one you add although it was on its way
+    ("enqueueAll([PICKS[1], paper]); enqueueAll([PICKS[1]]);", "Pick2 Paper Pick1 Pick3"),
+    ("P.i = 3; enqueueAll([PICKS[0], PICKS[2]]);", "Pick3 Pick2"),  # the first pick plays: it stays
+    ("setShuffle(true); enqueue(paper); setShuffle(false);", "Paper Pick1 Pick2 Pick3"),
+])
+def test_what_you_add_plays_before_the_songs_autoplay_picked(add, next_up):
+    assert queue("topUp(); await land();" + add)["next"] == next_up
+
+
+def test_a_song_added_again_stays_where_you_added_it_when_shuffle_is_turned_off():
+    got = queue("P.queue.push(paper, tundra); setShuffle(true); enqueue(harbour); setShuffle(false);")
+    assert got["next"] == "Paper Tundra Harbour"
+
+
+def test_autoplays_picks_land_after_what_you_added():
+    assert queue("topUp(); enqueue(paper); await land();")["next"] == "Paper Pick1 Pick2 Pick3"
+
+
+def test_shuffle_off_with_a_very_long_list_answers_at_once():
+    got = run(const("picksFrom") + "\n" + fn("mixFrom") + "\n" + fn("setShuffle") + """
+    const localStorage = { setItem() {} }, SHUFFLE_KEY = "", renderShuffle = () => {}, renderQueue = () => {};
+    let SHUFFLE = false;
+    const twice = { video_id: "twice" }, songs = Array.from({ length: 10000 }, (_, k) => ({ video_id: String(k * 7919) }));
+    songs.splice(5000, 0, twice), songs.push(twice);  // all of Liked Songs, and one song that is in the list twice
+    const P = { queue: [...songs], i: 0, auto: new Set() };
+    setShuffle(true);
+    const mixed = P.queue.some((t, k) => t !== songs[k]), from = process.cpuUsage();  // the work itself, however busy the machine is
+    setShuffle(false);
+    const { user, system } = process.cpuUsage(from), back = songs.slice(0, -1);
+    back.splice(5000, 0, twice);  // both copies come back at the first one's place
+    console.log(JSON.stringify({ mixed, restored: P.queue.every((t, k) => t === back[k]), quick: user + system < 1e6 }));
+    """)
+    assert got == {"mixed": True, "restored": True, "quick": True}
+
+
+# A song search found, so it plays alone and Autoplay is asked at once: `land` is its answer. The <audio> does what the HTML standard
+# says about the end: it is paused then, and play() starts it from the beginning.
+LISTENS = """
+const nothing = () => {}, renderNow = nothing, renderQueue = nothing, reportNow = nothing, setPlayIcon = nothing, syncPosition = nothing, setPlaybackState = nothing, sleepTick = nothing, toast = nothing;
+const SHUFFLE = false, SLEEP = { at: 0, endOfSong: false }, endSleep = () => { SLEEP.endOfSong = false; }, handoff = { following: false, detach() {} };
+const updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration }), streamUrl = (id) => "/api/stream/" + id;
+let REPEAT = "off", TOKEN = "maya", answer;
+const on = {}, tell = (name) => on[name].forEach((f) => f());
+const audio = { currentTime: 0, duration: 200, paused: true, ended: false, addEventListener(name, f) { (on[name] ||= []).push(f); },
+  set src(url) { Object.assign(this, { currentTime: 0, paused: true, ended: false }); },
+  pause() { this.paused = true; },
+  play() { if (this.ended) this.at(0); this.paused = false; tell("playing"); return Promise.resolve(); },
+  at(seconds) { this.currentTime = seconds; this.ended = seconds === this.duration; if (this.ended) this.paused = true; tell("timeupdate"); if (this.ended) tell("ended"); } };
+const sent = [], api = (path, { body } = {}) => {
+  if (path === "/api/events") sent.push(`${body.event} ${body.track.title}`);
+  return new Promise((r) => { if (path.startsWith("/api/autoplay/")) answer = r; });
+};
+const land = async (picks) => { answer(picks); await new Promise((r) => setTimeout(r)); };
+const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") }));
+"""
+
+
+def listens(js: str) -> list[str]:
+    """What the server is told while someone hears `Harbour`."""
+    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
+    state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
+    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
+               + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
+
+
+@pytest.mark.parametrize("js,sent", [
+    ("audio.at(10); next(); next(); next();", ["play Harbour", "skip Harbour"]),  # Autoplay takes seconds: nothing seems to happen
+    ("audio.at(10); next(); next(); await land([lantern]); audio.at(10); next(); next();", ["play Harbour", "skip Harbour", "play Lantern", "skip Lantern"]),
+    ("audio.at(10); next(); await land([]); togglePlay(); audio.at(200);", ["play Harbour", "skip Harbour", "finish Harbour"]),  # nothing came
+])
+def test_next_pressed_again_while_autoplay_looks_is_one_skip(js, sent):
+    assert listens(js) == sent
+
+
+@pytest.mark.parametrize("stops", ["P.stopAtEnd = true", "SLEEP.endOfSong = true"], ids=["Autoplay is off", "the sleep timer's End of this song"])
+def test_the_last_song_played_again_counts_again(stops):
+    once = f"{stops}; audio.at(200); audio.at(190); audio.at(200);"  # moving the bar on a song that has ended is no listen
+    assert listens(once + "togglePlay();" + once + "togglePlay();") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
+    got = listens("audio.at(10); next(); await land([]); togglePlay(); audio.at(200); await land([]); togglePlay(); audio.at(10); next();")
+    assert got == ["play Harbour", "skip Harbour", "finish Harbour", "play Harbour", "skip Harbour"]
+
+
+def test_repeat_one_counts_every_time():
+    assert listens("REPEAT = 'one'; audio.at(200); audio.at(200);") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+# Lists that take the server a while: `answer(path)` is its answer. `started` is what began to play.
+CHOICES = """
+const SHUFFLE = false, handoff = { detach() {}, open(link) { started.push(link.split("?")[0]); } }, SOCIAL = {}, recordSkip = () => {}, swrWrite = () => {}, feedUrl = () => "/api/feed";
+let TOKEN = "maya";
+const P = { queue: [], i: -1, press: 0, fetching: false }, started = [], toasts = [], toast = (m) => toasts.push(m);
+const load = (i) => { P.i = i; started.push(P.queue[i].title); }, jamAdd = (songs) => started.push(...songs.map((t) => t.title)), leaveCurrent = () => {};
+const song = (title) => ({ title, video_id: title }), album = (title) => ({ kind: "album", album_id: title, title });
+const ANSWERS = { "/api/album/One": { tracks: [song("One")] }, "/api/album/Two": { tracks: [song("Two")] }, "/api/radio/Seed": [song("Radio")], "/api/likes": [song("Liked")],
+  "/api/feed": { shelves: [{ title: "Mix", items: [song("Mix"), song("b"), song("c")] }] }, "/api/social/follow": { host: "sam", token: "", origin: "" } };
+const asked = {}, api = (path) => new Promise((yes, no) => { asked[path] = { yes, no }; });
+const settle = () => new Promise((r) => setTimeout(r)), answer = (path) => { asked[path].yes(ANSWERS[path]); return settle(); }, fail = (path) => { asked[path].no(new Error("no answer")); return settle(); };
+const jamDo = () => {};
+Object.assign(jam, { enter() { jam.on = true; jam.state = { can_control: true }; }, act(type, { tracks }) { started.push(`${tracks[0].title} for everyone`); }, playAt(k) { started.push(`${k} for everyone`); } });
+"""
+
+
+def chosen(js: str) -> dict:
+    social = APP.with_name("social.js").read_text()
+    functions = [fn(n) for n in ("playList", "setList", "playAt", "songsOf", "playThing", "startRadio", "playMix", "playUrl")]
+    functions += [re.search(rf"^(?:async )?function {n}\(.*?^}}$", social, re.MULTILINE | re.DOTALL).group(0) for n in ("listenAlong", "enterJam", "jamPlay")]
+    return run("\n".join([*(const(n) for n in ("newChoice", "playAll", "songsIn")), *functions, CHOICES])
+               + "(async () => {" + js + "console.log(JSON.stringify({ started, toasts })); })();")
+
+
+SLOW = {
+    'playThing(album("One"));': "/api/album/One",
+    'startRadio(song("Seed"));': "/api/radio/Seed",
+    'playUrl("/api/likes", "Liked Songs");': "/api/likes",
+    "playMix();": "/api/feed",
+    'listenAlong({ id: "sam" });': "/api/social/follow",
+}
+
+
+@pytest.mark.parametrize("press", SLOW)
+@pytest.mark.parametrize("comes", ["answer", "fail"])
+def test_a_list_that_answers_late_does_not_replace_what_was_chosen_since(press, comes):
+    assert chosen(f'{press} await settle(); playList([song("Chosen")]); await {comes}("{SLOW[press]}");') == {"started": ["Chosen"], "toasts": []}
+
+
+@pytest.mark.parametrize("press", SLOW)
+def test_a_list_plays_when_nothing_else_was_chosen(press):
+    assert len(chosen(f'{press} await answer("{SLOW[press]}");')["started"]) == 1
+
+
+@pytest.mark.parametrize("js,started", [
+    # Of two albums the second plays, whichever answers first.
+    ('playThing(album("One")); playThing(album("Two")); await answer("/api/album/One"); await answer("/api/album/Two");', ["Two"]),
+    ('playThing(album("One")); playThing(album("Two")); await answer("/api/album/Two"); await answer("/api/album/One");', ["Two"]),
+    ('playList([song("a"), song("b")]); playThing(album("One")); playAt(1); await answer("/api/album/One");', ["a", "b"]),  # a song in the queue panel
+    ('enterJam({}); playThing(album("One")); playAt(1); await answer("/api/album/One");', ["1 for everyone"]),
+    ('playThing(album("One")); enterJam({}); await answer("/api/album/One");', []),  # it would play for everyone in that jam
+    # A guest who may only add songs replaces nothing: both are added.
+    ('jam.on = true; jam.state = { can_control: false }; playThing(album("One")); playThing(album("Two")); await answer("/api/album/Two"); await answer("/api/album/One");', ["Two", "One"]),
+])
+def test_the_last_thing_chosen_is_what_plays(js, started):
+    assert chosen(js)["started"] == started
+
+
+@pytest.mark.parametrize(("state", "note"), [
+    ("failed", ["Import stopped."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
+def test_a_playlist_whose_import_stopped_says_so(state, note):
+    got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
+    let notes;
+    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} }, openPlaylistId = () => "td-1";
+    const h = (tag, attrs) => attrs.text, band = (b) => { notes = b.notes; return []; };
+    const fresh = () => () => true, swrRead = () => null, swrWrite = () => {}, loadPlaylists = () => {}, allowed = () => true;
+    const art = () => null, songsAndTime = () => "", roundButton = () => null, moreButton = () => null, empty = () => null, fillButton = () => null;
+    const api = async () => ({ name: "Road trip", items: [], state: STATE });
+    vMyPlaylist("td-1", true).then(() => { console.log(JSON.stringify(notes)); process.exit(); });  // or it looks again soon
+    """)
+    assert got == note
+
+
+def test_a_song_on_the_history_page_keeps_each_of_its_artists():
+    got = run(fn("vHistory") + """
+    const part = () => ({ querySelector: () => null, replaceChildren() {} });
+    const fresh = () => () => true, pillButton = part, pageHead = part, h = part, view = part(), loadingRows = () => [], dayLabel = () => "Today";
+    const failed = (err) => { throw err; };
+    const api = async () => [{ id: 1, ts: 1, event: "play", video_id: "aaaaaaaaaaa", title: "Duet", artist: "Ann, Bo", artists: ["Ann", "Bo"] }];
+    let tracks;
+    const songs = (list) => { tracks = list; };
+    vHistory().then(() => console.log(JSON.stringify(tracks)));
+    """)
+    assert [t["artists"] for t in got] == [["Ann", "Bo"]], "played from here, it counts for both"
+
+
+def test_activity_offers_undo_for_the_files_a_download_added():
+    # `done` counts songs that were in the library already too; Undo deletes only what the download added.
+    got = run(fn("jobRow") + fn("undo") + const("when") + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const pillButton = (label, press) => ({ label, press }), ME = {};
+    const questions = [];
+    const ask = async (title, text) => { questions.push(text); return false; };  // read it, then Cancel
+    (async () => {
+      for (const [done, added] of [[12, 12], [12, 2], [12, 0]]) {
+        const b = jobRow({ id: 1, status: "done", total: 12, done, added, failed: 0 }).end.find((x) => x.label === "Undo");
+        if (b) await b.press(); else questions.push(null);
+      }
+      console.log(JSON.stringify(questions));
+    })();
+    """)
+    assert got == ["Deletes the 12 files it added to your library.", "Deletes the 2 files it added to your library.", None]
+
+
+def test_the_admin_page_names_the_files_undo_deletes():
+    people = (APP.parent / "people.js").read_text()
+    page = re.search(r"^function vAdminDownloads\(.*?^}$", people, re.MULTILINE | re.DOTALL).group(0)
+    got = run(page + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const chip = () => null, ago = () => "", box = (...rows) => rows;
+    const twoClickButton = (label, sure) => sure;
+    const adminPage = (on, load, draw) => draw({ jobs: [{ id: 1, status: "done", total: 12, done: 12, added: 2, failed: 0, can_undo: true }] });
+    console.log(JSON.stringify(vAdminDownloads()[0].end));
+    """)
+    assert got == ["Delete 2 files"]

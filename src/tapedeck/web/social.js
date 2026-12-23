@@ -84,13 +84,13 @@ async function setSharing(on) {
   } catch (err) { toast(err.message, true); return false; }
 }
 async function listenAlong(f) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const t = await api("/api/social/follow", { method: "POST", body: { id: f.id } });
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     if (jam.on) return toast("Leave the jam first", true);
     handoff.open(`#/listen-along/${t.host}?${new URLSearchParams({ token: t.token, origin: t.origin })}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // Friends and jams: the right panel on a wide window, a page on a phone. The jam (or how to start one) is on top.
 function friendsPanel() {
@@ -136,12 +136,12 @@ const pageLink = (path) => location.origin + path;
 const localNote = () => isLocalHost() ? h("p", { class: "sheet-note" }, icon("warning"), "You opened Tapedeck at a local address, so these links only work on this computer. Open it at your server's network address first.") : null;
 const canBackrooms = () => !!SOCIAL.friends && SOCIAL.friends.backrooms === "ok";
 async function loadWithMe() {
-  const asked = TOKEN;
+  const asked = TOKEN, ask = SOCIAL.asking = api("/api/social/playlists");  // only the newest answer counts: an older one can come after it
   try {
-    const got = await api("/api/social/playlists");
-    if (TOKEN !== asked) return;
+    const got = await ask;
+    if (TOKEN !== asked || SOCIAL.asking !== ask) return;
     SOCIAL.withMe = got.with_me || [];
-  } catch { SOCIAL.withMe = []; }
+  } catch { if (SOCIAL.asking === ask) SOCIAL.withMe = []; }
 }
 const withMeHref = (p) => (p.id ? `#/my/${p.id}` : `#/shared/${encodeURIComponent(p.code)}`);
 
@@ -214,6 +214,7 @@ const copyJoined = (d) => saveCopy(`/api/social/playlists/${encodeURIComponent(d
 async function leavePlaylist(d) {
   try {
     await api(`/api/social/playlists/${encodeURIComponent(d.id)}/membership`, { method: "DELETE" });
+    SOCIAL.withMe = SOCIAL.withMe.filter((p) => p.id !== d.id);
     await loadPlaylists();
     location.hash = PHONE() ? "#/library" : "#/discover";
     toast(`${d.name} is out of your library`);
@@ -236,6 +237,7 @@ function jamPlay(tracks, i) {
 function enterJam(state) {
   SOCIAL.elsewhere = null;
   handoff.detach();
+  newChoice();
   if (P.fetching) { P.fetchSeq += 1; P.fetching = P.playWhenFetched = false; }
   jam.enter(state);
 }
@@ -363,14 +365,15 @@ function vJam(code) {
 
 // ---------- once a session ----------
 async function loadJams(first = false) {
-  const asked = TOKEN;
+  const asked = TOKEN, news = () => JSON.stringify([SOCIAL.invites, SOCIAL.elsewhere && [SOCIAL.elsewhere.id, SOCIAL.elsewhere.name]]);  // not the jam's clock
   try {
     const got = await api("/api/jams");
     if (TOKEN !== asked) return;
+    const was = news();
     SOCIAL.invites = got.invites || [];
     // Back after a reload: straight in. With something else on, or a jam begun on another device: ask first.
     if (!jam.on) { if (got.jam && first && P.i < 0) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
-    jamChanged();
+    if (first || news() !== was) jamChanged();  // asked every 10 s: with nothing new, the page is left alone
   } catch { /* an older server: no jams */ }
 }
 function startSocial() {

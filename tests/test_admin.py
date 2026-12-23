@@ -2,9 +2,14 @@
 nothing."): /api/admin/* for the owner and the people the owner makes admins. Everything here goes through HTTP."""
 import hashlib
 import io
+import json
+import re
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -440,6 +445,12 @@ def test_a_phones_largest_photo_fits_and_a_larger_png_does_not():
         avatar.clean(picture("PNG", size=(7000, 7100)))
 
 
+def test_a_large_camera_photo_with_a_preview_inside_fits_like_any_jpeg():
+    from tapedeck import avatar
+    raw = picture("MPO", size=(6048, 4536), save_all=True, append_images=[Image.new("RGB", (1616, 1212))])
+    assert raw.startswith(b"\xff\xd8\xff") and avatar.clean(raw)
+
+
 def test_files_that_are_not_usable_pictures_are_refused(client, monkeypatch):
     from tapedeck import avatar
     put = lambda raw: client.put("/api/profile/avatar", headers=h(OWNER), content=raw)
@@ -564,6 +575,32 @@ def test_the_owners_private_songs_stay_private_from_other_admins(client):
     assert "Song A" not in theirs.text and "Artist A" not in theirs.text and "aaaaaaaaaaa" not in theirs.text
     play(client, OWNER, U)
     assert client.get("/api/admin/now-playing", headers=h(ali)).json()["now_playing"][0]["track"]["title"] == "Song B"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+def test_listening_now_says_whose_choice_it_is_that_a_song_is_not_shown(client):
+    """What the server answers, through the web page's own function."""
+    person("sara")
+    person("ali", "admin")
+    sara, ali = sign_in(client, "sara"), sign_in(client, "ali")
+    client.post("/api/private", headers=h(OWNER), json={"kind": "artist", "key": "Artist A"})
+    assert client.put("/api/privacy/encryption", headers=h(sara), json={"on": True, "password": PW}).status_code == 200
+    play(client, OWNER, T)
+    play(client, sara, U)
+    page = (Path(__file__).parents[1] / "src/tapedeck/web/people.js").read_text(encoding="utf-8")
+    code = re.search(r"^function listeningNow\(.*?^}$", page, re.MULTILINE | re.DOTALL).group(0) + """
+    const said = [], h = (tag, attrs) => { if (attrs.text) said.push(attrs.text); };
+    const box = () => {}, face = box, art = box, icon = box, bars = box, artistsOf = (t) => t.artists.join(", ");
+    console.log(JSON.stringify(JSON.parse(process.argv[1]).map((row) => { said.length = 0; listeningNow([row]); return said.slice(2); })));"""
+
+    def said(token):  # each row's two lines about the song, after the name and the device
+        rows = listening(client, token)
+        got = subprocess.run(["node", "-e", code, json.dumps(rows)], capture_output=True, text=True, timeout=20, check=True)
+        return dict(zip([r["user"]["account"] for r in rows], json.loads(got.stdout), strict=True))
+
+    hers = ["Listening privately", "Their history is encrypted"]
+    assert said(OWNER) == {"sara": hers, "owner": ["Song A", "Artist A"]}
+    assert said(ali) == {"sara": hers, "owner": ["Private", "The owner keeps this song private"]}
 
 
 def test_the_overview_adds_up(client, tmp_path):
@@ -768,6 +805,7 @@ def test_everyones_jobs_unfinished_first(client):
     log = service.Deck("owner").log
     done = log.new_job(label="Album one", actor="sara", status="queued")
     log.update_job(done, status="done", total=3, done=2, failed=1)
+    log.add(done, "aaaaaaaaaaa", None, service.Path("/lib/A/B/C.m4a"))
     waiting = log.new_job(label="Album two", actor="agent", status="queued")
     failed = log.new_job(label="Album three", actor="owner", status="queued")
     log.update_job(failed, status="failed", error="no such song")
@@ -790,7 +828,9 @@ def test_an_admin_can_undo_only_what_the_undo_route_lets_them(client):
     person("ali", "admin")
     log = service.Deck("owner").log
     for actor in ("sara", "ali"):
-        log.update_job(log.new_job(label=actor, actor=actor), status="done", done=1)
+        job = log.new_job(label=actor, actor=actor)
+        log.add(job, "aaaaaaaaaaa", None, service.Path(f"/lib/A/B/{actor}.m4a"))
+        log.update_job(job, status="done", done=1)
     jobs = client.get("/api/admin/jobs", headers=h(sign_in(client, "ali"))).json()["jobs"]
     assert {j["label"]: j["can_undo"] for j in jobs} == {"ali": True, "sara": False}
 

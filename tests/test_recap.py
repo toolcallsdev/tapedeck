@@ -86,6 +86,21 @@ def test_recap_uses_the_listeners_time_zone(tmp_path):
     assert recap.build(s, "2026-12", tz_offset_min=300)["plays"] == 1  # JS getTimezoneOffset() for UTC-5
 
 
+def test_a_song_played_again_from_the_history_page_is_still_that_song(tmp_path):
+    s = Store(tmp_path / "t.db")
+    listen(s, B, 1)
+    row = s.history(1)[0]
+    assert row.get("artists") == ["Artist B", "Artist A"], "the apps make the song they play from this row"
+    listen(s, {**row, "duration": 180}, 2)
+    r = recap.build(s, "2026-12")
+    assert [(t["title"], t["plays"]) for t in r["top_songs"]] == [("Song B", 2)]
+    assert {a["name"]: a["plays"] for a in r["top_artists"]} == {"Artist B": 2, "Artist A": 2}
+    # A play from before the list was kept has only the text, and a name can have a comma.
+    s.add_event({"video_id": "ddddddddddd", "title": "Song D", "artists": "Earth, Wind & Fire"}, "play")
+    s.add_event({"video_id": "eeeeeeeeeee", "title": "Song E"}, "play")
+    assert [h["artists"] for h in s.history(2)] == [[], ["Earth, Wind & Fire"]]
+
+
 @pytest.mark.parametrize("bad", ["", "26", "2026-13", "2026-1x", "abcd", "1999"])
 def test_bad_periods_are_refused(tmp_path, bad):
     with pytest.raises(ValueError):

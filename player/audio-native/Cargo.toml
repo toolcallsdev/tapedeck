@@ -16,6 +16,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-sys = "0.2"
 core-foundation = "0.10"
+# Spatial Audio: AVFoundation through the objc2 the app already builds (spatial.rs sends the few messages it needs).
+objc2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `pactl`'s answers, and ending `pactl subscribe` with the app (outputs/linux.rs).

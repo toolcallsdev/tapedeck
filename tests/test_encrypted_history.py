@@ -1,6 +1,7 @@
 """Encrypted listening history (owner request 2026-12-22: "encrypt your listening history from the agents as well"):
 only the person's own password opens it. Everything goes through HTTP; the raw files on disk are read only to show
 what someone with a copy of them could learn."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -343,6 +345,58 @@ def test_one_damaged_row_costs_one_row(client):
     assert [r["event"] for r in get(client, "/api/history", sara)] == ["dislike", "like"]
     lock(client, sara, on=False)
     assert [r["event"] for r in get(client, "/api/history", sara)] == ["dislike", "like"]
+
+
+ODD = [{"album": {"name": "Private Album", "id": "MPREsecretalbumA"}}, {"cover": [A["cover"]]}, {"album_id": 2 ** 63}]
+
+
+@pytest.mark.parametrize("encrypted", [True, False], ids=["encrypted", "plain"])
+def test_a_play_with_something_no_column_holds_is_refused(client, encrypted):
+    person()
+    sara = sign_in(client)
+    play(client, sara, A)
+    if encrypted:
+        lock(client, sara)
+    for odd in ODD:
+        r = client.post("/api/events", headers=h(sara), json={"track": {**B, **odd}, "event": "play"})
+        assert r.status_code == 400 and "must be text" in r.json()["error"], (odd, r.text)
+    assert [r["title"] for r in get(client, "/api/history", sara)] == [A["title"]]
+
+
+@pytest.mark.parametrize("encrypted", [True, False], ids=["encrypted", "plain"])
+def test_a_play_brought_over_with_an_impossible_length_is_left_out(client, encrypted):
+    person()
+    sara = sign_in(client)
+    if encrypted:
+        lock(client, sara)
+    bring_over(client, sara, _zip({"Spotify Account Data/StreamingHistory_music_0.json": json.dumps([
+        {"endTime": f"2026-03-0{d} 12:00", "artistName": "Export Only Singer", "trackName": "Export Only Song", "msPlayed": ms}
+        for d, ms in enumerate((200_000, 10 ** 19, float("inf")), 1)]).encode()}))
+    assert get(client, "/api/my/outside", sara)["spotify"]["plays"] == 1
+    assert get(client, "/api/recap?period=2026-03", sara)["plays"] == 1
+
+
+def test_a_play_an_earlier_version_sealed_as_it_came_costs_only_that_field(client):
+    person()
+    sara = sign_in(client)
+    play(client, sara, A)
+    lock(client, sara)
+    s = Store(account="sara")
+    with s._write_tx() as db:
+        for ts, odd in enumerate(ODD, 1):
+            sealed.put_event(db, sealed.unlock(db, "sara", PW), dict.fromkeys(sealed._EVENT) | {
+                "ts": ts, "video_id": B["video_id"], "title": B["title"], "event": "play", "imported": 0, **odd})
+        sealed.put_plays(db, sealed.unlock(db, "sara", PW), [("spotify", 1.0, "Export Only Song", "Export Only Singer", None, ms, None)
+                                                             for ms in (10 ** 19, 200_000)])  # one without a length is no play
+    for path in ("/api/likes", "/api/profile", "/api/feed", "/api/recap?period=week", "/api/export"):
+        get(client, path, sara)
+    heard = get(client, "/api/history", sara)
+    assert [(r["title"], r["album"], r["album_id"], r["cover"]) for r in heard] == [
+        (A["title"], A["album"], A["album_id"], A["cover"]), *[(B["title"], None, None, None)] * 3]
+    assert get(client, "/api/my/outside", sara)["spotify"]["plays"] == 1
+    lock(client, sara, on=False)
+    assert get(client, "/api/history", sara) == heard
+    assert client.delete("/api/history", headers=h(sara)).json() == {"removed": 4 + 1}
 
 
 def test_a_damaged_import_costs_only_its_own_line(client):
@@ -692,6 +746,49 @@ def test_pictures_of_what_they_play_are_not_kept_on_disk(client, tmp_path, monke
     assert kept() == 1
 
 
+@pytest.mark.parametrize("what", ["a picture asked for", "a picture being written", "the pictures of their Home"])
+def test_a_picture_on_its_way_while_it_is_turned_on_is_not_kept_on_disk(client, tmp_path, monkeypatch, what):
+    from tapedeck import server
+    asked, go = threading.Event(), threading.Event()
+
+    class Picture:
+        status_code, headers = 200, {"content-type": "image/jpeg"}
+
+        def iter_content(self, n):
+            asked.set()
+            assert go.wait(20)
+            return [b"\xff\xd8\xff picture"]
+
+        def close(self):
+            pass
+    monkeypatch.setattr(server, "_fetch_cover", lambda u: Picture())
+    server._covers.clear()
+    person()
+    sara = sign_in(client)
+    urls = [f"https://lh3.googleusercontent.com/{n}" for n in range(9)]  # more than are fetched at the same time
+    monkeypatch.setattr(service.Deck, "feed", lambda self, refresh=False: {"shelves": [{"items": [{"cover": u} for u in urls]}]})
+    if what == "a picture being written":
+        write = server._DEFAULT_COVERS.disk_write
+        monkeypatch.setattr(server._DEFAULT_COVERS, "disk_write", lambda u, data: (lock(client, sara), write(u, data)))
+        go.set()
+    with ThreadPoolExecutor(1) as other:
+        if what == "the pictures of their Home":
+            asking = other.submit(get, client, "/api/feed", sara)
+        else:
+            asking = other.submit(client.get, "/api/cover", headers=h(sara), params={"u": urls[0]})
+        assert asked.wait(10)
+        if not go.is_set():
+            lock(client, sara)
+            go.set()
+        asking.result(20)
+    assert get(client, "/api/whoami", sara)["history_encrypted"]
+    end = time.monotonic() + 10
+    while server._DEFAULT_COVERS._warming and time.monotonic() < end:
+        time.sleep(0.02)
+    assert server._covers, "it is there for the next look, in memory"
+    assert list((tmp_path / "data" / "covers").glob("*")) == []
+
+
 def test_an_encrypted_owners_plays_teach_no_visitor(client, tmp_path):
     """The visitor's id is a file here, and its YouTube Music home follows from what was played."""
     person("owner")
@@ -780,6 +877,57 @@ def test_a_jam_with_them_in_it_stays_off_the_disk(client, tmp_path):
     client.post(f"/api/jams/{jam['id']}/act", headers=h(omar), json={"type": "next"})
     assert on_disk(tmp_path) == {}
     assert get(client, f"/api/jams/{jam['id']}", sara)["queue"][1]["track"]["title"] == B["title"]  # it goes on
+
+
+def test_their_jam_stays_off_the_disk_when_their_account_is_deleted(client, tmp_path):
+    person()
+    person("omar")
+    sara, omar = sign_in(client), sign_in(client, "omar")
+    lock(client, sara)
+    jam = client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post("/api/jams/join", headers=h(omar), json={"code": jam["invite"]["code"]})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    client.post(f"/api/jams/{jam['id']}/act", headers=h(omar), json={"type": "next"})
+    get(client, f"/api/jams/{jam['id']}", omar)
+    assert on_disk(tmp_path) == {}
+
+
+def test_a_jam_stays_off_the_disk_when_its_host_turns_encryption_on_and_is_deleted_during_one_song(client, tmp_path):
+    """Nothing in the jam changes in between, so it is not written either: it has to notice by itself."""
+    person()
+    person("omar")
+    sara, omar = sign_in(client), sign_in(client, "omar")
+    jam = client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post("/api/jams/join", headers=h(omar), json={"code": jam["invite"]["code"]})
+    lock(client, sara)
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    assert on_disk(tmp_path) == {}
+
+
+def test_a_new_person_with_the_name_of_a_deleted_one_is_not_in_their_jam(client):
+    """Nothing on the disk says that the name is still in a jam, so the new account gets the very same one."""
+    person()
+    sara = sign_in(client)
+    lock(client, sara)
+    client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    r = client.post("/api/admin/users", headers=h(OWNER), json={"username": "sara", "password": PW})
+    assert r.json()["account"] == "sara"
+    assert get(client, "/api/jams", sign_in(client))["jam"] is None
+
+
+def test_a_new_person_does_not_get_the_jam_invitation_of_a_deleted_one(client):
+    person()
+    person("omar")
+    omar = sign_in(client, "omar")
+    lock(client, omar)
+    jam = client.post("/api/jams", headers=h(omar), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post(f"/api/jams/{jam['id']}/invite", headers=h(omar), json={"people": ["sara"]})
+    assert len(get(client, "/api/jams", sign_in(client))["invites"]) == 1
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    r = client.post("/api/admin/users", headers=h(OWNER), json={"username": "sara", "password": PW})
+    assert r.json()["account"] == "sara"
+    assert get(client, "/api/jams", sign_in(client))["invites"] == []
 
 
 def test_the_log_names_no_song_once_someone_here_is_encrypted(client, deck_env, monkeypatch, tmp_path):
@@ -949,6 +1097,28 @@ def test_a_play_that_was_on_its_way_while_it_was_turned_on_is_never_written_plai
     assert on_disk(tmp_path) == {}
 
 
+@pytest.mark.parametrize("since", ["now", "0.6.0"])
+def test_an_older_version_that_may_not_write_a_play_lets_go_of_the_database(client, since):
+    """After going back to 0.5.2: it writes a play with these two calls and never rolls back, so the others would wait."""
+    person()
+    lock(client, sign_in(client))
+    if since == "0.6.0":  # a database that version has opened, and then this one
+        with Store()._write_tx() as db:
+            for name, sql in db.execute("SELECT name, sql FROM sqlite_master WHERE name LIKE '%_stay_sealed'").fetchall():
+                db.execute(f"DROP TRIGGER {name}")
+                db.execute(sql.replace("ROLLBACK", "ABORT"))
+            sealed.prepare(db)
+    plain = ("INSERT INTO events (ts, video_id, title, event, account) VALUES (1, 'x', 'Midnight Confession', 'play', 'sara')",
+             "INSERT INTO outside_plays (account, source, ts, title, artist, ms) VALUES ('sara', 'spotify', 1, 'x', 'y', 1)")
+    with contextlib.closing(sqlite3.connect(Store()._path)) as old, contextlib.closing(sqlite3.connect(Store()._path, timeout=0)) as other:
+        for sql in plain:
+            with pytest.raises(sqlite3.IntegrityError, match="encrypted"):
+                old.execute(sql)
+                old.commit()
+            other.execute("BEGIN IMMEDIATE")  # anyone else can write
+            other.rollback()
+
+
 def test_a_password_changed_while_it_was_being_turned_on_wins(client):
     """A key wrapped by a password that no longer signs in would be a lost history."""
     person()
@@ -983,6 +1153,52 @@ def test_a_lookup_that_was_on_its_way_while_it_was_turned_on_is_not_kept(client,
     db = sqlite3.connect(Store()._path)
     assert db.execute("SELECT COUNT(*) FROM outside_cache").fetchone() == (0,)
     db.close()
+
+
+@pytest.mark.parametrize("what", ["a song looked up", "an answer of another service", "the queue of their jam"])
+def test_what_is_written_while_it_is_being_turned_on_does_not_stay_on_disk(client, monkeypatch, tmp_path, what):
+    """Encrypting a long history takes seconds, and a write that comes meanwhile waits until it is done."""
+    from tapedeck.outside import Sources
+    from tapedeck.social import Social
+    person()
+    sara = sign_in(client)
+    listen(client, sara)
+    jams = Social().jams
+    jam = jams.start("sara", {"queue": [A, B, C], "index": 0})
+    monkeypatch.setattr(service, "_outside", Sources([], db_set=lambda k, v: Store().set_outside_cache(k, v)))
+    write = {
+        "a song looked up": lambda: Store(account="sara").xmatch_put("song:x", A),
+        "an answer of another service": lambda: service.Deck("owner", account="sara")._outside()._db_set("x", {"spotify": [A]}),
+        "the queue of their jam": lambda: jams.act("sara", jam["id"], {"type": "add", "tracks": [A]}),
+    }[what]
+    seal_all, writing = sealed._seal_all, []
+    with ThreadPoolExecutor(1) as other:
+        other.submit(Store).result()  # it has its connection
+
+        def slow(db, key):
+            seal_all(db, key)
+            writing.append(other.submit(write))
+            time.sleep(0.5)  # it gets as far as it can
+        monkeypatch.setattr(sealed, "_seal_all", slow)
+        lock(client, sara)
+        writing[0].result(10)
+    assert on_disk(tmp_path) == {}
+
+
+def test_a_lookup_of_someone_with_an_encrypted_history_does_not_wait_for_the_database(client, monkeypatch):
+    """It is only kept in memory, so someone else's long write is nothing to it."""
+    from tapedeck.outside import Sources
+    person()
+    lock(client, sign_in(client))
+    monkeypatch.setattr(service, "_outside", Sources([], db_set=lambda k, v: Store().set_outside_cache(k, v)))
+    s = Store(account="sara")
+    s.db.execute("PRAGMA busy_timeout=0")  # 30 s for real
+    with contextlib.closing(sqlite3.connect(s._path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        s.xmatch_put("song:x", A)
+        service.Deck("owner", account="sara")._outside()._db_set("x", {"spotify": [A]})
+    s.db.execute("PRAGMA busy_timeout=30000")
+    assert s.xmatch_get("song:x") == (True, A)
 
 
 def test_a_request_with_a_key_from_before_a_reset_writes_nothing(client):

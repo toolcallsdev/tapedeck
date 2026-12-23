@@ -14,18 +14,20 @@ public struct Job: Decodable, Identifiable, Hashable, Sendable {
     public var actor: String?
     public var total: Int
     public var done: Int
+    /// Files the job made, which are what Undo deletes. Nil: an older server, which doesn't say.
+    public var added: Int?
     public var failed: Int
     /// Server times, e.g. "2026-11-30T21:10:00.000000+00:00".
     public var created: String?
     public var finished: String?
 
     public init(id: Int, status: String, label: String? = nil, actor: String? = nil, total: Int = 0, done: Int = 0,
-                failed: Int = 0, created: String? = nil, finished: String? = nil) {
+                added: Int? = nil, failed: Int = 0, created: String? = nil, finished: String? = nil) {
         self.id = id; self.status = status; self.label = label; self.actor = actor; self.total = total
-        self.done = done; self.failed = failed; self.created = created; self.finished = finished
+        self.done = done; self.added = added; self.failed = failed; self.created = created; self.finished = finished
     }
 
-    enum CodingKeys: String, CodingKey { case id, status, label, actor, total, done, failed, created, finished }
+    enum CodingKeys: String, CodingKey { case id, status, label, actor, total, done, added, failed, created, finished }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -35,6 +37,7 @@ public struct Job: Decodable, Identifiable, Hashable, Sendable {
         actor = try c.decodeIfPresent(String.self, forKey: .actor)
         total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
         done = try c.decodeIfPresent(Int.self, forKey: .done) ?? 0
+        added = try c.decodeIfPresent(Int.self, forKey: .added)
         failed = try c.decodeIfPresent(Int.self, forKey: .failed) ?? 0
         created = try c.decodeIfPresent(String.self, forKey: .created)
         finished = try c.decodeIfPresent(String.self, forKey: .finished)
@@ -43,8 +46,8 @@ public struct Job: Decodable, Identifiable, Hashable, Sendable {
     /// Queued or running: the Activity page reloads while a job is.
     public var isActive: Bool { status == "queued" || status == "running" }
 
-    /// Undo is offered for finished jobs; the server refuses it (409) while a job runs.
-    public var canUndo: Bool { status == "done" || status == "failed" }
+    /// Undo is offered for finished jobs that made files; the server refuses it (409) while a job runs.
+    public var canUndo: Bool { (status == "done" || status == "failed") && added != 0 }
 
     /// How far a running job is, 0 to 1.
     public var progress: Double { total == 0 ? 0 : min(max(Double(done) / Double(total), 0), 1) }

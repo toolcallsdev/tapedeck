@@ -228,6 +228,10 @@ fn remove_server(delete_data: bool, quiet: bool) -> ! {
         say(true, menu::NOTHING_HERE);
         std::process::exit(0);
     }
+    if local::read_mode(&p) == Some(local::Mode::Local) {
+        // The sign-in kept for this server would make the next start look for it.
+        Keychain.clear();
+    }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
             say(true, menu::REMOVED);

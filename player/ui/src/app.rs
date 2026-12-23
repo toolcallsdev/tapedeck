@@ -398,6 +398,8 @@ pub enum Message {
     SaveVolume(u64),
     ToggleMute,
     Like(Track),
+    /// The server's answer to a play, finish, skip or like.
+    Reported(u64, Result<(), String>),
     Download(DownloadItem, String),
     /// Download several items as one job ("Download all" on Likes).
     DownloadMany(Vec<DownloadItem>, String),
@@ -2458,10 +2460,7 @@ impl App {
                         eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
                     }
                 }
-                Effect::Report(track, event) => {
-                    let c = self.client.clone();
-                    tasks.push(Task::perform(async move { c.event(&track, event).await.ok() }, |_| Message::Ignore));
-                }
+                Effect::Report(track, event) => tasks.push(self.report(track, event)),
                 Effect::Prefetch(ids) => {
                     let c = self.client.clone();
                     tasks.push(Task::perform(async move { c.prefetch(&ids).await.ok() }, |_| Message::Ignore));
@@ -2488,6 +2487,12 @@ impl App {
             }
         }
         Task::batch(tasks)
+    }
+
+    /// Tell the server what happened to a song.
+    fn report(&self, track: Track, event: tapedeck_core::Event) -> Task<Message> {
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.event(&track, event).await.map(|_| ()).map_err(err) }, move |r| Message::Reported(session, r))
     }
 
     /// Covers of what a queue list draws: the playing song and the ones after it, from the `skip`th.
@@ -3404,6 +3409,12 @@ impl App {
                 Task::none()
             }
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
+            // Playing on would lose every play and like without a word.
+            Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
+                let out = self.update(Message::SignOut);
+                self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
+                out
+            }
             Message::WhoAmILoaded(_, r) => {
                 if let Ok(w) = &r {
                     self.whoami = Some(w.clone());
@@ -3763,11 +3774,13 @@ impl App {
                     }
                     _ => Task::none(),
                 };
-                let c = self.client.clone();
                 let ev = if was { tapedeck_core::Event::Unlike } else { tapedeck_core::Event::Like };
                 let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
-                Task::batch([Task::perform(async move { c.event(&t, ev).await.ok() }, |_| Message::Ignore), self.toast(msg), prune])
+                Task::batch([self.report(t, ev), self.toast(msg), prune])
             }
+            // Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
+            Message::Reported(session, Err(e)) if session == self.session_gen && e.contains("403") => self.load_whoami(),
+            Message::Reported(..) => Task::none(),
             Message::CardMenu(m) => {
                 self.menu = None;
                 self.card_menu = m.map(|b| (b.0, b.1, false));
@@ -7751,6 +7764,29 @@ mod tests {
         app.unliked.insert("l1".into(), Instant::now() - motion::ROW_OUT);
         let _ = app.update(Message::LikesPrune);
         assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
+    }
+
+    /// The owner token of the server's own computer opens no encrypted history: the app asks for the password instead
+    /// of playing on while every play and like is refused.
+    #[test]
+    fn a_locked_history_asks_for_the_password() {
+        let who = |locked: bool| -> WhoAmI {
+            serde_json::from_value(serde_json::json!({
+                "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "history_encrypted": true, "history_locked": locked
+            }))
+            .unwrap()
+        };
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who(false))));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        assert_eq!(app.route, Route::Discover, "signed in with the password: all is well");
+        // Encrypted on the web while music plays here: the next play is refused, so the app asks what it may open.
+        assert_eq!(app.update(Message::Reported(0, Ok(()))).units(), 0);
+        assert_eq!(app.update(Message::Reported(0, Err("server said 403".into()))).units(), 1);
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who(true))));
+        assert_eq!(app.route, Route::Login);
+        assert!(app.login.3.as_deref().is_some_and(|e| e.contains("encrypted")), "it says why: {:?}", app.login.3);
+        assert!(app.queue.current().is_none() && calls.borrow().paused);
     }
 
     fn entry(id: i64, ts: f64) -> HistoryEntry {

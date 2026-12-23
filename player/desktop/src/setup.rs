@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tapedeck_ui::onboard::{self as ob, Step as OnboardStep};
 use tapedeck_ui::theme::{self as th, Type};
-use tapedeck_ui::{App, Message as AppMsg, Route, Session};
+use tapedeck_ui::{App, Message as AppMsg, Route, SessionStore};
 
 const TITLE: &str = "Welcome to Tapedeck";
 /// Written once the owner has a username and password; the warm fast path needs it, so quitting on
@@ -871,8 +871,7 @@ impl Setup {
 
     fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
         self.stage = Stage::Working(Step::SigningIn);
-        let token = std::fs::read_to_string(&self.p.env).ok().as_deref().and_then(local::owner_token);
-        let Some(token) = token else {
+        let Some(session) = local::own_session(&self.p, crate::Keychain.load()) else {
             self.fault = Some(Fault::Failed("the env file has no owner token".into()));
             return Task::none();
         };
@@ -882,7 +881,6 @@ impl Setup {
         if let Some(t0) = self.continued.take() {
             eprintln!("setup: signed in {:.1} s after Continue", t0.elapsed().as_secs_f32());
         }
-        let session = Session { base: local::local_base(local::port(&self.p)), token };
         Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(Msg::App), Task::done(Msg::Poll)])
     }
 
@@ -2299,7 +2297,7 @@ mod tests {
     }
 
     fn test_app() -> App {
-        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        let session = tapedeck_ui::Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
     }
 

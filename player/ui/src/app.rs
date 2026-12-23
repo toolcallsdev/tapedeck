@@ -1961,8 +1961,12 @@ impl App {
     fn panels_moved(&mut self) -> Task<Message> {
         self.layout_quick_cols();
         self.layout_shelves();
-        let queue = if self.right_shown() == Some(RightPanel::Queue) { self.want_queue_covers(0) } else { Task::none() };
-        Task::batch([self.want_discover_covers(), queue])
+        let panel = match self.right_shown() {
+            Some(RightPanel::Queue) => self.want_queue_covers(0),
+            Some(RightPanel::NowPlaying) => self.want_cover(self.queue.current().and_then(|t| t.cover.clone()), PX_LARGE),
+            _ => Task::none(),
+        };
+        Task::batch([self.want_discover_covers(), panel])
     }
 
     /// A number that changes when another page shows, so it can fade in (typing in Search is not another page).
@@ -2754,6 +2758,7 @@ impl App {
                     self.profile = Load::Loading;
                 }
                 Task::batch([
+                    self.want_avatar(),
                     Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
                     self.load_recap(),
                 ])
@@ -2801,7 +2806,7 @@ impl App {
             p.in_actions = false;
         }
         let small: Vec<Track> = self.queue.current().into_iter().chain(self.upcoming().take(3)).cloned().collect();
-        Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true)])
+        Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true), self.want_selected_cover()])
     }
 
     fn search(&mut self) -> Task<Message> {
@@ -5459,11 +5464,16 @@ impl App {
         self.list_view.0 = 0.0;
         self.hover = None;
         self.menu = None;
-        match r {
-            Route::Album(ref id) if self.album.ready().is_some_and(|a| a.album_id == *id) => Task::none(),
-            Route::Artist(ref id) if self.artist.ready().is_some_and(|a| a.artist_id == *id) => Task::none(),
-            Route::Playlist(ref id) if self.playlist.ready().is_some_and(|a| a.playlist_id == *id) => Task::none(),
-            r => self.enter(r),
+        let loaded = match &r {
+            Route::Album(id) => self.album.ready().filter(|a| a.album_id == *id).map(|a| a.cover.clone()),
+            Route::Artist(id) => self.artist.ready().filter(|a| a.artist_id == *id).map(|a| a.cover.clone()),
+            Route::Playlist(id) => self.playlist.ready().filter(|p| p.playlist_id == *id).map(|p| p.cover.clone()),
+            _ => None,
+        };
+        match loaded {
+            // All but its large cover, which may have made room for those of the songs played since.
+            Some(cover) => self.want_cover(cover, PX_LARGE),
+            None => self.enter(r),
         }
     }
 
@@ -7775,6 +7785,58 @@ mod tests {
         // ↵ plays the top songs.
         let _ = app.update(Message::PlayRow(0));
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("s0"));
+    }
+
+    /// A page left alone loses its large cover to those of the songs played since. Shown again, it asks for it.
+    #[test]
+    fn a_page_shown_again_asks_for_its_large_cover() {
+        let loaded = |id: &str, m: Message, page: Route| {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::Go(page));
+            let _ = app.update(m);
+            let _ = app.update(Message::Go(Route::Discover));
+            (id.to_owned(), app, Message::Back)
+        };
+        let artist = Artist {
+            artist_id: "UCd".into(),
+            name: "Don Toliver".into(),
+            cover: Some("photo".into()),
+            songs: Vec::new(),
+            albums: Vec::new(),
+            singles: Vec::new(),
+            related: Vec::new(),
+        };
+        let list = Playlist { playlist_id: "PL1".into(), title: "Mine".into(), cover: Some("list".into()), tracks: Vec::new() };
+        // A paused song, with the right column closed and opened again, and in the search pane; and the person's picture.
+        let paused = |then: Message| {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "playing")], 0));
+            let _ = app.update(Message::ToggleColumn);
+            ("playing".to_owned(), app, then)
+        };
+        let me = serde_json::json!({ "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "avatar": "face" });
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(me).unwrap())));
+        let mut missing = Vec::new();
+        for (cover, mut app, then) in [
+            loaded("hero", Message::AlbumLoaded(0, Ok(album())), Route::Album("MPREa".into())),
+            loaded("photo", Message::ArtistLoaded(0, Ok(artist)), Route::Artist("UCd".into())),
+            loaded("list", Message::PlaylistLoaded(0, Ok(list)), Route::Playlist("PL1".into())),
+            paused(Message::ToggleColumn),
+            paused(Message::CommandPalette(true)),
+            ("face".to_owned(), app, Message::Go(Route::Profile)),
+        ] {
+            let large = |c: String| (c, PX_LARGE);
+            for c in std::iter::once(cover.clone()).chain((0..40).map(|i| format!("since{i}"))) {
+                app.covers.arrived(large(c), Ok(iced::widget::image::Handle::from_rgba(1, 1, vec![0u8; 4])));
+            }
+            assert!(!app.covers.is_wanted(&large(cover.clone())), "{cover} made room");
+            let _ = app.update(then);
+            if !app.covers.is_wanted(&large(cover.clone())) {
+                missing.push(cover);
+            }
+        }
+        assert!(missing.is_empty(), "not asked for again: {missing:?}");
     }
 
     #[test]

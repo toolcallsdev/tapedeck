@@ -123,3 +123,32 @@ def test_your_library_is_read_again_when_an_import_is_complete():  # or its row 
     console.log(JSON.stringify({ during, after, later: asked }));
     """)
     assert got == {"during": [], "after": ["playlists", "library"], "later": []}
+
+
+# /api/social/playlists asks the Backrooms, which here never answers; the rest comes at once.
+SILENT_BACKROOMS = """
+const TOKEN = "t", MINE = { list: [], off: false }, SOCIAL = { withMe: [] }, mine = [{ id: "td-1", name: "Morning", created: 1 }];
+const document = { body: { classList: { toggle() {} } } }, location = { hash: "#/discover" };
+const api = (path, { method } = {}) => {
+  if (path === "/api/social/playlists") return new Promise(() => {});
+  if (method === "POST") mine.push({ id: "td-2", name: "New playlist", created: 2 });
+  return Promise.resolve(method === "POST" ? mine[1] : [...mine]);
+};
+let shown = [];
+const renderLibrary = () => { shown = MINE.list.map((p) => p.name); }, drawTiles = () => {}, closeFs = () => {}, toast = () => {};
+"""
+
+
+@needs_node
+def test_your_own_playlists_do_not_wait_for_the_backrooms():
+    social = (APP.parent / "social.js").read_text()
+    load_with_me = re.search(r"^async function loadWithMe\(.*?^}$", social, re.MULTILINE | re.DOTALL)[0]
+    got = run(SILENT_BACKROOMS + load_with_me + fn("loadPlaylists") + fn("newPlaylist") + """
+    loadPlaylists();
+    setTimeout(() => {
+      const first = shown;
+      newPlaylist();
+      setTimeout(() => console.log(JSON.stringify({ first, then: shown, hash: location.hash })), 20);
+    }, 20);
+    """)
+    assert got == {"first": ["Morning"], "then": ["New playlist", "Morning"], "hash": "#/my/td-2"}

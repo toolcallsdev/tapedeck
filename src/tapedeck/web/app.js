@@ -1554,8 +1554,9 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
 }
 async function loadPlaylists() {
   const asked = TOKEN;
+  loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
   try {
-    const [list] = await Promise.all([api("/api/my/playlists"), loadWithMe()]);
+    const list = await api("/api/my/playlists");
     if (TOKEN !== asked) return;
     MINE.list = list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
     MINE.off = false;

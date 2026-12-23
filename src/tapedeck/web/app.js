@@ -1234,7 +1234,6 @@ function saveLike(t, on, known) {
       await api("/api/events", { method: "POST", body: { track: t, event: on ? "like" : "unlike" } });
       s.has = on;
       s.known = true;
-      if (!on && TOKEN === asked) forgetLike(id);
     } catch (err) {
       if (s.last !== mine || TOKEN !== asked) return;
       showLiked(t, s.has);
@@ -1244,11 +1243,6 @@ function saveLike(t, on, known) {
     } finally { if (s.last === mine) SAVING.delete(id); }
   });
   return (s.last = mine);
-}
-// Liked Songs is drawn from its remembered answer first: a song that is no longer liked must not come back with it.
-function forgetLike(id) {
-  const kept = swrRead("likes");
-  if (kept) swrWrite("likes", kept.filter((t) => t.video_id !== id));
 }
 function showLiked(t, on, b = null) {
   t.liked = on;
@@ -1309,7 +1303,7 @@ async function dontRecommend(t) {
     redraw();
     toast(`${t.title} can be recommended again`);
   } }, 6000);
-  try { await sent; if (TOKEN === asked) forgetLike(t.video_id); } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
+  try { await sent; } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
 }
 // A server without /api/dislikes: "unlike" is the opinion that comes after, so the song counts as neither again.
 async function recommendAgain(t) {
@@ -2363,7 +2357,8 @@ function editTitle(title, now, label, save) {
 const songsHere = () => [...view.querySelectorAll(".song")].map((el) => el.track);  // without the ones that left since the page was drawn
 const noLikes = () => view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
 function vLikes() {
-  return showing("likes", "/api/likes", (rows) => {
+  return showing("likes", "/api/likes", (all) => {
+    const rows = all.filter(isLiked);  // the answer may be from before an unlike
     if (!rows.length) return noLikes();
     view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, left: songsHere, meta: songsAndTime(rows),
       controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(songsHere(), "Liked Songs")))] }), songs(rows, { from: "Liked Songs", left: songsHere, time: rows.some((t) => t.duration) }));

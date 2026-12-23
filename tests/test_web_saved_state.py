@@ -95,7 +95,7 @@ CODE = "".join(map(const, (
     "SWR", "who", "openPlaylistId",
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
-    "importProgress", "importView", "toggleLike", "saveLike", "forgetLike", "showLiked", "setOffline", "health", "checkHealth",
+    "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "setOffline", "health", "checkHealth",
     "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu",
 )))
 
@@ -264,6 +264,19 @@ def test_a_song_that_left_liked_songs_stays_away_when_the_next_unlike_is_not_sav
     console.log(JSON.stringify(page()));
     """)
     assert got == {"rows": ["lantern0000", "meadow00000"], "numbers": ["1", "2"], "says": "2 songs"}
+
+
+def test_a_song_whose_unlike_is_on_its_way_stays_away_when_another_unlike_is_not_saved():
+    got = page(LIKED_SONGS + """
+    const go = hold("/api/events");
+    press(heart(rows()[0].track)); await settle();
+    server.saves = false;
+    press(heart(rows()[0].track)); await settle();
+    const meanwhile = page();
+    server.saves = true; go(); await settle();
+    console.log(JSON.stringify([meanwhile, page()]));
+    """)
+    assert got == [{"rows": ["lantern0000", "meadow00000"], "numbers": ["1", "2"], "says": "2 songs"}] * 2
 
 
 def test_liked_songs_says_it_is_empty_after_the_last_one_left():

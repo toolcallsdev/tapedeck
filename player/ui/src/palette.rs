@@ -215,7 +215,7 @@ pub fn items(app: &App) -> Vec<PItem> {
             out.extend((i + 1..n).take(crate::theme::PANE_UPNEXT_ROWS).map(PItem::Queued));
         }
         out.extend([Nav::Discover, Nav::Library, Nav::Likes, Nav::Queue].map(PItem::Nav));
-        out.push(PItem::Import);
+        out.extend(app.may().import.then_some(PItem::Import));
         return out;
     }
     if app.palette.filter == Filter::All {
@@ -238,7 +238,7 @@ pub fn items(app: &App) -> Vec<PItem> {
         }
         out.push(PItem::ShowAll);
     }
-    if app.palette.filter == Filter::All {
+    if app.palette.filter == Filter::All && app.may().import {
         out.push(PItem::Import);
     }
     out
@@ -280,7 +280,7 @@ const fn row(glyph: char, label: &'static str, caps: &'static [Cap], action: Act
 
 const RET: &[Cap] = &[Cap::Ret];
 
-/// Actions for one result, primary first (that is what ↵ runs).
+/// Actions for one result that this person may do, primary first (that is what ↵ runs).
 pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
     let song = |t: Option<&Track>| {
         let mut v = vec![
@@ -356,7 +356,12 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
             None => Vec::new(),
         },
     };
-    rows.retain(|a| a.action != Action::Hide || app.owns_server());
+    let may = app.may();
+    rows.retain(|r| match r.action {
+        Action::Download | Action::DownloadAll => may.download,
+        Action::Hide => app.owns_server(),
+        _ => true,
+    });
     rows
 }
 

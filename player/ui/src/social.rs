@@ -313,6 +313,7 @@ impl App {
 
     /// Play a list from `i`: here, or for everyone in the jam.
     pub(crate) fn start_list(&mut self, tracks: &[Track], i: usize) -> Task<Message> {
+        self.play_seq += 1;
         if self.social.jam.is_some() {
             self.jam_unhold();
             let list: Vec<Track> = tracks.iter().skip(i).filter(|t| t.video_id.is_some()).take(100).cloned().collect();
@@ -382,6 +383,7 @@ impl App {
         let ended = s.state == "ended";
         if new && !ended {
             self.take_control(); // Listen Along would go on moving the player too
+            self.play_seq += 1; // and a radio still on its way would play for everyone here
         }
         match &mut self.social.jam {
             Some(j) if j.state.id == s.id => {

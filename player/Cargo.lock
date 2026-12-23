@@ -4965,6 +4965,7 @@ dependencies = [
  "coreaudio-sys",
  "cpal",
  "libc",
+ "objc2 0.6.5",
  "reqwest",
  "ringbuf",
  "serde_json",

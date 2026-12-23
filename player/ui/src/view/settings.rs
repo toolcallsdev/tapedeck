@@ -176,6 +176,13 @@ impl App {
             // The phone layout has no speaker button for the list to open on.
             playback.push(opt("Speaker", Some(on), if self.narrow() { self.speaker_popup(change) } else { change }));
         }
+        if self.audio.has_spatial() {
+            playback.push(opt(
+                "Spatial Audio",
+                Some("Your AirPods place the music around you. Choose how in Control Center while it plays".to_owned()),
+                w::toggle(self.spatial, Some(Message::SetSpatial(!self.spatial))),
+            ));
+        }
         playback.push(opt(
             "Show videos in search",
             Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),

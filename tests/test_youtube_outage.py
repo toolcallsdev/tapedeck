@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 from tapedeck import cli, config, server, service, stream, ytm
 from tapedeck.library import Log
 from tapedeck.server import create_app
+from tapedeck.store import Store
 
 OWNER = "owner-token-0123456789"
 H = {"Authorization": f"Bearer {OWNER}"}
@@ -136,6 +137,30 @@ def test_covers_that_wait_for_youtube_hold_up_nothing_else(client, tmp_path, mon
         finally:
             back.set()
     assert {f.result().status_code for f in others.values()} == {200} and {f.result().status_code for f in covers} == {502}
+
+
+@pytest.mark.parametrize("artists", [1, 5])
+def test_profile_and_wrapped_do_not_wait_for_artist_pictures_that_do_not_come(client, deck_env, monkeypatch, artists):
+    covers = [f"https://lh3.googleusercontent.com/{n}" for n in range(artists)]
+    for n, cover in enumerate(covers):
+        Store().add_event({"video_id": f"song{n:07d}", "title": f"Song {n}", "artists": [f"Artist {n}"],
+                           "artist_id": f"UCartist{n}", "cover": cover}, "play")
+    back = threading.Event()
+
+    def artist(channel_id):
+        back.wait(10)  # a third of the client's own time limit
+        raise requests.ConnectTimeout("no answer")
+
+    monkeypatch.setattr(deck_env, "artist", artist)
+    monkeypatch.setattr(service, "PORTRAIT_WAIT", 0.3)
+    try:
+        began = time.monotonic()
+        profile, wrapped = (client.get(p, headers=H).json()["top_artists"] for p in ("/api/profile", "/api/recap?period=week"))
+        took = time.monotonic() - began
+    finally:
+        back.set()
+    assert took < 8
+    assert (sorted(a["cover"] for a in profile), len(wrapped)) == (covers, artists), "Profile shows the covers it has meanwhile"
 
 
 @pytest.fixture

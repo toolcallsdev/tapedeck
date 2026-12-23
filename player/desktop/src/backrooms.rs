@@ -274,6 +274,13 @@ fn revoke(connection: Connection) -> Task<Msg> {
     )
 }
 
+/// Take what plays off the Backrooms, then give the link back, which ends the right to do so. Off the UI thread: dropping
+/// a writer waits for the Backrooms, seconds when it doesn't answer.
+fn part(writer: Writer) -> Task<Msg> {
+    let link = writer.connection.clone();
+    crate::setup::blocking(move || drop(writer)).then(move |_| revoke(link.clone()))
+}
+
 /// The signed-in Tapedeck server keeps a copy of the link, so every device that plays through it (a
 /// phone's web player through Listen Anywhere) shows in Backrooms too. `None` removes the copy. Best
 /// effort: a server from before this answers 404, and only this Mac shares, as before.
@@ -614,7 +621,8 @@ impl Bridge {
                 session::save_connection(app.client(), None);
             }
             // The server the link was shared with: after a sign-in change app.client() is someone else's.
-            return Task::batch([unanswered, revoke(writer.connection.clone()), share(&writer.local, None)]);
+            let unshare = share(&writer.local, None);
+            return Task::batch([unanswered, part(writer), unshare]);
         }
         unanswered
     }
@@ -809,9 +817,9 @@ impl Bridge {
                 if self.persist && !session::save_connection(app.client(), Some(&c)) {
                     return Task::batch([revoke(c), notice(app, "Could not save this connection.")]);
                 }
-                let previous = self.writer.take().map(|writer| revoke(writer.connection.clone()));
+                let previous = self.writer.take().map_or_else(Task::none, part);
                 self.attach(app, c);
-                Task::batch([previous.unwrap_or_else(Task::none), notice(app, "Connected to Backrooms.")])
+                Task::batch([previous, notice(app, "Connected to Backrooms.")])
             }
             Some((_, Question::Connect(c))) => revoke(c),
             Some((_, Question::Jam(code))) if yes => app.update(Message::TopSearch(format!("#/jam/br-{code}"))).map(Msg::App),
@@ -1305,6 +1313,35 @@ mod tests {
         let _ = app.update(Message::SignOut);
         assert!(matches!(run(bridge.sync(&mut app, true, false))[..], [Event::Revoked(_)]));
         assert!(bridge.view().is_none());
+    }
+
+    /// Disconnect runs on the window's thread: a Backrooms that is slow to answer must not hold it.
+    #[test]
+    fn disconnecting_waits_for_the_backrooms_in_the_background() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut link = fixture_link();
+        link.credentials.base = format!("http://{}", server.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            [2, 0].map(|wait| {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+                std::thread::sleep(Duration::from_secs(wait));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                request.lines().next().unwrap().to_owned()
+            })
+        });
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, link);
+        let pressed = Instant::now();
+        let after = bridge.controls(&mut app, Message::DisconnectBackrooms);
+        let held = pressed.elapsed();
+        assert!(held < Duration::from_secs(1), "the window was held for {held:?}");
+        assert!(matches!(run(after)[..], [Event::Revoked(true)]));
+        // In this order: the link can't clear anything once it is given back.
+        assert_eq!(peer.join().unwrap(), ["DELETE /api/integrations/activity HTTP/1.1", "DELETE /api/integrations/pair HTTP/1.1"]);
     }
 
     #[test]

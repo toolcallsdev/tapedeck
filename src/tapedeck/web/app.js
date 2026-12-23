@@ -2200,9 +2200,8 @@ async function runSearch() {
     const none = () => empty("magnifying-glass", `No results found for “${q}”`, "Check the spelling, or use fewer or different words.");
     if (S.kind === "all") out.replaceChildren(...(Object.values(got || {}).some((l) => l && l.length) ? allResults(got, q) : [none()]));
     else out.replaceChildren(!got.length ? none() : S.kind === "songs" ? songs(got, { alone: true, from: q }) : grid(got.map((t) => card(t, got))));
-    out.addEventListener("click", () => rememberSearch(q), { once: true });
   } catch (err) { if (live() && (!err || err.name !== "AbortError")) out.replaceChildren(failed(err, runSearch)); }
-  finally { if (!signal.aborted) out.classList.remove("stale"); }
+  finally { if (!signal.aborted) { out.classList.remove("stale"); out.onclick = () => rememberSearch(q); } }  // of what is on screen now
 }
 // The best match: the artist, unless the words are exactly a song's or an album's name.
 function topResult({ songs: ss = [], albums = [], artists = [], playlists = [] }, q) {
@@ -2223,6 +2222,7 @@ function allResults(got, q) {
 // Nothing typed yet: what you looked for lately, and the artists you play most.
 function searchStart(out) {
   out.classList.remove("stale");
+  out.onclick = null;
   const r = recentSearches();
   out.replaceChildren(h("div", { class: "search-start" }, ...[
     r.length ? h("section", {}, sectionHead("Recent searches", "", h("button", { type: "button", class: "more-link", onclick: () => { saveRecent([]); searchStart(out); } }, "Clear")),

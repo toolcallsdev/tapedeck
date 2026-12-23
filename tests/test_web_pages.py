@@ -79,3 +79,30 @@ def test_activity_says_who_started_a_download(account, says):  # the owner is se
     console.log(JSON.stringify(Object.fromEntries(rows.map(([label, line]) => [label, line.split(" · ")[0]]))));
     """)
     assert got == says
+
+
+# The Search page, where type() stops after each piece until it is answered. press() is a click on something in the results.
+SEARCH = """
+const kept = { "tapedeck.recent": JSON.stringify(["abba", "queen"]) };
+globalThis.localStorage = { getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; } };
+const searchOut = new El("div"), LIB = { artists: [] };
+view.append(searchOut);
+let searchAbort = null;
+const api = async () => ({ songs: [{ title: "One More Time" }], tracks: [] });
+const songs = () => h("b", { class: "hit" }), allResults = () => [songs()], includeVideos = () => false, allowed = () => false, tap = () => ({});
+const boneRows = el, boneShelf = el, empty = el, plural = nothing;
+const failed = (err) => { throw err; }, sectionHead = (title, sub, end) => h("div", {}, end);
+const press = (sel) => { searchOut.querySelector(sel).click(); if (searchOut.onclick) searchOut.onclick(); searchOut.fire("click"); };
+const type = async (...pieces) => { for (const q of pieces) { S.q = q; await runSearch(); } };
+"""
+
+
+@pytest.mark.parametrize(("js", "kept"), [
+    ('await type("da", "daft", "daft pu", "daft punk"); press(".hit");', ["daft punk", "abba", "queen"]),
+    ('await type("da", "https://open.spotify.com/album/1"); press(".hit");', ["abba", "queen"]),
+    ('await type("daft", ""); press(".more-link");', []),
+], ids=["a result", "a song of a pasted link", "Clear"])
+def test_recent_searches_keeps_only_the_search_whose_result_was_pressed(js, kept):
+    parts = [const(n) for n in ("SPOTIFY", "S", "saveRecent")]
+    parts += [fn(n) for n in ("ytPlaylistId", "recentSearches", "rememberSearch", "runSearch", "searchStart")]
+    assert page([SEARCH, *parts], js + "console.log(JSON.stringify(recentSearches()));") == kept

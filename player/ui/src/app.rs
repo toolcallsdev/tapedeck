@@ -7821,11 +7821,10 @@ mod tests {
             related: Vec::new(),
         };
         let list = Playlist { playlist_id: "PL1".into(), title: "Mine".into(), cover: Some("list".into()), tracks: Vec::new() };
-        // A paused song, with the right column closed and opened again, and in the search pane; and the person's picture.
+        // A paused song, when the right column opens and in the search pane; and the person's picture.
         let paused = |then: Message| {
             let (mut app, _) = test_app();
             let _ = app.update(Message::PlayList(vec![song("v1", "playing")], 0));
-            let _ = app.update(Message::ToggleColumn);
             ("playing".to_owned(), app, then)
         };
         let me = serde_json::json!({ "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "avatar": "face" });

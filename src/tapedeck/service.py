@@ -486,7 +486,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
     return job, done, failed
 
 
-def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
+def undo_job(job: int, log: Log, say=lambda msg: None, scan=_scan_async) -> int:
     j = log.job(job)
     if j and j.get("status") in ("queued", "running"):
         raise Conflict(f"job {job} is still {j['status']}; undo it when it has finished")
@@ -527,7 +527,7 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
                 raise
         say(f"removed {f}")
     log.forget_job(job, kept)
-    _scan_async(say)
+    scan(say)
     return removed
 
 

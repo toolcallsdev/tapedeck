@@ -193,6 +193,24 @@ def test_cli_get_stopped_with_ctrl_c_closes_its_download_and_undo_works(terminal
     assert not song.exists() and Log().job(job["id"])["status"] == "undone"
 
 
+def test_cli_undo_waits_for_navidrome_to_be_told(terminal, tmp_path, monkeypatch, capsys):
+    """The process ends with the command, and a thread left behind ends with it."""
+    import time
+
+    from tapedeck import cli, navidrome
+    from tapedeck.library import Log
+
+    song = tmp_path / "Artist" / "Album" / "01 Song.m4a"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"audio")
+    job = Log().new_job(label="Song", status="done")
+    Log().add(job, "aaaaaaaaaaa", None, song, {"title": "Song", "artist": "Artist", "album": "Album"})
+    monkeypatch.setattr(navidrome, "configured", lambda: True)
+    monkeypatch.setattr(navidrome, "scan", lambda: time.sleep(0.3) or "scan started")
+    cli.main(["undo", str(job)])
+    assert not song.exists() and "navidrome: scan started" in capsys.readouterr().out
+
+
 def test_cli_status_lists_the_downloads_for_an_agent_too(deck_env, tmp_path, monkeypatch, capsys):
     from tapedeck import cli
     from tapedeck.library import Log

@@ -185,7 +185,7 @@ def cmd_undo(a) -> None:
     from . import service
     from .library import Log
     try:
-        service.undo_job(a.job, Log(), say=print)
+        service.undo_job(a.job, Log(), say=print, scan=service._scan)  # a scan in the background would end with this process
     except (LookupError, service.Conflict) as e:
         raise SystemExit(str(e)) from e
 

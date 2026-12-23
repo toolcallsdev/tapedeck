@@ -190,13 +190,16 @@ def test_an_empty_heart_likes_the_song_after_it_was_unliked_in_the_player():
     assert (got["heart"], got["shown"], got["server"]) == (True, True, True)
 
 
-def test_a_heart_that_was_not_saved_after_an_unlike_leaves_the_other_copies_unliked():
+@pytest.mark.parametrize("wait", ["await settle()", ""], ids=["one after the other", "two quick presses"])
+def test_an_unlike_that_was_saved_stays_when_the_like_after_it_was_not(wait):
     got = pressed(True, """
-    const row = song();
+    const row = song(), first = hold("/api/events"), second = hold("/api/events");
+    toggleLike(t); first(); """ + wait + """;
     toggleLike(t); await settle();
-    server.saves = false; toggleLike(t); await settle();
-    said.push(isLiked(row));
+    server.saves = false; second(); await settle();
+    said.push(isLiked(row));  // another copy of the song, from before
     """)
+    assert (got["heart"], got["shown"], got["server"]) == (False, False, False)
     assert got["said"] == ["Removed from Liked Songs", "Added to Liked Songs", "error", False]
 
 

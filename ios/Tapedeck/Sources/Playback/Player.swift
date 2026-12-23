@@ -47,6 +47,8 @@ final class Player {
     @ObservationIgnored private var seekTarget: (to: Double, at: ContinuousClock.Instant)?
     private static let seekPatience: Duration = .seconds(2)
     @ObservationIgnored private var skipsInARow = 0
+    /// The current song's item failed. A failed item never plays again: the song has to be loaded afresh.
+    @ObservationIgnored private var loadFailed = false
     /// Songs whose length the server is being asked for.
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
@@ -152,6 +154,13 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// Loads the current song again and goes on where it stood.
+    private func reload() {
+        let resumeAt = time
+        loadCurrent()
+        if resumeAt > 0 { seek(to: resumeAt) }
+    }
+
     /// Everything about a new current song that is not the audio: the clock, the buttons, the artwork.
     private func songChanged(to track: Track) {
         current = track
@@ -159,6 +168,7 @@ final class Player {
         lastTick = nil
         seekTarget = nil
         songListened = 0
+        loadFailed = false
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
@@ -252,12 +262,11 @@ final class Player {
     /// A song that can't load (a kept copy that won't play, a dead link) shouldn't leave the player silent.
     private func itemFailed() {
         guard let track = current, let id = track.videoId else { return }
+        loadFailed = true
         if let url = music.currentURL, url.isFileURL {
             cache.remove(id)   // a kept copy that won't play is forgotten, so the song streams instead
             DownloadStore.shared.remove(id)   // so is a download that won't play
-            let resumeAt = time
-            loadCurrent()
-            if resumeAt > 0 { seek(to: resumeAt) }
+            reload()
             return
         }
         explainFailure(track)
@@ -303,6 +312,7 @@ final class Player {
     func resume() {
         guard current != nil else { return }
         activateAudioSession()
+        if loadFailed { reload() }
         music.play()
         isPlaying = true
         runDemoClock()
@@ -435,7 +445,7 @@ final class Player {
         let url = client.streamURL(id)
         Task {
             let problem = await Self.streamProblem(url) ?? "Can't reach the server."
-            guard current?.videoId == id else { return }
+            guard current?.videoId == id, loadFailed else { return }
             streamFailed(track, problem)
         }
     }

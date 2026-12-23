@@ -316,22 +316,30 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------
-def _expand_spotify(link: str, ytm: YTM, say) -> list[Track]:
+def _expand_spotify(link: str, ytm: YTM, say, lost: list | None) -> list[Track]:
     name, wanted, truncated = spotify.fetch(link)
     say(f"Spotify: {name}, {len(wanted)} track(s)" + (" (first 100 only)" if truncated else ""))
     matched: list[Track] = []
     for w in wanted:
         if w.artists:
             w.artists = outside._artists(w.artists[0])
-        hit = ytm.match(w)
+        try:
+            hit = ytm.match(w)
+        except Exception as e:
+            if lost is None:
+                raise
+            logger.exception("search failed for %s", w.title)
+            lost.append((w, e))
+            continue
         say(f"  {'✓ ' + hit.video_id if hit else '✗ no confident match'}  {w.title} — {w.artist}")
         if hit:
             matched.append(hit)
     return matched
 
 
-def expand(items: list[dict], ytm: YTM, say=lambda msg: None) -> list[Track]:
-    """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download."""
+def expand(items: list[dict], ytm: YTM, say=lambda msg: None, lost: list | None = None) -> list[Track]:
+    """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download. With `lost`, songs of a Spotify
+    list whose search failed go there as (song, error) and the rest is still returned."""
     out: list[Track] = []
     for it in items:
         if it.get("video_id"):
@@ -339,17 +347,17 @@ def expand(items: list[dict], ytm: YTM, say=lambda msg: None) -> list[Track]:
         elif it.get("album_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["album_id"]))
             if m and m.group(1) == "album":
-                out += _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say)
+                out += _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say, lost)
             else:
                 out += ytm.album_tracks(it["album_id"])
         elif it.get("playlist_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["playlist_id"]))
             if m and m.group(1) == "playlist":
-                out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say)
+                out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say, lost)
             else:
                 out += ytm.playlist_tracks(it["playlist_id"])[1]
         elif it.get("spotify"):
-            out += _expand_spotify(it["spotify"], ytm, say)
+            out += _expand_spotify(it["spotify"], ytm, say, lost)
         else:
             raise ValueError(f"don't know how to download {it!r}")
     return out
@@ -375,14 +383,16 @@ def _scan_async(say) -> None:
 
 
 def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
-            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None) -> tuple[int | None, int, list]:
+            actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
+            lost=()) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
     done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there."""
+    asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
+    looked up; it counts as failed."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
-    done, created_count, fetched, failed = 0, 0, 0, []
+    done, created_count, fetched, failed = 0, 0, 0, [*lost]
     if job and actor == "agent":
         log.ask(job, [t.video_id for t in tracks])
 
@@ -508,9 +518,16 @@ def _work() -> None:
                 if actor != "agent":
                     Store(account=actor).check_may("download")
             check()
-            tracks = expand(items, shared_ytm())
-            log.update_job(job, total=len(tracks))
-            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check)
+            tracks, lost = [], []
+            for it in items:  # one song that is gone doesn't keep the others from downloading
+                try:
+                    tracks += expand([it], shared_ytm(), lost=lost)
+                except Exception as e:
+                    logger.exception("lookup failed for %s", it)
+                    lost.append((it, e))
+            log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
+                           error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
+            _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set
             logger.exception("download job %s failed", job)

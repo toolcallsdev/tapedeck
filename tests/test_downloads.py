@@ -1,0 +1,90 @@
+"""Downloads from the request to the file on the disk: the worker, the tags and the record of what was saved. Only
+YouTube is made up."""
+import struct
+
+import pytest
+import requests
+
+from tapedeck import config, library, service, spotify
+from tapedeck.models import Track
+from tapedeck.ytm import YTM
+
+A, B, C = "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"
+
+
+def m4a() -> bytes:
+    """The smallest file that takes .m4a tags, so they are really written and read."""
+    def atom(name, *inside):
+        data = b"".join(inside)
+        return struct.pack(">I4s", 8 + len(data), name) + data
+    sound = atom(b"mdia", atom(b"mdhd", struct.pack(">6I", 0, 0, 0, 44100, 44100, 0)),
+                 atom(b"hdlr", bytes(8) + b"soun" + bytes(13)))
+    return atom(b"ftyp", b"M4A " + bytes(4)) + atom(b"moov", atom(b"trak", sound))
+
+
+@pytest.fixture
+def songs(deck_env, monkeypatch):
+    """id → the song YouTube Music has, or the error it answers with; any other id is a song of its own."""
+    known = {}
+
+    def song(video_id):
+        found = known.get(video_id) or Track(title=f"Song {video_id[0]}", artists=["Band"], video_id=video_id)
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def fetch_audio(video_id, workdir):
+        f = workdir / f"{video_id}.m4a"
+        f.write_bytes(m4a())
+        return f, {}
+
+    monkeypatch.setattr(deck_env, "song", song)
+    monkeypatch.setattr(deck_env, "meta", lambda t: YTM.meta(deck_env, t))
+    monkeypatch.setattr(library, "fetch_audio", fetch_audio)
+    monkeypatch.setattr(library, "fetch_cover", lambda url: None)
+    monkeypatch.setattr(config, "pause", lambda: None)
+    monkeypatch.setattr(service, "_ensure_worker", lambda: None)  # jobs are queued; the test runs the worker itself
+    monkeypatch.setattr(service, "resolve_stream", lambda video_id: f"https://upstream.invalid/{video_id}")
+    return known
+
+
+def work():
+    service._jobs.put((None, None))
+    service._work()
+
+
+def get(deck, *items) -> dict:
+    """The job that downloaded these ids (or items), after it ended."""
+    job = deck.enqueue([{"video_id": i} if isinstance(i, str) else i for i in items], "A list")["id"]
+    work()
+    return deck.log.job(job)
+
+
+@pytest.mark.parametrize("problem", [LookupError("YouTube Music has no track with id bbbbbbbbbbb"),
+                                     requests.ConnectionError("timed out")], ids=["taken down", "one lookup fails"])
+def test_a_song_that_cannot_be_looked_up_does_not_stop_the_others(songs, problem):
+    songs[B] = problem
+    deck = service.Deck("owner")
+    job = get(deck, A, B, C)
+    assert deck.log.owned() == {A, C}
+    assert (job["status"], job["total"], job["done"], job["failed"], job["error"]) == ("done", 3, 2, 1, str(problem))
+    job = get(deck, B)
+    assert (job["status"], job["done"], job["failed"], job["error"]) == ("failed", 0, 1, str(problem))
+
+
+def test_a_search_that_fails_does_not_stop_the_rest_of_a_spotify_playlist(songs, deck_env, monkeypatch):
+    wanted = [Track(title=t, artists=["Band"]) for t in ("One", "Two", "Three", "Nowhere to be found")]
+    monkeypatch.setattr(spotify, "fetch", lambda link: ("Mix", wanted, False))
+    match = deck_env.match
+
+    def search(want):
+        if want.title == "Two":
+            raise requests.ConnectionError("timed out")
+        return match(want)
+
+    monkeypatch.setattr(deck_env, "match", search)
+    monkeypatch.setattr(deck_env, "album", lambda album_id: {}, raising=False)
+    deck = service.Deck("owner")
+    job = get(deck, {"spotify": "https://open.spotify.com/playlist/4444444444444444444444"})
+    assert {r["title"] for r in deck.library()} == {"One", "Three"}
+    assert (job["status"], job["total"], job["done"], job["failed"], job["error"]) == ("done", 3, 2, 1, "timed out")

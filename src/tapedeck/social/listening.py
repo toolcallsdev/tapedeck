@@ -70,7 +70,7 @@ class Listening:
             before = self._playing.get(account)
             if playing:
                 self._playing[account] = playing
-            elif before and (now is None or player == before["player"] or now["video_id"] == before["track"]["video_id"]):  # not another device's song
+            elif before and (now is None or player == before["player"] or now["video_id"] == before["track"]["video_id"]):  # not another device's
                 del self._playing[account]
         return {"shared": playing is not None and self._shares(account)}
 

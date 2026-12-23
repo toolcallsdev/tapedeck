@@ -135,6 +135,15 @@ def test_import_matches_in_source_order_and_counts_misses(tmp_path):
     assert meta["missed"] == ["Nowhere — Band"]
 
 
+def test_filling_a_stopped_import_again_adds_only_the_rest(tmp_path):
+    s = Store(tmp_path / "t.db")
+    pid = s.create_playlist("From Apple", source="apple", state="importing")
+    wanted = [Track(title=t, artists=["Band"]) for t in ("Alpha", "Beta", "Alpha", "Gamma")]
+    importer.fill(lambda: Store(tmp_path / "t.db"), FakeYTM(), pid, wanted[:2])
+    importer.fill(lambda: Store(tmp_path / "t.db"), FakeYTM(), pid, wanted)
+    assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Alpha", "Beta", "Alpha", "Gamma"], "a song twice in the source too"
+
+
 # ---- over HTTP ------------------------------------------------------------------------------------------------------
 OWNER, AGENT = "owner-token-0123456789", "agent-token-0123456789"
 H = {"Authorization": f"Bearer {OWNER}"}

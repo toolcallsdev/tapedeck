@@ -84,6 +84,9 @@ impl App {
         if let Some(m) = self.account_menu() {
             layers = layers.push(m);
         }
+        if let Some(m) = self.card_menu_overlay() {
+            layers = layers.push(m);
+        }
         if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }
@@ -91,9 +94,6 @@ impl App {
             layers = layers.push(p);
         }
         if let Some(s) = self.share_overlay() {
-            layers = layers.push(s);
-        }
-        if let Some(s) = self.story_overlay() {
             layers = layers.push(s);
         }
         layers.into()

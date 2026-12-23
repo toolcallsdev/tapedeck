@@ -2800,6 +2800,8 @@ $("#back").disabled = NAV.n < 1;
 $("#back").addEventListener("click", () => history.back());
 $("#fwd").addEventListener("click", () => history.forward());
 function goBack(parent) { if (NAV.n > 0) history.back(); else location.hash = parent; }  // a page opened directly goes to its parent
+// A page that moves on by itself (an old address, your own share link): the next one takes its place, and its number.
+const moveOn = (hash) => { location.replace(hash); history.replaceState({ n: NAV.n }, ""); };
 for (const ev of ["wheel", "touchstart", "keydown"]) view.addEventListener(ev, () => { NAV.want = 0; }, { passive: true });
 // After every redraw of the page: what is playing, the size of the title, the bar at the top, the height it was left at.
 new MutationObserver(() => {
@@ -2840,7 +2842,7 @@ const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
 
 // ---------- router ----------
 const LIBRARY_TAB = ["library", "my", "shared", "activity", "settings", "import", "anywhere", "admin", "profile", "recap"];
-const moved = () => location.replace("#/settings");  // Privacy and Server, as they were: old links still lead somewhere
+const moved = () => moveOn("#/settings");  // Privacy and Server, as they were: old links still lead somewhere
 function route() {
   if (!TOKEN) return;
   if (pendingLink) {

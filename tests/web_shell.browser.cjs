@@ -29,6 +29,7 @@ const API = {
   "/api/feed": () => ({ shelves: [{ id: "genius-mix", title: "Quick picks", subtitle: "Picked for you", items: SONGS.slice(0, 12) }, { id: "mix-UC1", title: "Night Drive Mix", subtitle: "Night Drive and artists like them", items: SONGS.slice(5, 25) },
     { id: "listen-again", title: "Listen again", subtitle: "", items: SONGS.slice(10, 30) }, ...[1, 2, 3].map((n) => ({ id: `s${n}`, title: `Shelf ${n}`, subtitle: "", items: SONGS.slice(n, n + 12) }))] }),
   "/api/likes": () => likes, "/api/library": () => [], "/api/jobs": () => [], "/api/my/playlists": () => [{ id: "td-1", name: "Road trip", created: 1, count: 2 }],
+  "/api/my/playlists/td-1": () => ({ id: "td-1", name: "Road trip", items: SONGS.slice(0, 2).map((track, n) => ({ id: n, track })) }), "/api/social/shared/AbC": () => ({ mine: true, playlist_id: "td-1" }),
   "/api/profile": () => ({ playlists: [{ id: "td-1", name: "Road trip", count: 2, covers: [] }], top_artists: [{ name: "Night Drive", artist_id: "UC1", cover: "https://img.example/1" }] }),
   "/api/album/MPRE1": () => ({ title: "One", artists: ["Night Drive"], year: "2026", cover: "https://img.example/1", tracks: SONGS }),
   "/api/search": (u) => ({ songs: SONGS.slice(0, 5).map((t) => ({ ...t, title: `${u.searchParams.get("q")} ${t.title}` })), albums: [], artists: [{ kind: "artist", title: "Night Drive", artist_id: "UC1", artists: [] }], playlists: [] }),
@@ -370,6 +371,16 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await keys.keyboard.press("Space");
     ok((await player())[0] !== at, "and Space there goes to the next song");
     await keys.context().close();
+
+    // A link that moves on by itself (your own share link, an old address), opened directly: Back stays in Tapedeck.
+    for (const [link, to] of [["#/shared/AbC", "#/my/td-1"], ["#/privacy", "#/settings"]]) {
+      const direct = await open({ width: 390, height: 844 }, {}, link);
+      await direct.waitForFunction((to) => location.hash === to, to);
+      await direct.locator("#view .back").click();
+      await direct.waitForFunction((to) => location.hash !== to, to);
+      same(await direct.evaluate(() => location.hash), "#/library", `${link} opens ${to}, and Back goes to Your Library`);
+      await direct.context().close();
+    }
 
     // A tablet: no pointer brings a row's buttons up, so they are there, and nothing takes a touch that can't be seen.
     const tablet = await open({ width: 1080, height: 810 }, { isMobile: true, hasTouch: true });

@@ -119,7 +119,7 @@ function friendRow(f) {
 }
 function vFriends() {
   fresh();
-  if (!PHONE()) { openRight("friends"); location.replace("#/discover"); return; }
+  if (!PHONE()) { openRight("friends"); moveOn("#/discover"); return; }
   view.replaceChildren(pageHead("Friends", { back: "#/discover" }), h("div", { id: "friends-page", class: "right-b friends-page" }));
   drawFriends();
   loadFriends();
@@ -193,13 +193,13 @@ const byLine = (p) => h("span", { class: "by" }, face(p, "small", ""), h("span",
 
 // #/shared/<code>: what a link opens. #/shared alone: everything shared with you is in Your Library.
 async function vShared(code) {
-  if (!code) { location.replace("#/library"); return; }
+  if (!code) { moveOn("#/library"); return; }
   const live = fresh(), at = `/api/social/shared/${encodeURIComponent(code)}`;
   view.replaceChildren(...loadingBand());
   try {
     const d = await api(at);
     if (!live()) return;
-    if (d.mine && d.playlist_id) { location.replace(`#/my/${d.playlist_id}`); return; }
+    if (d.mine && d.playlist_id) { moveOn(`#/my/${d.playlist_id}`); return; }
     const save = () => saveCopy(`${at}/copy`), covers = [...new Set(d.tracks.map((t) => t.cover).filter(Boolean))];
     const keep = async () => {
       try { const j = await api(`${at}/join`, { method: "POST" }); await loadPlaylists(); location.hash = `#/my/${j.playlist_id}`; } catch (err) { toast(err.message, true); }
@@ -267,7 +267,7 @@ async function joinJam(code) {
     const state = await api("/api/jams/join", { method: "POST", body: { code } });
     if (TOKEN !== asked) return;
     SOCIAL.invites = SOCIAL.invites.filter((i) => i.code !== code);
-    if (location.hash.startsWith("#/jam/")) location.replace("#/discover");
+    if (location.hash.startsWith("#/jam/")) moveOn("#/discover");
     enterJam(state);
     toast(`You joined ${state.name}`);
     if (!PHONE()) openRight("queue");
@@ -357,7 +357,7 @@ async function openJamSheet() {
 function vJam(code) {
   fresh();
   const known = SOCIAL.invites.find((i) => i.code === code);
-  if (jam.on && jam.state.invite.code === code) { location.replace("#/discover"); return; }
+  if (jam.on && jam.state.invite.code === code) { moveOn("#/discover"); return; }
   view.replaceChildren(empty("users-three", known ? `Join ${known.name}?` : "Join this jam?", "One queue for everyone, and everyone hears the same second of the same song.", h("button", { type: "button", class: "pill primary", onclick: () => joinJam(code) }, "Join")));
 }
 

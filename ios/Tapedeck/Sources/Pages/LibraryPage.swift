@@ -378,7 +378,7 @@ struct LibraryPage: View {
         case .likes: path = [.likes]
         case .history: path = [.history]
         case .activity: path = [.activity]
-        case .playlists: path = []; filter = .playlists
+        case .playlists: path = []; filter = .playlists; query = ""; searching = false
         case .library: return
         }
         // An open playlist, the import page and the create card are drawn over the stack: close them, or they hide the place.

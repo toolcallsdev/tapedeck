@@ -348,12 +348,18 @@ private func message(_ body: () throws -> Upload) -> String {
 final class ExportTests: XCTestCase {
     override func tearDown() { removeScratch() }
 
-    func testAFolderSendsLibraryFilesAndNeverHistoryOrVideos() throws {
+    func testAFolderSendsLibraryFilesWithSpotifysHistoryAndNeverOtherHistoryOrVideos() throws {
         let d = try scratch("folder")
         try write(#"{"playlists":[]}"#, d.appendingPathComponent("Spotify Account Data/Playlist1.json"))
         try write("[]", d.appendingPathComponent("Spotify Account Data/StreamingHistory_music_0.json"))
+        try write("[]", d.appendingPathComponent("Spotify Account Data/watch-history.json"))
         try write("x", d.appendingPathComponent("Spotify Account Data/clip.mp4"))
-        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#], zips: [:], skipped: []))
+        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#,
+                                                            "Spotify Account Data/StreamingHistory_music_0.json": "[]"], zips: [:], skipped: []))
+        // The lifetime history comes in a download of its own.
+        let only = try scratch("history")
+        try write("[]", only.appendingPathComponent("Streaming_History_Audio_2020_0.json"))
+        XCTAssertEqual(try Export.read([only]), .files(files: ["Streaming_History_Audio_2020_0.json": "[]"], zips: [:], skipped: []))
     }
 
     func testAZipIsStreamedFromDiskAndUtf16TextIsDecoded() throws {

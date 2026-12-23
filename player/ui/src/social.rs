@@ -705,7 +705,8 @@ impl App {
                         let panel = self.open_right(RightPanel::Friends);
                         Task::batch([follow, self.jam_poll(), panel, self.toast(said)])
                     }
-                    Err(e) => self.toast(e),
+                    // It may be over, or this account is in another one: look again, so the panel shows what is true.
+                    Err(e) => Task::batch([self.toast(e), self.jams_load()]),
                 }
             }
             Msg::Polled(id, _) if self.social.jam.as_ref().is_none_or(|j| j.state.id != id) => Task::none(),

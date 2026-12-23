@@ -68,6 +68,8 @@ final class QueueController: PlayQueue {
 
     func finished() -> Bool { run(state.onEnded()) != nil }
 
+    func paused() { state.onPause() }
+
     func setLength(_ seconds: Int, of id: String) { state.setLength(seconds, of: id) }
 
     func clear() { state.clear() }
@@ -141,7 +143,7 @@ final class QueueController: PlayQueue {
             case .fetchAutoplay(let after, let exclude, let generation):
                 fetchAutoplay(after: after, exclude: exclude, generation: generation)
             case .pause:
-                player?.pause()
+                player?.halt()
             case .stop:
                 player?.stop()
             case .toast(let text):

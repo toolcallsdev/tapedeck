@@ -162,6 +162,27 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(q.isAuto("b") && !q.isAuto("a"))
     }
 
+    func testAPauseStopsAutoplayFromStartingASong() throws {
+        // The song ended and Autoplay was asked to go on, then the sleep timer or the listener paused.
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.autoplayFailed(generation: q.generation)
+        var g = try XCTUnwrap(fetchGen(q.onEnded()))
+        q.onPause()
+        var fx = q.autoplayArrived(generation: g, tracks: [song("b")])
+        XCTAssertEqual(ids(q), ["a", "b"], "the picks still join the queue")
+        XCTAssertTrue(fx.isEmpty, "\(fx)")
+        XCTAssertEqual(q.currentIndex, 0)
+        // Next at the end while the first request was still running, then Pause.
+        q = Queue()
+        g = try XCTUnwrap(fetchGen(q.playList([song("a")], start: 0, position: 0)))
+        XCTAssertTrue(q.next(position: 100).isEmpty)
+        q.onPause()
+        fx = q.autoplayArrived(generation: g, tracks: [song("b")])
+        XCTAssertTrue(fx.isEmpty, "\(fx)")
+        XCTAssertTrue(hasLoad(q.next(position: 100), index: 1, play: true), "Next goes there")
+    }
+
     func testRemovingTheLastPlayingTrackCuesPreviousAndContinues() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 3, position: 0)

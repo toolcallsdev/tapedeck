@@ -35,6 +35,8 @@ protocol PlayQueue: AnyObject {
     @discardableResult func skipBack() -> Bool
     /// `current` played to its end; the queue moves to the song that was `next`. False when nothing new is current yet.
     @discardableResult func finished() -> Bool
+    /// Someone paused: nothing starts by itself until Play.
+    func paused()
     /// The server's length for a song that was queued without one.
     func setLength(_ seconds: Int, of id: String)
     /// Empties the queue.

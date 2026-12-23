@@ -16,7 +16,7 @@
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
 //            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
 //            q.holdsAtEnd = true                        Listen Along: the end of a song waits for the friend's next one
-//   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
+//   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded(), q.onPause()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:), q.setLength(_:of:)
 //
 // `position` is always the playing song's position in seconds when the action happens (it decides skips).
@@ -267,6 +267,9 @@ public struct Queue: Sendable {
         }
         return [.pause]
     }
+
+    /// Someone paused: an Autoplay answer still on its way adds its picks, but doesn't start playing.
+    public mutating func onPause() { playWhenFetched = false }
 
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     public mutating func enqueue(_ t: Track, next: Bool, position: Double) -> [QueueEffect] {

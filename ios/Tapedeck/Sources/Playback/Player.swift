@@ -122,7 +122,7 @@ final class Player {
     private func queueMoved(play: Bool) {
         queueRevision += 1
         loadCurrent()
-        if play { resume() } else if isPlaying { pause() }
+        if play { resume() } else if isPlaying { halt() }
     }
 
     /// Autoplay added songs behind the current one: hand the new next song to the engine.
@@ -261,7 +261,7 @@ final class Player {
         if queue.finished() {
             loadCurrent()
         } else {
-            pause()
+            halt()
             seek(to: 0)
         }
     }
@@ -326,7 +326,14 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// The listener, the sleep timer, a call or unplugged headphones: nothing starts by itself after this, until Play.
     func pause() {
+        queue.paused()
+        halt()
+    }
+
+    /// Nothing to play just now. Unlike after `pause`, a song that is still being looked for starts when it comes.
+    func halt() {
         music.pause()
         isPlaying = false
         resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
@@ -416,7 +423,7 @@ final class Player {
         case .stop:
             skipsInARow = 0
             showNotice("Couldn't play “\(track.title)”. \(problem)", seconds: 12)
-            pause()
+            halt()
         }
     }
 

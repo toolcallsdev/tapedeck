@@ -1161,7 +1161,7 @@ class Deck:
     def _library_rows(self) -> list[dict]:
         files = self.log.files(None)
         if self._owners_rules:  # the library is shared, except what the owner, or an agent for them, downloaded and hides
-            files = [r for r in files if r["actor"] not in (OWNER, "agent") or not self._owners_rules.hidden(r)]
+            files = [r for r in files if r["actor"] not in (OWNER, "agent") or not self._owners_rules.hidden_file(r)]
         rows = [{"video_id": r["video_id"], "title": r["title"],
                  "artists": [a.strip() for a in (r["artist"] or "").split(",") if a.strip()],
                  "album": r["album"], "album_id": r.get("album_id"), "cover": r.get("cover"),
@@ -1170,7 +1170,8 @@ class Deck:
                  "path": r["path"], "created": r["created"]} for r in files]
         if self.scope == "owner":
             return rows
-        return self.filter.tracks(rows)  # filter first, then limit: limits must not reveal hidden rows
+        # filter first, then limit: limits must not reveal hidden rows
+        return [self.filter.track(r) for r in rows if not self.filter.hidden_file(r)]
 
     def library(self, n: int = 200) -> list[dict]:
         self._allowed("library", "your library")

@@ -198,3 +198,13 @@ def test_the_songs_of_a_hidden_album_are_asked_for_until_they_are_known(world, d
         assert soon(lambda: len(asked) > 2)
         monkeypatch.setattr(diary, "album_tracks", answer)
         assert soon(lambda: named(world) == [])
+
+
+def test_a_song_an_agent_downloaded_doesnt_tell_it_what_the_owner_does_with_it(world, deck_env, monkeypatch):
+    monkeypatch.setattr(deck_env, "search", lambda q, limit=10: [Track.from_dict(SNOW)])
+    Log().ask(downloaded("agent", (SNOW["video_id"], "Ada Lane")), [SNOW["video_id"]])
+    listen(world, SNOW)
+    assert named(world) == ["likes", "taste", "feed"] and marked(world.agent, "liked") == {SNOW["video_id"]}
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Ada Lane"})
+    assert named(world) == [] and marked(world.agent, "liked") == set()
+    assert library(world.agent) == marked(world.agent, "owned") == {SNOW["video_id"]}, "its own download is still there"

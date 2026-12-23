@@ -390,7 +390,10 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}))]
     for a in followed:
         _add_affinity(affinity, a["name"], FOLLOW_AFFINITY)
-    known_artists = (set(affinity) | set(hist["artists"])) - {""}
+    known_artists = set(affinity) | set(hist["artists"])
+    if hasattr(store, "outside_artists"):  # listening brought over from Spotify is listening
+        known_artists |= {_lead(t) for t in store.outside_artists() if not (exclude and exclude(t))}
+    known_artists -= {""}
     played_albums = {norm(e["track"].get("album") or "") for e in scores.values()} - {""}
 
     seeds = pick_seeds(scores, rng)

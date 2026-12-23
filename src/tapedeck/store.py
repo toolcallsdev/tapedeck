@@ -1376,6 +1376,11 @@ class Store:
                 break
         return out
 
+    def outside_artists(self) -> list[dict]:
+        """Everyone in the imported listening history, as tracks a privacy filter can judge: one for each album."""
+        return [{"artists": [r["artist"]], "album": r["album"]} for r in self.heard.execute(
+            "SELECT DISTINCT artist, album FROM outside_plays WHERE account=?", (self.account,))]
+
     OUTSIDE_CACHE_MAX = 2000
 
     @staticmethod

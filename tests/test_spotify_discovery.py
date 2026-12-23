@@ -142,6 +142,32 @@ def test_day_one_imported_spotify_history_seeds_genius_without_tapedeck_plays(de
     assert "genius-mix" in shelf_ids
 
 
+def test_an_artist_from_your_spotify_history_is_not_new_to_you(deck_env, monkeypatch):
+    import random
+
+    from tapedeck import genius
+    from tapedeck.exports import Play
+
+    page = deck_env.artist
+
+    def artist(channel_id):
+        rows = [{"videoId": f"relsong{i:04d}", "title": f"Song {i}", "artists": [{"name": "Related One", "id": channel_id}]} for i in range(4)]
+        return {**page(channel_id), **({"songs": {"results": rows}} if channel_id.startswith("UCrelated") else {})}
+    monkeypatch.setattr(deck_env, "artist", artist)
+    store = Store()
+    for i in range(genius.SEEDS):
+        store.add_event({"video_id": f"bandsong{i:03d}", "title": f"Song {i}", "artists": [f"Band {i}"], "artist_id": f"UCband{i}"}, "finish")
+
+    def new_to_you(exclude=None):
+        feed = genius.build(store, deck_env, set(), random.Random(1), exclude=exclude)
+        return {a for s in feed["shelves"] if s["id"] == "new-to-you" for t in s["items"] for a in t["artists"]}
+
+    assert new_to_you() == {"Related One"}
+    store.add_outside_plays("spotify", [Play(ts=1_700_000_000.0, title="Old Song", artist="Related One", album=None, ms=200_000)])
+    assert new_to_you() == set(), "played on Spotify, and that listening came along"
+    assert new_to_you(lambda t: "Related One" in t["artists"]) == {"Related One"}, "a gap would tell an agent about a hidden artist"
+
+
 def test_radio_puts_spotify_recommendations_first_and_falls_back_cleanly(client, deck_env, outside_fake):
     outside_fake.votes = {
         "spotify": [

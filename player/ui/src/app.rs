@@ -8452,6 +8452,24 @@ mod tests {
         }
     }
 
+    /// One import at a time: the refusal says what to do, and that is what the person has to read.
+    #[test]
+    fn a_refused_import_shows_the_servers_words() {
+        const SAID: &str = "A playlist is still importing. Wait for it to finish, then paste the next link.";
+        let (mut app, _) = test_app();
+        app.client = answering("409 Conflict", serde_json::json!({ "error": SAID })).0;
+        let refused = run(app.update(Message::ImportLink(LINK.into(), None)), 1).remove(0);
+        let _ = app.update(refused);
+        assert!(toast_is(&app, &format!("Can't import that link: {SAID}")), "{:?}", app.toast);
+        // The first run keeps the link in its field, so it has its own words.
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        app.onboarding.as_mut().unwrap().link = LINK.into();
+        let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
+        let _ = app.update(refused);
+        let import = &app.onboarding.as_ref().unwrap().import;
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
+    }
+
     #[test]
     fn rows_add_to_a_playlist_or_a_new_one() {
         let (mut app, _) = test_app();

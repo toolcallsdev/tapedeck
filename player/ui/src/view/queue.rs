@@ -3,7 +3,8 @@
 //! heights; only rows in the viewport are built.
 
 use super::El;
-use crate::app::{App, Hover, Message, QUEUE_LIST_TOP, list_id, queue_drop_index, queue_row_y};
+use super::books::ON_PAGE;
+use crate::app::{App, Hover, Message, list_id, queue_drop_index, queue_list_top, queue_row_y};
 use crate::covers::PX_SMALL;
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill};
@@ -24,7 +25,7 @@ impl App {
         let upcoming = tracks.len().saturating_sub(start);
         let manual = self.manual_upcoming();
         let secs: u64 = tracks.iter().skip(start).take(manual).filter_map(|t| t.duration).map(u64::from).sum();
-        let sub = format!("{manual} song{} · {}", if manual == 1 { "" } else { "s" }, w::fmt_total(secs));
+        let sub = if self.book_on().is_some() && manual == 0 { String::new() } else { format!("{manual} song{} · {}", if manual == 1 { "" } else { "s" }, w::fmt_total(secs)) };
         let head = row![
             w::t("Queue", th::PAGE_TITLE, th::TEXT),
             container(w::t(sub, th::BODY_SM, th::TEXT_3)).padding(Padding { bottom: th::BASELINE_NUDGE, ..Padding::ZERO }),
@@ -39,7 +40,7 @@ impl App {
 
         // Visible window of upcoming rows.
         let (top, h) = self.list_view;
-        let first = (((top - QUEUE_LIST_TOP) / th::QUEUE_ROW).floor().max(0.0) as usize).saturating_sub(2);
+        let first = (((top - queue_list_top(self)) / th::QUEUE_ROW).floor().max(0.0) as usize).saturating_sub(2);
         let count = (h / th::QUEUE_ROW).ceil() as usize + 4;
 
         let mut list = column![label("Now playing", NOW_LABEL)];
@@ -47,8 +48,17 @@ impl App {
             Some(t) => self.now_row(t),
             None => container(w::t("Nothing playing", th::BODY_SM, th::TEXT_3)).center_y(th::ROW).padding([0.0, th::S8]).into(),
         });
-        list = list.push(label("Next up", th::DAY_LABEL));
-        if upcoming == 0 {
+        // A book's chapters come between it and what was queued after it (their height is in `queue_list_top`).
+        let chapters = self.playing_chapters(ON_PAGE);
+        if !chapters.is_empty() {
+            list = list.push(label("Chapters", th::DAY_LABEL)).push(column(chapters));
+        }
+        // Nothing follows a book by itself, so with nothing queued there is nothing more to say.
+        let alone = self.book_on().is_some() && upcoming == 0;
+        if !alone {
+            list = list.push(label("Next up", th::DAY_LABEL));
+        }
+        if upcoming == 0 && !alone {
             let line = if self.queue.repeat() == tapedeck_core::Repeat::All {
                 "Nothing queued. Repeat all starts the queue again."
             } else {
@@ -71,7 +81,8 @@ impl App {
         }
         list = list.push(Space::new().height(below));
         // Autoplay switch and the rows it added.
-        list = list.push(
+        if !alone {
+            list = list.push(
             container(
                 row![
                     w::t("Autoplay, when the queue ends", th::LABEL, th::TEXT_3).width(Length::Fill),
@@ -81,7 +92,8 @@ impl App {
             )
                 .center_y(AUTOPLAY_HEAD)
                 .padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::S8 }),
-        );
+            );
+        }
         let auto_rows = (manual_end..tracks.len()).filter(|&k| vis(k)).map(|k| self.queue_row(k, &tracks[k], true));
         let shown_auto = (manual_end..tracks.len()).filter(|&k| vis(k)).count();
         let auto_above = (manual_end..tracks.len()).take_while(|&k| !vis(k)).count() as f32 * th::QUEUE_ROW;
@@ -138,15 +150,19 @@ impl App {
     }
 
     fn now_row<'a>(&'a self, t: &'a Track) -> El<'a> {
-        let r = row![
+        let mut r = row![
             // `.row .n`: 24 wide, right-aligned, the speaker at the 12 px mono size.
             container(w::ico(icon::SPEAKER, th::ICON_NOW, th::ACCENT)).align_right(th::NUM_COL).center_y(th::ROW),
             self.cover_of(t, PX_SMALL, th::COVER_ROW, th::R_COVER_SM),
             column![w::one(&t.title, th::TITLE, th::ACCENT), w::one(t.artist_line(), th::SECONDARY, th::TEXT_2)].width(Length::FillPortion(14)),
-            w::one(t.album.as_deref().unwrap_or(""), th::BODY_SM, th::TEXT_2).width(Length::FillPortion(10)),
-            Space::new().width(th::ACTION_SLOT),
-            container(w::t(t.duration.map(|d| w::fmt_time(d as f64)).unwrap_or_default(), th::NUM, th::TEXT_3)).align_right(th::TIME_COL),
-        ]
+        ];
+        // A book is on no album: its title has that room too.
+        if t.book.is_none() {
+            r = r.push(w::one(t.album.as_deref().unwrap_or(""), th::BODY_SM, th::TEXT_2).width(Length::FillPortion(10))).push(Space::new().width(th::ACTION_SLOT));
+        }
+        let r = r.push(
+            container(w::t(t.duration.map(|d| self.play_time(d as f64)).unwrap_or_default(), th::NUM, th::TEXT_3)).align_right(if t.book.is_some() { th::TIME_COL_BOOK } else { th::TIME_COL }),
+        )
         .spacing(th::S14)
         .align_y(iced::Center);
         container(r)

@@ -8,6 +8,7 @@ pub const FADE: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sleep {
     Minutes(u32),
+    /// Or of a book's chapter, while one plays.
     EndOfSong,
 }
 
@@ -46,10 +47,10 @@ impl Timer {
         }
     }
 
-    /// The menu's label for a running timer.
-    pub fn label(&self, now: Instant) -> String {
+    /// The menu's label for a running timer. `unit`: what plays, "song" or a book's "chapter".
+    pub fn label(&self, now: Instant, unit: &str) -> String {
         match *self {
-            Timer::EndOfSong => "Stopping when this song ends".into(),
+            Timer::EndOfSong => format!("Stopping when this {unit} ends"),
             Timer::At(at) => {
                 let mins = at.saturating_duration_since(now).as_secs().div_ceil(60).max(1);
                 format!("Stopping in {mins} min")
@@ -71,8 +72,8 @@ mod tests {
         let Step::Gain(g) = t.step(t0 + Duration::from_secs(55)) else { panic!("stopped early") };
         assert!((g - 0.5).abs() < 0.01, "{g}");
         assert_eq!(t.step(t0 + Duration::from_secs(60)), Step::Stop);
-        assert_eq!(t.label(t0 + Duration::from_secs(1)), "Stopping in 1 min");
-        assert_eq!(Timer::start(Sleep::Minutes(30), t0).label(t0), "Stopping in 30 min");
+        assert_eq!(t.label(t0 + Duration::from_secs(1), "song"), "Stopping in 1 min");
+        assert_eq!(Timer::start(Sleep::Minutes(30), t0).label(t0, "song"), "Stopping in 30 min");
     }
 
     #[test]

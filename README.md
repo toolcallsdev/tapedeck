@@ -113,7 +113,7 @@ Each desktop app bundles its own local server, so you install one app and start 
 - **A player for books.** Chapters, back 15 and forward 30 seconds, playback speed, and a sleep timer that can stop at the end of the chapter.
 - **Kept apart from your music.** Books never reach your listening history, recommendations, friends, or AI agents.
 
-In the web UI for now; the desktop and iPhone apps do not show them yet.
+In the web UI and the desktop apps. The iPhone app does not show them yet.
 
 ### Listen on your phone, at home or away
 

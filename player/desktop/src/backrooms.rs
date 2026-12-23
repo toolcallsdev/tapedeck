@@ -1178,7 +1178,7 @@ mod tests {
             Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
         let mut writer = Writer::new(connection, client);
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
-        let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true };
+        let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true, book: None };
         writer.sync(&now, true);
         writer.connection.paused = true;
         writer.sync(&now, false);

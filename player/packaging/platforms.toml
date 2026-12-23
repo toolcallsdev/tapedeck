@@ -43,6 +43,12 @@ why = "Only AppKit's terminate: ends the app without returning to its event loop
 code = ["desktop/src/backrooms.rs::quit"]
 
 [[feature]]
+name = "Tell the place in a book when the app is quit from the Dock"
+not_on = ["windows", "linux"]
+why = "Only AppKit's terminate: ends the app without returning to main; elsewhere main tells it after the window closes."
+code = ["desktop/src/place.rs::dock"]
+
+[[feature]]
 name = "tapedeck:// links: macOS delivers them as Apple events"
 not_on = ["windows", "linux"]
 why = "Windows and Linux start the app again with the link as an argument, which deeplink.rs handles for both."
@@ -201,6 +207,7 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 "desktop/src/local.rs" = 14
 "desktop/src/main.rs" = 11
 "desktop/src/menu.rs" = 2
+"desktop/src/place.rs" = 1
 "desktop/src/placement.rs" = 1
 "desktop/src/session.rs" = 3
 "desktop/src/setup.rs" = 10

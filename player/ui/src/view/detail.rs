@@ -10,6 +10,7 @@ use crate::covers::{PX_LARGE, Slot};
 use crate::fx;
 use crate::theme::{self as th, icon, motion};
 use crate::widgets as w;
+use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, image, opaque, row, scrollable, stack};
 use iced::{Color, Length};
 use tapedeck_core::{DownloadItem, Kind, Track};
@@ -123,7 +124,7 @@ impl App {
     }
 
     /// The band, the controls and the notes, exactly `BAND_H + BAND_CONTROLS + notes_h` high.
-    fn band<'a>(&'a self, b: Band<'a>) -> El<'a> {
+    pub(super) fn band<'a>(&'a self, b: Band<'a>) -> El<'a> {
         let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
         let title: El<'a> = b.field.unwrap_or_else(|| w::t(b.title, self.title_type(b.title, room), th::TEXT).into());
         let text = column![w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S12), b.meta].width(Length::Fill);
@@ -133,17 +134,43 @@ impl App {
             .padding(th::S24)
             .clip(true)
             .style(move |_| container::Style { background: Some(th::down(b.hue, th::mix(b.hue, th::PANEL, 0.6))), ..Default::default() });
+        column![top, self.band_controls(b.hue, b.can_play, b.controls, b.notes, b.notes_h)].into()
+    }
+
+    /// The row of round controls under a band, and the notes under those.
+    fn band_controls<'a>(&'a self, hue: Color, can_play: bool, more: Vec<El<'a>>, notes: Vec<El<'a>>, notes_h: f32) -> El<'a> {
         let mut controls = row![fx::play_pause(self.page_plays() && self.audio.is_playing(), th::BAND_PLAY, th::ICON_NP_390, true, Message::PagePlay)]
             .spacing(th::S12)
             .align_y(iced::Center);
-        if !b.can_play {
+        if !can_play {
             controls = row![].spacing(th::S12).align_y(iced::Center);
         }
-        let controls = container(controls.extend(b.controls)).center_y(th::BAND_CONTROLS).padding([0.0, th::S24]);
-        let below = container(column![controls, container(column(b.notes)).padding([0.0, th::S24]).height(b.notes_h)])
+        let controls = container(controls.extend(more)).center_y(th::BAND_CONTROLS).padding([0.0, th::S24]);
+        container(column![controls, container(column(notes)).padding([0.0, th::S24]).height(notes_h)])
             .width(Length::Fill)
-            .style(move |_| container::Style { background: Some(th::down(th::mix(b.hue, th::PANEL, 0.66), th::PANEL)), ..Default::default() });
-        column![top, below].into()
+            .style(move |_| container::Style { background: Some(th::down(th::mix(hue, th::PANEL, 0.66), th::PANEL)), ..Default::default() })
+            .into()
+    }
+
+    /// The band in the phone layout: the title under the cover, not squeezed beside it. Also how high it is, without its
+    /// controls: a long title takes up to three lines.
+    pub(super) fn band_390<'a>(&'a self, b: Band<'a>) -> (El<'a>, f32) {
+        let room = self.panel_width() - 2.0 * th::S24;
+        let ty = self.title_type(b.title, room);
+        // Lines break between words, so they are never quite full.
+        let lines = if w::text_width(b.title, ty) <= room { 1.0 } else { (w::text_width(b.title, ty) * 1.15 / room).ceil().clamp(2.0, 3.0) };
+        // One that just fits stays on its line whatever the renderer rounds to.
+        let wrap = if lines > 1.0 { Wrapping::Word } else { Wrapping::None };
+        let title = container(w::t(b.title, ty, th::TEXT).wrapping(wrap)).height(lines * ty.line).clip(true);
+        let h = th::S20 + th::BAND_COVER + th::S16 + th::LABEL.line + th::S4 + lines * ty.line + th::S8 + th::BODY.line + th::S12;
+        let body = column![b.art, Space::new().height(th::S16), w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S8), b.meta];
+        let top = container(body)
+            .height(h)
+            .width(Length::Fill)
+            .padding(iced::Padding { top: th::S20, right: th::S24, bottom: 0.0, left: th::S24 })
+            .clip(true)
+            .style(move |_| container::Style { background: Some(th::down(b.hue, th::mix(b.hue, th::PANEL, 0.6))), ..Default::default() });
+        (column![top, self.band_controls(b.hue, b.can_play, b.controls, b.notes, b.notes_h)].into(), h)
     }
 
     /// A whole page of songs: the band, then `rows`, with the bar that stays when the band is gone.
@@ -166,7 +193,7 @@ impl App {
     }
 
     /// `list` with the bar that slides in once `after` px have scrolled away: the play button and the name.
-    fn sticky<'a>(&'a self, list: El<'a>, hue: Color, title: &'a str, can_play: bool, after: f32) -> El<'a> {
+    pub(super) fn sticky<'a>(&'a self, list: El<'a>, hue: Color, title: &'a str, can_play: bool, after: f32) -> El<'a> {
         let y = self.list_view.0;
         // Always a stack of two: a page that changed shape here would lose its scroll position and jump to the top.
         if y <= after - th::STICKY_H {

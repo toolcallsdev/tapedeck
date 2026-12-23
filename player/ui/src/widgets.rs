@@ -683,6 +683,9 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
         }
         self.menu.as_widget_mut().update(self.tree, event, layout, cursor, renderer, clipboard, shell, &b);
     }
+    fn operate(&mut self, layout: Layout<'_>, renderer: &iced::Renderer, op: &mut dyn widget::Operation) {
+        self.menu.as_widget_mut().operate(self.tree, layout, renderer, op);
+    }
     fn mouse_interaction(&self, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer) -> mouse::Interaction {
         let b = layout.bounds();
         self.menu.as_widget().mouse_interaction(self.tree, layout, cursor, &b, renderer)

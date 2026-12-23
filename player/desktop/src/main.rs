@@ -178,6 +178,21 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, if on { "1" } else { "0" });
         }
     }
+    fn book_speed(&self) -> Option<f32> {
+        std::fs::read_to_string(support_file("book_speed")?).ok()?.trim().parse().ok()
+    }
+    fn save_book_speed(&self, r: f32) {
+        // Dev-harness runs never change the owner's saved speed.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = support_file("book_speed") {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, format!("{r}"));
+        }
+    }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
             return;
@@ -288,6 +303,8 @@ mod menu;
 mod nowplaying;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
+/// The place in a book, told when the app quits.
+mod place;
 mod session;
 mod setup;
 /// Self-updater across macOS (DMG + .app), Windows (zip), and Linux (tar.gz).
@@ -715,6 +732,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     if ui_only {
         return t;
     }
+    place::remember(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
@@ -726,7 +744,8 @@ fn art_client() -> &'static reqwest::Client {
 }
 
 fn now(app: &App) -> nowplaying::Now<'_> {
-    nowplaying::Now { track: app.current_track(), playing: app.audio_playing(), position: app.position(), duration: app.audio_duration() }
+    let book = app.current_track().and_then(|t| t.book.as_ref()).map(|b| nowplaying::Reading { line: app.book_line(b), rate: f64::from(app.play_rate()) });
+    nowplaying::Now { track: app.current_track(), playing: app.audio_playing(), position: app.position(), duration: app.audio_duration(), book }
 }
 
 /// Tell the system what plays now (only when something changed), and fetch the song's cover once.
@@ -1325,7 +1344,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ran = a.run();
+    place::tell();
+    ran
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! panel with its top bar, toasts and the command pane on top.
 
 mod admin;
+pub(crate) mod books;
 mod detail;
 mod discover;
 mod history;
@@ -136,6 +137,8 @@ impl App {
             Route::Album(_) => self.album_view(),
             Route::Playlist(_) => self.playlist_view(),
             Route::MyPlaylist(_) => self.my_playlist_view(),
+            Route::Book(_) => self.book_view(),
+            Route::Podcast(_) => self.podcast_view(),
             Route::Artist(_) => self.artist_view(),
             Route::Library => self.library_view(),
             Route::Collection => self.collection_view(),
@@ -249,6 +252,10 @@ impl App {
 
     /// The playing song's + and heart, side by side. The + opens "Add to playlist" under it.
     pub(crate) fn song_buttons<'a>(&'a self, t: &'a Track, place: NowPlace, size: f32) -> El<'a> {
+        // A book is not liked or put in a playlist.
+        if t.book.is_some() {
+            return Space::new().into();
+        }
         let open = self.menu == Some(Menu::NowAddTo(place));
         let toggle = Message::OpenMenu(if open { None } else { Some(Menu::NowAddTo(place)) });
         let add = w::icon_button(icon::PLUS, size, th::TEXT_2, self.can_add_to_playlist(t).then_some(toggle));
@@ -305,13 +312,16 @@ impl App {
     fn sleep_rows(&self, close: Message) -> Vec<El<'_>> {
         let mut rows = Vec::new();
         if let Some(t) = self.sleep {
-            rows.push(w::menu_row(icon::TIMER, t.label(Instant::now()), th::ACCENT, close));
+            rows.push(w::menu_row(icon::TIMER, t.label(Instant::now(), self.played_unit()), th::ACCENT, close));
             rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
         } else {
             for m in [15, 30, 45, 60] {
                 rows.push(w::menu_row(icon::TIMER, format!("Sleep in {m} min"), th::TEXT, Message::SleepTimer(Some(Sleep::Minutes(m)))));
             }
-            rows.push(w::menu_row(icon::TIMER, "Sleep at the end of this song", th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
+            // A book's unit is a longer word, and the whole line has to fit the menu.
+            let unit = self.played_unit();
+            let end = if unit == "song" { "Sleep at the end of this song".to_owned() } else { format!("End of this {unit}") };
+            rows.push(w::menu_row(icon::TIMER, end, th::TEXT, Message::SleepTimer(Some(Sleep::EndOfSong))));
         }
         rows
     }
@@ -428,7 +438,9 @@ impl App {
     pub(crate) fn sub_links(&self, t: &Track, ty: th::Type, fade: f32, album: bool, surface: u8) -> El<'_> {
         // Each part takes the width it needs out of what is left, so a long line still ends in "…".
         let mut r = row![].align_y(iced::Center);
-        for (k, (label, route)) in sub_parts(t).into_iter().take(if album { 2 } else { 1 }).enumerate() {
+        // A book has its chapter and who wrote it there, and the line opens its page.
+        let parts = t.book.as_ref().map_or_else(|| sub_parts(t), |b| vec![self.book_link(b)]);
+        for (k, (label, route)) in parts.into_iter().take(if album { 2 } else { 1 }).enumerate() {
             if k > 0 {
                 // One line always: squeezed by a long artist, a wrapping separator grew the row glyph by glyph.
                 r = r.push(w::t(" · ", ty, th::fade(th::TEXT_2, fade)).wrapping(Wrapping::None));

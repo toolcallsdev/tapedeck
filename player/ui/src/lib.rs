@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod app;
+pub mod books;
 mod coach;
 pub mod covers;
 pub mod fx;

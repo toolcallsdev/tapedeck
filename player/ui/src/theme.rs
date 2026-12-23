@@ -125,6 +125,10 @@ pub fn liked_tile() -> Background {
 pub fn downloads_tile() -> Background {
     tile(0x0E6B4E, 0x5FD4A8)
 }
+/// The row that leads back to a signed-out Audiobookshelf.
+pub fn books_tile() -> Background {
+    tile(0x8A4B12, 0xF2B84B)
+}
 pub const LIKED_HUE: Color = hex(0x4F3A94);
 pub const DOWNLOADS_HUE: Color = hex(0x1D5C48);
 /// A header whose cover is grey, or not loaded yet.
@@ -445,6 +449,15 @@ pub const HANDLE_W: f32 = 20.0;
 pub const NUM_COL: f32 = 24.0;
 /// Duration column in list and queue rows.
 pub const TIME_COL: f32 = 44.0;
+/// The same with hours in it, beside a book's seek rail.
+pub const TIME_COL_BOOK: f32 = 56.0;
+/// A book's jump buttons: the round arrow, and the seconds in it, as shares of a song's skip icon.
+pub const JUMP: f32 = 1.3;
+pub const JUMP_NUM: f32 = 0.45;
+/// What a book or a show is about: its type, and the longest line that reads well. A show without episodes says so in this height.
+pub const ABOUT: Type = ty(14.5, 22.0, SANS);
+pub const ABOUT_W: f32 = 640.0;
+pub const EMPTY_H: f32 = 240.0;
 /// Switch (Autoplay): track and knob.
 pub const TOGGLE_W: f32 = 36.0;
 pub const TOGGLE_H: f32 = 22.0;
@@ -936,6 +949,7 @@ pub mod icon {
     pub const BROADCAST: char = '\u{e0f2}';
     pub const CLOCK: char = '\u{e19a}';
     pub const GEAR: char = '\u{e270}';
+    pub const GAUGE: char = '\u{e628}';
     pub const IMAGE: char = '\u{e2ca}';
 }
 
@@ -957,6 +971,7 @@ mod tests {
     fn views_use_tokens_only() {
         let files = [
             ("view/mod.rs", include_str!("view/mod.rs")),
+            ("view/books.rs", include_str!("view/books.rs")),
             ("view/detail.rs", include_str!("view/detail.rs")),
             ("view/shell.rs", include_str!("view/shell.rs")),
             ("view/admin.rs", include_str!("view/admin.rs")),

@@ -33,9 +33,29 @@ pub struct Track {
     /// Library rows for the owner: the download job that wrote the file (for "Undo this download").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<i64>,
+    /// An audiobook or an episode in the queue. It has no `video_id`, so nothing that is for songs (events, Autoplay,
+    /// jams, friends, playlists, the Backrooms) ever takes it.
+    #[serde(skip)]
+    pub book: Option<Box<crate::books::Book>>,
 }
 
 impl Track {
+    pub fn of_book(b: crate::books::Book) -> Self {
+        Self {
+            title: b.title.clone(),
+            artists: b.author.clone().into_iter().collect(),
+            cover: b.cover.clone(),
+            duration: Some(b.duration as u32),
+            book: Some(Box::new(b)),
+            ..Default::default()
+        }
+    }
+
+    /// What tells one thing that plays from another: a song's video id, or a book's id.
+    pub fn play_id(&self) -> Option<&str> {
+        self.video_id.as_deref().or(self.book.as_ref().map(|b| b.id.as_str()))
+    }
+
     pub fn artist_line(&self) -> String {
         self.artists.join(", ")
     }

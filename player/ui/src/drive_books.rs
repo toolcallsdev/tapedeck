@@ -1,0 +1,641 @@
+// Audiobooks and podcasts driven as a person drives them, against a small server that answers as docs/api.md says and
+// writes down everything it was asked. (Included into `app::tests`, after `drive.rs`.)
+
+use crate::books::{Msg as Bk, go as book_msg};
+use tapedeck_core::{Book, BookState};
+
+const TIME_MACHINE: &str = "3e70cf43-9d12";
+const NIGHT_SIGNALS: &str = "5a92c60c-633a";
+
+/// What the small server has: a book of 10 minutes in two files with six chapters, one of three hours that nobody has
+/// begun, and a show of three episodes. `at`: where they are in the first.
+fn library(at: f64) -> serde_json::Value {
+    let cover = |id: &str| format!("/api/books/{id}/cover?v=1");
+    let book = |id: &str, title: &str, author: &str, s: f64, place: serde_json::Value| serde_json::json!({
+        "id": id, "title": title, "author": author, "narrator": null, "series": null, "show": null, "published": null, "duration": s, "cover": cover(id), "place": place
+    });
+    let ep = |n: u32, title: &str, published: f64, s: f64, place: serde_json::Value| serde_json::json!({
+        "id": format!("{NIGHT_SIGNALS}.e{n}"), "title": title, "author": "Night Signals", "show": {"id": NIGHT_SIGNALS, "title": "Night Signals"},
+        "published": published, "duration": s, "cover": cover(NIGHT_SIGNALS), "place": place
+    });
+    let place = |at: f64, updated: f64| if at > 0.0 { serde_json::json!({"at": at, "finished": false, "updated": updated}) } else { serde_json::Value::Null };
+    serde_json::json!({
+        "state": "on",
+        "books": [
+            book(TIME_MACHINE, "The Time Machine", "H. G. Wells", 600.0, place(at, 20.0)),
+            book("5e2383b2", "Alices Adventures in Wonderland", "Lewis Carroll", 250.1, serde_json::json!({"at": 250.1, "finished": true, "updated": 5.0})),
+            book("7bfbf60a", "Moby-Dick", "Herman Melville", 10800.0, serde_json::Value::Null),
+        ],
+        "podcasts": [{"id": NIGHT_SIGNALS, "title": "Night Signals", "author": "Ada Moreno", "cover": cover(NIGHT_SIGNALS)}],
+        "episodes": [
+            ep(3, "A lighthouse on the moon", 1796601600.0, 75.0, serde_json::Value::Null),
+            ep(2, "Static and stars", 1794787200.0, 120.0, place(50.8, 10.0)),
+            ep(1, "The first broadcast", 1793577600.0, 90.0, serde_json::Value::Null),
+        ],
+    })
+}
+
+fn chapters() -> serde_json::Value {
+    let names = ["Introduction", "The Machine", "The Time Traveller Returns", "Time Travelling", "In the Golden Age", "The Sunset of Mankind"];
+    let starts = [0, 95, 205, 285, 410, 500, 600];
+    names.iter().zip(starts.windows(2)).map(|(t, s)| serde_json::json!({"title": t, "start": s[0], "end": s[1]})).collect()
+}
+
+fn answer_to(path: &str, at: f64) -> Option<serde_json::Value> {
+    let all = library(at);
+    let list = |of: &str| all[of].as_array().unwrap().clone();
+    let (books, episodes) = (list("books"), list("episodes"));
+    if path == "/api/books" {
+        let mut l = all.clone();
+        l["episodes"] = episodes.into_iter().filter(|e| !e["place"].is_null()).collect();
+        return Some(l);
+    }
+    if path == "/api/audiobookshelf" {
+        return Some(serde_json::json!({"state": "on", "username": "sara", "ready": true, "can_choose": false, "url": null}));
+    }
+    if path == "/api/health" {
+        return Some(serde_json::json!({"ok": true, "name": "tapedeck"}));
+    }
+    if path.ends_with("/place") {
+        return Some(serde_json::json!({"ok": true}));
+    }
+    if let Some(id) = path.strip_prefix("/api/podcasts/") {
+        let mut s = list("podcasts").into_iter().find(|s| s["id"] == id)?;
+        s["episodes"] = episodes.into();
+        s["description"] = "Stories from people who are awake when nobody else is.".into();
+        return Some(s);
+    }
+    let id = path.strip_prefix("/api/books/")?;
+    let mut b = books.into_iter().chain(episodes).find(|b| b["id"] == id)?;
+    let s = b["duration"].as_f64()?;
+    let time_machine = id == TIME_MACHINE;
+    b["chapters"] = if time_machine { chapters() } else { serde_json::json!([]) };
+    b["files"] = if time_machine { serde_json::json!([{"start": 0, "duration": 285}, {"start": 285, "duration": 315}]) } else { serde_json::json!([{"start": 0, "duration": s}]) };
+    b["year"] = if time_machine { "1895".into() } else { serde_json::Value::Null };
+    b["description"] = if time_machine { "A scientist builds a machine that carries him to the far end of time, and comes back with two white flowers in his pocket.\n\nOne of the first stories of travel through time.".into() } else { serde_json::Value::Null };
+    Some(b)
+}
+
+/// The app in front of the small server.
+struct Reader {
+    d: Drive,
+    rt: tokio::runtime::Runtime,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Where the server says they are in the first book.
+    at: std::sync::Arc<std::sync::Mutex<f64>>,
+}
+
+impl Reader {
+    fn new(size: Size) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let (asked, at) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(300.0)));
+        let (log, place) = (asked.clone(), at.clone());
+        std::thread::spawn(move || {
+            for socket in server.incoming().map_while(Result::ok) {
+                let mut r = BufReader::new(socket);
+                let mut first = String::new();
+                let _ = r.read_line(&mut first);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = r.read_exact(&mut body);
+                let mut words = first.split(' ');
+                let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let path = target.split('?').next().unwrap_or("");
+                log.lock().unwrap().push(format!("{method} {path} {}", String::from_utf8_lossy(&body)).trim().to_owned());
+                let (status, said) = match answer_to(path, *place.lock().unwrap()) {
+                    Some(v) => ("200 OK", v.to_string()),
+                    None => ("404 Not Found", "{}".to_owned()),
+                };
+                let _ = write!(r.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len());
+            }
+        });
+        let mut d = Drive::new(size);
+        d.app.client = Client::new(&base, Some("t".into())).unwrap();
+        d.kept = Some(Vec::new());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut me = Self { d, rt, asked, at };
+        let load = me.d.app.books_load();
+        me.d.keep(load);
+        me.answers();
+        me
+    }
+
+    /// Send what the app asked for, and give it what came back, until it asks for nothing more.
+    fn answers(&mut self) {
+        use iced::futures::StreamExt;
+        for _ in 0..6 {
+            let tasks = std::mem::take(self.d.kept.as_mut().unwrap());
+            let Some(mut s) = iced_runtime::task::into_stream(Task::batch(tasks)) else { break };
+            let mut got = Vec::new();
+            // Timers (a toast that goes away) are not waited for.
+            let _ = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(400), async {
+                    while let Some(a) = s.next().await {
+                        if let iced_runtime::Action::Output(m) = a {
+                            got.push(m);
+                        }
+                    }
+                })
+                .await
+            });
+            if got.is_empty() {
+                break;
+            }
+            for m in got {
+                self.say(m);
+            }
+        }
+        self.d.settle();
+    }
+
+    fn say(&mut self, m: Message) {
+        let t = self.d.app.update(m);
+        self.d.keep(t);
+    }
+    /// Press what says this on screen.
+    fn press(&mut self, what: &str) {
+        let p = self.d.at_text(what);
+        self.d.click(p);
+        self.answers();
+    }
+    /// The one of these on the right of `x`.
+    fn press_right_of(&mut self, x: f32, what: &str) {
+        let p = self.d.find(what).into_iter().find(|r| r.x > x).unwrap_or_else(|| panic!("no {what:?}")).center();
+        self.d.click(p);
+        self.answers();
+    }
+    /// The sound plays on for `s` seconds.
+    fn listen(&mut self, s: f64) {
+        for _ in 0..(s * 4.0) as usize {
+            if self.d.app.audio_playing() {
+                self.d.calls.borrow_mut().pos += 0.25;
+            }
+            self.say(Message::Tick(Instant::now()));
+        }
+        self.answers();
+    }
+    fn places(&self) -> Vec<String> {
+        self.asked.lock().unwrap().iter().filter_map(|a| a.split_once("/place ").map(|(_, b)| b.to_owned())).collect()
+    }
+    fn loaded(&self) -> (String, f64) {
+        let (url, at) = self.d.calls.borrow().books.last().cloned().expect("a book was loaded");
+        (url.split_once("/api/books/").unwrap().1.split('?').next().unwrap().to_owned(), at)
+    }
+    fn at_book(size: Size) -> Self {
+        let mut r = Self::new(size);
+        r.say(Message::Go(Route::Book(TIME_MACHINE.into())));
+        r.answers();
+        r
+    }
+}
+
+const WIDE: Size = Size::new(1440.0, 900.0);
+
+#[test]
+fn your_library_has_books_and_shows_and_what_they_are_in_the_middle_of() {
+    let mut r = Reader::new(WIDE);
+    // No chip: up to three things begun, right after Downloads. The rest is under the chips.
+    let y = |r: &mut Reader, s: &str| r.d.find(s).first().map(|b| b.y);
+    let (down, book, ep) = (y(&mut r, "Downloads").unwrap(), y(&mut r, "The Time Machine").unwrap(), y(&mut r, "Static and stars").unwrap());
+    assert!(down < book && book < ep, "{down} {book} {ep}");
+    assert_eq!((r.d.find("Audiobook \u{b7} 5 min left").len(), r.d.find("Episode \u{b7} 1 min left").len()), (1, 1));
+    assert!(r.d.find("Moby-Dick").is_empty());
+    let chip = |r: &Reader, f: SideFilter| r.d.app.side_filters().contains(&f);
+    assert!(chip(&r, SideFilter::Books) && chip(&r, SideFilter::Podcasts));
+    r.say(Message::SideFilter(SideFilter::Books));
+    r.d.settle();
+    assert_eq!((r.d.find("Moby-Dick").len(), r.d.find("Audiobook \u{b7} Herman Melville").len(), r.d.find("Liked Songs").len()), (1, 1, 0));
+    r.say(Message::SideFilter(SideFilter::Podcasts));
+    r.d.settle();
+    r.press("Night Signals");
+    assert_eq!(r.d.app.route, Route::Podcast(NIGHT_SIGNALS.into()));
+    // Their sign-in there ended: one row, and it leads to Settings.
+    let expired = tapedeck_core::Shelves { state: BookState::Expired, ..Default::default() };
+    r.say(book_msg(Bk::Shelves(Ok(expired))));
+    assert_eq!(r.d.app.side_filter, SideFilter::All, "the chip of the shows is gone, and so is its choice");
+    r.say(Message::SideFilter(SideFilter::Books));
+    r.d.settle();
+    r.press("Sign in again in Settings");
+    assert_eq!(r.d.app.route, Route::Settings);
+    // An older server has no such route: what is not there is not shown.
+    let mut old = Drive::new(WIDE);
+    let _ = old.app.update(book_msg(Bk::Shelves(Err("not found".into()))));
+    let _ = old.app.update(book_msg(Bk::Account(Err("not found".into()))));
+    old.app.route = Route::Settings;
+    old.settle();
+    assert!(old.app.side_filters() == [SideFilter::Playlists] && old.find("Audiobooks and podcasts").is_empty());
+}
+
+#[test]
+fn a_book_plays_in_the_one_player_with_controls_of_its_own() {
+    let mut r = Reader::at_book(WIDE);
+    assert_eq!(r.d.find("You stopped here, 0:15 in").len(), 1);
+    assert_eq!(r.d.find("1895 \u{b7} 10 min, 5 min left").len(), 1);
+    // Another app went on in the meantime: Play asks where they are now.
+    *r.at.lock().unwrap() = 420.0;
+    let play = r.d.find("play").into_iter().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap().center();
+    r.d.click(play);
+    r.answers();
+    assert_eq!(r.loaded(), (format!("{TIME_MACHINE}/audio/1"), 135.0));
+    assert_eq!((r.d.app.position(), r.d.app.duration(), r.d.app.audio_duration()), (420.0, 600.0, Some(600.0)));
+    assert_eq!(r.d.find("In the Golden Age \u{b7} H. G. Wells").len(), 1, "its chapter, then who wrote it");
+    assert!(r.d.find("You stopped here, 0:15 in").is_empty(), "it plays: where they stopped is over");
+    assert_eq!((r.d.find("7:00").len(), r.d.find("10:00").len()), (1, 1));
+    // The buttons beside Play, and the keys and headphones, which send the same two messages.
+    r.press("back-15");
+    assert_eq!(r.d.app.position(), 405.0);
+    assert_eq!(r.d.find("Time Travelling \u{b7} H. G. Wells").len(), 1);
+    r.press("forward-30");
+    assert_eq!(r.d.app.position(), 435.0);
+    for (key, at) in [(Named::ArrowLeft, 420.0), (Named::ArrowRight, 450.0)] {
+        let Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location, text, repeat, .. }, _) = named_key(key, false) else { unreachable!() };
+        r.say(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location, modifiers: Modifiers::COMMAND, text, repeat }, false));
+        assert_eq!(r.d.app.position(), at);
+    }
+    // The rail is the whole book.
+    let rail = r.d.find("seek")[0];
+    r.d.click(Point::new(rail.x + rail.width * 0.25, rail.center_y()));
+    assert!((r.d.app.position() - 150.0).abs() < 10.0, "{}", r.d.app.position());
+    assert_eq!(r.loaded().0, format!("{TIME_MACHINE}/audio/0"), "in its other file");
+    // Speed.
+    r.press("speed");
+    r.press("1.5\u{d7}");
+    assert_eq!((r.d.calls.borrow().speed, r.d.app.play_rate()), (Some(1.5), 1.5));
+    // A chapter in the list: a press on it goes there, a press on the one that plays pauses it.
+    r.press("The Sunset of Mankind");
+    assert_eq!(r.d.app.position(), 500.0);
+    r.press("The Sunset of Mankind");
+    assert!(!r.d.app.audio_playing());
+    // Nothing of a song's: no heart, no playlist, no lyrics, no shuffle or repeat to press.
+    for size in [WIDE, Size::new(390.0, 844.0)] {
+        r.d.size = size;
+        r.say(Message::Resized(size));
+        r.say(Message::Go(Route::NowPlaying));
+        r.d.settle();
+        assert!(r.d.find("heart").is_empty() && r.d.find("Lyrics").is_empty() && r.d.find("Up next").is_empty(), "{size:?}");
+        assert_eq!((r.d.find("speed").len(), r.d.find("back-15").len(), r.d.find("forward-30").len()), (1, 1, 1), "{size:?}");
+        r.say(Message::Back);
+    }
+    // A song next: it has its own speed and buttons, and the book's next start has the chosen one.
+    r.say(Message::PlayList(vec![song("s1", "c"), song("s2", "c")], 0));
+    r.d.settle();
+    assert_eq!((r.d.calls.borrow().speed, r.d.app.play_rate(), r.d.app.books.player.rate()), (Some(1.0), 1.0, 1.5));
+    assert!(r.d.find("back-15").is_empty());
+    r.say(Message::Next);
+    assert_eq!(r.d.app.queue.current_index(), Some(1), "Next is the next song again");
+}
+
+/// The place goes to Audiobookshelf when the web player says it does, and nothing about a book goes anywhere else.
+#[test]
+fn only_the_place_leaves_the_app() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    r.d.calls.borrow_mut().pos = 40.0;
+    r.asked.lock().unwrap().clear();
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(200.0))));
+    r.answers();
+    r.asked.lock().unwrap().clear();
+    r.listen(16.0);
+    assert_eq!(r.places(), [r#"{"at":215.0,"listened":15.0}"#], "every 15 seconds of listening");
+    r.say(Message::TogglePlay);
+    r.answers();
+    assert_eq!(r.places().last().unwrap(), r#"{"at":216.0,"listened":1.0}"#, "on pause");
+    r.say(Message::TogglePlay);
+    r.say(Message::Seek(100.0));
+    r.d.calls.borrow_mut().pos = 100.0;
+    r.say(Message::Tick(Instant::now()));
+    r.answers();
+    assert_eq!(r.places().last().unwrap(), r#"{"at":100.0,"listened":0.0}"#, "after a jump");
+    r.listen(5.0);
+    assert_eq!(r.d.app.untold_place(), Some((TIME_MACHINE.into(), 105.0, 5.0)), "what the app says as it quits");
+    r.say(Message::PlayList(vec![song("s2", "c")], 0));
+    r.answers();
+    assert_eq!(r.places().last().unwrap(), r#"{"at":105.0,"listened":5.0}"#, "when something else starts");
+    assert_eq!(r.d.app.untold_place(), None);
+    // The end: told, and what was queued while it played comes next.
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(590.0))));
+    r.answers();
+    r.say(Message::Enqueue(song("s3", "c"), false));
+    r.d.calls.borrow_mut().finished = true;
+    r.asked.lock().unwrap().clear();
+    r.say(Message::Tick(Instant::now()));
+    assert_eq!(r.d.app.queue.current().and_then(|t| t.video_id.as_deref()), Some("s3"));
+    r.answers();
+    assert_eq!(r.places(), [r#"{"at":600.0,"listened":0.0}"#]);
+    assert_eq!(r.d.app.books.page.ready().map(Book::facts), Some("Finished".into()), "and its page says so");
+    // Signing out: before the token goes.
+    r.d.calls.borrow_mut().finished = false;
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(10.0))));
+    r.answers();
+    r.asked.lock().unwrap().clear();
+    for _ in 0..12 {
+        r.d.calls.borrow_mut().pos += 0.25;
+        r.say(Message::Tick(Instant::now()));
+    }
+    r.say(Message::SignOut);
+    r.answers();
+    let asked = r.asked.lock().unwrap().clone();
+    let at = |s: &str| asked.iter().position(|a| a.starts_with(s)).unwrap_or_else(|| panic!("{s}: {asked:?}"));
+    assert!(at(&format!("POST /api/books/{TIME_MACHINE}/place")) < at("POST /api/logout"), "{asked:?}");
+    assert_eq!(r.d.calls.borrow().speed, Some(1.0));
+}
+
+#[test]
+fn a_book_is_no_song_to_the_server_or_to_friends() {
+    let mut r = Reader::at_book(WIDE);
+    r.d.app.social.friends = Load::Ready(serde_json::from_value(serde_json::json!({"friends": [], "sharing": {"server": true, "backrooms": false}, "people": 1, "backrooms": "not_linked"})).unwrap());
+    r.asked.lock().unwrap().clear();
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.listen(20.0);
+    // "Like what plays", by its key and from the command pane: there is no song to like.
+    r.say(press("l", Modifiers::COMMAND));
+    r.say(Message::Like(r.d.app.current_track().unwrap().clone()));
+    assert!(!palette::items(&r.d.app).contains(&PItem::Queued(0)));
+    r.answers();
+    for a in r.asked.lock().unwrap().iter() {
+        assert!(a.contains("/api/books/"), "{a}");
+    }
+    // A jam plays music: neither starts one with a book, nor a book in one.
+    r.say(so(crate::social::Msg::Start));
+    assert!(toast_is(&r.d.app, "Jams play music. Play a song first") && !r.d.app.social.busy);
+    r.say(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 0.0)))));
+    r.d.settle();
+    assert!(r.d.app.book_on().is_none(), "the jam's song took the player");
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    assert!(toast_is(&r.d.app, "Leave the jam first. Jams play music") && r.d.app.book_on().is_none());
+}
+
+#[test]
+fn the_sleep_timer_stops_at_the_end_of_the_chapter() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(200.0))));
+    r.answers();
+    r.say(Message::SleepMenu(true));
+    r.d.settle();
+    r.press("End of this chapter");
+    assert!(toast_is(&r.d.app, "Stopping when this chapter ends"));
+    r.listen(10.0);
+    assert!(!r.d.app.audio_playing() && r.d.app.sleep.is_none());
+    assert!((r.d.app.position() - 205.0).abs() < 0.5, "{}", r.d.app.position());
+    // Play goes on from there, not to another song.
+    r.say(Message::TogglePlay);
+    assert!(r.d.app.audio_playing() && r.d.app.book_on().is_some());
+    // A timed one fades and stops as it does for a song.
+    r.d.app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+    r.listen(0.25);
+    assert!(!r.d.app.audio_playing() && r.d.app.sleep.is_none());
+    // An episode without chapters stops at its own end.
+    r.say(book_msg(Bk::Play(format!("{NIGHT_SIGNALS}.e2"), None)));
+    r.answers();
+    assert_eq!(r.d.app.played_unit(), "episode");
+    r.say(Message::Enqueue(song("after", "c"), false));
+    r.say(Message::SleepTimer(Some(Sleep::EndOfSong)));
+    r.d.calls.borrow_mut().finished = true;
+    r.say(Message::Tick(Instant::now()));
+    assert!(!r.d.app.audio_playing() && r.d.app.book_on().is_some(), "what is queued waits");
+}
+
+/// The next file of a book follows by itself, and a sound that breaks off goes on from the same second.
+#[test]
+fn a_book_goes_on_through_its_files_and_after_a_broken_line() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(280.0))));
+    r.answers();
+    r.listen(4.0);
+    r.d.calls.borrow_mut().finished = true;
+    r.say(Message::Tick(Instant::now()));
+    assert_eq!(r.loaded(), (format!("{TIME_MACHINE}/audio/1"), 0.0));
+    assert!(r.d.app.audio_playing());
+    r.listen(20.0);
+    assert_eq!(r.d.app.position(), 305.0);
+    // Audiobookshelf stops sending (this server still answers): it says so, and Retry goes on from the same second.
+    let broke = |r: &mut Reader| {
+        r.d.calls.borrow_mut().error = Some("stream error: 502".into());
+        r.d.calls.borrow_mut().finished = true;
+        r.say(Message::Tick(Instant::now()));
+        r.say(Message::Tick(Instant::now()));
+    };
+    let n = r.d.calls.borrow().books.len();
+    broke(&mut r);
+    assert!(!r.d.app.audio_playing());
+    r.answers();
+    assert!(toast_is(&r.d.app, "The Time Machine didn't play. Audiobookshelf didn't send it, or Tapedeck can't play that kind of file."));
+    assert_eq!(r.d.calls.borrow().books.len(), n, "not the next file, nor over and over");
+    r.press("Retry");
+    assert_eq!((r.loaded(), r.d.app.audio_playing()), ((format!("{TIME_MACHINE}/audio/1"), 20.0), true));
+    // A jump while it is broken: Play loads it at the new place.
+    broke(&mut r);
+    r.answers();
+    r.say(Message::Next);
+    r.say(Message::TogglePlay);
+    assert_eq!((r.loaded().1, r.d.app.audio_playing()), (50.0, true));
+    // This whole server is gone: the banner says so, and when it is back the book goes on by itself.
+    r.d.calls.borrow_mut().error = Some("stream error: refused".into());
+    r.say(Message::Tick(Instant::now()));
+    r.d.kept = Some(Vec::new());
+    r.say(book_msg(Bk::Checked(TIME_MACHINE.into(), Err("network: refused".into()))));
+    assert!(r.d.app.offline.is_some() && !r.d.app.audio_playing());
+    r.say(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+    assert_eq!((r.loaded().1, r.d.app.audio_playing(), r.d.app.position()), (50.0, true, 335.0));
+}
+
+#[test]
+fn a_show_lists_its_episodes_and_goes_on_with_the_one_begun() {
+    let mut r = Reader::new(WIDE);
+    r.say(Message::Go(Route::Podcast(NIGHT_SIGNALS.into())));
+    r.answers();
+    for (what, n) in [("Dec 7, 2026", 1), ("Nov 16, 2026 \u{b7} 1 min left", 1), ("Nov 2, 2026", 1), ("3 episodes", 1)] {
+        assert_eq!(r.d.find(what).len(), n, "{what}");
+    }
+    r.say(Message::PagePlay);
+    r.answers();
+    assert_eq!(r.loaded(), (format!("{NIGHT_SIGNALS}.e2/audio/0"), 50.8));
+    assert!(r.d.app.page_plays() && r.d.app.book_line(r.d.app.book_on().unwrap()) == "Night Signals");
+    r.say(Message::PagePlay);
+    assert!(!r.d.app.audio_playing(), "the page's button pauses it");
+    // One never begun starts at its beginning, and is one they are in the middle of from then on.
+    r.press("The first broadcast");
+    assert_eq!(r.loaded(), (format!("{NIGHT_SIGNALS}.e1/audio/0"), 0.0));
+    r.listen(30.0);
+    assert!(r.d.app.books.shelves.going().iter().any(|e| e.id.ends_with(".e1")));
+}
+
+#[test]
+fn audiobookshelf_is_connected_and_left_in_settings() {
+    let mut r = Reader::new(Size::new(1440.0, 1900.0));
+    let account = |state: &str, choose: bool| -> tapedeck_core::BookAccount {
+        serde_json::from_value(serde_json::json!({"state": state, "username": if state == "off" { None } else { Some("sara") }, "ready": true, "can_choose": choose, "url": if choose { Some("http://nas:13378") } else { None }})).unwrap()
+    };
+    r.d.app.route = Route::Settings;
+    for (state, line, press) in [("on", "Signed in as sara. Everything there is in Your Library, and your place stays the same in every app", "Disconnect"), ("expired", "Audiobookshelf signed Tapedeck out. Sign in again to go on listening", "Sign in"), ("off", "Play the audiobooks and podcasts on your own Audiobookshelf server here, from where its apps left off", "Connect")] {
+        r.say(book_msg(Bk::Account(Ok(account(state, false)))));
+        r.d.settle();
+        assert_eq!((r.d.find("Audiobooks and podcasts").len(), r.d.find(line).len(), r.d.find(press).len()), (1, 1, 1), "{state}");
+    }
+    // Only those who may choose the address are asked for it.
+    r.press("Connect");
+    assert!(r.d.find("Address").is_empty() && r.d.find("Username").len() == 1);
+    r.press("Cancel");
+    r.say(book_msg(Bk::Account(Ok(account("off", true)))));
+    r.d.settle();
+    r.press("Connect");
+    assert_eq!(r.d.find("Address").len(), 1);
+    r.say(book_msg(Bk::Username("sara".into())));
+    let typed = Bk::Password(crate::admin::Secret("hunter22".into()));
+    assert!(!format!("{typed:?}").contains("hunter22"), "never in a log");
+    r.say(book_msg(typed));
+    r.d.settle();
+    r.asked.lock().unwrap().clear();
+    r.d.kept = Some(Vec::new());
+    let go = r.d.at_text("Sign in");
+    r.d.click(go);
+    let f = r.d.app.books.form.as_ref().unwrap();
+    assert!(f.busy && f.password.is_empty(), "the password went with the request and is nowhere else");
+    r.answers();
+    assert_eq!(r.asked.lock().unwrap()[0], r#"PUT /api/audiobookshelf {"password":"hunter22","url":"http://nas:13378","username":"sara"}"#);
+    assert!(r.d.app.books.form.is_none() && r.d.app.books.shelves.state == BookState::On);
+    // The server's own words when it does not work.
+    r.say(book_msg(Bk::Account(Ok(account("off", false)))));
+    r.say(book_msg(Bk::Ask(true)));
+    r.say(book_msg(Bk::SignedIn(Err("Audiobookshelf says that username or password is wrong".into()))));
+    r.d.settle();
+    assert_eq!(r.d.find("Audiobookshelf says that username or password is wrong").len(), 1);
+    // Half typed and left: it does not wait there.
+    r.say(book_msg(Bk::Password(crate::admin::Secret("half".into()))));
+    r.say(Message::Go(Route::Likes));
+    assert!(r.d.app.books.form.is_none());
+    // Disconnect asks once.
+    r.say(Message::Go(Route::Settings));
+    r.answers();
+    r.asked.lock().unwrap().clear();
+    r.press("Disconnect");
+    assert!(r.asked.lock().unwrap().is_empty());
+    r.press("Click again to disconnect");
+    assert_eq!(r.asked.lock().unwrap()[0], "DELETE /api/audiobookshelf");
+}
+
+/// The chosen speed is this person's habit: it is there the next time.
+#[test]
+fn the_speed_is_remembered() {
+    let store = Store { book_speed: Rc::new(RefCell::new(Some(1.75))), ..Default::default() };
+    let saved = store.book_speed.clone();
+    let (mut app, calls) = test_app_with(store);
+    assert_eq!((app.books.player.rate(), calls.borrow().speed), (1.75, None));
+    let _ = app.update(book_msg(Bk::Speed(1.2)));
+    assert_eq!(*saved.borrow(), Some(1.2));
+    assert_eq!(calls.borrow().speed, None, "nothing that plays now is a book");
+}
+
+/// A cover for the pictures: a colour, a disc, and a band for the title.
+fn drawn(bg: [u8; 3], ink: [u8; 3]) -> iced::widget::image::Handle {
+    let d = 416i32;
+    let px = (0..d * d).flat_map(|i| {
+        let (x, y) = (i % d, i / d);
+        let on = y > 270 || (x - 208).pow(2) + (y - 145).pow(2) < 78 * 78;
+        let c = if on { ink } else { bg };
+        [c[0], c[1], c[2], 255]
+    });
+    iced::widget::image::Handle::from_rgba(d as u32, d as u32, px.collect::<Vec<u8>>())
+}
+
+/// Every page and panel of a book at three sizes, for looking at (`TAPEDECK_DRIVE_SHOTS=<folder>`). It also has to come
+/// to rest on each of them.
+#[test]
+fn every_page_of_a_book_is_drawn_and_comes_to_rest() {
+    for size in [WIDE, Size::new(1280.0, 720.0), Size::new(390.0, 844.0)] {
+        let mut r = Reader::new(size);
+        let colours = [(TIME_MACHINE, [122, 58, 18], [217, 140, 61]), ("5e2383b2", [28, 84, 112], [84, 168, 164]), ("7bfbf60a", [18, 38, 72], [62, 112, 176]), (NIGHT_SIGNALS, [28, 20, 66], [143, 124, 255])];
+        for (id, bg, ink) in colours {
+            for px in [PX_SMALL, PX_SHELF, PX_LARGE] {
+                r.d.app.covers.arrived((format!("/api/books/{id}/cover?v=1"), px), Ok(drawn(bg, ink)));
+            }
+        }
+        let _ = r.d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({"scope": "owner", "account": "owner", "username": "tester", "role": "owner"})).unwrap())));
+        let shot = |r: &mut Reader, name: &str| {
+            assert!(r.d.settle() < 60, "{name} at {size:?}");
+            r.d.shot(&format!("{}x{}-{name}", size.width, size.height));
+        };
+        let narrow = size.width < 760.0;
+        if narrow {
+            r.say(Message::Go(Route::Collection));
+        }
+        shot(&mut r, "01-library");
+        r.say(Message::SideFilter(SideFilter::Books));
+        shot(&mut r, "02-library-audiobooks");
+        r.say(Message::Go(Route::Book(TIME_MACHINE.into())));
+        r.answers();
+        shot(&mut r, "03-book");
+        r.say(Message::Go(Route::Podcast(NIGHT_SIGNALS.into())));
+        r.answers();
+        r.d.app.side_filter = SideFilter::Podcasts;
+        shot(&mut r, "04-show");
+        r.say(Message::Go(Route::Book(TIME_MACHINE.into())));
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(224.0))));
+        r.answers();
+        r.say(book_msg(Bk::Speed(1.5)));
+        r.d.app.side_filter = SideFilter::Books;
+        // Bars move while it plays, so it is at rest when it is paused.
+        r.say(Message::TogglePlay);
+        shot(&mut r, "05-playing");
+        if !narrow {
+            r.say(Message::ShowRight(RightPanel::Queue));
+            shot(&mut r, "06-queue-panel");
+            r.say(Message::ShowRight(RightPanel::NowPlaying));
+            shot(&mut r, "07-now-panel");
+            r.press("speed");
+            shot(&mut r, "08-speed");
+            r.say(book_msg(Bk::SpeedMenu(false)));
+            r.say(Message::SleepMenu(true));
+            shot(&mut r, "09-sleep");
+            r.say(Message::ToggleColumn);
+        }
+        r.say(Message::Go(Route::Queue));
+        shot(&mut r, "10-queue-page");
+        r.say(Message::Enqueue(song("A song after it", "none"), false));
+        shot(&mut r, "11-queue-page-with-a-song");
+        r.say(Message::Go(Route::NowPlaying));
+        shot(&mut r, "12-full-screen");
+        r.say(book_msg(Bk::Play("7bfbf60a".into(), Some(3729.0))));
+        r.answers();
+        r.say(Message::TogglePlay);
+        shot(&mut r, "13-full-screen-three-hours");
+        r.say(Message::Go(Route::Book("5e2383b2".into())));
+        r.answers();
+        shot(&mut r, "14-long-title");
+        r.say(Message::Go(Route::Settings));
+        r.say(book_msg(Bk::Account(Ok(serde_json::from_value(serde_json::json!({"state": "off", "username": null, "ready": true, "can_choose": true, "url": null})).unwrap()))));
+        r.d.move_to(Point::new(size.width * 0.6, size.height * 0.5));
+        for _ in 0..if narrow { 14 } else { 10 } {
+            r.d.wheel(0.0, -60.0);
+        }
+        shot(&mut r, "15-settings-off");
+        r.say(book_msg(Bk::Ask(true)));
+        r.say(book_msg(Bk::Url("http://nas:13378".into())));
+        r.say(book_msg(Bk::Username("sara".into())));
+        r.say(book_msg(Bk::SignedIn(Err("Audiobookshelf says that username or password is wrong".into()))));
+        shot(&mut r, "16-settings-wrong");
+        r.say(book_msg(Bk::Ask(false)));
+        for state in ["expired", "on"] {
+            r.say(book_msg(Bk::Account(Ok(serde_json::from_value(serde_json::json!({"state": state, "username": "sara", "ready": true, "can_choose": true, "url": null})).unwrap()))));
+            shot(&mut r, &format!("17-settings-{state}"));
+        }
+        r.say(book_msg(Bk::Shelves(Ok(tapedeck_core::Shelves { state: BookState::Expired, ..Default::default() }))));
+        r.say(Message::SideFilter(SideFilter::Books));
+        if narrow {
+            r.say(Message::Go(Route::Collection));
+        }
+        shot(&mut r, "18-library-expired");
+    }
+}

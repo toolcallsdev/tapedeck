@@ -207,6 +207,10 @@ impl App {
         ));
         c = c.push(group("Recommendations", taste));
 
+        if let Some(rows) = self.books_settings() {
+            c = c.push(group("Audiobooks and podcasts", rows));
+        }
+
         let mut friends = Vec::new();
         if let Some(f) = self.social.friends.ready() {
             friends.push(opt(

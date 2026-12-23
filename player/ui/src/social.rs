@@ -626,6 +626,7 @@ impl App {
                 }
             }
             Msg::Jams(Err(_)) => Task::none(),
+            Msg::Start if self.book_on().is_some() => self.toast("Jams play music. Play a song first".into()),
             Msg::Start => {
                 if self.social.jam.is_some() || std::mem::replace(&mut self.social.busy, true) {
                     return Task::none();

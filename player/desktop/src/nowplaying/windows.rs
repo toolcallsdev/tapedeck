@@ -36,6 +36,7 @@ struct Song {
     duration: f64,
     position: f64,
     playing: bool,
+    rate: f64,
     with_art: bool,
 }
 
@@ -80,11 +81,12 @@ impl Controls for Smtc {
     fn publish(&mut self, now: &Now<'_>, with_art: bool) {
         self.tell(Update::Show(now.track.map(|t| Song {
             title: t.title.clone(),
-            artist: t.artist_line(),
+            artist: now.by(),
             album: t.album.clone().unwrap_or_default(),
             duration: now.length().unwrap_or(0.0),
             position: now.position.max(0.0),
             playing: now.playing,
+            rate: now.rate(),
             with_art,
         })));
     }
@@ -186,6 +188,7 @@ fn show(smtc: &SystemMediaTransportControls, song: Option<&Song>, art: Option<&R
     time.SetMaxSeekTime(span(s.duration))?;
     time.SetPosition(span(s.position.min(s.duration)))?;
     smtc.UpdateTimelineProperties(&time)?;
+    smtc.SetPlaybackRate(s.rate)?;
     smtc.SetPlaybackStatus(if s.playing { MediaPlaybackStatus::Playing } else { MediaPlaybackStatus::Paused })
 }
 

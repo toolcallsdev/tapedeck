@@ -5,6 +5,7 @@
 //! with a bottom panel for the current lyric lines or Up next.
 
 use super::El;
+use super::books::ON_PLAYER;
 use crate::app::{App, Load, Message, NpTab, QUICK_PICKS, Route, is_rows_shelf, open_route};
 use crate::covers::{PX_LARGE, PX_SHELF, PX_SMALL};
 use crate::theme::{self as th, icon};
@@ -198,14 +199,18 @@ impl App {
         };
         let info = column![
             w::one(cur.map_or("Nothing playing", |t| t.title.as_str()), th::TITLE, th::fade(th::TEXT, fade)),
-            w::one(cur.map(|t| t.artist_line()).unwrap_or_default(), th::SECONDARY, th::fade(th::TEXT_2, fade)),
+            w::one(cur.map(|t| t.book.as_ref().map_or_else(|| t.artist_line(), |b| self.book_line(b))).unwrap_or_default(), th::SECONDARY, th::fade(th::TEXT_2, fade)),
         ]
         .width(Length::Fill);
         let playing = self.audio.is_playing();
         let body = row![
             tap(row![cover, info].spacing(th::S12).align_y(iced::Center).width(Length::Fill), Message::Go(Route::NowPlaying)),
             w::icon_button_sized(w::ico(if playing { icon::PAUSE } else { icon::PLAY }, th::ICON_CAPSULE_390, th::TEXT), th::TOUCH, Some(Message::TogglePlay)),
-            w::icon_button_sized(w::ico(icon::SKIP_FORWARD, th::ICON_CAPSULE_390, th::TEXT), th::TOUCH, Some(Message::Next)),
+            if self.book_on().is_some() {
+                self.jump_button(false, th::ICON_390, th::TOUCH, th::TEXT)
+            } else {
+                w::icon_button_sized(w::ico(icon::SKIP_FORWARD, th::ICON_CAPSULE_390, th::TEXT), th::TOUCH, Some(Message::Next))
+            },
         ]
         .spacing(th::S12)
         .align_y(iced::Center);
@@ -237,7 +242,9 @@ impl App {
     pub(crate) fn now_playing_390(&self) -> El<'_> {
         let cur = self.queue.current();
         let fade = self.track_fade();
+        let book = self.book_on();
         let from = match &self.playing_from {
+            _ if book.is_some() => book.map_or_else(String::new, |b| b.kind().to_owned()),
             Some(f) => format!("Playing from {f}"),
             None => "Now playing".to_owned(),
         };
@@ -258,7 +265,7 @@ impl App {
             Some(t) => (t.title.clone(), self.sub_links(t, th::NP_SUB_390, fade, true, 1)),
             None => ("Nothing playing".to_owned(), Space::new().height(th::NP_SUB_390.line).into()),
         };
-        let heart: El<'_> = match cur {
+        let heart: El<'_> = match cur.filter(|t| t.book.is_none()) {
             Some(t) => {
                 let liked = self.is_liked(t);
                 let g = if liked { w::ico_fill(icon::HEART, th::ICON_NP_390, th::ACCENT) } else { w::ico(icon::HEART, th::ICON_NP_390, th::TEXT_2) };
@@ -273,20 +280,26 @@ impl App {
         .align_y(iced::Center);
         let dur = self.duration();
         let times = row![
-            w::t(w::fmt_time(self.shown_position()), th::NUM, th::TEXT_2),
+            w::t(self.play_time(self.shown_position()), th::NUM, th::TEXT_2),
             Space::new().width(Length::Fill),
-            w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
+            w::t(if cur.is_some() { self.play_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
         ];
+        let step = |g: char, back: bool| -> El<'_> {
+            if book.is_some() {
+                return self.jump_button(back, th::ICON_TRANSPORT_390, th::TOUCH_TRANSPORT, th::TEXT);
+            }
+            w::icon_button_sized(w::ico(g, th::ICON_TRANSPORT_390, th::TEXT), th::TOUCH_TRANSPORT, Some(if back { Message::Prev } else { Message::Next }))
+        };
         let transport = row![
             self.sleep_button(th::ICON_NP_390, th::TOUCH_TRANSPORT),
             Space::new().width(Length::Fill),
-            w::icon_button_sized(w::ico(icon::SKIP_BACK, th::ICON_TRANSPORT_390, th::TEXT), th::TOUCH_TRANSPORT, Some(Message::Prev)),
+            step(icon::SKIP_BACK, true),
             Space::new().width(Length::Fill),
             w::play_button(self.audio.is_playing(), th::PLAY_390, th::ICON_PLAY_390),
             Space::new().width(Length::Fill),
-            w::icon_button_sized(w::ico(icon::SKIP_FORWARD, th::ICON_TRANSPORT_390, th::TEXT), th::TOUCH_TRANSPORT, Some(Message::Next)),
+            step(icon::SKIP_FORWARD, false),
             Space::new().width(Length::Fill),
-            self.repeat_button(th::ICON_NP_390, th::TOUCH_TRANSPORT),
+            if book.is_some() { self.speed_button(th::BRAND, th::TOUCH_TRANSPORT) } else { self.repeat_button(th::ICON_NP_390, th::TOUCH_TRANSPORT) },
         ]
         .align_y(iced::Center);
         let top = column![
@@ -308,7 +321,7 @@ impl App {
             vec![("Lyrics", Some(Message::NowPlayingTab(NpTab::Lyrics))), ("Up next", Some(Message::NowPlayingTab(NpTab::UpNext)))],
             if self.np_tab == NpTab::Lyrics { 0 } else { 1 },
         );
-        let lines: Vec<El<'_>> = match self.np_tab {
+        let lines: Vec<El<'_>> = match self.shown_tab() {
             NpTab::Lyrics => self.lyric_lines_390(),
             NpTab::UpNext => self
                 .upcoming()
@@ -316,7 +329,18 @@ impl App {
                 .map(|t| column![w::one(&t.title, th::TITLE, th::TEXT), w::one(t.artist_line(), th::SECONDARY, th::TEXT_2)].into())
                 .collect(),
         };
-        let panel = container(column![tabs, Space::new().height(th::S12), column(lines).spacing(th::NP_LYRIC_GAP_390)])
+        let chapters = self.playing_chapters(ON_PLAYER);
+        // One long recording with nothing queued after it: no empty box under the player.
+        if book.is_some() && chapters.is_empty() && lines.is_empty() {
+            return top.into();
+        }
+        let inside: El<'_> = if chapters.is_empty() && book.is_none() {
+            column![tabs, Space::new().height(th::S12), column(lines).spacing(th::NP_LYRIC_GAP_390)].into()
+        } else {
+            // A book: its chapters, then what was queued after it.
+            super::detail::plain_scroll(column(chapters).extend(lines))
+        };
+        let panel = container(inside)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding { top: th::NP_PANEL_PAD_TOP_390, right: th::NP_PANEL_PAD_X_390, bottom: 0.0, left: th::NP_PANEL_PAD_X_390 })

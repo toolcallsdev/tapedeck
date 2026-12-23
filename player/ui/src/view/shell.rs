@@ -3,6 +3,7 @@
 //! Spotify's desktop app, panel for panel.
 
 use super::El;
+use super::books::ON_PANEL;
 use super::profile;
 use super::tour::Stop;
 use crate::app::{App, Hover, Load, Message, NowPlace, RightPanel, Route, SideFilter, top_search_id};
@@ -227,23 +228,39 @@ impl App {
         .spacing(th::S4)
         .align_y(iced::Center)
         .padding(Padding { top: th::S12, right: th::S14, bottom: th::S12, left: th::S14 });
-        let filters = self.side_filters();
-        let sel = filters.iter().position(|f| *f == self.side_filter).unwrap_or(usize::MAX);
-        let chips = fx::tabs(
-            filters.iter().map(|&f| {
+        let head: El<'_> = self.tour_at(Stop::Library, Side::Below, title.into());
+        let mut body = column![head];
+        if self.side_filters().len() > 1 {
+            body = body.push(self.side_chips(th::SIDEBAR_W));
+        }
+        panel(body.push(self.side_list(false))).width(th::SIDEBAR_W).into()
+    }
+
+    /// Your Library's chips in a list `width` across: a second row when one can't hold them all.
+    fn side_chips(&self, width: f32) -> El<'_> {
+        let mut rows: Vec<Vec<SideFilter>> = vec![Vec::new()];
+        let mut x = 0.0;
+        for f in self.side_filters() {
+            let w = w::text_width(f.label(), th::BUTTON_SM).ceil() + 2.0 * th::S12;
+            if x > 0.0 && x + th::S8 + w > width - th::S16 - th::S8 {
+                rows.push(Vec::new());
+                x = 0.0;
+            }
+            x += w + if x > 0.0 { th::S8 } else { 0.0 };
+            if let Some(r) = rows.last_mut() {
+                r.push(f);
+            }
+        }
+        let chips = rows.into_iter().map(|r| {
+            let sel = r.iter().position(|f| *f == self.side_filter).unwrap_or(usize::MAX);
+            let options = r.into_iter().map(|f| {
                 // A second press on the chosen chip shows everything again.
                 let to = if f == self.side_filter { SideFilter::All } else { f };
                 (f.label(), Some(Message::SideFilter(to)))
-            }),
-            sel,
-            TabsLook::Chips,
-        );
-        let head: El<'_> = self.tour_at(Stop::Library, Side::Below, title.into());
-        let mut body = column![head];
-        if filters.len() > 1 {
-            body = body.push(container(chips).padding(Padding { left: th::S16, bottom: th::S8, ..Padding::ZERO }));
-        }
-        panel(body.push(self.side_list(false))).width(th::SIDEBAR_W).into()
+            });
+            fx::tabs(options, sel, TabsLook::Chips).into()
+        });
+        container(column(chips).spacing(th::S8)).padding(Padding { left: th::S16, bottom: th::S8, ..Padding::ZERO }).into()
     }
 
     /// What Your Library lists under the chosen chip, in order.
@@ -255,6 +272,15 @@ impl App {
             v.extend(self.my_playlists.ready().map_or(&[][..], |l| l.as_slice()).iter().map(|p| Route::MyPlaylist(p.id.clone())));
             v.extend(self.social.with_me.iter().filter_map(|x| x.id.clone().map(Route::MyPlaylist).or_else(|| x.code.clone().map(Route::SharedList))));
         }
+        if f == SideFilter::Books {
+            v.extend(self.books.shelves.books.iter().map(|b| Route::Book(b.id.clone())));
+            if self.books.shelves.state == tapedeck_core::BookState::Expired {
+                v.push(Route::Settings);
+            }
+        }
+        if f == SideFilter::Podcasts {
+            v.extend(self.books.shelves.podcasts.iter().map(|s| Route::Podcast(s.id.clone())));
+        }
         if matches!(f, SideFilter::All | SideFilter::Albums) {
             v.extend(self.side_albums.iter().filter_map(|t| t.album_id.clone()).map(Route::Album));
         }
@@ -265,7 +291,13 @@ impl App {
     }
 
     fn side_list(&self, rail: bool) -> El<'_> {
-        let list = column(self.side_routes().into_iter().filter_map(|r| self.side_row(rail, r)));
+        let mut rows: Vec<El<'_>> = self.side_routes().into_iter().filter_map(|r| self.side_row(rail, r)).collect();
+        // With no chip chosen, what they are in the middle of comes after Liked Songs and Downloads.
+        if self.side_filter == SideFilter::All {
+            let at = rows.len().min(2);
+            rows.splice(at..at, self.books.shelves.going().into_iter().map(|b| self.side_book(rail, b)));
+        }
+        let list = column(rows);
         scrollable(container(list).padding(Padding { left: th::S8, right: th::S8, bottom: self.list_bottom() - th::S16, ..Padding::ZERO }))
             .on_scroll(Message::SideScrolled)
             .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
@@ -308,12 +340,31 @@ impl App {
                 let t = self.side_albums.iter().find(|t| t.album_id.as_ref() == Some(id))?;
                 self.side_item(rail, self.cover_of(t, PX_SHELF, d, th::R_COVER_SM), &t.title, format!("Album \u{b7} {}", t.artist_line()), r)
             }
+            Route::Book(id) => self.side_book(rail, self.books.shelves.books.iter().find(|b| b.id == *id)?),
+            Route::Podcast(id) => {
+                let s = self.books.shelves.podcasts.iter().find(|s| s.id == *id)?;
+                let sub = s.author.as_ref().map_or("Podcast".to_owned(), |a| format!("Podcast \u{b7} {a}"));
+                self.side_item(rail, self.side_cover(s.cover.as_ref()), &s.title, sub, r)
+            }
+            // Signed out of Audiobookshelf: the way back is in Settings.
+            Route::Settings => self.side_item(rail, tile_art(icon::LIBRARY, th::books_tile(), d), "Audiobookshelf", "Sign in again in Settings".to_owned(), r),
             Route::Artist(id) => {
                 let t = self.side_artists.iter().find(|t| t.artist_id.as_ref() == Some(id))?;
                 self.side_item(rail, self.cover_of(t, PX_SHELF, d, d / 2.0), &t.title, "Artist".to_owned(), r)
             }
             _ => return None,
         })
+    }
+
+    /// A book, or an episode they are in the middle of: how much is left of it, else who wrote it.
+    fn side_book<'a>(&'a self, rail: bool, b: &'a tapedeck_core::Book) -> El<'a> {
+        let kind = if b.show.is_some() { "Episode" } else { "Audiobook" };
+        let more = b.author.clone().filter(|_| !b.started()).unwrap_or_else(|| b.facts());
+        self.side_item(rail, self.side_cover(b.cover.as_ref()), &b.title, format!("{kind} \u{b7} {more}"), crate::books::page_of(b))
+    }
+
+    fn side_cover(&self, cover: Option<&String>) -> El<'_> {
+        w::cover(cover.map(|c| self.covers.get(&(c.clone(), PX_SHELF))), th::SIDE_COVER, th::R_COVER_SM, 1.0)
     }
 
     /// Your Library as a page of its own, for the phone layout (no sidebar there).
@@ -325,7 +376,12 @@ impl App {
             w::icon_button(icon::PLUS, th::ICON_390, th::TEXT_2, (!self.playlists_forbidden()).then_some(Message::NewPlaylist(None))),
         ]
         .align_y(iced::Center);
-        column![container(head).padding([th::S12, th::S16]), self.side_list(false)].into()
+        let mut page = column![container(head).padding([th::S12, th::S16])];
+        // Books and shows nobody has begun are only under their chips.
+        if self.side_filters().iter().any(|f| matches!(f, SideFilter::Books | SideFilter::Podcasts)) {
+            page = page.push(self.side_chips(self.window.width));
+        }
+        page.push(self.side_list(false)).into()
     }
 
     fn side_item<'a>(&'a self, rail: bool, art: El<'a>, name: &'a str, sub: String, route: Route) -> El<'a> {
@@ -386,6 +442,14 @@ impl App {
                 0
             }
         };
+        let chapters = self.playing_chapters(ON_PANEL);
+        if !chapters.is_empty() {
+            col = col.push(Space::new().height(th::S16)).push(label("Chapters".to_owned())).push(column(chapters));
+        }
+        // Nothing follows a book by itself: with nothing queued the list ends here.
+        if self.book_on().is_some() && self.queue.tracks().len() <= start {
+            return col.padding(Padding { left: th::S8, right: th::S8, bottom: th::S16, ..Padding::ZERO }).into();
+        }
         let next = self.queue.tracks().iter().enumerate().skip(start).take(th::RIGHT_ROWS);
         let from = self.playing_from.as_deref().map_or("Next up".to_owned(), |f| format!("Next from: {f}"));
         // Edit opens the whole queue: reorder, clear, Autoplay. Always there, or an empty queue has no way in.
@@ -449,6 +513,12 @@ impl App {
                 )
                 .push(Space::new().height(th::S16));
         }
+        let chapters = self.playing_chapters(ON_PANEL);
+        if !chapters.is_empty() {
+            // The rows' own padding hangs over the panel's inset, so they line up with the title.
+            let rows = container(column(chapters)).padding(Padding { right: -th::S8, left: -th::S8, ..Padding::ZERO });
+            col = col.push(w::t("Chapters", th::TILE, th::TEXT)).push(Space::new().height(th::S8)).push(rows).push(Space::new().height(th::S16));
+        }
         if let Some((k, n)) = self.queue.current_index().and_then(|i| self.queue.tracks().get(i + 1).map(|n| (i + 1, n))) {
             let head = row![
                 w::t("Next in queue", th::TILE, th::TEXT),
@@ -484,28 +554,42 @@ impl App {
                 .into()
         };
         let (rep, _) = super::repeat_look(self.queue.repeat());
-        let transport = row![
-            quiet_icon(icon::SHUFFLE, th::ICON, self.queue.shuffled(), has.then_some(Message::ShuffleQueue)),
-            step(icon::SKIP_BACK, Message::Prev),
-            fx::play_pause(self.audio.is_playing(), th::PLAYER_PLAY, th::ICON, false, Message::TogglePlay),
-            step(icon::SKIP_FORWARD, Message::Next),
-            quiet_icon(rep, th::ICON, self.queue.repeat() != tapedeck_core::Repeat::Off, Some(Message::CycleRepeat)),
-        ]
+        let play = fx::play_pause(self.audio.is_playing(), th::PLAYER_PLAY, th::ICON, false, Message::TogglePlay);
+        let book = self.book_on().is_some();
+        let transport = if book {
+            row![
+                self.speed_button(th::TILE, th::ICON_BUTTON),
+                self.jump_button(true, th::ICON_390, th::ICON_BUTTON, th::TEXT_2),
+                play,
+                self.jump_button(false, th::ICON_390, th::ICON_BUTTON, th::TEXT_2),
+                // Repeat is for songs; its place keeps Play in the middle.
+                Space::new().width(self.speed_width(th::TILE, th::ICON_BUTTON)),
+            ]
+        } else {
+            row![
+                quiet_icon(icon::SHUFFLE, th::ICON, self.queue.shuffled(), has.then_some(Message::ShuffleQueue)),
+                step(icon::SKIP_BACK, Message::Prev),
+                play,
+                step(icon::SKIP_FORWARD, Message::Next),
+                quiet_icon(rep, th::ICON, self.queue.repeat() != tapedeck_core::Repeat::Off, Some(Message::CycleRepeat)),
+            ]
+        }
         .spacing(th::S8)
         .align_y(iced::Center);
-        let time = |s: String| container(w::t(s, th::SECONDARY_SM, th::TEXT_2)).width(th::TIME_COL);
+        let time = |s: String| container(w::t(s, th::SECONDARY_SM, th::TEXT_2)).width(if book { th::TIME_COL_BOOK } else { th::TIME_COL });
         let seek = row![
-            time(if has { w::fmt_time(self.shown_position()) } else { "-:--".to_owned() }).align_x(iced::alignment::Horizontal::Right),
+            time(if has { self.play_time(self.shown_position()) } else { "-:--".to_owned() }).align_x(iced::alignment::Horizontal::Right),
             w::seek(self.shown_position(), dur),
-            time(if has { w::fmt_time(dur) } else { "-:--".to_owned() }),
+            time(if has { self.play_time(dur) } else { "-:--".to_owned() }),
         ]
         .spacing(th::S8)
         .align_y(iced::Center);
         let centre = column![transport, seek].align_x(iced::Center).max_width(th::PLAYER_SEEK_MAX);
 
         let right_on = self.right_shown();
+        let lyrics: El<'_> = if book { Space::new().into() } else { quiet_icon(icon::MIC, th::ICON, false, Some(Message::Go(Route::NowPlaying))) };
         let mut right = row![
-            self.tour_at(Stop::Lyrics, Side::Above, quiet_icon(icon::MIC, th::ICON, false, Some(Message::Go(Route::NowPlaying)))),
+            self.tour_at(Stop::Lyrics, Side::Above, lyrics),
             quiet_icon(icon::QUEUE, th::ICON, right_on == Some(RightPanel::Queue) || self.route == Route::Queue, Some(Message::ShowRight(RightPanel::Queue))),
             self.sleep_button(th::ICON, th::ICON_BUTTON),
             self.volume_button(th::ICON),

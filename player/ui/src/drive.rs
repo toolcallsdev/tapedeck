@@ -37,6 +37,8 @@ struct Drive {
     /// The interface asked for another frame.
     wants_frame: bool,
     size: Size,
+    /// What the app asked to be done, for a test that does it (`None`: it is thrown away).
+    kept: Option<Vec<Task<Message>>>,
 }
 
 impl Drive {
@@ -47,7 +49,7 @@ impl Drive {
         let r = rt
             .block_on(<iced::Renderer as iced::advanced::renderer::Headless>::new(th::SANS, iced::Pixels(16.0), Some("tiny-skia")))
             .expect("a renderer without a window");
-        Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size }
+        Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size, kept: None }
     }
 
     fn send(&mut self, events: &[Event]) {
@@ -60,8 +62,15 @@ impl Drive {
         };
         self.cache = ui.into_cache();
         for m in out {
-            let _ = self.app.update(m);
+            let t = self.app.update(m);
+            self.keep(t);
             self.wants_frame = true;
+        }
+    }
+
+    fn keep(&mut self, t: Task<Message>) {
+        if let Some(k) = &mut self.kept {
+            k.push(t);
         }
     }
 

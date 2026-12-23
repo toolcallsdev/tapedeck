@@ -1,3 +1,4 @@
+use crate::books::{Book, BookAccount, Shelves, Show};
 use crate::types::*;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -126,9 +127,15 @@ impl Client {
         u.into()
     }
 
+    /// File `n` of a book, for the native streamer (see [`Client::stream_url`]).
+    pub fn book_audio_url(&self, id: &str, n: usize) -> String {
+        let q = self.token.as_deref().map(|t| ("t", t));
+        self.url(&format!("api/books/{}/audio/{n}", book_id(id)), q.as_slice()).into()
+    }
+
     /// Cover art proxied through the server (Google never sees the client), sized `px`.
-    /// A person's picture (`/api/avatars/…`) comes from the server itself; anything else, whatever it looks like,
-    /// goes through the proxy, so the token only ever travels to this server.
+    /// A person's picture (`/api/avatars/…`) and a book's cover (`/api/books/…/cover`) come from the server itself;
+    /// anything else, whatever it looks like, goes through the proxy, so the token only ever travels to this server.
     pub fn cover_url(&self, cover: &str, px: u32) -> String {
         if let Some(rest) = cover.strip_prefix("/api/avatars/") {
             let (who, version) = rest.split_once("?v=").unwrap_or((rest, ""));
@@ -141,6 +148,16 @@ impl Client {
             }
         }
         let px = px.to_string();
+        if let Some((id, version)) = cover.strip_prefix("/api/books/").and_then(|r| r.split_once("/cover?v="))
+            && !id.is_empty()
+            && book_id(id) == id
+        {
+            let mut q = vec![("v", version), ("s", px.as_str())];
+            if let Some(t) = &self.token {
+                q.push(("t", t));
+            }
+            return self.url(&format!("api/books/{id}/cover"), &q).into();
+        }
         let mut q = vec![("u", cover), ("s", px.as_str())];
         if let Some(t) = &self.token {
             q.push(("t", t));
@@ -753,6 +770,42 @@ impl Client {
         self.social("POST", &format!("jams/{id}/leave"), None).await
     }
 
+    // ---- Audiobooks and podcasts from the person's Audiobookshelf (people only; agents get 403) ----
+
+    pub async fn book_account(&self) -> Result<BookAccount, Error> {
+        self.ask(reqwest::Method::GET, "api/audiobookshelf", &[], None).await
+    }
+
+    /// Sign in to Audiobookshelf. `url` is its address, for those who may choose it.
+    pub async fn book_sign_in(&self, url: Option<&str>, username: &str, password: &str) -> Result<BookAccount, Error> {
+        let mut body = json!({ "username": username, "password": password });
+        if let Some(u) = url {
+            body["url"] = json!(u);
+        }
+        self.ask(reqwest::Method::PUT, "api/audiobookshelf", &[], Some(body)).await
+    }
+
+    pub async fn book_sign_out(&self) -> Result<BookAccount, Error> {
+        self.ask(reqwest::Method::DELETE, "api/audiobookshelf", &[], None).await
+    }
+
+    pub async fn books(&self) -> Result<Shelves, Error> {
+        self.ask(reqwest::Method::GET, "api/books", &[], None).await
+    }
+
+    pub async fn book(&self, id: &str) -> Result<Book, Error> {
+        self.ask(reqwest::Method::GET, &format!("api/books/{}", book_id(id)), &[], None).await
+    }
+
+    pub async fn podcast(&self, id: &str) -> Result<Show, Error> {
+        self.ask(reqwest::Method::GET, &format!("api/podcasts/{}", book_id(id)), &[], None).await
+    }
+
+    /// The listener is `at` this second of the book, after `listened` seconds of listening since the last report.
+    pub async fn keep_place(&self, id: &str, at: f64, listened: f64) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::POST, &place_path(id), &[], Some(place_body(at, listened))).await
+    }
+
     // ---- Tapedeck's own playlists (people only; agents get 403) ----------------------------
 
     pub async fn my_playlists(&self) -> Result<Vec<MyPlaylistRow>, Error> {
@@ -857,6 +910,20 @@ impl Client {
     }
 }
 
+/// Only what a book's or a show's id is made of (`<show>.<episode>`), so none can reach another path with the token.
+fn book_id(id: &str) -> String {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    id.trim_matches('.').to_owned()
+}
+
+/// `POST /api/books/{id}/place`: its path and its body, also for the desktop app, which says it once more as it quits.
+pub fn place_path(id: &str) -> String {
+    format!("api/books/{}/place", book_id(id))
+}
+pub fn place_body(at: f64, listened: f64) -> serde_json::Value {
+    json!({ "at": (at * 10.0).round() / 10.0, "listened": listened })
+}
+
 /// How long a library upload of `size` bytes may take before it counts as stalled.
 pub fn upload_timeout(size: u64) -> std::time::Duration {
     std::time::Duration::from_secs(120 + size / (256 * 1024))
@@ -903,12 +970,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_books_sound_is_on_this_server() {
+        let c = Client::new("http://nas:4540", Some("se&cret".into())).unwrap();
+        assert_eq!(c.book_audio_url("a-1.b_2", 3), "http://nas:4540/api/books/a-1.b_2/audio/3?t=se%26cret");
+        assert_eq!(c.book_audio_url("../../x", 0), "http://nas:4540/api/books/x/audio/0?t=se%26cret");
+        assert_eq!(c.without_token().book_audio_url("a", 0), "http://nas:4540/api/books/a/audio/0");
+    }
+
     /// A cover is a string another person can send (a shared playlist): none of these may take the token elsewhere.
     #[test]
     fn covers_never_take_the_token_to_another_host() {
         let c = Client::new("http://nas:4540", Some("secret".into())).unwrap();
         assert_eq!(c.cover_url("/api/avatars/sara?v=abc", 96), "http://nas:4540/api/avatars/sara?v=abc&t=secret");
-        for bad in ["/https://evil.example/x.jpg", "///evil.example/x", "//evil.example", "/api/avatars//evil.example/x", "/api/avatars/../../x", "/api/avatars/http://evil.example", "https://evil.example/x"] {
+        assert_eq!(c.cover_url("/api/books/3e70-cf.4/cover?v=17", 96), "http://nas:4540/api/books/3e70-cf.4/cover?v=17&s=96&t=secret");
+        for bad in ["/api/books/../../x/cover?v=1", "/api/books//evil.example/cover?v=1", "/api/books/../cover?v=1", "/https://evil.example/x.jpg", "///evil.example/x", "//evil.example", "/api/avatars//evil.example/x", "/api/avatars/../../x", "/api/avatars/http://evil.example", "https://evil.example/x"] {
             let u = Url::parse(&c.cover_url(bad, 96)).unwrap();
             assert_eq!((u.host_str(), u.path()), (Some("nas"), "/api/cover"), "{bad}");
         }

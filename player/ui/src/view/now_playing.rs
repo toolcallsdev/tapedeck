@@ -2,6 +2,7 @@
 //! that follow the song on the right, on the cover's own colours, blurred.
 
 use super::El;
+use super::books::ON_PLAYER;
 use crate::app::{App, Load, Message, NowPlace, NpTab};
 use crate::covers::{PX_LARGE, PX_SMALL, Slot};
 use crate::fx::{self, Look, TabsLook};
@@ -17,11 +18,15 @@ impl App {
         let no_lyrics = matches!(lyrics, Some(Load::Ready(None)) | Some(Load::Failed(_)));
         let d = self.full_cover();
         let side = self.window.width * th::FULL_SIDE;
-        let body: El<'_> = if self.np_tab == NpTab::Lyrics && no_lyrics {
+        let tab = self.shown_tab();
+        // A book has chapters and no lyrics; one long recording with nothing queued after it has neither.
+        let book = self.book_on().is_some();
+        let bare = book && self.chapters_listed() == 0 && self.upcoming().next().is_none();
+        let body: El<'_> = if (tab == NpTab::Lyrics && no_lyrics) || bare {
             // Nothing to sing along to: the cover takes the middle, as in Apple Music.
             container(self.full_left(d)).center(Length::Fill).into()
         } else {
-            let right: El<'_> = match self.np_tab {
+            let right: El<'_> = match tab {
                 NpTab::Lyrics => self.lyrics_block(),
                 NpTab::UpNext => self.full_up_next(),
             };
@@ -34,11 +39,16 @@ impl App {
         let round = |g: char, on: Message| -> El<'_> {
             fx::press(container(w::ico(g, th::ICON, th::TEXT)).center(th::ICON_BUTTON), Some(on)).fills(th::FILL_2, th::FILL_3, th::FILL_1, th::R_PILL).into()
         };
-        let tabs = fx::tabs(
-            [("Lyrics", Some(Message::NowPlayingTab(NpTab::Lyrics))), ("Up next", Some(Message::NowPlayingTab(NpTab::UpNext)))],
-            usize::from(self.np_tab == NpTab::UpNext),
-            TabsLook::Segment,
-        );
+        let tabs: El<'_> = if book {
+            Space::new().into()
+        } else {
+            fx::tabs(
+                [("Lyrics", Some(Message::NowPlayingTab(NpTab::Lyrics))), ("Up next", Some(Message::NowPlayingTab(NpTab::UpNext)))],
+                usize::from(self.np_tab == NpTab::UpNext),
+                TabsLook::Segment,
+            )
+            .into()
+        };
         let top = row![
             Space::new().width(if self.traffic_lights { th::LIGHTS_W } else { th::S8 }),
             round(icon::CARET_DOWN, Message::Back),
@@ -50,6 +60,11 @@ impl App {
         .padding([0.0, th::S12]);
         let top = mouse_area(container(top).width(Length::Fill)).on_press(Message::WindowDrag).on_double_click(Message::WindowZoom);
         stack![self.backdrop(), body, top].into()
+    }
+
+    /// What the full-screen player shows beside the cover: a book has no lyrics.
+    pub(crate) fn shown_tab(&self) -> NpTab {
+        if self.book_on().is_some() { NpTab::UpNext } else { self.np_tab }
     }
 
     /// Side of the cover: what the window's height leaves above the controls, inside the left half.
@@ -110,7 +125,11 @@ impl App {
         };
         let dur = self.duration();
         let has = cur.is_some();
+        let book = self.book_on().is_some();
         let step = |g: char, on: Message| -> El<'_> {
+            if book {
+                return self.jump_button(matches!(on, Message::Prev), th::ICON_TRANSPORT_390, th::TOUCH_TRANSPORT, th::TEXT);
+            }
             fx::press(container(w::ico_fill(g, th::ICON_TRANSPORT_390, th::fade(th::TEXT, if has { 1.0 } else { th::DISABLED }))).center(th::TOUCH_TRANSPORT), has.then_some(on))
                 .look(|h, _| Look { bg: Some(th::fade(th::FILL_1, h)), border: th::radius(th::TOUCH_TRANSPORT / 2.0), ..Look::default() })
                 .into()
@@ -124,13 +143,13 @@ impl App {
             Space::new().height(th::S12),
             w::seek(self.shown_position(), dur),
             row![
-                time(if has { w::fmt_time(self.shown_position()) } else { String::new() }),
+                time(if has { self.play_time(self.shown_position()) } else { String::new() }),
                 Space::new().width(Length::Fill),
-                time(if has && dur > 0.0 { format!("-{}", w::fmt_time(left)) } else { String::new() }),
+                time(if has && dur > 0.0 { format!("-{}", self.play_time(left)) } else { String::new() }),
             ],
             Space::new().height(th::S4),
             row![
-                self.repeat_button(th::ICON_390, th::TOUCH),
+                if book { self.speed_button(th::BRAND, th::TOUCH) } else { self.repeat_button(th::ICON_390, th::TOUCH) },
                 Space::new().width(Length::Fill),
                 step(icon::SKIP_BACK, Message::Prev),
                 Space::new().width(th::S16),
@@ -215,7 +234,16 @@ impl App {
         } else {
             Space::new().into()
         };
-        super::detail::plain_scroll(column![Space::new().height(th::LYRIC_PAD), head, empty, column(rows), Space::new().height(th::S24)])
+        // A book's chapters come first, and what was queued after it only when something was.
+        let chapters = self.playing_chapters(ON_PLAYER);
+        let mut list = column![Space::new().height(th::LYRIC_PAD)];
+        if !chapters.is_empty() {
+            list = list.push(container(w::t("Chapters", th::SECTION, th::TEXT)).padding(Padding { left: th::S12, bottom: th::S12, ..Padding::ZERO })).push(column(chapters)).push(Space::new().height(th::S24));
+        }
+        if self.book_on().is_none() || self.queue.tracks().len() > start {
+            list = list.push(head).push(empty).push(column(rows));
+        }
+        super::detail::plain_scroll(list.push(Space::new().height(th::S24)))
     }
 }
 

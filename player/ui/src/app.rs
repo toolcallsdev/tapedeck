@@ -2077,12 +2077,22 @@ impl App {
     /// the playlists' covers and the artists played most.
     fn load_sidebar(&mut self) -> Task<Message> {
         let session = self.session_gen;
-        let (a, c) = (self.client.clone(), self.client.clone());
+        let a = self.client.clone();
         Task::batch([
             Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             self.load_likes(),
-            Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
+            self.load_profile(),
         ])
+    }
+
+    fn load_profile(&self) -> Task<Message> {
+        let (session, c) = (self.session_gen, self.client.clone());
+        Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
+    }
+
+    /// What is made from the listening history: Home, and the artists played most in Your Library.
+    fn load_from_history(&mut self) -> Task<Message> {
+        Task::batch([self.load_feed(false), self.load_profile()])
     }
 
     /// The liked songs. What the answer says about a heart counts unless that heart changes from now on, or its press is
@@ -3342,7 +3352,7 @@ impl App {
             Message::RefreshFeed => self.load_feed(true),
             Message::FeedLoaded(session, ..) if session != self.session_gen => Task::none(),
             // From before the last song was taken out of the history: Home is asked for once more, now that they are gone.
-            Message::FeedLoaded(_, seq, _) if seq < self.feed_from => if seq == self.feed_seq { self.load_feed(false) } else { Task::none() },
+            Message::FeedLoaded(_, seq, _) if seq < self.feed_from => if seq == self.feed_seq { self.load_from_history() } else { Task::none() },
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
@@ -4360,6 +4370,7 @@ impl App {
                     self.history_list = Load::Ready(Vec::new());
                     self.layout_history();
                     self.feed = Load::Idle;
+                    self.feed_from = self.feed_seq + 1;
                     self.not_for_me = None;
                     if let Load::Ready(l) = &mut self.turned_down {
                         l.clear();
@@ -4371,7 +4382,7 @@ impl App {
                         p.has_visitor_id = false;
                     }
                     let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
-                    Task::batch([said, self.load_feed(false)])
+                    Task::batch([said, self.load_from_history()])
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
                     a.toast(needs_update(&e, "clear your taste").unwrap_or_else(|| format!("Reset failed: {e}")))
@@ -4659,7 +4670,7 @@ impl App {
                     }
                     // On any page: "Don't recommend this" knows the mix that plays by it. One request at a time, however many songs
                     // go: each waits in the server for a new Home. The answer to one from before asks again.
-                    if self.feed_out { Task::none() } else { self.load_feed(false) }
+                    if self.feed_out { Task::none() } else { self.load_from_history() }
                 }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),

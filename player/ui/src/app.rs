@@ -7682,23 +7682,30 @@ mod tests {
         assert!(app.feed.ready().is_some());
     }
 
-    /// A new Home that comes by itself would empty the page of a mix it no longer has, or put another song under an open menu.
+    /// A new Home that comes by itself would change or empty the page of an open mix, or put another song under an open menu.
     #[test]
     fn a_new_home_leaves_an_open_mix_and_an_open_menu_alone() {
-        for (page, menu) in [(Route::Shelf("moment".into()), None), (Route::Discover, Some(Menu::Shelf(0, 2)))] {
+        let mix = || Route::Shelf("moment".into());
+        // `left`: how many of the mix's 8 songs the new Home has. None: the mix is gone.
+        for (page, menu, left) in [(mix(), None, 0), (mix(), None, 3), (Route::Discover, Some(Menu::Shelf(0, 2)), 0)] {
             let (mut app, _) = test_app();
             let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
-            let shelves = |app: &App| app.feed.ready().map(|f| f.shelves.len());
-            let newer = || Feed { shelves: feed().shelves.into_iter().take(1).collect(), ..feed() };
+            let songs = |app: &App| app.feed.ready().map(|f| f.shelves.iter().map(|s| s.items.len()).collect::<Vec<_>>());
+            let newer = || {
+                let mut f = feed();
+                f.shelves[1].items.truncate(left);
+                f.shelves.retain(|s| !s.items.is_empty());
+                f
+            };
             for m in [Message::Go(Route::Discover), Message::Go(page.clone()), Message::OpenMenu(menu)] {
                 let _ = app.update(m);
             }
             let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer())));
-            assert_eq!(shelves(&app), Some(2), "{page:?}");
+            assert_eq!(songs(&app), Some(vec![9, 8]), "{page:?}");
             // Refresh is pressed for a new one.
             let _ = app.update(Message::RefreshFeed);
             let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer())));
-            assert_eq!(shelves(&app), Some(1), "{page:?}");
+            assert_eq!(songs(&app), Some(if left > 0 { vec![9, left] } else { vec![9] }), "{page:?}");
         }
     }
 
@@ -7716,6 +7723,33 @@ mod tests {
         let _ = app.update(Message::Go(Route::Discover));
         let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer)));
         assert_eq!(app.focus, None);
+    }
+
+    /// In the row of mixes the outline is on a mix. Return must not play another one, or one while nothing is outlined.
+    #[test]
+    fn a_new_home_does_not_move_the_outline_to_another_mix() {
+        let shelf = |id: &&str| tapedeck_core::Shelf { id: (*id).into(), title: (*id).into(), subtitle: None, items: vec![song(id, "c")] };
+        let home = |ids: &[&str]| Feed { generated: 0.0, cold_start: false, shelves: ids.iter().map(shelf).collect() };
+        let outlined = |page: Route, cleared: bool, newer: &[&str]| {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(home(&["genius-mix", "listen-again", "mix-a", "mix-b"]))));
+            let _ = app.update(Message::Focus(Some((2, 1)))); // mix-b
+            for r in [Route::Discover, page] {
+                let _ = app.update(Message::Go(r));
+            }
+            if cleared {
+                let _ = app.update(Message::TasteReset(0, Ok(Default::default())));
+            }
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(home(newer))));
+            app.focus
+        };
+        // The answer can also come when the queue is open, which has an outline of its own.
+        for page in [Route::Discover, Route::Queue] {
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "listen-again", "mix-a", "mix-b", "moment"]), Some((2, 1)), "it is where it was");
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "listen-again", "mix-b", "mix-a"]), None, "the mixes changed places");
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "mix-a", "mix-b"]), None, "a row before them is gone");
+            assert_eq!(outlined(page, true, &["genius-mix", "mix-a", "mix-b"]), None, "Home was empty in between");
+        }
     }
 
     /// "Don't recommend this" in Quick picks: the song that moves up into the last place has its cover.

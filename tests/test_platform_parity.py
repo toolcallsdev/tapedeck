@@ -220,6 +220,6 @@ def test_the_screens_every_system_draws_do_not_call_the_computer_a_mac():
     said = {}
     for f in sorted((REPO / "player" / "ui" / "src").rglob("*.rs")):
         shown = without_comments(f.read_text(encoding="utf-8")).split("#[cfg(test)]\nmod ")[0]
-        if texts := re.findall(r".*\b(?:this|the|your) Mac\b(?! app).*", shown, re.IGNORECASE):
+        if texts := re.findall(r".*\b(?:this|the|your) Mac\b.*", shown, re.IGNORECASE):
             said[f.relative_to(REPO).as_posix()] = texts
     assert not said

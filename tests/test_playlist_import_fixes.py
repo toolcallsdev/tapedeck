@@ -202,7 +202,7 @@ def import_thirty(deck_env, monkeypatch):
     monkeypatch.setattr(importer, "TRY_AGAIN", (0, 0))
     find = deck_env.match
 
-    def run(trouble, count=30):
+    def run(trouble, count=30, into=None):
         def match(want):
             trouble(want.title)
             return find(want)
@@ -211,7 +211,7 @@ def import_thirty(deck_env, monkeypatch):
         monkeypatch.setattr(spotify, "fetch", lambda ref: ("Road trip", songs, False))
         monkeypatch.setattr(deck_env, "match", match)
         deck = service.Deck("owner")
-        pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")["id"]
+        pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", into)["id"]
         service.wait_imports()
         return deck.my_playlist(pid)
     return run
@@ -232,6 +232,20 @@ def test_an_import_youtube_music_stops_answering_fails_and_blames_no_song(import
     got = import_thirty(trouble, count)
     assert [i["track"]["title"] for i in got["items"]] == [f"Song {i}" for i in range(first)], "what was found stays"
     assert (got["state"], got["missed"]) == ("failed", []), "Retry, and no song called missing"
+
+
+def test_retry_after_an_outage_goes_on_from_the_first_song_without_an_answer(import_thirty):
+    """Song 15 was found while it began. Retry adds at the end, so 13 and 14 would stand behind it for good."""
+    def trouble(title):
+        if int(title.split()[1]) in (13, 14, *range(16, 30)):
+            raise OFFLINE
+
+    stopped = import_thirty(trouble)
+    Store().add_playlist_items(stopped["id"], [{"video_id": "ooooooooooo", "title": "My own", "artists": ["Me"]}])
+    got = import_thirty(lambda title: None, into=stopped["id"])
+    assert (got["id"], got["state"], got["missed"]) == (stopped["id"], "ready", [])
+    assert [i["track"]["title"] for i in got["items"]] == [
+        *[f"Song {i}" for i in range(13)], "My own", *[f"Song {i}" for i in range(13, 30)]]
 
 
 def test_songs_that_got_no_answer_are_asked_for_again_and_keep_their_place(import_thirty):

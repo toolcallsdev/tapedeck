@@ -132,7 +132,7 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
     `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
     the import goes on. When YouTube Music stops answering, or no answer can be read, the playlist ends as "failed"
-    with what was found so far, and a song whose lookup failed is not called missing. A song the playlist held before
+    with what was found up to there, and a song whose lookup failed is not called missing. A song the playlist held before
     (Retry of a stopped import) is not added again.
     If the playlist is deleted meanwhile, the import stops."""
     if resolve is None:
@@ -205,6 +205,9 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                 # has a batch to itself. Two without an answer, or a batch where every lookup failed, is not.
                 down = hits.count(NO_ANSWER) > 1 or (
                     all(hit in (NO_ANSWER, BROKEN) for hit in hits) and not (i and hits == [BROKEN]))
+                if down:  # Retry adds the rest at the end: what was found behind the first song without an answer waits for it too
+                    first = next(n for n, hit in enumerate(hits) if hit in (NO_ANSWER, BROKEN))
+                    chunk, hits = chunk[:first], hits[:first]
                 found = []
                 for want, hit in zip(chunk, hits, strict=True):
                     if isinstance(hit, dict) and hit.get("video_id"):

@@ -1208,6 +1208,7 @@ const jam = { on: false, align() {} };
 const current = () => null;
 const sleepTick = () => {};
 const resumeStopped = () => {};
+const TOKEN = "";  // nobody is signed in: nothing of theirs to ask for again
 const reachable = async () => true;
 const route = () => (++routed);
 const checkSetup = () => (++setupChecked);

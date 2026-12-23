@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 WEB = Path(__file__).parents[1] / "src/tapedeck/web"
-SRC = "\n".join((WEB / f).read_text() for f in ("app.js", "people.js", "social.js"))
+SRC = "\n".join((WEB / f).read_text() for f in ("app.js", "people.js", "settings.js", "social.js"))
 NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
@@ -22,8 +22,8 @@ def fn(name: str) -> str:
 
 
 def const(name: str) -> str:
-    """A one-line top-level `const name = ...;`, as written."""
-    m = re.search(rf"^const {name} = .*$", SRC, re.MULTILINE)
+    """Top-level `const name = ...;`, as written: one line, or a block that ends at the first line that is just `};`."""
+    m = re.search(rf"^const {name} = (?:[^\n]*;(?: *//[^\n]*)?$|.*?^}};$)", SRC, re.MULTILINE | re.DOTALL)
     assert m, f"the web app has no const {name}"
     return m.group(0) + "\n"
 
@@ -44,38 +44,44 @@ async function fetch(path, opts = {}) {
     server.likes[event === "like" ? "add" : "delete"](track.video_id);
   }
   const answer = { "/api/my/import": server.job, "/api/my/playlists": server.playlists, "/api/likes": [...server.likes].map(song), "/api/library": [],
-    "/api/social/playlists": { with_me: [] }, "/api/profile": { playlists: [], top_artists: [] } }[path.split("?")[0]];
+    "/api/social/playlists": { with_me: [] }, "/api/health": { name: "tapedeck", host: "mac" },
+    "/api/whoami": { scope: "owner", role: "owner", account: "maya", display_name: "Maya" }, "/api/backrooms": { connected: true }, "/api/profile": { playlists: [], top_artists: [] } }[path.split("?")[0]];
   return { ok: true, status: 200, json: async () => structuredClone(answer) };
 }
 const settle = async () => { for (let k = 0; k < 40; k++) await new Promise((r) => setImmediate(r)); };
 const timers = new Map();
 let timerId = 0;
-const setTimeout = (f) => { timers.set(++timerId, f); return timerId; }, clearTimeout = (id) => timers.delete(id);
-const later = async () => { const now = [...timers.values()]; timers.clear(); for (const f of now) f(); await settle(); };
+const setTimeout = (f) => { const id = ++timerId; timers.set(id, () => { timers.delete(id); f(); }); return id; }, clearTimeout = (id) => timers.delete(id);
+const setInterval = (f) => { timers.set(++timerId, f); return timerId; }, clearInterval = clearTimeout;
+const later = async () => { for (const f of [...timers.values()]) f(); await settle(); };
 
 const element = () => ({ hidden: false, dataset: {}, shown: [], classList: { add() {}, remove() {}, toggle() {} }, addEventListener() {}, querySelectorAll: () => [],
   replaceChildren(...x) { this.shown = x; } });
 const h = (tag, attrs = {}, ...kids) => Object.assign(element(), { text: attrs.text, shown: kids });
 const words = (x) => (x == null || x === false ? "" : typeof x === "string" ? x : Array.isArray(x) ? x.map(words).join(" ") : `${x.text || ""} ${words(x.shown)}`);
-const parts = {}, $ = (s) => (parts[s] ||= element()), view = element(), hearts = [{ dataset: { like: "harbour0000" }, on: false }];
+const parts = { "#offline": { hidden: true } }, $ = (s) => (parts[s] ||= element()), view = { ...element(), querySelector: () => null }, hearts = [{ dataset: { like: "harbour0000" }, on: false }];
 globalThis.document = { body: element(), querySelectorAll: (s) => (s.startsWith("[data-like") ? hearts : []) };
 globalThis.location = { hash: "#/discover" };
+globalThis.localStorage = { setItem() {} };
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
 const goTo = async (hash) => { location.hash = hash; route(); await settle(); };
 let sidebar = [];  // Your Library, as it was last drawn
 const renderLibrary = () => { sidebar = libraryRows().map((r) => r.name); }, setHeart = (b, on) => { b.on = on; };
-for (const name of ["setOffline", "signOut", "swrWrite", "drawTiles", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "closeMenu", "showField",
+for (const name of ["signOut", "swrRead", "swrWrite", "resumeStopped", "checkSetup", "startSocial", "updateIn", "drawMe", "offlineBannerText", "drawTiles", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "closeMenu", "showField",
   "pollBusy", "markLibrary", "moved", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection", "unreachableText", "fold", "current"]) globalThis[name] = () => null;
 let TOKEN = "maya", ME = null, pendingLink = null, adminTimer = null, activityTimer = null, importSending = false, importTimer = null, viewSeq = 0;
 const said = [], toast = (words, isError = false, action = null) => { said.push(isError ? "error" : words); undo = action && action.fn; };
 const likesPage = [], vLikes = () => likesPage.push(server.likes.has("harbour0000"));  // each time Liked Songs asks for its list: is the song in it?
 let undo = null;
 globalThis.CSS = { escape: String };
-const calm = { matches: true }, NAV = {}, HOST = "", IMPORT_GUIDE = [], SOCIAL = { withMe: [] }, likedMenu = null, ownedMenu = null;
+let HOST = "", healthTimer = null, healthInFlight = null;
+const calm = { matches: true }, NAV = {}, PROFILE = {}, NO = new Set(), IMPORT_GUIDE = [], SOCIAL = { withMe: [], link: null }, likedMenu = null, ownedMenu = null;
 const n = String, plural = (x, what) => `${x} ${what}`, PHONE = () => false, allowed = () => true;
 """
-CODE = ("".join(const(name) for name in ("MINE", "GONE", "LIB", "LIKED", "isLiked", "SAVING", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport"))
+CODE = ("".join(const(name) for name in ("MINE", "GONE", "LIB", "LIKED", "isLiked", "SAVING", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport", "reachable", "isAdmin"))
         + "".join(fn(name) for name in ("api", "loadPlaylists", "loadLibrary", "loadWithMe", "libraryRows", "importProgress", "importView", "route",
-                                      "plainError", "toggleLike", "saveLike", "showLiked")))
+                                      "plainError", "toggleLike", "saveLike", "showLiked",
+                                      "setOffline", "health", "checkHealth", "resetPlaylists", "loadMe", "loadBackrooms", "start")))
 
 
 def page(js: str):
@@ -140,3 +146,21 @@ def test_two_quick_presses_reach_the_server_in_order():
 def test_two_presses_that_were_not_saved_end_where_they_began():
     got = pressed(False, "server.up = false; toggleLike(t); toggleLike(t);")
     assert (got["heart"], got["server"], got["said"][2:]) == (False, False, ["error"])
+
+
+# The health check finds the server back, or any other request the page makes gets through first.
+@pytest.mark.parametrize("first", ["later()", "api('/api/jams')"], ids=["health check", "another request"])
+def test_opened_while_the_server_sleeps_everything_is_there_when_it_wakes(first):
+    got = page("""
+    const shown = () => ({ banner: !$("#offline").hidden, sidebar, heart: hearts[0].on, admin: isAdmin(), backrooms: !!SOCIAL.link });
+    server.playlists = [{ id: "td-1", name: "Road trip", count: 1, created: 1, state: "ready" }];
+    server.likes.add("harbour0000");
+    server.up = false;
+    start(); await settle();
+    const asleep = shown();
+    server.up = true;
+    await """ + first + """; await settle();
+    console.log(JSON.stringify({ asleep, awake: shown() }));
+    """)
+    assert got["asleep"] == {"banner": True, "sidebar": ["Liked Songs", "Downloads"], "heart": False, "admin": False, "backrooms": False}
+    assert got["awake"] == {"banner": False, "sidebar": ["Liked Songs", "Downloads", "Road trip"], "heart": True, "admin": True, "backrooms": True}

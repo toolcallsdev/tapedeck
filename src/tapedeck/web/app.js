@@ -2742,6 +2742,11 @@ function setOffline(off) {
   if (banner.hidden === !off) return;
   banner.hidden = !off;
   document.body.classList.toggle("offline-on", off);  // moves the page below the banner
+  if (off || !TOKEN) return;
+  if (!ME) loadMe();  // start() asked for all of this once: a page opened while the server slept has none of it yet
+  loadPlaylists();
+  loadLibrary();
+  loadBackrooms().catch(() => {});
 }
 // /api/health within 4 s; a sleeping Mac never answers, so a plain fetch could hang for a minute.
 async function health() {

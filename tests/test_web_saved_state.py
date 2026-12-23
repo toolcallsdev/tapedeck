@@ -33,7 +33,7 @@ PAGE = """
 const server = { likes: new Set(), playlists: [], items: [], job: null, up: true, saves: true };
 const held = [];
 const hold = (path) => { let go; held.push([path, new Promise((r) => { go = r; })]); return go; };  // the next answer to `path` waits for go()
-const song = (id = "harbour0000", title = "Harbour") => ({ kind: "song", video_id: id, title, artists: ["Juno Vale"], liked: server.likes.has(id) });
+const song = (id = "harbour0000", title = id[0].toUpperCase() + id.slice(1).replace(/0+$/, "")) => ({ kind: "song", video_id: id, title, artists: ["Juno Vale"], liked: server.likes.has(id) });
 async function fetch(path, opts = {}) {
   const k = held.findIndex(([p]) => p === path);
   if (k >= 0) await held.splice(k, 1)[0][1];
@@ -72,7 +72,7 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { on
 const goTo = async (hash) => { location.hash = hash; route(); await settle(); };
 let sidebar = [];  // Your Library, as it was last drawn
 const renderLibrary = () => { sidebar = libraryRows().map((r) => r.name); }, setHeart = (b, on) => { b.on = on; };
-for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "fold",
+for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "takeOffPage",
   "drawMe", "drawTiles", "showField", "markLibrary", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "moved",
   "songs", "songsAndTime", "roundButton", "moreButton",
   "offlineBannerText", "unreachableText", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection",
@@ -188,6 +188,66 @@ def test_an_empty_heart_likes_the_song_after_it_was_unliked_in_the_player():
     """)
     assert got["said"] == ["Removed from Liked Songs", "Added to Liked Songs"]
     assert (got["heart"], got["shown"], got["server"]) == (True, True, True)
+
+
+# Liked Songs as the page draws it: its rows and buttons can be found, pressed and taken away.
+LIKED_SONGS = """
+const inside = (el) => el.shown.flat(9).filter((x) => x && x.shown).flatMap((x) => [x, ...inside(x)]);
+const h = (tag, attrs = {}, ...kids) => ({ ...element(), ...attrs, shown: kids, style: { setProperty() {} }, contains: () => false,
+  matches(sel) { return sel.split(", ").includes(`.${(this.class || "").split(" ")[0]}`); },
+  querySelectorAll(sel) { return inside(this).filter((x) => x.matches(sel)); },
+  querySelector(sel) { return this.querySelectorAll(sel)[0]; },
+  closest(sel) { return inside(view).find((x) => x.matches(sel) && inside(x).includes(this)); },
+  get isConnected() { return inside(view).includes(this); },
+  remove() { const up = [view, ...inside(view)].find((x) => x.shown.flat(9).includes(this)); if (up) up.shown = up.shown.flat(9).filter((x) => x !== this); },
+  animate() { return (fading = {}); },
+  set textContent(words) { this.text = String(words); this.shown = []; } });
+let fading = null, plays = null;
+const view = h("main"), calm = { matches: true }, P = { queue: [], i: -1 }, jam = { on: false }, isNow = () => false, feedNow = () => null, mark = () => h("i");
+const [art, tile, bars, playGlyph, addButton, shuffleButton, backButton, fillButton, artistLink, albumLink, onRight] = Array(11).fill(mark);
+const playList = (list) => { plays = list.map((t) => t.video_id); }, playAll = playList, downloadAll = playList;
+const failed = (err) => { throw err; }, empty = (ic, title) => h("p", { text: title });
+const button = (label) => inside(view).find((x) => x["aria-label"] === label || x.title === label), press = (b) => b.onclick({ stopPropagation() {} });
+const playing = (b) => { press(b); return plays; }, rows = () => view.querySelectorAll(".song");
+const page = () => ({ rows: rows().map((x) => x.track.video_id), numbers: view.querySelectorAll(".num").map((x) => words(x).trim()), says: words(view.querySelector(".band-m")).trim() });
+""" + "".join(map(const, ("songKey", "unwanted", "wanted", "artistsOf", "heart", "minutes", "plural", "roundButton", "routeName", "songsHere", "noLikes"))) + "".join(map(fn, (
+    "songsAndTime", "playButton", "band", "songs", "showing", "vLikes", "toggleLike", "takeOffPage", "dontRecommend", "fold",
+))) + """
+["harbour0000", "lantern0000", "meadow00000"].forEach((id) => server.likes.add(id));
+location.hash = "#/library/likes";
+await vLikes();
+"""
+
+
+@pytest.mark.parametrize("off", ["press(heart(rows()[1].track))", "toggleLike(song('lantern0000'))", "dontRecommend(rows()[1].track)"],
+                         ids=["its heart", "the heart in the player", "don't recommend"])
+def test_a_song_that_leaves_liked_songs_leaves_its_count_and_play_too(off):
+    got = page(LIKED_SONGS + off + """; await settle();
+    console.log(JSON.stringify({ ...page(), play: playing(button("Play Liked Songs")), row: playing(rows()[0].querySelector(".n")), download: playing(button("Download all")) }));
+    """)
+    left = ["harbour0000", "meadow00000"]
+    assert got == {"rows": left, "numbers": ["1", "2"], "says": "2 songs", "play": left, "row": left, "download": left}
+
+
+def test_liked_songs_says_it_is_empty_after_the_last_one_left():
+    got = page(LIKED_SONGS + """
+    for (const row of rows()) press(heart(row.track));
+    await settle();
+    console.log(JSON.stringify(words(view)));
+    """)
+    assert "Songs you like will appear here" in got
+
+
+def test_the_last_song_that_leaves_liked_songs_leaves_the_next_page_alone():
+    got = page(LIKED_SONGS + """
+    for (const row of rows().slice(1)) press(heart(row.track));
+    calm.matches = false;
+    press(heart(rows()[0].track));
+    view.replaceChildren(h("p", { text: "Home" }));  // opened while the row still fades
+    fading.onfinish();
+    console.log(JSON.stringify(words(view).trim()));
+    """)
+    assert got == "Home"
 
 
 # The health check finds the server back, or any other request the page makes gets through first.

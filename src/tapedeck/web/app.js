@@ -1205,7 +1205,7 @@ function toggleLike(t, b = null) {
   const on = !isLiked(t);
   showLiked(t, on, b);
   // An unliked row leaves Liked Songs 120 ms later.
-  if (location.hash === "#/library/likes" && !on) document.querySelectorAll(`.song[data-vid="${CSS.escape(t.video_id)}"]`).forEach((r) => fold(r));
+  if (location.hash === "#/library/likes" && !on) takeOffPage((x) => x.video_id === t.video_id);
   toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: async () => { await toggleLike(t); if (location.hash === "#/library/likes") route(); } });
   return saveLike(t, on);
 }
@@ -1299,12 +1299,13 @@ async function recommendAgain(t) {
   NO.delete(t.video_id); NO.delete(songKey(t));
   dropFeedCache();
 }
-function takeOffPage() {
+// off(t): the songs that go. Liked Songs also loses the ones you unlike.
+function takeOffPage(off = unwanted) {
   const where = routeName(), liked = location.hash === "#/library/likes";
   if (where !== "discover" && where !== "mix" && !liked) return;
   const mine = document.activeElement;
   for (const el of view.querySelectorAll(".song, .card[data-vid]")) {
-    if (el.closest("#friends") || !el.track || !unwanted(el.track)) continue;
+    if (el.closest("#friends") || !el.track || !off(el.track)) continue;
     if (el.contains(mine)) { const next = el.nextElementSibling || el.previousElementSibling, b = next && (next.querySelector(".no") || next); if (b) b.focus({ preventScroll: true }); }
     const list = el.closest(".songs"), quick = el.closest(".quick");
     fold(el, () => {
@@ -1315,6 +1316,7 @@ function takeOffPage() {
       }
       if (list) list.querySelectorAll(".num").forEach((x, k) => { x.textContent = k + 1; });
       if (list && where === "mix") { const m = view.querySelector(".band-m"), left = [...list.querySelectorAll(".song")].map((x) => x.track), s = (feedNow() || { shelves: [] }).shelves.find((x) => x.title === view.querySelector(".band h1").textContent); if (m) m.textContent = mixFacts(s || {}, left); }
+      if (liked && list.isConnected) { const left = songsHere(); if (left.length) view.querySelector(".band-m").textContent = songsAndTime(left); else noLikes(); }
     });
   }
 }
@@ -1861,9 +1863,10 @@ const grid = (cards) => h("div", { class: "grid" }, cards);
 
 // Rows of songs. A press on a row plays it (from: what the list is called). alone: search results aren't a playlist, so a
 // song plays by itself and Autoplay picks what matches it. extra(t, i): more menu items for a row, as [icon, label, fn].
+// left(): the songs still in the list, on a page whose rows can leave.
 // picks: songs chosen for you, so a row has "Don't recommend this" beside its heart. by(i): who added a row, for a playlist people edit together. end(t, i): what stands in the time's place.
-function songs(tracks, { from = "", covers = true, album = true, artists = true, time = true, head = true, alone = false, picks = false, extra = null, by = null, end = null } = {}) {
-  const start = (i) => { const t = tracks[i], l = alone ? [t] : picks ? wanted(tracks, t) : tracks; if (isNow(t)) togglePlay(); else playList(l, l.indexOf(t), from); };
+function songs(tracks, { from = "", covers = true, album = true, artists = true, time = true, head = true, alone = false, picks = false, left = null, extra = null, by = null, end = null } = {}) {
+  const start = (i) => { const t = tracks[i], l = alone ? [t] : left ? left() : picks ? wanted(tracks, t) : tracks; if (isNow(t)) togglePlay(); else playList(l, l.indexOf(t), from); };
   const row = (t, i) => {
     const more = extra ? extra(t, i) : [], playable = !!t.video_id;
     const who = by && by(i);
@@ -1894,9 +1897,9 @@ function songsAndTime(ts) {
 
 // The top of every page of songs: a band in the cover's colour with the cover and a huge title, then a row of round
 // controls. Once it has scrolled away its play button and title stay in a bar at the top (.stick).
-function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], controls = [], notes = [], cls = "", back = true }) {
+function band({ kind, title, meta = null, picture, tint: colour = "", from = title, tracks = [], left = null, controls = [], notes = [], cls = "", back = true }) {
   const list = tracks.filter((t) => t.video_id), plays = () => !!current() && P.from === from && list.some(isNow);
-  const play = () => playAll(wanted(list), from), dots = controls.find((c) => c && c.menu), big = (c) => (list.length ? playButton(title, plays, play, c) : null);
+  const play = () => playAll(wanted(left ? left() : list), from), dots = controls.find((c) => c && c.menu), big = (c) => (list.length ? playButton(title, plays, play, c) : null);
   const head = h("header", { class: `band ${cls}` },
     h("div", { class: "band-top", oncontextmenu: dots ? onRight(dots.menu) : null }, h("div", { class: "band-art" }, picture), h("div", { class: "band-t" }, h("span", { class: "band-k", text: kind }), h("h1", { class: "fit", text: title }), meta ? h("div", { class: "band-m" }, meta) : null)),
     h("div", { class: "band-bar" }, big("big"), ...controls.filter(Boolean)), ...notes);
@@ -2334,11 +2337,13 @@ function editTitle(title, now, label, save) {
 }
 
 // ---------- Liked Songs, Downloads, Listening history, and Your Library as a page ----------
+const songsHere = () => [...view.querySelectorAll(".song")].map((el) => el.track);  // without the ones that left since the page was drawn
+const noLikes = () => view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
 function vLikes() {
   return showing("likes", "/api/likes", (rows) => {
-    if (!rows.length) return view.replaceChildren(backButton("#/library"), empty("heart", "Songs you like will appear here", "Press the heart on any song.", fillButton("mix")));
-    view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, meta: songsAndTime(rows),
-      controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(rows, "Liked Songs")))] }), songs(rows, { from: "Liked Songs", time: rows.some((t) => t.duration) }));
+    if (!rows.length) return noLikes();
+    view.replaceChildren(...band({ kind: "Playlist", title: "Liked Songs", picture: tile("heart", "liked"), tint: "#4f3a94", tracks: rows, left: songsHere, meta: songsAndTime(rows),
+      controls: [shuffleButton(), ...only("download", roundButton("download-simple", "Download all", () => downloadAll(songsHere(), "Liked Songs")))] }), songs(rows, { from: "Liked Songs", left: songsHere, time: rows.some((t) => t.duration) }));
   }, loadingBand(), vLikes);
 }
 function vLibrary() {

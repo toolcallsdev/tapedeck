@@ -103,6 +103,30 @@ def test_a_first_feed_does_not_ask_for_every_picked_artist_when_youtube_music_gi
     assert len(asked) == lookups
 
 
+def test_picked_artists_a_first_feed_gave_up_on_are_in_the_full_one_that_follows(deck_env, monkeypatch):
+    monkeypatch.setattr(service, "prefetch", lambda ids: 0)
+    monkeypatch.setattr(genius, "FIRST_BUDGET", 0.05)
+    asked = []
+
+    def artist(channel_id):
+        asked.append(channel_id)
+        if len(asked) == 1:  # the server's Mac just woke up: one request times out, the next ones are answered
+            time.sleep(0.1)
+            raise ConnectionError("no answer")
+        name = f"Artist {int(channel_id[-2:])}"
+        return {"songs": {"results": [{"videoId": f"pick{channel_id[-7:]}", "title": f"Top of {name}", "artists": [{"name": name, "id": channel_id}],
+                                       "album": {"name": "LP", "id": "MPREb_1"}, "duration": "3:20"}]}}
+    deck_env.artist = artist
+    Store().set_picks([{"artist_id": f"UCartist{n:016d}", "name": f"Artist {n}"} for n in range(12)])
+    first = Deck("owner").feed()
+    assert first["cold_start"]
+    for _ in range(1500):
+        if service._feeds["owner"]["generated"] != first["generated"]:
+            break
+        time.sleep(0.01)
+    assert not Deck("owner").feed()["cold_start"], "it is built from the picked artists"
+
+
 def test_a_first_feed_keeps_to_its_time_while_no_song_of_a_spotify_history_is_found(deck_env):
     asked = []
     st = Store()

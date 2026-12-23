@@ -282,10 +282,12 @@ def _cluster_seeds(seed_neighbors: dict[str, set[str]], seeds: list[dict]) -> li
     return clusters
 
 
-def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None, budget: float = OUTSIDE_BUDGET) -> list[dict]:
+def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None,
+                          budget: float = OUTSIDE_BUDGET) -> tuple[list[dict], bool]:
     """Onboarding picks as seeds while your own history is thin: each picked artist's top song, from their artist
     page (one per artist, in the order picked). A pick a privacy rule hides is never looked up. The rest are left out after
-    RADIO_FAILURES pages in a row that failed, or one that took longer than `budget` to fail: YouTube Music isn't answering."""
+    RADIO_FAILURES pages in a row that failed, or one that took longer than `budget` to fail: YouTube Music isn't answering.
+    The second value says whether that happened."""
     from .ytm import _track  # the artist page's song rows have the radio row shape
     out, tries, failures = [], 0, 0
     for p in picks:
@@ -305,7 +307,7 @@ def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclu
             logger.exception("artist page for pick %s unavailable", aid)
             failures += 1
             if failures >= RADIO_FAILURES or time.monotonic() - asked > budget:
-                break
+                return out, True
             continue
         songs = []
         for r in (page.get("songs") or {}).get("results") or []:
@@ -327,7 +329,7 @@ def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclu
             out.append({"score": 1.0, "track": t})
             if k := norm(name):
                 taken.add(k)
-    return out
+    return out, False
 
 
 def catalog_rows(known: int) -> float:
@@ -405,11 +407,11 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
     seeds = pick_seeds(scores, rng)
     # A new listener's onboarding picks top the seeds up until their own history gives at least half of them.
-    picked = []
+    picked, partial = [], False
     budget = OUTSIDE_BUDGET if outside_budget is None else outside_budget
     if len(seeds) < SEEDS // 2 and hasattr(store, "picks"):
-        picked = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds),
-                                       {_lead(s["track"]) for s in seeds} - {""}, exclude, budget)
+        picked, partial = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds),
+                                                {_lead(s["track"]) for s in seeds} - {""}, exclude, budget)
         for e in picked:
             for a in e["track"].get("artists") or []:
                 k = _add_affinity(affinity, a, e["score"])
@@ -417,7 +419,6 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     known_artists.add(k)
         seeds += picked
     # Day-1 imported Spotify history seeding: top songs from imported listening history seed Genius immediately.
-    partial = False
     if len(seeds) < SEEDS and resolve and hasattr(store, "top_outside_tracks"):
         lookups_until = time.monotonic() + budget
         taken_artists = {_lead(s["track"]) for s in seeds} - {""}

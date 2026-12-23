@@ -12,7 +12,7 @@ from mutagen.mp4 import MP4
 from social_kit import World
 from ytmusicapi.continuations import get_continuations_2025
 
-from tapedeck import config, library, service, spotify
+from tapedeck import cli, config, library, service, spotify
 from tapedeck.models import Track
 from tapedeck.ytm import YTM
 
@@ -79,7 +79,9 @@ def test_a_song_that_cannot_be_looked_up_does_not_stop_the_others(songs, problem
     assert (job["status"], job["done"], job["failed"], job["error"]) == ("failed", 0, 1, str(problem))
 
 
-def test_a_search_that_fails_does_not_stop_the_rest_of_a_spotify_playlist(songs, deck_env, monkeypatch):
+@pytest.fixture
+def one_search_fails(songs, deck_env, monkeypatch):
+    """A link to a Spotify playlist of four songs: two are found, one search fails and one song isn't there."""
     wanted = [Track(title=t, artists=["Band"]) for t in ("One", "Two", "Three", "Nowhere to be found")]
     monkeypatch.setattr(spotify, "fetch", lambda link: ("Mix", wanted, False))
     match = deck_env.match
@@ -91,10 +93,31 @@ def test_a_search_that_fails_does_not_stop_the_rest_of_a_spotify_playlist(songs,
 
     monkeypatch.setattr(deck_env, "match", search)
     monkeypatch.setattr(deck_env, "album", lambda album_id: {}, raising=False)
+    return "https://open.spotify.com/playlist/4444444444444444444444"
+
+
+def test_a_search_that_fails_does_not_stop_the_rest_of_a_spotify_playlist(one_search_fails):
     deck = service.Deck("owner")
-    job = get(deck, {"spotify": "https://open.spotify.com/playlist/4444444444444444444444"})
+    job = get(deck, {"spotify": one_search_fails})
     assert {r["title"] for r in deck.library()} == {"One", "Three"}
     assert (job["status"], job["total"], job["done"], job["failed"], job["error"]) == ("done", 3, 2, 1, "timed out")
+
+
+def test_a_search_that_fails_does_not_stop_the_command_line_either(one_search_fails, deck_env, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))  # not this machine's own settings
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(cli, "YTM", lambda: deck_env)
+    with pytest.raises(SystemExit) as end:
+        cli.main(["get", one_search_fails])
+    deck = service.Deck("owner")
+    assert {r["title"] for r in deck.library()} == {"One", "Three"}
+    job, = deck.log.jobs()
+    assert (end.value.code, job["status"], job["total"], job["done"], job["failed"]) == (1, "done", 3, 2, 1)
+    said = capsys.readouterr().err
+    assert "✗ timed out  Two — Band" in said and "2 downloaded, 1 failed" in said
+    cli.main(["search", "--spotify", one_search_fails])
+    assert [t.title for t in cli.load_last()] == ["One", "Three"]
 
 
 def test_two_recordings_with_the_same_names_are_both_saved(songs):

@@ -211,9 +211,10 @@ pub fn items(app: &App) -> Vec<PItem> {
     }
     if app.search_q.trim().is_empty() {
         if let Some(i) = app.queue.current_index() {
-            out.push(PItem::Queued(i));
             let n = app.queue.tracks().len();
-            out.extend((i + 1..n).take(crate::theme::PANE_UPNEXT_ROWS).map(PItem::Queued));
+            // Not a book: what the pane does is for songs.
+            let songs = std::iter::once(i).chain((i + 1..n).take(crate::theme::PANE_UPNEXT_ROWS));
+            out.extend(songs.filter(|&k| app.queue.tracks()[k].book.is_none()).map(PItem::Queued));
         }
         out.extend([Nav::Discover, Nav::Library, Nav::Likes, Nav::Queue].map(PItem::Nav));
         out.extend(app.may().import.then_some(PItem::Import));

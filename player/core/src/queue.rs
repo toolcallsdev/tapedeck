@@ -3,6 +3,7 @@
 //! playNext, removeFromQueue, load, leaveCurrent and the audio listeners).
 //! It does no I/O: every method returns the [`Effect`]s the app must run.
 
+use crate::books::{Book, Place};
 use crate::types::{Event, Track};
 use std::collections::HashSet;
 
@@ -19,8 +20,10 @@ pub const RESTART_AFTER_SECS: f64 = 4.0;
 pub enum Effect {
     /// Start (or cue, when `play` is false) the track at `index`.
     Load { index: usize, video_id: String, play: bool },
+    /// Open the book at `index` (see [`crate::books`]).
+    LoadBook { index: usize, play: bool },
     /// Tell the server about a listen (`POST /api/events`).
-    Report(Track, Event),
+    Report(Box<Track>, Event),
     /// Warm the server's stream cache for these songs (`POST /api/prefetch`).
     Prefetch(Vec<String>),
     /// Ask `GET /api/autoplay/{after}`; answer with [`Queue::autoplay_arrived`] using `generation`.
@@ -232,17 +235,24 @@ impl Queue {
 
     /// Leaving the current song early (before 30 s, before it finished) reports a skip.
     fn leave_current(&mut self, position: f64, out: &mut Vec<Effect>) {
-        if let Some(t) = self.current().cloned()
+        if let Some(t) = self.current().filter(|t| t.book.is_none()).cloned()
             && self.sent_play
             && !self.sent_finish
             && !self.heard
             && position < SKIP_BEFORE_SECS
         {
-            out.push(Effect::Report(t, Event::Skip));
+            out.push(Effect::Report(Box::new(t), Event::Skip));
         }
     }
 
     fn load(&mut self, index: usize, play: bool, out: &mut Vec<Effect>) {
+        // A book: nothing about it is reported, warmed up on the server or followed by Autoplay.
+        if self.tracks.get(index).is_some_and(|t| t.book.is_some()) {
+            self.current = Some(index);
+            self.play_when_fetched = false;
+            out.push(Effect::LoadBook { index, play });
+            return;
+        }
         let Some(id) = self.tracks.get(index).and_then(vid).map(str::to_owned) else { return };
         self.current = Some(index);
         self.play_when_fetched = false;
@@ -328,6 +338,36 @@ impl Queue {
         };
         self.load(start, true, &mut out);
         out
+    }
+
+    /// Play a book in place of the queue. What is queued from here on plays after it.
+    pub fn play_book(&mut self, b: Book, position: f64) -> Vec<Effect> {
+        let mut out = Vec::new();
+        self.leave_current(position, &mut out);
+        self.tracks = vec![Track::of_book(b)];
+        self.auto.clear();
+        self.unshuffled.clear();
+        self.generation += 1;
+        self.fetching = false;
+        self.load(0, true, &mut out);
+        out
+    }
+
+    /// The book that played is over: it leaves the queue and what was queued after it plays, else it waits at its start.
+    pub fn book_over(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if let Some(i) = self.current.filter(|i| i + 1 < self.tracks.len()) {
+            self.tracks.remove(i); // done: Repeat all and Previous do not start it over
+            self.load(i, true, &mut out);
+        }
+        out
+    }
+
+    /// Where the listener is now in a queued book, for when it is opened again.
+    pub fn keep_place(&mut self, id: &str, place: Place) {
+        for b in self.tracks.iter_mut().filter_map(|t| t.book.as_mut()).filter(|b| b.id == id) {
+            b.place = Some(place);
+        }
     }
 
     pub fn autoplay_arrived(&mut self, generation: u64, more: Vec<Track>) -> Vec<Effect> {
@@ -567,11 +607,11 @@ impl Queue {
 
     /// The player started producing audio for the current song.
     pub fn on_playing(&mut self) -> Vec<Effect> {
-        match self.current().cloned() {
+        match self.current().filter(|t| t.book.is_none()).cloned() {
             Some(t) if !self.sent_play => {
                 self.sent_play = true;
                 self.heard = false;
-                vec![Effect::Report(t, Event::Play)]
+                vec![Effect::Report(Box::new(t), Event::Play)]
             }
             _ => Vec::new(),
         }
@@ -579,10 +619,10 @@ impl Queue {
 
     pub fn on_progress(&mut self, position: f64, duration: f64) -> Vec<Effect> {
         self.heard |= position >= SKIP_BEFORE_SECS;
-        match self.current().cloned() {
+        match self.current().filter(|t| t.book.is_none()).cloned() {
             Some(t) if duration > 0.0 && position / duration >= FINISH_AT && !self.sent_finish => {
                 self.sent_finish = true;
-                vec![Effect::Report(t, Event::Finish)]
+                vec![Effect::Report(Box::new(t), Event::Finish)]
             }
             _ => Vec::new(),
         }
@@ -594,7 +634,7 @@ impl Queue {
             && !self.sent_finish
         {
             self.sent_finish = true;
-            out.push(Effect::Report(t, Event::Finish));
+            out.push(Effect::Report(Box::new(t), Event::Finish));
         }
         if self.repeat == Repeat::One && let Some(i) = self.current {
             // The same song again, as a new listen: no Autoplay, no prefetch.
@@ -1109,5 +1149,33 @@ mod tests {
         assert_eq!((q.current_index(), ids(&q)[0].as_str(), q.tracks().len()), (Some(0), "s5", 12));
         q.set_shuffle(None);
         assert_eq!(ids(&q)[1..5], ["s0", "s1", "s2", "s3"], "back in the list's order after the song that plays");
+    }
+
+    /// A book plays from the same queue, and nothing about it leaves this app but its place.
+    #[test]
+    fn a_book_is_never_reported_warmed_up_or_followed_by_autoplay() {
+        let book = Book { id: "b1".into(), title: "B".into(), duration: 600.0, ..Default::default() };
+        let mut q = Queue::default();
+        q.play_list(&[song("a"), song("b")], 0, 0.0);
+        q.on_playing();
+        let fx = q.play_book(book, 5.0);
+        // The song that was cut off was skipped, as when another song starts.
+        assert!(matches!(&fx[..], [Effect::Report(t, Event::Skip), Effect::LoadBook { index: 0, play: true }] if t.title == "A"), "{fx:?}");
+        assert_eq!(q.current().and_then(Track::play_id), Some("b1"));
+        assert!(q.on_playing().is_empty() && q.on_progress(599.0, 600.0).is_empty());
+        assert!(q.set_autoplay(true).is_empty(), "no Autoplay after a book");
+        assert!(q.book_over().is_empty(), "it waits at its start");
+        // What is queued while it plays comes after it, and then Autoplay goes on from that song.
+        q.enqueue(&song("c"), false, 0.0);
+        q.keep_place("b1", Place { at: 90.0, finished: false, updated: 1.0 });
+        let fx = q.next(90.0);
+        assert!(fx.iter().any(|e| matches!(e, Effect::FetchAutoplay { after, exclude, .. } if after == "c" && exclude == &["c"])));
+        // Back to it: from where they were.
+        assert!(matches!(q.prev(0.0).unwrap()[..], [Effect::LoadBook { index: 0, play: true }]));
+        assert_eq!(q.current().unwrap().book.as_ref().unwrap().start(), 90.0);
+        // Over, it leaves the queue: Repeat all and Previous do not start it again.
+        let fx = q.book_over();
+        assert!(matches!(&fx[0], Effect::Load { video_id, .. } if video_id == "c"));
+        assert_eq!((ids(&q), q.current_index()), (vec!["c"], Some(0)));
     }
 }

@@ -739,7 +739,7 @@ class Store:
             db.execute("DELETE FROM logins WHERE account=?", (name,))
             self._sign_out(db, name)
             db.execute("DELETE FROM people WHERE account=?", (name,))
-            db.execute("DELETE FROM settings WHERE key=?", (f"backrooms:{name}",))
+            db.execute("DELETE FROM settings WHERE key IN (?, ?)", (f"backrooms:{name}", f"audiobookshelf:{name}"))
             return True
 
     # ---- people, for the admin pages ---------------------------------------------------------
@@ -2267,6 +2267,32 @@ class Store:
         with self._write_tx() as db:
             cur = db.execute("DELETE FROM settings WHERE key LIKE 'backrooms:%' AND key != ?", (f"backrooms:{keep}",))
             return cur.rowcount
+
+    # ---- Audiobookshelf (audiobookshelf.py) ----------------------------------------------------
+    def audiobookshelf_url(self) -> str | None:
+        """The Audiobookshelf this server uses, one for everyone. Set with put_setting."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='audiobookshelf_url'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def audiobookshelf(self) -> dict | None:
+        """This account's sign-in there: {url, username, refresh}. refresh is None once it stopped working."""
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"audiobookshelf:{self.account}",)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_audiobookshelf(self, link: dict | None) -> None:
+        key = f"audiobookshelf:{self.account}"
+        with self._write_tx() as db:
+            if link is None:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+                return
+            if not self._exists(db, self.account):  # deleted while Audiobookshelf checked the password
+                raise LookupError("this account is gone")
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(link)))
+
+    def renew_audiobookshelf(self, link: dict) -> None:
+        """Write the sign-in down again, unless it went meanwhile: an account deleted right now must leave none behind."""
+        with self._write_tx() as db:
+            db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(link), f"audiobookshelf:{self.account}"))
 
     # ---- visitor reporting ------------------------------------------------------------------
     def visitor_reporting(self) -> bool:

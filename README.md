@@ -74,6 +74,8 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
 
 Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.1](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.1)
 
+Audiobooks and podcasts come from your own [Audiobookshelf](https://www.audiobookshelf.org/) server, 2.26 or newer (after 0.6.1; the web and desktop apps, not the iPhone app yet). Connect it under **Settings › Audiobooks and podcasts**. Your place in a book is the same here and in Audiobookshelf's own app, and books stay out of your listening history, your recommendations and what friends and AI agents see.
+
 On any phone, open your server's address in Safari or Chrome and add it to your Home Screen. To listen away from home, use [Tailscale](https://tailscale.com/); the Mac app walks you through it.
 
 ## Get Tapedeck
@@ -189,6 +191,7 @@ Open `http://<your-server>:4540` and sign in. Keep the server on your LAN or a V
 | [LRCLIB](https://lrclib.net/) | Lyrics, by the song's title and artist | No |
 | GitHub | Looking for new versions | No |
 | [Navidrome](https://www.navidrome.org/) | Optional: plays the files you save in other apps | Your own server |
+| [Audiobookshelf](https://www.audiobookshelf.org/) | Optional: your audiobooks and podcasts, and your place in them | Your own server |
 | [Tailscale](https://tailscale.com/) | Optional: listening away from home | Yes |
 | [The Backrooms](https://thebackrooms.app) | Optional: shows friends there what you play, carries jams and shared playlists | Yes |
 

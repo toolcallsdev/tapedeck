@@ -10,7 +10,8 @@ use crate::covers::{PX_LARGE, Slot};
 use crate::fx;
 use crate::theme::{self as th, icon, motion};
 use crate::widgets as w;
-use iced::widget::{Space, button, column, container, image, opaque, row, scrollable, stack};
+use iced::widget::text::Wrapping;
+use iced::widget::{Id, Space, button, column, container, image, opaque, row, scrollable, stack};
 use iced::{Color, Length};
 use tapedeck_core::{DownloadItem, Kind, Track};
 
@@ -78,17 +79,24 @@ impl App {
 
     /// The largest title size that keeps `title` on one line in `room`; a very long one wraps at the smallest.
     pub(crate) fn title_type(&self, title: &str, room: f32) -> th::Type {
-        let key = (title.to_owned(), room as u32);
-        if let Some(&i) = self.title_fit.borrow().get(&key) {
-            return th::TITLES[i];
+        self.title_lines(title, room, usize::MAX).0
+    }
+
+    /// The same, with the title as it is shown: cut with "…" when `most` lines are not enough. Also how many lines it takes.
+    fn title_lines(&self, title: &str, room: f32, most: usize) -> (th::Type, String, usize) {
+        let key = (title.to_owned(), room as u32, most);
+        if let Some((i, shown, n)) = self.title_fit.borrow().get(&key) {
+            return (th::TITLES[*i], shown.clone(), *n);
         }
-        let i = th::TITLES.iter().position(|t| w::text_width(title, *t) <= room).unwrap_or(th::TITLES_FIT - 1);
+        let one = th::TITLES.iter().position(|t| w::text_width(title, *t) <= room);
+        let i = one.unwrap_or(th::TITLES_FIT - 1);
+        let (shown, n) = if one.is_some() { (title.to_owned(), 1) } else { w::cut_lines(title, th::TITLES[i], room, most) };
         let mut fit = self.title_fit.borrow_mut();
         if fit.len() > 200 {
             fit.clear();
         }
-        fit.insert(key, i);
-        th::TITLES[i]
+        fit.insert(key, (i, shown.clone(), n));
+        (th::TITLES[i], shown, n)
     }
 
     /// Hero art from a page's own cover.
@@ -123,9 +131,14 @@ impl App {
     }
 
     /// The band, the controls and the notes, exactly `BAND_H + BAND_CONTROLS + notes_h` high.
-    fn band<'a>(&'a self, b: Band<'a>) -> El<'a> {
+    pub(super) fn band<'a>(&'a self, b: Band<'a>) -> El<'a> {
         let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
-        let title: El<'a> = b.field.unwrap_or_else(|| w::t(b.title, self.title_type(b.title, room), th::TEXT).into());
+        // As many lines as leave the line under them its place.
+        let most = (th::BAND_H - 2.0 * th::S24 - th::LABEL.line - th::S4 - th::S12 - th::BODY.line) / th::TITLES[th::TITLES_FIT - 1].line;
+        let title: El<'a> = b.field.unwrap_or_else(|| {
+            let (ty, title, _) = self.title_lines(b.title, room, most as usize);
+            w::t(title, ty, th::TEXT).into()
+        });
         let text = column![w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S12), b.meta].width(Length::Fill);
         let top = container(row![b.art, text].spacing(th::S24).align_y(iced::Alignment::End))
             .align_bottom(th::BAND_H)
@@ -133,17 +146,43 @@ impl App {
             .padding(th::S24)
             .clip(true)
             .style(move |_| container::Style { background: Some(th::down(b.hue, th::mix(b.hue, th::PANEL, 0.6))), ..Default::default() });
+        column![top, self.band_controls(b.hue, b.can_play, b.controls, b.notes, b.notes_h)].into()
+    }
+
+    /// The row of round controls under a band, and the notes under those.
+    fn band_controls<'a>(&'a self, hue: Color, can_play: bool, more: Vec<El<'a>>, notes: Vec<El<'a>>, notes_h: f32) -> El<'a> {
         let mut controls = row![fx::play_pause(self.page_plays() && self.audio.is_playing(), th::BAND_PLAY, th::ICON_NP_390, true, Message::PagePlay)]
             .spacing(th::S12)
             .align_y(iced::Center);
-        if !b.can_play {
+        if !can_play {
             controls = row![].spacing(th::S12).align_y(iced::Center);
         }
-        let controls = container(controls.extend(b.controls)).center_y(th::BAND_CONTROLS).padding([0.0, th::S24]);
-        let below = container(column![controls, container(column(b.notes)).padding([0.0, th::S24]).height(b.notes_h)])
+        let controls = container(controls.extend(more)).center_y(th::BAND_CONTROLS).padding([0.0, th::S24]);
+        container(column![controls, container(column(notes)).padding([0.0, th::S24]).height(notes_h)])
             .width(Length::Fill)
-            .style(move |_| container::Style { background: Some(th::down(th::mix(b.hue, th::PANEL, 0.66), th::PANEL)), ..Default::default() });
-        column![top, below].into()
+            .style(move |_| container::Style { background: Some(th::down(th::mix(hue, th::PANEL, 0.66), th::PANEL)), ..Default::default() })
+            .into()
+    }
+
+    /// The band in the phone layout: the title under the cover, not squeezed beside it. Also how high it is, without its
+    /// controls: a long title takes up to three lines. `meta_h`: how high its line about the thing is, which may be two.
+    pub(super) fn band_390<'a>(&'a self, b: Band<'a>, meta_h: f32) -> (El<'a>, f32) {
+        let room = self.panel_width() - 2.0 * th::S24;
+        let (ty, title, n) = self.title_lines(b.title, room, 3);
+        // Lines break between words, so they are never quite full.
+        let lines = if w::text_width(b.title, ty) <= room { 1.0 } else { (w::text_width(b.title, ty) * 1.15 / room).ceil().clamp(2.0, 3.0).max(n as f32) };
+        // One that just fits stays on its line whatever the renderer rounds to.
+        let wrap = if lines > 1.0 { Wrapping::Word } else { Wrapping::None };
+        let title = container(w::t(title, ty, th::TEXT).wrapping(wrap)).height(lines * ty.line).clip(true);
+        let h = th::S20 + th::BAND_COVER + th::S16 + th::LABEL.line + th::S4 + lines * ty.line + th::S8 + meta_h + th::S12;
+        let body = column![b.art, Space::new().height(th::S16), w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S8), b.meta];
+        let top = container(body)
+            .height(h)
+            .width(Length::Fill)
+            .padding(iced::Padding { top: th::S20, right: th::S24, bottom: 0.0, left: th::S24 })
+            .clip(true)
+            .style(move |_| container::Style { background: Some(th::down(b.hue, th::mix(b.hue, th::PANEL, 0.6))), ..Default::default() });
+        (column![top, self.band_controls(b.hue, b.can_play, b.controls, b.notes, b.notes_h)].into(), h)
     }
 
     /// A whole page of songs: the band, then `rows`, with the bar that stays when the band is gone.
@@ -166,7 +205,7 @@ impl App {
     }
 
     /// `list` with the bar that slides in once `after` px have scrolled away: the play button and the name.
-    fn sticky<'a>(&'a self, list: El<'a>, hue: Color, title: &'a str, can_play: bool, after: f32) -> El<'a> {
+    pub(super) fn sticky<'a>(&'a self, list: El<'a>, hue: Color, title: &'a str, can_play: bool, after: f32) -> El<'a> {
         let y = self.list_view.0;
         // Always a stack of two: a page that changed shape here would lose its scroll position and jump to the top.
         if y <= after - th::STICKY_H {
@@ -387,7 +426,16 @@ impl App {
 
 /// A page body that scrolls and isn't a list.
 pub(crate) fn plain_scroll<'a>(content: impl Into<El<'a>>) -> El<'a> {
-    scrollable(content).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())).height(Length::Fill).into()
+    down(content).into()
+}
+
+/// The same with a name, so that something in it can be brought into view (`w::reveal`).
+pub(crate) fn named_scroll<'a>(id: Id, content: impl Into<El<'a>>) -> El<'a> {
+    down(content).id(id).into()
+}
+
+fn down<'a>(content: impl Into<El<'a>>) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())).height(Length::Fill)
 }
 
 #[cfg(test)]

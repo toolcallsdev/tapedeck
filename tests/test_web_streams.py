@@ -81,6 +81,7 @@ const banner = { hidden: true }, app = { hidden: false }, broken = { on: false }
 const $ = (s) => (s === "#app" ? app : banner), view = { querySelector: () => (broken.on ? {} : null) }, did = {};
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true, mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
 globalThis.localStorage = { setItem() {} };
+Object.assign(globalThis, { CHECK: null, books: { on: false, leave() {} }, isBook: () => false, bookKeys() {}, spot: () => audio.currentTime || 0, seekTo(s) { audio.currentTime = s; } });  // no book plays
 globalThis.document = { body: { classList: { toggle() {} } }, querySelectorAll: () => [] };
 let button = "Play";
 const setPlayIcon = (on) => { button = on ? "Pause" : "Play"; }, updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration });

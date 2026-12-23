@@ -52,6 +52,8 @@ pub fn act(r: &Remote, now: &Now<'_>) -> Vec<Message> {
         Remote::Play if !now.playing => vec![Message::TogglePlay],
         Remote::Pause if now.playing => vec![Message::Pause],
         Remote::Play | Remote::Pause => Vec::new(),
+        // A book is only paused: headphones that send Stop must not lose the place in it.
+        Remote::Stop if now.book.is_some() => vec![Message::Pause],
         // The next Play starts the song again (MPRIS says so, and the web player does it).
         // Pause first, also when paused: in a jam the way back to the start is then this app's own.
         Remote::Stop => vec![Message::Pause, Message::Seek(0.0)],
@@ -95,6 +97,7 @@ fn image_kind(b: &[u8]) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Shown {
     id: Option<String>,
+    book: Option<Reading>,
     playing: bool,
     duration: Option<f64>,
     has_art: bool,
@@ -106,9 +109,26 @@ pub struct Now<'a> {
     pub playing: bool,
     pub position: f64,
     pub duration: Option<f64>,
+    /// An audiobook or a podcast plays.
+    pub book: Option<Reading>,
+}
+
+/// What a book has that a song has not: a line of its own under the title (its chapter, and who wrote it), and a speed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub line: String,
+    pub rate: f64,
 }
 
 impl Now<'_> {
+    /// The line under the title.
+    fn by(&self) -> String {
+        self.book.as_ref().map_or_else(|| self.track.map(Track::artist_line).unwrap_or_default(), |b| b.line.clone())
+    }
+    /// Seconds of it that go by in a second.
+    fn rate(&self) -> f64 {
+        self.book.as_ref().map_or(1.0, |b| b.rate)
+    }
     /// The song's length: as decoded, else as listed.
     fn length(&self) -> Option<f64> {
         self.duration.or(self.track?.duration.map(f64::from))
@@ -118,13 +138,13 @@ impl Now<'_> {
 /// Publish again when the song, play/pause, length or artwork changed, or the position jumped (a seek):
 /// the system moves the time itself between updates from the rate, so ticks need no update.
 fn needs_publish(shown: &Shown, at: Option<(Instant, f64)>, now: &Now<'_>, has_art: bool, t: Instant) -> bool {
-    let id = now.track.and_then(|t| t.video_id.as_deref());
-    if shown.id.as_deref() != id || shown.playing != now.playing || shown.duration != now.duration || shown.has_art != has_art {
+    let id = now.track.and_then(Track::play_id);
+    if shown.id.as_deref() != id || shown.book != now.book || shown.playing != now.playing || shown.duration != now.duration || shown.has_art != has_art {
         return true;
     }
     match at {
         Some((when, pos)) => {
-            let expected = if now.playing { pos + t.duration_since(when).as_secs_f64() } else { pos };
+            let expected = if now.playing { pos + t.duration_since(when).as_secs_f64() * now.rate() } else { pos };
             (now.position - expected).abs() > 1.5
         }
         None => now.track.is_some(),
@@ -153,7 +173,7 @@ impl NowPlaying {
 
     /// The song id whose artwork should be fetched now, once each time the song comes up.
     pub fn want_art(&mut self, track: Option<&Track>) -> Option<String> {
-        let id = track.and_then(|t| t.video_id.clone());
+        let id = track.and_then(|t| t.play_id().map(str::to_owned));
         // Another song (or none): a cover still on its way is dropped when it lands, so its song asks again.
         if self.art_asked != id {
             self.art_asked = None;
@@ -182,7 +202,7 @@ impl NowPlaying {
     }
 
     pub fn sync(&mut self, now: &Now<'_>) {
-        let id = now.track.and_then(|t| t.video_id.as_deref());
+        let id = now.track.and_then(Track::play_id);
         let has_art = id.is_some() && self.art.as_deref() == id;
         let t = Instant::now();
         if !needs_publish(&self.shown, self.at, now, has_art, t) {
@@ -190,7 +210,7 @@ impl NowPlaying {
         }
         HAS_SONG.store(now.track.is_some(), Ordering::Relaxed);
         self.sys.publish(now, has_art);
-        self.shown = Shown { id: id.map(str::to_owned), playing: now.playing, duration: now.duration, has_art };
+        self.shown = Shown { id: id.map(str::to_owned), book: now.book.clone(), playing: now.playing, duration: now.duration, has_art };
         self.at = now.track.map(|_| (t, now.position));
     }
 }
@@ -245,8 +265,8 @@ mod tests {
     fn publishes_on_changes_and_seeks_but_not_on_ticks() {
         let a = song("aaaaaaaaaaa");
         let t0 = Instant::now();
-        let now = |playing, position| Now { track: Some(&a), playing, position, duration: Some(200.0) };
-        let shown = Shown { id: Some("aaaaaaaaaaa".into()), playing: true, duration: Some(200.0), has_art: false };
+        let now = |playing, position| Now { track: Some(&a), playing, position, duration: Some(200.0), book: None };
+        let shown = Shown { id: Some("aaaaaaaaaaa".into()), book: None, playing: true, duration: Some(200.0), has_art: false };
         let at = Some((t0, 10.0));
         let later = t0 + Duration::from_secs(5);
         // Five seconds of normal playback: the system moved the time itself.
@@ -259,12 +279,30 @@ mod tests {
         assert!(needs_publish(&shown, at, &now(true, 15.0), true, later));
         // Another song.
         let b = song("bbbbbbbbbbb");
-        assert!(needs_publish(&shown, at, &Now { track: Some(&b), playing: true, position: 0.0, duration: None }, false, later));
+        assert!(needs_publish(&shown, at, &Now { track: Some(&b), playing: true, position: 0.0, duration: None, book: None }, false, later));
         // Stopped: nothing playing any more.
-        assert!(needs_publish(&shown, at, &Now { track: None, playing: false, position: 0.0, duration: None }, false, later));
+        assert!(needs_publish(&shown, at, &Now { track: None, playing: false, position: 0.0, duration: None, book: None }, false, later));
         // Paused and still: no update.
         let paused = Shown { playing: false, ..shown };
         assert!(!needs_publish(&paused, at, &now(false, 10.0), false, later));
+    }
+
+    /// A book at 1.5×: its place moves faster than the clock, its line follows the chapter, and Stop keeps the place.
+    #[test]
+    fn a_book_shows_its_chapter_and_keeps_its_place() {
+        let t = Track::of_book(serde_json::from_value(serde_json::json!({ "id": "b1", "title": "B", "author": "W", "duration": 7200.0, "cover": "/api/books/b1/cover?v=1" })).unwrap());
+        let now = |position, line: &str| Now { track: Some(&t), playing: true, position, duration: Some(7200.0), book: Some(Reading { line: line.into(), rate: 1.5 }) };
+        let (mut np, told) = panel();
+        np.sync(&now(100.0, "One \u{b7} W"));
+        assert_eq!(np.shown.id.as_deref(), Some("b1"));
+        assert_eq!(np.want_art(Some(&t)).as_deref(), Some("b1"));
+        np.at = np.at.map(|(t, p)| (t.checked_sub(Duration::from_secs(10)).unwrap_or(t), p));
+        np.sync(&now(115.0, "One \u{b7} W"));
+        assert_eq!(told.borrow().shown.len(), 1, "ten seconds at 1.5 are fifteen of the book");
+        np.sync(&now(115.0, "Two \u{b7} W"));
+        assert_eq!(told.borrow().shown.len(), 2, "another chapter");
+        assert_eq!(now(1.0, "Two \u{b7} W").by(), "Two \u{b7} W");
+        assert_eq!(format!("{:?}", act(&Remote::Stop, &now(115.0, ""))), "[Pause]");
     }
 
     #[test]
@@ -311,23 +349,23 @@ mod tests {
     fn cover_is_read_once_not_on_every_pause_or_seek() {
         let (mut np, told) = panel();
         let a = song("aaaaaaaaaaa");
-        np.sync(&Now { track: Some(&a), playing: true, position: 0.0, duration: Some(200.0) });
+        np.sync(&Now { track: Some(&a), playing: true, position: 0.0, duration: Some(200.0), book: None });
         np.set_art("aaaaaaaaaaa".into(), &png());
         for (playing, position) in [(true, 1.0), (false, 1.0), (true, 1.0), (true, 90.0)] {
-            np.sync(&Now { track: Some(&a), playing, position, duration: Some(200.0) });
+            np.sync(&Now { track: Some(&a), playing, position, duration: Some(200.0), book: None });
             assert_eq!(told.borrow().shown.last(), Some(&Some((playing, position, true))));
         }
         assert_eq!(told.borrow().covers, 1);
         // Another song: no cover until its own arrives.
         let b = song("bbbbbbbbbbb");
-        np.sync(&Now { track: Some(&b), playing: true, position: 0.0, duration: None });
+        np.sync(&Now { track: Some(&b), playing: true, position: 0.0, duration: None, book: None });
         assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, false))));
         // The old song's cover landing late is dropped: it is not this song's.
         np.set_art("aaaaaaaaaaa".into(), &png());
         assert_eq!(told.borrow().covers, 1);
         // Bytes the system can't read: no cover.
         np.set_art("bbbbbbbbbbb".into(), b"not an image");
-        np.sync(&Now { track: Some(&b), playing: false, position: 0.0, duration: None });
+        np.sync(&Now { track: Some(&b), playing: false, position: 0.0, duration: None, book: None });
         assert_eq!(told.borrow().shown.last(), Some(&Some((false, 0.0, false))));
         // And the first song's is gone with it, so it is asked for again.
         assert!(np.want_art(Some(&Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..a })).is_some());
@@ -340,7 +378,7 @@ mod tests {
         let (mut np, told) = panel();
         let with_cover = |id: &str| Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..song(id) };
         let (a, b) = (with_cover("aaaaaaaaaaa"), with_cover("bbbbbbbbbbb"));
-        let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None };
+        let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None, book: None };
         np.sync(&now(&a));
         assert!(np.want_art(Some(&a)).is_some());
         np.set_art("aaaaaaaaaaa".into(), &png());
@@ -359,7 +397,7 @@ mod tests {
             let (mut np, told) = panel();
             let with_cover = |id: &str| Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..song(id) };
             let (a, b) = (if first_has_cover { with_cover("aaaaaaaaaaa") } else { song("aaaaaaaaaaa") }, with_cover("bbbbbbbbbbb"));
-            let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None };
+            let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None, book: None };
             np.sync(&now(&a));
             if let Some(id) = np.want_art(Some(&a)) {
                 np.set_art(id, &png());
@@ -391,13 +429,13 @@ mod tests {
     fn a_long_pause_stays_published_and_an_empty_queue_lets_go() {
         let (mut np, told) = panel();
         let a = song("aaaaaaaaaaa");
-        np.sync(&Now { track: Some(&a), playing: true, position: 30.0, duration: Some(200.0) });
-        let paused = Now { track: Some(&a), playing: false, position: 30.2, duration: Some(200.0) };
+        np.sync(&Now { track: Some(&a), playing: true, position: 30.0, duration: Some(200.0), book: None });
+        let paused = Now { track: Some(&a), playing: false, position: 30.2, duration: Some(200.0), book: None };
         np.sync(&paused);
         np.at = np.at.map(|(t, p)| (t.checked_sub(Duration::from_secs(3600)).unwrap_or(t), p));
         np.sync(&paused);
         assert_eq!(told.borrow().shown, [Some((true, 30.0, false)), Some((false, 30.2, false))]);
-        np.sync(&Now { track: None, playing: false, position: 0.0, duration: None });
+        np.sync(&Now { track: None, playing: false, position: 0.0, duration: None, book: None });
         assert_eq!(told.borrow().shown.last(), Some(&None));
     }
 
@@ -405,7 +443,7 @@ mod tests {
     #[test]
     fn each_command_does_one_thing() {
         let a = song("aaaaaaaaaaa");
-        let does = |r: Remote, track, playing| format!("{:?}", act(&r, &Now { track, playing, position: 50.0, duration: Some(200.0) }));
+        let does = |r: Remote, track, playing| format!("{:?}", act(&r, &Now { track, playing, position: 50.0, duration: Some(200.0), book: None }));
         let (yes, no) = (true, false);
         for (r, playing, want) in [
             (Remote::Toggle, yes, "[Pause]"),
@@ -469,7 +507,7 @@ mod contract {
         let mut heard = stream();
         let mut np = NowPlaying::on(sys::start());
         let a = song("a-b_c123456");
-        let now = |playing, position| Now { track: Some(&a), playing, position, duration: Some(200.0) };
+        let now = |playing, position| Now { track: Some(&a), playing, position, duration: Some(200.0), book: None };
         np.sync(&now(true, 10.0));
         np.set_art("a-b_c123456".into(), &png());
         np.sync(&now(true, 10.0));
@@ -506,7 +544,7 @@ mod contract {
         }
 
         // No song: nothing to press.
-        np.sync(&Now { track: None, playing: false, position: 0.0, duration: None });
+        np.sync(&Now { track: None, playing: false, position: 0.0, duration: None, book: None });
         until("the panel to let go", || match sys::outside::connect() {
             None => Some(()),
             Some(s) => (s.seen().status == "Stopped").then_some(()),

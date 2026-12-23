@@ -177,9 +177,9 @@ def _one_line(value, most: int) -> bool:
         unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in value)
 
 
-def _address(value) -> str:
-    """A Navidrome address in one spelling: http://host:4533/path."""
-    wrong = BadRequest("the Navidrome address must look like http://192.168.1.20:4533")
+def _address(value, of: str = "Navidrome", port: int = 4533) -> str:
+    """The address of a server on the network in one spelling: http://host:4533/path."""
+    wrong = BadRequest(f"the {of} address must look like http://192.168.1.20:{port}")
     if not _one_line(value, 500):
         raise wrong
     try:

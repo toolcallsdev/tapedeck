@@ -126,7 +126,7 @@ unsafe fn info(now: &Now<'_>, art: Option<&AnyObject>) -> Option<Retained<AnyObj
         };
         let number = |key: &NSString, v: f64| put(key, any(&*NSNumber::new_f64(v)));
         put(MPMediaItemPropertyTitle, any(&*NSString::from_str(&t.title)));
-        put(MPMediaItemPropertyArtist, any(&*NSString::from_str(&t.artist_line())));
+        put(MPMediaItemPropertyArtist, any(&*NSString::from_str(&now.by())));
         if let Some(album) = &t.album {
             put(MPMediaItemPropertyAlbumTitle, any(&*NSString::from_str(album)));
         }
@@ -135,8 +135,8 @@ unsafe fn info(now: &Now<'_>, art: Option<&AnyObject>) -> Option<Retained<AnyObj
         }
         number(MPNowPlayingInfoPropertyMediaType, AUDIO);
         number(MPNowPlayingInfoPropertyElapsedPlaybackTime, now.position.max(0.0));
-        number(MPNowPlayingInfoPropertyDefaultPlaybackRate, 1.0);
-        number(MPNowPlayingInfoPropertyPlaybackRate, if now.playing { 1.0 } else { 0.0 });
+        number(MPNowPlayingInfoPropertyDefaultPlaybackRate, now.rate());
+        number(MPNowPlayingInfoPropertyPlaybackRate, if now.playing { now.rate() } else { 0.0 });
         if let Some(art) = art {
             put(MPMediaItemPropertyArtwork, art);
         }
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn a_pause_says_paused_at_the_position_it_holds() {
         let a = song("aaaaaaaaaaa");
-        let now = |playing| Now { track: Some(&a), playing, position: 42.0, duration: Some(200.0) };
+        let now = |playing| Now { track: Some(&a), playing, position: 42.0, duration: Some(200.0), book: None };
         // SAFETY: Foundation objects of the documented types.
         unsafe {
             let d = info(&now(false), None).unwrap();
@@ -194,7 +194,7 @@ mod tests {
             assert_eq!(number(&info(&now(true), None).unwrap(), MPNowPlayingInfoPropertyPlaybackRate), 1.0);
         }
         assert_eq!((state(&now(false)), state(&now(true))), (2, 1));
-        let none = Now { track: None, playing: false, position: 0.0, duration: None };
+        let none = Now { track: None, playing: false, position: 0.0, duration: None, book: None };
         assert_eq!(state(&none), 3);
         // SAFETY: as above.
         assert!(unsafe { info(&none, None) }.is_none());

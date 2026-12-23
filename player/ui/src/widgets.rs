@@ -87,10 +87,28 @@ pub fn cut(s: &str, ty: Type, max: f32) -> String {
     fit::<<iced::Renderer as core_text::Renderer>::Paragraph>(s, ty, max)
 }
 
+/// `s` broken between words to lines of `width` in type role `ty`, cut with "…" when `most` lines are not enough. Also
+/// how many lines that is.
+pub fn cut_lines(s: &str, ty: Type, width: f32, most: usize) -> (String, usize) {
+    use core_text::Paragraph;
+    // Shaped as `t` draws it, or a line could break elsewhere.
+    let lines = |t: &str| {
+        let text = core_text::Text { bounds: Size::new(width, f32::INFINITY), shaping: Shaping::default(), wrapping: Wrapping::Word, ..spec(t, ty, width) };
+        (<iced::Renderer as core_text::Renderer>::Paragraph::with_text(text).min_bounds().height / ty.line).round() as usize
+    };
+    let shown = longest(s, |t| lines(t) <= most);
+    let n = lines(&shown);
+    (shown, n)
+}
+
 /// The longest prefix of `s` that fits `max` with "…" after it.
 fn fit<P: core_text::Paragraph<Font = iced::Font>>(s: &str, ty: Type, max: f32) -> String {
-    let width = |t: &str| P::with_text(spec(t, ty, f32::INFINITY)).min_width();
-    if width(s) <= max + 0.5 {
+    longest(s, |t| P::with_text(spec(t, ty, f32::INFINITY)).min_width() <= max + 0.5)
+}
+
+/// `s`, or the longest prefix of it that `fits` with "…" after it.
+fn longest(s: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(s) {
         return s.to_owned();
     }
     let cuts: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).collect();
@@ -101,7 +119,7 @@ fn fit<P: core_text::Paragraph<Font = iced::Font>>(s: &str, ty: Type, max: f32) 
     };
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if width(&cand(mid)) <= max + 0.5 { lo = mid } else { hi = mid - 1 }
+        if fits(&cand(mid)) { lo = mid } else { hi = mid - 1 }
     }
     cand(lo)
 }
@@ -171,6 +189,99 @@ where
 impl<'a, Message: 'a> From<Ellipsis<'a>> for Element<'a, Message> {
     fn from(e: Ellipsis<'a>) -> Self {
         Element::new(e)
+    }
+}
+
+// ---------------------------------------------------------------- bringing something into view
+
+/// A part of a scrolled page that has to be in view.
+pub struct Reveal {
+    /// The scrollable, and the widget in it. Without one it is only found out where the scrollable stands.
+    pub list: widget::Id,
+    pub what: Option<widget::Id>,
+    /// The part of the widget: where it begins, and how high it is. `None`: all of it.
+    pub part: Option<(f32, f32)>,
+    /// How much of what comes before it shows too. `None`: as little is scrolled as it takes.
+    pub above: Option<f32>,
+    /// How much of the scrollable something else covers, at its top and its bottom.
+    pub covered: (f32, f32),
+    /// Only when it still stands here. Someone who scrolled it since is looking at something else.
+    pub from: Option<f32>,
+}
+
+/// Scroll so that it is in view, when it is not. The answer is where the scrollable stands then; there is none when
+/// someone else scrolled it.
+pub fn reveal(r: Reveal) -> iced::Task<f32> {
+    widget::operate(Revealing { r, list: None, what: None })
+}
+
+struct Revealing {
+    r: Reveal,
+    /// Its bounds, how high its content is, and how far it is scrolled.
+    list: Option<(Rectangle, f32, f32)>,
+    what: Option<Rectangle>,
+}
+
+impl Revealing {
+    /// Where it stands, and where it should.
+    fn places(&self) -> Option<(f32, f32)> {
+        let (view, content, at) = self.list?;
+        let most = (content - view.height).max(0.0);
+        if self.r.from.is_some_and(|y| (y.min(most) - at).abs() > 1.0) {
+            return None;
+        }
+        let Some(what) = self.what else { return Some((at, at)) };
+        let (y, h) = self.r.part.unwrap_or((0.0, what.height));
+        let y = what.y - view.y + y;
+        let (top, bottom) = self.r.covered;
+        // Half of what should show before it is enough to leave it where it is.
+        let near = self.r.above.unwrap_or(0.0) / 2.0;
+        if (at <= 0.0 || y - near >= at + top) && y + h <= at + view.height - bottom {
+            return Some((at, at));
+        }
+        let room = (view.height - top - bottom - h).max(0.0);
+        Some((at, (y - top - self.r.above.map_or(room, |a| a.min(room))).clamp(0.0, most)))
+    }
+}
+
+impl widget::Operation<f32> for Revealing {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation<f32>)) {
+        operate(self);
+    }
+    fn scrollable(&mut self, id: Option<&widget::Id>, bounds: Rectangle, content: Rectangle, by: iced::Vector, _: &mut dyn widget::operation::Scrollable) {
+        if id == Some(&self.r.list) {
+            self.list = Some((bounds, content.height, by.y));
+        }
+    }
+    fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+        if id.is_some() && id == self.r.what.as_ref() {
+            self.what = Some(bounds);
+        }
+    }
+    fn finish(&self) -> widget::operation::Outcome<f32> {
+        use widget::operation::Outcome;
+        match self.places() {
+            None => Outcome::None,
+            Some((at, to)) if at == to => Outcome::Some(at),
+            Some((_, to)) => Outcome::Chain(Box::new(ScrollTo(self.r.list.clone(), to))),
+        }
+    }
+}
+
+/// The second half of [`Revealing`].
+struct ScrollTo(widget::Id, f32);
+
+impl widget::Operation<f32> for ScrollTo {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation<f32>)) {
+        operate(self);
+    }
+    fn scrollable(&mut self, id: Option<&widget::Id>, _: Rectangle, _: Rectangle, _: iced::Vector, state: &mut dyn widget::operation::Scrollable) {
+        if id == Some(&self.0) {
+            state.scroll_to(widget::operation::scrollable::AbsoluteOffset { x: None, y: Some(self.1) });
+        }
+    }
+    fn finish(&self) -> widget::operation::Outcome<f32> {
+        widget::operation::Outcome::Some(self.1)
     }
 }
 
@@ -682,6 +793,9 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
             return;
         }
         self.menu.as_widget_mut().update(self.tree, event, layout, cursor, renderer, clipboard, shell, &b);
+    }
+    fn operate(&mut self, layout: Layout<'_>, renderer: &iced::Renderer, op: &mut dyn widget::Operation) {
+        self.menu.as_widget_mut().operate(self.tree, layout, renderer, op);
     }
     fn mouse_interaction(&self, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer) -> mouse::Interaction {
         let b = layout.bounds();

@@ -48,6 +48,7 @@ async function vAllSettings() {
       pref("Reset taste", "Forgets what you played, the songs you don't want and your first picks. Likes, playlists and downloads stay", twoClickButton("Reset", "Click again to reset", "pill small danger", "arrow-counter-clockwise", async () => {
         try { const r = await api("/api/privacy/reset-taste", { method: "POST" }); dropPlays(); toast(`Reset your taste (${plural(r.removed || 0, "item")} removed)`); if (live()) vAllSettings(); } catch (err) { toast(plainError(err), true); }
       }))),
+    audiobooksSection(),
     allowed("social") || isOwner() ? prefs("Friends",
       later(pref("Share what I play", "People on this server see it. Songs you hide never show"), api("/api/social/settings"), (s) => toggle(s.share_listening, "Share what I play", setSharing)),
       isOwner() ? backroomsRow() : null) : null,
@@ -116,7 +117,7 @@ const pillOut = (label, href) => h("a", { class: "pill small ghost", href, targe
 
 // ---------- encrypted listening history ----------
 function encryptRow() {
-  const row = pref("Encrypt my listening history", "Only your password opens it. Not this server's owner, not an AI agent.");
+  const row = pref("Encrypt my listening history", `Only your password opens it. Not this server's owner, not an AI agent.${LIB.shelf === "off" ? "" : " Your place in audiobooks is kept by Audiobookshelf, not here."}`);
   const sw = toggle(ME.history_encrypted, "Encrypt my listening history", (on) => askEncrypt(on));
   row.querySelector(".pref-e").append(sw);
   return row;

@@ -98,7 +98,7 @@ impl HttpSource {
 
 /// What to do with the server's answer to a resume request (`Range: bytes={have}-`).
 #[derive(Debug, PartialEq)]
-enum Resume {
+pub(crate) enum Resume {
     /// The missing part, starting at the right byte: keep reading.
     Stream,
     /// Nothing is missing: the song is complete.
@@ -109,7 +109,7 @@ enum Resume {
     Fail(String),
 }
 
-fn resume_verdict(code: u16, content_range: Option<&str>, have: u64, total: Option<u64>) -> Resume {
+pub(crate) fn resume_verdict(code: u16, content_range: Option<&str>, have: u64, total: Option<u64>) -> Resume {
     match code {
         206 => {
             if content_range.is_some_and(|v| v.trim().starts_with(&format!("bytes {have}-"))) {
@@ -133,7 +133,7 @@ fn resume_verdict(code: u16, content_range: Option<&str>, have: u64, total: Opti
 /// In reqwest's blocking client, `ClientBuilder::timeout` applies to each read wait on its own (headers,
 /// then every body `read`), not to the whole download. Tests that pass a custom short `idle` build a
 /// dedicated client with that per-read timeout so steady streams aren't cut off.
-fn shared_client() -> Result<reqwest::blocking::Client, String> {
+pub(crate) fn shared_client() -> Result<reqwest::blocking::Client, String> {
     static CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
     let mut guard = CLIENT.lock().unwrap();
     if let Some(c) = guard.as_ref() {
@@ -253,7 +253,7 @@ fn fetch(url: &str, shared: &Shared, idle: Duration) {
 }
 
 /// Waits before each reconnect after a dropped stream.
-const RESUME_WAITS_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 8000];
+pub(crate) const RESUME_WAITS_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 8000];
 
 /// How long the server may stay silent (no headers, or no body bytes) before the connection counts as lost.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -550,6 +550,22 @@ mod tests {
         src.read_to_end(&mut got).expect("a steady stream must not be cut off by the idle limit");
         assert!(got == body);
         assert_eq!(server.join().unwrap(), vec![None], "one connection, no reconnect");
+    }
+
+    /// Skipping a song that is still arriving ends the read. (`Interrupted` made `read_exact` try again forever.)
+    #[test]
+    fn a_cancelled_read_ends() {
+        let (url, _server) = scripted_server(vec![Box::new(|mut c, _| {
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc").unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        })]);
+        let mut src = HttpSource::open(&url, None);
+        let shared = src.shared().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(src.read_exact(&mut [0; 1000]).is_err()));
+        std::thread::sleep(Duration::from_millis(100));
+        shared.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
     }
 
     #[test]

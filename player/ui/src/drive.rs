@@ -27,6 +27,37 @@ impl Operation for Find<'_> {
     }
 }
 
+/// Every text that is wholly in view, where it is in the window: what a scrolled page hides is left out.
+#[derive(Default)]
+struct InView {
+    /// The scrollable whose inside comes next, and those this is inside of: their bounds, and how far they are scrolled.
+    next: Option<(iced::Rectangle, iced::Vector)>,
+    inside: Vec<(iced::Rectangle, iced::Vector)>,
+    seen: Vec<(String, iced::Rectangle)>,
+}
+impl Operation for InView {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let deeper = self.next.take().map(|n| self.inside.push(n)).is_some();
+        operate(self);
+        if deeper {
+            self.inside.pop();
+        }
+    }
+    fn scrollable(&mut self, _: Option<&WId>, bounds: iced::Rectangle, _: iced::Rectangle, by: iced::Vector, _: &mut dyn iced::advanced::widget::operation::Scrollable) {
+        self.next = Some((bounds, by));
+    }
+    fn text(&mut self, _: Option<&WId>, bounds: iced::Rectangle, text: &str) {
+        let mut at = bounds;
+        for (view, by) in self.inside.iter().rev() {
+            at = at - *by;
+            if at.y < view.y - 0.5 || at.y + at.height > view.y + view.height + 0.5 {
+                return;
+            }
+        }
+        self.seen.push((text.to_owned(), at));
+    }
+}
+
 /// Whether a text is in what a scrolled list shows (`Find` gives its place in the whole list).
 struct InSight<'a> {
     list: WId,
@@ -59,6 +90,8 @@ struct Drive {
     /// The interface asked for another frame.
     wants_frame: bool,
     size: Size,
+    /// What the app asked to be done, for a test that does it (`None`: it is thrown away).
+    kept: Option<Vec<Task<Message>>>,
 }
 
 impl Drive {
@@ -69,7 +102,7 @@ impl Drive {
         let r = rt
             .block_on(<iced::Renderer as iced::advanced::renderer::Headless>::new(th::SANS, iced::Pixels(16.0), Some("tiny-skia")))
             .expect("a renderer without a window");
-        Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size }
+        Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size, kept: None }
     }
 
     /// What the app went on to do for them, in units of work (a request, a clipboard read…).
@@ -84,10 +117,18 @@ impl Drive {
         self.cache = ui.into_cache();
         let mut work = 0;
         for m in out {
-            work += self.app.update(m).units();
+            let t = self.app.update(m);
+            work += t.units();
+            self.keep(t);
             self.wants_frame = true;
         }
         work
+    }
+
+    fn keep(&mut self, t: Task<Message>) {
+        if let Some(k) = &mut self.kept {
+            k.push(t);
+        }
     }
 
     fn frame(&mut self) {
@@ -129,6 +170,25 @@ impl Drive {
     }
     fn find(&mut self, what: &str) -> Vec<iced::Rectangle> {
         let mut op = Find { what, seen: Vec::new() };
+        let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
+        ui.operate(&self.r, &mut op);
+        self.cache = ui.into_cache();
+        op.seen
+    }
+    /// Do what the app asked of its widgets: a focus, a scroll.
+    fn operate(&mut self, op: Box<dyn Operation>) {
+        let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
+        let mut next = Some(op);
+        while let Some(mut op) = next.take() {
+            ui.operate(&self.r, op.as_mut());
+            if let iced::advanced::widget::operation::Outcome::Chain(o) = op.finish() {
+                next = Some(o);
+            }
+        }
+        self.cache = ui.into_cache();
+    }
+    fn in_view(&mut self) -> Vec<(String, iced::Rectangle)> {
+        let mut op = InView::default();
         let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
         ui.operate(&self.r, &mut op);
         self.cache = ui.into_cache();

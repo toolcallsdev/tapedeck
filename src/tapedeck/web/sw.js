@@ -16,6 +16,7 @@ const SHELL_ASSETS = [
   "/jam.js",
   "/social.js",
   "/settings.js",
+  "/books.js",
   "/app.js?v=2",
   "/wrapped.js",
   "/manifest.webmanifest",

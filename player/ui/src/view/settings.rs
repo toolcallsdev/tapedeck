@@ -4,7 +4,7 @@
 
 use super::El;
 use super::parts::{page, page_head, rule};
-use crate::app::{App, Load, Message, Route};
+use crate::app::{App, Load, Message, Route, lock_form_id, settings_id};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, button, column, container, row};
@@ -116,7 +116,7 @@ fn lock_form(l: &crate::app::LockForm) -> El<'_> {
         c = c.push(w::t(e.as_str(), th::SECONDARY, th::DANGER));
     }
     let card = container(c).padding(th::S16).width(Length::Fill).style(w::surface(th::FILL_1, None, th::R_CARD));
-    container(card).padding(Padding { top: th::S4, bottom: th::S12, ..Padding::ZERO }).into()
+    container(card).id(lock_form_id()).padding(Padding { top: th::S4, bottom: th::S12, ..Padding::ZERO }).into()
 }
 
 impl App {
@@ -218,6 +218,10 @@ impl App {
         ));
         c = c.push(group("Recommendations", taste));
 
+        if let Some(rows) = self.books_settings() {
+            c = c.push(group("Audiobooks and podcasts", rows));
+        }
+
         let mut friends = Vec::new();
         if let Some(f) = self.social.friends.ready() {
             friends.push(opt(
@@ -240,9 +244,10 @@ impl App {
         });
         let mut privacy = Vec::new();
         if let Some(on) = who.and_then(|w| w.history_encrypted) {
+            let books = if self.books.shelves.state == tapedeck_core::BookState::Off { "" } else { ". Your place in audiobooks is kept by Audiobookshelf, not here" };
             privacy.push(opt(
                 "Encrypt my listening history",
-                Some("Only your password opens it. Not this server's owner, not an AI agent".to_owned()),
+                Some(format!("Only your password opens it. Not this server's owner, not an AI agent{books}")),
                 w::toggle(on, Some(Message::LockAsk(if self.lock.is_some() { None } else { Some(!on) }))),
             ));
             if let Some(l) = &self.lock {
@@ -285,7 +290,7 @@ impl App {
         ]));
 
         let c = container(c.push(Space::new().height(self.list_bottom()))).max_width(th::SETTINGS_W);
-        super::detail::plain_scroll(container(c).center_x(Length::Fill).padding(Padding { top: th::S24, right: th::PANEL_INSET_R, bottom: 0.0, left: th::PANEL_INSET_L }))
+        super::detail::named_scroll(settings_id(), container(c).center_x(Length::Fill).padding(Padding { top: th::S24, right: th::PANEL_INSET_R, bottom: 0.0, left: th::PANEL_INSET_L }))
     }
 
     /// The Backrooms link: connect with a code, pause, disconnect, or answer whether this server may keep it.

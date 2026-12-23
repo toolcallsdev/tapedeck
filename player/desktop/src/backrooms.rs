@@ -1503,7 +1503,7 @@ mod tests {
         bridge.attach(&mut app, link_at(&origin));
         bridge.share = None;
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
-        bridge.publish(&Now { track: Some(&track), position: 1., duration: Some(120.), playing: true }, false);
+        bridge.publish(&Now { track: Some(&track), position: 1., duration: Some(120.), playing: true, book: None }, false);
         let started = Instant::now();
         while connected(&app) && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(50));
@@ -1611,7 +1611,7 @@ mod tests {
             bridge.attach(&mut app, link_at(&origin));
             bridge.share = None; // the server has a link
             let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
-            let now = Now { track: Some(&track), position: 1., duration: Some(120.), playing: true };
+            let now = Now { track: Some(&track), position: 1., duration: Some(120.), playing: true, book: None };
             bridge.publish(&now, false);
             let _ = bridge.controls(&mut app, Message::PauseSharing);
             let mut events = run(bridge.sync(&mut app, false, false));
@@ -1738,7 +1738,7 @@ mod tests {
         let connection = Connection { credentials: Session { base: origin, token: "fixture".into() }, ..fixture_link() };
         let mut writer = Writer::new(connection, client);
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
-        let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true };
+        let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true, book: None };
         writer.sync(&now, true);
         writer.connection.paused = true;
         writer.sync(&now, false);

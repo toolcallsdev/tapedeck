@@ -130,6 +130,12 @@ pub(crate) fn day_label(day: i64, today: i64) -> String {
     }
 }
 
+/// "Dec 7, 2026" of unix time `ts`, by UTC: the day an episode is dated.
+pub(crate) fn short_date(ts: f64) -> String {
+    let (y, m, d) = civil(local_day(ts, 0));
+    format!("{} {d}, {y}", &MONTHS[m as usize - 1][..3])
+}
+
 /// Local clock time "21:05" of unix time `ts` in a zone `off` seconds east of UTC.
 pub(crate) fn clock(ts: f64, off: i64) -> String {
     let s = (ts as i64 + off).rem_euclid(86_400);
@@ -166,6 +172,7 @@ mod tests {
         assert_eq!(clock(ts, 0), "00:41");
         assert_eq!(clock(ts, 3600), "01:41");
         assert_eq!(local_day(ts, -3600), 20_789);
+        assert_eq!(short_date(ts), "Dec 3, 2026");
     }
 
     #[test]

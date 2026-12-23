@@ -39,6 +39,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import (
     __version__,
+    audiobookshelf,
     avatar,
     backrooms,
     config,
@@ -153,14 +154,15 @@ class _CachedStaticFiles(StaticFiles):
 
 
 class _SelectiveGZip:
-    """Compress JSON/HTML/CSS/JS while leaving /api/stream/* untouched so audio streams aren't buffered."""
+    """Compress JSON/HTML/CSS/JS while leaving songs and audiobooks untouched so audio streams aren't buffered."""
 
     def __init__(self, app):
         self.app = app
         self.gzip = GZipMiddleware(app, minimum_size=500, compresslevel=6)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope.get("path", "").startswith("/api/stream/"):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path.startswith("/api/stream/") or path.startswith("/api/books/") and "/audio/" in path):
             await self.app(scope, receive, send)
             return
         await self.gzip(scope, receive, send)
@@ -715,6 +717,68 @@ async def r_backrooms_now(request):
             return {"shared": False}
         return backrooms.report(account, data.get("now"), player=player)
     return ok(await _thread(report))
+
+
+# ---- audiobooks and podcasts (audiobookshelf.py) -------------------------------------------------
+BOOK_THREADS = 8  # how many requests may wait for Audiobookshelf at a time: when it hangs, music still has every thread
+BOOK_READS = 16  # the same for its sound on the way to players, each of which waits for the next piece
+
+
+async def _shelf(request, fn):
+    """fn(account) for a person, on one of the threads kept for Audiobookshelf. More requests than that wait in line."""
+    import anyio
+    account, state = _owner_scope(request), request.app.state
+    if not hasattr(state, "book_threads"):
+        state.book_threads, state.book_reads = anyio.CapacityLimiter(BOOK_THREADS), anyio.CapacityLimiter(BOOK_READS)
+    return await anyio.to_thread.run_sync(lambda: fn(account), limiter=state.book_threads)
+
+
+async def r_audiobookshelf(request):
+    """This person's Audiobookshelf sign-in: GET how it stands, PUT {url?, username, password}, DELETE. No answer holds a token."""
+    _owner_scope(request)
+    if request.method == "GET":
+        return ok(await _shelf(request, audiobookshelf.status))
+    if request.method == "DELETE":
+        return ok(await _shelf(request, lambda _: audiobookshelf.disconnect(deck(request).account)))
+    data = await body(request)
+    return ok(await _shelf(request, lambda _: audiobookshelf.connect(deck(request).account, data)))
+
+
+async def r_books(request):
+    return ok(await _shelf(request, audiobookshelf.books))
+
+
+async def r_podcast(request):
+    return ok(await _shelf(request, lambda me: audiobookshelf.podcast(me, request.path_params["id"])))
+
+
+async def r_book(request):
+    return ok(await _shelf(request, lambda me: audiobookshelf.book(me, request.path_params["id"])))
+
+
+async def r_book_cover(request):
+    size = max(60, min(int(request.query_params.get("s", 544)), 1200))
+    data, kind = await _shelf(request, lambda me: audiobookshelf.cover(me, request.path_params["id"], size))
+    return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"})
+
+
+async def r_book_audio(request):
+    up = await _shelf(request, lambda me: audiobookshelf.audio(me, request.path_params["id"], request.path_params["n"], request.headers.get("range")))
+    kind = up.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    out = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+           **{k: up.headers[k] for k in ("Content-Length", "Content-Range") if k in up.headers}}
+    if request.method == "HEAD" or up.status_code == 416:
+        up.close()
+        if up.status_code == 416:  # its body is an error page, which is not passed on
+            out.pop("Content-Length", None)
+        return Response(status_code=up.status_code, headers=out)
+    return _relay(up, up.status_code, kind if kind.startswith("audio/") else "application/octet-stream", out, limiter=request.app.state.book_reads)
+
+
+async def r_book_place(request):
+    _owner_scope(request)
+    data = await body(request)
+    return ok(await _shelf(request, lambda _: audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)))
 
 
 def r_private_check(request):
@@ -1438,6 +1502,36 @@ class _ClosingStreamingResponse(StreamingResponse):
             self._on_close()
 
 
+async def _read_on(chunks, limiter):
+    """What `chunks` yields, each piece waited for on one of `limiter`'s threads instead of those everyone shares."""
+    import anyio
+    while (chunk := await anyio.to_thread.run_sync(next, chunks, None, limiter=limiter)) is not None:
+        yield chunk
+
+
+def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False, limiter=None) -> Response:
+    """Pass on the body of `up` as it arrives, and close it when the player stops listening."""
+    close_lock = threading.Lock()
+    closed = False
+
+    def close_up() -> None:
+        nonlocal closed
+        with close_lock:
+            if closed:
+                return
+            closed = True
+        with contextlib.suppress(Exception):
+            up.close()
+
+    def chunks():
+        try:
+            yield from _stream_chunks(up, decode=decode)
+        finally:
+            close_up()
+
+    return _ClosingStreamingResponse(_read_on(chunks(), limiter) if limiter else chunks(), close_up, status_code=status, media_type=media_type, headers=headers)
+
+
 STREAM_SLOTS = 40  # songs being opened at a time
 
 
@@ -1559,25 +1653,7 @@ def _from_youtube(request, vid: str, player: int, src: str | None = None, quick:
         up.close()
         return Response(status_code=status, headers=out, media_type="audio/mp4")
 
-    close_lock = threading.Lock()
-    closed = False
-
-    def close_up() -> None:
-        nonlocal closed
-        with close_lock:
-            if closed:
-                return
-            closed = True
-        with contextlib.suppress(Exception):
-            up.close()
-
-    def chunks():
-        try:
-            yield from _stream_chunks(up, decode=encoded)
-        finally:
-            close_up()
-
-    return _ClosingStreamingResponse(chunks(), close_up, status_code=status, media_type="audio/mp4", headers=out)
+    return _relay(up, status, "audio/mp4", out, decode=encoded)
 
 
 def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
@@ -1907,6 +1983,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/private/check", r_private_check, methods=get),
         Route("/api/backrooms", r_backrooms, methods=["GET", "PUT", "PATCH", "DELETE"]),
         Route("/api/backrooms/now", r_backrooms_now, methods=["POST"]),
+        Route("/api/audiobookshelf", r_audiobookshelf, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/books", r_books, methods=get),
+        Route("/api/books/{id}", r_book, methods=get),
+        Route("/api/podcasts/{id}", r_podcast, methods=get),
+        Route("/api/books/{id}/cover", r_book_cover, methods=get),
+        Route("/api/books/{id}/audio/{n:int}", r_book_audio, methods=get),
+        Route("/api/books/{id}/place", r_book_place, methods=["POST"]),
         Route("/api/private/{id:int}", r_rule_delete, methods=["DELETE"]),
         Route("/api/privacy/settings", r_privacy_settings, methods=["GET", "PUT"]),
         Route("/api/privacy/encryption", r_encryption, methods=["PUT"]),

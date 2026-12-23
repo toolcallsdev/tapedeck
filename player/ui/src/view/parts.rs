@@ -4,7 +4,7 @@
 //! scroll in, and the loading / empty states.
 
 use super::El;
-use crate::app::{App, Hover, Menu, Message, Route, RowAct, list_id, open_route};
+use crate::app::{App, Hover, Menu, Message, Route, RowAct, list_id, open_route, rows_id};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use crate::fx;
 use crate::theme::{self as th, icon};
@@ -418,16 +418,22 @@ impl App {
     /// together; only rows in or near the viewport are built. Uses `keyed_column` so scrolling
     /// keeps each visible row's `EllipsisState` text-shaping cache intact.
     pub(crate) fn vlist<'a>(&'a self, head: El<'a>, head_h: f32, n: usize, row_h: f32, build: impl Fn(usize) -> El<'a>) -> El<'a> {
+        self.vlist_and(head, head_h, n, row_h, build, Space::new().into())
+    }
+
+    /// [`App::vlist`] with something under its last row.
+    pub(crate) fn vlist_and<'a>(&'a self, head: El<'a>, head_h: f32, n: usize, row_h: f32, build: impl Fn(usize) -> El<'a>, tail: El<'a>) -> El<'a> {
         let (top, h) = self.list_view;
         let count = ((h / row_h).ceil() as usize + 8).min(n);
         // Never past the last screenful: a list that became short enough to fit doesn't report that it is at its top.
         let first = ((((top - head_h) / row_h).floor().max(0.0)) as usize).saturating_sub(4).min(n - count);
         let rows = iced::widget::keyed_column((first..first + count).map(|i| (i, build(i))));
+        let rows = column![Space::new().height(first as f32 * row_h), rows, Space::new().height((n - first - count) as f32 * row_h)];
         let list = column![
             container(head).height(head_h),
-            Space::new().height(first as f32 * row_h),
-            rows,
-            Space::new().height((n - first - count) as f32 * row_h + self.list_bottom()),
+            container(rows).id(rows_id()),
+            tail,
+            Space::new().height(self.list_bottom()),
         ];
         self.list_scroll(list.into())
     }

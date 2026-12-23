@@ -78,6 +78,7 @@ for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "up
   "offlineBannerText", "unreachableText", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection",
 ]) globalThis[name] = () => null;
 globalThis.CSS = { escape: String };
+Object.assign(globalThis, { books: { on: false, leave() {} }, isBook: () => false, bookRows: () => [], loadBooks() {}, forgetUnsent() {}, lastPlaces() {} });  // no Audiobookshelf
 let TOKEN = "maya", ME = null, HOST = "", pendingLink = null, viewSeq = 0, undo = null;
 let importSending = false, importTimer = null, adminTimer = null, activityTimer = null, healthTimer = null, healthInFlight = null, busyTimer = null, lastBusyAt = 0;
 const said = [], toast = (words, isError = false, action = null) => { said.push(isError ? "error" : words); undo = action && action.fn; };

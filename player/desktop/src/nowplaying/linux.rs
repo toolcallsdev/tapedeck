@@ -21,6 +21,8 @@ struct State {
     /// The song, or nothing to play.
     song: Option<Song>,
     playing: bool,
+    /// Seconds of the song in a second: a book's speed (0 before the first song).
+    rate: f64,
     /// The position, and when it was that.
     position: f64,
     at: Option<Instant>,
@@ -38,7 +40,7 @@ struct Song {
 
 impl State {
     fn now(&self) -> f64 {
-        let run = self.at.filter(|_| self.playing).map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let run = self.at.filter(|_| self.playing).map_or(0.0, |t| t.elapsed().as_secs_f64() * self.rate);
         let pos = self.position + run;
         self.song.as_ref().and_then(|s| s.duration).map_or(pos, |d| pos.min(d))
     }
@@ -87,14 +89,14 @@ impl Controls for Mpris {
 
     fn publish(&mut self, now: &Now<'_>, with_art: bool) {
         let song = now.track.map(|t| Song {
-            id: t.video_id.clone().unwrap_or_default(),
+            id: t.play_id().unwrap_or_default().to_owned(),
             title: t.title.clone(),
-            artist: t.artist_line(),
+            artist: now.by(),
             album: t.album.clone(),
             duration: now.length(),
             art: self.art.clone().filter(|_| with_art),
         });
-        let _ = self.to_bus.send(State { song, playing: now.playing, position: now.position.max(0.0), at: Some(Instant::now()) });
+        let _ = self.to_bus.send(State { song, playing: now.playing, rate: now.rate(), position: now.position.max(0.0), at: Some(Instant::now()) });
     }
 }
 
@@ -133,6 +135,9 @@ fn serve(updates: Receiver<State>) -> zbus::Result<()> {
             }
             if (old.playing, old.song.is_some()) != (p.0.playing, p.0.song.is_some()) {
                 p.playback_status_changed(to).await?;
+            }
+            if old.rate != p.0.rate {
+                p.rate_changed(to).await?;
             }
             if jumped {
                 Player::seeked(to, micros(p.0.position)).await?;
@@ -270,15 +275,15 @@ impl Player {
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        if self.0.rate > 0.0 { self.0.rate } else { 1.0 }
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        1.0
+        self.rate().min(1.0)
     }
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        1.0
+        self.rate().max(1.0)
     }
     #[zbus(property)]
     fn volume(&self) -> f64 {

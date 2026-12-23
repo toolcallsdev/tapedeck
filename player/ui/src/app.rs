@@ -83,6 +83,11 @@ pub trait SessionStore {
         false
     }
     fn save_include_videos(&self, _: bool) {}
+    /// How fast books play (1.0 the first time).
+    fn book_speed(&self) -> Option<f32> {
+        None
+    }
+    fn save_book_speed(&self, _: f32) {}
     /// Whether Autoplay goes on when the queue ends (it does the first time).
     fn autoplay(&self) -> bool {
         true
@@ -118,6 +123,9 @@ pub enum Route {
     Playlist(String),
     /// One of Tapedeck's own playlists (`/api/my/playlists/{id}`).
     MyPlaylist(String),
+    /// An audiobook, and a podcast with its episodes, from the person's Audiobookshelf.
+    Book(String),
+    Podcast(String),
     /// The downloaded songs.
     Library,
     /// Your Library as a page (the phone layout, which has no sidebar).
@@ -177,6 +185,8 @@ pub enum Hover {
     /// Part `.1` of the artist · album line under the playing song's title, on surface `.0` (the wide Now
     /// Playing column, the phone-width player, the side column and the capsule are each their own).
     Sub(u8, usize),
+    /// A chapter or an episode, by the surface that lists it (see `view::books`) and its place there.
+    Chapter(u8, usize),
     /// The profile picture on Profile (it offers to change it).
     Avatar,
 }
@@ -216,6 +226,8 @@ pub enum RightPanel {
 pub enum SideFilter {
     All,
     Playlists,
+    Books,
+    Podcasts,
     Albums,
     Artists,
 }
@@ -225,6 +237,8 @@ impl SideFilter {
         match self {
             SideFilter::All => "All",
             SideFilter::Playlists => "Playlists",
+            SideFilter::Books => "Audiobooks",
+            SideFilter::Podcasts => "Podcasts",
             SideFilter::Albums => "Albums",
             SideFilter::Artists => "Artists",
         }
@@ -585,6 +599,8 @@ pub enum Message {
     LikesPrune,
     /// Friends, shared playlists and jams.
     Social(Box<crate::social::Msg>),
+    /// Audiobooks and podcasts.
+    Books(Box<crate::books::Msg>),
     /// Something on the admin dashboard.
     Admin(Box<crate::admin::Msg>),
     /// The onboarding (steps 3 to 6, and a replay from Profile).
@@ -782,7 +798,7 @@ fn needs_server(m: &Message) -> bool {
             | Message::NewPlaylist(_)
             | Message::AddToPlaylist(..)
             | Message::Shuffle
-    )
+    ) || matches!(m, Message::Books(b) if matches!(**b, crate::books::Msg::Play(..)))
 }
 
 /// One line under a playlist's hero, in order (the view draws them; the list geometry sums their heights).
@@ -1164,7 +1180,7 @@ pub struct App {
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
     story_share: bool,
     /// Which size of the huge page title fits, by title and width.
-    pub(crate) title_fit: std::cell::RefCell<HashMap<(String, u32), usize>>,
+    pub(crate) title_fit: std::cell::RefCell<TitleFit>,
     /// When the app started (skeleton pulse phase).
     pub(crate) started: Instant,
     pub(crate) position: f64,
@@ -1210,6 +1226,7 @@ pub struct App {
     /// Dev only: print the time from ⌘K to the pane's first frame.
     pub perf: bool,
     pub(crate) social: crate::social::Social,
+    pub(crate) books: crate::books::Books,
     pub(crate) admin: crate::admin::Admin,
     /// The onboarding on screen (it covers the whole window), if any.
     pub(crate) onboarding: Option<crate::onboard::Onboarding>,
@@ -1369,11 +1386,25 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// A band's title, its room and the most lines it may take: its size (in `th::TITLES`), the words shown and their lines.
+type TitleFit = HashMap<(String, u32, usize), (usize, String, usize)>;
+
 pub(crate) fn discover_id() -> Id {
     Id::new("discover")
 }
 pub(crate) fn list_id() -> Id {
     Id::new("list")
+}
+/// The rows of the page's list, inside `list_id`.
+pub(crate) fn rows_id() -> Id {
+    Id::new("rows")
+}
+pub(crate) fn settings_id() -> Id {
+    Id::new("settings")
+}
+/// The password question under the encryption switch.
+pub(crate) fn lock_form_id() -> Id {
+    Id::new("lock-form")
 }
 pub(crate) fn palette_input_id() -> Id {
     Id::new("palette-input")
@@ -1607,6 +1638,7 @@ impl App {
             bench: None,
             perf: false,
             social: Default::default(),
+            books: Default::default(),
             admin: Default::default(),
             onboarding: None,
             lan: None,
@@ -1634,6 +1666,7 @@ impl App {
             tip_said: false,
             preloaded_next: None,
         };
+        app.restore_book_speed();
         let task = if signed_in {
             // Hydrate Discover immediately from the local disk cache (no token stored) so reopening
             // paints real shelves + cached covers on frame 1 while the fresh feed loads silently.
@@ -1660,6 +1693,17 @@ impl App {
             app.update(Message::CheckHealth(0))
         };
         (app, task)
+    }
+
+    /// The speed books play at is this person's habit: it is there after a restart and after a sign-out.
+    fn restore_book_speed(&mut self) {
+        if let Some(r) = self.store.book_speed().filter(|r| (0.5..=3.0).contains(r)) {
+            self.books.player.speed(r);
+        }
+    }
+
+    pub(crate) fn save_book_speed(&self, r: f32) {
+        self.store.save_book_speed(r);
     }
 
     fn load_my_playlists(&mut self) -> Task<Message> {
@@ -1981,7 +2025,7 @@ impl App {
 
     /// The playing song's length once the audio knows it.
     pub fn audio_duration(&self) -> Option<f64> {
-        self.audio.duration()
+        if self.books.player.on() { Some(self.books.player.length()) } else { self.audio.duration() }
     }
 
     /// The position the seek rail and time show: where it is dragged, else where audio is.
@@ -2121,7 +2165,9 @@ impl App {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         std::mem::discriminant(&self.route).hash(&mut h);
-        if let Route::Album(id) | Route::Artist(id) | Route::Playlist(id) | Route::MyPlaylist(id) | Route::Shelf(id) | Route::SharedList(id) = &self.route {
+        if let Route::Album(id) | Route::Artist(id) | Route::Playlist(id) | Route::MyPlaylist(id) | Route::Shelf(id) | Route::SharedList(id) | Route::Book(id) | Route::Podcast(id) =
+            &self.route
+        {
             id.hash(&mut h);
         }
         h.finish()
@@ -2136,6 +2182,7 @@ impl App {
             Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             self.load_likes(),
             self.load_profile(),
+            self.books_load(),
         ])
     }
 
@@ -2199,6 +2246,14 @@ impl App {
 
     pub(crate) fn side_filters(&self) -> Vec<SideFilter> {
         let mut v = vec![SideFilter::Playlists];
+        let shelves = &self.books.shelves;
+        // Signed out there: one row under Audiobooks leads to Settings.
+        if !shelves.books.is_empty() || shelves.state == tapedeck_core::BookState::Expired {
+            v.push(SideFilter::Books);
+        }
+        if !shelves.podcasts.is_empty() {
+            v.push(SideFilter::Podcasts);
+        }
         if !self.side_albums.is_empty() {
             v.push(SideFilter::Albums);
         }
@@ -2249,6 +2304,9 @@ impl App {
 
     /// The song that plays came from the open page.
     pub(crate) fn page_plays(&self) -> bool {
+        if matches!(self.route, Route::Book(_) | Route::Podcast(_)) {
+            return self.book_page_plays();
+        }
         self.queue.current().is_some()
             && self.playing_from.is_some()
             && self.playing_from == self.page_title()
@@ -2268,7 +2326,7 @@ impl App {
     }
 
     pub(crate) fn duration(&self) -> f64 {
-        self.audio.duration().or_else(|| self.queue.current().and_then(|t| t.duration).map(f64::from)).unwrap_or(0.0)
+        self.audio_duration().or_else(|| self.queue.current().and_then(|t| t.duration).map(f64::from)).unwrap_or(0.0)
     }
 
     pub(crate) fn load_feed(&mut self, refresh: bool) -> Task<Message> {
@@ -2318,6 +2376,8 @@ impl App {
                 let c = self.client.clone();
                 Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
             }
+            Route::Book(id) => self.book_enter(id),
+            Route::Podcast(id) => self.show_enter(id),
             Route::TurnedDown => self.load_turned_down(),
             Route::Activity => self.load_jobs(),
             Route::System => {
@@ -2338,6 +2398,7 @@ impl App {
                     Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
                     self.load_status(),
                     self.load_turned_down(),
+                    self.book_account_load(),
                 ])
             }
             Route::Profile => {
@@ -2455,6 +2516,8 @@ impl App {
                 }
                 Route::SharedList(code) => covers.extend(self.social.with_me.iter().filter(|x| x.code.as_ref() == Some(code)).flat_map(|x| x.covers.iter().take(4).cloned())),
                 Route::Album(id) => covers.extend(self.side_albums.iter().filter(|t| t.album_id.as_ref() == Some(id)).filter_map(|t| t.cover.clone())),
+                Route::Book(id) => covers.extend(self.books.shelves.books.iter().filter(|b| b.id == *id).filter_map(|b| b.cover.clone())),
+                Route::Podcast(id) => covers.extend(self.books.shelves.podcasts.iter().filter(|s| s.id == *id).filter_map(|s| s.cover.clone())),
                 Route::Artist(id) => covers.extend(self.side_artists.iter().filter(|t| t.artist_id.as_ref() == Some(id)).filter_map(|t| t.cover.clone())),
                 _ => {}
             }
@@ -2575,7 +2638,7 @@ impl App {
     }
 
     /// A toast with Retry and close that stays 6 s (states.png, Error).
-    fn error_toast(&mut self, text: String, retry: Message) -> Task<Message> {
+    pub(crate) fn error_toast(&mut self, text: String, retry: Message) -> Task<Message> {
         self.toast_seq += 1;
         let id = self.toast_seq;
         self.toast = Some((id, text, Instant::now()));
@@ -2585,7 +2648,7 @@ impl App {
     }
 
     /// The server stopped answering: show the banner and check `/api/health` every 5 s.
-    fn go_offline(&mut self) {
+    pub(crate) fn go_offline(&mut self) {
         if self.offline.is_none() {
             self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
         }
@@ -2626,45 +2689,33 @@ impl App {
     }
 
     /// Run what the queue asked for.
-    fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
+    pub(crate) fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
         let mut tasks = Vec::new();
         for fx in effects {
             match fx {
                 Effect::Load { video_id, play, .. } => {
-                    self.held_at_end = false;
+                    tasks.push(self.book_leave());
                     // A new try: an old failure of this song must not keep its next failure quiet.
                     self.row_errors.remove(&video_id);
-                    // Retry would load this song, not the one the toast is about.
-                    if matches!(self.toast_retry, Some(Message::RetryPlay)) {
-                        self.toast = None;
-                        self.toast_retry = None;
-                    }
                     self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
                     if !play {
                         self.audio.pause();
                     }
-                    self.position = 0.0;
-                    self.reported_playing = false;
-                    self.track_start = Instant::now();
-                    self.lyric_line = (None, self.track_start);
-                    // Each call goes ahead of the one before: this song's big cover loads before the lists'.
-                    let rows = self.queue_covers(0);
-                    self.covers.want(rows, true);
-                    self.covers.want(self.queue.current().and_then(|t| t.cover.clone()).map(|c| (c, PX_LARGE)), true);
-                    // Last in, first out of the queue: the tint colours the whole window and takes the first free slot.
-                    tasks.push(self.retint());
-                    tasks.push(self.pump_covers());
-                    if self.route == Route::NowPlaying {
-                        tasks.push(self.load_lyrics());
-                    }
+                    tasks.push(self.track_began());
                     if self.perf {
                         self.first_sound = Some(t0);
                         eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
                     }
                 }
-                Effect::Report(track, event) => tasks.push(self.report(track, event)),
+                Effect::LoadBook { play, .. } => {
+                    tasks.push(self.book_leave());
+                    self.preloaded_next = None;
+                    tasks.push(self.track_began());
+                    tasks.push(self.book_open(play));
+                }
+                Effect::Report(track, event) => tasks.push(self.report(*track, event)),
                 Effect::Prefetch(ids) => {
                     let c = self.client.clone();
                     tasks.push(Task::perform(async move { c.prefetch(&ids).await.ok() }, |_| Message::Ignore));
@@ -2679,6 +2730,7 @@ impl App {
                 }
                 Effect::Pause => self.audio.pause(),
                 Effect::Stop => {
+                    tasks.push(self.book_leave());
                     // Nothing left to play: a sleep timer would otherwise fire on whatever plays next.
                     self.sleep = None;
                     self.sleep_gain = 1.0;
@@ -2691,6 +2743,29 @@ impl App {
             }
         }
         Task::batch(tasks)
+    }
+
+    /// Another song or book is loaded: it starts from nothing, in its own colours.
+    fn track_began(&mut self) -> Task<Message> {
+        // Retry would load this one, not the song the toast is about.
+        if matches!(self.toast_retry, Some(Message::RetryPlay)) {
+            self.toast = None;
+            self.toast_retry = None;
+        }
+        self.held_at_end = false;
+        self.position = 0.0;
+        self.reported_playing = false;
+        self.track_start = Instant::now();
+        self.lyric_line = (None, self.track_start);
+        // Each call goes ahead of the one before: this song's big cover loads before the lists'.
+        let rows = self.queue_covers(0);
+        self.covers.want(rows, true);
+        self.covers.want(self.queue.current().and_then(|t| t.cover.clone()).map(|c| (c, PX_LARGE)), true);
+        // Last in, first out of the queue: the tint colours the whole window and takes the first free slot.
+        let tint = self.retint();
+        let covers = self.pump_covers();
+        let lyrics = if self.route == Route::NowPlaying { self.load_lyrics() } else { Task::none() };
+        Task::batch([tint, covers, lyrics])
     }
 
     /// Tell the server what happened to a song.
@@ -2770,6 +2845,9 @@ impl App {
         self.card_menu = None;
         self.account = None;
         self.lock = None; // no password stays behind on a page that was left
+        self.books.form = None;
+        self.books.confirm = false;
+        self.books.speed_menu = false;
         self.admin.forget_typed();
         if let Some(m) = &mut self.desktop_menu {
             m.open = false;
@@ -2780,6 +2858,7 @@ impl App {
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
         self.list_view.0 = 0.0;
+        self.book_page_opens();
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
@@ -2849,6 +2928,8 @@ impl App {
                 }
                 self.load_likes()
             }
+            Route::Book(id) => self.book_enter(id),
+            Route::Podcast(id) => self.show_enter(id),
             Route::TurnedDown => self.load_turned_down(),
             Route::NowPlaying => {
                 if self.np_tab == NpTab::UpNext {
@@ -2885,6 +2966,7 @@ impl App {
                     Task::perform(async move { c3.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r)),
                     self.load_turned_down(),
                     self.load_status(),
+                    self.book_account_load(),
                 ])
             }
             Route::Friends => self.social_load(),
@@ -3175,6 +3257,14 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let done = self.handle(message);
+        match (self.book_follow(), self.chapters_follow()) {
+            (None, None) => done,
+            (told, shown) => Task::batch([Some(done), told, shown].into_iter().flatten()),
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         if matches!(message, Message::LeaveFollow | Message::SignOut | Message::Next | Message::Prev
             | Message::TogglePlay | Message::Pause | Message::Seek(_) | Message::SeekDrag(_) | Message::SearchInput(_)
             | Message::Go(Route::Search) | Message::PlayList(..) | Message::PlayShelf(..) | Message::PlayRow(_)
@@ -3189,7 +3279,7 @@ impl App {
         if matches!(message, Message::QueueJump(_)) || (matches!(message, Message::TogglePlay) && self.audio.is_playing()) {
             self.play_seq += 1;
         }
-        if let Some(t) = self.jam_takes(&message) {
+        if let Some(t) = self.jam_takes(&message).or_else(|| self.book_takes(&message)) {
             return t;
         }
         match message {
@@ -3300,8 +3390,12 @@ impl App {
                 self.import_polling = false; // its answer will be dropped, so nothing else would clear this
                 let old = self.client.clone();
                 let base = self.login.0.clone();
+                let places = self.untold_places();
+                self.books = Default::default();
+                self.restore_book_speed();
                 self.store.clear();
                 self.audio.stop();
+                self.audio.set_speed(1.0);
                 self.sleep = None;
                 self.sleep_gain = 1.0;
                 self.held_at_end = false;
@@ -3402,6 +3496,10 @@ impl App {
                     async move {
                         if let Some(id) = pending {
                             let _ = old.delete_playlist(&id).await;
+                        }
+                        // Where they are in a book, while the token still works.
+                        for (id, at, listened) in places {
+                            let _ = old.keep_place(&id, at, listened).await;
                         }
                         if let Some(song) = stopped {
                             let _ = old.social_now(Some(song)).await;
@@ -3546,6 +3644,7 @@ impl App {
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
             Message::Social(m) => self.social_update(*m),
+            Message::Books(m) => self.books_update(*m),
             Message::Admin(m) => self.admin_update(*m),
             Message::Onboard(m) => self.onboard(m),
             Message::ProfileLoaded(session, _) if session != self.session_gen => Task::none(),
@@ -4034,7 +4133,7 @@ impl App {
                 self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
-                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now()));
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now(), self.played_unit()));
                 self.toast(label)
             }
             Message::CopyText(t) => Task::batch([iced::clipboard::write(t), self.toast("Link copied".into())]),
@@ -4067,6 +4166,8 @@ impl App {
                 self.audio.set_volume(self.volume);
                 Task::none()
             }
+            // A book is no song: nothing about it is reported.
+            Message::Like(t) if t.book.is_some() => Task::none(),
             Message::Like(t) => {
                 let Some(v) = t.video_id.clone() else { return Task::none() };
                 let was = self.is_liked(&t);
@@ -4215,7 +4316,7 @@ impl App {
             }
             Message::LockAsk(on) => {
                 self.lock = on.map(|on| LockForm { on, ..Default::default() });
-                Task::none()
+                if self.lock.is_some() { self.show_question(lock_form_id()) } else { Task::none() }
             }
             Message::LockTyped(p) => {
                 if let Some(l) = &mut self.lock {
@@ -4813,7 +4914,7 @@ impl App {
                 let fx = match r {
                     Ok(more) => {
                         let t = self.want_covers(more.iter(), PX_SMALL, false);
-                        let fx = self.queue.autoplay_arrived(g, more);
+                        let fx = self.queue_goes_on(|q| q.autoplay_arrived(g, more));
                         return Task::batch([self.run(fx), t]);
                     }
                     Err(_) => self.queue.autoplay_failed(g),
@@ -4970,6 +5071,7 @@ impl App {
                 }
                 Err(e) => self.toast(format!("Couldn't make the picture: {e}")),
             },
+            Message::PagePlay if matches!(self.route, Route::Book(_) | Route::Podcast(_)) => self.book_page_play(),
             Message::PagePlay => {
                 // Once the list has ended this button starts it again, not only its last song.
                 if self.page_plays() && !self.queue_over() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
@@ -4992,7 +5094,7 @@ impl App {
             Message::ListScrolled(v) => {
                 self.list_view = (v.absolute_offset().y, v.bounds().height);
                 if self.route == Route::Queue {
-                    return self.want_queue_covers(((self.list_view.0 - QUEUE_LIST_TOP).max(0.0) / th::QUEUE_ROW) as usize);
+                    return self.want_queue_covers(((self.list_view.0 - queue_list_top(self)).max(0.0) / th::QUEUE_ROW) as usize);
                 }
                 let (head, row_h) = self.list_geometry();
                 let first = ((self.list_view.0 - head).max(0.0) / row_h) as usize;
@@ -5133,10 +5235,11 @@ impl App {
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());
+                    let book = self.book_back();
                     // The playlists may have failed to load while the server was away (or changed meanwhile).
                     let lists = if self.playlists_forbidden() { Task::none() } else { self.load_my_playlists() };
                     // Everything asked for once at the start, in case the server was away then.
-                    Task::batch([t, feed, page, lists, self.pump_covers(), self.load_whoami(), self.load_sidebar(), self.social_load()])
+                    Task::batch([t, feed, page, book, lists, self.pump_covers(), self.load_whoami(), self.load_sidebar(), self.social_load()])
                 }
                 Err(_) => {
                     self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
@@ -5737,6 +5840,11 @@ impl App {
         Task::batch([self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelf.iter(), PX_SHELF, true)])
     }
 
+    /// A question that opens under its row in Settings comes into view.
+    pub(crate) fn show_question(&self, form: Id) -> Task<Message> {
+        crate::widgets::reveal(crate::widgets::Reveal { list: settings_id(), what: Some(form), part: None, above: None, covered: (0.0, self.list_bottom()), from: None }).discard()
+    }
+
     /// The current page is waiting for its data (its skeleton pulses).
     pub(crate) fn page_loading(&self) -> bool {
         match &self.route {
@@ -5815,7 +5923,7 @@ impl App {
 
     /// A 401 anywhere means the token was revoked: go back to sign in. A toast that `set` shows is what it returns: its timer
     /// has to run.
-    fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
+    pub(crate) fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
             return self.session_over(SIGNED_OUT);
         }
@@ -5829,12 +5937,15 @@ impl App {
 
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
     fn tick(&mut self) -> Task<Message> {
-        self.position = self.audio.position();
+        self.position = if self.books.player.on() { self.books.player.at() } else { self.audio.position() };
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
         // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
         if let Some(name) = self.audio.take_lost_output() {
             self.pause_here();
             return self.toast(format!("Paused: {name} disconnected"));
+        }
+        if self.books.player.on() {
+            return self.book_tick();
         }
         if self.position > 0.0
             && let Some(t0) = self.first_sound.take()
@@ -5877,21 +5988,11 @@ impl App {
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
-        if let Some(timer) = self.sleep.filter(|_| !slept) {
-            match timer.step(SystemTime::now()) {
-                Step::Stop => slept = true,
-                Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
-                    self.sleep_gain = g;
-                    self.audio.set_volume(self.volume * g);
-                }
-                Step::Gain(_) => {}
-            }
+        if !slept {
+            slept = self.sleep_fades();
         }
         if slept {
-            self.sleep = None;
-            self.sleep_gain = 1.0;
-            self.pause_here();
-            self.audio.set_volume(self.volume);
+            self.sleep_over();
             self.held_at_end |= finished;
             return self.run(fx);
         }
@@ -5907,7 +6008,7 @@ impl App {
         // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
         let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none() && self.social.jam.is_none();
         if moved_on {
-            let mut ended = self.queue.on_ended();
+            let mut ended = self.queue_goes_on(Queue::on_ended);
             // A song that broke off was not heard to its end (one that was heard to 90 % said so above).
             if self.audio.error().is_some() {
                 ended.retain(|e| !matches!(e, Effect::Report(_, tapedeck_core::Event::Finish)));
@@ -5945,6 +6046,32 @@ impl App {
             }
         }
         Task::batch([self.run(fx), tip])
+    }
+
+    /// A timed sleep turns the sound down as it ends. True: its time is up.
+    pub(crate) fn sleep_fades(&mut self) -> bool {
+        match self.sleep.map(|t| t.step(SystemTime::now())) {
+            Some(Step::Stop) => return true,
+            Some(Step::Gain(g)) if (g - self.sleep_gain).abs() > 0.005 => {
+                self.sleep_gain = g;
+                self.audio.set_volume(self.volume * g);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// The sleep timer stops the sound; the volume is back for the next Play.
+    pub(crate) fn sleep_over(&mut self) {
+        self.sleep = None;
+        self.sleep_gain = 1.0;
+        self.pause_here();
+        self.audio.set_volume(self.volume);
+    }
+
+    /// The seek rail is not held any more.
+    pub(crate) fn seek_let_go(&mut self) {
+        self.seek_drag = None;
     }
 
     /// One display frame while something animates (or the scroll benchmark runs).
@@ -6153,6 +6280,10 @@ impl App {
                 self.sleep_menu = false;
                 Task::none()
             }
+            K::Named(Named::Escape) if self.books.speed_menu => {
+                self.books.speed_menu = false;
+                Task::none()
+            }
             K::Named(Named::Escape) if self.speakers.is_some() => {
                 self.speakers = None;
                 Task::none()
@@ -6270,9 +6401,9 @@ impl App {
         items.get(self.palette.sel).map_or(0, |&i| palette::actions(self, i).len())
     }
 
-    /// What ⌘L, ⇧⌘A, ⇧⌘G and ⇧⌘P act on: the focused row or cover, else the playing song.
+    /// What ⌘L, ⇧⌘A, ⇧⌘G and ⇧⌘P act on: the focused row or cover, else the playing song (never a book).
     fn selection(&self) -> Option<Track> {
-        self.focused_track().or_else(|| self.queue.current().cloned())
+        self.focused_track().or_else(|| self.queue.current().filter(|t| t.book.is_none()).cloned())
     }
 
     fn focused_track(&self) -> Option<Track> {
@@ -6329,6 +6460,9 @@ impl App {
         // ↵ on an album, playlist or artist page plays it from the top.
         if !cmd && matches!(self.route, Route::Album(_) | Route::Playlist(_) | Route::MyPlaylist(_) | Route::Artist(_)) && !self.list_rows().is_empty() {
             return self.update(Message::PlayRow(0));
+        }
+        if !cmd && matches!(self.route, Route::Book(_) | Route::Podcast(_)) {
+            return self.update(Message::PagePlay);
         }
         if self.route == Route::Queue {
             return match self.queue_focus {
@@ -6465,6 +6599,7 @@ impl App {
             | Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => Some(Message::DragEnd),
             Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
             Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
+            Event::Window(window::Event::Focused) => Some(crate::books::go(crate::books::Msg::Refresh)),
             _ => None,
         });
         let mut subs = vec![keys];
@@ -6583,13 +6718,17 @@ pub(crate) fn download_item(t: &Track) -> Option<DownloadItem> {
     }
 }
 
-/// Queue page geometry (list coordinates): "Now playing" label and row, "Next up" label, then rows.
-pub(crate) const QUEUE_LIST_TOP: f32 = th::QUEUE_NOW_LABEL + th::ROW + th::DAY_LABEL;
+/// Queue page geometry (list coordinates): "Now playing" label and row, a book's chapters, "Next up" label, then rows.
+pub(crate) fn queue_list_top(app: &App) -> f32 {
+    let n = app.chapters_listed();
+    let chapters = if n > 0 { th::DAY_LABEL + n as f32 * th::ROW } else { 0.0 };
+    th::QUEUE_NOW_LABEL + th::ROW + chapters + th::DAY_LABEL
+}
 
 /// Top y of queue track `k` (k after the playing one) in list coordinates.
 pub(crate) fn queue_row_y(app: &App, k: usize) -> f32 {
     let start = app.queue.current_index().map_or(0, |i| i + 1);
-    QUEUE_LIST_TOP + (k.saturating_sub(start)) as f32 * th::QUEUE_ROW
+    queue_list_top(app) + (k.saturating_sub(start)) as f32 * th::QUEUE_ROW
 }
 
 /// Final index for a dragged row, from the pointer y (rows stay after the playing one,
@@ -6601,7 +6740,7 @@ pub(crate) fn queue_drop_index(app: &App, d: Drag) -> Option<usize> {
         return None;
     }
     let top = d.y - d.grab;
-    let slot = ((top - QUEUE_LIST_TOP) / th::QUEUE_ROW).round().max(0.0) as usize;
+    let slot = ((top - queue_list_top(app)) / th::QUEUE_ROW).round().max(0.0) as usize;
     Some(start + slot.min(upcoming - 1))
 }
 
@@ -6628,7 +6767,7 @@ fn report_frames(frames: &[Instant]) {
     );
 }
 
-async fn sleep(d: Duration) {
+pub(crate) async fn sleep(d: Duration) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // iced's `tokio` feature provides the runtime.
@@ -6670,6 +6809,9 @@ mod tests {
         pub pos: f64,
         /// Headphones that went away; the backend pauses by itself.
         pub lost: Option<String>,
+        /// The files of books that were loaded and from which second, and the speed asked for last.
+        pub books: Vec<(String, f64)>,
+        pub speed: Option<f32>,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
@@ -6679,6 +6821,14 @@ mod tests {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
             c.paused = false;
+        }
+        fn load_at(&mut self, url: &str, s: f64) {
+            let mut c = self.0.borrow_mut();
+            c.books.push((url.to_owned(), s));
+            (c.pos, c.paused, c.finished, c.error) = (s, false, false, None);
+        }
+        fn set_speed(&mut self, speed: f32) {
+            self.0.borrow_mut().speed = Some(speed);
         }
         fn preload(&mut self, url: &str) {
             self.0.borrow_mut().preloads.push(url.to_owned());
@@ -6692,7 +6842,11 @@ mod tests {
             c.paused = true;
         }
         fn seek(&mut self, s: f64) {
-            self.0.borrow_mut().seeks.push(s);
+            let mut c = self.0.borrow_mut();
+            c.seeks.push(s);
+            if !c.books.is_empty() {
+                c.pos = s; // a song's sound is not there yet
+            }
         }
         fn output_devices(&self) -> Vec<String> {
             vec!["MacBook Pro Speakers".into(), "Kitchen (AirPlay)".into()]
@@ -6744,6 +6898,7 @@ mod tests {
         /// The repeat mode saved before this run, and every mode saved during it.
         repeat: Repeat,
         repeat_saved: Rc<RefCell<Vec<Repeat>>>,
+        book_speed: Rc<RefCell<Option<f32>>>,
         /// Autoplay was switched off before this run, and every switch saved during it.
         autoplay_off: bool,
         autoplay_saved: Rc<RefCell<Vec<bool>>>,
@@ -6779,6 +6934,12 @@ mod tests {
         }
         fn save_output_device(&self, name: Option<&str>) {
             *self.speaker.borrow_mut() = name.map(str::to_owned);
+        }
+        fn book_speed(&self) -> Option<f32> {
+            *self.book_speed.borrow()
+        }
+        fn save_book_speed(&self, r: f32) {
+            *self.book_speed.borrow_mut() = Some(r);
         }
         fn shortcuts_shown(&self) -> bool {
             *self.tip_shown.borrow()
@@ -11600,4 +11761,5 @@ mod tests {
     }
 
     include!("drive.rs");
+    include!("drive_books.rs");
 }

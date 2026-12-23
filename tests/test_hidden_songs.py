@@ -3,7 +3,7 @@ has it: the Downloads page, the marks on search results and the list of download
 from pathlib import Path
 
 import pytest
-from social_kit import World
+from social_kit import World, song
 
 from tapedeck import service
 from tapedeck.library import Log
@@ -60,3 +60,23 @@ def test_someone_who_downloads_a_song_the_owner_has_and_hides_gets_it_like_any_o
     assert [(j["id"], j["status"]) for j in world.sara.ok("GET", "/api/jobs")] == [(job, "done")]
     assert library(world.sara) == marked(world.sara, "owned") == {HIDDEN}
     assert library(world.omar) == set() and library(world.agent) == set(), "only for the one who asked"
+
+
+@pytest.mark.parametrize("perm,mark", [("likes", "liked"), ("library", "owned")])
+def test_an_agent_kept_from_the_likes_or_the_library_finds_no_marks_of_them(world, perm, mark):
+    def seen(person):
+        feed = [t for s in person.ok("GET", "/api/feed")["shelves"] for t in s["items"]]
+        songs = [*person.ok("GET", "/api/search?q=hi"), person.ok("GET", f"/api/track/{OPEN}"), *feed]
+        return {t["video_id"] for t in songs if t.get(mark)}
+
+    trending = "trend000000"  # in the feed both of them have now
+    assert seen(world.owner) == seen(world.agent) == set()
+    downloaded("owner", (OPEN, "Public Person"), (trending, "Star0"))
+    for vid in (OPEN, trending):
+        world.owner.ok("POST", "/api/events", {"track": {**song("a"), "video_id": vid}, "event": "like"})
+    assert seen(world.agent) == {OPEN, trending}
+    world.owner.ok("PUT", "/api/permissions", {perm: False})
+    assert seen(world.owner) == {OPEN, trending}, "the owner still sees their own"
+    assert seen(world.agent) == set()
+    if perm == "library":  # nor does the list of likes, which it may still read
+        assert [t["owned"] for t in world.agent.ok("GET", "/api/likes")] == [False, False]

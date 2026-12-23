@@ -14,7 +14,7 @@ Base URL: `http://<your-server>:4540` (the default port; change it with `tapedec
   - Privacy rules and events return 403.
   - Songs an agent asked for itself are never hidden from it, because hiding them would reveal a rule.
   - Agents always get proxied audio, never the owned file.
-  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`.
+  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`. With `library` or `likes` off, no song is marked `owned` or `liked` for them either.
 - **Person tokens** (`tapedeck account add NAME`, printed once; only a hash is stored): owner scope, but their own account. Each person has their own listening events, history, likes, taste and Genius feed. The downloaded library is shared, except songs the owner (or an agent for them) downloaded and hides: others get those only when they asked for the same song. A person sees and undoes only the download jobs they started. Privacy rules and agent permissions belong to the `owner` account (agents only ever see it), so they are 403 for anyone else. `agent` and `owner` are reserved names. `tapedeck account list|remove NAME`; a removed person's token gets 401 at once.
 - The owner token is the `owner` account; agents always see the `owner` account, filtered.
 - The env tokens live in `~/.config/tapedeck/env` on the server. Print one with `tapedeck token --show owner|agent`.

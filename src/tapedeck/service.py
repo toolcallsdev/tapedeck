@@ -765,11 +765,17 @@ class Deck:
     def _catalog(self, tracks: list[Track] | list[dict]) -> list[dict]:
         items = [t.to_dict() if isinstance(t, Track) else t for t in tracks]
         flt = _OWNER_FILTER if self.scope == "owner" else self.filter
-        return flt.catalog(items, self._owned(), self.store.liked())
+        return flt.catalog(items, self._owned(), self._liked())
 
     def _owned(self) -> set[str]:
-        """The songs marked as downloaded for the one asking: for another person, none the owner hides."""
+        """The songs marked as downloaded for the one asking: for another person, none the owner hides; for an agent, none
+        at all while the owner keeps the library from it."""
+        if self.scope != "owner" and not self.perms.get("library"):
+            return set()
         return {r["video_id"] for r in self._library_rows()} if self._owners_rules else self.log.owned()
+
+    def _liked(self) -> set[str]:
+        return self.store.liked() if self.scope == "owner" or self.perms.get("likes") else set()
 
     def _resolve_tracks_pairs(self, tracks: list[Track | dict], limit: int = 50) -> list[tuple[dict, dict]]:
         """Resolve Spotify/outside Track objects to playable YouTube Music tracks in parallel, preserving order
@@ -1100,7 +1106,7 @@ class Deck:
         unwanted = self._unwanted()
         shelves = flt.feed([s for s in base["shelves"] if not (_named_after_its_song(s) and unwanted(s["seed"]))])
         owned = self._owned()
-        liked = self.store.liked()
+        liked = self._liked()
         # A cached feed can outlive the part of the day its row was built for: "Tonight" is not served at breakfast.
         part = daypart(time.time(), self.store.clock())
         shelves = [s for s in shelves if s.pop("daypart", part) == part]

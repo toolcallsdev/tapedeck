@@ -5,7 +5,7 @@
 use super::{El, bare_field};
 use crate::app::{App, Load, Message, palette_input_id};
 use crate::covers::{PX_LARGE, PX_SMALL};
-use crate::palette::{self, Filter, PItem, SearchSource};
+use crate::palette::{self, PItem, SearchSource};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};

@@ -128,7 +128,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/radio/{video_id}` | `[Track]`, up to 50 similar songs |
 | GET | `/api/track/{video_id}` | Track |
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
-| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk. |
+| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk, but a player (its token) that got a part of the song from YouTube in the last 6 hours keeps getting it from there: the two files differ, so parts of them can't be mixed. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
 | GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`) |
 | GET | `/api/likes` | `[Track]` |

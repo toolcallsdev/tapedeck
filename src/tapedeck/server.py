@@ -1394,16 +1394,28 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 
 def r_stream(request):
-    rt = _rt(request)
-    is_default = rt is service.default_runtime()
     vid = request.path_params["id"]
     _note(request)
     kind, src = deck(request).stream_source(vid)
+    streams, player = _rt(request).streams, hash((_extract_token(request.headers, request.query_params), vid))
+    if kind == "file" and streams.reading(player):
+        # The download landed while this player has the song from YouTube. The library's file is laid out differently, so
+        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails.
+        start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
+        try:
+            r = _from_youtube(request, vid, player)
+        except Exception:
+            if not start:
+                raise
+        else:
+            if r.status_code < 400 or not start:
+                return r
+        streams.note_reading(player, False)
     if kind == "file":
         try:
             st = os.stat(src)
         except FileNotFoundError:
-            kind, src = "url", (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
+            src = None
         else:
             r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
                              stat_result=st)  # stat now, so the headers below exist to be removed
@@ -1411,6 +1423,14 @@ def r_stream(request):
                 if h in r.headers:
                     del r.headers[h]
             return r
+    return _from_youtube(request, vid, player, src)
+
+
+def _from_youtube(request, vid: str, player: int, src: str | None = None):
+    """The song's bytes from YouTube, from the address `src` when it is known already."""
+    rt = _rt(request)
+    is_default = rt is service.default_runtime()
+    src = src or (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
     # YouTube throttles a request with no Range header to playback speed (2.7 MB in 300 s, measured on a home server)
     # but serves `bytes=0-` at full speed (4.2 MB in 4 s). So always ask for a range; a whole-file request from
     # the client still gets a plain 200 back when upstream returns the complete range.
@@ -1449,6 +1469,7 @@ def r_stream(request):
         service.note_stream(True)
     else:
         rt.streams.note_stream(True)
+    rt.streams.note_reading(player)
     # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
     # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
     encoded = (_header(up.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity")

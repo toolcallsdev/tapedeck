@@ -403,3 +403,18 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+@pytest.mark.parametrize(("state", "note"), [
+    ("failed", ["Import stopped. Import again to finish."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
+def test_a_playlist_whose_import_stopped_says_so(state, note):
+    got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
+    let notes;
+    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} };
+    const h = (tag, attrs) => attrs.text, band = (b) => { notes = b.notes; return []; };
+    const fresh = () => () => true, swrRead = () => null, swrWrite = () => {}, loadPlaylists = () => {}, allowed = () => true;
+    const art = () => null, songsAndTime = () => "", roundButton = () => null, moreButton = () => null, empty = () => null, fillButton = () => null;
+    const api = async () => ({ name: "Road trip", items: [], state: STATE });
+    vMyPlaylist("td-1", true).then(() => { console.log(JSON.stringify(notes)); process.exit(); });  // or it looks again soon
+    """)
+    assert got == note

@@ -168,6 +168,61 @@ def test_one_bad_song_does_not_stop_the_import(tmp_path):
             st.db.execute("SELECT 1")
 
 
+# ---- an outage is not a miss ----------------------------------------------------------------------------------------
+@pytest.fixture
+def import_thirty(deck_env, monkeypatch):
+    """Paste a Spotify playlist of 30 songs, all of them on YouTube Music. `trouble(title)` raises where it doesn't answer."""
+    monkeypatch.setattr(importer, "TRY_AGAIN", (0, 0))
+    monkeypatch.setattr(spotify, "fetch", lambda ref: ("Road trip", _songs(*[f"Song {i}" for i in range(30)]), False))
+    find = deck_env.match
+
+    def run(trouble):
+        def match(want):
+            trouble(want.title)
+            return find(want)
+
+        monkeypatch.setattr(deck_env, "match", match)
+        deck = service.Deck("owner")
+        pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")["id"]
+        service.wait_imports()
+        return deck.my_playlist(pid)
+    return run
+
+
+@pytest.mark.parametrize("problem", [requests.ConnectionError("no route to host"),
+                                     YTMusicServerError("Server returned HTTP 429: Too Many Requests.")])
+def test_an_import_youtube_music_stops_answering_fails_and_blames_no_song(import_thirty, problem):
+    def trouble(title):
+        if int(title.split()[1]) >= 13:
+            raise problem
+
+    got = import_thirty(trouble)
+    assert [i["track"]["title"] for i in got["items"]] == [f"Song {i}" for i in range(13)], "what was found stays"
+    assert (got["state"], got["missed"]) == ("failed", []), "Retry, and no song called missing"
+
+
+def test_songs_that_got_no_answer_are_asked_for_again_and_keep_their_place(import_thirty):
+    asked = set()
+
+    def trouble(title):
+        if title not in asked:
+            asked.add(title)
+            if 5 <= int(title.split()[1]) < 15:
+                raise requests.ReadTimeout("YouTube Music took too long")
+
+    got = import_thirty(trouble)
+    assert (got["state"], [i["track"]["title"] for i in got["items"]]) == ("ready", [f"Song {i}" for i in range(30)])
+
+
+def test_one_song_that_never_gets_an_answer_does_not_stop_the_import(import_thirty):
+    def trouble(title):
+        if title == "Song 7":
+            raise requests.ReadTimeout("YouTube Music took too long")
+
+    got = import_thirty(trouble)
+    assert (got["state"], len(got["items"]), got["missed"]) == ("ready", 29, ["Song 7 — Band"])
+
+
 # ---- 6: limits on running imports, a thread-safe cache ------------------------------------------------------------
 @pytest.fixture
 def slow_fill(monkeypatch):

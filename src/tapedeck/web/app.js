@@ -2264,7 +2264,7 @@ async function vMyPlaylist(id, quiet = false) {
     view.replaceChildren(...band({ kind: mine ? (d.shared ? "Shared playlist" : "Playlist") : d.role === "editor" ? "Playlist you can edit" : "Shared playlist", title: d.name, picture: covers.length >= 4 ? mosaic(covers, 600) : art({ cover: covers[0] }, 600), tracks,
       meta: [mine ? null : byLine(d.by), `${mine ? "" : " · "}${songsAndTime(tracks)}`],
       controls: [tracks.length > 1 ? shuffleButton() : null, mine ? (allowed("social") ? roundButton("export", d.shared ? "Shared" : "Share", () => openShare(id, d.name)) : null) : roundButton("copy", "Save a copy", () => copyJoined(d)), moreButton(d.name, (a, b = a) => showMenu(a, listItems(d, id, b)))],
-      notes: d.state === "importing" ? [h("p", { class: "note muted", text: "Still bringing in songs…" })] : [] }),
+      notes: ["importing", "failed"].includes(d.state) ? [h("p", { class: "note muted", text: d.state === "failed" ? "Import stopped. Import again to finish." : "Still bringing in songs…" })] : [] }),
     tracks.length ? songs(tracks, { from: d.name, extra: (t, i) => (canEdit ? [["trash", "Remove from this playlist", dropItem(d.items[i])]] : []), by: d.shared ? (i) => d.items[i].added_by || d.by : null })
       : empty("music-notes", "No songs yet", canEdit ? "Press + on any song, or right-click it, to add it here." : "", canEdit ? fillButton("search") : null));
     if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500);

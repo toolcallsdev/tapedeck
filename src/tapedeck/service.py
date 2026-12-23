@@ -1250,7 +1250,7 @@ class Deck:
             pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 
             def run():  # fill() logs a failure and marks the playlist "failed" itself
-                importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)
+                importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=match_cached)
 
             t = threading.Thread(target=run, name=f"import-{pid}", daemon=True)
             t.start()

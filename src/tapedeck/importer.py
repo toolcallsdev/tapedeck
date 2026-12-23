@@ -8,12 +8,14 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
 from . import apple, spotify
+from .bulk import _transient
 from .models import Track, Unreachable
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,8 @@ IMPORT_LIMIT = 1000  # songs per import, from any source
 YT_IMPORT_LIMIT = IMPORT_LIMIT
 BATCH = 10
 WORKERS = 6
+TRY_AGAIN = (5, 15, 45)  # seconds to wait before songs that got no answer are asked for again
+NO_ANSWER = object()     # an outage: says nothing about whether YouTube Music has the song
 
 
 def classify(link: str) -> tuple[str, str] | None:
@@ -122,7 +126,8 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     """Match `wanted` (in order) and append the hits to playlist `pid`. Returns the songs that had no match.
     `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
     `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
-    the import goes on. If the playlist is deleted meanwhile, the import stops."""
+    the import goes on. When YouTube Music stops answering, the playlist ends as "failed" with what was found so far.
+    If the playlist is deleted meanwhile, the import stops."""
     if resolve is None:
         def resolve(y, _store, t):
             hit = y.match(Track.from_dict(t))
@@ -138,14 +143,14 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                 opened.append(local.store)
         return local.store
 
-    def match(t: Track) -> dict | None:
+    def match(t: Track):
         if t.video_id:
             return t.to_dict()
         try:
             return resolve(ytm, thread_store(), t.to_dict())
-        except Exception:  # one song's failure (a network blip, a locked database) must not end the import
+        except Exception as e:  # one song's failure (a network blip, a locked database) must not end the import
             logger.exception("couldn't match %r for playlist %s", t.title, pid)
-            return None
+            return NO_ANSWER if _transient(e) else None
 
     store = None
     fallback = None
@@ -172,9 +177,18 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                     return missed
                 chunk = wanted[i:i + BATCH]
                 hits = list(ex.map(match, chunk))
+                for wait in TRY_AGAIN:
+                    if NO_ANSWER not in hits:
+                        break
+                    time.sleep(wait)
+                    hits = list(ex.map(lambda t, hit: match(t) if hit is NO_ANSWER else hit, chunk, hits))
+                # One song that never gets an answer beside others that do is that song's trouble; more is an outage.
+                down = hits.count(NO_ANSWER) > 1 or hits == [NO_ANSWER]
                 found = []
                 for want, hit in zip(chunk, hits, strict=True):
-                    if hit and hit.get("video_id"):
+                    if hit is NO_ANSWER and down:
+                        continue
+                    if isinstance(hit, dict) and hit.get("video_id"):
                         found.append({**hit, "kind": "song"})
                     else:
                         missed.append(_label(want))
@@ -184,6 +198,8 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                     except LookupError:  # deleted between the check above and this insert
                         logger.info("playlist %s was deleted during its import; stopping", pid)
                         return missed
+                if down:
+                    raise Unreachable(DOWN["youtube"])
         store.set_playlist_state(pid, "ready", missed)
     except Exception:  # runs on a background thread: log it and show "failed" on the playlist instead of raising
         logger.exception("importing into playlist %s failed", pid)

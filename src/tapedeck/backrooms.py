@@ -154,16 +154,16 @@ def _keep(account: str, link: dict) -> None:
     _pop_seen(account)
 
 
-def pause(account: str, data: dict) -> dict:
-    """Pause or resume the link this server already holds, for an app that doesn't have its token. A pause made here
-    is `held`: the app that has the token doesn't know of it."""
+def pause(account: str, data: dict, linked: bool = False) -> dict:
+    """Pause or resume the link this server already holds, without its token. A pause made here is `held`: the app that
+    has the token doesn't know of it, unless it is the one that asks (`linked`)."""
     if set(data) != {"paused"} or not isinstance(data["paused"], bool):
         raise BadRequest("paused must be true or false")
     with _acct_lock(account):
         link = Store(account=account).backrooms()
         if not link:
             raise Conflict("This server is not connected to the Backrooms")
-        _keep(account, {**link, "paused": data["paused"], "held": data["paused"]})
+        _keep(account, {**link, "paused": data["paused"], "held": data["paused"] and not linked})
     return status(account)
 
 

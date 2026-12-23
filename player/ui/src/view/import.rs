@@ -135,7 +135,7 @@ impl App {
             container(
                 w::t(
                     "Leaving Spotify, Apple Music or YouTube Music? Ask the service for a copy of your data, then drop it here. \
-                     Tapedeck reads only your playlists, liked songs and followed artists.",
+                     Tapedeck reads only your playlists, liked songs, followed artists and Spotify listening history.",
                     th::BODY_SM,
                     th::TEXT_3
                 )

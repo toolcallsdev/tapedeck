@@ -7,9 +7,10 @@
 //!            ~/Library/LaunchAgents/com.tapedeck.app.server.plist, ~/Library/Logs/Tapedeck/server.log
 //!   Linux:   ~/.local/share/tapedeck-app/{…same…}, ~/.config/systemd/user/tapedeck-server.service,
 //!            ~/.local/state/tapedeck-app/server.log
-//!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current.txt names the build…, server-task.xml},
+//!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current is a folder and current.txt names its build…, server-task.xml},
 //!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
 //!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
+use crate::anywhere;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,8 @@ pub enum LocalError {
     UnsafeData(String),
     /// The runtime unpack was stopped (the person chose "Connect to a server", or a server was already running).
     Cancelled,
+    /// A server the person started themselves answers already (`hand_made`), so ours was not installed.
+    HandMade,
 }
 
 impl fmt::Display for LocalError {
@@ -80,6 +83,9 @@ impl fmt::Display for LocalError {
                 write!(f, "its data folder {d} is or holds your home folder or music folder, so nothing was removed")
             }
             LocalError::Cancelled => write!(f, "the server unpack was stopped"),
+            LocalError::HandMade => {
+                write!(f, "this computer's Tapedeck server wasn't started by the app; restart it the way you started it")
+            }
         }
     }
 }
@@ -120,8 +126,8 @@ impl Os {
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub support: PathBuf,
-    /// `…/runtime/current` (a symlink on macOS and Linux). On Windows use `runtime_dir`, which reads
-    /// `runtime/current.txt`.
+    /// `…/runtime/current` (a symlink on macOS and Linux, a real folder on Windows). Read it through `runtime_dir`,
+    /// which also knows where older apps kept the build on Windows.
     pub runtime: PathBuf,
     /// The service definition: the launchd plist, the systemd unit, or the Scheduled Task XML.
     pub service: PathBuf,
@@ -313,20 +319,27 @@ WantedBy=default.target
 const TASK_CODE: &str = "import os, sys; sys.stdout = sys.stderr = open(sys.argv[1], 'a', buffering=1, encoding='utf-8'); p = sys.prefix; os.environ['SSL_CERT_FILE'] = os.path.join(p, 'Lib', 'site-packages', 'certifi', 'cacert.pem'); os.environ['PATH'] = os.pathsep.join([os.path.join(p, 'Scripts'), p, os.environ.get('PATH', '')]); from tapedeck.cli import main; main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])";
 
 /// The Scheduled Task (Windows) for `user` (`DOMAIN\name`): starts at this user's logon with the user's own rights
-/// (no admin), restarts every minute after a failure, never times out. `runtime` is the resolved runtime folder
-/// (`runtime_dir`), since Windows has no `current` symlink. Written to disk as UTF-16 (`write_task_xml`).
+/// (no admin), never times out. With `keep_alive` it also starts every minute, which does nothing while the server runs
+/// (IgnoreNew): RestartOnFailure only covers a program that can't be started, not one that ends with an error.
+/// `runtime` is the resolved runtime folder (`runtime_dir`). Written to disk as UTF-16 (`utf16_with_bom`).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn task_xml(p: &Paths, runtime: &Path, user: &str) -> String {
+pub fn task_xml(p: &Paths, runtime: &Path, user: &str, keep_alive: bool) -> String {
     let pythonw = xml_escape(&runtime.join("pythonw.exe").to_string_lossy());
     let args = xml_escape(&format!("-I -X utf8 -c \"{TASK_CODE}\" \"{}\" {}", p.log.to_string_lossy(), port(p)));
     let dir = xml_escape(&p.support.to_string_lossy());
     let user = xml_escape(user);
+    let again = if keep_alive {
+        "
+    <TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger>"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Tapedeck's music server. Remove it from Tapedeck's menu.</Description></RegistrationInfo>
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>{again}
   </Triggers>
   <Principals>
     <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
@@ -396,8 +409,14 @@ pub fn merge_env(existing: Option<&str>, library: &Path) -> String {
     out
 }
 
-pub fn library_of(env_text: &str) -> Option<PathBuf> {
-    env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(PathBuf::from)
+/// The music folder the env file names, `~` read as the home folder like the server does.
+pub fn library_of(env_text: &str, home: &Path) -> Option<PathBuf> {
+    env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(|v| expand_user(v, home))
+}
+
+/// The server goes to YouTube through a proxy (Settings, or `TAPEDECK_PROXY` set by hand).
+pub fn has_proxy(env_text: &str) -> bool {
+    env_value(env_text, "TAPEDECK_PROXY").is_some_and(|v| !v.is_empty())
 }
 
 /// The runtime archive and its runtime.json in the app's resources for a CPU (`std::env::consts::ARCH`).
@@ -501,16 +520,36 @@ pub fn current_build(p: &Paths) -> Option<String> {
     fs::read_link(&p.runtime).ok()?.file_name()?.to_str().map(str::to_owned)
 }
 
-/// The runtime folder in use: `runtime/current` (a symlink) on macOS and Linux, the build `current.txt` names on
-/// Windows (`runtime/current`, which never exists there, before the first install).
+/// The runtime folder in use: `runtime/current`. On Windows an app up to 0.6.0 ran each build from its own folder; that
+/// one is in use while the build `current.txt` names still has it.
 pub fn runtime_dir(p: &Paths) -> PathBuf {
     match Os::CURRENT {
-        Os::Windows => current_build(p).map_or_else(|| p.runtime.clone(), |b| runtime_root(p).join(b)),
+        Os::Windows => {
+            current_build(p).map(|b| runtime_root(p).join(b)).filter(|d| d.is_dir()).unwrap_or_else(|| p.runtime.clone())
+        }
         _ => p.runtime.clone(),
     }
 }
 
-/// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link.
+/// `fs::rename` for Windows, tried again for up to 5 s: a server that was just stopped, or an antivirus scan of new
+/// files, can still hold a file in the folder for a moment (errors 5, access denied, and 32, sharing violation). Not when
+/// `to` exists: a folder in the way gives the same errors, and doesn't go away by itself.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if tries > 1 && matches!(e.raw_os_error(), Some(5 | 32)) && !to.exists() => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link. On Windows the server must
+/// be stopped: there the build's folder becomes `runtime/current` itself and the one before gets its own name back, so
+/// the server's program keeps the full path that Windows Firewall allowed.
 pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
     let name = if Os::CURRENT == Os::Windows { "current.txt.next" } else { "current.next" };
     let next = runtime_root(p).join(name);
@@ -524,6 +563,14 @@ pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
     }
     #[cfg(windows)]
     {
+        // Until the last step `current.txt` names the old build, and `runtime_dir` finds it under either name.
+        if p.runtime.exists() {
+            match current_build(p).map(|b| runtime_root(p).join(b)).filter(|own| !own.exists()) {
+                Some(own) => rename_patiently(&p.runtime, &own)?,
+                None => to_trash(&p.runtime)?, // a leftover: the build in use has its own folder
+            }
+        }
+        rename_patiently(&runtime_root(p).join(build), &p.runtime)?;
         fs::write(&next, format!("{build}\n"))?;
         fs::rename(&next, current_file(p))?; // replaces the old file (MoveFileEx with REPLACE_EXISTING)
     }
@@ -897,9 +944,10 @@ fn process_alive(pid: u32) -> bool {
 /// install it.
 const OTHER_STAGED_KEEP: Duration = Duration::from_secs(24 * 3600);
 
-/// Before an unpack: moves leftover partial folders of ended processes, unchecked staged folders, and other builds'
-/// checked staged runtimes older than `OTHER_STAGED_KEEP` to the Trash. Never `current`, an installed build or a
-/// partial folder another running unpack is writing.
+/// Before an unpack: deletes leftover partial folders of ended processes, unchecked staged folders, and other builds'
+/// checked staged runtimes older than `OTHER_STAGED_KEEP`. Never `current`, an installed build or a partial folder
+/// another running unpack is writing. Deleted, like every copy that was never in use, because the Trash keeps the
+/// space: on a full disk each try would leave less room for the next.
 fn sweep_stale(root: &Path, build: &str) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for e in rd.flatten() {
@@ -910,7 +958,7 @@ fn sweep_stale(root: &Path, build: &str) {
             None => stale_partial(&name),
         };
         if stale {
-            let _ = to_trash(&e.path());
+            let _ = delete_copy(&e.path());
         }
     }
 }
@@ -918,7 +966,7 @@ fn sweep_stale(root: &Path, build: &str) {
 /// Unpack and check the bundled runtime into `runtime/<build>.staged` without touching the running server or
 /// `current`, so it can run while the person is still on the first setup screen. Each unpack writes its own
 /// `<build>.partial-<pid>-<n>` folder; a checked `.staged` folder (from an earlier run, or from another unpack that
-/// finished first) is used as it is. `cancel` stops the unpack and moves its partial folder to the Trash.
+/// finished first) is used as it is. `cancel` stops the unpack and deletes its partial folder.
 pub fn stage_runtime(
     bundle_resources: &Path,
     p: &Paths,
@@ -944,18 +992,21 @@ pub fn stage_runtime(
     to_trash(&partial)?;
     fs::create_dir_all(&partial)?;
     if let Err(e) = fill_partial(&archive, &partial, progress, cancel) {
-        let _ = to_trash(&partial);
+        let _ = fs::remove_dir_all(&partial);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&partial, &staged.dir) {
+    if let Err(e) = rename_patiently(&partial, &staged.dir) {
         if checked(&staged.dir) {
             // Another unpack of the same build finished first: use its checked folder.
-            let _ = to_trash(&partial);
+            let _ = fs::remove_dir_all(&partial);
         } else {
             // An unchecked leftover the sweep couldn't move (a file held open on Windows): try once more.
-            let retried = to_trash(&staged.dir).is_ok() && fs::rename(&partial, &staged.dir).is_ok();
+            let retried = to_trash(&staged.dir).is_ok() && rename_patiently(&partial, &staged.dir).is_ok();
             if !retried {
-                let _ = to_trash(&partial);
+                let _ = fs::remove_dir_all(&partial);
+                if !staged.dir.exists() {
+                    return Err(e.into()); // nothing is in the way: a new file stayed open
+                }
                 return Err(LocalError::Io(format!(
                     "could not replace {} ({e}); move it to the Trash and try again",
                     staged.dir.display()
@@ -1010,9 +1061,15 @@ fn fill_partial(archive: &Path, partial: &Path, progress: &AtomicU32, cancel: &A
     Ok(())
 }
 
-/// Moves a staged runtime nobody will use (the person chose "Connect to a server") to the Trash.
+/// Deletes a staged runtime nobody will use (the person chose "Connect to a server").
 pub fn discard_staged(s: &Staged) -> Result<(), LocalError> {
-    to_trash(&s.dir)
+    Ok(delete_copy(&s.dir)?)
+}
+
+/// Deletes a runtime that was never in use. `CHECKED` goes first: the app may quit before the rest is gone.
+fn delete_copy(dir: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(dir.join(CHECKED));
+    fs::remove_dir_all(dir)
 }
 
 /// True when the bundle carries a runtime for this CPU that differs from the installed one.
@@ -1084,8 +1141,8 @@ impl Unpack {
         }
     }
 
-    /// Stops a running unpack (tar is killed, its partial folder goes to the Trash), and moves a finished one's
-    /// staged runtime to the Trash, on its own thread because an import check under way can take a few seconds.
+    /// Stops a running unpack (tar is killed, its partial folder is deleted), and deletes a finished one's staged
+    /// runtime, on its own thread because an import check under way can take a few seconds.
     pub fn discard(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         self.cancel.store(true, Ordering::Relaxed);
         let u = Arc::clone(self);
@@ -1111,7 +1168,7 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
     if previous.as_deref() == Some(build.as_str()) {
         to_trash(&dest)?;
     }
-    fs::rename(&staged.dir, &dest)?;
+    rename_patiently(&staged.dir, &dest)?;
     point_current(p, &build)?;
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -1217,14 +1274,15 @@ pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), 
 
 /// Stop and wait: shared by every host, so `activate_runtime` never replaces files a running server uses.
 pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
-    if !is_loaded() {
+    if !host::is_armed() {
         return Ok(());
     }
     host::stop(p);
     // launchd's `bootout` returns before the job is gone (bootstrapping too early fails with exit 5); systemd and
-    // Task Scheduler can take a moment to end the process too.
+    // Task Scheduler can take a moment to end the process too. Windows calls the task ended while the process still
+    // answers; once `runtime_dir` is another folder, that one would pass for a server the person runs.
     let start = Instant::now();
-    while is_loaded() {
+    while managed_listener(port(p)) || is_loaded() {
         if start.elapsed() > Duration::from_secs(30) {
             return Err(LocalError::Service { disabled: false, msg: "the old server did not stop within 30 s".into() });
         }
@@ -1235,6 +1293,10 @@ pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
 
 /// Writes the service definition for this OS and starts it (the launchd `bootstrap`).
 pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
+    // Next to a server that answers, ours could only fail to get the port, again every 10 s.
+    if hand_made(p) {
+        return Err(LocalError::HandMade);
+    }
     // After a removal (the runtime is in the Trash) a service would only crash and restart forever.
     if !python_exe(Os::CURRENT, &runtime_dir(p)).exists() {
         return Err(LocalError::Runtime("Tapedeck's server isn't installed; set it up again from the first screen".into()));
@@ -1249,7 +1311,7 @@ pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
 pub use host::{is_disabled, is_loaded, restart};
 
 /// Turns the service off for good and removes its definition (uninstall).
-fn remove_service(p: &Paths) -> Result<(), LocalError> {
+pub fn remove_service(p: &Paths) -> Result<(), LocalError> {
     bootout_and_wait(p)?;
     host::unregister(p)?;
     to_trash(&p.service)
@@ -1290,6 +1352,9 @@ mod host {
             .lines()
             .any(|l| l.contains(&format!("\"{LABEL}\"")) && (l.contains("disabled") || l.contains("true")) && !l.contains("enabled"))
     }
+
+    /// launchd starts a loaded job again by itself.
+    pub use is_loaded as is_armed;
 
     pub fn stop(_: &Paths) {
         let _ = launchctl(&["bootout", &service()]);
@@ -1367,6 +1432,9 @@ mod host {
     pub fn is_disabled() -> bool {
         systemctl(&["is-enabled", UNIT]).is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("masked"))
     }
+
+    /// systemd starts an active unit again by itself.
+    pub use is_loaded as is_armed;
 
     pub fn stop(_: &Paths) {
         let _ = systemctl(&["stop", UNIT]);
@@ -1492,24 +1560,36 @@ mod host {
         state().as_deref() == Some("Disabled")
     }
 
-    pub fn stop(_: &Paths) {
+    pub fn is_armed() -> bool {
+        armed_or_unknown(ask_task())
+    }
+
+    /// Ends the server. First its task loses the trigger that would start it again within a minute; `install` brings that
+    /// back.
+    pub fn stop(p: &Paths) {
+        if let Err(e) = register(p, false) {
+            eprintln!("setup: the stopped server may start again: {e}");
+        }
         let _ = schtasks(&["/End", "/TN", TASK]);
     }
 
-    /// Writes the task (re-made at every start, so it names the runtime build `current.txt` names now), then
+    /// Makes the task, or replaces it.
+    fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
+        fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user(), keep_alive)))?;
+        let file = p.service.to_string_lossy().into_owned();
+        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
+        if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Create")) }
+    }
+
+    /// Writes the task (re-made at every start, so it names the runtime folder in use now), then
     /// starts it. A task the user disabled stays disabled: setup shows the "switched off" screen instead, as
     /// launchd refuses a job switched off in Login Items.
     pub fn install(p: &Paths) -> Result<(), LocalError> {
         if is_disabled() {
             return Err(LocalError::Service { disabled: true, msg: format!("the task \"{TASK}\" is disabled") });
         }
-        fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user())))?;
-        let file = p.service.to_string_lossy().into_owned();
-        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
-        if !o.status.success() {
-            return Err(service_error(&o, "schtasks /Create"));
-        }
-        restart()
+        register(p, true)?;
+        run() // nothing to end first: `bootstrap` stopped the server, and the task may already be starting it again
     }
 
     pub fn unregister(_: &Paths) -> Result<(), LocalError> {
@@ -1524,6 +1604,10 @@ mod host {
         while is_loaded() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(250));
         }
+        run()
+    }
+
+    fn run() -> Result<(), LocalError> {
         let o = schtasks(&["/Run", "/TN", TASK])?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
     }
@@ -1586,6 +1670,17 @@ fn running_or_unknown(state: Option<TaskState>) -> bool {
     match state {
         Some(TaskState::Missing) => false,
         Some(TaskState::Is(s)) => matches!(s.as_str(), "Running" | "Queued"),
+        None => true,
+    }
+}
+
+/// For stopping the server: it runs, or its task will start it (one that crashed is only down until the next minute), or
+/// nobody could tell. Ending a task that doesn't run does nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn armed_or_unknown(state: Option<TaskState>) -> bool {
+    match state {
+        Some(TaskState::Missing) => false,
+        Some(TaskState::Is(s)) => s != "Disabled",
         None => true,
     }
 }
@@ -1811,7 +1906,7 @@ pub fn own_server(port: u16) -> bool {
 
 /// launchd and systemd name the job's PID: every listener must be that process, run by this user.
 #[cfg(not(windows))]
-fn managed_listener(port: u16) -> bool {
+pub fn managed_listener(port: u16) -> bool {
     job_owns(&host::listeners(port), host::job_pid())
 }
 
@@ -1822,7 +1917,7 @@ fn job_owns(found: &[Listener], job: Option<i32>) -> bool {
 
 /// Task Scheduler names no PID: every listener must be our runtime's pythonw, run by this user.
 #[cfg(windows)]
-fn managed_listener(port: u16) -> bool {
+pub fn managed_listener(port: u16) -> bool {
     let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
     let pids = win::listening_pids(port);
     !pids.is_empty()
@@ -1855,6 +1950,15 @@ pub fn owner_get(port: u16, path: &str, token: &str, trusted: bool) -> Option<(u
 
 pub fn healthy(port: u16) -> bool {
     is_tapedeck_health(port)
+}
+
+/// F4: a Tapedeck that isn't our service answers on the saved port and takes this env file's owner token, so the person
+/// runs it themselves.
+pub fn hand_made(p: &Paths) -> bool {
+    let port = port(p);
+    healthy(port)
+        && !managed_listener(port)
+        && fs::read_to_string(&p.env).ok().as_deref().and_then(owner_token).is_some_and(|t| token_works(port, &t))
 }
 
 /// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.
@@ -1946,11 +2050,19 @@ fn trash_support(support: &Path) -> Result<(), LocalError> {
     Ok(())
 }
 
-/// Moves the agent, its plist, the runtime and the logs to the Trash. With `delete_data`, also the env file
-/// and the server's data folder. The music folder is never touched.
+/// Moves the agent, its plist, the runtime and the logs to the Trash, and turns off the server's secure address
+/// (Listen anywhere). With `delete_data`, also the env file and the server's data folder. The music folder is never
+/// touched.
 pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
     let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
+    let port = port(p); // read before its folder goes
     remove_service(p)?;
+    // A Tapedeck that still answers there isn't ours (started by hand, or another account's), and neither is its address.
+    if !healthy(port)
+        && let Some(cli) = anywhere::cli()
+    {
+        anywhere::release(&cli, port);
+    }
     if cfg!(windows) { trash_support(&p.support)? } else { to_trash(&p.support)? }
     if let Some(logs) = p.log.parent() {
         to_trash(logs)?;
@@ -1983,7 +2095,7 @@ fn data_to_trash(p: &Paths, home: &Path) -> Result<PathBuf, LocalError> {
 /// whose user does not exist is returned as it is.
 fn expand_user(v: &str, home: &Path) -> PathBuf {
     let Some(rest) = v.strip_prefix('~') else { return PathBuf::from(v) };
-    let (name, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (name, tail) = rest.split_at(rest.find(std::path::is_separator).unwrap_or(rest.len()));
     let base = if name.is_empty() { Some(home.to_path_buf()) } else { user_home(name) };
     match base {
         Some(b) => {
@@ -2038,7 +2150,7 @@ fn within(inner: &Path, outer: &Path) -> bool {
     lower(inner).starts_with(&lower(outer))
 }
 
-/// Can this Mac reach YouTube Music? (TCP to music.youtube.com:443, 3 s.) Blocking.
+/// Can this computer itself reach YouTube Music, without the server's proxy? (TCP to music.youtube.com:443, 3 s.) Blocking.
 pub fn online() -> bool {
     let Ok(addrs) = ("music.youtube.com", 443).to_socket_addrs() else { return false };
     addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
@@ -2104,9 +2216,20 @@ pub fn lan_address(port: u16) -> Option<String> {
     lan_ip().map(|ip| format!("http://{ip}:{port}"))
 }
 
-/// Remote mode: the saved session (a file on a Mac, the credential store elsewhere). Local mode: the owner token from the env file, never copied
-/// into the Keychain; signing out forgets it for this run only. No session is handed out while port 4540 is held
-/// by a process that fails `token_target_ok`; setup then shows the port-busy screen.
+/// The session for this computer's own server: the one its person signed in with here (`saved`), else the owner token
+/// from the env file. That token opens no encrypted listening history, so a password sign-in has to outlive the app.
+pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
+    let base = local_base(port(p));
+    saved.filter(|s| s.base == base).or_else(|| {
+        let token = owner_token(&fs::read_to_string(&p.env).ok()?)?;
+        Some(Session { base, token })
+    })
+}
+
+/// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
+/// keep it). Local mode: `own_session`; the env file's token is never copied into the Keychain, and signing out forgets
+/// it for this run only. No session is handed out while port 4540 is held by a process that fails `token_target_ok`;
+/// setup then shows the port-busy screen.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,
     paths: Paths,
@@ -2133,22 +2256,23 @@ impl SessionStore for DesktopStore {
         if self.signed_out.load(Ordering::Relaxed) || !(self.owner_ok)(port) {
             return None;
         }
-        let token = owner_token(&fs::read_to_string(&self.paths.env).ok()?)?;
-        Some(Session { base: local_base(port), token })
+        own_session(&self.paths, self.inner.load())
     }
     fn save(&self, s: &Session) {
         if self.local() {
             self.signed_out.store(false, Ordering::Relaxed);
-        } else {
-            self.inner.save(s);
+            // Only what a person signed in with to this server is kept.
+            if own_session(&self.paths, None).is_none_or(|own| own.base != s.base || own.token == s.token) {
+                return;
+            }
         }
+        self.inner.save(s);
     }
     fn clear(&self) {
         if self.local() {
             self.signed_out.store(true, Ordering::Relaxed);
-        } else {
-            self.inner.clear();
         }
+        self.inner.clear();
     }
     // Settings kept beside the session, the same in local and remote mode: without these the trait's defaults ran,
     // so the volume was never kept and the shortcuts tip showed on every launch.
@@ -2181,6 +2305,12 @@ impl SessionStore for DesktopStore {
     }
     fn save_include_videos(&self, on: bool) {
         self.inner.save_include_videos(on)
+    }
+    fn autoplay(&self) -> bool {
+        self.inner.autoplay()
+    }
+    fn save_autoplay(&self, on: bool) {
+        self.inner.save_autoplay(on)
     }
     fn spatial(&self) -> bool {
         self.inner.spatial()
@@ -2440,7 +2570,7 @@ mod tests {
             merge_env(Some("# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\n"), Path::new("/m")),
             "# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\nTAPEDECK_LIBRARY=/m\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"
         );
-        assert_eq!(library_of(&merge_env(None, Path::new("/m/T"))), Some(PathBuf::from("/m/T")));
+        assert_eq!(library_of(&merge_env(None, Path::new("/m/T")), Path::new("/h")), Some(PathBuf::from("/m/T")));
     }
 
     #[test]
@@ -2612,6 +2742,30 @@ mod tests {
         assert_eq!(current_build(&p).as_deref(), Some("b2"));
     }
 
+    /// Windows Firewall allows a program by its full path, so the server keeps one path across updates: with a new one
+    /// the person's "Allow access" no longer counts, and phones are blocked until somebody answers again.
+    #[test]
+    fn every_build_runs_from_the_same_path() {
+        let p = paths(&tmp("one-path"));
+        for b in ["b0", "b1", "b2"] {
+            fs::create_dir_all(runtime_root(&p).join(b)).unwrap();
+            fs::write(runtime_root(&p).join(b).join("build"), b).unwrap();
+        }
+        if cfg!(windows) {
+            // As an app up to 0.6.0 left it: the build runs from its own folder until the next one takes over.
+            fs::write(current_file(&p), "b0\n").unwrap();
+            assert_eq!(runtime_dir(&p), runtime_root(&p).join("b0"));
+        }
+        // Two updates, then the way back after one that didn't start.
+        for b in ["b1", "b2", "b1"] {
+            point_current(&p, b).unwrap();
+            assert_eq!(runtime_dir(&p), p.runtime, "{b} has a path of its own");
+            assert_eq!(fs::read_to_string(p.runtime.join("build")).unwrap(), b);
+            assert_eq!(current_build(&p).as_deref(), Some(b));
+        }
+        assert!(runtime_root(&p).join("b2/build").is_file(), "the other build is kept under its own name");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn quarantine_is_stripped_from_the_whole_tree() {
@@ -2653,6 +2807,49 @@ mod tests {
         let squatted =
             DesktopStore { inner: Box::new(Never), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| false };
         assert_eq!(squatted.load(), None);
+    }
+
+    /// Only a password sign-in opens an encrypted history, so on the server's own computer it is still the one in use
+    /// after the app is closed and opened. The env file's token takes over again once that session is signed out.
+    #[test]
+    fn a_password_sign_in_on_the_servers_computer_outlives_the_app() {
+        /// Stands in for the Keychain store: it outlives the app, as a file does.
+        #[derive(Clone, Default)]
+        struct Saved(std::sync::Arc<std::sync::Mutex<Option<Session>>>);
+        impl SessionStore for Saved {
+            fn load(&self) -> Option<Session> {
+                self.0.lock().unwrap().clone()
+            }
+            fn save(&self, s: &Session) {
+                *self.0.lock().unwrap() = Some(s.clone());
+            }
+            fn clear(&self) {
+                *self.0.lock().unwrap() = None;
+            }
+        }
+        let p = paths(&tmp("own-session"));
+        write_mode(&p, Mode::Local).unwrap();
+        fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
+        let saved = Saved::default();
+        let launch =
+            || DesktopStore { inner: Box::new(saved.clone()), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| true };
+        let token = |s: &DesktopStore| s.load().map(|s| s.token);
+        let session = |base: &str, token: &str| Session { base: base.into(), token: token.into() };
+        let app = launch();
+        assert_eq!(token(&app).as_deref(), Some("owner-token-abcdefgh"), "nobody signed in yet");
+        app.save(&app.load().unwrap());
+        assert_eq!(saved.load(), None, "the env file's token stays in the env file");
+        app.clear();
+        app.save(&session(&local_base(DEFAULT_PORT), "maya-session"));
+        assert_eq!(token(&launch()).as_deref(), Some("maya-session"));
+        let app = launch();
+        app.clear();
+        assert_eq!(token(&app), None);
+        assert_eq!(token(&launch()).as_deref(), Some("owner-token-abcdefgh"));
+        // Another server's session is not sent to this one.
+        saved.save(&session("http://nas.example:4540", "nas-session"));
+        assert_eq!(token(&launch()).as_deref(), Some("owner-token-abcdefgh"));
     }
 
     /// The volume and the picked speaker belong to this Mac: the store in front of the Keychain must pass
@@ -2702,6 +2899,7 @@ mod tests {
         struct Kept {
             volume: Mutex<Option<f32>>,
             tip: AtomicBool,
+            autoplay_off: AtomicBool,
         }
         /// Stands in for the Keychain store (which writes under the real home): it keeps what it is given.
         struct Shared(std::sync::Arc<Kept>);
@@ -2723,6 +2921,12 @@ mod tests {
             fn save_shortcuts_shown(&self) {
                 self.0.tip.store(true, Ordering::Relaxed);
             }
+            fn autoplay(&self) -> bool {
+                !self.0.autoplay_off.load(Ordering::Relaxed)
+            }
+            fn save_autoplay(&self, on: bool) {
+                self.0.autoplay_off.store(!on, Ordering::Relaxed);
+            }
         }
         let p = paths(&tmp("kept"));
         for local in [false, true] {
@@ -2739,6 +2943,8 @@ mod tests {
             assert!(!s.shortcuts_shown() && s.volume().is_none());
             s.save_volume(0.3);
             s.save_shortcuts_shown();
+            s.save_autoplay(false);
+            assert!(!s.autoplay(), "local mode {local}: Autoplay stays off");
             assert_eq!(s.volume(), Some(0.3), "local mode {local}: the volume is kept");
             assert!(s.shortcuts_shown(), "local mode {local}: the tip is said once, not on every launch");
         }
@@ -3020,11 +3226,11 @@ mod tests {
         assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
     }
 
-    /// Review findings 3 and 4: "Connect to a server" and a reused command-line server discard the unpack: a running
-    /// one stops, a finished one's staged folder goes to the Trash.
+    /// "Connect to a server" and a reused command-line server discard the unpack: a running one stops, a finished one's
+    /// staged folder is deleted.
     #[cfg(unix)]
     #[test]
-    fn discard_cancels_a_running_unpack_and_trashes_a_finished_one() {
+    fn discard_cancels_a_running_unpack_and_deletes_a_finished_one() {
         let (home, res) = bundle("discard", true, 6 << 20);
         let p = paths(&home);
         let running = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
@@ -3038,6 +3244,27 @@ mod tests {
         finished.discard().join().unwrap();
         assert!(!finished.reusable());
         assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
+    }
+
+    /// An app that quits while it deletes an unused runtime leaves a part of it. That part no longer counts as checked:
+    /// setup would install it with files missing. (Folders that can't be emptied stand in for the quit.)
+    #[cfg(unix)]
+    #[test]
+    fn a_half_deleted_runtime_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("half-deleted").join("t1-test.staged");
+        let locked: Vec<PathBuf> = (0..30).map(|n| dir.join(format!("lib{n}"))).collect();
+        for d in &locked {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("file"), "").unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        fs::write(dir.join(CHECKED), "").unwrap();
+        let _ = discard_staged(&Staged { dir: dir.clone(), build: "t1-test".into() });
+        assert!(!checked(&dir));
+        for d in &locked {
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+        }
     }
 
     /// Timing only: `TAPEDECK_PERF_RES=<folder with runtime-<arch>.tar.xz/.json> cargo test -p tapedeck-desktop
@@ -3085,6 +3312,162 @@ mod tests {
         let err = bootstrap(&p).unwrap_err();
         assert!(matches!(&err, LocalError::Runtime(m) if m.contains("isn't installed")), "{err:?}");
         assert!(!p.service.exists(), "no service definition was written");
+    }
+
+    /// Held by the tests that use this user's real "Tapedeck Server" task: there is only one.
+    #[cfg(windows)]
+    static THE_TASK: Mutex<()> = Mutex::new(());
+
+    /// A server that ended with an error (its port was taken at sign-in, the memory ran out) runs again within about a
+    /// minute without anybody touching the computer, as it does under launchd and systemd. Once the app has stopped it,
+    /// to replace its files say, it stays off.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_that_died_starts_again_by_itself() {
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it registers the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = paths(&tmp("died"));
+        fs::create_dir_all(&p.runtime).unwrap();
+        // This test program stands in for the server: it doesn't know the server's arguments, so it ends at once with
+        // an error (101).
+        fs::copy(std::env::current_exe().unwrap(), p.runtime.join("pythonw.exe")).unwrap();
+        // The last exit code and when it started, asked until `ok` or for 90 s.
+        let last_run = |ok: &dyn Fn(&str) -> bool| {
+            let ask = format!("$i = Get-ScheduledTaskInfo -TaskName '{TASK}'; \"$($i.LastTaskResult) $($i.LastRunTime.Ticks)\"");
+            let t0 = Instant::now();
+            loop {
+                let run = host::powershell(&ask).unwrap_or_default().trim().to_owned();
+                if ok(&run) || t0.elapsed() > Duration::from_secs(90) {
+                    return run;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        host::install(&p).unwrap();
+        let died = last_run(&|r| r.starts_with("101 "));
+        let again = last_run(&|r| r.starts_with("101 ") && r != died);
+        bootout_and_wait(&p).unwrap();
+        let triggers = host::powershell(&format!("@((Get-ScheduledTask -TaskName '{TASK}').Triggers).Count"));
+        host::unregister(&p).unwrap();
+        assert!(died.starts_with("101 "), "the stand-in ended with an error: {died}");
+        assert_ne!(again, died, "nobody started the server again");
+        assert_eq!(triggers.as_deref().map(str::trim), Some("1"), "only the next sign-in starts a server the app stopped");
+    }
+
+    /// An antivirus scan that still reads one of the new files doesn't fail the update: by then the old server is
+    /// already stopped.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_still_being_scanned_does_not_fail_the_switch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it would stop the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = paths(&tmp("scanned"));
+        let staged = Staged { dir: runtime_root(&p).join("b2-x86_64.staged"), build: "b2-x86_64".into() };
+        fs::create_dir_all(&staged.dir).unwrap();
+        fs::write(staged.dir.join("python.exe"), "").unwrap();
+        // The switch asks PowerShell for the task's state before it renames; the first PowerShell takes the longest.
+        let _ = is_loaded();
+        let scan = fs::File::options().read(true).share_mode(1).open(staged.dir.join("python.exe")).unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(scan);
+        });
+        let switched = activate_runtime(&p, &staged);
+        scanner.join().unwrap();
+        assert_eq!(switched, Ok(()));
+        assert_eq!(current_build(&p).as_deref(), Some("b2-x86_64"));
+    }
+
+    /// An update from 0.6.0, which ran each build from a folder of its own, while its server runs. The old server is gone
+    /// before the new one starts: from its old folder it would pass for a server the person runs, and setup would then
+    /// remove ours. The same on a computer where PowerShell is blocked, so nobody can tell what the task does.
+    #[cfg(windows)]
+    #[test]
+    fn an_update_from_0_6_0_replaces_the_running_server() {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if let Ok(powershell) = std::env::var(MARK) {
+            return update_from_0_6_0(powershell == "answers");
+        }
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it registers the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let python = Command::new("python").args(["-c", "import sys; print(sys.base_prefix)"]).output().unwrap();
+        let python = String::from_utf8_lossy(&python.stdout).trim().to_owned();
+        let mut failed = Vec::new();
+        for (powershell, port) in [("answers", 4551), ("is blocked", 4552)] {
+            // A home of its own, by its long name: Windows reports the server's program that way.
+            let home = fs::canonicalize(tmp(&format!("from-0.6.0-{port}"))).unwrap();
+            let home = PathBuf::from(home.to_string_lossy().trim_start_matches(r"\\?\"));
+            let p = paths(&home);
+            for build in ["b0", "b1.staged"] {
+                stand_in_server(&python, &runtime_root(&p).join(build));
+            }
+            save_port(&p, port).unwrap();
+            fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+            fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-0123456789\n").unwrap();
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "local::tests::an_update_from_0_6_0_replaces_the_running_server", "--nocapture"]);
+            c.env(MARK, powershell).env("USERPROFILE", &home);
+            if powershell == "is blocked" {
+                c.env("PATH", r"C:\Windows\System32"); // schtasks is there, PowerShell is in a folder below it
+            }
+            let out = c.output().unwrap();
+            if !out.status.success() {
+                failed.push(format!("PowerShell {powershell}: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// `dir` gets this computer's Python with a `tapedeck` in it that answers every request like a healthy server.
+    #[cfg(windows)]
+    fn stand_in_server(python: &str, dir: &Path) {
+        let copied = Command::new("robocopy")
+            .args([python, dir.to_str().unwrap(), "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/XD"])
+            .args(["test", "__pycache__", "site-packages", "tcl", "Doc", "include", "libs"])
+            .output()
+            .unwrap();
+        assert!(dir.join("pythonw.exe").is_file(), "robocopy: {}", String::from_utf8_lossy(&copied.stdout));
+        let package = dir.join("Lib").join("site-packages").join("tapedeck");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let cli = r#"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Answer(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true,"name":"tapedeck"}')
+def main(args):
+    ThreadingHTTPServer(('0.0.0.0', int(args[-1])), Answer).serve_forever()
+"#;
+        fs::write(package.join("cli.py"), cli).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn update_from_0_6_0(powershell: bool) {
+        assert_eq!(host::powershell("'yes'").is_some(), powershell);
+        let p = paths(&home());
+        let port = port(&p);
+        fs::create_dir_all(p.log.parent().unwrap()).unwrap();
+        fs::write(current_file(&p), "b0\n").unwrap();
+        bootstrap(&p).unwrap();
+        let before = (wait_healthy(port, 60), managed_listener(port), runtime_dir(&p));
+        let updated = activate_runtime(&p, &Staged { dir: runtime_root(&p).join("b1.staged"), build: "b1".into() });
+        let still_there = healthy(port);
+        let started = bootstrap(&p);
+        let after = (wait_healthy(port, 60), managed_listener(port), runtime_dir(&p));
+        host::stop(&p);
+        host::unregister(&p).unwrap();
+        assert_eq!(before, (Ok(()), true, runtime_root(&p).join("b0")));
+        assert_eq!((updated, still_there, started), (Ok(()), false, Ok(())), "(updated, the old server still answers, started)");
+        assert_eq!(after, (Ok(()), true, p.runtime.clone()));
     }
 
     #[test]
@@ -3148,7 +3531,7 @@ mod tests {
     fn task_xml_runs_pythonw_at_this_users_logon_without_admin() {
         let p = paths_for(Os::Windows, Path::new("C:/Users/jane"));
         let rt = Path::new("C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64");
-        let x = task_xml(&p, rt, "PC\\jane");
+        let x = task_xml(&p, rt, "PC\\jane", true);
         assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
         assert!(x.contains("<LogonTrigger><Enabled>true</Enabled><UserId>PC\\jane</UserId></LogonTrigger>"));
         assert!(x.contains("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"));
@@ -3158,7 +3541,7 @@ mod tests {
         assert!(x.contains("<Arguments>-I -X utf8 -c "), "the server reads and writes text as UTF-8: {x}");
         assert!(x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
         assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
-        let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");
+        let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b", true);
         assert!(odd.contains("<UserId>PC\\a&amp;b</UserId>") && !odd.contains("a&b"));
         let bytes = utf16_with_bom("<a/>");
         assert_eq!(bytes, vec![0xFF, 0xFE, b'<', 0, b'a', 0, b'/', 0, b'>', 0]);
@@ -3190,6 +3573,9 @@ mod tests {
         assert_eq!(parse_task_state("task\tRunning\r\n"), Some(TaskState::Is("Running".into())));
         assert!(!listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tRunning"))));
         assert!(listener_mine(true, other, ours, || running_or_unknown(parse_task_state("task\tReady"))));
+        // An update stops the server unless its task surely won't run: a crashed one starts again within a minute.
+        assert!(armed_or_unknown(None) && armed_or_unknown(parse_task_state("task\tReady")));
+        assert!(!armed_or_unknown(parse_task_state("task\t")) && !armed_or_unknown(parse_task_state("task\tDisabled")));
         // The IPv4 table could not be read: no listener is reported, so nothing gets the token, even when the IPv6
         // table shows a process on the port.
         assert_eq!(pids_on(4540, None, Some(vec![(4540, 812)])), Vec::<u32>::new());
@@ -3251,9 +3637,9 @@ mod tests {
 
     /// CI only, on a throwaway machine: installs the real runtime from `TAPEDECK_SERVICE_TEST_RES` (build-runtime.sh's
     /// resources folder) as this user's service under the real home, the way setup does, then checks it answers,
-    /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, and that
-    /// it stops and unregisters. `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture`
-    /// with `CI=true`.
+    /// that the owner token may go to it, that current playlist/import/profile routes work, that it restarts, that it
+    /// answers again after an update, and that it stops and unregisters.
+    /// `cargo test -p tapedeck-desktop real_service_round_trip -- --ignored --nocapture` with `CI=true`.
     /// Runs `f`, printing how long it took as a `startup:` line (the workflow prints these as self-measured timings).
     fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
         let t0 = Instant::now();
@@ -3342,6 +3728,12 @@ mod tests {
         assert_eq!(http_json(addr, "GET", "/api/profile", &token, None).map(|(c, _)| c), Some(200));
         restart().unwrap();
         wait_healthy(port, 120).unwrap();
+        // An update: the running server stops and the next build takes its place, on Windows its very folder.
+        let staged = stage_runtime(&res, &p, std::env::consts::ARCH, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        activate_runtime(&p, &Staged { build: format!("{}-next", staged.build), dir: staged.dir }).unwrap();
+        bootstrap(&p).unwrap();
+        wait_healthy(port, 120).unwrap();
+        assert!(token_target_ok(port), "the updated server is this user's service process");
         // uninstall() without the Trash (tests never use the real Trash): stop and unregister the service.
         bootout_and_wait(&p).unwrap();
         host::unregister(&p).unwrap();

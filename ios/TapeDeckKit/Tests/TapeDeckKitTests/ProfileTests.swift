@@ -275,6 +275,17 @@ final class ProfileTests: XCTestCase {
         XCTAssertFalse(older.canPause)
     }
 
+    /// A plain DELETE drops only the server's copy. The Mac app keeps its own and hands it over again at its next start.
+    func testDisconnectEndsTheLinkItself() async throws {
+        StubProtocol.answer = (200, #"{"connected": false, "username": null, "paused": false, "can_pause": true, "ended": true}"#)
+        let gone = try await client.forgetBackrooms()
+        XCTAssertFalse(gone.connected)
+        XCTAssertEqual(gone.ended, true)
+        XCTAssertEqual(StubProtocol.seen.last?.httpMethod, "DELETE")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/backrooms")
+        XCTAssertEqual(StubProtocol.seen.last?.url?.query, "end=1")
+    }
+
     func testANewLinkGoesToTheServerWithTheTapedeckToken() async throws {
         StubProtocol.answer = (200, #"{"connected": true, "username": "alice", "paused": false}"#)
         _ = try await client.adoptBackrooms(base: "https://thebackrooms.app", token: "br_app_fixture", username: "alice", paused: false)

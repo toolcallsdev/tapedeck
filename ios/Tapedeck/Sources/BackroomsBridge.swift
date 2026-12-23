@@ -311,8 +311,8 @@ final class BackroomsLink {
         if !demo { UserDefaults.standard.set(paused, forKey: Self.pausedKey) }
     }
 
-    /// Takes down this phone's song and removes the server's copy of the link. The link itself ends in the Mac app
-    /// or in Backrooms: this app has no token to end it with.
+    /// Takes down this phone's song and has the server, which holds the token, end the link. When Backrooms doesn't answer,
+    /// or the server is too old to ask it, the person ends the link there.
     func disconnect() {
         guard !busy else { return }
         if demo {
@@ -328,8 +328,10 @@ final class BackroomsLink {
             defer { busy = false }
             _ = try? await client.reportNow(nil)
             do {
-                status = try await client.forgetBackrooms()
-                say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
+                let gone = try await client.forgetBackrooms()
+                status = gone
+                say(gone.ended == true ? "Disconnected from Backrooms."
+                    : "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
             } catch {
                 say("Not changed: \(errorWords(error))")
             }

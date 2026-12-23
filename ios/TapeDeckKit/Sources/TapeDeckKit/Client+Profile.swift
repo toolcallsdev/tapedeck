@@ -82,9 +82,9 @@ extension Client {
         try await send(jsonRequest("PATCH", "api/backrooms", ["paused": paused]), explained: true)
     }
 
-    /// Removes the server's copy of the link.
+    /// Removes the server's copy of the link and ends the link itself, so the Mac app's copy stops working too.
     public func forgetBackrooms() async throws(ClientError) -> BackroomsStatus {
-        try await send(request("DELETE", "api/backrooms"))
+        try await send(request("DELETE", "api/backrooms", query: [("end", "1")]))
     }
 
     /// Tells the server what this device plays (`nil`: nothing). The server checks the privacy rules and passes on

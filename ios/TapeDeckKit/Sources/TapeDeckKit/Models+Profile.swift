@@ -228,12 +228,14 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
     public var paused: Bool
     /// The server takes a pause from any app. One from before 0.6.0 takes it only from the Mac app, which has the token.
     public var canPause: Bool
+    /// After `forgetBackrooms`: whether Backrooms ended the link. nil: a server that only removes its own copy.
+    public var ended: Bool?
 
-    public init(connected: Bool = false, username: String? = nil, paused: Bool = false, canPause: Bool = false) {
-        self.connected = connected; self.username = username; self.paused = paused; self.canPause = canPause
+    public init(connected: Bool = false, username: String? = nil, paused: Bool = false, canPause: Bool = false, ended: Bool? = nil) {
+        self.connected = connected; self.username = username; self.paused = paused; self.canPause = canPause; self.ended = ended
     }
 
-    enum CodingKeys: String, CodingKey { case connected, username, paused, canPause }
+    enum CodingKeys: String, CodingKey { case connected, username, paused, canPause, ended }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -241,6 +243,7 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
         username = try c.decodeIfPresent(String.self, forKey: .username)
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         canPause = try c.decodeIfPresent(Bool.self, forKey: .canPause) ?? false
+        ended = try c.decodeIfPresent(Bool.self, forKey: .ended)
     }
 }
 

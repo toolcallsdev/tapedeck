@@ -11,7 +11,7 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import cli, config, server, service, stream, ytm
+from tapedeck import cli, config, genius, server, service, stream, ytm
 from tapedeck.library import Log
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -161,6 +161,26 @@ def test_profile_and_wrapped_do_not_wait_for_artist_pictures_that_do_not_come(cl
         back.set()
     assert took < 8
     assert (sorted(a["cover"] for a in profile), len(wrapped)) == (covers, artists), "Profile shows the covers it has meanwhile"
+
+
+def test_a_home_built_while_youtube_music_is_down_does_not_ask_about_every_song_ever_played(deck_env):
+    store, songs, asked = Store(), [f"song{n:07d}" for n in range(60)], []
+    for n, song in enumerate(songs):  # the newest first
+        store.add_event({"video_id": song, "title": f"Song {n}", "artists": [f"Artist {n % 20}"], "album": "Album"},
+                        "finish", time.time() - 3600 * n)
+
+    def down(video_id, limit=25):
+        asked.append(video_id)
+        _refused()
+
+    radio, deck_env.radio = deck_env.radio, down
+    genius.build(store, deck_env, set())
+    assert len(asked) <= genius.SEEDS + 3
+
+    asked.clear()  # a song that has no radio is an answer: the ones before it still get their row
+    deck_env.radio = lambda video_id, limit=25: asked.append(video_id) or (radio(video_id) if video_id in songs[30:32] else [])
+    genius.build(store, deck_env, set())
+    assert asked[-2:] == songs[30:32]
 
 
 @pytest.fixture

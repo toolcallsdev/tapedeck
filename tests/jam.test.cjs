@@ -161,6 +161,19 @@ test("a song that ended here stays silent until the next one comes, and plays ag
   assert.deepEqual([w.loads.at(-1)[0], audio.paused], ["B", false]);
 });
 
+test("Pause stops this speaker when the server gives no answer, or says no", async () => {
+  for (const err of [new TypeError("Failed to fetch"), Object.assign(new Error("The Backrooms didn't answer"), { status: 502 }), Object.assign(new Error("Only the host"), { status: 403 })]) {
+    const { audio, jam, state, tick, w } = rig({ api: (url, opts = {}) => (opts.method ? Promise.reject(err) : new Promise(() => {})) });
+    jam.enter(state());
+    await assert.rejects(jam.toggle(), err, "the reason is still said");
+    assert.deepEqual([audio.paused, jam.held, w.shown.paused], [true, true, false], "paused on this device");
+    tick(5000);
+    jam.toggle();
+    assert.equal(audio.paused, false);
+    near(audio.currentTime, 15);
+  }
+});
+
 test("no answer: the music plays on and it asks again, more slowly each time", async () => {
   const { w, audio, jam, state } = rig();
   jam.enter(state());

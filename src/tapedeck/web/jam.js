@@ -110,8 +110,9 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
     leave() { const id = s && s.id; stop(); return id ? api(`/api/jams/${id}/leave`, { method: "POST" }) : Promise.resolve(); },
     toggle() {
       if (held) { held = false; if (s.paused) return s.can_control ? act("resume") : changed(s); start(); return changed(s); }
-      if (s.can_control) return act(s.paused ? "resume" : "pause");
-      if (!s.paused) { held = true; audio.pause(); changed(s); }
+      const here = () => { if (s && !s.paused) { held = true; audio.pause(); changed(s); } };
+      if (!s.can_control) return here();
+      return s.paused ? act("resume") : act("pause").catch((err) => { here(); throw err; });  // no answer, or a no: this speaker stops at least
     },
     hold() { if (s) held = true; },
     pausedOutside() { if (s && !s.paused && !audio.ended && playing()) { held = true; changed(s); } },

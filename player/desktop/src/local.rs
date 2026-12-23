@@ -319,20 +319,27 @@ WantedBy=default.target
 const TASK_CODE: &str = "import os, sys; sys.stdout = sys.stderr = open(sys.argv[1], 'a', buffering=1, encoding='utf-8'); p = sys.prefix; os.environ['SSL_CERT_FILE'] = os.path.join(p, 'Lib', 'site-packages', 'certifi', 'cacert.pem'); os.environ['PATH'] = os.pathsep.join([os.path.join(p, 'Scripts'), p, os.environ.get('PATH', '')]); from tapedeck.cli import main; main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])";
 
 /// The Scheduled Task (Windows) for `user` (`DOMAIN\name`): starts at this user's logon with the user's own rights
-/// (no admin), restarts every minute after a failure, never times out. `runtime` is the resolved runtime folder
-/// (`runtime_dir`). Written to disk as UTF-16 (`write_task_xml`).
+/// (no admin), never times out. With `keep_alive` it also starts every minute, which does nothing while the server runs
+/// (IgnoreNew): RestartOnFailure only covers a program that can't be started, not one that ends with an error.
+/// `runtime` is the resolved runtime folder (`runtime_dir`). Written to disk as UTF-16 (`utf16_with_bom`).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn task_xml(p: &Paths, runtime: &Path, user: &str) -> String {
+pub fn task_xml(p: &Paths, runtime: &Path, user: &str, keep_alive: bool) -> String {
     let pythonw = xml_escape(&runtime.join("pythonw.exe").to_string_lossy());
     let args = xml_escape(&format!("-I -X utf8 -c \"{TASK_CODE}\" \"{}\" {}", p.log.to_string_lossy(), port(p)));
     let dir = xml_escape(&p.support.to_string_lossy());
     let user = xml_escape(user);
+    let again = if keep_alive {
+        "
+    <TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger>"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Tapedeck's music server. Remove it from Tapedeck's menu.</Description></RegistrationInfo>
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>{again}
   </Triggers>
   <Principals>
     <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
@@ -1252,7 +1259,7 @@ pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), 
 
 /// Stop and wait: shared by every host, so `activate_runtime` never replaces files a running server uses.
 pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
-    if !is_loaded() {
+    if !host::is_armed() {
         return Ok(());
     }
     host::stop(p);
@@ -1330,6 +1337,9 @@ mod host {
             .any(|l| l.contains(&format!("\"{LABEL}\"")) && (l.contains("disabled") || l.contains("true")) && !l.contains("enabled"))
     }
 
+    /// launchd starts a loaded job again by itself.
+    pub use is_loaded as is_armed;
+
     pub fn stop(_: &Paths) {
         let _ = launchctl(&["bootout", &service()]);
     }
@@ -1406,6 +1416,9 @@ mod host {
     pub fn is_disabled() -> bool {
         systemctl(&["is-enabled", UNIT]).is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("masked"))
     }
+
+    /// systemd starts an active unit again by itself.
+    pub use is_loaded as is_armed;
 
     pub fn stop(_: &Paths) {
         let _ = systemctl(&["stop", UNIT]);
@@ -1531,8 +1544,26 @@ mod host {
         state().as_deref() == Some("Disabled")
     }
 
-    pub fn stop(_: &Paths) {
+    /// The server runs, or its task will start it: a server that crashed is only down until the next minute.
+    pub fn is_armed() -> bool {
+        state().is_some_and(|s| s != "Disabled")
+    }
+
+    /// Ends the server. First its task loses the trigger that would start it again within a minute; `install` brings that
+    /// back.
+    pub fn stop(p: &Paths) {
+        if let Err(e) = register(p, false) {
+            eprintln!("setup: the stopped server may start again: {e}");
+        }
         let _ = schtasks(&["/End", "/TN", TASK]);
+    }
+
+    /// Makes the task, or replaces it.
+    fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
+        fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user(), keep_alive)))?;
+        let file = p.service.to_string_lossy().into_owned();
+        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
+        if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Create")) }
     }
 
     /// Writes the task (re-made at every start, so it names the runtime folder in use now), then
@@ -1542,13 +1573,8 @@ mod host {
         if is_disabled() {
             return Err(LocalError::Service { disabled: true, msg: format!("the task \"{TASK}\" is disabled") });
         }
-        fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user())))?;
-        let file = p.service.to_string_lossy().into_owned();
-        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
-        if !o.status.success() {
-            return Err(service_error(&o, "schtasks /Create"));
-        }
-        restart()
+        register(p, true)?;
+        run() // nothing to end first: `bootstrap` stopped the server, and the task may already be starting it again
     }
 
     pub fn unregister(_: &Paths) -> Result<(), LocalError> {
@@ -1563,6 +1589,10 @@ mod host {
         while is_loaded() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(250));
         }
+        run()
+    }
+
+    fn run() -> Result<(), LocalError> {
         let o = schtasks(&["/Run", "/TN", TASK])?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
     }
@@ -3291,7 +3321,7 @@ mod tests {
     fn task_xml_runs_pythonw_at_this_users_logon_without_admin() {
         let p = paths_for(Os::Windows, Path::new("C:/Users/jane"));
         let rt = Path::new("C:/Users/jane/AppData/Local/Tapedeck/runtime/b1-x86_64");
-        let x = task_xml(&p, rt, "PC\\jane");
+        let x = task_xml(&p, rt, "PC\\jane", true);
         assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
         assert!(x.contains("<LogonTrigger><Enabled>true</Enabled><UserId>PC\\jane</UserId></LogonTrigger>"));
         assert!(x.contains("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"));
@@ -3301,7 +3331,7 @@ mod tests {
         assert!(x.contains("<Arguments>-I -X utf8 -c "), "the server reads and writes text as UTF-8: {x}");
         assert!(x.contains("main(['serve', '--host', '0.0.0.0', '--port', sys.argv[2]])"));
         assert!(!TASK_CODE.contains('"'), "the code sits inside one double-quoted Windows argument");
-        let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b");
+        let odd = task_xml(&paths_for(Os::Windows, Path::new("C:/Users/a&b")), rt, "PC\\a&b", true);
         assert!(odd.contains("<UserId>PC\\a&amp;b</UserId>") && !odd.contains("a&b"));
         let bytes = utf16_with_bom("<a/>");
         assert_eq!(bytes, vec![0xFF, 0xFE, b'<', 0, b'a', 0, b'/', 0, b'>', 0]);

@@ -82,6 +82,11 @@ pub trait SessionStore {
         false
     }
     fn save_include_videos(&self, _: bool) {}
+    /// Whether headphones with Spatial Audio may use it.
+    fn spatial(&self) -> bool {
+        false
+    }
+    fn save_spatial(&self, _: bool) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -340,6 +345,7 @@ pub enum Message {
     SearchInput(String),
     SearchSource(palette::SearchSource),
     SetIncludeVideos(bool),
+    SetSpatial(bool),
     SearchFire(u64, String, Option<&'static str>, &'static str, bool),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(u64, Result<Album, String>),
@@ -736,6 +742,8 @@ pub(crate) const SHORTCUTS_TIP: &str = shortcuts_tip(crate::widgets::IS_MACOS);
 pub(crate) fn play_error(e: &str) -> &'static str {
     if e.contains("502") || e.contains("403") || e.contains("refused") {
         "YouTube refused the audio for this song"
+    } else if e.contains("no audio output") {
+        "There is no speaker to play on"
     } else {
         "This song could not be loaded"
     }
@@ -1027,6 +1035,7 @@ pub struct App {
     pub(crate) search_q: String,
     pub(crate) search_source: palette::SearchSource,
     pub(crate) include_videos: bool,
+    pub(crate) spatial: bool,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
     /// The search the results on screen belong to.
@@ -1405,6 +1414,8 @@ impl App {
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let include_videos = store.include_videos();
+        let spatial = store.spatial();
+        audio.set_spatial(spatial);
         let mut app = Self {
             backrooms: None,
             following: None,
@@ -1441,6 +1452,7 @@ impl App {
             search_q: String::new(),
             search_source: palette::SearchSource::YouTube,
             include_videos,
+            spatial,
             search: Load::Idle,
             search_seq: 0,
             search_shown: 0,
@@ -3243,6 +3255,12 @@ impl App {
                 self.search_source = src;
                 self.search = Load::Idle;
                 self.search()
+            }
+            Message::SetSpatial(on) => {
+                self.spatial = on;
+                self.audio.set_spatial(on);
+                self.store.save_spatial(on);
+                Task::none()
             }
             Message::SetIncludeVideos(on) => {
                 if self.include_videos == on {
@@ -6326,6 +6344,7 @@ mod tests {
         pub preloads: Vec<String>,
         pub pauses: usize,
         pub speaker: Option<String>,
+        pub spatial: bool,
         pub draining: bool,
         pub finished: bool,
         pub paused: bool,
@@ -6367,6 +6386,12 @@ mod tests {
         }
         fn set_output_device(&mut self, name: Option<String>) {
             self.0.borrow_mut().speaker = name;
+        }
+        fn has_spatial(&self) -> bool {
+            true
+        }
+        fn set_spatial(&mut self, on: bool) {
+            self.0.borrow_mut().spatial = on;
         }
         fn set_volume(&mut self, v: f32) {
             self.0.borrow_mut().volumes.push(v);
@@ -8389,6 +8414,17 @@ mod tests {
         let _ = app.update(Message::RetryPlay);
         assert_eq!(calls.borrow().loads, loads + 1);
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+    }
+
+    /// Play on a computer without any speaker: the reason is the speaker, not the song.
+    #[test]
+    fn play_without_a_speaker_says_so() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().error = Some("no audio output device".into());
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.row_errors.get("v1").map(String::as_str), Some("There is no speaker to play on"));
+        assert!(app.toast_retry.is_some(), "no Retry offered");
     }
 
     /// A song that fails, is left with Next, and fails again when it comes back is announced again.

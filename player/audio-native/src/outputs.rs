@@ -19,6 +19,10 @@ mod sys;
 compile_error!("outputs needs a module for this system: without one, headphones going away play on out loud");
 
 pub(crate) use sys::{Watch, names};
+#[cfg(target_os = "macos")]
+pub(crate) use sys::headphones_uid;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use sys::any_uid;
 
 /// One place sound can come out.
 #[derive(Debug, Clone, PartialEq)]

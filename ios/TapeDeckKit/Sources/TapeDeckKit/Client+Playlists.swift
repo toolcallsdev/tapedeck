@@ -50,9 +50,10 @@ extension Client {
         let _: Done = try await send(request("DELETE", "api/my/playlists/\(id)"))
     }
 
-    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; a link the server can't read is `.rejected`.
+    /// A YouTube Music, Spotify or Apple Music link becomes a playlist; when the server won't (a link it can't read, another
+    /// import still running), `.rejected` says why.
     public func importPlaylist(link: String) async throws(ClientError) -> ImportStarted {
-        try await send(request("POST", "api/my/playlists/import", body: ["link": link]))
+        try await send(request("POST", "api/my/playlists/import", body: ["link": link]), explained: true)
     }
 
     /// Append a song to the end of playlist `pid`.

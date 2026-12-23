@@ -18,5 +18,7 @@ codegen-units = 1
 opt-level = 3
 [profile.dev.package.symphonia-format-isomp4]
 opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
 [profile.dev.package.symphonia-core]
 opt-level = 3

@@ -1241,6 +1241,62 @@ mod tests {
         assert!(app.following.is_none() && bridge.stream.is_none(), "nor does the app listen along to someone meanwhile");
     }
 
+    /// The player keeps running while "Join this jam?" waits for its answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_jam_links_question_does_not_hold_the_player_up() {
+        const CHILD: &str = "TAPEDECK_TEST_JAM_QUESTION";
+        if std::env::var_os(CHILD).is_none() {
+            let said = crate::with_a_slow_zenity(CHILD, "backrooms::tests::a_jam_links_question_does_not_hold_the_player_up");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.enqueue(DeepLink::Jam { code: "K7QMZ2XH4PNA".into() });
+        let t0 = Instant::now();
+        let _ = bridge.sync(&mut app, true, false);
+        assert!(t0.elapsed() < Duration::from_secs(1), "the player stood still for {:?}", t0.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_link_is_kept_or_given_back_only_after_an_answer() {
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        let done = run(bridge.update(&mut app, Event::Paired(0, Some(fixture_link()))));
+        assert!(done.is_empty(), "given back without an answer: {done:?}");
+    }
+
+    /// Disconnect runs on the window's thread: a Backrooms that is slow to answer must not hold it. What plays is still
+    /// cleared before the link is given back, which ends the right to clear it.
+    #[test]
+    fn disconnecting_waits_for_the_backrooms_in_the_background() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut link = fixture_link();
+        link.credentials.base = format!("http://{}", server.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            [2, 0].map(|wait| {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                while reader.read_line(&mut request).unwrap() > 0 && !request.ends_with("\r\n\r\n") {}
+                std::thread::sleep(Duration::from_secs(wait));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                request.lines().next().unwrap().to_owned()
+            })
+        });
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, link);
+        let pressed = Instant::now();
+        let after = bridge.controls(&mut app, Message::DisconnectBackrooms);
+        let held = pressed.elapsed();
+        assert!(held < Duration::from_secs(1), "the window was held for {held:?}");
+        assert!(matches!(run(after)[..], [Event::Revoked(true)]));
+        assert_eq!(peer.join().unwrap(), ["DELETE /api/integrations/activity HTTP/1.1", "DELETE /api/integrations/pair HTTP/1.1"]);
+    }
+
     #[test]
     fn follower_and_paused_sharing_send_no_track_and_quit_clears() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

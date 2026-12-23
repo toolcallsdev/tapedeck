@@ -913,6 +913,21 @@ fn begin_pick(picking: &mut bool) -> bool {
     !std::mem::replace(picking, true)
 }
 
+fn add_address(c: &mut std::process::Command, url: &str) {
+    c.arg(url);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn with_a_slow_zenity(child: &str, test: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("tapedeck-slow-zenity-{}-{child}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let zenity = dir.join("zenity");
+    std::fs::write(&zenity, "#!/bin/sh\n/bin/sleep 3\nexit 1\n").unwrap();
+    std::fs::set_permissions(&zenity, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test]).env(child, "1").env("PATH", &dir).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Open a static https guide URL in the default browser on macOS, Windows, and Linux.
 fn open_browser(url: &str) -> std::io::Result<()> {
     if !url.starts_with("https://") {
@@ -927,7 +942,8 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         local::Os::Windows => std::process::Command::new("explorer"),
         local::Os::Linux => std::process::Command::new("xdg-open"),
     };
-    let mut child = c.arg(url).spawn()?;
+    add_address(&mut c, url);
+    let mut child = c.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -1367,6 +1383,59 @@ mod tests {
         assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
         picking = false; // the panel closed (Msg::Picked)
         assert!(begin_pick(&mut picking));
+    }
+
+    /// Explorer splits its command line at `=` outside double quotes, and then opens a folder instead of the browser.
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_an_address_with_an_equals_sign_in_quotes() {
+        // `echo` shows its command line as it is.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "echo"]);
+        add_address(&mut c, "https://example.com/page?story=card");
+        let said = String::from_utf8(c.output().unwrap().stdout).unwrap();
+        assert_eq!(said.trim(), "\"https://example.com/page?story=card\"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_explorer() {
+        use std::os::windows::process::CommandExt;
+        let ps = |script: &str| {
+            let o = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().map(|l| l.chars().take(300).collect::<String>()).collect::<Vec<_>>()
+        };
+        let list = || {
+            let mut l = ps("Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'edge|chrome|firefox|iexplore|explorer|OpenWith' } | ForEach-Object { $_.Name + ' ' + $_.CommandLine }");
+            l.extend(ps("(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { 'WINDOW ' + $_.LocationURL + ' ' + $_.LocationName }"));
+            l
+        };
+        let mut seen: Vec<String> = list();
+        for l in &seen {
+            println!("PROBE before: {l}");
+        }
+        for (name, url, raw) in [
+            ("equals-unquoted", "https://example.com/unquoted?story=card", false),
+            ("equals-quoted", "https://example.com/quoted?story=card", true),
+            ("plain", "https://example.com/plain", false),
+        ] {
+            let mut c = std::process::Command::new("explorer");
+            if raw {
+                c.raw_arg(format!("\"{url}\""));
+            } else {
+                c.arg(url);
+            }
+            println!("PROBE {name}: {:?}", c.status());
+            for _ in 0..6 {
+                for l in list() {
+                    if !seen.contains(&l) && (l.contains("example.com") || l.contains("WINDOW") || l.starts_with("explorer")) {
+                        println!("PROBE {name}: {l}");
+                        seen.push(l);
+                    }
+                }
+            }
+        }
+        panic!("PROBE done");
     }
 
     #[test]

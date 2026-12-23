@@ -2312,6 +2312,36 @@ mod tests {
         assert!(due(last_check(&u.cache), SystemTime::now(), CHECK_EVERY));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_the_answer_to_a_check_does_not_hold_the_player_up() {
+        const CHILD: &str = "TAPEDECK_TEST_CHECK_ANSWER";
+        if std::env::var_os(CHILD).is_none() {
+            let said = crate::with_a_slow_zenity(CHILD, "update::tests::timed_the_answer_to_a_check_does_not_hold_the_player_up");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let mut u = updater("timed", Banner::None);
+        let t0 = std::time::Instant::now();
+        let _ = u.update(Msg::Checked { manual: true, result: Err("the update server answered 503".into()) });
+        assert!(t0.elapsed() < Duration::from_secs(1), "the player stood still for {:?}", t0.elapsed());
+    }
+
+    /// The window's loop also starts the next song: "up to date" and the like open beside it, so it never waits for OK.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_answer_to_check_for_updates_does_not_hold_the_player_up() {
+        let current = Manifest { version: "0.1.0".into(), build: "1".into(), ..fixture_manifest() };
+        for (banner, m) in [
+            (Banner::None, Msg::Checked { manual: true, result: Ok(current) }),
+            (Banner::None, Msg::Checked { manual: true, result: Err("the update server answered 503".into()) }),
+            (Banner::Working(fixture_manifest()), Msg::Check { manual: true }),
+        ] {
+            let what = format!("{m:?}");
+            assert!(updater("says", banner).update(m).units() > 0, "answered inside update(): {what}");
+        }
+    }
+
     /// A failed install says so in one sentence, keeps the release for Try Again, and a failed restore doesn't
     /// claim the app is unchanged.
     #[test]

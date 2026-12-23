@@ -2460,5 +2460,9 @@ mod tests {
         s.removing = false;
         assert!(s.desktop_action(D::RemoveServer).units() > 0);
         assert!(!s.confirming_remove && !s.removing);
+        #[cfg(target_os = "linux")]
+        for a in [menu::Action::Power, menu::Action::IntelNote] {
+            assert!(s.menu_action(a).units() > 0, "{a:?} answered inside update()");
+        }
     }
 }

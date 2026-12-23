@@ -40,7 +40,8 @@ async function api(path, opts = {}) {
     setOffline(true);
     throw err;
   }  // the server could not be reached at all
-  setOffline(false);
+  // A proxy (Tailscale serve) answers 502 to 504 for a server that is gone, and so does Tapedeck when YouTube fails: ask which.
+  if (res.status < 500) setOffline(false); else reachable().then((up) => setOffline(!up));
   if (res.status === 401) { if (TOKEN === asked) signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status, needs: data.needs });
@@ -239,7 +240,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn() };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -311,6 +312,7 @@ const jam = createJam({
     const upNext = tracks.slice(i + 1, i + 3).map((t) => t.video_id);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
   },
+  again() { P.resumeAt = null; audio.src = streamUrl(current().video_id); },  // still the same listen; jam.align finds the second
   queue(tracks, i) {
     P.queue = tracks;
     P.i = i;
@@ -330,14 +332,18 @@ function leaveCurrent() {
 
 function recordSkip() {
   const t = current();
-  if (!t || !P.sentPlay || P.sentFinish) return;
+  if (!t || !P.sentPlay || P.sentFinish || P.sentSkip) return;  // after Next this song can play on, until Autoplay answers
   const pos = audio.currentTime || 0;
-  if (pos < 30) event(t, "skip");  // Spotify's rule: a listen past 30 s is a real listen, never a skip
+  if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
+// Someone chose what plays. The function it returns says whether that is still the last choice, by the same person: a list the
+// server took a while to send must not replace what was chosen since. (A guest who may only add songs to a jam replaces nothing.)
+const newChoice = () => { const asked = TOKEN, press = jam.on && !jam.state.can_control ? P.press : ++P.press; return () => TOKEN === asked && P.press === press; };
 // from: what the list is called ("Quick picks", an album title): the queue and the player say it, and that page's play
 // button shows Pause.
 function playList(tracks, i = 0, from = "") {
+  newChoice();
   if (jam.on) return jamPlay(tracks, i);
   handoff.detach();
   setList(tracks, i, from, true);
@@ -417,19 +423,40 @@ function enqueue(t, next = false) {
     if (from >= 0) { playNext(from); return; }  // already queued: move it, never duplicate it
   }
   if (!next) {
-    // Add to queue never makes a second copy: if it is already queued (or playing), leave it where it is.
     if (current().video_id === t.video_id) return toast(`Already playing: ${t.title}`);
-    if (P.queue.some((x, k) => k !== P.i && x.video_id === t.video_id)) return toast(`Already in the queue: ${t.title}`);
+    return toast(addToQueue([t]) ? `Added to queue: ${t.title}` : `Already in the queue: ${t.title}`);
   }
-  P.queue.splice(next ? P.i + 1 : P.queue.length, 0, t);
+  P.auto.delete(t.video_id);
+  P.queue.splice(P.i + 1, 0, t);
   renderQueue();
-  toast(next ? `Playing next: ${t.title}` : `Added to queue: ${t.title}`);
+  toast(`Playing next: ${t.title}`);
+}
+// The songs on their way, the playing one included. With Repeat: all, the ones that were played come again too.
+const coming = () => new Set((REPEAT === "all" && !jam.on ? P.queue : P.queue.slice(P.i)).map((t) => t.video_id));
+// Where Autoplay's picks start, from `from` on (without any: the end). A pick that someone added or moved is theirs: it leaves P.auto.
+const picksFrom = (from) => { const k = P.queue.findIndex((t, i) => i >= from && P.auto.has(t.video_id)); return k < 0 ? P.queue.length : k; };
+// Add to queue: before Autoplay's picks, which nobody chose. It never makes a second copy: a song on its way stays where it
+// is, and one that was played, or that only Autoplay picked, moves. Says how many it added.
+function addToQueue(list) {
+  const on = coming();
+  P.queue.slice(P.i + 1).forEach((t) => { if (P.auto.has(t.video_id)) on.delete(t.video_id); });
+  const add = list.filter((t) => t.video_id && !on.has(t.video_id)), ids = new Set(add.map((t) => t.video_id)), others = (t) => !ids.has(t.video_id);
+  const played = P.queue.splice(0, P.i).filter(others), later = P.queue.splice(1).filter(others);
+  P.queue.unshift(...played);
+  P.queue.push(...later);
+  P.i = played.length;
+  ids.forEach((id) => P.auto.delete(id));
+  if (P.order) P.order = P.order.filter((id) => !ids.has(id));  // its old place is gone: with Shuffle off it stays where it was added
+  P.queue.splice(picksFrom(P.i + 1), 0, ...add);
+  renderQueue();
+  return add.length;
 }
 // Queue editing. `to` is the final index after the move; P.i follows the track that is playing.
 function moveInQueue(from, to) {
   if (from === to || from < 0 || to < 0 || from >= P.queue.length || to >= P.queue.length) return;
   if (jam.on) return jamDo(jam.move(from, to));
   const [t] = P.queue.splice(from, 1);
+  P.auto.delete(t.video_id);
   P.queue.splice(to, 0, t);
   if (P.i === from) P.i = to;
   else if (from < P.i && to >= P.i) P.i--;
@@ -437,6 +464,7 @@ function moveInQueue(from, to) {
   renderQueue();
 }
 function playAt(k) {
+  newChoice();
   if (jam.on) return jamDo(jam.playAt(k));
   leaveCurrent();
   load(k);
@@ -444,6 +472,7 @@ function playAt(k) {
 function playNext(from) {
   if (from === P.i || from < 0 || from >= P.queue.length) return;
   const t = P.queue[from];
+  P.auto.delete(t.video_id);  // also when it is next already and nothing moves
   moveInQueue(from, from < P.i ? P.i : P.i + 1);
   toast(`Playing next: ${t.title}`);
 }
@@ -475,7 +504,7 @@ function load(i, autoplay = true) {
   P.resumeAt = null;
   if (P.seekOnLoad) { audio.removeEventListener("loadedmetadata", P.seekOnLoad); P.seekOnLoad = null; }
   P.i = i;
-  P.sentPlay = P.sentFinish = false;
+  P.sentPlay = P.sentFinish = P.sentSkip = false;
   const t = current();
   audio.src = streamUrl(t.video_id);
   if (autoplay) {
@@ -485,7 +514,7 @@ function load(i, autoplay = true) {
       if (err.name === "AbortError") return;  // a newer load, or the sleep timer, stopped it: not a failure
       toast(plainError(err), true);
     });
-  } else { setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
+  } else { P.quiet = true; setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
   renderNow();
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
 }
@@ -609,8 +638,7 @@ renderRepeat();
 const SHUFFLE_KEY = "tapedeck.shuffle";
 let SHUFFLE = (() => { try { return localStorage.getItem(SHUFFLE_KEY) === "1"; } catch (e) { return false; } })();
 function mixFrom(from) {
-  const auto = P.queue.findIndex((t, k) => k >= from && P.auto.has(t.video_id)), end = auto < 0 ? P.queue.length : auto;
-  for (let i = end - 1; i > from; i--) {
+  for (let i = picksFrom(from) - 1; i > from; i--) {
     const j = from + Math.floor(Math.random() * (i - from + 1));
     [P.queue[i], P.queue[j]] = [P.queue[j], P.queue[i]];
   }
@@ -618,9 +646,10 @@ function mixFrom(from) {
 function setShuffle(on) {
   SHUFFLE = on;
   try { localStorage.setItem(SHUFFLE_KEY, on ? "1" : "0"); } catch (e) { /* private mode */ }
-  if (on) { P.order = P.queue.map((t) => t.video_id); mixFrom(P.i + 1); }
+  if (on) { P.order = P.queue.map((t) => t.video_id).filter((id) => !P.auto.has(id)); mixFrom(P.i + 1); }
   else if (P.order) {
-    const place = (t) => { const k = P.order.indexOf(t.video_id); return k < 0 ? Infinity : k; };
+    // A search through the list per comparison froze the page with thousands of songs. Reversed: a song that is in it twice has its first place.
+    const at = new Map(P.order.map((id, k) => [id, k]).reverse()), place = (t) => at.get(t.video_id) ?? Infinity;
     const rest = P.queue.splice(P.i + 1);
     P.queue.push(...rest.sort((a, b) => (place(a) < place(b) ? -1 : place(a) > place(b) ? 1 : 0)));
     P.order = null;
@@ -659,7 +688,12 @@ function markFrom() {
 const AUTO_ADVANCE_MS = 15000;
 // Lock screen, Control Center and car displays show play or pause from this, not from the <audio> element.
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
+// P.quiet: nothing may start by itself, because the person or the sleep timer paused, or nothing was started yet.
+// audio.paused can't tell: when a stream fails, Chrome pauses the song itself and Safari goes on calling it playing.
+// The person or the sleep timer stops the sound here. A failed song can be paused already and gives no "pause" event then: so the jam is told too.
+const stopHere = () => { P.quiet = true; audio.pause(); jam.pausedOutside(); };
 audio.addEventListener("play", () => {
+  P.quiet = false;
   setPlaybackState("playing");
   if (!SLEEP.at || Date.now() < SLEEP.at) return;
   // The timer ran out while nothing was playing. The next song starting on its own after one ended (now, or
@@ -668,7 +702,7 @@ audio.addEventListener("play", () => {
   if (Date.now() - P.endedAt < AUTO_ADVANCE_MS) sleepNow();
   else endSleep();
 });
-audio.addEventListener("pause", () => setPlaybackState("paused"));
+audio.addEventListener("pause", () => { if (!audio.error) P.quiet = true; setPlaybackState("paused"); });
 audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(!audio.paused, true); });
 audio.addEventListener("waiting", () => { if (current()) setPlayIcon(!audio.paused, true); });  // still playing: Pause stays
 audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
@@ -681,7 +715,7 @@ audio.addEventListener("playing", () => {
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
   reportNow();
 });
-audio.addEventListener("pause", () => { jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
+audio.addEventListener("pause", () => { if (!audio.error) jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
 function updateProgressDisplay() {
   const d = Number.isFinite(audio.duration) ? audio.duration : 0, c = audio.currentTime || 0;
   const on = P.i >= 0, at = on ? fmt(c) || "0:00" : "-:--", whole = on ? fmt(d) || "0:00" : "-:--", v = d ? Math.round((c / d) * 1000) : 0;
@@ -705,17 +739,17 @@ audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
-  if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (d && c / d >= 0.9 && P.sentPlay && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
 });
 audio.addEventListener("ended", () => {
-  if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (P.sentPlay && !P.sentFinish) event(current(), "finish");
+  P.sentPlay = P.sentFinish = P.sentSkip = false;  // played again, by Repeat or by Play, it is a new listen
   if (SLEEP.endOfSong) { handoff.detach(); jam.hold(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   if (jam.on) return jamDo(jam.ended());
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
-  if (REPEAT === "one") {  // the same song again, counted as a new listen
-    P.sentPlay = P.sentFinish = false;
+  if (REPEAT === "one") {
     audio.currentTime = 0;
     audio.play().catch(() => {});
     return;
@@ -732,15 +766,19 @@ async function streamTrouble(isError) {
   // Another song started, or the person signed out, while we asked: this answer is about the old state.
   if (current() !== t || !TOKEN) return;
   if (up) {
-    if (isError) toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    if (P.resumeAt) return setOffline(false);  // it was away before: that is what stopped the song
+    if (!isError) return;
+    toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    if (audio.error) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
     return;
   }
-  // Keep the first stop of this song (a later "stalled" reports a later time); a different song replaces it.
-  if (!P.resumeAt || P.resumeAt.vid !== t.video_id) P.resumeAt = { vid: t.video_id, at };
+  P.resumeAt = { vid: t.video_id, at };
   setOffline(true);
 }
 audio.addEventListener("error", () => streamTrouble(true));
 audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
+// It played on until the server was back, and only now has nothing left. (While the server is away, the health check looks after it.)
+audio.addEventListener("waiting", () => { if (P.resumeAt && !healthTimer) streamTrouble(false); });
 let seeking = false;
 for (const id of ["#seek", "#fs-seek"]) {
   $(id).addEventListener("input", (e) => {
@@ -756,7 +794,7 @@ for (const id of ["#seek", "#fs-seek"]) {
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
+const togglePlay = () => { if (jam.on) { if (!audio.paused) P.quiet = true; return jamDo(jam.toggle()); } handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; P.quiet = true; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
 document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", togglePlay));
 for (const id of ["#next", "#fs-next"]) $(id).addEventListener("click", next);
 for (const id of ["#prev", "#fs-prev"]) $(id).addEventListener("click", prev);
@@ -812,10 +850,10 @@ if ("mediaSession" in navigator) {
   set("play", () => { if (audio.paused) togglePlay(); });
   // Also when the song already ended and Autoplay's pick is still on its way: Pause means nothing starts. In a jam only
   // this device stops: the others play on, and Play joins them again.
-  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } audio.pause(); });
+  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } stopHere(); });
   set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { stopHere(); if (jam.on) return; handoff.detach(); P.playWhenFetched = false; audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
@@ -1495,7 +1533,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; audio.pause(); endSleep(); }
+function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -1524,14 +1562,14 @@ function openSleepMenu(anchor) {
 
 async function startRadio(t) {
   handoff.detach();
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const tracks = await api(`/api/radio/${t.video_id}`);
-    if (!TOKEN || TOKEN !== asked) return;
+    if (!last()) return;
     playList(tracks, 0, `${t.title} Radio`);
     P.radio = P.queue;
     toast(`Radio from ${t.title}`);
-  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 
 // ---------- your playlists ----------
@@ -1798,12 +1836,12 @@ const tap = (fn) => ({ role: "button", tabindex: 0, onclick: fn, onkeydown: (e) 
 const hrefOf = (t) => (t.kind === "album" && t.album_id ? `#/album/${t.album_id}` : t.kind === "artist" && t.artist_id ? `#/artist/${t.artist_id}` : t.kind === "playlist" && t.playlist_id ? `#/playlist/${t.playlist_id}` : null);
 // Plays a whole album, playlist or artist from its card, without opening its page.
 async function playThing(t) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const list = await songsOf(t);
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     if (list.length) playAll(list, t.title); else toast("No songs there", true);
-  } catch (err) { if (TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // A list from its big play button: from the top, or anywhere in it while shuffle is on.
 const playAll = (list, from) => playList(list, SHUFFLE ? Math.floor(Math.random() * list.length) : 0, from);
@@ -1903,14 +1941,14 @@ const COLD_START = "Genius learns from what you play. Until it knows you, Home s
 // An empty page says what goes there and offers one button that fills it.
 async function playMix() {
   handoff.detach();
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const feed = await api(feedUrl());
-    if (!TOKEN || TOKEN !== asked) return;
+    if (!last()) return;
     const s = feed.shelves.find((x) => x.items.filter((t) => t.video_id).length >= 3);
     if (!s) { toast("Nothing to play yet. Try Search.", true); return; }
     playList(s.items.filter((t) => t.video_id), 0, s.title);
-  } catch (err) { if (TOKEN && TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 const FILL = {
   mix: ["play", "Play a mix", playMix],
@@ -2026,13 +2064,13 @@ const urlMenu = (url, name, more = []) => (a) => {
 };
 const likedMenu = (a) => urlMenu("/api/likes", "Liked Songs", [...only("download", ["download-simple", "Download all", (l) => downloadAll(l, "Liked Songs")])])(a), ownedMenu = urlMenu("/api/library?limit=5000", "Downloads");
 async function playUrl(url, from) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const d = await api(url);
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     const list = songsIn(d);
     if (list.length) playAll(list, from); else toast("No songs there yet");
-  } catch (err) { if (TOKEN === asked) toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // A mix: its first cover, with the mix's name on a dark foot beside a bar in the cover's colour.
 function mixArt(s, size = 320) {
@@ -2072,12 +2110,10 @@ function vMix(id) {
   askFeed().then((feed) => { if (TOKEN !== asked) return; swrWrite("feed", feed, true); if (live()) show(feed); }).catch((err) => { if (live()) view.replaceChildren(failed(err, () => vMix(id))); });
 }
 function enqueueAll(list) {
-  const have = new Set(P.queue.map((t) => t.video_id)), add = list.filter((t) => t.video_id && !have.has(t.video_id));
-  if (jam.on) return jamAdd(add);
+  if (jam.on) { const on = coming(); return jamAdd(list.filter((t) => !on.has(t.video_id))); }
   if (P.i < 0) return playList(list, 0);
-  P.queue.push(...add);
-  renderQueue();
-  toast(add.length ? `Added ${plural(add.length, "song")} to the queue` : "Already in the queue");
+  const n = addToQueue(list);
+  toast(n ? `Added ${plural(n, "song")} to the queue` : "Already in the queue");
 }
 function downloadAll(list, label) {
   const items = list.filter((t) => !t.owned && t.video_id).map(songItem);
@@ -2738,18 +2774,25 @@ const reachable = async () => {
   healthInFlight = healthInFlight || health().finally(() => { healthInFlight = null; });
   return (await healthInFlight) !== null;
 };
-// The song that stopped when the server went away carries on from there, unless the person paused it meanwhile
-// (paused with no error), started another song, or signed out. Runs whenever the server answers again
+// The song that stopped when the server went away carries on from there, unless the person paused it, started another
+// song, or signed out, or the sleep timer ran out meanwhile. Runs whenever the server answers again
 // (`setOffline(false)`: the health retry, or any API call that got through first).
 function resumeStopped() {
-  const r = P.resumeAt;
-  P.resumeAt = null;
+  const r = P.resumeAt, t = current();
+  if (!(r && t && t.video_id === r.vid && TOKEN && !P.quiet && !jam.held)) return;
+  if (!audio.error && audio.readyState > 2) return;  // still playing what it had loaded; once that runs out, "waiting" asks again
+  if (SLEEP.at && Date.now() >= SLEEP.at) return sleepNow();
+  playAgain(audio.currentTime || r.at);
+}
+// The playing song from `at`, loaded anew: an <audio> whose stream failed never plays again without that.
+function playAgain(at) {
   const t = current();
-  const stopped = audio.error || !audio.paused;
-  if (!(r && t && t.video_id === r.vid && TOKEN && stopped)) return;
+  P.resumeAt = null;
   audio.src = streamUrl(t.video_id);
-  P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = r.at; };
-  audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
+  if (!P.seekOnLoad) {  // one is still waiting when the last try failed before it got there: that is where the song was
+    P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t && !jam.on) audio.currentTime = at; };  // a jam has its own second: jam.align
+    audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
+  }
   audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); });
 }
 async function checkHealth() {

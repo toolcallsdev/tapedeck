@@ -92,6 +92,13 @@ impl App {
             .padding(Padding { top: th::S4, right: th::S12, bottom: th::S4, left: if self.traffic_lights { th::LIGHTS_W } else { th::S12 } });
             column![self.drag_bar(bar.into()), body].into()
         } else { body };
+        // Always a stack, so the page keeps its scroll when the story opens. Over the follow bar too: `card_in` takes the
+        // card from the middle of the window.
+        let mut layers = stack![body];
+        if !matches!(self.route, Route::Login | Route::NowPlaying) && let Some(s) = self.story_overlay() {
+            layers = layers.push(s);
+        }
+        let body: El<'_> = layers.into();
         // The sign-in page has no bar of its own: its top edge moves the window.
         let body: El<'_> = if self.route == Route::Login { stack![body, self.drag_bar(Space::new().width(Length::Fill).height(th::BAR_ROW).into())].into() } else { body };
         container(body)
@@ -289,6 +296,11 @@ impl App {
         let open = self.speakers.is_some();
         let tint = if self.sleep.is_some() { th::ACCENT } else { th::TEXT_2 };
         let anchor = w::icon_button(icon::SPEAKER_HIFI, size, tint, Some(Message::SpeakerMenu(!open)));
+        self.speaker_popup(anchor)
+    }
+
+    /// `anchor` with the open speaker list on it.
+    pub(crate) fn speaker_popup<'a>(&'a self, anchor: El<'a>) -> El<'a> {
         let menu = self.speakers.as_ref().map(|names| {
             let picked = self.audio.output_device();
             let mark = |on: bool| if on { icon::CHECK } else { icon::SPEAKER_HIFI };

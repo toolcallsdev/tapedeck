@@ -81,6 +81,8 @@ pub struct Queue {
     generation: u64,
     fetching: bool,
     play_when_fetched: bool,
+    /// Where the song was when Next found nothing after it: it plays on, and is left once Autoplay's pick starts.
+    left_at: f64,
     sent_play: bool,
     sent_finish: bool,
     /// The Queue page's "Autoplay, when the queue ends" switch, off.
@@ -169,9 +171,11 @@ impl Queue {
             (false, true) => self.draw(),
             (true, false) => {
                 let from = self.current.map_or(0, |i| i + 1);
-                let place = |t: &Track| vid(t).and_then(|v| self.unshuffled.iter().position(|u| u == v)).unwrap_or(usize::MAX);
+                let place = |t: &Track| {
+                    vid(t).filter(|v| !self.auto.contains(*v)).and_then(|v| self.unshuffled.iter().position(|u| u == v)).unwrap_or(usize::MAX)
+                };
                 let mut rest: Vec<(usize, Track)> = self.tracks.split_off(from).into_iter().map(|t| (place(&t), t)).collect();
-                // Stable: songs added while shuffled keep their order after the list's own.
+                // Stable: songs added while shuffled keep their order after the list's own, and Autoplay's picks stay last.
                 rest.sort_by_key(|(p, _)| *p);
                 self.tracks.extend(rest.into_iter().map(|(_, t)| t));
                 self.unshuffled.clear();
@@ -249,6 +253,7 @@ impl Queue {
         let Some(id) = self.tracks.get(index).and_then(vid).map(str::to_owned) else { return };
         self.current = Some(index);
         self.play_when_fetched = false;
+        self.left_at = f64::MAX;
         self.sent_play = false;
         self.sent_finish = false;
         out.push(Effect::Load { index, video_id: id, play });
@@ -306,8 +311,9 @@ impl Queue {
         if songs.is_empty() {
             return out;
         }
-        let start_id = tracks.get(start).and_then(vid);
-        let start = songs.iter().position(|t| vid(t) == start_id).unwrap_or(0);
+        // The place of the picked row, not the first row with its id: a playlist may hold a song twice.
+        let playable = tracks.get(start).is_some_and(|t| t.video_id.is_some());
+        let start = if playable { tracks[..start].iter().filter(|t| t.video_id.is_some()).count() } else { 0 };
         self.leave_current(position, &mut out);
         self.tracks = songs;
         self.auto.clear();
@@ -379,8 +385,15 @@ impl Queue {
             self.fetching = false;
             let play = std::mem::take(&mut self.play_when_fetched);
             if play && self.current.is_some_and(|i| i + 1 >= self.tracks.len()) {
+                self.leave_current(self.left_at, &mut out);
                 self.load(0, true, &mut out);
             }
+            return out;
+        }
+        if self.autoplay_off {
+            // Autoplay was switched off while this was in flight: the picks are dropped, and the music stops after the queue.
+            self.fetching = false;
+            self.play_when_fetched = false;
             return out;
         }
         let have: HashSet<String> = self.tracks.iter().filter_map(vid).map(str::to_owned).collect();
@@ -399,6 +412,7 @@ impl Queue {
         let play = std::mem::take(&mut self.play_when_fetched);
         self.fetching = false;
         if play && at_end && got {
+            self.leave_current(self.left_at, &mut out);
             self.load(i + 1, true, &mut out);
         } else if play && !got {
             out.push(Effect::Pause);
@@ -417,10 +431,12 @@ impl Queue {
         // Under Repeat All the end of the queue goes back to the first song, answer or no answer.
         if self.repeat == Repeat::All {
             let mut out = Vec::new();
+            self.leave_current(self.left_at, &mut out);
             self.load(0, true, &mut out);
             return out;
         }
-        vec![Effect::Pause]
+        // Switched off while Next waited: nothing follows, and this song plays on.
+        if self.autoplay_off { Vec::new() } else { vec![Effect::Pause] }
     }
 
     /// The user paused: an Autoplay fetch still in flight still queues its picks, but does not start playing.
@@ -431,18 +447,30 @@ impl Queue {
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     pub fn enqueue(&mut self, t: &Track, next: bool, position: f64) -> Vec<Effect> {
         let Some(id) = vid(t) else { return Vec::new() };
-        let Some(i) = self.current else { return self.play_list(std::slice::from_ref(t), 0, position) };
+        let Some(mut i) = self.current else { return self.play_list(std::slice::from_ref(t), 0, position) };
         if self.current().and_then(vid) == Some(id) {
             return vec![Effect::Toast(format!("Already playing: {}", t.title))];
         }
-        let found = self.tracks.iter().enumerate().position(|(k, x)| k != i && vid(x) == Some(id));
+        // Only a song still to come is in the queue already: one before the playing song never comes by itself.
+        let found = (i + 1..self.tracks.len()).chain(0..i).find(|&k| vid(&self.tracks[k]) == Some(id));
+        if found.is_some_and(|k| k > i) && !next {
+            return vec![Effect::Toast(format!("Already in the queue: {}", t.title))];
+        }
+        // Chosen by hand, so it is the listener's from now on, also when Autoplay had picked it.
+        self.auto.remove(id);
         if let Some(from) = found {
             if next {
                 return self.play_next(from);
             }
-            return vec![Effect::Toast(format!("Already in the queue: {}", t.title))];
+            // Taken out from before the playing song and added like a new one, also for when shuffle goes off.
+            self.tracks.remove(from);
+            i -= 1;
+            self.current = Some(i);
+            self.unshuffled.retain(|v| v != id);
         }
-        let at = if next { i + 1 } else { self.tracks.len() };
+        // Behind the listener's own songs and before Autoplay's picks, which are for when the queue ends.
+        let own = self.tracks.iter().rposition(|t| vid(t).is_none_or(|v| !self.auto.contains(v))).map_or(0, |k| k + 1);
+        let at = if next { i + 1 } else { own.max(i + 1) };
         self.tracks.insert(at, t.clone());
         vec![Effect::Toast(if next { format!("Playing next: {}", t.title) } else { format!("Added to queue: {}", t.title) })]
     }
@@ -517,16 +545,45 @@ impl Queue {
         out
     }
 
+    /// Put a song that was removed back at its place `k`, or right after the current song when that is past it.
+    pub fn put_back(&mut self, t: Track, k: usize) {
+        if let Some(i) = self.current {
+            self.tracks.insert(k.clamp(i + 1, self.tracks.len()), t);
+        }
+    }
+
     pub fn next(&mut self, position: f64) -> Vec<Effect> {
+        // Autoplay is off and nothing follows: this song plays on.
+        if self.autoplay_off && self.is_last() { Vec::new() } else { self.move_on(position) }
+    }
+
+    fn move_on(&mut self, position: f64) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(i) = self.current else { return out };
-        self.leave_current(position, &mut out);
         if i + 1 < self.tracks.len() {
+            self.leave_current(position, &mut out);
             self.load(i + 1, true, &mut out);
         } else if self.repeat == Repeat::All {
+            self.leave_current(position, &mut out);
             self.load(0, true, &mut out);
         } else {
+            self.left_at = position;
             self.top_up(true, &mut out);
+        }
+        out
+    }
+
+    /// Nothing follows the current song now: no song is queued after it, and no pick of Autoplay's is on its way. With Autoplay on,
+    /// its end still asks for one.
+    pub fn is_last(&self) -> bool {
+        self.current.is_some_and(|i| i + 1 >= self.tracks.len()) && self.repeat != Repeat::All && (self.autoplay_off || !self.fetching)
+    }
+
+    /// Play the current song again from its start, as a new listen.
+    pub fn replay(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if let Some(i) = self.current {
+            self.load(i, true, &mut out);
         }
         out
     }
@@ -583,7 +640,7 @@ impl Queue {
             }
             return out;
         }
-        out.extend(self.next(f64::MAX));
+        out.extend(self.move_on(f64::MAX));
         out
     }
 }
@@ -615,6 +672,70 @@ mod tests {
         assert_eq!(ids(&q).len(), 5);
     }
 
+    /// Autoplay's picks are for when the queue ends: what the listener adds plays before them, in the order it was added.
+    #[test]
+    fn added_songs_play_before_autoplays_picks() {
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 0, 0.0)).unwrap();
+        q.autoplay_arrived(g, vec![song("p1"), song("p2"), song("p3")]);
+        assert_eq!(q.enqueue(&song("x"), false, 0.0), vec![Effect::Toast("Added to queue: X".into())]);
+        q.enqueue(&song("y"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "b", "x", "y", "p1", "p2", "p3"]);
+        // A pick chosen by hand is the listener's from then on: with Play next, or taken out and added again.
+        q.enqueue(&song("p3"), true, 0.0);
+        q.remove(6, true, 0.0);
+        q.enqueue(&song("p2"), false, 0.0);
+        q.enqueue(&song("z"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "p3", "b", "x", "y", "p2", "z", "p1"]);
+        assert!(!q.is_auto("p3") && !q.is_auto("p2") && q.is_auto("p1"));
+        // Shuffle off puts the list back in its order, the added songs after it, and the picks last.
+        q.set_shuffle(Some(42));
+        q.enqueue(&song("w"), false, 0.0);
+        q.set_shuffle(None);
+        assert_eq!(ids(&q), ["a", "p3", "b", "x", "y", "p2", "z", "w", "p1"]);
+        // While a pick plays, an added song comes right after it.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a")], 0, 0.0)).unwrap();
+        q.autoplay_arrived(g, vec![song("p1"), song("p2"), song("p3")]);
+        q.jump(1, 100.0);
+        q.enqueue(&song("x"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "p1", "x", "p2", "p3"]);
+    }
+
+    /// Only a song still to come is "already in the queue". One before the playing song was heard, or the list was started
+    /// below it: it never comes by itself, so it is added like a new one.
+    #[test]
+    fn a_song_before_the_playing_one_can_be_added_again() {
+        let mut q = Queue::default();
+        q.play_list(&[song("a"), song("b"), song("c"), song("d"), song("e")], 2, 0.0);
+        assert_eq!(q.enqueue(&song("a"), false, 0.0), vec![Effect::Toast("Added to queue: A".into())]);
+        assert_eq!(ids(&q), ["b", "c", "d", "e", "a"], "still one copy");
+        assert_eq!(q.current().unwrap().title, "C", "the playing song plays on");
+        assert_eq!(q.enqueue(&song("a"), false, 0.0), vec![Effect::Toast("Already in the queue: A".into())]);
+        assert_eq!(q.enqueue(&song("d"), false, 0.0), vec![Effect::Toast("Already in the queue: D".into())]);
+        // A list may hold a song twice: the copy still to come is the one that counts.
+        let mut q = Queue::default();
+        q.play_list(&[song("a"), song("b"), song("a"), song("c")], 1, 0.0);
+        assert_eq!(q.enqueue(&song("a"), false, 0.0), vec![Effect::Toast("Already in the queue: A".into())]);
+        q.enqueue(&song("a"), true, 0.0);
+        assert_eq!(ids(&q), ["a", "b", "a", "c"], "not twice in a row");
+        // Autoplay's pick, heard and added again: the listener's own now, before the other picks.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a")], 0, 0.0)).unwrap();
+        q.autoplay_arrived(g, vec![song("p1"), song("p2"), song("p3")]);
+        q.jump(2, 100.0);
+        q.enqueue(&song("p1"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "p2", "p1", "p3"]);
+        // Shuffle off leaves it where it was added, not at its old place in the list.
+        let mut q = Queue::default();
+        q.set_shuffle(Some(42));
+        q.play_list(&[song("a"), song("b"), song("c"), song("d"), song("e")], 0, 0.0);
+        q.jump(1, 100.0);
+        q.enqueue(&song("a"), false, 0.0);
+        q.set_shuffle(None);
+        assert_eq!(ids(&q)[4], "a", "{:?}", ids(&q));
+    }
+
     #[test]
     fn current_index_follows_the_playing_track_through_moves() {
         let mut q = Queue::default();
@@ -635,6 +756,50 @@ mod tests {
         assert!(q.next(12.0).iter().any(|e| matches!(e, Effect::Report(t, Event::Skip) if t.title == "B")));
         q.on_playing();
         assert!(!q.next(45.0).iter().any(|e| matches!(e, Effect::Report(_, Event::Skip))));
+    }
+
+    /// Next on the last song waits for Autoplay and people press it again: the song is left once, when the pick starts.
+    #[test]
+    fn next_on_the_last_song_is_one_skip_and_only_when_it_is_left() {
+        let skips = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Report(_, Event::Skip))).count();
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a")], 0, 0.0)).unwrap();
+        q.on_playing();
+        let mut fx = q.next(5.0);
+        fx.extend(q.next(6.0));
+        fx.extend(q.next(7.0));
+        fx.extend(q.autoplay_arrived(g, vec![song("b")]));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })), "{fx:?}");
+        assert_eq!(skips(&fx), 1, "{fx:?}");
+        // No pick came: this song was not left, and can still be heard to its end.
+        q.on_playing();
+        let mut fx = q.next(5.0);
+        fx.extend(q.autoplay_failed(g));
+        assert_eq!(fx, [Effect::Pause]);
+        // Autoplay is off and nothing follows: the song plays on, also when it was switched off while Next waited for it.
+        assert_eq!(fetch_gen(&q.next(5.0)), Some(g));
+        q.set_autoplay(false);
+        assert!(q.autoplay_failed(g).is_empty(), "the song was paused in the middle");
+        assert!(q.next(6.0).is_empty());
+        // Repeat All, switched on while Next waits, goes on to the first song: this one is left then.
+        for failed in [false, true] {
+            let mut q = Queue::default();
+            let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+            q.on_playing();
+            let mut fx = q.next(5.0);
+            q.set_repeat(Repeat::All);
+            fx.extend(if failed { q.autoplay_failed(g) } else { q.autoplay_arrived(g, vec![song("c")]) });
+            assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+            assert_eq!(skips(&fx), 1, "{fx:?}");
+        }
+        // The last song was removed and the one before it started meanwhile: Autoplay's pick ends that one, not the listener.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        q.remove(1, true, 0.0);
+        q.on_playing();
+        let fx = q.autoplay_arrived(g, vec![song("c")]);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })), "{fx:?}");
+        assert_eq!(skips(&fx), 0, "{fx:?}");
     }
 
     #[test]
@@ -703,13 +868,30 @@ mod tests {
         assert!(q.jump(9, 0.0).is_empty());
     }
 
+    /// A playlist may hold a song twice (an imported one keeps doubles): the music goes on from the copy that was picked.
+    /// Rows that can't be played are left out of the queue and don't move the start.
+    #[test]
+    fn a_list_goes_on_from_the_copy_that_was_picked() {
+        let gone = || Track { title: "gone".into(), ..Default::default() };
+        let list = [gone(), song("a"), song("b"), gone(), song("a"), song("d")];
+        let mut q = Queue::default();
+        let fx = q.play_list(&list, 4, 0.0);
+        assert!(matches!(&fx[0], Effect::Load { index: 2, video_id, play: true } if video_id == "a"), "{fx:?}");
+        let fx = q.next(100.0);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { video_id, .. } if video_id == "d")), "{fx:?}");
+        for (picked, index) in [(1, 0), (2, 1), (3, 0), (99, 0)] {
+            q.play_list(&list, picked, 0.0);
+            assert_eq!(q.current_index(), Some(index), "row {picked}");
+        }
+    }
+
     #[test]
     fn autoplay_off_stops_at_the_end_and_on_asks_again() {
         let mut q = Queue::default();
         q.set_autoplay(false);
         let fx = q.play_list(&[song("a")], 0, 0.0);
         assert!(fetch_gen(&fx).is_none());
-        assert_eq!(q.next(100.0), vec![Effect::Pause]);
+        assert_eq!(q.on_ended().last(), Some(&Effect::Pause));
         assert!(fetch_gen(&q.set_autoplay(true)).is_some());
         assert!(q.autoplay());
     }
@@ -781,6 +963,29 @@ mod tests {
     }
 
     #[test]
+    fn the_last_song_is_last_only_when_nothing_can_follow() {
+        let mut q = Queue::default();
+        assert!(!q.is_last() && q.replay().is_empty(), "nothing is queued");
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        assert!(!q.is_last(), "Autoplay may still bring a song");
+        q.set_autoplay(false);
+        assert!(q.is_last(), "switched off, it brings none");
+        q.set_autoplay(true);
+        q.autoplay_failed(g);
+        assert!(q.is_last());
+        q.set_repeat(Repeat::All);
+        assert!(!q.is_last(), "the first song follows");
+        q.set_repeat(Repeat::Off);
+        q.on_playing();
+        q.on_progress(95.0, 100.0);
+        assert!(q.replay().iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })));
+        assert!(q.on_playing().iter().any(|e| matches!(e, Effect::Report(_, Event::Play))), "a new listen");
+        q.jump(0, 0.0);
+        q.autoplay_failed(g);
+        assert!(!q.is_last(), "b follows");
+    }
+
+    #[test]
     fn repeat_all_prev_on_the_first_song_goes_to_the_last() {
         let mut q = Queue::default();
         q.play_list(&[song("a"), song("b"), song("c")], 0, 0.0);
@@ -815,6 +1020,26 @@ mod tests {
         q.set_repeat(Repeat::All);
         let fx = q.autoplay_failed(g);
         assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+    }
+
+    #[test]
+    fn autoplay_asked_before_it_was_switched_off_adds_nothing() {
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).expect("the last song asks Autoplay");
+        q.set_autoplay(false);
+        let fx = q.autoplay_arrived(g, vec![song("x"), song("y")]);
+        assert_eq!(ids(&q), ["a", "b"], "the late picks are dropped");
+        assert!(fx.is_empty() && !q.is_fetching(), "{fx:?}");
+        assert_eq!(q.on_ended().last(), Some(&Effect::Pause), "the music stops after the queue");
+        // Next was pressed at the end while the answer was in flight: its pick does not start.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        q.next(1.0);
+        q.set_autoplay(false);
+        let fx = q.autoplay_arrived(g, vec![song("x")]);
+        assert_eq!(ids(&q), ["a", "b"]);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(fetch_gen(&q.set_autoplay(true)).is_some(), "on again asks again");
     }
 
     #[test]

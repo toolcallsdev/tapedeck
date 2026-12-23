@@ -404,6 +404,11 @@ impl App {
             }
             Msg::Users(Ok(l)) => {
                 let faces = l.iter().map(|u| u.avatar.clone()).collect();
+                // Your own name or picture may have been changed here.
+                if let (Some(w), Some(me)) = (&mut self.whoami, l.iter().find(|u| u.you)) {
+                    w.display_name = Some(me.display_name.clone());
+                    w.avatar.clone_from(&me.avatar);
+                }
                 self.admin.users = Load::Ready(l);
                 if self.admin.user().is_none() {
                     self.admin.open = None;

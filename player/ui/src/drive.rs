@@ -83,7 +83,8 @@ impl Drive {
         Self { app, calls, cache: Cache::new(), r, at: mouse::Cursor::Unavailable, clock: Instant::now(), wants_frame: true, size, kept: None }
     }
 
-    fn send(&mut self, events: &[Event]) {
+    /// What the app went on to do for them, in units of work (a request, a clipboard read…).
+    fn send(&mut self, events: &[Event]) -> usize {
         let mut out = Vec::new();
         let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
         let (state, _) = ui.update(events, self.at, &mut self.r, &mut clipboard::Null, &mut out);
@@ -92,11 +93,14 @@ impl Drive {
             UiState::Updated { redraw_request, .. } => redraw_request == iced::window::RedrawRequest::NextFrame,
         };
         self.cache = ui.into_cache();
+        let mut work = 0;
         for m in out {
             let t = self.app.update(m);
+            work += t.units();
             self.keep(t);
             self.wants_frame = true;
         }
+        work
     }
 
     fn keep(&mut self, t: Task<Message>) {
@@ -222,6 +226,27 @@ fn a_long_list_scrolls_all_the_way() {
     // The bar that stays is solid: a press on it does not play the song under it.
     d.click(Point::new(1000.0, 90.0));
     assert!(d.app.queue.current().is_none());
+}
+
+/// "Save picture" cuts the card out of a picture of the window, so the cut has to be where the card is drawn.
+#[test]
+fn the_story_is_cut_out_where_it_is_drawn() {
+    for (w, h, following) in [(1440.0, 900.0, false), (390.0, 900.0, false), (500.0, 900.0, false), (1440.0, 900.0, true)] {
+        let what = format!("{w} x {h}, following: {following}");
+        let mut d = Drive::new(Size::new(w, h));
+        d.app.route = Route::Profile;
+        d.app.recap = Load::Ready(tapedeck_core::Recap { plays: 3, minutes: 9, label: "This week".into(), ..Default::default() });
+        d.app.following = following.then(|| "maya".to_owned());
+        let _ = d.app.update(Message::Story(Some(1)));
+        // The button stands in the middle of the card, 20 px above its lower edge.
+        let save = d.at_text("Save picture");
+        let (middle, bottom) = (save.x, save.y + th::BAR_FIELD_H / 2.0 + th::S20);
+        let shot = window::Screenshot::new(vec![0u8; (w * h) as usize * 4], Size::new(w as u32, h as u32), 1.0);
+        let cut = card_in(&shot, d.app.window, crate::view::story_size(d.app.window));
+        assert!(shot.crop(cut).is_ok(), "{what}: {cut:?} is not inside the picture");
+        assert!((cut.x as f32 + cut.width as f32 / 2.0 - middle).abs() <= 1.5, "{what}: {cut:?}, the card's middle is {middle}");
+        assert!(((cut.y + cut.height) as f32 - bottom).abs() <= 1.5, "{what}: {cut:?}, the card ends at {bottom}");
+    }
 }
 
 #[test]
@@ -354,6 +379,26 @@ fn a_song_can_be_turned_down_and_taken_back() {
     assert!(d.app.card_menu.is_none() && d.app.queue.current().is_none());
 }
 
+/// "Don't recommend this" on the only song of a shelf takes that shelf away and changes nothing else on Home; Undo brings it
+/// back, also when Home was laid out in between.
+#[test]
+fn turning_down_the_only_song_of_a_shelf_takes_only_the_shelf_away() {
+    let mut d = home(Size::new(1440.0, 1200.0));
+    let mut f = d.app.feed().unwrap().clone();
+    f.shelves[2].items.truncate(1);
+    let _ = d.app.update(Message::FeedLoaded(0, 2, Ok(f)));
+    let rows = |d: &mut Drive| {
+        d.settle();
+        ["Listen again", "More", "Friends are listening to"].map(|title| d.find(title).len())
+    };
+    let before = rows(&mut d);
+    let _ = d.app.update(Message::NotForMe(Box::new(song("listen-again0", "c"))));
+    let without = rows(&mut d);
+    let _ = d.app.update(Message::Resized(d.size));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!([before, without, rows(&mut d)], [[1, 1, 0], [0, 1, 0], [1, 1, 0]]);
+}
+
 /// Settings is one place: every group is on it, and it reaches the server only through "Manage server".
 #[test]
 fn settings_are_in_one_place() {
@@ -393,6 +438,25 @@ fn settings_are_in_one_place() {
     d.click(there);
     assert_eq!(d.app.route, Route::History);
     assert!(d.app.account.is_none());
+}
+
+/// A new name shows on Settings at once, not after the next start.
+#[test]
+fn a_new_name_shows_on_settings_too() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "display_name": "Maya"
+    })).unwrap())));
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(tapedeck_core::Profile { display_name: "Maya".into(), ..profile() })));
+    let _ = d.app.update(Message::NameSaved(0, Ok("Maya Rivers".into())));
+    d.app.route = Route::Settings;
+    d.settle();
+    assert_eq!((d.find("Maya Rivers").len(), d.find("Maya").len()), (1, 0));
+    // The same for a name changed under Manage server.
+    let me = tapedeck_core::AdminUser { account: "owner".into(), display_name: "Maya R".into(), you: true, ..Default::default() };
+    let _ = d.app.update(Message::Admin(Box::new(crate::admin::Msg::Users(Ok(vec![me])))));
+    d.settle();
+    assert_eq!((d.find("Maya R").len(), d.find("Maya Rivers").len()), (1, 0));
 }
 
 /// Locking the history asks for the password first, says what follows, and does nothing on its own.
@@ -524,6 +588,25 @@ fn a_new_password_never_erases_a_history_unasked() {
     }
 }
 
+/// "Listening now" doesn't put someone's own encryption down to the owner.
+#[test]
+fn listening_now_says_whose_choice_it_is_that_a_song_is_not_shown() {
+    let mut d = Drive::new(Size::new(1440.0, 1700.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "ali", "username": "ali", "role": "admin"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    let mut shown = |now: serde_json::Value| {
+        let o = serde_json::from_value(serde_json::json!({ "now_playing": [{ "user": now, "device": "Tapedeck on Mac", "private": true, "track": null }] }));
+        d.app.admin.overview = Load::Ready(o.unwrap());
+        d.frame();
+        ["Hidden by the owner", "Listening privately", "Their history is encrypted"].map(|words| d.find(words).len())
+    };
+    assert_eq!(shown(serde_json::json!({ "account": "sara", "display_name": "Sara", "history_encrypted": true })), [0, 1, 1]);
+    assert_eq!(shown(serde_json::json!({ "account": "owner", "display_name": "Maya", "history_encrypted": false })), [1, 0, 0]);
+    assert_eq!(shown(serde_json::json!({ "account": "owner", "display_name": "Maya" })), [1, 0, 0], "a server that doesn't say yet");
+}
+
 /// "Don't recommend this" on a song you like: Undo gives the like back, and so does a server that refuses.
 #[test]
 fn turning_a_liked_song_down_can_be_taken_back_whole() {
@@ -549,11 +632,59 @@ fn turning_a_liked_song_down_can_be_taken_back_whole() {
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(other), Ok(()))), 0);
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(t.clone()), Ok(()))), 1);
     // The server has it and Undo fails: the page asks the server what is true.
-    assert!(sent(&mut d, Message::TakenBack(0, Err("no answer".into()))) > 2);
+    assert!(sent(&mut d, Message::TakenBack(0, Box::new(t.clone()), true, Err("no answer".into()))) > 2);
     // "Clear my taste" clears that list too.
     d.app.turned_down = Load::Ready(vec![Default::default()]);
     let _ = d.app.update(Message::TasteReset(0, Ok(Default::default())));
     assert_eq!(d.app.turned_down.ready().map(Vec::len), Some(0));
+}
+
+/// "Don't recommend this" also takes the song out of what is still to come of a mix, a radio or Autoplay, as in the web
+/// player. What plays now plays on, a list you chose keeps the song, and Undo or a server that refuses puts it back.
+#[test]
+fn a_song_turned_down_leaves_what_is_still_to_come() {
+    let queued = |d: &Drive| d.app.queue.tracks().iter().filter_map(|t| t.video_id.clone()).collect::<Vec<_>>();
+    let no = |d: &mut Drive, v: &str| drop(d.app.update(Message::NotForMe(Box::new(song(v, "c")))));
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::PlayShelf(0, 0));
+    let all = queued(&d);
+    for refused in [false, true] {
+        no(&mut d, "genius-mix2");
+        assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it would play two songs later");
+        let _ = d.app.update(if refused { Message::TurnedDown(0, Box::new(song("genius-mix2", "c")), Err("no answer".into())) } else { Message::NotForMeUndo });
+        assert_eq!(queued(&d), all, "back where it was");
+    }
+    // Undone when the music is past its place: it comes next.
+    no(&mut d, "genius-mix2");
+    let _ = d.app.update(Message::QueueJump(4));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!(queued(&d)[4..6], ["genius-mix5", "genius-mix2"]);
+    // Undone when something else plays: that list stays as it is.
+    no(&mut d, "genius-mix2");
+    let _ = d.app.update(Message::PlayList(vec![song("z", "c"), song("y", "c")], 0));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!(queued(&d), ["z", "y"]);
+    // Autoplay's pick goes, a song of the list itself stays.
+    let picks = Message::AutoplayLoaded(0, d.app.queue.generation(), Ok(vec![song("p1", "c"), song("p2", "c")]));
+    let _ = d.app.update(picks);
+    no(&mut d, "p1");
+    no(&mut d, "y");
+    assert_eq!(queued(&d), ["z", "y", "p2"]);
+    // A radio. The song that plays is turned down too: it plays on.
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c"), song("r2", "c"), song("r3", "c")])));
+    no(&mut d, "r2");
+    no(&mut d, "r1");
+    assert_eq!(queued(&d), ["r1", "r3"]);
+    // A song was taken out of the listening history while the mix plays: Home, and with it the mix, is asked for again.
+    let mut d = home(Size::new(1440.0, 900.0));
+    let made_again = d.app.feed.ready().cloned().unwrap();
+    let _ = d.app.update(Message::PlayShelf(0, 0));
+    let _ = d.app.update(Message::Go(Route::History));
+    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 1, "the server is asked for Home at once");
+    let _ = d.app.update(Message::FeedLoaded(0, d.app.feed_seq, Ok(made_again)));
+    no(&mut d, "genius-mix2");
+    assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
 }
 
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
@@ -576,6 +707,61 @@ fn the_menu_on_a_card_closes() {
     let (key, modified_key) = (K::Named(Named::Escape), K::Named(Named::Escape));
     let _ = d.app.update(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers: Modifiers::default(), text: None, repeat: false }, false));
     assert!(d.app.card_menu.is_none());
+}
+
+/// "Add to playlist" offers the playlists someone shared for editing, also to a person with many of their own, and never
+/// one shared for listening only.
+#[test]
+fn a_playlist_shared_for_editing_is_in_the_add_menu() {
+    use crate::social::Msg as So;
+    let shared = |id: &str, name: &str, role: &str| tapedeck_core::WithMe { id: Some(id.into()), name: name.into(), role: role.into(), ..Default::default() };
+    for own in [1, 12] {
+        let mut d = home(Size::new(1440.0, 900.0));
+        let mine = lists(&d.app, Ok((0..own).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+        let _ = d.app.update(mine);
+        let _ = d.app.update(so(So::WithMe(Ok(vec![shared("td-s", "Road trip", "editor"), shared("td-v", "Look only", "viewer")]))));
+        let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+        let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+        d.settle();
+        // The sidebar lists these names too: only what is inside the menu counts.
+        let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
+        assert!(in_menu("Road trip"), "beside {own} of their own");
+        assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
+        assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
+    }
+}
+
+/// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
+#[test]
+fn a_narrow_window_shows_the_menus_it_opens() {
+    let mut d = Drive::new(Size::new(720.0, 1500.0));
+    assert!(d.app.narrow());
+    let album = Track { kind: Kind::Album, video_id: None, album_id: Some("a1".into()), ..song("First album", "c") };
+    d.app.search_q = "first".into();
+    d.app.palette.filter = Filter::Albums;
+    d.app.search = Load::Ready(SearchAll { albums: vec![album], ..Default::default() });
+    d.app.route = Route::Search;
+    d.settle();
+    let card = d.find("card")[0].center();
+    d.move_to(card);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    assert!(d.app.card_menu.is_some());
+    assert_eq!(d.find("Open album").len(), 1, "its menu is on the screen");
+    let _ = d.app.update(Message::CardMenu(None));
+
+    d.app.speaker_picker = true;
+    d.calls.borrow_mut().speaker = Some("Kitchen (AirPlay)".into());
+    d.app.route = Route::Settings;
+    d.settle();
+    let change = d.at_text("Change");
+    d.click(change);
+    d.shot("speakers-720");
+    // The list opens under the button; its first line goes back to the computer's own speaker.
+    let first = th::BUTTON_SM_H / 2.0 + 2.0 * th::S4 + th::MENU_ROW / 2.0;
+    d.click(Point::new(change.x, change.y + first));
+    assert_eq!((d.calls.borrow().speaker.clone(), d.app.speakers.is_none()), (None, true), "a press in the list picks it");
 }
 
 /// What the server's owner does not allow is not offered.
@@ -606,6 +792,88 @@ fn what_a_person_may_not_do_is_not_shown() {
     }
 }
 
+/// What AI agents may see is the server's owner's to say. The server refuses everyone else, an admin too, so nobody else
+/// is offered it, and nothing is called hidden before the server has agreed.
+#[test]
+fn only_the_servers_owner_is_offered_what_agents_may_see() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    d.app.permissions = Load::Ready(Permissions::default());
+    d.app.rules = Load::Ready(Vec::new());
+    d.app.route = Route::Privacy;
+    // A server without the admin pages sends no role.
+    for (account, role, owns) in [("sara", Some("person"), false), ("omar", Some("admin"), false), ("sara", None, false), ("owner", None, true), ("owner", Some("owner"), true)] {
+        let who = serde_json::json!({"scope": "owner", "account": account, "role": role});
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        for item in [PItem::Song(0), PItem::Album(0), PItem::Artist(0)] {
+            assert_eq!(palette::actions(&d.app, item).iter().any(|a| a.action == Action::Hide), owns, "{account}, {role:?}: {item:?}");
+        }
+        assert_eq!(d.app.update(Message::Hide(song("x", "c"))).units() > 0, owns, "{account}, {role:?}");
+        assert!(d.app.toast.is_none(), "{account}, {role:?}: the server hasn't answered");
+        d.settle();
+        assert_eq!(d.find("Add a song, artist or album").len(), usize::from(owns), "{account}, {role:?}");
+        let likes = |d: &Drive| d.app.permissions.ready().unwrap().likes;
+        let (before, row) = (likes(&d), d.at_text("Read likes"));
+        let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.y).abs() < 30.0).expect("its switch");
+        d.click(toggle.center());
+        assert_eq!(likes(&d) != before, owns, "{account}, {role:?}");
+    }
+    let _ = d.app.update(Message::Hidden(Ok("x by Artist X".into())));
+    assert!(toast_is(&d.app, "Hidden from agents: x by Artist X"));
+    let _ = d.app.update(Message::Hidden(Err("server said 403".into())));
+    assert!(toast_is(&d.app, "Not hidden: server said 403"));
+}
+
+/// Nor in the command pane, where a pasted link is read too.
+#[test]
+fn the_command_pane_offers_only_what_a_person_may_do() {
+    const SPOTIFY: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
+    const YOUTUBE: &str = "https://music.youtube.com/playlist?list=PLx1y2abcdef";
+    let person = |download: bool, import: bool| {
+        let (mut app, _) = test_app();
+        let who = serde_json::json!({
+            "scope": "owner", "account": "sara", "username": "sara", "role": "person",
+            "may": {"download": download, "import": import, "social": true}
+        });
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        let _ = app.update(Message::PlayList(vec![song("x", "c")], 0));
+        let _ = app.update(Message::CommandPalette(true));
+        app
+    };
+    let mut wrong = Vec::new();
+    for (download, import) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut app = person(download, import);
+        for (typed, action, may) in [
+            ("", Action::Download, download),
+            ("", Action::Paste, import),
+            ("abba", Action::Download, download),
+            ("abba", Action::Paste, import),
+            (SPOTIFY, Action::DownloadAll, download),
+            (SPOTIFY, Action::ImportPlaylist, import),
+            (YOUTUBE, Action::ImportPlaylist, import),
+            ("https://music.apple.com/gb/album/currents/1440838039", Action::ImportPlaylist, import),
+        ] {
+            let _ = app.update(Message::SearchInput(typed.into()));
+            if typed == "abba" {
+                let list = Track { title: "Hits".into(), kind: Kind::Playlist, playlist_id: Some("PLa".into()), ..Default::default() };
+                let _ = app.update(Message::SearchDone(app.search_seq, Ok(SearchAll { playlists: vec![list], ..search_result() })));
+            }
+            let _ = app.view();
+            let rows: Vec<_> = palette::items(&app).into_iter().map(|i| palette::actions(&app, i)).collect();
+            // A row that does nothing is no better than one that is refused.
+            if rows.iter().flatten().any(|a| a.action == action) != may || rows.iter().any(Vec::is_empty) {
+                wrong.push((download, import, typed, action));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(may download, may import, typed, action): {wrong:#?}");
+    // A YouTube Music playlist still opens: looking at it brings nothing over. The row says so, and Return does it.
+    let mut app = person(true, false);
+    let _ = app.update(Message::SearchInput(YOUTUBE.into()));
+    assert_eq!(palette::link_title(&app).as_deref(), Some("Open playlist"));
+    let first = palette::actions(&app, PItem::Link).remove(0);
+    assert!(matches!((first.action, first.caps), (Action::Go(Route::Playlist(_)), [crate::widgets::Cap::Ret])));
+}
+
 /// Search opened over the full-screen player took every key and showed nothing; messages never showed there.
 #[test]
 fn search_and_messages_show_over_the_full_screen_player() {
@@ -620,6 +888,101 @@ fn search_and_messages_show_over_the_full_screen_player() {
         d.shot(&format!("player-search-{}", size.width));
         assert!(d.app.palette_overlay().is_some());
         assert!(!d.find("Playlists").is_empty(), "its filters are on the screen");
+    }
+}
+
+/// A server as old as the one in 0.5.2 answers a search on Spotify with YouTube's songs, and refuses one for playlists.
+/// Neither is offered there, nor still asked for when it was chosen on another server. 0.2.2 can do both, though it sends no
+/// role either and gives its version as 0.2.1, like the older ones: what it has more is the privacy settings.
+#[test]
+fn an_older_server_is_not_asked_for_spotify_or_playlists() {
+    for (role, privacy_settings) in [(Some("owner"), "200 OK"), (None, "200 OK"), (None, "403 Forbidden"), (None, "404 Not Found")] {
+        let new = privacy_settings != "404 Not Found";
+        let mut d = home(Size::new(1440.0, 900.0));
+        (d.app.client, _) = answering(privacy_settings, serde_json::json!({"visitor_reporting": true, "has_visitor_id": false}));
+        d.app.search_source = palette::SearchSource::Spotify;
+        d.app.palette.filter = Filter::Playlists;
+        let who = tapedeck_core::WhoAmI { scope: "owner".into(), account: "owner".into(), role: role.map(Into::into), ..Default::default() };
+        for answer in run(d.app.update(Message::WhoAmILoaded(0, Ok(who.clone()))), 1) {
+            let _ = d.app.update(answer);
+        }
+        if privacy_settings.starts_with("403") {
+            // A refusal asks who this is once more. That answer must not ask for the settings again, and so on for ever.
+            assert_eq!(d.app.update(Message::WhoAmILoaded(0, Ok(who))).units(), 0);
+        }
+        let asks = (d.app.search_source.api_value(), d.app.palette.filter.kind());
+        assert_eq!(asks, if new { ("spotify", Some("playlists")) } else { ("youtube", None) }, "{role:?}, {privacy_settings}");
+        d.app.route = Route::Settings;
+        d.settle();
+        assert_eq!(!d.find("Show videos in search").is_empty(), new, "{role:?}, {privacy_settings}");
+        d.app.route = Route::NowPlaying; // no page behind the pane that has these words
+        let _ = d.app.update(Message::CommandPalette(true));
+        d.settle();
+        assert!(!d.find("Albums").is_empty(), "the pane is open");
+        for word in ["Spotify", "Playlists"] {
+            assert_eq!(!d.find(word).is_empty(), new, "{word}, newer server: {new}");
+        }
+        d.app.palette.filter = Filter::Artists;
+        let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        let (key, modified_key) = (K::Named(Named::Tab), K::Named(Named::Tab));
+        let _ = d.app.update(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers: Modifiers::default(), text: None, repeat: false }, false));
+        assert_eq!(d.app.palette.filter, if new { Filter::Playlists } else { Filter::All }, "\u{21e5} goes on to the next filter on screen");
+    }
+}
+
+/// Return in the command pane is for what is typed: before its results are in, it neither pastes what is on the clipboard
+/// over it nor opens what the search before it found. The pane's shortcuts wait too.
+#[test]
+fn return_in_the_pane_waits_for_the_search_that_is_typed() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let Message::Key(enter, _) = enter() else { unreachable!() };
+    let enter = [Event::Keyboard(enter)];
+    let _ = d.app.update(Message::CommandPalette(true));
+    d.click(Point::new((d.size.width - th::PANE_W) / 2.0 + 150.0, th::PANE_TOP + th::PANE_FIELD / 2.0));
+    // Nothing found yet, or the search failed: the only row is "Paste a playlist link".
+    let _ = d.app.update(Message::SearchInput("abba".into()));
+    let offered = d.find("Run").len();
+    let mut pasted = d.send(&enter);
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("server said 502".into())));
+    pasted += d.send(&enter);
+    // Typed on: the rows are still abba's.
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
+    let _ = d.app.update(Message::SearchInput("queen".into()));
+    let hidden = d.app.update(press("p", Modifiers::COMMAND | Modifiers::SHIFT)).units();
+    d.app.mods = Modifiers::default();
+    d.send(&enter);
+    assert_eq!((pasted, hidden, &d.app.route), (0, 0, &Route::Discover));
+    assert_eq!(offered, 0, "the footer offers a Return that does nothing");
+    // Now they are queen's: Return plays the first song.
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
+    d.send(&enter);
+    assert!(d.app.queue.current().is_some() && !d.app.palette.open);
+}
+
+/// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has
+/// closed and after Back, shows results or that there are none, never the grey rows of a search on its way.
+#[test]
+fn the_search_page_does_not_wait_for_a_pasted_link() {
+    for (link, found_before) in [
+        ("https://music.youtube.com/browse/MPREb_x1", true),
+        ("https://music.apple.com/gb/album/currents/1440838039", true),
+        // The search typed before it is still on its way: its answer is dropped.
+        ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", false),
+    ] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::TopSearch("abba".into()));
+        let abba = Message::SearchDone(d.app.search_seq, Ok(search_result()));
+        if found_before {
+            let _ = d.app.update(abba.clone());
+        }
+        let _ = d.app.update(Message::TopSearch(link.into()));
+        assert!(d.app.palette.open && d.app.route == Route::Search);
+        let _ = d.app.update(Message::CommandPalette(false));
+        let _ = d.app.update(abba);
+        assert_eq!(d.find("Search for music").len(), 1, "{link}");
+        let _ = d.app.update(Message::Go(Route::Likes));
+        let _ = d.app.update(Message::Back);
+        assert_eq!(d.find("Search for music").len(), 1, "{link}, after Back");
     }
 }
 
@@ -642,4 +1005,47 @@ fn every_page_comes_to_rest() {
             d.shot(&format!("{}-{:?}", size.width, std::mem::discriminant(&r)).replace(['(', ')', ' '], ""));
         }
     }
+}
+
+/// The server cuts every import at 1,000 songs. Only a Spotify playlist may be explained with Spotify's own limit.
+#[test]
+fn a_long_youtube_playlist_is_not_blamed_on_spotify() {
+    const SPOTIFY_LIMIT: &str = "Spotify shows only the first 100 songs to apps without an account.";
+    for (source, says_spotify) in [("spotify", true), ("youtube", false)] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 1000, true))));
+        let list = MyPlaylist { source: Some(source.into()), ..my_list("td-1", "ready", 3, 0) };
+        let loaded = page(&d.app, "td-1", Ok(list));
+        let _ = d.app.update(loaded);
+        d.frame();
+        assert_eq!(!d.find(SPOTIFY_LIMIT).is_empty(), says_spotify, "{source}");
+        assert_eq!(!d.find("Tapedeck imports only the first 1,000 songs of a playlist.").is_empty(), !says_spotify, "{source}");
+    }
+}
+
+/// The app was open and idle when this account began a jam on another device: that jam does not start playing here by
+/// itself. The Friends panel offers it, because the server lets this account into no other jam meanwhile.
+#[test]
+fn a_jam_begun_on_another_device_is_offered_and_not_started() {
+    use crate::social::Msg as So;
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let _ = d.app.open_right(crate::app::RightPanel::Friends);
+    let polled = |jam| so(So::Jams(Ok(tapedeck_core::Jams { jam, invites: vec![] })));
+    let _ = d.app.update(polled(None)); // the first look after a start: in no jam
+    let _ = d.app.update(polled(Some(jam_state(1, 0, false, 0.0))));
+    assert_eq!(d.calls.borrow().loads, 0, "a song was put on by itself");
+    assert!(d.app.social.jam.is_none());
+    d.settle();
+    assert!(!d.find("Sara's Jam").is_empty() && d.find("Start a Jam").is_empty());
+    let p = d.at_text("Listen here");
+    d.click(p);
+    assert!(d.app.social.busy, "asks the server where the jam is now");
+    let _ = d.app.update(polled(Some(jam_state(1, 0, false, 0.0))));
+    assert!(!d.find("Listen here").is_empty(), "the card stays until that answer is here");
+    let failed = d.app.update(so(So::Entered(false, Err("Sara's Jam is over: the host ended it.".into()))));
+    assert_eq!(failed.units(), 2, "says so, and looks for jams again at once");
+    let _ = d.app.update(so(So::Entered(false, Ok(jam_state(2, 1, false, 0.0)))));
+    assert_eq!(d.app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+    let _ = d.app.update(so(So::Leave));
+    assert!(d.find("Listen here").is_empty(), "left, so there is nothing to offer");
 }

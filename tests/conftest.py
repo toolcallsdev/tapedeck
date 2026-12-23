@@ -1,7 +1,30 @@
+import os
+import socket
+import tempfile
+
 import pytest
 
 from tapedeck import service
 from tapedeck.models import Track
+
+# A home of their own for all tests, so none can open the history or the settings of whoever runs them. For the whole run and not
+# test by test: a thread can outlive the test that started it. The data folder is the one in this home, also where a test sets HOME.
+_home = tempfile.TemporaryDirectory(prefix="tapedeck-tests-", ignore_cleanup_errors=True)
+os.environ["HOME"] = _home.name
+os.environ.pop("TAPEDECK_DATA", None)
+
+# Nor can one ask YouTube or anyone else: a look-up that one test left running held up a later test for as long as the answer took.
+_look_up = socket.getaddrinfo
+
+
+def _look_up_here(host, *args, **kwargs):
+    name = host.decode() if isinstance(host, bytes) else host
+    if name and name not in ("localhost", "0.0.0.0", "::", "::1") and not name.startswith("127."):
+        raise socket.gaierror(socket.EAI_NONAME, f"these tests reach only this computer, not {name}")
+    return _look_up(host, *args, **kwargs)
+
+
+socket.getaddrinfo = _look_up_here
 
 
 class FakeYTM:

@@ -1,5 +1,6 @@
 //! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
-//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
+//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux; what it can't keep
+//! goes to that file too).
 //!
 //! `tapedeck-player --remove-server [--delete-data] [--quiet]` removes the local server without opening a window
 //! (what the "Remove Tapedeck Server…" menu item does; Linux has no menu bar). `--quiet` only prints the result, for
@@ -81,7 +82,8 @@ use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 /// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
 /// Keychain password prompt and a re-downloaded app signs straight back in; the Keychain item older builds wrote is
 /// read once to carry the login over and never changed. Elsewhere: one credential-store item (service "tapedeck",
-/// account "session") in Windows Credential Manager or the Secret Service.
+/// account "session") in Windows Credential Manager or the Secret Service. A Linux desktop need not have a keyring
+/// service, and its unlock prompt can be dismissed: what it can't keep goes to the same owner-only file.
 struct Keychain;
 
 impl Keychain {
@@ -112,28 +114,23 @@ fn save_switch(name: &str, on: bool) {
 
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
+        let file = support_file("session")?;
         if cfg!(target_os = "macos") {
-            return session::load(&support_file("session")?, Self::stored);
+            return session::load(&file, Self::stored);
         }
-        Self::stored()
+        // There only when the credential store refused the last change, so it is the newer one.
+        std::fs::read_to_string(file).map_or_else(|_| Self::stored(), |raw| session::parse(&raw))
     }
     fn save(&self, s: &Session) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::save(&f, s);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.set_password(&session::to_json(s));
-        }
+        let Some(file) = support_file("session") else { return };
+        let stored = !cfg!(target_os = "macos") && Self::entry().is_some_and(|e| e.set_password(&session::to_json(s)).is_ok());
+        let _ = if stored { std::fs::remove_file(file) } else { session::save(&file, s) };
     }
     fn clear(&self) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::clear(&f);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.delete_credential();
-        }
+        let Some(file) = support_file("session") else { return };
+        let gone = !cfg!(target_os = "macos")
+            && Self::entry().is_some_and(|e| matches!(e.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry)));
+        let _ = if gone { std::fs::remove_file(file) } else { session::clear(&file) };
     }
     fn volume(&self) -> Option<f32> {
         std::fs::read_to_string(volume_file()?).ok()?.trim().parse().ok()
@@ -211,6 +208,12 @@ impl SessionStore for Keychain {
             let _ = std::fs::write(f, format!("{r}"));
         }
     }
+    fn autoplay(&self) -> bool {
+        support_file("autoplay").and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0")
+    }
+    fn save_autoplay(&self, on: bool) {
+        save_switch("autoplay", on);
+    }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
             return;
@@ -260,6 +263,10 @@ fn remove_server(delete_data: bool, quiet: bool) -> ! {
     if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
         say(true, menu::NOTHING_HERE);
         std::process::exit(0);
+    }
+    if local::read_mode(&p) == Some(local::Mode::Local) {
+        // The sign-in kept for this server would make the next start look for it.
+        Keychain.clear();
     }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
@@ -319,6 +326,7 @@ mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+mod parting;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
 /// The place in a book, told when the app quits.
@@ -728,6 +736,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     if !onboard_window {
         tasks.push(window::latest().and_then(|id| window::run(id, |w| chrome::hidden_titlebar(w, true)).discard()));
     }
+    tasks.push(window::latest().and_then(|id| window::run(id, screen::keep_inside).discard()));
     let (w, h) = window_size();
     let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
     let d = Desktop {
@@ -785,7 +794,8 @@ fn sync_window(d: &mut Desktop) -> Task<Msg> {
     d.onboard_window = want;
     let size = if want { Size::new(theme::ONBOARD_W, theme::ONBOARD_H) } else { d.player_size };
     window::latest().and_then(move |id| {
-        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, !want)).discard(), window::resize(id, size)])
+        let resize = window::resize(id, size).chain(window::run(id, screen::keep_inside).discard());
+        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, !want)).discard(), resize])
     })
 }
 
@@ -805,14 +815,15 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
     let card_was_up = card_up(d);
     let mut t = update_inner(d, m);
-    if !card_was_up && card_up(d) {
-        t = Task::batch([t, dialog::unfocus_underneath()]);
-    }
     if ui_only {
         return t;
     }
     place::remember(&d.app);
+    parting::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
 
@@ -937,10 +948,11 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 None => Task::none(),
             }
         }
-        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        // A card (move, question, update) is over the player: its keys stay with the card (see `dialog::card_key`).
         Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
             match dialog::card_key(&e) {
                 dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape if d.backrooms.showing() => d.backrooms.update(&mut d.app, backrooms::Event::Answer(false)),
                 dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
                 _ => Task::none(),
             }
@@ -1019,6 +1031,18 @@ fn begin_pick(picking: &mut bool) -> bool {
     !std::mem::replace(picking, true)
 }
 
+/// Explorer splits its command line at `=` and `,` outside double quotes, and then opens a folder instead of the browser.
+/// Rust quotes only an argument with a space in it.
+#[cfg(windows)]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    std::os::windows::process::CommandExt::raw_arg(c, format!("\"{url}\""));
+}
+
+#[cfg(not(windows))]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    c.arg(url);
+}
+
 /// Open a static https guide URL in the default browser on macOS, Windows, and Linux.
 fn open_browser(url: &str) -> std::io::Result<()> {
     if !url.starts_with("https://") {
@@ -1033,7 +1057,8 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         local::Os::Windows => std::process::Command::new("explorer"),
         local::Os::Linux => std::process::Command::new("xdg-open"),
     };
-    let mut child = c.arg(url).spawn()?;
+    add_address(&mut c, url);
+    let mut child = c.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -1101,13 +1126,15 @@ fn window_size() -> (f32, f32) {
 
 /// A card shows over the player (the same test `view` uses).
 fn card_up(d: &Desktop) -> bool {
-    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
+    !d.setup.busy() && (d.mover.showing() || d.backrooms.showing() || d.updater.showing())
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
-    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run. Then the
+    // question about a link somebody just opened.
+    let card = d.mover.view().map(|c| c.map(Msg::Place));
+    let card = card.or_else(|| d.backrooms.view().map(|c| c.map(Msg::Backrooms))).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
     dialog::over(frame, card.filter(|_| !d.setup.busy()))
 }
 
@@ -1327,6 +1354,47 @@ mod chrome {
     }
 }
 
+/// Windows opens a window as large as it is asked to, and the player's 1440 x 900 is more than most laptop screens have
+/// at their usual scale: its bottom, with the play controls, would lie under the taskbar.
+#[cfg(windows)]
+mod screen {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    /// Move and shrink the window into the free part of its screen. Dev-harness runs keep the size they ask for.
+    pub fn keep_inside(w: &dyn iced::window::Window) {
+        if !super::quiet_mode() && let Ok(h) = w.window_handle() && let RawWindowHandle::Win32(h) = h.as_raw() {
+            fit(h.hwnd.get() as HWND);
+        }
+    }
+
+    /// Where the window is, and the part of its screen that is free (the taskbar is not).
+    pub fn placed(hwnd: HWND) -> Option<(RECT, RECT)> {
+        let mut window = RECT::default();
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the calls only write into the two structs above, which outlive them; `cbSize` tells the second one's size.
+        let ok = unsafe {
+            GetWindowRect(hwnd, &mut window) != 0 && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen) != 0
+        };
+        ok.then_some((window, screen.rcWork))
+    }
+
+    pub fn fit(hwnd: HWND) {
+        let Some((r, free)) = placed(hwnd) else { return };
+        let (w, h) = ((r.right - r.left).min(free.right - free.left), (r.bottom - r.top).min(free.bottom - free.top));
+        let (x, y) = (r.left.min(free.right - w).max(free.left), r.top.min(free.bottom - h).max(free.top));
+        // SAFETY: only numbers, for a window of this process on its own thread.
+        unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+}
+
+#[cfg(not(windows))]
+mod screen {
+    pub fn keep_inside(_: &dyn iced::window::Window) {}
+}
+
 #[cfg(not(target_os = "macos"))]
 mod quiet {
     pub fn frontmost() -> Option<i32> {
@@ -1431,9 +1499,10 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    let ran = a.run();
+    let ended = a.run();
     place::tell();
-    ran
+    parting::send();
+    ended
 }
 
 #[cfg(test)]
@@ -1468,6 +1537,51 @@ mod tests {
 
     use super::*;
 
+    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_is_kept_without_a_keyring_service() {
+        const CHILD: &str = "TAPEDECK_TEST_NO_KEYRING";
+        if std::env::var_os(CHILD).is_none() {
+            // In a process of its own: an empty home folder and a session bus nobody answers on.
+            let home = std::env::temp_dir().join(format!("tapedeck-no-keyring-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::the_login_is_kept_without_a_keyring_service"])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let login = Session { base: "http://192.168.1.20:4540".into(), token: "fixture".into() };
+        Keychain.save(&login);
+        assert_eq!(Keychain.load(), Some(login), "the next start finds the login");
+        Keychain.clear();
+        assert_eq!(Keychain.load(), None, "signed out");
+    }
+
+    /// The player asks for more room than many laptop screens have beside the taskbar.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_larger_than_the_screen_is_brought_inside_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let (no, none) = (std::ptr::null_mut(), std::ptr::null());
+        // SAFETY: a hidden window of a built-in class, made, measured and destroyed on this thread.
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), none, WS_OVERLAPPEDWINDOW, 200, 200, 20_000, 20_000, no, no, no, none.cast()) };
+        assert!(!hwnd.is_null());
+        let (before, free) = screen::placed(hwnd).unwrap();
+        screen::fit(hwnd);
+        let (r, _) = screen::placed(hwnd).unwrap();
+        unsafe { DestroyWindow(hwnd) };
+        assert!(before.right > free.right && before.bottom > free.bottom, "it starts larger than the screen");
+        assert_eq!((r.left, r.top, r.right, r.bottom), (free.left, free.top, free.right, free.bottom));
+    }
+
     #[test]
     fn a_second_click_while_the_open_panel_is_up_does_nothing() {
         let mut picking = false;
@@ -1475,6 +1589,17 @@ mod tests {
         assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
         picking = false; // the panel closed (Msg::Picked)
         assert!(begin_pick(&mut picking));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_an_address_with_an_equals_sign_in_quotes() {
+        // `echo` shows its command line as it is.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "echo"]);
+        add_address(&mut c, "https://example.com/page?story=card");
+        let said = String::from_utf8(c.output().unwrap().stdout).unwrap();
+        assert_eq!(said.trim(), "\"https://example.com/page?story=card\"");
     }
 
     #[test]

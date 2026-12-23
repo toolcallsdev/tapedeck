@@ -164,6 +164,19 @@ def _space(tag: str, keyboard_focus: bool):
     """)
 
 
+@pytest.mark.parametrize(("own", "shared", "listed"), [(1, 1, (1, 1)), (12, 1, (7, 1)), (12, 12, (4, 4)), (2, 12, (2, 6))])
+def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared, listed):
+    # The menu holds 8. With 8 or more playlists of your own, one that somebody shared with you to edit was never in it.
+    got = run(f"const OWN = {own}, SHARED = {shared};" + fn("openAddMenu") + """
+    const openPlaylistId = () => "open", api = () => new Promise(() => {}), $ = () => ({ dataset: {} });
+    const shownPlaylists = () => ["open", ...Array(OWN).keys()].map((n) => ({ id: `${n}`, name: "own" }));
+    const SOCIAL = { withMe: [{ id: "v", name: "look only", role: "viewer" }, ...[...Array(SHARED).keys()].map((n) => ({ id: `s${n}`, name: "shared", role: "editor" }))] };
+    const showMenu = (_, rows) => console.log(JSON.stringify(rows.slice(2).map((r) => r[1])));
+    openAddMenu(null, { video_id: "aaaaaaaaaaa" });
+    """)
+    assert got == ["own"] * listed[0] + ["shared"] * listed[1]
+
+
 def test_space_presses_a_button_reached_with_the_keyboard():
     # Tab to a button or <summary>, press Space: the control acts (the browser's own Space), the music is left alone.
     assert _space("BUTTON", True) == {"toggled": 0, "prevented": False}
@@ -403,3 +416,62 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+@pytest.mark.parametrize(("state", "note"), [
+    ("failed", ["Import stopped."]), ("importing", ["Still bringing in songs…"]), ("ready", [])])
+def test_a_playlist_whose_import_stopped_says_so(state, note):
+    got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
+    let notes;
+    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} };
+    const h = (tag, attrs) => attrs.text, band = (b) => { notes = b.notes; return []; };
+    const fresh = () => () => true, swrRead = () => null, swrWrite = () => {}, loadPlaylists = () => {}, allowed = () => true;
+    const art = () => null, songsAndTime = () => "", roundButton = () => null, moreButton = () => null, empty = () => null, fillButton = () => null;
+    const api = async () => ({ name: "Road trip", items: [], state: STATE });
+    vMyPlaylist("td-1", true).then(() => { console.log(JSON.stringify(notes)); process.exit(); });  // or it looks again soon
+    """)
+    assert got == note
+
+
+def test_a_song_on_the_history_page_keeps_each_of_its_artists():
+    got = run(fn("vHistory") + """
+    const part = () => ({ querySelector: () => null, replaceChildren() {} });
+    const fresh = () => () => true, pillButton = part, pageHead = part, h = part, view = part(), loadingRows = () => [], dayLabel = () => "Today";
+    const failed = (err) => { throw err; };
+    const api = async () => [{ id: 1, ts: 1, event: "play", video_id: "aaaaaaaaaaa", title: "Duet", artist: "Ann, Bo", artists: ["Ann", "Bo"] }];
+    let tracks;
+    const songs = (list) => { tracks = list; };
+    vHistory().then(() => console.log(JSON.stringify(tracks)));
+    """)
+    assert [t["artists"] for t in got] == [["Ann", "Bo"]], "played from here, it counts for both"
+
+
+def test_activity_offers_undo_for_the_files_a_download_added():
+    # `done` counts songs that were in the library already too; Undo deletes only what the download added.
+    got = run(fn("jobRow") + fn("undo") + const("when") + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const pillButton = (label, press) => ({ label, press });
+    const questions = [];
+    const ask = async (title, text) => { questions.push(text); return false; };  // read it, then Cancel
+    (async () => {
+      for (const [done, added] of [[12, 12], [12, 2], [12, 0]]) {
+        const b = jobRow({ id: 1, status: "done", total: 12, done, added, failed: 0 }).end.find((x) => x.label === "Undo");
+        if (b) await b.press(); else questions.push(null);
+      }
+      console.log(JSON.stringify(questions));
+    })();
+    """)
+    assert got == ["Deletes the 12 files it added to your library.", "Deletes the 2 files it added to your library.", None]
+
+
+def test_the_admin_page_names_the_files_undo_deletes():
+    people = (APP.parent / "people.js").read_text()
+    page = re.search(r"^function vAdminDownloads\(.*?^}$", people, re.MULTILINE | re.DOTALL).group(0)
+    got = run(page + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const chip = () => null, ago = () => "", box = (...rows) => rows;
+    const twoClickButton = (label, sure) => sure;
+    const adminPage = (on, load, draw) => draw({ jobs: [{ id: 1, status: "done", total: 12, done: 12, added: 2, failed: 0, can_undo: true }] });
+    console.log(JSON.stringify(vAdminDownloads()[0].end));
+    """)
+    assert got == ["Delete 2 files"]

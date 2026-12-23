@@ -675,6 +675,7 @@ impl App {
                     return Task::batch([moved, play]);
                 }
                 self.take_control();
+                self.play_seq += 1; // a radio or a link still on its way comes too late now
                 self.books.asks += 1;
                 let press = self.book_press();
                 Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Fetched(press, from, r)))

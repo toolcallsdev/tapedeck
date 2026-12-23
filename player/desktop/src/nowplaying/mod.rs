@@ -171,9 +171,14 @@ impl NowPlaying {
         Self { shown: Shown::default(), at: None, art: None, art_asked: None, sys }
     }
 
-    /// The song id whose artwork should be fetched now, once per song.
+    /// The song id whose artwork should be fetched now, once each time the song comes up.
     pub fn want_art(&mut self, track: Option<&Track>) -> Option<String> {
-        let id = track?.play_id()?.to_owned();
+        let id = track.and_then(|t| t.play_id().map(str::to_owned));
+        // Another song (or none): a cover still on its way is dropped when it lands, so its song asks again.
+        if self.art_asked != id {
+            self.art_asked = None;
+        }
+        let id = id?;
         track?.cover.as_ref()?;
         // Back to a song whose cover the system still has: a second copy would only replace the one it shows.
         if self.art_asked.as_deref() == Some(id.as_str()) || self.art.as_deref() == Some(id.as_str()) {
@@ -187,6 +192,10 @@ impl NowPlaying {
     pub fn set_art(&mut self, id: String, bytes: &[u8]) {
         // A cover that lands after the song changed is an old song's: it must not replace the current one.
         if self.shown.id.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        // Asked for twice: the system has this cover already.
+        if self.art.as_ref() == Some(&id) {
             return;
         }
         self.art = self.sys.set_art(bytes).then_some(id);
@@ -378,6 +387,40 @@ mod tests {
         np.sync(&now(&a));
         assert_eq!(np.want_art(Some(&a)), None);
         assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
+    }
+
+    /// Next, straight back, and Next again: the second song's cover came while the first one showed and was dropped, or
+    /// its request failed (then nothing comes here), so it is asked for again. The first song keeps its own cover.
+    #[test]
+    fn a_cover_that_was_dropped_is_asked_for_again() {
+        for (first_has_cover, came) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (mut np, told) = panel();
+            let with_cover = |id: &str| Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..song(id) };
+            let (a, b) = (if first_has_cover { with_cover("aaaaaaaaaaa") } else { song("aaaaaaaaaaa") }, with_cover("bbbbbbbbbbb"));
+            let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None, book: None };
+            np.sync(&now(&a));
+            if let Some(id) = np.want_art(Some(&a)) {
+                np.set_art(id, &png());
+            }
+            np.sync(&now(&b));
+            assert!(np.want_art(Some(&b)).is_some());
+            np.sync(&now(&a));
+            assert_eq!(np.want_art(Some(&a)), None);
+            assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, first_has_cover))));
+            if came {
+                np.set_art("bbbbbbbbbbb".into(), &png());
+            }
+            let covers = usize::from(first_has_cover);
+            assert_eq!(told.borrow().covers, covers, "the second song's cover is not shown for the first");
+            np.sync(&now(&b));
+            assert_eq!(np.want_art(Some(&b)).as_deref(), Some("bbbbbbbbbbb"), "the second song stays without a cover ({first_has_cover}, {came})");
+            // Both requests answered: the system gets the cover once.
+            np.set_art("bbbbbbbbbbb".into(), &png());
+            np.set_art("bbbbbbbbbbb".into(), &png());
+            assert_eq!(told.borrow().covers, covers + 1);
+            np.sync(&now(&b));
+            assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
+        }
     }
 
     /// Paused for an hour: the app keeps saying "paused" at the same place, so Play from headphones still comes here,

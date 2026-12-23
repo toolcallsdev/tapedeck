@@ -227,6 +227,9 @@ pub struct Job {
     pub total: u32,
     #[serde(default)]
     pub done: u32,
+    /// Files the job made, which are what Undo deletes. None: an older server, which doesn't say.
+    #[serde(default)]
+    pub added: Option<u32>,
     #[serde(default)]
     pub failed: u32,
     #[serde(default)]
@@ -319,6 +322,9 @@ pub struct WhoAmI {
     /// Only this person's password opens their listening history; `None`: the server can't do that.
     #[serde(default)]
     pub history_encrypted: Option<bool>,
+    /// It is encrypted and this token doesn't open it (the server's own owner token): plays and likes are refused.
+    #[serde(default)]
+    pub history_locked: bool,
 }
 
 /// What an account may do beyond listening.
@@ -604,8 +610,12 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub video_id: Option<String>,
     pub title: String,
+    /// Every name in one line.
     #[serde(default)]
     pub artist: Option<String>,
+    /// Each name; empty from a server that sends only the line.
+    #[serde(default)]
+    pub artists: Vec<String>,
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
@@ -718,7 +728,7 @@ pub struct ImportStarted {
     /// Songs the link listed (the page shows "n of total" while matching).
     #[serde(default)]
     pub total: u32,
-    /// Spotify shows only the first 100 songs to apps without an account.
+    /// Songs were left out: Spotify shows apps without an account only the first 100, and Tapedeck takes at most 1,000.
     #[serde(default)]
     pub truncated: bool,
 }
@@ -905,6 +915,8 @@ pub struct AdminPerson {
     pub account: String,
     pub display_name: String,
     pub avatar: Option<String>,
+    /// Said of someone who is playing: nobody else sees what.
+    pub history_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -913,7 +925,7 @@ pub struct AdminPlaying {
     pub user: AdminPerson,
     pub device: String,
     pub started: f64,
-    /// The owner has hidden this song from other admins (`track` is then `None`).
+    /// The owner has hidden this song from other admins, or `user` encrypts their history (`track` is then `None`).
     pub private: bool,
     pub track: Option<Track>,
 }

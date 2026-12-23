@@ -103,7 +103,7 @@ function backroomsRow() {
     if (!b.connected) return pillOut("Open", BACKROOMS);
     const again = (next) => row.querySelector(".pref-e").replaceChildren(...[draw(next)].flat());
     return [b.can_pause ? act("", b.paused ? "Resume" : "Pause", async () => again(await api("/api/backrooms", { method: "PATCH", body: { paused: !b.paused } })), "ghost") : null,
-      twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { await api("/api/backrooms", { method: "DELETE" }); toast("Disconnected from the Backrooms"); again(await loadBackrooms()); } catch (err) { toast(plainError(err), true); } })].filter(Boolean);
+      twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { const { ended } = await api("/api/backrooms?end=1", { method: "DELETE" }); toast(ended ? "Disconnected from the Backrooms" : "Sharing stopped here. Check Connected Apps in the Backrooms to finish disconnecting"); again(await loadBackrooms()); } catch (err) { toast(plainError(err), true); } })].filter(Boolean);
   };
   return later(row, loadBackrooms(), draw);
 }

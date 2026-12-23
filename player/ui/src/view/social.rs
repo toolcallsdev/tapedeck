@@ -39,9 +39,17 @@ impl App {
     pub(crate) fn right_friends(&self) -> El<'_> {
         let s = &self.social;
         let mut col = column![].spacing(th::S12);
-        col = match &s.jam {
-            Some(j) => col.push(self.jam_card(j)),
-            None => {
+        col = match (&s.jam, &s.elsewhere) {
+            (Some(j), _) => col.push(self.jam_card(j)),
+            // The server lets this account into no other jam meanwhile, so there is no other to join or start.
+            (None, Some((_, name))) => col.push(card(column![
+                w::one(name.as_str(), th::PANEL_TITLE, th::TEXT),
+                Space::new().height(th::S4),
+                w::t("You are in this jam, but it isn't playing here.", th::SECONDARY, th::TEXT_2),
+                Space::new().height(th::S12),
+                w::pill(None, "Listen here", &[], Pill::Primary, true, (!s.busy).then(|| go(Msg::Here))),
+            ])),
+            (None, None) => {
                 let mut c = col;
                 for i in &s.invites {
                     c = c.push(self.jam_call(i));

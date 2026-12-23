@@ -545,6 +545,11 @@ fn a_slow_book_does_not_replace_what_was_chosen_meanwhile() {
     };
     assert_eq!(song_first(&ends).as_deref(), Some(TIME_MACHINE));
     assert_eq!(song_first(&|r| r.say(Message::Next)).as_deref(), Some("s2"));
+    // And a radio asked for before the book comes too late.
+    let mut r = Reader::at_book(WIDE);
+    let asked = r.d.app.play_seq;
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    assert_ne!(r.d.app.play_seq, asked);
     // Looking for something chooses nothing: the book still comes.
     assert_eq!(slow(&|r| r.say(Message::SearchInput("w".into()))).as_deref(), Some(TIME_MACHINE));
     assert_eq!(slow(&|r| r.say(Message::Go(Route::Search))).as_deref(), Some(TIME_MACHINE));

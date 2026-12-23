@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -416,17 +417,12 @@ def r_feed(request):
     _listener_tz(request)
     d = deck(request)
     feed = d.feed(refresh=request.query_params.get("refresh") == "1")
-    if d.store.encrypted:
-        rt.covers.warm_later(feed, get_fn=_cover_unkept if rt is service.default_runtime() else partial(rt.covers.get, keep=False))
-    elif rt is service.default_runtime():
-        _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
-    else:
-        rt.covers.warm_later(feed)
+    rt.covers.warm_later(feed, get_fn=_cover_for(rt, d.account))  # usually all cached already; a refresh brings new ones
     return ok(feed)
 
 
 def r_library(request):
-    return ok(deck(request).library(min(int(request.query_params.get("limit", 200)), 1000)))
+    return ok(deck(request).library(int(request.query_params.get("limit", 200))))
 
 
 async def r_playlist_items(request):
@@ -474,7 +470,7 @@ async def r_my_playlist(request):
 
 async def r_my_playlist_import(request):
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"), data.get("into"))), 201)
 
 
 IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
@@ -648,8 +644,8 @@ def _owner_scope(request) -> str:
 
 
 async def r_backrooms(request):
-    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}); nothing
-    ever returns the token."""
+    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}) or end it
+    (DELETE ?end=1; a plain DELETE only removes the copy here); nothing ever returns the token."""
     account = _owner_scope(request)
     if request.method == "GET":
         return ok(await _thread(lambda: backrooms.status(account)))
@@ -657,16 +653,17 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account)
+            return backrooms.forget(account, end=request.query_params.get("end") == "1")
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
-    data, change = await body(request), backrooms.pause if request.method == "PATCH" else backrooms.adopt
+    data = await body(request)
 
     def apply():
         paused = backrooms.status(account)["paused"]
-        out = change(account, data)
+        out = (backrooms.pause(account, data, linked=request.query_params.get("linked")) if request.method == "PATCH"
+               else backrooms.adopt(account, data))
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)
         return out
@@ -679,7 +676,10 @@ async def r_backrooms_now(request):
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        request.app.state.social.listening.report(account, data.get("now"))
+        listening = request.app.state.social.listening
+        listening.report(account, data.get("now"))
+        if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+            return {"shared": False}
         return backrooms.report(account, data.get("now"))
     return ok(await _thread(report))
 
@@ -748,6 +748,8 @@ async def r_book_place(request):
 
 def r_private_check(request):
     private = deck(request).private_check(request.query_params.get("video_id", ""))
+    # The Mac app tells the Backrooms what it plays by itself, and asks here first: a pause made in another app counts there too.
+    private = private or backrooms.status(request.state.account)["paused"]
     return JSONResponse({"private": private}, headers={"Cache-Control": "no-store"})
 
 
@@ -755,8 +757,12 @@ async def r_rules(request):
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).rules()))
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"),
-                                                          data.get("label"))), 201)
+
+    def add():
+        rule = deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"), data.get("label"))
+        backrooms.recheck(request.state.account)
+        return rule
+    return ok(await _thread(add), 201)
 
 
 async def r_permissions(request):
@@ -855,7 +861,7 @@ def r_whoami(request):
     d = deck(request)
     out = {"scope": request.state.scope, "account": request.state.account, "username": None,
            "permissions": d.permissions(), "may": d.may(), "server_name": d.store.server_name() or settings.NAME, "role": "agent",
-           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted}
+           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted, "history_locked": d.store.locked}
     if request.state.scope == "owner":
         out.update(username=d.store.login_for(d.account), role=d.store.role(d.account), display_name=d.store.shown_name(),
                    avatar=avatar.url(d.account, d.store.avatar_version()))
@@ -885,7 +891,11 @@ async def r_admin_user(request):
     if request.method == "GET":
         return _private(await _thread(lambda: _admin(request).user(account)))
     if request.method == "DELETE":
-        return _private(await _thread(lambda: _admin(request).delete(account)))
+        def delete():
+            done = _admin(request).delete(account)
+            request.app.state.social.jams.settle()  # now, before someone new gets the same name
+            return done
+        return _private(await _thread(delete))
     await _thread(lambda: _admin(request))
     data = await body(request)
     after = request.app.state.social.listening.after
@@ -1109,6 +1119,7 @@ async def r_encryption(request):
         signed_out = 0
         if on:
             signed_out = sealed.turn_on(store, password, stamp, keep=token)
+            request.app.state.social.jams.settle()  # a jam they are in stays off the disk from now on, whatever happens to the account
         else:
             sealed.turn_off(store, password, stamp)
         if on and store.account == OWNER:
@@ -1601,12 +1612,15 @@ def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
     return _DEFAULT_COVERS.disk_prune(d, keep=keep)
 
 
-def _cover(u: str, keep: bool = True) -> tuple[bytes, str, str] | str:
+def _cover(u: str, keep: Callable[[], bool]) -> tuple[bytes, str, str] | str:
     return _DEFAULT_COVERS.get(u, fetch_fn=_fetch_cover, keep=keep)
 
 
-def _cover_unkept(u: str) -> tuple[bytes, str, str] | str:
-    return _cover(u, keep=False)
+def _cover_for(rt, account: str) -> Callable[[str], tuple[bytes, str, str] | str]:
+    """How this person's pictures are fetched. Whether one may stay on disk is asked when it has come, not before: they
+    can encrypt their listening history meanwhile."""
+    return partial(_cover if rt is service.default_runtime() else rt.covers.get,
+                   keep=lambda: not Store(account=account).encrypted)
 
 
 def r_cover(request):
@@ -1614,11 +1628,7 @@ def r_cover(request):
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
-    private = Store(account=request.state.account).encrypted
-    if rt is service.default_runtime():
-        got = _cover_unkept(u) if private else _cover(u)
-    else:
-        got = rt.covers.get(u, keep=not private)
+    got = _cover_for(rt, request.state.account)(u)
     if isinstance(got, str):
         return ok({"error": got}, 502)
     data, ctype, etag = got
@@ -1628,12 +1638,10 @@ def r_cover(request):
     return Response(data, media_type=ctype, headers=headers)
 
 
-def warm_covers(feed: dict, size: int = CARD_PX) -> int:
-    return _DEFAULT_COVERS.warm(feed, size=size, get_fn=_cover)
-
-
-def _warm_later(feed: dict) -> None:
-    _DEFAULT_COVERS.warm_later(feed, get_fn=_cover)
+def warm_covers(feed: dict, size: int = CARD_PX, rt=None) -> int:
+    """The pictures of the owner's feed, at start."""
+    rt = rt or service.default_runtime()
+    return rt.covers.warm(feed, size=size, get_fn=_cover_for(rt, OWNER))
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -1793,15 +1801,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                     feed = d.feed()
                 finally:
                     d.close()
-                if rt is service.default_runtime():
-                    warm_covers(feed)
-                else:
-                    rt.covers.warm(feed)
+                warm_covers(feed, rt=rt)
             threading.Thread(target=lambda: _quiet(_prewarm_feed), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        upkeep = [backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
+        upkeep = [service.learn_hidden_albums(stop, rt),
+                  backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
                   app.state.social.start(stop)]
         mcp_shutdown = anyio.Event()
         try:
@@ -1814,6 +1820,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         finally:
             lazy_mcp.detach()
             stop.set()
+            service.stop_imports()
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()

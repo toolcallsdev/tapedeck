@@ -63,8 +63,8 @@ code = ["desktop/src/deeplink.rs::register"]
 [[feature]]
 name = "Registry values"
 not_on = ["macos", "linux"]
-why = "Part of registering tapedeck:// on Windows; no other system has a registry."
-code = ["desktop/src/deeplink.rs::set_user_value"]
+why = "Part of registering tapedeck:// on Windows, and of the version in Settings > Apps; no other system has a registry."
+code = ["desktop/src/deeplink.rs::set_user_value", "desktop/src/deeplink.rs::read_user_value", "desktop/src/deeplink.rs::show_version"]
 
 [[feature]]
 name = "Quarantine flag on downloaded files"
@@ -143,10 +143,16 @@ why = "Developer captures are made on a Mac, and only a Mac window can draw unde
 code = ["desktop/src/main.rs::quiet"]
 
 [[feature]]
+name = "The window stays inside the free part of the screen"
+not_on = ["macos", "linux"]
+why = "Windows lets a new window reach under the taskbar. macOS limits a window to the screen's height itself, and on Linux the window manager places it."
+code = ["desktop/src/main.rs::screen"]
+
+[[feature]]
 name = "A paused player lets the output go"
-not_on = ["windows", "linux"]
+not_on = ["linux"]
 gap = true
-why = "Apple asks for it, so AirPods can switch to the iPhone. Elsewhere headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
+why = "Apple asks for it, so AirPods can switch to the iPhone, and a running output keeps a Windows PC awake. On Linux headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
 code = ["audio-native/src/lib.rs::REST_AFTER"]
 
 [[feature]]
@@ -207,13 +213,14 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 # someone has asked "do the other systems get this?" and raised the number; fewer is fine.
 
 [switches]
-"audio-native/src/lib.rs" = 4
+"audio-native/src/lib.rs" = 5
 "core/src/client.rs" = 2
 "desktop/src/backrooms.rs" = 2
 "desktop/src/deeplink.rs" = 5
 "desktop/src/local.rs" = 14
 "desktop/src/main.rs" = 11
 "desktop/src/menu.rs" = 2
+"desktop/src/parting.rs" = 1
 "desktop/src/place.rs" = 1
 "desktop/src/placement.rs" = 1
 "desktop/src/session.rs" = 3

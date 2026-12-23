@@ -1,4 +1,6 @@
 """Jams on one server: one queue, one clock, several people."""
+import json
+
 import pytest
 from social_kit import AGENT, OWNER, World, now, song
 from starlette.testclient import TestClient
@@ -160,6 +162,23 @@ def test_removing_a_guest(world):
     assert world.omar.ok("GET", "/api/jams")["jam"] is None
 
 
+def test_only_the_host_can_invite_back_someone_they_removed(world):
+    path = together(world, A)
+    code = world.sara.ok("GET", path)["invite"]["code"]
+    world.owner.ok("POST", "/api/jams/join", {"code": code})
+
+    def remove_omar():
+        act(world.sara, path, "kick", person=world.omar.ok("GET", path)["me"])
+        assert world.omar.refused("POST", "/api/jams/join", {"code": code}) == (403, "The host removed you from this jam")
+    remove_omar()
+    assert world.owner.refused("POST", f"{path}/invite", {"people": ["omar"]}) == (403, "The host removed them from this jam")
+    assert world.omar.ok("GET", "/api/jams")["invites"] == []
+    world.sara.ok("POST", f"{path}/invite", {"people": ["omar"]})
+    [i] = world.omar.ok("GET", "/api/jams")["invites"]
+    assert world.omar.ok("POST", "/api/jams/join", {"code": i["code"]})["role"] == "guest"
+    remove_omar()
+
+
 def test_a_guest_leaves_alone_and_the_host_ends_it_for_all(world):
     path = together(world, A)
     assert world.omar.ok("POST", f"{path}/leave") == {"ended": False}
@@ -200,6 +219,19 @@ def test_the_host_dropping_out(world):
         world.clock.tick(38)
         got = world.omar.ok("GET", path)
     assert (got["state"], got["reason"]) == ("ended", "host_lost")
+
+
+def test_asking_which_jam_you_are_in_does_not_keep_it_going(world):
+    """The phone that hosted is gone; the app on the host's computer goes on asking for invites all day."""
+    path = together(world, A, B, C)
+    for _ in range(31):
+        world.clock.tick(10)
+        world.sara.ok("GET", "/api/jams")
+        got = world.omar.ok("GET", path)
+    assert (got["state"], got["reason"]) == ("ended", "host_lost")
+    start(world.sara, D)
+    world.clock.tick(6 * 3600)
+    start(world.sara, E)  # a jam nobody looked at for hours is not in the way either
 
 
 def test_a_server_restart_loses_nothing(world):
@@ -274,6 +306,14 @@ def test_an_empty_jam_waits_for_its_first_song(world):
     assert (playing(got), got["paused"]) == ("Song A", False)
 
 
+def test_a_seek_that_comes_after_the_last_song_was_removed_changes_nothing(world):
+    path = together(world, A)
+    act(world.sara, path, "remove", item=world.sara.ok("GET", path)["queue"][0]["id"])
+    act(world.omar, path, "seek", position_ms=60000)  # he let go of the bar before he saw that the song is gone
+    got = act(world.sara, path, "add", tracks=[B, C])
+    assert (playing(got), got["paused"], got["position_ms"]) == ("Song B", False, 0)
+
+
 def test_strangers_agents_and_bad_input(world):
     path = together(world, A)
     assert world.owner.refused("GET", path)[0] == 404
@@ -296,6 +336,25 @@ def test_nothing_private_travels_with_a_song(world):
     act(world.sara, path, "add", tracks=[dirty])
     t = world.omar.ok("GET", path)["queue"][1]["track"]
     assert "path" not in t and t["liked"] is False and t["cover"] is None and len(t["title"]) == 300 and t["duration"] is None
+
+
+def test_a_song_with_half_an_emoji_does_not_break_the_jam(world):
+    """A request can carry half a character as an escape; no answer can, so nobody would hear from the jam again."""
+    half = "\ud83d"
+    path = together(world, A)
+
+    def add(song):
+        return world.client.post(f"{path}/act", headers={**world.omar.headers, "Content-Type": "application/json"},
+                                 content=json.dumps({"type": "add", "tracks": [song]})).status_code
+    assert add({**B, "title": f"Party \U0001f389{half}", "artists": [f"Band {half}"], "album": f"Album {half}",
+                "cover": f"{B['cover']}{half}", "duration": 200.5}) == 200
+    assert add({**C, "title": half}) == 400, "no title is left"
+    for person in (world.sara, world.omar):
+        _, added = person.ok("GET", path)["queue"]
+        t = added["track"]
+        assert (t["title"], t["artists"], t["album"], t["cover"]) == ("Party \U0001f389", ["Band"], "Album", B["cover"])
+        assert type(t["duration"]) is int, "the desktop app reads whole seconds"
+        assert person.ok("GET", "/api/jams")
 
 
 # ---- found in review -------------------------------------------------------------------------
@@ -364,6 +423,23 @@ def test_autoplay_that_comes_late_or_fails_first_still_carries_on(world, deck_en
     work.pop()()
     got = world.sara.ok("GET", path)
     assert (got["paused"], playing(got)) == (False, "Radio 0")
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
+def test_autoplay_leaves_out_what_the_host_turned_down(world, deck_env, encrypted):
+    deck_env.radio = lambda vid, limit=25: [deck_env._t(B["video_id"], "Song B", "Artist B"),
+                                            *(deck_env._t(f"radio{i:06d}", f"Radio {i}", f"Band {i}") for i in range(4))]
+    world.social.jams.spawn = lambda work: work()
+    Store().set_login("sara", "sara", "a-long-password")
+    signed_in = world.client.post("/api/login", json={"username": "sara", "password": "a-long-password"}).json()["token"]
+    world.sara.headers = {"Authorization": f"Bearer {signed_in}"}
+    world.sara.ok("POST", "/api/events", {"track": B, "event": "dislike"})
+    if encrypted:  # only her own app can open what she turned down: not Omar's, whoever of them asks first
+        world.sara.ok("PUT", "/api/privacy/encryption", {"on": True, "password": "a-long-password"})
+    path = together(world, A)
+    assert "Song B" not in titles(world.omar.ok("GET", path))
+    world.clock.tick(1)
+    assert titles(world.sara.ok("GET", path)) == ["Song A", "Radio 0", "Radio 1", "Radio 2", "Radio 3"]
 
 
 def test_a_new_person_never_steps_into_a_deleted_persons_jam(world):

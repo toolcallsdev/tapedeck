@@ -1633,6 +1633,7 @@ async function loadLibrary() {
     LIB.likes = LIKED.size;
     // The songs on the page and in the queue came with an older answer: a press must do what their heart shows.
     for (const t of [...[...view.querySelectorAll(".song, .card[data-vid]")].map((el) => el.track), ...P.queue]) if (t && t.video_id) t.liked = LIKED.has(t.video_id);
+    document.querySelectorAll("[data-like]").forEach((b) => { if (b.dataset.like) setHeart(b, LIKED.has(b.dataset.like)); });
   }
   if (Array.isArray(owned)) {
     LIB.owned = owned.length;
@@ -1645,7 +1646,6 @@ async function loadLibrary() {
     LIB.artists = (me.top_artists || []).filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
   swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists, covers: [...LIB.covers] }, true);
-  document.querySelectorAll("[data-like]").forEach((b) => { if (b.dataset.like) setHeart(b, LIKED.has(b.dataset.like)); });
   renderLibrary();
   drawTiles();
 }

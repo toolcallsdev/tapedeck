@@ -319,6 +319,15 @@ def test_a_heart_pressed_while_the_server_slept_shows_what_is_saved_when_it_wake
     assert (got["heart"], got["shown"], got["count"], got["server"]) == (True, True, 1, True)
 
 
+def test_a_heart_stays_as_the_page_drew_it_while_the_likes_can_not_be_read():
+    got = pressed(True, """
+    hearts[0].on = isLiked(t);  // Home, drawn from its remembered answer
+    server.up = false;
+    start(); await settle();
+    """)
+    assert (got["heart"], got["shown"]) == (True, True), "a press does what the heart shows"
+
+
 @pytest.mark.parametrize("liked", [False, True], ids=["like", "unlike"])
 @pytest.mark.parametrize("when", ["after the likes were read", "still on its way to the server"])
 def test_a_heart_pressed_while_the_library_loads_stays_as_pressed(liked, when):

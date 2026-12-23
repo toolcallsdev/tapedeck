@@ -25,6 +25,10 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
 
 <img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, playlists and mixes in the middle, and a jam with two friends on the right">
 
+<a href="https://gettapedeck.pages.dev/#film"><img src="docs/images/film.webp" width="100%" alt="From the film: the windows of a building at night light up, spell JAM and move with the music. Everyone hears the same second."></a>
+
+<a href="https://gettapedeck.pages.dev/#film"><strong>Watch the 15-second film with sound</strong></a>
+
 </div>
 
 ## What you get

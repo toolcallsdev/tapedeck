@@ -5552,7 +5552,12 @@ impl App {
         // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
         let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none();
         if moved_on {
-            fx.extend(self.queue.on_ended());
+            let mut ended = self.queue.on_ended();
+            // A song that broke off was not heard to its end (one that was heard to 90 % said so above).
+            if self.audio.error().is_some() {
+                ended.retain(|e| !matches!(e, Effect::Report(_, tapedeck_core::Event::Finish)));
+            }
+            fx.extend(ended);
         }
         // Lyric line change starts its 180 ms highlight.
         if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {

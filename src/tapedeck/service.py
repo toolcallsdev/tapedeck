@@ -1862,7 +1862,8 @@ class Deck:
         out = []
         for j in self.log.jobs(None):
             if self._agent_sees_job(j):
-                out.append({k: v for k, v in j.items() if k != "error"})
+                # `added` beside `done` would tell it which songs the owner had already
+                out.append({k: v for k, v in j.items() if k not in ("error", "added")})
                 if len(out) >= n:
                     break
         return out

@@ -362,9 +362,9 @@ class Admin:
             private = self._job_hidden(j)
             out.append({"kind": "download", "id": j["id"], "label": None if private else j["label"] or "Download",
                         "private": private, "status": j["status"], "total": j["total"] or 0, "done": j["done"] or 0,
-                        "failed": j["failed"] or 0, "error": None if private else j["error"],
+                        "added": j["added"], "failed": j["failed"] or 0, "error": None if private else j["error"],
                         "created": _when(j["created"]), "finished": _when(j["finished"]) if j["finished"] else None,
-                        "actor": j["actor"], "can_undo": bool(j["done"] and j["status"] in ("done", "failed")
+                        "actor": j["actor"], "can_undo": bool(j["added"] and j["status"] in ("done", "failed")
                                                               and (self.role == OWNER or j["actor"] == self.account))})
         for i in self.store.all_imports(limit):
             running = i["state"] == "matching"

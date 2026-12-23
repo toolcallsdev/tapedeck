@@ -2385,14 +2385,14 @@ function jobRow(j) {
   const run = j.status === "queued" || j.status === "running", ic = run ? "download-simple" : j.status === "failed" ? "warning" : j.status === "undone" ? "arrow-counter-clockwise" : "check-circle";
   const done = run ? (j.total ? `${j.done || 0} of ${j.total} songs` : j.status === "queued" ? "waiting" : "starting") : `${plural(j.done || 0, "song")}${j.failed ? `, ${j.failed} failed` : j.status === "undone" ? ", undone" : ""}`;
   const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : "You", when(j.created), done].filter(Boolean).join(" · "),
-    run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.done && j.status !== "undone" ? pillButton("Undo", () => undo(j), "ghost") : null);
+    run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.added ? pillButton("Undo", () => undo(j), "ghost") : null);
   row.title = j.error || "";
   row.classList.add(j.status);
   return row;
 }
 const meter = (share, full = false) => h("span", { class: `meter${full ? " full" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}%` }, h("i", { style: `width:${clamp(share) * 100}%` }));
 async function undo(j) {
-  if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.done, "file")} it added to your library.`, "Delete files")) return;
+  if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.added, "file")} it added to your library.`, "Delete files")) return;
   try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); if (routeName() === "activity") vActivity(); }
   catch (err) { toast(err.message, true); }
 }

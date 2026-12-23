@@ -224,7 +224,9 @@ class Log:
         self.db.commit()
 
     def jobs(self, n: int | None = 20) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (-1 if n is None else n,))]
+        """`added`: the files a job made, which are what undo deletes. `done` also counts songs that were there already."""
+        return [dict(r) for r in self.db.execute("""SELECT *, (SELECT COUNT(*) FROM files WHERE job=jobs.id) AS added
+                                                    FROM jobs ORDER BY id DESC LIMIT ?""", (-1 if n is None else n,))]
 
     def owned(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT video_id FROM files WHERE video_id IS NOT NULL")}

@@ -768,6 +768,7 @@ def test_everyones_jobs_unfinished_first(client):
     log = service.Deck("owner").log
     done = log.new_job(label="Album one", actor="sara", status="queued")
     log.update_job(done, status="done", total=3, done=2, failed=1)
+    log.add(done, "aaaaaaaaaaa", None, service.Path("/lib/A/B/C.m4a"))
     waiting = log.new_job(label="Album two", actor="agent", status="queued")
     failed = log.new_job(label="Album three", actor="owner", status="queued")
     log.update_job(failed, status="failed", error="no such song")
@@ -790,7 +791,9 @@ def test_an_admin_can_undo_only_what_the_undo_route_lets_them(client):
     person("ali", "admin")
     log = service.Deck("owner").log
     for actor in ("sara", "ali"):
-        log.update_job(log.new_job(label=actor, actor=actor), status="done", done=1)
+        job = log.new_job(label=actor, actor=actor)
+        log.add(job, "aaaaaaaaaaa", None, service.Path(f"/lib/A/B/{actor}.m4a"))
+        log.update_job(job, status="done", done=1)
     jobs = client.get("/api/admin/jobs", headers=h(sign_in(client, "ali"))).json()["jobs"]
     assert {j["label"]: j["can_undo"] for j in jobs} == {"ali": True, "sara": False}
 

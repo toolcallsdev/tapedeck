@@ -223,3 +223,16 @@ def test_a_long_playlist_is_shown_and_downloaded_to_its_last_song(songs, deck_en
     assert (job["status"], job["total"], job["done"]) == ("done", 450, 450)
     assert deck.log.owned() == every
     assert {t["video_id"] for t in deck.playlist("PLlong")["tracks"]} == every, "its page has the songs it downloads"
+
+
+def test_undo_is_offered_only_where_a_download_added_files(songs):
+    """A song that was there already counts as done, but it isn't this download's to delete."""
+    world, deck = World(), service.Deck("owner")
+    new, mixed, nothing = (get(deck, *ids)["id"] for ids in ((A,), (A, B), (A,)))
+    jobs = {j["id"]: j for j in world.owner.ok("GET", "/api/jobs")}
+    assert {i: (j["done"], j["added"]) for i, j in jobs.items()} == {new: (1, 1), mixed: (2, 1), nothing: (1, 0)}
+    everyones = {j["id"]: (j["added"], j["can_undo"]) for j in world.owner.ok("GET", "/api/admin/jobs")["jobs"]}
+    assert everyones == {new: (1, True), mixed: (1, True), nothing: (0, False)}
+    assert not any("added" in j for j in world.agent.ok("GET", "/api/jobs")), "it would tell an agent what the owner had"
+    assert world.owner.ok("POST", f"/api/jobs/{mixed}/undo") == {"removed": 1}
+    assert world.owner.refused("POST", f"/api/jobs/{nothing}/undo")[0] == 404

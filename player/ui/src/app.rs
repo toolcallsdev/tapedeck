@@ -7814,6 +7814,7 @@ mod tests {
             actor: Some(actor.into()),
             total: 20,
             done,
+            added: None,
             failed,
             created: Some("2026-12-02T21:10:00.000000+00:00".into()),
             finished: (status != "running" && status != "queued").then(|| "2026-12-02T21:14:00+00:00".into()),

@@ -403,3 +403,21 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+def test_activity_offers_undo_for_the_files_a_download_added():
+    # `done` counts songs that were in the library already too; Undo deletes only what the download added.
+    got = run(fn("jobRow") + fn("undo") + const("when") + const("plural") + """
+    const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
+    const pillButton = (label, press) => ({ label, press });
+    const questions = [];
+    const ask = async (title, text) => { questions.push(text); return false; };  // read it, then Cancel
+    (async () => {
+      for (const [done, added] of [[12, 12], [12, 2], [12, 0]]) {
+        const b = jobRow({ id: 1, status: "done", total: 12, done, added, failed: 0 }).end.find((x) => x.label === "Undo");
+        if (b) await b.press(); else questions.push(null);
+      }
+      console.log(JSON.stringify(questions));
+    })();
+    """)
+    assert got == ["Deletes the 12 files it added to your library.", "Deletes the 2 files it added to your library.", None]

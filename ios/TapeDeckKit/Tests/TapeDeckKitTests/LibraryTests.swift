@@ -149,6 +149,12 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertEqual(jobs[0].progress, 0.35, accuracy: 0.0001)
     }
 
+    func testUndoIsOnlyOfferedWhereADownloadAddedFiles() throws {
+        // Every song of the second one was in the library already. An older server (the third) doesn't say.
+        let json = #"[{"id":3,"status":"done","done":2,"added":1},{"id":2,"status":"done","done":2,"added":0},{"id":1,"status":"done","done":2}]"#
+        XCTAssertEqual(try JSONDecoder().decode([Job].self, from: Data(json.utf8)).map(\.canUndo), [true, false, true])
+    }
+
     func testJobRowsSayWhatTheMacSays() throws {
         let jobs = try fixture("jobs_public.json", as: [Job].self)
         XCTAssertEqual(jobs[0].title, "HARDSTONE PSYCHO")

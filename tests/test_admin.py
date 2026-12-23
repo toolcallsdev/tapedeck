@@ -440,6 +440,12 @@ def test_a_phones_largest_photo_fits_and_a_larger_png_does_not():
         avatar.clean(picture("PNG", size=(7000, 7100)))
 
 
+def test_a_large_camera_photo_with_a_preview_inside_fits_like_any_jpeg():
+    from tapedeck import avatar
+    raw = picture("MPO", size=(6048, 4536), save_all=True, append_images=[Image.new("RGB", (1616, 1212))])
+    assert raw.startswith(b"\xff\xd8\xff") and avatar.clean(raw)
+
+
 def test_files_that_are_not_usable_pictures_are_refused(client, monkeypatch):
     from tapedeck import avatar
     put = lambda raw: client.put("/api/profile/avatar", headers=h(OWNER), content=raw)

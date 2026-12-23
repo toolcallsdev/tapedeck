@@ -4039,6 +4039,8 @@ impl App {
                 self.not_for_me = Some(before);
                 let said = self.toast_for("We won't recommend this again".into(), motion::ERROR_TOAST_STAY);
                 self.toast_action = Some(("Undo", Message::NotForMeUndo));
+                // The songs after it moved up: one of them is on screen for the first time.
+                let said = Task::batch([said, self.want_discover_covers()]);
                 // Said, undone and said again before the first answer: the one on its way does it.
                 if t.video_id.clone().is_some_and(|v| self.turning.insert(v, None).is_some()) {
                     return said;

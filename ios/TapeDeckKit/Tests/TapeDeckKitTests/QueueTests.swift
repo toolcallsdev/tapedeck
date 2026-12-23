@@ -254,6 +254,53 @@ final class QueueTests: XCTestCase {
         }
     }
 
+    /// Autoplay's picks are for when the queue ends: what the listener adds plays before them, in the order it was added.
+    func testAddedSongsPlayBeforeAutoplaysPicks() {
+        let picks = (1...10).map { song("p\($0)") }
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.autoplayArrived(generation: q.generation, tracks: picks)
+        XCTAssertEqual(q.enqueue(song("b"), next: false, position: 40), [.toast("Added to queue: B")])
+        _ = q.enqueue(song("c"), next: false, position: 41)
+        XCTAssertEqual(Array(ids(q).prefix(4)), ["a", "b", "c", "p1"])
+        // A song heard before goes to the same place.
+        _ = q.next(position: 100)
+        _ = q.enqueue(song("a"), next: false, position: 40)
+        XCTAssertEqual(Array(ids(q).prefix(4)), ["b", "c", "a", "p1"])
+        XCTAssertEqual(q.current?.videoId, "b")
+        // One of Autoplay's picks played next by hand is the listener's from then on: the next song added comes after it.
+        q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.autoplayArrived(generation: q.generation, tracks: picks)
+        _ = q.enqueue(song("p5"), next: true, position: 40)
+        _ = q.enqueue(song("b"), next: false, position: 40)
+        XCTAssertEqual(Array(ids(q).prefix(4)), ["a", "p5", "b", "p1"])
+        // The same order as when it is added while Autoplay still looks.
+        q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.enqueue(song("b"), next: false, position: 1)
+        _ = q.autoplayArrived(generation: q.generation, tracks: picks)
+        XCTAssertEqual(Array(ids(q).prefix(3)), ["a", "b", "p1"])
+    }
+
+    func testNextWithNothingBehindTheSong() throws {
+        var q = Queue()
+        _ = q.setAutoplay(false)
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.onPlaying()
+        for press in 1...2 { XCTAssertEqual(q.next(position: 10), [], "press \(press): nothing follows, the song plays on") }
+        XCTAssertEqual(q.onEnded(), [.report(song("a"), .finish), .pause])
+        // Autoplay is still looking: one skip, once the song is really left.
+        q = Queue()
+        let g = try XCTUnwrap(fetchGen(q.playList([song("a")], start: 0, position: 0)))
+        _ = q.onPlaying()
+        var fx: [QueueEffect] = []
+        for _ in 1...3 { fx += q.next(position: 10) }
+        fx += q.autoplayArrived(generation: g, tracks: [song("b")])
+        XCTAssertEqual(fx.filter { $0 == .report(song("a"), .skip) }.count, 1, "\(fx)")
+        XCTAssertEqual(q.current?.videoId, "b")
+    }
+
     func testAutoplayOffStopsAtTheEndAndOnAsksAgain() {
         var q = Queue()
         _ = q.setAutoplay(false)

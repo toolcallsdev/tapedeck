@@ -914,6 +914,18 @@ fn begin_pick(picking: &mut bool) -> bool {
     !std::mem::replace(picking, true)
 }
 
+/// Explorer splits its command line at `=` and `,` outside double quotes, and then opens a folder instead of the browser.
+/// Rust quotes only an argument with a space in it.
+#[cfg(windows)]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    std::os::windows::process::CommandExt::raw_arg(c, format!("\"{url}\""));
+}
+
+#[cfg(not(windows))]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    c.arg(url);
+}
+
 /// Open a static https guide URL in the default browser on macOS, Windows, and Linux.
 fn open_browser(url: &str) -> std::io::Result<()> {
     if !url.starts_with("https://") {
@@ -928,7 +940,8 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         local::Os::Windows => std::process::Command::new("explorer"),
         local::Os::Linux => std::process::Command::new("xdg-open"),
     };
-    let mut child = c.arg(url).spawn()?;
+    add_address(&mut c, url);
+    let mut child = c.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -1370,6 +1383,17 @@ mod tests {
         assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
         picking = false; // the panel closed (Msg::Picked)
         assert!(begin_pick(&mut picking));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_an_address_with_an_equals_sign_in_quotes() {
+        // `echo` shows its command line as it is.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "echo"]);
+        add_address(&mut c, "https://example.com/page?story=card");
+        let said = String::from_utf8(c.output().unwrap().stdout).unwrap();
+        assert_eq!(said.trim(), "\"https://example.com/page?story=card\"");
     }
 
     #[test]

@@ -389,6 +389,35 @@ def test_a_pause_in_a_jam_holds_when_the_server_is_back(engine, pause):
     assert got == {"back": quiet, "following": quiet, "acts": [], "sounds": True, "held": False, "off": 0}
 
 
+# A clock for the sleep timer: `minutes` go by, and what was due in them runs.
+CLOCK = """
+const due = new Map();
+globalThis.setTimeout = (f, ms = 0) => { due.set(++timerId, { f, at: Date.now() + ms }); return timerId; };
+globalThis.clearTimeout = (id) => due.delete(id);
+const minutes = async (n) => { ahead += n * 60e3; for (const [id, d] of [...due]) if (d.at <= Date.now()) { due.delete(id); d.f(); } await settle(); };
+"""
+SILENCES = {  # the sleep timer's 30 minutes run out while nothing plays, and then the others go on
+    "the host paused": (JOIN + "setSleep(30); await minutes(25); await news({ paused: true }); await minutes(10);", "await news({ paused: false });", JAM),
+    "between two songs of a jam": (JOIN + "setSleep(30); await minutes(29.9); audio.ended = audio.paused = true; audio.tell('ended'); await minutes(0.2);",
+                                   "await news({ index: 1, position_ms: 0 });", JAM),
+    # handoff.js starts the song again for as long as it follows the friend
+    "the friend you listen along with paused": (START + "handoff.following = true; handoff.detach = () => { handoff.following = false; }; setSleep(30); await minutes(28); audio.pause(); await minutes(2.5);",
+                                                "if (handoff.following) audio.play();", NO_JAM),
+}
+
+
+@engines
+@pytest.mark.parametrize("silence", SILENCES)
+def test_a_sleep_timer_that_ends_in_a_silence_keeps_this_speaker_silent(engine, silence):
+    before, goes_on, jam = SILENCES[silence]
+    got = page(engine, before + "const quiet = !audio.sounds;" + goes_on + """await settle();
+    const later = { sounds: audio.sounds, timer: SLEEP.at };
+    togglePlay(); await settle();
+    return { quiet, later, sounds: audio.sounds };
+    """, CLOCK + fn("setSleep") + listeners("ended"), jam=jam)
+    assert got == {"quiet": True, "later": {"sounds": False, "timer": 0}, "sounds": True}, "until Play"
+
+
 OVER = {  # a server that was away for minutes ends the jam, or no longer knows it
     "ended": 'polls.pop()(answer({ ...say(), state: "ended", reason: "host_lost" }));',
     "forgotten": 'polls.pop()({ ok: false, status: 404, json: async () => ({ error: "No such jam" }) });',

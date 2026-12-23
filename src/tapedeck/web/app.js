@@ -1592,7 +1592,7 @@ async function share(t) {
 // ---------- sleep timer ----------
 // Stops playback after a while, or when the playing song ends. The last 10 s fade out where the browser allows it
 // (iPhone ignores audio.volume, so there it just pauses on time).
-const SLEEP = { at: 0, endOfSong: false, from: null };
+const SLEEP = { at: 0, endOfSong: false, from: null, timer: null };
 const SLEEP_FADE_MS = 10000;
 function sleepLabel() {
   if (SLEEP.endOfSong) return "Sleep timer: end of song";
@@ -1601,14 +1601,17 @@ function sleepLabel() {
 }
 // The timer is over: volume back to what it was before the fade, nothing running, buttons plain.
 function endSleep() {
+  clearTimeout(SLEEP.timer);
   if (SLEEP.from != null) audio.volume = SLEEP.from;
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
+function sleepNow() { handoff.detach(); jam.hold(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
+  // sleepTick runs only while a song plays: a jam or a friend that is silent just then must not start the music here when they go on.
+  if (SLEEP.at) SLEEP.timer = setTimeout(sleepNow, min * 60000);
   SLEEP.endOfSong = min === "end";
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
   toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);

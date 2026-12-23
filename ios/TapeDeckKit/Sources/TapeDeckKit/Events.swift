@@ -176,7 +176,6 @@ public final class Outbox: @unchecked Sendable {
             return true
         }
         guard started else { return .busy }
-        let began = Date()
         enum Step { case send(PendingEvent, EventSender), done, signedOut }
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
@@ -194,7 +193,7 @@ public final class Outbox: @unchecked Sendable {
             }
             do {
                 // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
-                if let at = head.at, began.timeIntervalSince(at) > 10 {
+                if let at = head.at, Date().timeIntervalSince(at) > 10 {
                     try await sender.event(head.track, head.event, at: at)
                 } else {
                     try await sender.event(head.track, head.event)

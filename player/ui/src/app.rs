@@ -627,12 +627,10 @@ pub enum Message {
     PlaylistDeleted(String, String, Result<(), String>),
     /// Show or hide the songs an import could not find.
     ToggleMissed,
-    /// Import a pasted link as a playlist; `.1` is a failed playlist the new one replaces (Retry).
+    /// Import a pasted link as a playlist; `.1` is a failed playlist to fill up instead (Retry).
     ImportLink(String, Option<String>),
-    /// The session, link, the failed playlist it replaces, and the answer.
+    /// The session, link, the failed playlist it was to fill up, and the answer.
     Imported(u64, String, Option<String>, Result<ImportStarted, String>),
-    /// Retry's old failed playlist is gone (or not): then the list reloads.
-    OldDeleted(String, Result<(), String>),
     /// The sidebar's "Import from a link": the command pane with the clipboard in it.
     ImportPrompt,
     /// Append a song to playlist `.0`.
@@ -1046,6 +1044,9 @@ pub struct App {
     pub(crate) search_q: String,
     pub(crate) search_source: palette::SearchSource,
     pub(crate) include_videos: bool,
+    /// Search can ask Spotify, for playlists and for videos. A server from before the privacy settings answers with
+    /// YouTube's songs all the same, or refuses.
+    pub(crate) full_search: bool,
     pub(crate) spatial: bool,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
@@ -1228,9 +1229,9 @@ pub struct App {
     /// A toast's button other than Retry ("Undo"), with what it sends.
     pub(crate) toast_action: Option<(&'static str, Message)>,
     pub(crate) pl_missed: bool,
-    /// Imports this session started: total songs and Spotify's 100 cut, which only the import answer carries.
+    /// Imports this session started: total songs and whether songs were cut, which only the import answer carries.
     pub(crate) imports: HashMap<String, ImportStarted>,
-    /// Imports in flight, by link, and failed playlists a Retry is replacing, by id: repeats are ignored.
+    /// Imports in flight, by link, and failed playlists being retried, by id: repeats are ignored.
     pub(crate) pl_busy: std::collections::HashSet<String>,
     pub(crate) pl_sync: PlSync,
     /// Dev only (with `perf`): when the playing track was loaded, until its first sound is printed.
@@ -1403,6 +1404,11 @@ pub(crate) fn signed_out(e: &str) -> bool {
     e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
+/// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
+fn needs_update(e: &str, what: &str) -> Option<String> {
+    (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
+}
+
 pub(crate) fn is_mix(id: &str) -> bool {
     id.starts_with("mix-") || id == "moment"
 }
@@ -1468,6 +1474,7 @@ impl App {
             search_q: String::new(),
             search_source: palette::SearchSource::YouTube,
             include_videos,
+            full_search: true,
             spatial,
             search: Load::Idle,
             search_seq: 0,
@@ -1827,6 +1834,10 @@ impl App {
     /// Owner scope, which every person has and an agent doesn't: their own history and data are offered.
     pub(crate) fn is_owner(&self) -> bool {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
+    }
+
+    pub(crate) fn search_filters(&self) -> &'static [Filter] {
+        if self.full_search { &Filter::ALL } else { &[Filter::All, Filter::Songs, Filter::Albums, Filter::Artists] }
     }
 
     /// The server's owner, who alone hides things from agents and says what agents may do.
@@ -3155,6 +3166,7 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 let jam = self.social.jam_id();
+                let stopped = self.social.stopped.take();
                 self.account = None;
                 self.onboarding = None;
                 self.pairing = None;
@@ -3225,6 +3237,7 @@ impl App {
                 self.permissions = Load::Idle;
                 self.rules = Load::Idle;
                 self.privacy_settings = Load::Idle;
+                self.full_search = true;
                 self.reset_taste_confirm = false;
                 self.exporting_data = false;
                 self.status = Load::Idle;
@@ -3278,6 +3291,9 @@ impl App {
                     async move {
                         if let Some(id) = pending {
                             let _ = old.delete_playlist(&id).await;
+                        }
+                        if let Some(song) = stopped {
+                            let _ = old.social_now(Some(song)).await;
                         }
                         // A host who signs out ends the jam now, instead of leaving the guests waiting for them.
                         if let Some(id) = jam {
@@ -3500,8 +3516,7 @@ impl App {
             }
             Message::AvatarSaved(_, Err(e)) => {
                 self.avatar_busy = false;
-                let old = e.contains("not found") || e.contains("404") || e.contains("405");
-                self.toast(if old { "Update the server to use profile pictures.".to_owned() } else { format!("Couldn't save the picture: {e}") })
+                self.toast(needs_update(&e, "use profile pictures").unwrap_or_else(|| format!("Couldn't save the picture: {e}")))
             }
             Message::TourStart => {
                 self.tour = Some(0);
@@ -3553,15 +3568,23 @@ impl App {
                 self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
                 out
             }
-            Message::WhoAmILoaded(_, r) => {
+            Message::WhoAmILoaded(session, r) => {
+                let mut ask = Task::none();
                 if let Ok(w) = &r {
                     self.whoami = Some(w.clone());
+                    self.full_search |= w.role.is_some();
+                    // Refused once is an answer too: asking again would go on for ever, because a refusal asks who this is.
+                    if w.role.is_none() && !matches!(&self.privacy_settings, Load::Failed(e) if e.contains("403")) {
+                        // Only this tells what it can search: 0.2.2 gives its version as 0.2.1, like the ones before it.
+                        let c = self.client.clone();
+                        ask = Task::perform(async move { c.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r));
+                    }
                 }
                 let picture = self.want_avatar();
                 if self.account.is_some() {
                     self.account = Some(r.map_or_else(Load::Failed, Load::Ready));
                 }
-                picture
+                Task::batch([picture, ask])
             }
             Message::SpotifyLoaded(link, r) => {
                 if self.palette.spotify.as_ref().is_some_and(|(l, _)| *l == link) {
@@ -4185,9 +4208,18 @@ impl App {
             Message::PrivacySettingsLoaded(_, r) => match r {
                 Ok(p) => {
                     self.privacy_settings = Load::Ready(p);
+                    self.full_search = true;
                     Task::none()
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e == "not found" {
+                        a.full_search = false;
+                        // Chosen on another server, or before this one was known.
+                        a.search_source = palette::SearchSource::YouTube;
+                        if a.palette.filter == Filter::Playlists {
+                            a.palette.filter = Filter::All;
+                        }
+                    }
                     if e.contains("403") || !matches!(a.privacy_settings, Load::Ready(_)) {
                         a.privacy_settings = Load::Failed(e);
                     }
@@ -4274,7 +4306,9 @@ impl App {
                 self.exporting_data = false;
                 match r {
                     Ok(path) => self.toast(format!("Exported to {path}")),
-                    Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Export failed: {e}"))),
+                    Err(e) => self.failed_or_signed_out(e, |a, e| {
+                        a.toast(needs_update(&e, "download your data").unwrap_or_else(|| format!("Export failed: {e}")))
+                    }),
                 }
             }
             Message::ResetTaste => {
@@ -4305,7 +4339,9 @@ impl App {
                     let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
                     Task::batch([said, self.load_feed(false)])
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Reset failed: {e}"))),
+                Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    a.toast(needs_update(&e, "clear your taste").unwrap_or_else(|| format!("Reset failed: {e}")))
+                }),
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
             Message::ImportPath(p) => self.send_export(vec![p]),
@@ -5252,79 +5288,54 @@ impl App {
                 self.pl_missed = !self.pl_missed;
                 Task::none()
             }
-            Message::ImportLink(link, replaces) => {
+            Message::ImportLink(link, into) => {
                 // One import per link, and per failed playlist being retried, until the server answers.
-                if self.pl_busy.contains(&link) || replaces.as_ref().is_some_and(|id| self.pl_busy.contains(id)) {
+                if self.pl_busy.contains(&link) || into.as_ref().is_some_and(|id| self.pl_busy.contains(id)) {
                     return Task::none();
                 }
                 self.pl_busy.insert(link.clone());
-                self.pl_busy.extend(replaces.clone());
+                self.pl_busy.extend(into.clone());
                 let session = self.session_gen;
                 let c = self.client.clone();
                 let t = self.toast("Reading the link…".into());
-                let l2 = link.clone();
+                let (l2, i2) = (link.clone(), into.clone());
                 Task::batch([
                     t,
-                    Task::perform(async move { c.import_playlist(&l2).await.map_err(err) }, move |r| {
-                        Message::Imported(session, link.clone(), replaces.clone(), r)
+                    Task::perform(async move { c.import_playlist(&l2, i2.as_deref()).await.map_err(err) }, move |r| {
+                        Message::Imported(session, link.clone(), into.clone(), r)
                     }),
                 ])
             }
             Message::Imported(session, _, _, _) if session != self.session_gen => Task::none(),
-            Message::Imported(_, link, replaces, r) => {
+            Message::Imported(_, link, into, r) => {
                 self.pl_busy.remove(&link);
+                if let Some(pid) = into {
+                    self.pl_busy.remove(&pid);
+                }
                 match r {
+                    // Retry gets the same playlist back. An older server makes a new one; the stopped one then stays
+                    // too, because only the person knows what they added to it.
                     Ok(s) => {
                         let id = s.id.clone();
+                        if let Load::Ready(p) = &mut self.my_playlist
+                            && p.id == id
+                        {
+                            p.state = s.state.clone();
+                        }
                         let toast = self.toast(format!("Importing {}", s.name));
                         self.imports.insert(id.clone(), s);
-                        // Retry: the new playlist takes the failed one's place (in Back / Forward too). The old
-                        // one is deleted first; the list reloads once it is gone (OldDeleted).
-                        let (old, in_place) = match replaces {
-                            Some(old) => {
-                                let gone = Route::MyPlaylist(old.clone());
-                                self.forget_route(&gone);
-                                let in_place = self.route == gone;
-                                let c = self.client.clone();
-                                let o2 = old.clone();
-                                let del = Task::perform(async move { c.delete_playlist(&o2).await.map(|_| ()).map_err(err) }, move |r| {
-                                    Message::OldDeleted(old.clone(), r)
-                                });
-                                (del, in_place)
-                            }
-                            None => (self.load_my_playlists(), false),
-                        };
-                        let page = if in_place {
-                            self.route = Route::MyPlaylist(id.clone());
-                            self.enter(self.route.clone())
-                        } else {
-                            self.go(Route::MyPlaylist(id))
-                        };
-                        Task::batch([toast, old, page])
+                        Task::batch([toast, self.load_my_playlists(), self.go(Route::MyPlaylist(id))])
                     }
-                    Err(e) => {
-                        if let Some(old) = replaces {
-                            self.pl_busy.remove(&old);
-                        }
-                        self.toast(format!("Can't import that link: {e}"))
-                    }
-                }
-            }
-            Message::OldDeleted(old, r) => {
-                self.pl_busy.remove(&old);
-                let list = self.load_my_playlists();
-                match r {
-                    // Already gone is what Retry wanted.
-                    Ok(()) => list,
-                    Err(e) if e == "not found" => list,
-                    Err(e) => Task::batch([self.toast(format!("The stopped import is still in your playlists: {e}")), list]),
+                    Err(e) => self.toast(format!("Can't import that link: {e}")),
                 }
             }
             Message::ImportPrompt => Task::batch([self.open_palette(), Task::done(Message::PastePrompt)]),
             Message::AddToPlaylist(pid, t) => {
                 self.menu = None;
                 self.card_menu = None;
-                let name = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map_or_else(|| "playlist".to_owned(), |r| r.name.clone());
+                let own = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map(|r| r.name.clone());
+                let shared = || self.social.with_me.iter().find(|x| x.id.as_ref() == Some(&pid)).map(|x| x.name.clone());
+                let name = own.or_else(shared).unwrap_or_else(|| "playlist".to_owned());
                 self.begin_edit();
                 let c = self.client.clone();
                 let p2 = pid.clone();
@@ -6067,7 +6078,8 @@ impl App {
                 Task::none()
             }
             K::Named(Named::Tab) => {
-                let f = if m.shift() { self.palette.filter.prev() } else { self.palette.filter.next() };
+                let of = self.search_filters();
+                let f = if m.shift() { self.palette.filter.prev(of) } else { self.palette.filter.next(of) };
                 self.update(Message::PaletteFilter(f))
             }
             // ↵ in the field arrives as the input's submit; with the field blurred it arrives here.
@@ -6865,6 +6877,34 @@ mod tests {
         assert!(matches!(app.likes, Load::Idle), "the last account's likes");
         assert!(matches!(app.history_list, Load::Idle), "the last account's history");
         assert!(matches!(app.profile, Load::Idle), "the last account's profile");
+    }
+
+    /// The server counts a song on by itself until it ends. Signing out in the middle of one says that it stopped, while the
+    /// session still works, or friends see an hour's mix for the whole hour.
+    #[test]
+    fn signing_out_takes_the_song_down_for_friends() {
+        for shared in [true, false] {
+            let (mut app, _) = test_app();
+            let (client, asked) = answering("200 OK", serde_json::json!({}));
+            app.client = client;
+            let sharing = tapedeck_core::Sharing { server: true, backrooms: false };
+            let _ = app.update(so(crate::social::Msg::Friends(Ok(tapedeck_core::Friends { sharing, ..Default::default() }))));
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            let _ = app.update(Message::Tick(Instant::now()));
+            if !shared {
+                let _ = app.update(so(crate::social::Msg::ShareListening(false)));
+            }
+            let _ = run(app.update(Message::SignOut), 1);
+            let sent = asked.lock().unwrap().clone();
+            let lines: Vec<&str> = sent.iter().map(|(line, _)| line.as_str()).collect();
+            if !shared {
+                assert_eq!(lines, ["POST /api/logout"], "sharing was turned off in the middle of the song");
+                continue;
+            }
+            assert_eq!(lines, ["POST /api/social/now", "POST /api/logout"]);
+            let now = &sent[0].1["now"];
+            assert!(now["video_id"] == "v1" && now["paused"] == true, "{now}");
+        }
     }
 
     /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.
@@ -8850,6 +8890,22 @@ mod tests {
         let _ = app.view();
     }
 
+    /// A server as old as the one in 0.5.2 can't clear the taste or hand out the data: the app says so, as it does for the picture.
+    #[test]
+    fn an_older_server_says_what_it_needs_an_update_for() {
+        let (mut app, _) = test_app();
+        for (answer, said) in [
+            (Message::AvatarSaved(0, Err("server said 405".into())), "Update the server to use profile pictures."),
+            (Message::TasteReset(0, Err("server said 405".into())), "Update the server to clear your taste."),
+            (Message::DataExported(0, Err("server said 404".into())), "Update the server to download your data."),
+            (Message::TasteReset(0, Err("server said 500".into())), "Reset failed: server said 500"),
+            (Message::DataExported(0, Err("server said 500".into())), "Export failed: server said 500"),
+        ] {
+            let _ = app.update(answer);
+            assert_eq!(app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some(said));
+        }
+    }
+
     #[test]
     fn privacy_data_visitor_and_proxy_controls_roundtrip() {
         let (mut app, _) = test_app();
@@ -9444,6 +9500,46 @@ mod tests {
         ImportStarted { id: id.into(), name: "Today's Top Hits".into(), source: Some("spotify".into()), state: "importing".into(), total, truncated }
     }
 
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A server on this computer that answers every request the same, and what it was asked: ("POST /api/…", body).
+    fn answering(status: &'static str, answer: serde_json::Value) -> (Client, Asked) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", server.local_addr().unwrap()), Some("t".into())).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let size = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                let mut body = vec![0; size.unwrap_or(0)];
+                reader.read_exact(&mut body).unwrap();
+                let line = head.lines().next().unwrap_or("").trim_end_matches(" HTTP/1.1").to_owned();
+                log.lock().unwrap().push((line, serde_json::from_slice(&body).unwrap_or_default()));
+                let said = answer.to_string();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).unwrap();
+            }
+        });
+        (client, asked)
+    }
+
+    /// Run a Task as the app would: the first `n` messages it sends back.
+    fn run(task: Task<Message>, n: usize) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else { return Vec::new() };
+        let sent = stream.filter_map(|a| async move {
+            match a {
+                iced_runtime::Action::Output(m) => Some(m),
+                _ => None,
+            }
+        });
+        iced::executor::Default::new().unwrap().block_on(sent.take(n).collect())
+    }
+
     /// The link `my_list` was imported from.
     const LINK: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
 
@@ -9554,19 +9650,52 @@ mod tests {
         assert_eq!(app.my_playlist.ready().map(|p| p.state.as_str()), Some("ready"));
     }
 
+    /// A stopped import is a playlist like any other: people rename it, share it and add songs. Retry has the server
+    /// fill up that one. A server that makes a new one instead (an older version) doesn't cost them the first.
     #[test]
-    fn a_failed_import_retries_in_place() {
+    fn retry_fills_up_the_stopped_import_and_deletes_nothing() {
+        for made in ["td-old", "td-new"] {
+            let (mut app, _) = test_app();
+            let answer = serde_json::json!({ "id": made, "name": "Leg day", "source": "spotify", "state": "importing", "total": 50 });
+            let (client, asked) = answering("201 Created", answer);
+            app.client = client;
+            let _ = app.update(Message::Go(Route::Library));
+            let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
+            let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
+            assert_eq!(app.playlist_notes(), [Note::Failed]);
+            let _ = app.view();
+            let retry = app.retry(app.open_playlist().unwrap()).expect("Retry is live");
+            let started = run(app.update(retry), 1).remove(0);
+            // The answers to the list and the page, then the toast's end.
+            let _ = run(app.update(started), 3);
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked[0], ("POST /api/my/playlists/import".to_owned(), serde_json::json!({ "link": LINK, "into": "td-old" })));
+            assert!(asked.iter().all(|(line, _)| !line.starts_with("DELETE")), "{asked:?}");
+            assert_eq!(app.route, Route::MyPlaylist(made.into()));
+            if made == "td-old" {
+                assert_eq!(app.playlist_notes(), [Note::Importing(3, Some(50))]);
+            }
+            let _ = app.update(Message::Back);
+            assert_eq!(app.route, if made == "td-old" { Route::Library } else { Route::MyPlaylist("td-old".into()) });
+        }
+    }
+
+    /// One import at a time: the refusal says what to do, and that is what the person has to read.
+    #[test]
+    fn a_refused_import_shows_the_servers_words() {
+        const SAID: &str = "A playlist is still importing. Wait for it to finish, then paste the next link.";
         let (mut app, _) = test_app();
-        let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
-        let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
-        assert_eq!(app.playlist_notes(), [Note::Failed]);
-        let _ = app.view();
-        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
-        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
-        // Back skips the deleted playlist.
-        let _ = app.update(Message::Back);
-        assert_eq!(app.route, Route::Library);
+        app.client = answering("409 Conflict", serde_json::json!({ "error": SAID })).0;
+        let refused = run(app.update(Message::ImportLink(LINK.into(), None)), 1).remove(0);
+        let _ = app.update(refused);
+        assert!(toast_is(&app, &format!("Can't import that link: {SAID}")), "{:?}", app.toast);
+        // The first run keeps the link in its field, so it has its own words.
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        app.onboarding.as_mut().unwrap().link = LINK.into();
+        let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
+        let _ = app.update(refused);
+        let import = &app.onboarding.as_ref().unwrap().import;
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
     }
 
     #[test]
@@ -9831,9 +9960,9 @@ mod tests {
         assert!(app.update(Message::ImportLink(LINK.into(), None)).units() > 0);
     }
 
-    /// Review findings 1 and 5: Retry is busy while it runs, and the old playlist goes before the list reloads.
+    /// Review finding 1: Retry is busy while it runs.
     #[test]
-    fn retry_is_busy_and_deletes_the_old_playlist_first() {
+    fn retry_is_busy_until_the_server_answers() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
         let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
@@ -9844,11 +9973,7 @@ mod tests {
         let _ = app.view();
         assert_eq!(app.update(Message::ImportLink(LINK.into(), Some("td-old".into()))).units(), 0);
         let list = app.pl_sync.list.0;
-        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
-        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
-        assert_eq!(app.pl_sync.list.0, list, "the list waits until the old playlist is deleted");
-        let _ = app.update(Message::OldDeleted("td-old".into(), Err("server said 500".into())));
-        assert!(toast_is(&app, "The stopped import is still in your playlists: server said 500"));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-old", 5, false))));
         assert_eq!(app.pl_sync.list.0, list + 1);
         assert!(app.pl_busy.is_empty());
         // A Retry whose import is refused frees the button.

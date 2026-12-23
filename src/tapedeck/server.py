@@ -472,7 +472,7 @@ async def r_my_playlist(request):
 
 async def r_my_playlist_import(request):
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"), data.get("into"))), 201)
 
 
 IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes

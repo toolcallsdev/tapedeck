@@ -621,6 +621,30 @@ fn the_menu_on_a_card_closes() {
     assert!(d.app.card_menu.is_none());
 }
 
+/// "Add to playlist" offers the playlists someone shared for editing, also to a person with many of their own, and never
+/// one shared for listening only.
+#[test]
+fn a_playlist_shared_for_editing_is_in_the_add_menu() {
+    use crate::social::Msg as So;
+    let shared = |id: &str, name: &str, role: &str| tapedeck_core::WithMe { id: Some(id.into()), name: name.into(), role: role.into(), ..Default::default() };
+    for own in [1, 12] {
+        let mut d = home(Size::new(1440.0, 900.0));
+        let mine = lists(&d.app, Ok((0..own).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+        let _ = d.app.update(mine);
+        let _ = d.app.update(so(So::WithMe(Ok(vec![shared("td-s", "Road trip", "editor"), shared("td-v", "Look only", "viewer")]))));
+        let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+        let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+        d.settle();
+        // The sidebar lists these names too: only what is inside the menu counts.
+        let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
+        assert!(in_menu("Road trip"), "beside {own} of their own");
+        assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
+        assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
+    }
+}
+
 /// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
 #[test]
 fn a_narrow_window_shows_the_menus_it_opens() {
@@ -779,6 +803,45 @@ fn search_and_messages_show_over_the_full_screen_player() {
     }
 }
 
+/// A server as old as the one in 0.5.2 answers a search on Spotify with YouTube's songs, and refuses one for playlists.
+/// Neither is offered there, nor still asked for when it was chosen on another server. 0.2.2 can do both, though it sends no
+/// role either and gives its version as 0.2.1, like the older ones: what it has more is the privacy settings.
+#[test]
+fn an_older_server_is_not_asked_for_spotify_or_playlists() {
+    for (role, privacy_settings) in [(Some("owner"), "200 OK"), (None, "200 OK"), (None, "403 Forbidden"), (None, "404 Not Found")] {
+        let new = privacy_settings != "404 Not Found";
+        let mut d = home(Size::new(1440.0, 900.0));
+        (d.app.client, _) = answering(privacy_settings, serde_json::json!({"visitor_reporting": true, "has_visitor_id": false}));
+        d.app.search_source = palette::SearchSource::Spotify;
+        d.app.palette.filter = Filter::Playlists;
+        let who = tapedeck_core::WhoAmI { scope: "owner".into(), account: "owner".into(), role: role.map(Into::into), ..Default::default() };
+        for answer in run(d.app.update(Message::WhoAmILoaded(0, Ok(who.clone()))), 1) {
+            let _ = d.app.update(answer);
+        }
+        if privacy_settings.starts_with("403") {
+            // A refusal asks who this is once more. That answer must not ask for the settings again, and so on for ever.
+            assert_eq!(d.app.update(Message::WhoAmILoaded(0, Ok(who))).units(), 0);
+        }
+        let asks = (d.app.search_source.api_value(), d.app.palette.filter.kind());
+        assert_eq!(asks, if new { ("spotify", Some("playlists")) } else { ("youtube", None) }, "{role:?}, {privacy_settings}");
+        d.app.route = Route::Settings;
+        d.settle();
+        assert_eq!(!d.find("Show videos in search").is_empty(), new, "{role:?}, {privacy_settings}");
+        d.app.route = Route::NowPlaying; // no page behind the pane that has these words
+        let _ = d.app.update(Message::CommandPalette(true));
+        d.settle();
+        assert!(!d.find("Albums").is_empty(), "the pane is open");
+        for word in ["Spotify", "Playlists"] {
+            assert_eq!(!d.find(word).is_empty(), new, "{word}, newer server: {new}");
+        }
+        d.app.palette.filter = Filter::Artists;
+        let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        let (key, modified_key) = (K::Named(Named::Tab), K::Named(Named::Tab));
+        let _ = d.app.update(Message::Key(keyboard::Event::KeyPressed { key, modified_key, physical_key, location: keyboard::Location::Standard, modifiers: Modifiers::default(), text: None, repeat: false }, false));
+        assert_eq!(d.app.palette.filter, if new { Filter::Playlists } else { Filter::All }, "\u{21e5} goes on to the next filter on screen");
+    }
+}
+
 /// Return in the command pane is for what is typed: before its results are in, it neither pastes what is on the clipboard
 /// over it nor opens what the search before it found. The pane's shortcuts wait too.
 #[test]
@@ -853,6 +916,22 @@ fn every_page_comes_to_rest() {
             assert!(d.settle() < 60, "{size:?} {r:?} after a hover");
             d.shot(&format!("{}-{:?}", size.width, std::mem::discriminant(&r)).replace(['(', ')', ' '], ""));
         }
+    }
+}
+
+/// The server cuts every import at 1,000 songs. Only a Spotify playlist may be explained with Spotify's own limit.
+#[test]
+fn a_long_youtube_playlist_is_not_blamed_on_spotify() {
+    const SPOTIFY_LIMIT: &str = "Spotify shows only the first 100 songs to apps without an account.";
+    for (source, says_spotify) in [("spotify", true), ("youtube", false)] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 1000, true))));
+        let list = MyPlaylist { source: Some(source.into()), ..my_list("td-1", "ready", 3, 0) };
+        let loaded = page(&d.app, "td-1", Ok(list));
+        let _ = d.app.update(loaded);
+        d.frame();
+        assert_eq!(!d.find(SPOTIFY_LIMIT).is_empty(), says_spotify, "{source}");
+        assert_eq!(!d.find("Tapedeck imports only the first 1,000 songs of a playlist.").is_empty(), !says_spotify, "{source}");
     }
 }
 

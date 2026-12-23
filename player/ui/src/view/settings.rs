@@ -183,11 +183,13 @@ impl App {
                 w::toggle(self.spatial, Some(Message::SetSpatial(!self.spatial))),
             ));
         }
-        playback.push(opt(
-            "Show videos in search",
-            Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),
-            w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
-        ));
+        if self.full_search {
+            playback.push(opt(
+                "Show videos in search",
+                Some("Songs people uploaded to YouTube, and ones that were never released".to_owned()),
+                w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
+            ));
+        }
         c = c.push(group("Playback", playback));
 
         let mut taste = Vec::new();

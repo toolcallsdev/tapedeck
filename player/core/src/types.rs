@@ -701,7 +701,7 @@ pub struct ImportStarted {
     /// Songs the link listed (the page shows "n of total" while matching).
     #[serde(default)]
     pub total: u32,
-    /// Spotify shows only the first 100 songs to apps without an account.
+    /// Songs were left out: Spotify shows apps without an account only the first 100, and Tapedeck takes at most 1,000.
     #[serde(default)]
     pub truncated: bool,
 }

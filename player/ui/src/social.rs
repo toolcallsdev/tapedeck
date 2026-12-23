@@ -113,6 +113,8 @@ pub struct Social {
     pub busy: bool,
     /// What was last said about this device: song, playing, and where it was when.
     told: Option<(String, bool, f64, Instant)>,
+    /// While the server counts a song on: the report that says it stopped.
+    pub(crate) stopped: Option<Value>,
 }
 
 impl Social {
@@ -282,8 +284,19 @@ impl App {
             json!({ "video_id": t.video_id, "title": t.title, "artist": t.artist_line(), "album": t.album, "cover": t.cover,
                     "position_ms": (at * 1000.0) as i64, "duration_ms": (length * 1000.0) as i64, "paused": !playing })
         });
+        // As paused, not `null`: that would also take down what another device of this person plays.
+        self.social.stopped = body.clone().filter(|_| playing).map(|mut b| {
+            b["paused"] = json!(true);
+            b
+        });
         let c = self.client().clone();
         Task::perform(async move { c.social_now(body).await.ok() }, |_| Message::Ignore)
+    }
+
+    /// The last report to send when the app ends in the middle of a song (`Client::social_now`). Without it the server
+    /// counts the song on until it ends.
+    pub fn stopped_report(&self) -> Option<&Value> {
+        self.social.stopped.as_ref()
     }
 
     // ------------------------------------------------------------ jams
@@ -529,6 +542,7 @@ impl App {
                     f.sharing.server = on;
                 }
                 self.social.told = None;
+                self.social.stopped = None;
                 Task::perform(async move { c.share_listening(on).await.map(|_| ()).map_err(words) }, move |r| back(s_, Msg::Listening(on, r)))
             }
             Msg::Listening(on, Ok(())) => {

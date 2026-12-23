@@ -2944,7 +2944,7 @@ impl App {
         }
         // A link they may do nothing with is searched for, like any other text.
         if let Some(link) = palette::spotify_link(&q).filter(|_| self.palette.import.is_some() || self.may().download) {
-            if matches!(self.search, Load::Loading | Load::Failed(_)) {
+            if matches!(self.search, Load::Loading) {
                 self.search = Load::Idle; // what was typed before: its answer is dropped, and that it failed is not about this link
             }
             if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
@@ -4373,7 +4373,6 @@ impl App {
                     self.history_list = Load::Ready(Vec::new());
                     self.layout_history();
                     self.feed = Load::Idle;
-                    self.feed_from = self.feed_seq + 1;
                     self.not_for_me = None;
                     if let Load::Ready(l) = &mut self.turned_down {
                         l.clear();

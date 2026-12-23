@@ -1670,7 +1670,7 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
 }
 // look: only to see how far an import is; the lists friends shared are not asked for again.
 async function loadPlaylists(look = false) {
-  const asked = TOKEN;
+  const asked = TOKEN, coming = (l) => l.some((p) => p.state === "importing");
   if (!look) loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
   try {
     const list = await api("/api/my/playlists");
@@ -1679,6 +1679,7 @@ async function loadPlaylists(look = false) {
     // Drawn again only when a row changes: it blinks every cover and drops a press. While songs come in, a row doesn't say how many.
     const inRows = (l) => JSON.stringify(l.map((p) => [p.id, p.name, p.state, p.covers, p.state === "importing" || p.count]));
     if (look && inRows(list) === inRows(MINE.list)) return;
+    if (coming(MINE.list) && !coming(list)) loadLibrary();  // an import is over: it may have brought likes too
     MINE.list = list;
     MINE.off = false;
   } catch (err) {
@@ -1687,7 +1688,7 @@ async function loadPlaylists(look = false) {
   } finally {
     if (TOKEN === asked) {
       clearTimeout(MINE.timer);  // while songs still come in, its row follows on every page
-      if (MINE.list.some((p) => p.state === "importing")) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
+      if (coming(MINE.list)) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
     }
   }
   document.body.classList.toggle("no-playlists", MINE.off);
@@ -2574,7 +2575,7 @@ function jobRow(j) {
 const meter = (share, full = false) => h("span", { class: `meter${full ? " full" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}%` }, h("i", { style: `width:${clamp(share) * 100}%` }));
 async function undo(j) {
   if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.added, "file")} it added to your library.`, "Delete files")) return;
-  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); if (routeName() === "activity") vActivity(); }
+  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); loadLibrary(); if (routeName() === "activity") vActivity(); }
   catch (err) { toast(err.message, true); }
 }
 let busyTimer = null, lastBusyAt = 0;
@@ -2587,6 +2588,7 @@ async function pollBusy(force = false) {
   try {
     const n = running(await api("/api/jobs?limit=20")).length;
     if (TOKEN !== asked) return;
+    if (!n && !$("#busy").hidden) loadLibrary();  // the last download is over
     $("#busy").hidden = $("#tab-badge").hidden = !n;  // downloads running: one quiet icon, and nothing when there are none
     $("#tab-badge").textContent = n || "";
     if (n) busyTimer = setTimeout(() => pollBusy(true), 4000);

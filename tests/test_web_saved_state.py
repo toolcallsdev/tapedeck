@@ -30,7 +30,7 @@ def const(name: str) -> str:
 
 # The server and the parts of the page that only draw. Timers run when a test says so.
 PAGE = """
-const server = { likes: new Set(), playlists: [], artists: [], items: [], job: null, up: true, saves: true };
+const server = { likes: new Set(), playlists: [], artists: [], items: [], owned: [], jobs: [], job: null, up: true, saves: true };
 const held = [];
 const hold = (path) => { let go; held.push([path, new Promise((r) => { go = r; })]); return go; };  // the next answer to `path` waits for go()
 const song = (id = "harbour0000", title = id[0].toUpperCase() + id.slice(1).replace(/0+$/, "")) => ({ kind: "song", video_id: id, title, artists: ["Juno Vale"], liked: server.likes.has(id) });
@@ -43,10 +43,10 @@ async function fetch(path, opts = {}) {
     const { track, event } = JSON.parse(opts.body);
     server.likes[event === "like" ? "add" : "delete"](track.video_id);
   }
-  const answer = { "/api/my/import": server.job, "/api/my/playlists": server.playlists, "/api/library": [],
+  const answer = { "/api/my/import": server.job, "/api/my/playlists": server.playlists, "/api/library": server.owned, "/api/jobs": server.jobs,
     "/api/likes": [...server.likes].map((id) => song(id)), "/api/my/playlists/td-1": { id: "td-1", name: "Road trip", items: server.items },
     "/api/social/playlists": { with_me: [] }, "/api/health": { name: "tapedeck", host: "mac" }, "/api/backrooms": { connected: true },
-    "/api/whoami": { scope: "owner", role: "owner", account: "maya", display_name: "Maya" },
+    "/api/jobs/1/undo": { removed: 1 }, "/api/whoami": { scope: "owner", role: "owner", account: "maya", display_name: "Maya" },
     "/api/profile": { playlists: [], top_artists: server.artists } }[path.split("?")[0]];
   return { ok: true, status: 200, json: async () => structuredClone(answer) };
 }
@@ -61,7 +61,7 @@ const element = () => ({ hidden: false, dataset: {}, shown: [], classList: { add
   querySelector: () => null, querySelectorAll: () => [], replaceChildren(...x) { this.shown = x; } });
 const h = (tag, attrs = {}, ...kids) => Object.assign(element(), { text: attrs.text, shown: kids });
 const words = (x) => (!x || typeof x === "string" ? x || "" : Array.isArray(x) ? x.map(words).join(" ") : `${x.text || ""} ${words(x.shown)}`);
-const parts = { "#offline": { hidden: true } }, $ = (s) => (parts[s] ||= element()), view = element();
+const parts = { "#offline": { hidden: true }, "#busy": { hidden: true } }, $ = (s) => (parts[s] ||= element()), view = element();
 const job = (state) => ({ state, total: 2, done: 1, playlists: 1, songs: { total: 1, done: 1, matched: 1 },
   likes: { total: 1, done: 1, matched: 1, added: 1 }, artists: { total: 0, done: 0, matched: 0 } });  // an import, as the server tells of it
 const hearts = [{ dataset: { like: "harbour0000" }, on: false }];
@@ -72,14 +72,14 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { on
 const goTo = async (hash) => { location.hash = hash; route(); await settle(); };
 let sidebar = [];  // Your Library, as it was last drawn
 const renderLibrary = () => { sidebar = libraryRows().map((r) => r.name); }, setHeart = (b, on) => { b.on = on; };
-for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "takeOffPage",
+for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "updateIn", "current", "takeOffPage",
   "drawMe", "drawTiles", "showField", "markLibrary", "icon", "tile", "mosaic", "art", "withMeHref", "pageHead", "moved",
   "songs", "songsAndTime", "roundButton", "moreButton",
   "offlineBannerText", "unreachableText", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection",
 ]) globalThis[name] = () => null;
 globalThis.CSS = { escape: String };
 let TOKEN = "maya", ME = null, HOST = "", pendingLink = null, viewSeq = 0, undo = null;
-let importSending = false, importTimer = null, adminTimer = null, activityTimer = null, healthTimer = null, healthInFlight = null;
+let importSending = false, importTimer = null, adminTimer = null, activityTimer = null, healthTimer = null, healthInFlight = null, busyTimer = null, lastBusyAt = 0;
 const said = [], toast = (words, isError = false, action = null) => { said.push(isError ? "error" : words); undo = action && action.fn; };
 const likesPage = [], vLikes = () => likesPage.push(server.likes.has("harbour0000"));  // Liked Songs asks for its list: is the song in it?
 let menu = [], played = [];
@@ -92,11 +92,11 @@ const n = String, plural = (x, what) => `${x} ${what}`, PHONE = () => false, all
 """
 CODE = "".join(map(const, (
     "MINE", "GONE", "LIB", "LIKED", "PRESSED", "SAVING", "DISLIKING", "isLiked", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport", "reachable", "isAdmin",
-    "SWR", "who", "openPlaylistId",
+    "SWR", "who", "openPlaylistId", "running", "artistsOf",
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
     "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "askLikes", "setOffline", "health", "checkHealth",
-    "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu", "dropFeedCache", "dropPlays",
+    "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu", "dropFeedCache", "dropPlays", "pollBusy",
 )))
 
 
@@ -128,6 +128,39 @@ def test_what_an_import_brought_shows_as_soon_as_it_is_done(meanwhile):
     assert got["sidebar"] == ["Liked Songs", "Downloads", "Road trip"]
     assert (got["likes"], got["heart"]) == (1, True)
     assert got["asksOn"] == 0, "and nobody asks for the import any more"
+
+
+def test_the_likes_of_an_import_begun_on_an_earlier_visit_show_when_it_is_over():
+    got = page("""
+    server.playlists = [{ id: "td-1", name: "Road trip", count: 1, created: 1, state: "importing" }];
+    start(); await settle();
+    const before = LIB.likes;
+    server.playlists[0].state = "ready";
+    server.likes.add("harbour0000");
+    await later();
+    console.log(JSON.stringify({ before, likes: LIB.likes, heart: hearts[0].on, asksOn: timers.size }));
+    """)
+    assert got == {"before": 0, "likes": 1, "heart": True, "asksOn": 0}
+
+
+def test_an_album_is_in_your_library_once_it_is_downloaded_and_gone_once_that_is_undone():
+    got = page("""
+    const ask = async () => true, routeName = () => "discover", undoDownload = """ + fn("undo").strip() + """;
+    start(); await settle();
+    const seen = [], look = () => seen.push([LIB.owned, sidebar]);
+    server.jobs = [{ id: 1, status: "running" }];
+    pollBusy(true); await settle();
+    look();
+    server.jobs[0].status = "done";
+    server.owned = [{ ...song(), album: "Night Ferry", album_id: "MPREb_1" }];
+    await later();
+    look();
+    server.owned = [];
+    await undoDownload(server.jobs[0]); await settle();
+    look();
+    console.log(JSON.stringify({ seen, asksOn: timers.size }));
+    """)
+    assert got == {"seen": [[0, ["Liked Songs", "Downloads"]], [1, ["Liked Songs", "Downloads", "Night Ferry"]], [0, ["Liked Songs", "Downloads"]]], "asksOn": 0}
 
 
 def test_nobody_asks_for_an_import_after_signing_out():

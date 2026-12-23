@@ -206,6 +206,33 @@ mod tests {
         assert_eq!((w.look(false), w.look(true)), (None, None));
     }
 
+    /// ALSA's own names for a sound card (`hw:`, `hdmi:`) mostly take whole-number samples only, and we send floats: what
+    /// the menu offers has to open. The cards here are ALSA's plugins with nothing behind them, set up by a file that
+    /// only this test's own process reads.
+    #[test]
+    fn a_card_that_takes_no_float_samples_is_not_offered() {
+        if std::env::var_os("TAPEDECK_TEST_CARDS").is_none() {
+            let card = |name: &str, what: &str| format!("pcm.{name} {{ {what} hint {{ show on description \"A test card\" }} }}\n");
+            let cards = card("td_float", "type null") + &card("td_whole", "type linear slave { pcm { type null } format S16_LE }");
+            let conf = std::env::temp_dir().join(format!("tapedeck-test-cards-{}.conf", std::process::id()));
+            std::fs::write(&conf, format!("<confdir:alsa.conf>\n{cards}")).unwrap();
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["a_card_that_takes_no_float_samples_is_not_offered", "--nocapture"])
+                .env("ALSA_CONFIG_PATH", &conf)
+                .env("TAPEDECK_TEST_CARDS", "1")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&conf);
+            assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            return;
+        }
+        let has = |list: &[String], name: &str| list.iter().any(|n| n == name);
+        let all: Vec<String> = cpal::default_host().output_devices().unwrap().filter_map(|d| d.name().ok()).collect();
+        assert!(has(&all, "td_float") && has(&all, "td_whole"), "ALSA lists the test cards: {all:?}");
+        let offered = names();
+        assert!(has(&offered, "td_float") && !has(&offered, "td_whole"), "offered: {offered:?}");
+    }
+
     /// Wired headphones pulled out of a laptop: the same sink, another port.
     #[test]
     fn a_jack_is_an_output_of_its_own() {

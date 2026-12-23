@@ -8085,6 +8085,17 @@ mod tests {
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
     }
 
+    /// Play on a computer without any speaker: the reason is the speaker, not the song.
+    #[test]
+    fn play_without_a_speaker_says_so() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().error = Some("no audio output device".into());
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.row_errors.get("v1").map(String::as_str), Some("There is no speaker to play on"));
+        assert!(app.toast_retry.is_some(), "no Retry offered");
+    }
+
     /// A song that fails, is left with Next, and fails again when it comes back is announced again.
     #[test]
     fn a_song_that_fails_again_is_announced_again() {

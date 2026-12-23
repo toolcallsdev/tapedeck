@@ -1228,6 +1228,48 @@ mod tests {
         assert_eq!(stream, Some(2));
     }
 
+    /// A picked speaker that is connected but will not open (another program holds it): a few tries, then the system
+    /// default plays, and goes on without being closed for another try. A new pick, or plugging it in again, tries again.
+    #[test]
+    fn a_picked_speaker_that_will_not_open_leaves_the_default_playing() {
+        let (mut p, _speaker) = player_and_speaker();
+        let look = |p: &NativePlayer, listed: &[&str], stream: &mut Option<String>, busy: bool| {
+            let listed: Vec<String> = listed.iter().map(|n| n.to_string()).collect();
+            let open = |name: String| if busy && name == "DAC" { Err("busy".to_owned()) } else { Ok(name) };
+            speaker_check(&p.speakers, &listed, Some("Speakers"), stream, |name| Some(name.to_owned()), open)
+        };
+        let both = ["Speakers", "DAC"];
+        let mut stream = None;
+        assert!(look(&p, &both, &mut stream, true));
+        p.set_output_device(Some("DAC".into()));
+        for _ in 0..5 {
+            look(&p, &both, &mut stream, true);
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+        assert!(!look(&p, &both, &mut stream, true), "the working speaker was closed for another try");
+        p.set_output_device(Some("DAC".into()));
+        assert!(look(&p, &both, &mut stream, false));
+        assert_eq!(stream.as_deref(), Some("DAC"));
+        // The same after it was away.
+        p.speakers.reopen.store(true, Ordering::Relaxed);
+        for _ in 0..5 {
+            look(&p, &both, &mut stream, true);
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"));
+        look(&p, &both[..1], &mut stream, false);
+        look(&p, &both, &mut stream, false);
+        assert_eq!(stream.as_deref(), Some("DAC"));
+    }
+
+    /// A computer without any speaker: Play has to say why nothing is heard, so a new song doesn't clear the reason.
+    #[test]
+    fn a_new_song_without_any_speaker_still_says_why() {
+        let (mut p, _speaker) = player_and_speaker();
+        *p.shared.error.lock().unwrap() = Some(NO_OUTPUT.to_owned());
+        p.load("http://127.0.0.1:9/never");
+        assert_eq!(p.error().as_deref(), Some(NO_OUTPUT));
+    }
+
     /// The whole decision in one place: the song pauses, the app hears which output went, and only while it played.
     #[test]
     fn an_output_going_away_pauses_and_says_which() {
@@ -1418,6 +1460,35 @@ mod tests {
         assert_eq!(cons.occupied_len(), 128, "paused playback must stop consuming samples");
     }
 
+    /// A 7.1 receiver or an audio interface plays stereo on its first two outputs only; a one-channel output (a
+    /// speakerphone) gets both sides.
+    #[test]
+    fn stereo_plays_on_the_front_pair_and_mono_gets_both_sides() {
+        // One frame of sound, then one of the decay after it.
+        let two_frames = |channels: usize| {
+            let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
+            let s = Shared::new(48_000);
+            s.playing.store(true, Ordering::Relaxed);
+            let mut cb = CallbackState::new();
+            cb.gain = 1.0;
+            prod.push_slice(&[0.5, -0.25]);
+            let mut out = vec![9.0f32; channels * 2];
+            cb.render(&mut out, channels, &mut cons, &s);
+            out
+        };
+        let stereo = two_frames(2);
+        assert_eq!(stereo[..2], [0.5, -0.25]);
+        for channels in [4, 6, 8] {
+            for (frame, pair) in two_frames(channels).chunks(channels).zip(stereo.chunks(2)) {
+                assert_eq!(&frame[..2], pair, "front pair of {channels}");
+                assert!(frame[2..].iter().all(|&v| v == 0.0), "the other speakers of {channels}: {frame:?}");
+            }
+        }
+        for (one, pair) in two_frames(1).iter().zip(stereo.chunks(2)) {
+            assert!((one - (pair[0] + pair[1]) / 2.0).abs() < 1e-6, "one channel got {one} of {pair:?}");
+        }
+    }
+
     #[test]
     fn stale_track_generation_is_rejected_by_producer() {
         let rb = HeapRb::<f32>::new(256);
@@ -1568,6 +1639,105 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         t.elapsed()
+    }
+
+    /// A player whose speaker is the test: each call plays 5 ms (a step of `wait`) and returns them.
+    fn player_and_speaker() -> (NativePlayer, impl FnMut() -> Vec<f32>) {
+        let (producer, mut consumer) = HeapRb::<f32>::new(RING_SAMPLES).split();
+        let p = NativePlayer {
+            shared: Arc::new(Shared::new(44_100)),
+            producer: Arc::new(Mutex::new(producer)),
+            current: None,
+            preloaded: None,
+            speakers: Arc::new(Speakers::new()),
+        };
+        let (shared, mut cb) = (p.shared.clone(), CallbackState::new());
+        let speaker = move || {
+            let mut out = vec![0.0f32; 220 * CHANNELS];
+            cb.render(&mut out, CHANNELS, &mut consumer, &shared);
+            out
+        };
+        (p, speaker)
+    }
+
+    /// Next, another song or sign-out while the decoder waits for bytes that don't come: the old song's threads end.
+    #[test]
+    fn a_song_left_while_it_waits_for_the_network_ends() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // The first second and a part of the next one's sound, then the connection drops for good.
+        p.load(&serve(FRAGMENTED, 6000, Duration::ZERO));
+        wait("the first second", 5.0, || {
+            speaker();
+            p.position() > 0.9
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let song = Arc::downgrade(&p.current.as_ref().unwrap().source);
+        p.stop();
+        wait("the old song's threads to end", 5.0, || song.upgrade().is_none());
+    }
+
+    /// The seek bar dragged to its right edge asks for exactly the song's length: the song is over, and a seek back
+    /// still plays.
+    #[test]
+    fn a_seek_to_the_very_end_ends_the_song() {
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        p.seek(p.duration().expect("the length is known once it plays"));
+        // Playing on instead, from at most the ring (4.4 s) ahead, would take 3 s or more.
+        wait("the song to end", 1.5, || {
+            speaker();
+            p.is_finished()
+        });
+        p.seek(1.0);
+        wait("the song to play from there", 5.0, || {
+            speaker();
+            (1.1..2.0).contains(&p.position())
+        });
+        assert!(!p.is_finished());
+    }
+
+    /// Another song is picked while no callback runs (AirPods still waking up, or the only headset switched off): once
+    /// the output is there the new song starts from its beginning, not with what was left of the old one.
+    #[test]
+    fn a_song_picked_before_the_output_is_up_does_not_start_with_the_old_one() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // A second of the old song is still buffered: loud, where the new one is a very quiet tone (peak 0.013).
+        p.producer.lock().unwrap().push_slice(&vec![0.5f32; 44_100 * CHANNELS]);
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(1000));
+        let mut loudest = 0.0f32;
+        wait("half a second of sound", 5.0, || {
+            loudest = speaker().iter().fold(loudest, |m, s| m.max(s.abs()));
+            p.position() > 0.5
+        });
+        assert!(loudest < 0.1, "the old song's sound came out under the new song: peak {loudest}");
+    }
+
+    /// A slow link: a seek past what has arrived waits for the download, and the position is the one asked for. A seek
+    /// back into what is already here replaces it at once.
+    #[test]
+    fn a_seek_back_replaces_one_that_waits_for_the_download() {
+        let (mut p, mut speaker) = player_and_speaker();
+        // Two of the eight seconds are here; the rest does not come while this runs.
+        p.load(&serve(FRAGMENTED, 7722, Duration::from_secs(20)));
+        wait("a second of the song", 5.0, || {
+            speaker();
+            p.position() > 1.0
+        });
+        p.seek(7.0);
+        std::thread::sleep(Duration::from_millis(400));
+        speaker();
+        let shown = p.position();
+        p.seek(0.2);
+        wait("the seek back into what is already here", 3.0, || {
+            speaker();
+            (0.3..0.9).contains(&p.position())
+        });
+        assert_eq!(shown, 7.0, "the position while the first seek waited");
     }
 
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this

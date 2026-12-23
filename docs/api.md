@@ -251,7 +251,7 @@ Only Tapedeck's own playlists (`td-…`), only by their owner.
 | `POST …/share {"role": "viewer"}` | Makes (or returns) the link: open, play, save a copy. Lives until you stop sharing |
 | `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule), counted from the last time it was asked for |
 | `POST …/share {"to": "backrooms", "friends": ["alice"]\|null}` | Sends a copy of the list to Backrooms. `null`: anyone in your Backrooms with the link. The server sends the new version when the list changes. 409 not linked, 502 not supported yet or no answer |
-| `PUT …/people/{id} {"role": …}` / `DELETE …/people/{id}` | Share with, change or remove one person on this server |
+| `PUT …/people/{id} {"role": …}` / `DELETE …/people/{id}` | Share with, change or remove one person on this server. Taking editing away from someone also ends the invite to edit (`invite` is null), so they can't use it to come back; the next one has a new code |
 | `DELETE …/share` | **Stop sharing**: every link dies, everyone loses it, the Backrooms copy is deleted. Copies people saved stay theirs |
 
 All of them answer the share object above. `backrooms.state` says whether you are linked; whether the Backrooms can take it yet is `backrooms` in `GET /api/social/friends` (`unsupported`: hide the button). Build a full link as `<server address the person uses>` + `path`.

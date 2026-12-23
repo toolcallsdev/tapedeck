@@ -14,6 +14,12 @@ final class Session {
     var turnedDown: [String: Bool] = [:]
     /// Hearts tapped on this phone, the same on every page.
     var hearts = Hearts()
+    /// Goes up when plays are taken out of the listening history on this phone: Home is made from them, so it starts over.
+    private(set) var clears = 0
+    func playsCleared() {
+        HomeFeedCache.clear()
+        clears += 1
+    }
     /// What this phone last told the server it plays; nil: nothing (`BackroomsLink`). Signing out takes back only that.
     @ObservationIgnored var told: NowPlaying?
 

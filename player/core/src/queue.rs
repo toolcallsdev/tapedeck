@@ -393,18 +393,26 @@ impl Queue {
     /// Add to the queue (`next` = play it right after the current song). Never makes a second copy.
     pub fn enqueue(&mut self, t: &Track, next: bool, position: f64) -> Vec<Effect> {
         let Some(id) = vid(t) else { return Vec::new() };
-        let Some(i) = self.current else { return self.play_list(std::slice::from_ref(t), 0, position) };
+        let Some(mut i) = self.current else { return self.play_list(std::slice::from_ref(t), 0, position) };
         if self.current().and_then(vid) == Some(id) {
             return vec![Effect::Toast(format!("Already playing: {}", t.title))];
         }
-        let found = self.tracks.iter().enumerate().position(|(k, x)| k != i && vid(x) == Some(id));
-        if found.is_some() && !next {
+        // Only a song still to come is in the queue already: one before the playing song never comes by itself.
+        let found = (i + 1..self.tracks.len()).chain(0..i).find(|&k| vid(&self.tracks[k]) == Some(id));
+        if found.is_some_and(|k| k > i) && !next {
             return vec![Effect::Toast(format!("Already in the queue: {}", t.title))];
         }
         // Chosen by hand, so it is the listener's from now on, also when Autoplay had picked it.
         self.auto.remove(id);
         if let Some(from) = found {
-            return self.play_next(from);
+            if next {
+                return self.play_next(from);
+            }
+            // Taken out from before the playing song and added like a new one, also for when shuffle goes off.
+            self.tracks.remove(from);
+            i -= 1;
+            self.current = Some(i);
+            self.unshuffled.retain(|v| v != id);
         }
         // Behind the listener's own songs and before Autoplay's picks, which are for when the queue ends.
         let own = self.tracks.iter().rposition(|t| vid(t).is_none_or(|v| !self.auto.contains(v))).map_or(0, |k| k + 1);

@@ -5,6 +5,7 @@ import secrets
 import threading
 from collections.abc import Callable
 
+from ..sealed import Key
 from ..service import Conflict, Deck, NotFound
 from ..store import OWNER
 from . import people
@@ -121,7 +122,8 @@ class Jams:
         if (now_in and now_in is not jam) or (visiting and (not far or visiting["id"] != ID + far.removeprefix(CODE))):
             raise Conflict("You are already in a jam. Leave it first")
 
-    def view(self, account: str, jam_id: str) -> dict:
+    def view(self, account: str, jam_id: str, key: Key | None = None) -> dict:
+        """What someone's app asks about once a second. `key`: what opens their listening history when it is encrypted."""
         people.check(account)
         if jam_id.startswith(ID):
             return self.visits.view(account, jam_id)
@@ -135,7 +137,7 @@ class Jams:
                     raise NotFound(NOT_IN)
             if pid and not jam.ended:
                 jam.touch(pid, self._now())  # looking is the heartbeat
-            return self._done(jam, who)
+            return self._done(jam, who, looks=pid == jam.host, key=key)
 
     def rev(self, jam_id: str) -> int:
         """Asked four times a second on the event loop while someone waits for news: no lock, no database."""
@@ -356,10 +358,11 @@ class Jams:
         """Asking this is no sign of life: a person's other devices ask it too, all day long."""
         return next((j for j in self._live() if j.find(who)), None)
 
-    def _done(self, jam: Jam, who: str) -> dict:
-        """Bring the jam up to now, keep it, and answer with this person's view."""
+    def _done(self, jam: Jam, who: str, looks: bool = False, key: Key | None = None) -> dict:
+        """Bring the jam up to now, keep it, and answer with this person's view. `looks`: it is the host's app that asks
+        (view), with their `key`."""
         self._settle(jam, self._now())
-        self._fill(jam)
+        self._fill(jam, looks, key)
         self._store(jam)
         return self._view(jam, who)
 
@@ -380,13 +383,11 @@ class Jams:
         if self._stored.get(jam.data["id"]) == jam.data["rev"] and not force:
             return
         self._stored[jam.data["id"]] = jam.data["rev"]
-        store = open_store(OWNER)
-        if self._secret(jam):
-            store.db.execute("DELETE FROM social_jams WHERE id=?", (jam.data["id"],))
-            store.db.commit()
-            return
-        store.db.execute("INSERT OR REPLACE INTO social_jams VALUES (?,?)", (jam.data["id"], json.dumps(jam.data)))
-        store.db.commit()
+        with open_store(OWNER)._write_tx() as db:  # asked inside: encryption can be turned on while this waits to write
+            if self._secret(jam):
+                db.execute("DELETE FROM social_jams WHERE id=?", (jam.data["id"],))
+            else:
+                db.execute("INSERT OR REPLACE INTO social_jams VALUES (?,?)", (jam.data["id"], json.dumps(jam.data)))
 
     def _secret(self, jam: Jam) -> bool:
         """Someone in it keeps their listening encrypted, and this queue is what they listen to: then the jam lives in
@@ -403,7 +404,7 @@ class Jams:
         store.db.commit()
 
     # ---- Autoplay --------------------------------------------------------------------------
-    def _fill(self, jam: Jam) -> None:
+    def _fill(self, jam: Jam, looks: bool, key: Key | None) -> None:
         """With one song or none left, ask what Autoplay would play for the host. Once per last song."""
         d = jam.data
         source, _, account = d["people"][jam.host]["who"].partition(":")
@@ -412,12 +413,14 @@ class Jams:
             return
         if d["filled"] and d["filled"][0] == last and now - d["filled"][1] < FILL_AGAIN:
             return
+        if not looks and open_store(account).encrypted:
+            return  # what they turned down can only be read with their key: their app comes with it in a second
         d["filled"] = [last, now]
         queued = [q["track"]["video_id"] for q in d["queue"]]
 
         def work():
             try:
-                picks = Deck("owner", account=account).autoplay(queued[-1], queued)
+                picks = Deck("owner", account=account, key=key if looks else None).autoplay(queued[-1], queued)
                 hidden = people.hides(open_store(account))  # the host's hidden artists stay hidden from guests
                 picks = [t for t in picks if t.get("video_id") and not hidden(t)]
             except Exception:

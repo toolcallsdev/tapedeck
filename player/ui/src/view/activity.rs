@@ -34,6 +34,11 @@ pub(crate) fn job_time(j: &Job, now: f64) -> String {
     }
 }
 
+/// Undo is for finished jobs that made files. The server refuses it while a job runs (409).
+fn can_undo(j: &Job) -> bool {
+    matches!(j.status.as_str(), "done" | "failed") && j.added != Some(0)
+}
+
 impl App {
     pub(crate) fn activity_view(&self) -> El<'_> {
         let head = page_head("Activity", "Downloads into your Navidrome library", Space::new().into());
@@ -100,8 +105,7 @@ impl App {
                 chips.into()
             }
         };
-        // Undo for finished jobs; the server refuses it (409) while a job runs.
-        let undo: El<'a> = if matches!(j.status.as_str(), "done" | "failed") {
+        let undo: El<'a> = if can_undo(j) {
             container(w::pill(None, "Undo", &[], if hovered { Pill::Secondary } else { Pill::Ghost }, true, Some(Message::UndoJob(j.id))))
                 .align_right(th::UNDO_COL)
                 .into()
@@ -143,6 +147,7 @@ mod tests {
             actor: None,
             total: 1,
             done: 0,
+            added: None,
             failed: 0,
             created: Some("2026-12-02T21:10:00+00:00".into()),
             finished: None,
@@ -152,5 +157,8 @@ mod tests {
         assert_eq!(job_time(&job("running"), created + 120.0), "Started 2 min ago");
         assert_eq!(job_time(&job("done"), created), crate::when::date_time(created));
         assert_eq!(status_glyph("failed"), (icon::WARNING, th::DANGER));
+        // Nothing to undo when every song was in the library already. An older server doesn't say.
+        assert_eq!([None, Some(0), Some(2)].map(|added| can_undo(&Job { added, ..job("done") })), [true, false, true]);
+        assert!(!can_undo(&job("running")));
     }
 }

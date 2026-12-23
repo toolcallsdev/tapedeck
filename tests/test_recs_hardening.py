@@ -1079,6 +1079,19 @@ def test_genius_pick_seeds_deduplicates_lead_artist_before_slicing():
     assert len({s["track"]["artists"][0] for s in seeds}) == 6
 
 
+def test_genius_pick_seeds_reaches_every_song_liked_as_much_as_the_others():
+    """Imported likes all score the same: the first lines of the export must not be the only favourites there are."""
+    import random
+
+    from tapedeck.genius import pick_seeds
+
+    scores = {f"l{i:010d}": {"score": 2.0, "track": {"title": f"L{i}", "artists": [f"Artist {i}"]}} for i in range(60)}
+    scores["p0000000000"] = {"score": 3.3, "track": {"title": "Played", "artists": ["Played Artist"]}}
+    pools = [{s["track"]["artists"][0] for s in pick_seeds(scores, random.Random(i), n=12, pool=12)} for i in range(50)]
+    assert len(set.union(*pools)) > 50
+    assert all("Played Artist" in p for p in pools), "a higher score still comes first"
+
+
 def test_genius_outside_overlap_skips_known_updates_by_key_and_enforces_deadline(tmp_path):
     import random
 

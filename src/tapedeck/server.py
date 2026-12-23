@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -414,17 +415,12 @@ def r_feed(request):
     _listener_tz(request)
     d = deck(request)
     feed = d.feed(refresh=request.query_params.get("refresh") == "1")
-    if d.store.encrypted:
-        rt.covers.warm_later(feed, get_fn=_cover_unkept if rt is service.default_runtime() else partial(rt.covers.get, keep=False))
-    elif rt is service.default_runtime():
-        _warm_later(feed)  # usually all cached already (the build warmed them); a refresh brings new ones
-    else:
-        rt.covers.warm_later(feed)
+    rt.covers.warm_later(feed, get_fn=_cover_for(rt, d.account))  # usually all cached already; a refresh brings new ones
     return ok(feed)
 
 
 def r_library(request):
-    return ok(deck(request).library(min(int(request.query_params.get("limit", 200)), 1000)))
+    return ok(deck(request).library(int(request.query_params.get("limit", 200))))
 
 
 async def r_playlist_items(request):
@@ -696,8 +692,12 @@ async def r_rules(request):
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).rules()))
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"),
-                                                          data.get("label"))), 201)
+
+    def add():
+        rule = deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"), data.get("label"))
+        backrooms.recheck(request.state.account)
+        return rule
+    return ok(await _thread(add), 201)
 
 
 async def r_permissions(request):
@@ -1535,12 +1535,15 @@ def _cover_disk_prune(d: Path, keep: int = COVER_DISK_MAX) -> int:
     return _DEFAULT_COVERS.disk_prune(d, keep=keep)
 
 
-def _cover(u: str, keep: bool = True) -> tuple[bytes, str, str] | str:
+def _cover(u: str, keep: Callable[[], bool]) -> tuple[bytes, str, str] | str:
     return _DEFAULT_COVERS.get(u, fetch_fn=_fetch_cover, keep=keep)
 
 
-def _cover_unkept(u: str) -> tuple[bytes, str, str] | str:
-    return _cover(u, keep=False)
+def _cover_for(rt, account: str) -> Callable[[str], tuple[bytes, str, str] | str]:
+    """How this person's pictures are fetched. Whether one may stay on disk is asked when it has come, not before: they
+    can encrypt their listening history meanwhile."""
+    return partial(_cover if rt is service.default_runtime() else rt.covers.get,
+                   keep=lambda: not Store(account=account).encrypted)
 
 
 def r_cover(request):
@@ -1548,11 +1551,7 @@ def r_cover(request):
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
-    private = Store(account=request.state.account).encrypted
-    if rt is service.default_runtime():
-        got = _cover_unkept(u) if private else _cover(u)
-    else:
-        got = rt.covers.get(u, keep=not private)
+    got = _cover_for(rt, request.state.account)(u)
     if isinstance(got, str):
         return ok({"error": got}, 502)
     data, ctype, etag = got
@@ -1562,12 +1561,10 @@ def r_cover(request):
     return Response(data, media_type=ctype, headers=headers)
 
 
-def warm_covers(feed: dict, size: int = CARD_PX) -> int:
-    return _DEFAULT_COVERS.warm(feed, size=size, get_fn=_cover)
-
-
-def _warm_later(feed: dict) -> None:
-    _DEFAULT_COVERS.warm_later(feed, get_fn=_cover)
+def warm_covers(feed: dict, size: int = CARD_PX, rt=None) -> int:
+    """The pictures of the owner's feed, at start."""
+    rt = rt or service.default_runtime()
+    return rt.covers.warm(feed, size=size, get_fn=_cover_for(rt, OWNER))
 
 
 # ---- errors ----------------------------------------------------------------------------------
@@ -1727,15 +1724,13 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                     feed = d.feed()
                 finally:
                     d.close()
-                if rt is service.default_runtime():
-                    warm_covers(feed)
-                else:
-                    rt.covers.warm(feed)
+                warm_covers(feed, rt=rt)
             threading.Thread(target=lambda: _quiet(_prewarm_feed), daemon=True).start()
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        upkeep = [backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
+        upkeep = [service.learn_hidden_albums(stop, rt),
+                  backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
                   app.state.social.start(stop)]
         mcp_shutdown = anyio.Event()
         try:
@@ -1748,6 +1743,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         finally:
             lazy_mcp.detach()
             stop.set()
+            service.stop_imports()
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()

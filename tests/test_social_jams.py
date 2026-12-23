@@ -1,4 +1,6 @@
 """Jams on one server: one queue, one clock, several people."""
+import json
+
 import pytest
 from social_kit import AGENT, OWNER, World, now, song
 from starlette.testclient import TestClient
@@ -336,6 +338,25 @@ def test_nothing_private_travels_with_a_song(world):
     assert "path" not in t and t["liked"] is False and t["cover"] is None and len(t["title"]) == 300 and t["duration"] is None
 
 
+def test_a_song_with_half_an_emoji_does_not_break_the_jam(world):
+    """A request can carry half a character as an escape; no answer can, so nobody would hear from the jam again."""
+    half = "\ud83d"
+    path = together(world, A)
+
+    def add(song):
+        return world.client.post(f"{path}/act", headers={**world.omar.headers, "Content-Type": "application/json"},
+                                 content=json.dumps({"type": "add", "tracks": [song]})).status_code
+    assert add({**B, "title": f"Party \U0001f389{half}", "artists": [f"Band {half}"], "album": f"Album {half}",
+                "cover": f"{B['cover']}{half}", "duration": 200.5}) == 200
+    assert add({**C, "title": half}) == 400, "no title is left"
+    for person in (world.sara, world.omar):
+        _, added = person.ok("GET", path)["queue"]
+        t = added["track"]
+        assert (t["title"], t["artists"], t["album"], t["cover"]) == ("Party \U0001f389", ["Band"], "Album", B["cover"])
+        assert type(t["duration"]) is int, "the desktop app reads whole seconds"
+        assert person.ok("GET", "/api/jams")
+
+
 # ---- found in review -------------------------------------------------------------------------
 def test_songs_you_hid_never_enter_a_jam(world):
     world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Artist A", "label": "Artist A"})
@@ -402,6 +423,23 @@ def test_autoplay_that_comes_late_or_fails_first_still_carries_on(world, deck_en
     work.pop()()
     got = world.sara.ok("GET", path)
     assert (got["paused"], playing(got)) == (False, "Radio 0")
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
+def test_autoplay_leaves_out_what_the_host_turned_down(world, deck_env, encrypted):
+    deck_env.radio = lambda vid, limit=25: [deck_env._t(B["video_id"], "Song B", "Artist B"),
+                                            *(deck_env._t(f"radio{i:06d}", f"Radio {i}", f"Band {i}") for i in range(4))]
+    world.social.jams.spawn = lambda work: work()
+    Store().set_login("sara", "sara", "a-long-password")
+    signed_in = world.client.post("/api/login", json={"username": "sara", "password": "a-long-password"}).json()["token"]
+    world.sara.headers = {"Authorization": f"Bearer {signed_in}"}
+    world.sara.ok("POST", "/api/events", {"track": B, "event": "dislike"})
+    if encrypted:  # only her own app can open what she turned down: not Omar's, whoever of them asks first
+        world.sara.ok("PUT", "/api/privacy/encryption", {"on": True, "password": "a-long-password"})
+    path = together(world, A)
+    assert "Song B" not in titles(world.omar.ok("GET", path))
+    world.clock.tick(1)
+    assert titles(world.sara.ok("GET", path)) == ["Song A", "Radio 0", "Radio 1", "Radio 2", "Radio 3"]
 
 
 def test_a_new_person_never_steps_into_a_deleted_persons_jam(world):

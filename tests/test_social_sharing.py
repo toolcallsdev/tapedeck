@@ -1,4 +1,6 @@
 """Sharing a playlist with people on this server: by link, by name, and editing it together."""
+import json
+
 import pytest
 from social_kit import World, song
 
@@ -203,6 +205,18 @@ def test_where_a_list_came_from_stays_with_its_owner(world):
     assert own["source_url"].endswith("si=mine") and own["missed"] == ["Secret — Hidden Artist"]
 
 
+def test_only_the_owner_is_told_that_an_import_stopped(world):
+    """The apps offer a Retry with it, which needs the link only the owner gets."""
+    store = Store(account="sara")
+    pid = store.create_playlist("Imported", source="spotify", source_url="https://open.spotify.com/playlist/x", state="importing")
+    world.omar.ok("POST", f"/api/social/shared/{link(world.sara, pid)['code']}/join")
+    states = []
+    for state in ("importing", "failed"):
+        store.set_playlist_state(pid, state)
+        states.append([p.ok("GET", f"/api/my/playlists/{pid}")["state"] for p in (world.omar, world.sara)])
+    assert states == [["importing", "importing"], ["ready", "failed"]]
+
+
 def test_a_viewer_code_never_takes_editing_away(world, mix):
     world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix, 'editor')['code']}/join")
     assert world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix)['code']}/join")["role"] == "editor"
@@ -228,3 +242,31 @@ def test_a_song_cannot_carry_a_cover_that_is_not_a_web_picture(deck_env):
     w.sara.ok("POST", f"/api/playlists/{pid}/items", {"track": song("b"), "slot": 9})
     covers = [i["track"].get("cover") for i in w.sara.ok("GET", f"/api/my/playlists/{pid}")["items"]]
     assert covers == [None] * 5 + [song("b")["cover"]]
+
+
+HALF = "\ud83d"  # half an emoji: a request can carry it as an escape, no answer can
+
+
+def test_a_song_goes_into_a_playlist_as_every_app_can_read_it(world, mix):
+    """Whatever someone invited to edit sends, the owner can still open the list and download their data."""
+    world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix, 'editor')['code']}/join")
+    odd = [{"title": f"Hi {HALF}", "artists": [f"Some {HALF}", HALF], "album": f"One {HALF}", "duration": 200.5},
+           {"title": "Hi", "cover": f"https://lh3.googleusercontent.com/{HALF}", "artist_ids": [f"UC{HALF}", 7], "duration": "3:20"},
+           {"title": "Hi", "album": {"name": "One"}, "album_id": 2 ** 63, "artist_id": 7, "playlist_id": [1], "duration": float("nan")}]
+    for n, track in enumerate(odd):
+        r = world.client.post(f"/api/playlists/{mix}/items", headers={**world.omar.headers, "Content-Type": "application/json"},
+                              content=json.dumps({"track": {**track, "video_id": "cde"[n] * 11}, "slot": 2 + n}))
+        assert r.status_code == 201, r.text
+    got = [i["track"] for i in world.sara.ok("GET", f"/api/my/playlists/{mix}")["items"]][2:]
+    assert [(t["title"], t["artists"], t["album"], t["duration"]) for t in got] == [
+        ("Hi", ["Some"], "One", 200), ("Hi", [], None, None), ("Hi", [], None, None)]
+    assert (got[1]["cover"], got[1]["artist_ids"]) == ("https://lh3.googleusercontent.com/", ["UC", None])
+    assert [got[2][k] for k in ("album_id", "artist_id", "playlist_id")] == [None] * 3
+    assert len(world.sara.ok("GET", "/api/export")["playlists"][0]["items"]) == 5
+
+
+def test_a_songs_title_keeps_its_words_apart_and_is_never_empty(world, mix):
+    path = f"/api/playlists/{mix}/items"
+    world.sara.ok("POST", path, {"track": {**song("c"), "title": "Side\tA\nLive"}, "slot": 9})
+    assert world.sara.ok("GET", f"/api/my/playlists/{mix}")["items"][-1]["track"]["title"] == "Side A Live"
+    assert world.sara.refused("POST", path, {"track": {**song("d"), "title": " \t "}, "slot": 9})[0] == 400

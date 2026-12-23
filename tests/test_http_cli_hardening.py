@@ -125,6 +125,25 @@ def test_cli_get_enforces_agent_download_permission_and_honors_scan(deck_env, mo
     assert scanned == [True]
 
 
+def test_cli_status_lists_the_downloads_for_an_agent_too(deck_env, tmp_path, monkeypatch, capsys):
+    from tapedeck import cli
+    from tapedeck.library import Log
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    log = Log()
+    job = log.new_job("A download")
+    log.add(job, "aaaaaaaaaaa", None, tmp_path / "road.m4a", {"title": "Open Road", "artist": "Someone"})
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    cli.main(["status"])
+    seen = capsys.readouterr().out
+    assert "1 file(s)" in seen and f"job {job} " in seen and str(tmp_path / "road.m4a") in seen
+
+    monkeypatch.setenv("CLAUDECODE", "1")  # Claude Code sets it by itself
+    cli.main(["status"])
+    assert capsys.readouterr().out == "1 file(s) downloaded\n  Open Road — Someone\n"  # no job number, no path
+
+
 def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monkeypatch):
     import stat
 

@@ -2,6 +2,7 @@
 Recently played nor a Jump back in row, though it knows every play."""
 import time
 
+from social_kit import Clock, World, song
 from starlette.testclient import TestClient
 
 from tapedeck import service
@@ -93,3 +94,39 @@ def test_a_play_stored_without_a_title_cannot_break_the_apps(deck_env, monkeypat
     with _client(monkeypatch) as c:
         shelves = _feed(c)[0].values()
         assert all(isinstance(t["title"], str) and t["title"] for s in shelves for t in s["items"])
+
+
+def test_nor_can_it_break_any_other_page(deck_env, monkeypatch):
+    """Friends, Profile and Home leave such a play out. Pages that list everything give the song a name, and playing it
+    from there asks again for the real one."""
+    monkeypatch.setattr(service, "prefetch", lambda ids: 0)
+    w = World(clock=Clock(time.time() - 5))  # plays are stored at the real time
+    w.sara.ok("PUT", "/api/social/settings", {"share_listening": True})
+    bare, no_name = {"video_id": "bareplay001"}, "Unknown song"
+
+    def say(event, track):
+        w.sara.ok("POST", "/api/events", {"track": track, "event": event})
+
+    def titles(path, *at):
+        got = w.sara.ok("GET", path)
+        for k in at:
+            got = got[k]
+        return [t["title"] for t in got]
+
+    def nothing(video_id):
+        raise LookupError(video_id)
+    with monkeypatch.context() as m:
+        m.setattr(deck_env, "song", nothing)
+        for event, track in (("play", song("a")), ("play", bare), ("like", bare)):
+            say(event, track)
+        assert [f["track"]["title"] for f in w.omar.ok("GET", "/api/social/friends")["friends"]] == ["Song A"]
+        assert titles("/api/profile", "recent") == titles("/api/profile", "top_songs") == ["Song A"]
+        assert titles("/api/history") == [no_name, no_name, "Song A"]
+        assert titles("/api/likes") == [no_name]
+        seen = w.owner.ok("GET", "/api/admin/overview")
+        assert [p["track"]["title"] for p in seen["now_playing"]] == [no_name]
+        assert [e["track"]["title"] for e in seen["activity"] if e["what"] == "play"] == [no_name, "Song A"]
+        say("dislike", bare)
+        assert [d["track"]["title"] for d in w.sara.ok("GET", "/api/dislikes")] == [no_name]
+    say("like", w.sara.ok("GET", "/api/history")[0])
+    assert titles("/api/likes") == ["A song"]

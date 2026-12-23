@@ -198,6 +198,17 @@ def test_keepalive_holds_a_playing_song_until_its_end(wire):
     assert len(wire.calls) == 3
 
 
+def test_a_song_from_before_the_server_slept_is_not_shown_after_it_wakes(wire, monkeypatch):
+    clock = {"time": 1_800_000_000.0, "monotonic": 5000.0}
+    monkeypatch.setattr(backrooms, "time", SimpleNamespace(time=lambda: clock["time"], monotonic=lambda: clock["monotonic"]))
+    backrooms.Store().set_backrooms(LINK)
+    assert backrooms.report("owner", SONG) == {"shared": True}
+    clock["time"] += 9 * 3600  # asleep: only the clock on the wall goes on
+    for k in clock:
+        clock[k] += 101
+    assert backrooms.tick() == 0 and len(wire.calls) == 1, "it ended hours ago"
+
+
 def test_infinite_numbers_are_a_400_not_a_crash(client, wire):
     client.put("/api/backrooms", headers=H, json=LINK)
     raw = '{"now": {"video_id": "dQw4w9WgXcQ", "title": "t", "position_ms": Infinity, "paused": false}}'
@@ -318,7 +329,7 @@ def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client
     now(client, SONG)
     assert now(client, other).json() == {"shared": False}
     assert [b["title"] for _, _, _, b in wire.calls] == ["Never Gonna"]
-    assert backrooms.tick(clock=time.monotonic() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
+    assert backrooms.tick(clock=time.time() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
     now(client, {**SONG, "paused": True})
     now(client, other)
     assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"

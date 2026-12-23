@@ -9019,6 +9019,7 @@ mod tests {
             (Message::TasteReset(0, Ok(Default::default())), true),
         ] {
             let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
             let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
             assert_eq!(app.side_artists.len(), 1);
             // The server has nothing played any more: Home and Profile both read this.

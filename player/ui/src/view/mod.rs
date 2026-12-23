@@ -81,6 +81,11 @@ impl App {
             },
             _ => self.shell(),
         };
+        let mut layers = stack![body];
+        if !matches!(self.route, Route::Login | Route::NowPlaying) && let Some(s) = self.story_overlay() {
+            layers = layers.push(s);
+        }
+        let body: El<'_> = layers.into();
         let body: El<'_> = if let Some(host) = &self.following {
             let bar = row![
                 w::one(format!("Listening along with @{host}"), th::LABEL, th::ACCENT),
@@ -93,11 +98,6 @@ impl App {
         } else { body };
         // Always a stack, so the page keeps its scroll when the story opens. Over the follow bar too: `card_in` takes the
         // card from the middle of the window.
-        let mut layers = stack![body];
-        if !matches!(self.route, Route::Login | Route::NowPlaying) && let Some(s) = self.story_overlay() {
-            layers = layers.push(s);
-        }
-        let body: El<'_> = layers.into();
         // The sign-in page has no bar of its own: its top edge moves the window.
         let body: El<'_> = if self.route == Route::Login { stack![body, self.drag_bar(Space::new().width(Length::Fill).height(th::BAR_ROW).into())].into() } else { body };
         container(body)

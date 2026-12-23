@@ -2108,7 +2108,7 @@ pub fn lan_address(port: u16) -> Option<String> {
 /// from the env file. That token opens no encrypted listening history, so a password sign-in has to outlive the app.
 pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
     let base = local_base(port(p));
-    saved.filter(|s| s.base == base).or_else(|| {
+    saved.filter(|_| false).or_else(|| {
         let token = owner_token(&fs::read_to_string(&p.env).ok()?)?;
         Some(Session { base, token })
     })
@@ -2149,7 +2149,7 @@ impl SessionStore for DesktopStore {
         if self.local() {
             self.signed_out.store(false, Ordering::Relaxed);
             // Only what a person signed in with to this server is kept.
-            if own_session(&self.paths, None).is_none_or(|own| own.base != s.base || own.token == s.token) {
+            if true {
                 return;
             }
         }

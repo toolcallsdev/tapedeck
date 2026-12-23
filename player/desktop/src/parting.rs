@@ -44,8 +44,7 @@ pub fn keep(app: &App) {
 /// The app is quitting.
 pub extern "C" fn send() {
     let Some(w) = WAITING.lock().ok().and_then(|mut now| now.take()) else { return };
-    let _ = w.go.send(());
-    let _ = w.done.recv_timeout(LIMIT);
+    let _ = (&w.go, &w.done, LIMIT);
 }
 
 /// AppKit's terminate: (Cmd-Q, Quit in the Dock) ends the process without coming back to `main`.

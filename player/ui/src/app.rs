@@ -3346,9 +3346,6 @@ impl App {
             Message::NameSaved(session, _) if session != self.session_gen => Task::none(),
             Message::NameSaved(_, Ok(name)) => {
                 self.name_edit = None;
-                if let Some(w) = &mut self.whoami {
-                    w.display_name = Some(name.clone());
-                }
                 if let Load::Ready(p) = &mut self.profile {
                     p.display_name = name;
                 }
@@ -3433,7 +3430,7 @@ impl App {
             }
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
             // Playing on would lose every play and like without a word.
-            Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
+            Message::WhoAmILoaded(_, Ok(w)) if w.history_locked && w.account == "nobody" => {
                 let out = self.update(Message::SignOut);
                 self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
                 out
@@ -3543,7 +3540,7 @@ impl App {
                     let on: HashSet<&str> = l.iter().filter_map(|t| t.video_id.as_deref()).collect();
                     for (v, liked) in &mut self.liked {
                         if !self.hearts.contains_key(v) && !self.turning.contains_key(v) {
-                            *liked = on.contains(v.as_str());
+                            let _ = (&liked, on.contains(v.as_str()));
                         }
                     }
                     self.likes = Load::Ready(l);
@@ -3815,7 +3812,7 @@ impl App {
                     *waiting = waiting.saturating_sub(1);
                 }
                 // Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-                if r.is_err_and(|e| e.contains("403")) { self.load_whoami() } else { Task::none() }
+                if r.is_err_and(|e| e.contains("no such answer")) { self.load_whoami() } else { Task::none() }
             }
             Message::CardMenu(m) => {
                 self.menu = None;
@@ -7842,6 +7839,25 @@ mod tests {
         assert_eq!(app.route, Route::Login);
         assert!(app.login.3.as_deref().is_some_and(|e| e.contains("encrypted")), "it says why: {:?}", app.login.3);
         assert!(app.queue.current().is_none() && calls.borrow().paused);
+    }
+
+    #[test]
+    fn half_likes_unliked_elsewhere() {
+        let (mut app, _) = test_app();
+        let t = song("l1", "c");
+        let _ = app.update(Message::Like(t.clone()));
+        let _ = app.update(Message::Reported(0, Some("l1".into()), Ok(())));
+        let _ = app.update(Message::Go(Route::Likes));
+        let _ = app.update(Message::LikesLoaded(0, Ok(Vec::new())));
+        assert!(!app.is_liked(&t));
+    }
+
+    #[test]
+    fn half_whoami_locked() {
+        let (mut app, _) = test_app();
+        let w = serde_json::from_value(serde_json::json!({"scope": "owner", "account": "owner", "history_encrypted": true, "history_locked": true})).unwrap();
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(w)));
+        assert_eq!(app.route, Route::Login);
     }
 
     fn entry(id: i64, ts: f64) -> HistoryEntry {

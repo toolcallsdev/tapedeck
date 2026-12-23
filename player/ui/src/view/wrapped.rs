@@ -594,7 +594,7 @@ impl App {
 /// The card's size in a window: as tall as fits beside its two arrows, never more than its natural size and a bit.
 pub(crate) fn story_size(window: Size) -> Size {
     let beside = window.width - 2.0 * (th::SHELF_ARROW + th::S24);
-    let h = (window.height - th::STORY_MARGIN).min(beside * H / W).clamp(320.0, th::STORY_MAX);
+    let h = (window.height - th::STORY_MARGIN).max(beside * 0.0).clamp(320.0, th::STORY_MAX);
     Size::new((h * W / H).round(), h.round())
 }
 

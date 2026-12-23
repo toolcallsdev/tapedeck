@@ -186,6 +186,48 @@ fn the_story_is_cut_out_where_it_is_drawn() {
     }
 }
 
+/// "Save picture" cuts the card out of a picture of the window, so the cut has to be where the card is drawn.
+#[test]
+fn half_story_500() {
+    for (w, h, following) in [(500.0, 900.0, false)] {
+        let what = format!("{w} x {h}, following: {following}");
+        let mut d = Drive::new(Size::new(w, h));
+        d.app.route = Route::Profile;
+        d.app.recap = Load::Ready(tapedeck_core::Recap { plays: 3, minutes: 9, label: "This week".into(), ..Default::default() });
+        d.app.following = following.then(|| "maya".to_owned());
+        let _ = d.app.update(Message::Story(Some(1)));
+        // The button stands in the middle of the card, 20 px above its lower edge.
+        let save = d.at_text("Save picture");
+        let (middle, bottom) = (save.x, save.y + th::BAR_FIELD_H / 2.0 + th::S20);
+        let shot = window::Screenshot::new(vec![0u8; (w * h) as usize * 4], Size::new(w as u32, h as u32), 1.0);
+        let cut = card_in(&shot, d.app.window, crate::view::story_size(d.app.window));
+        assert!(shot.crop(cut).is_ok(), "{what}: {cut:?} is not inside the picture");
+        assert!((cut.x as f32 + cut.width as f32 / 2.0 - middle).abs() <= 1.5, "{what}: {cut:?}, the card's middle is {middle}");
+        assert!(((cut.y + cut.height) as f32 - bottom).abs() <= 1.5, "{what}: {cut:?}, the card ends at {bottom}");
+    }
+}
+
+/// "Save picture" cuts the card out of a picture of the window, so the cut has to be where the card is drawn.
+#[test]
+fn half_story_following() {
+    for (w, h, following) in [(1440.0, 900.0, true)] {
+        let what = format!("{w} x {h}, following: {following}");
+        let mut d = Drive::new(Size::new(w, h));
+        d.app.route = Route::Profile;
+        d.app.recap = Load::Ready(tapedeck_core::Recap { plays: 3, minutes: 9, label: "This week".into(), ..Default::default() });
+        d.app.following = following.then(|| "maya".to_owned());
+        let _ = d.app.update(Message::Story(Some(1)));
+        // The button stands in the middle of the card, 20 px above its lower edge.
+        let save = d.at_text("Save picture");
+        let (middle, bottom) = (save.x, save.y + th::BAR_FIELD_H / 2.0 + th::S20);
+        let shot = window::Screenshot::new(vec![0u8; (w * h) as usize * 4], Size::new(w as u32, h as u32), 1.0);
+        let cut = card_in(&shot, d.app.window, crate::view::story_size(d.app.window));
+        assert!(shot.crop(cut).is_ok(), "{what}: {cut:?} is not inside the picture");
+        assert!((cut.x as f32 + cut.width as f32 / 2.0 - middle).abs() <= 1.5, "{what}: {cut:?}, the card's middle is {middle}");
+        assert!(((cut.y + cut.height) as f32 - bottom).abs() <= 1.5, "{what}: {cut:?}, the card ends at {bottom}");
+    }
+}
+
 #[test]
 fn cards_rows_and_the_player_work_under_the_mouse_and_a_finger() {
     let mut d = home(Size::new(1440.0, 900.0));
@@ -571,6 +613,36 @@ fn a_narrow_window_shows_the_menus_it_opens() {
     d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
     assert!(d.app.card_menu.is_some());
     assert_eq!(d.find("Open album").len(), 1, "its menu is on the screen");
+    let _ = d.app.update(Message::CardMenu(None));
+
+    d.app.speaker_picker = true;
+    d.calls.borrow_mut().speaker = Some("Kitchen (AirPlay)".into());
+    d.app.route = Route::Settings;
+    d.settle();
+    let change = d.at_text("Change");
+    d.click(change);
+    d.shot("speakers-720");
+    // The list opens under the button; its first line goes back to the computer's own speaker.
+    let first = th::BUTTON_SM_H / 2.0 + 2.0 * th::S4 + th::MENU_ROW / 2.0;
+    d.click(Point::new(change.x, change.y + first));
+    assert_eq!((d.calls.borrow().speaker.clone(), d.app.speakers.is_none()), (None, true), "a press in the list picks it");
+}
+
+/// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
+#[test]
+fn half_speakers() {
+    let mut d = Drive::new(Size::new(720.0, 1500.0));
+    assert!(d.app.narrow());
+    let album = Track { kind: Kind::Album, video_id: None, album_id: Some("a1".into()), ..song("First album", "c") };
+    d.app.search_q = "first".into();
+    d.app.palette.filter = Filter::Albums;
+    d.app.search = Load::Ready(SearchAll { albums: vec![album], ..Default::default() });
+    d.app.route = Route::Search;
+    d.settle();
+    let card = d.find("card")[0].center();
+    d.move_to(card);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    assert!(d.app.card_menu.is_some());
     let _ = d.app.update(Message::CardMenu(None));
 
     d.app.speaker_picker = true;

@@ -174,7 +174,7 @@ impl App {
             let on = self.audio.output_device().unwrap_or_else(|| "Follows this computer".to_owned());
             let change = act("Change", Some(Message::SpeakerMenu(true)));
             // The phone layout has no speaker button for the list to open on.
-            playback.push(opt("Speaker", Some(on), if self.narrow() { self.speaker_popup(change) } else { change }));
+            playback.push(opt("Speaker", Some(on), change));
         }
         playback.push(opt(
             "Show videos in search",

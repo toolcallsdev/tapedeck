@@ -1812,6 +1812,7 @@ impl App {
     /// Host commands use the normal queue and audio backend without being mistaken for manual input.
     pub fn handoff(&mut self, track: Option<Track>, seconds: Option<f64>, paused: bool) -> Task<Message> {
         let load = if let Some(track) = track {
+            self.play_seq += 1;
             let effects = self.queue.play_list(&[track], 0, self.position);
             self.run(effects)
         } else { Task::none() };
@@ -3641,6 +3642,10 @@ impl App {
             Message::Enqueue(t, next) => {
                 if let Some(sent) = self.jam_add(std::slice::from_ref(&t), next) {
                     return sent;
+                }
+                // Nothing to wait for: it starts at once, so it is a choice of what to play.
+                if self.queue.current().is_none() {
+                    return self.update(Message::PlayList(vec![t], 0));
                 }
                 let fx = self.queue.enqueue(&t, next, self.position);
                 let c = self.want_covers(std::iter::once(&t), PX_SMALL, false);

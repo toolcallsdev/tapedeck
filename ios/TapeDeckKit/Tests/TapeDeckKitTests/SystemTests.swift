@@ -173,6 +173,17 @@ final class SystemClientTests: XCTestCase {
         catch { XCTAssertEqual(error, .status(403)) }
     }
 
+    /// A server from before the app can do this doesn't know the request (404 or 405). Any other failure has its own words.
+    func testAnOlderServerIsSaidToNeedAnUpdate() async {
+        let older = "Update the server to reset your taste."
+        let answers: [(Int, String?)] = [(404, older), (405, older), (500, nil)]
+        for (code, words) in answers {
+            StubProtocol.answer = (code, "Method Not Allowed")
+            do { _ = try await client.resetTaste(); XCTFail("reset") }
+            catch { XCTAssertEqual(error.needsUpdate(to: "reset your taste"), words) }
+        }
+    }
+
     func testCheckStreamPostsAndReadsTheAnswer() async throws {
         StubProtocol.answer = (200, #"{"youtube":false,"detail":"HTTP Error 403: Forbidden"}"#)
         let y = try await client.checkStream()

@@ -276,6 +276,27 @@ def test_a_far_guest_leaving(pair):
     assert pair.bob.owner.refused("GET", pair.guests)[0] == 404
 
 
+def test_a_far_guest_who_closed_the_jam_drops_out(pair, clock):
+    """Their server reads the jam every second by itself: only an app that looks at the jam says that they are there."""
+    pair.joined()
+
+    def after(seconds, look):
+        for _ in range(seconds // 10):
+            clock.tick(10)
+            look()
+            pair.seen_by_alice()
+            pair.tend()
+        return {p["name"]: p["connected"] for p in pair.seen_by_alice()["people"]}
+
+    def asks_for_invites():
+        return pair.bob.owner.ok("GET", "/api/jams")
+    assert after(400, pair.seen_by_bob) == {"Alice": True, "bob": True}
+    assert after(120, asks_for_invites) == {"Alice": True, "bob": False}
+    assert after(10, pair.seen_by_bob) == {"Alice": True, "bob": True}, "back in time: nothing is lost"
+    assert after(400, asks_for_invites) == {"Alice": True}
+    assert asks_for_invites()["jam"] is None
+
+
 def test_the_music_goes_on_while_the_backrooms_is_away(pair, rooms, clock):
     pair.joined()
     rooms.down = True

@@ -42,7 +42,7 @@ const server = http.createServer((req, res) => {
     if (p === "/api/my/playlists/td-1") return send(res, 200, { id: "td-1", name: "Road trip", state: "ready", items: [{ id: 1, track: { video_id: "0".repeat(11), title: "Midnight City", artists: ["M83"], duration: 240 } }] });
     if (p === "/api/backrooms") return send(res, 200, { connected: linked, username: linked ? "tess" : null, paused: false });
     if (p === "/api/feed") return send(res, 200, { shelves: [] });
-    if (p === "/api/profile") return send(res, 200, { account: "owner", display_name: "Tess", role: "owner", avatar: null, stats: { streak_days: 3, downloads: 0 }, top_artists: [], playlists: [{ id: "td-1", name: "Road trip", count: 1, covers: [] }], recent: [] });
+    if (p === "/api/profile") return send(res, 200, { account: "owner", display_name: "Tess", role: "owner", avatar: null, stats: { streak_days: 3, downloads: 0 }, top_artists: [], playlist_count: 1, playlists: [{ id: "td-1", name: "Road trip", count: 1, covers: [] }], recent: [] });
     return send(res, 200, p.startsWith("/api/jobs") ? [] : {});
   }
   const file = path.join(web, p === "/" ? "index.html" : p);

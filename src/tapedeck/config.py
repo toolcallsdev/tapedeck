@@ -18,7 +18,7 @@ PROXY_MASK = "••••"
 # What the admin pages may change (settings.py), kept in the settings file. Never the port, the tokens, the data folder or
 # TAPEDECK_ON_STREAM_BLOCKED, which runs a command.
 CHANGEABLE = ("TAPEDECK_LIBRARY", "TAPEDECK_SLEEP", "NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD")
-_from_file: dict[str, str] = {}  # CHANGEABLE values the settings file gave, not the process's own environment
+_from_file: dict[str, str] = {}  # values the settings file gave (load_env_file), not the process's own environment
 _VALUES_LOCK = threading.Lock()
 _PROXY_LOCK = threading.Lock()
 _CRED_URL_RE = re.compile(r"\b(https?|socks5h?)://([^/\s:@]+):([^/\s@]+)@", re.IGNORECASE)
@@ -147,10 +147,12 @@ def apply_proxy(url: str | None, *, path: Path | None = None) -> dict:
     with _PROXY_LOCK:
         resolved = resolve_masked_proxy(url, proxy())
         save_env_key("TAPEDECK_PROXY", resolved, path=path)
-        if resolved is None:
-            os.environ.pop("TAPEDECK_PROXY", None)
-        else:
-            os.environ["TAPEDECK_PROXY"] = resolved
+        with _VALUES_LOCK:
+            if resolved is None:
+                os.environ.pop("TAPEDECK_PROXY", None)
+                _from_file.pop("TAPEDECK_PROXY", None)
+            else:
+                os.environ["TAPEDECK_PROXY"] = _from_file["TAPEDECK_PROXY"] = resolved
         return proxy_info(resolved)
 
 
@@ -199,7 +201,7 @@ def _write_env(changes: dict[str, str | None], path: Path | None = None) -> None
     lines_for = {k: None if v is None else _env_line(k, v) for k, v in changes.items()}
     where = path or env_path()
     target = where.resolve()  # the file itself, where env is a link to it
-    lines = target.read_text().splitlines() if target.exists() else []
+    lines = target.read_text(encoding="utf-8-sig").splitlines() if target.exists() else []
     kept: list[str] = []
     placed: set[str] = set()
     for line in lines:
@@ -283,7 +285,11 @@ def load_env_file(path: Path | None = None) -> None:
     path = path or env_path()
     if not path.exists():
         return
-    for line in path.read_text().splitlines():
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:  # written by hand on Windows, in its own code page
+        raise SystemExit(f"{path} is not saved as UTF-8. Open it in a text editor and save it as UTF-8") from None
+    for line in text.splitlines():
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -294,7 +300,7 @@ def load_env_file(path: Path | None = None) -> None:
         if not key:
             continue
         value = _unquote(value)
-        if key not in CHANGEABLE:
+        if key not in (*CHANGEABLE, "TAPEDECK_DATA", "TAPEDECK_PORT", "TAPEDECK_PROXY", "TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
             os.environ.setdefault(key, value)
         elif value and not os.environ.get(key):  # set but empty is not set: compose files pass on what isn't there
             os.environ[key] = _from_file[key] = value

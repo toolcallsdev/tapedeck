@@ -8,12 +8,15 @@ import json
 import logging
 import re
 import threading
+import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
 from . import apple, spotify
+from .bulk import _transient
 from .models import Track, Unreachable
 
 logger = logging.getLogger(__name__)
@@ -23,6 +26,9 @@ IMPORT_LIMIT = 1000  # songs per import, from any source
 YT_IMPORT_LIMIT = IMPORT_LIMIT
 BATCH = 10
 WORKERS = 6
+TRY_AGAIN = (5, 15, 45)  # seconds to wait before songs that got no answer are asked for again
+NO_ANSWER = object()     # an outage: says nothing about whether YouTube Music has the song
+BROKEN = object()        # the lookup failed in another way, such as an answer that can't be read
 
 
 def classify(link: str) -> tuple[str, str] | None:
@@ -42,6 +48,7 @@ YT_NOT_SHARED = ("YouTube Music won't show this playlist: it's private or it doe
                  "the link again.")
 YT_LIKED = ("Your Liked Music is private to your account, so a link to it can't be read. In YouTube Music, add the "
             "songs to a playlist, set it to Public or Unlisted, and paste that playlist's link.")
+FROM_EXPORT = "This playlist came from a library export. Import the export again to finish it."
 SPOTIFY_LIKED = ("Liked Songs can't be read from a link. In Spotify, select Create then Playlist, add your liked songs "
                  "to it, and paste that playlist's link.")
 
@@ -76,6 +83,8 @@ def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
     At most IMPORT_LIMIT songs come back; `truncated` says the source had more."""
     if re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?collection/tracks", link):
         raise ValueError(SPOTIFY_LIKED)
+    if link.startswith("export:"):  # Store.start_import's mark, which the apps' Retry sends back as a link
+        raise ValueError(FROM_EXPORT)
     kind = classify(link)
     if not kind:
         raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
@@ -122,7 +131,10 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     """Match `wanted` (in order) and append the hits to playlist `pid`. Returns the songs that had no match.
     `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
     `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
-    the import goes on. If the playlist is deleted meanwhile, the import stops."""
+    the import goes on. When YouTube Music stops answering, or no answer can be read, the playlist ends as "failed"
+    with what was found up to there, and a song whose lookup failed is not called missing. A song the playlist held before
+    (Retry of a stopped import) is not added again.
+    If the playlist is deleted meanwhile, the import stops."""
     if resolve is None:
         def resolve(y, _store, t):
             hit = y.match(Track.from_dict(t))
@@ -138,20 +150,32 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                 opened.append(local.store)
         return local.store
 
-    def match(t: Track) -> dict | None:
+    def match(t: Track):
         if t.video_id:
             return t.to_dict()
         try:
             return resolve(ytm, thread_store(), t.to_dict())
-        except Exception:  # one song's failure (a network blip, a locked database) must not end the import
+        except Exception as e:  # one song's failure (a network blip, a locked database) must not end the import
             logger.exception("couldn't match %r for playlist %s", t.title, pid)
-            return None
+            return NO_ANSWER if _transient(e) else BROKEN
+
+    def not_held(found: list[dict]) -> list[dict]:
+        """`found` without what is there already, counted: a song the source has twice still comes in twice."""
+        out = []
+        for t in found:
+            if held[t["video_id"]] > 0:
+                held[t["video_id"]] -= 1
+            else:
+                out.append(t)
+        return out
 
     store = None
     fallback = None
     missed: list[str] = []
+    unsure: list[str] = []  # those of `missed` whose lookup failed
     try:
         store = open_store()
+        held = Counter(i["track"]["video_id"] for i in store.playlist_items(pid))
         if all(t.video_id for t in wanted):
             if not store.playlist_meta(pid):
                 logger.info("playlist %s was deleted during its import; stopping", pid)
@@ -159,7 +183,7 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
             if wanted:
                 found = [{**t.to_dict(), "kind": "song"} for t in wanted]
                 try:
-                    store.add_playlist_items(pid, found)
+                    store.add_playlist_items(pid, not_held(found))
                 except LookupError:
                     logger.info("playlist %s was deleted during its import; stopping", pid)
                     return missed
@@ -172,18 +196,35 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                     return missed
                 chunk = wanted[i:i + BATCH]
                 hits = list(ex.map(match, chunk))
+                for wait in TRY_AGAIN:
+                    if NO_ANSWER not in hits:
+                        break
+                    time.sleep(wait)
+                    hits = list(ex.map(lambda t, hit: match(t) if hit is NO_ANSWER else hit, chunk, hits))
+                # One song that fails beside others that don't is that song's trouble, also when it is the last one and
+                # has a batch to itself. Two without an answer, or a batch where every lookup failed, is not.
+                down = hits.count(NO_ANSWER) > 1 or (
+                    all(hit in (NO_ANSWER, BROKEN) for hit in hits) and not (i and hits == [BROKEN]))
+                if down:  # Retry adds the rest at the end: what was found behind the first song without an answer waits for it too
+                    first = next(n for n, hit in enumerate(hits) if hit in (NO_ANSWER, BROKEN))
+                    chunk, hits = chunk[:first], hits[:first]
                 found = []
                 for want, hit in zip(chunk, hits, strict=True):
-                    if hit and hit.get("video_id"):
+                    if isinstance(hit, dict) and hit.get("video_id"):
                         found.append({**hit, "kind": "song"})
-                    else:
-                        missed.append(_label(want))
+                        continue
+                    missed.append(_label(want))
+                    if hit in (NO_ANSWER, BROKEN):
+                        unsure.append(_label(want))
                 if found:
                     try:
-                        store.add_playlist_items(pid, found)
+                        store.add_playlist_items(pid, not_held(found))
                     except LookupError:  # deleted between the check above and this insert
                         logger.info("playlist %s was deleted during its import; stopping", pid)
                         return missed
+                if down:
+                    missed = [label for label in missed if label not in unsure]
+                    raise Unreachable(DOWN["youtube"])
         store.set_playlist_state(pid, "ready", missed)
     except Exception:  # runs on a background thread: log it and show "failed" on the playlist instead of raising
         logger.exception("importing into playlist %s failed", pid)

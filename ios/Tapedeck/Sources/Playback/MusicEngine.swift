@@ -284,7 +284,7 @@ final class MusicEngine {
     @ObservationIgnored private var pendingEnd: (id: String, host: Double)?
     /// The newest log record is waiting for the first tick of its song to learn its gap.
     @ObservationIgnored private var awaitingTick: (from: String, to: String, kind: TransitionKind, hostAtEnd: Double)?
-    /// Songs that failed while queued; reported if they become current.
+    /// Songs that failed while queued; they load afresh when their turn comes.
     @ObservationIgnored private var failedIDs: Set<String> = []
     /// The current song has made a sound. Until then, leaving the deck means it failed, not that it ended.
     @ObservationIgnored private var started = false
@@ -556,7 +556,8 @@ final class MusicEngine {
     private func deckEnded(_ index: Int, _ ended: String) {
         guard index == active, ended == currentID else { return }
         guard started else { failedToStart(ended); return }
-        guard let next = plan, next.queued else {
+        // A queued song that failed to load is loaded again now that its turn has come: one short hiccup is no reason to skip it.
+        guard let next = plan, next.queued, !failedIDs.contains(next.id) else {
             pendingEnd = (ended, clock())
             onEvent?(.ended(id: ended))
             pendingEnd = nil
@@ -571,7 +572,6 @@ final class MusicEngine {
         applyVolume()
         record(from: ended, to: next.id, kind: .gapless, hostAtEnd: clock())
         onEvent?(.advanced(from: ended, to: next.id, kind: .gapless))
-        if failedIDs.remove(next.id) != nil { onEvent?(.failed(id: next.id)) }
     }
 
     private func deckFailed(_ index: Int, _ id: String) {

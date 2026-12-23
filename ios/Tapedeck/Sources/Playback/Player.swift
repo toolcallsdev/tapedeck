@@ -49,6 +49,8 @@ final class Player {
     @ObservationIgnored private var skipsInARow = 0
     /// The current song's item failed. A failed item never plays again: the song has to be loaded afresh.
     @ObservationIgnored private var loadFailed = false
+    /// The song that was loaded a second time because its stream answered fine after it had failed.
+    @ObservationIgnored private var retriedID: String?
     /// Songs whose length the server is being asked for.
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
@@ -169,6 +171,7 @@ final class Player {
         seekTarget = nil
         songListened = 0
         loadFailed = false
+        if track.videoId != retriedID { retriedID = nil }
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
@@ -439,14 +442,21 @@ final class Player {
         }
     }
 
-    /// Asks the stream why it failed: the server's own words, or "can't reach the server".
+    /// Asks the stream why it failed: the server's own words, or "can't reach the server". If it answers fine by now the song is
+    /// loaded once more, and skipped only when that fails too.
     private func explainFailure(_ track: Track) {
         guard !Self.demo, let id = track.videoId, let client else { return }
         let url = client.streamURL(id)
         Task {
-            let problem = await Self.streamProblem(url) ?? "Can't reach the server."
+            let problem: String?
+            do { problem = try await Self.streamProblem(url) } catch { problem = "Can't reach the server." }
             guard current?.videoId == id, loadFailed else { return }
-            streamFailed(track, problem)
+            if problem == nil, retriedID != id {
+                retriedID = id
+                reload()
+            } else {
+                streamFailed(track, problem ?? "It didn't load.")
+            }
         }
     }
 
@@ -458,13 +468,13 @@ final class Player {
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let problem = await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
+            guard let problem = try? await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
             self.streamFailed(track, problem)
         }
     }
 
-    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine, or the network is down.
-    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async -> String? {
+    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine. Throws when the server can't be reached.
+    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async throws -> String? {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
@@ -474,8 +484,6 @@ final class Player {
             return TransportRules.errorMessage(status: code, body: data)
         } catch let error as URLError where error.code == .timedOut {
             return "The server didn't start the stream in time."
-        } catch {
-            return nil
         }
     }
 }

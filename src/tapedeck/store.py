@@ -1842,10 +1842,11 @@ class Store:
 
     def xmatch_put(self, k: str, track: dict | None, now: float | None = None) -> None:
         row = (k, json.dumps(track) if track else None, now or time.time())
-        with self._write_tx() as db:  # asked inside: encryption can be turned on while this waits to write
-            if not self.encrypted:
-                db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)", row)
-                return
+        if not self.encrypted:
+            with self._write_tx() as db:
+                if not self.encrypted:  # asked again: it can be turned on while this waits to write
+                    db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)", row)
+                    return
         sealed.matches.put(self._path, *row)  # which songs are looked up follows from what this person plays: never on disk
 
     def prune_xmatch(self, now: float | None = None) -> int:

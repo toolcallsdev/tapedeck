@@ -721,9 +721,10 @@ class Deck:
 
         def keep(write) -> None:
             store = Store(account=self.account)
-            with store._write_tx():  # asked inside: encryption can be turned on while this waits to write
-                if not store.encrypted:
-                    write()
+            if not store.encrypted:
+                with store._write_tx():
+                    if not store.encrypted:  # asked again: it can be turned on while this waits to write
+                        write()
         return sources.off_disk(keep)
 
     def _prefetch_ids(self, video_ids) -> int:

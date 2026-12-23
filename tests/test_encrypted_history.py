@@ -1134,6 +1134,22 @@ def test_what_is_written_while_it_is_being_turned_on_does_not_stay_on_disk(clien
     assert on_disk(tmp_path) == {}
 
 
+def test_a_lookup_of_someone_with_an_encrypted_history_does_not_wait_for_the_database(client, monkeypatch):
+    """It is only kept in memory, so someone else's long write is nothing to it."""
+    from tapedeck.outside import Sources
+    person()
+    lock(client, sign_in(client))
+    monkeypatch.setattr(service, "_outside", Sources([], db_set=lambda k, v: Store().set_outside_cache(k, v)))
+    s = Store(account="sara")
+    s.db.execute("PRAGMA busy_timeout=0")  # 30 s for real
+    with contextlib.closing(sqlite3.connect(s._path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        s.xmatch_put("song:x", A)
+        service.Deck("owner", account="sara")._outside()._db_set("x", {"spotify": [A]})
+    s.db.execute("PRAGMA busy_timeout=30000")
+    assert s.xmatch_get("song:x") == (True, A)
+
+
 def test_a_request_with_a_key_from_before_a_reset_writes_nothing(client):
     person()
     sara = sign_in(client)

@@ -80,11 +80,11 @@ def test_headphone_pause_always_means_nothing_starts(playing):
     got = run(const("togglePlay") + """
     const did = {};
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
-    const handoff = { detach() {} }, jam = { on: false };
+    const handoff = { detach() {} };
     const next = () => {}, prev = () => {}, syncPosition = () => {};
     const audio = { paused: %s, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); } };
     const P = { i: 0, playWhenFetched: true, endedAt: 1 };
-    """ % ("false" if playing else "true") + media_actions() + """
+    """ % ("false" if playing else "true") + const("stopHere") + media_actions() + """
     did.pause();
     const paused = { paused: audio.paused, starts: P.playWhenFetched };
     did.play(); did.play();
@@ -99,11 +99,11 @@ def test_headphone_pause_in_a_jam_stops_only_this_device():
     got = run("""
     const did = {}, asked = [];
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
-    const handoff = { detach() { asked.push("left"); } }, jam = { on: true }, togglePlay = () => asked.push("everyone");
+    const handoff = { detach() { asked.push("left"); } }, jam = { on: true, pausedOutside() {} }, togglePlay = () => asked.push("everyone");
     const next = () => {}, prev = () => {}, syncPosition = () => {};
     const audio = { paused: false, pause() { this.paused = true; } };
     const P = { i: 0, playWhenFetched: false };
-    """ + media_actions() + """
+    """ + const("stopHere") + media_actions() + """
     did.pause();
     console.log(JSON.stringify({ paused: audio.paused, asked }));
     """)
@@ -236,7 +236,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
 
 
 def test_sleep_timer_during_autoplay_fetch_keeps_the_pick_from_starting():
-    got = run(fn("topUp") + fn("sleepNow") + """
+    got = run(fn("topUp") + const("stopHere") + fn("sleepNow") + """
     const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here

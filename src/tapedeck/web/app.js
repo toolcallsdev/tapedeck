@@ -312,6 +312,7 @@ const jam = createJam({
     const upNext = tracks.slice(i + 1, i + 3).map((t) => t.video_id);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
   },
+  again() { P.resumeAt = null; audio.src = streamUrl(current().video_id); },  // still the same listen; jam.align finds the second
   queue(tracks, i) {
     P.queue = tracks;
     P.i = i;
@@ -689,6 +690,8 @@ const AUTO_ADVANCE_MS = 15000;
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
 // P.quiet: nothing may start by itself, because the person or the sleep timer paused, or nothing was started yet.
 // audio.paused can't tell: when a stream fails, Chrome pauses the song itself and Safari goes on calling it playing.
+// The person or the sleep timer stops the sound here. A failed song can be paused already and gives no "pause" event then: so the jam is told too.
+const stopHere = () => { P.quiet = true; audio.pause(); jam.pausedOutside(); };
 audio.addEventListener("play", () => {
   P.quiet = false;
   setPlaybackState("playing");
@@ -712,7 +715,7 @@ audio.addEventListener("playing", () => {
   if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
   reportNow();
 });
-audio.addEventListener("pause", () => { jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
+audio.addEventListener("pause", () => { if (!audio.error) jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
 function updateProgressDisplay() {
   const d = Number.isFinite(audio.duration) ? audio.duration : 0, c = audio.currentTime || 0;
   const on = P.i >= 0, at = on ? fmt(c) || "0:00" : "-:--", whole = on ? fmt(d) || "0:00" : "-:--", v = d ? Math.round((c / d) * 1000) : 0;
@@ -766,7 +769,7 @@ async function streamTrouble(isError) {
     if (P.resumeAt) return setOffline(false);  // it was away before: that is what stopped the song
     if (!isError) return;
     toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
-    if (audio.error && !jam.on) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
+    if (audio.error) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
     return;
   }
   P.resumeAt = { vid: t.video_id, at };
@@ -847,10 +850,10 @@ if ("mediaSession" in navigator) {
   set("play", () => { if (audio.paused) togglePlay(); });
   // Also when the song already ended and Autoplay's pick is still on its way: Pause means nothing starts. In a jam only
   // this device stops: the others play on, and Play joins them again.
-  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } P.quiet = true; audio.pause(); });
+  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } stopHere(); });
   set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { P.quiet = true; if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { stopHere(); if (jam.on) return; handoff.detach(); P.playWhenFetched = false; audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
@@ -1530,7 +1533,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; P.quiet = true; audio.pause(); endSleep(); }
+function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -2774,7 +2777,7 @@ const reachable = async () => {
 // (`setOffline(false)`: the health retry, or any API call that got through first).
 function resumeStopped() {
   const r = P.resumeAt, t = current();
-  if (!(r && t && t.video_id === r.vid && TOKEN && !P.quiet)) return;
+  if (!(r && t && t.video_id === r.vid && TOKEN && !P.quiet && !jam.held)) return;
   if (!audio.error && audio.readyState > 2) return;  // still playing what it had loaded; once that runs out, "waiting" asks again
   if (SLEEP.at && Date.now() >= SLEEP.at) return sleepNow();
   playAgain(audio.currentTime || r.at);
@@ -2785,7 +2788,7 @@ function playAgain(at) {
   P.resumeAt = null;
   audio.src = streamUrl(t.video_id);
   if (!P.seekOnLoad) {  // one is still waiting when the last try failed before it got there: that is where the song was
-    P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = at; };
+    P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t && !jam.on) audio.currentTime = at; };  // a jam has its own second: jam.align
     audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
   }
   audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); });

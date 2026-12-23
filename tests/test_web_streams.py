@@ -62,7 +62,8 @@ let timerId = 0, ahead = 0;
 const setInterval = (f) => { timers.set(++timerId, f); return timerId; }, clearInterval = (id) => timers.delete(id);
 const fiveSeconds = async () => { for (const f of [...timers.values()]) f(); await settle(); };
 Date.now = () => realNow() + ahead;
-const fetch = async (path) => {
+const fetch = async (path, { body } = {}) => {
+  if (path.startsWith("/api/jams/")) return askJam(path, body);
   if (server.refuses && path !== "/api/health") return { ok: false, status: 502, json: async () => ({ error: "YouTube refused" }) };
   if (server.up) return { ok: true, status: 200, json: async () => (path === "/api/health" ? { name: "tapedeck", host: "mac" } : []) };
   if (server.proxy) return { ok: false, status: 502, json: async () => JSON.parse("") };  // Tailscale Serve answers for it: an empty 502
@@ -73,7 +74,7 @@ const comesBack = async () => { server.up = true; await fiveSeconds(); };
 // The rest of the page.
 let TOKEN = "maya", HOST = "", healthTimer = null, healthInFlight = null, pages = 0;
 const SHUFFLE = false, REPEAT = "off", AUTO_ADVANCE_MS = 15000, SLEEP_FADE_MS = 10000, SLEEP = { at: 0, endOfSong: false, from: null };
-const handoff = { following: false, detach() {} }, jam = { on: false, hold() {}, pausedOutside() {} };
+const handoff = { following: false, detach() {} };
 const banner = { hidden: true }, app = { hidden: false }, broken = { on: false };
 const $ = (s) => (s === "#app" ? app : banner), view = { querySelector: () => (broken.on ? {} : null) }, did = {};
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true, mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
@@ -88,11 +89,14 @@ const now = () => ({ sounds: audio.sounds, at: audio.currentTime });
 """
 
 
-def page(engine: str, js: str, more: str = ""):
+NO_JAM = "const jam = { on: false, hold() {}, pausedOutside() {} };"
+
+
+def page(engine: str, js: str, more: str = "", jam: str = NO_JAM):
     """Run `js` (it ends in `return <answer>;`) on a page where an album has just started to play."""
     app = "\n".join([
-        f"const ENGINE = {json.dumps(engine)};", PAGE, re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "true"),
-        *(const(n) for n in ("current", "togglePlay", "isNow", "newChoice")), re.search(r"^const reachable = .*?^};$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0),
+        f"const ENGINE = {json.dumps(engine)};", PAGE, re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "true"), jam,
+        *(const(n) for n in ("current", "stopHere", "togglePlay", "isNow", "newChoice")), re.search(r"^const reachable = .*?^};$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0),
         *(fn(n) for n in ("api", "event", "plainError", "recordSkip", "leaveCurrent", "load", "setList", "playList", "topUp", "next", "prev",
                           "streamTrouble", "setOffline", "health", "resumeStopped", "playAgain", "checkHealth", "endSleep", "sleepNow", "sleepTick")),
         listeners("play", "pause", "playing", "waiting", "timeupdate", "error", "stalled"), media_actions(), more,
@@ -258,3 +262,93 @@ def test_an_error_of_the_server_itself_does_not_count_as_away():
     return { err, banner: !banner.hidden };
     """)
     assert got == {"err": "YouTube refused", "banner": False}
+
+
+# The page in a jam, with the real jam.js. `news` is what the server says next; its answers name the second everyone is in.
+JAM = (APP.with_name("jam.js").read_text() + re.search(r"^const jam = createJam\(.*?^}\);$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0)
+       + re.search(r"^const jamDo = .*$", APP.with_name("social.js").read_text(), re.MULTILINE).group(0) + """
+const jamChanged = nothing, jamOver = nothing, acts = [], polls = [];
+audio.addEventListener("loadedmetadata", jam.align);
+const live = { id: "jam-1", rev: 1, state: "live", name: "Sara's Jam", can_control: true, queue: album.map((track, k) => ({ id: k + 1, track })), index: 0, paused: false, position_ms: 100000 };
+let since = Date.now();
+const say = (more = {}) => {
+  const t = Date.now();
+  if (!live.paused) live.position_ms += t - since;
+  since = t;
+  return { ...Object.assign(live, more, { rev: live.rev + 1 }), server_now_ms: t };
+};
+const answer = (state) => ({ ok: true, status: 200, json: async () => state });
+const askJam = async (path, body) => {
+  if (!body) return new Promise((r) => polls.push(r));
+  if (!server.up) throw new TypeError("Failed to fetch");
+  const { type } = JSON.parse(body);
+  acts.push(type);
+  return answer(say({ paused: type === "pause" }));
+};
+const news = async (more) => { polls.pop()(answer(say(more))); await settle(); };
+const together = () => ({ sounds: audio.sounds, held: jam.held, off: Math.round(audio.currentTime - say().position_ms / 1000) });
+""")
+JOIN = "jam.enter(say()); await settle();"
+REFUSED = "server.song = false;" + JOIN + "server.song = true;"  # YouTube refused the song for a moment
+
+
+@engines
+@pytest.mark.parametrize("press", ["button", "lock screen"])
+def test_play_in_a_jam_asks_again_for_a_song_that_failed(engine, press):
+    got = page(engine, REFUSED + f"""
+    const failed = button;
+    {PRESS[press]}; await settle();
+    return {{ failed, asked: streams.length, acts, ...together() }};
+    """, jam=JAM)
+    assert got == {"failed": "Play", "asked": 2, "acts": [], "sounds": True, "held": False, "off": 0}, "here, and nothing changes for the others"
+
+
+@engines
+def test_a_song_that_broke_off_in_a_jam_is_still_one_listen(engine):
+    got = page(engine, """
+    const plays = [];
+    event = (t, kind) => plays.push(kind);""" + JOIN + "audio.fail(2); await settle(); togglePlay(); await settle(); return { plays, ...together() };", jam=JAM)
+    assert got == {"plays": ["play"], "sounds": True, "held": False, "off": 0}
+
+
+@engines
+def test_a_song_that_failed_in_a_jam_waits_for_play_or_the_next_song(engine):
+    got = page(engine, REFUSED + """
+    await news({}); await news({});  // the server answers every 25 seconds, news or not
+    const same = { asked: streams.length, sounds: audio.sounds };
+    await news({ index: 1, position_ms: 0 });
+    return { same, title: current().title, ...together() };
+    """, jam=JAM)
+    assert got == {"same": {"asked": 1, "sounds": False}, "title": "Lantern", "sounds": True, "held": False, "off": 0}
+
+
+@engines
+def test_a_song_that_failed_in_a_jam_plays_when_the_jam_goes_on_after_a_pause(engine):
+    got = page(engine, REFUSED + "await news({ paused: true }); togglePlay(); await settle(); return { acts, ...together() };", jam=JAM)
+    assert got == {"acts": ["resume"], "sounds": True, "held": False, "off": 0}
+
+
+# The server goes away just as the next song has to load.
+AWAY = JOIN + "server.up = false; await news({ index: 1, position_ms: 0 });"
+
+
+@engines
+def test_a_song_goes_on_in_a_jam_when_the_server_is_back(engine):
+    got = page(engine, AWAY + "ahead += 60e3; await comesBack(); return together();", jam=JAM)
+    assert got == {"sounds": True, "held": False, "off": 0}, "and in the second everyone is in"
+
+
+@engines
+@pytest.mark.parametrize("pause", ['if (button === "Pause") togglePlay(); else did.pause();', "did.pause();", "did.stop();", "sleepNow();"],
+                         ids=["button", "lock screen", "stop on the headphones", "sleep timer"])
+def test_a_pause_in_a_jam_holds_when_the_server_is_back(engine, pause):
+    got = page(engine, AWAY + pause + """await settle();
+    await comesBack(); await news({});
+    const back = { sounds: audio.sounds, held: jam.held };
+    await news({ index: 2, position_ms: 0 });
+    const following = { sounds: audio.sounds, held: jam.held };
+    togglePlay(); await settle();
+    return { back, following, acts, ...together() };
+    """, jam=JAM)
+    quiet = {"sounds": False, "held": True}
+    assert got == {"back": quiet, "following": quiet, "acts": [], "sounds": True, "held": False, "off": 0}

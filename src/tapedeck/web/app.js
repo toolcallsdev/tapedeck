@@ -732,7 +732,9 @@ async function streamTrouble(isError) {
   // Another song started, or the person signed out, while we asked: this answer is about the old state.
   if (current() !== t || !TOKEN) return;
   if (up) {
-    if (isError) toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    if (!isError) return;
+    toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
+    if (audio.error && !jam.on) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
     return;
   }
   // Keep the first stop of this song (a later "stalled" reports a later time); a different song replaces it.
@@ -756,7 +758,7 @@ for (const id of ["#seek", "#fs-seek"]) {
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
+const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
 document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", togglePlay));
 for (const id of ["#next", "#fs-next"]) $(id).addEventListener("click", next);
 for (const id of ["#prev", "#fs-prev"]) $(id).addEventListener("click", prev);
@@ -2745,9 +2747,16 @@ function resumeStopped() {
   const t = current();
   const stopped = audio.error || !audio.paused;
   if (!(r && t && t.video_id === r.vid && TOKEN && stopped)) return;
+  playAgain(r.at);
+}
+// The playing song from `at`, loaded anew: an <audio> whose stream failed never plays again without that.
+function playAgain(at) {
+  const t = current();
   audio.src = streamUrl(t.video_id);
-  P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = r.at; };
-  audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
+  if (!P.seekOnLoad) {  // one is still waiting when the last try failed before it got there: that is where the song was
+    P.seekOnLoad = () => { P.seekOnLoad = null; if (current() === t) audio.currentTime = at; };
+    audio.addEventListener("loadedmetadata", P.seekOnLoad, { once: true });
+  }
   audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); });
 }
 async function checkHealth() {

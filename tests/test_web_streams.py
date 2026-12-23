@@ -1,0 +1,156 @@
+"""Web player: what happens to a song whose stream fails, breaks off or runs dry. The player's functions run in node as
+app.js has them, against an <audio> that does what Chromium's and WebKit's did when their streams were cut."""
+import json
+import re
+import subprocess
+
+import pytest
+from test_web_bughunt import APP, NODE, const, fn, media_actions
+
+pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
+engines = pytest.mark.parametrize("engine", ["chromium", "webkit"])
+
+
+def listeners(*events: str) -> str:
+    """Every top-level `audio.addEventListener(event, ...)` of app.js for these events."""
+    found = re.finditer(rf'^audio\.addEventListener\("(?:{"|".join(events)})", (?:.*\);(?: *//.*)?$|(?s:.*?)^\}}\);$)', APP.read_text(), re.MULTILINE)
+    return "\n".join(m.group(0) for m in found)
+
+
+# A stream that can't be loaded: error 4, play() is refused and asks for nothing. A song cut off half way: Chromium gives
+# error 2 and then only pretends to play; WebKit has no error, just a song that ran dry. Chromium pauses a failed song by
+# itself (the "pause" event comes after "error"), WebKit leaves `paused` false. Only a new src gets either going again.
+PAGE = """
+const server = { up: true, proxy: false, song: true }, streams = [], toasts = [];
+class Media {
+  constructor() { Object.assign(this, { on: {}, paused: true, error: null, readyState: 0, currentTime: 0, duration: NaN, ended: false, volume: 0.5, waiting: [], url: "", dead: false }); }
+  addEventListener(name, f, o = {}) { (this.on[name] ||= []).push({ f, once: o.once }); }
+  removeEventListener(name, f) { this.on[name] = (this.on[name] || []).filter((x) => x.f !== f); }
+  tell(name) { for (const x of [...(this.on[name] || [])]) { if (x.once) this.removeEventListener(name, x.f); x.f({ type: name }); } }
+  later(name) { setImmediate(() => this.tell(name)); }
+  refuse(name) { for (const w of this.waiting.splice(0)) w.no(Object.assign(new Error(name), { name })); }
+  fail(code) {
+    this.error = { code };
+    if (ENGINE === "chromium" && !this.paused) { this.paused = true; this.later("pause"); }
+    this.tell("error");
+  }
+  get src() { return this.url; }
+  set src(url) {
+    this.refuse("AbortError");
+    Object.assign(this, { url, paused: true, error: null, readyState: 0, currentTime: 0, duration: NaN, ended: false, dead: false });
+    streams.push(url);
+    const mine = streams.length;
+    setImmediate(() => {
+      if (mine !== streams.length) return;
+      if (!server.up || !server.song) { this.fail(4); return this.refuse("NotSupportedError"); }
+      Object.assign(this, { readyState: 4, duration: 200 });
+      this.tell("loadedmetadata"); this.tell("canplay");
+      if (!this.paused) { this.waiting.splice(0).forEach((w) => w.yes()); this.tell("playing"); }
+    });
+  }
+  play() {
+    if (this.error && this.error.code === 4) return Promise.reject(Object.assign(new Error("no supported source"), { name: "NotSupportedError" }));
+    if (this.paused) { this.paused = false; this.later("play"); this.later(this.readyState > 2 ? "playing" : "waiting"); }
+    return this.readyState > 2 ? Promise.resolve() : new Promise((yes, no) => this.waiting.push({ yes, no }));
+  }
+  pause() { if (!this.paused) { this.paused = true; this.refuse("AbortError"); this.later("pause"); } }
+  // The connection is cut: the song plays what it has loaded, and once that is over it stops.
+  cut() { this.dead = true; this.tell("stalled"); }
+  runDry() { if (ENGINE === "chromium") return this.fail(2); this.readyState = 2; this.tell("waiting"); }
+  get sounds() { return !this.paused && !this.error && this.readyState > 2; }
+}
+const audio = new Media();
+const settle = async () => { for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r)); };
+// The 5-second health check runs when the test says so, and the clock can be moved on.
+const timers = new Map(), realNow = Date.now;
+let timerId = 0, ahead = 0;
+const setInterval = (f) => { timers.set(++timerId, f); return timerId; }, clearInterval = (id) => timers.delete(id);
+const fiveSeconds = async () => { for (const f of [...timers.values()]) f(); await settle(); };
+Date.now = () => realNow() + ahead;
+const fetch = async (path) => {
+  if (server.up) return { ok: true, status: 200, json: async () => (path === "/api/health" ? { name: "tapedeck", host: "mac" } : []) };
+  if (server.proxy) return { ok: false, status: 502, json: async () => JSON.parse("") };  // Tailscale Serve answers for it: an empty 502
+  throw new TypeError("Failed to fetch");
+};
+const goesAway = async (at) => { audio.currentTime = at; server.up = false; audio.cut(); await settle(); };
+const comesBack = async () => { server.up = true; await fiveSeconds(); };
+// The rest of the page.
+let TOKEN = "maya", HOST = "", healthTimer = null, healthInFlight = null, pages = 0;
+const SHUFFLE = false, REPEAT = "off", AUTO_ADVANCE_MS = 15000, SLEEP_FADE_MS = 10000, SLEEP = { at: 0, endOfSong: false, from: null };
+const handoff = { following: false, detach() {} }, jam = { on: false, hold() {}, pausedOutside() {} };
+const banner = { hidden: true }, app = { hidden: false }, broken = { on: false };
+const $ = (s) => (s === "#app" ? app : banner), view = { querySelector: () => (broken.on ? {} : null) }, did = {};
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true, mediaSession: { setActionHandler: (n, f) => { did[n] = f; } } } });
+globalThis.localStorage = { setItem() {} };
+globalThis.document = { body: { classList: { toggle() {} } }, querySelectorAll: () => [] };
+let button = "Play";
+const setPlayIcon = (on) => { button = on ? "Pause" : "Play"; }, updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration });
+const nothing = () => {}, renderNow = nothing, renderQueue = nothing, syncPosition = nothing, reportNow = nothing, setPlaybackState = nothing, offlineBannerText = nothing;
+const route = () => { pages += 1; }, toast = (m) => toasts.push(m), streamUrl = (id) => "/api/stream/" + id;
+const album = ["Harbour", "Lantern", "Meadow"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0"), artists: ["Juno Vale"] }));
+const now = () => ({ sounds: audio.sounds, at: audio.currentTime });
+"""
+
+
+def page(engine: str, js: str, more: str = ""):
+    """Run `js` (it ends in `return <answer>;`) on a page where an album has just started to play."""
+    app = "\n".join([
+        f"const ENGINE = {json.dumps(engine)};", PAGE, re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "true"),
+        *(const(n) for n in ("current", "togglePlay", "isNow")), re.search(r"^const reachable = .*?^};$", APP.read_text(), re.MULTILINE | re.DOTALL).group(0),
+        *(fn(n) for n in ("api", "event", "plainError", "recordSkip", "leaveCurrent", "load", "setList", "playList", "topUp", "next", "prev",
+                          "streamTrouble", "setOffline", "health", "resumeStopped", "playAgain", "checkHealth", "endSleep", "sleepNow", "sleepTick")),
+        listeners("play", "pause", "playing", "waiting", "timeupdate", "error", "stalled"), media_actions(), more,
+        "(async () => {", js, "})().then((got) => console.log(JSON.stringify(got)));"])
+    out = subprocess.run([NODE, "-e", app], capture_output=True, text=True, timeout=20, check=False)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+START = 'playList(album, 0, "Night Ferry"); await settle();'
+PRESS = {  # the big button (Space presses it too), the lock screen, the song's row, an album's button
+    "button": "togglePlay()",
+    "lock screen": "did.play()",
+    "row": "row.onclick({ target: { closest: () => null } })",
+    "album": "play.onclick({ stopPropagation() {} })",
+}
+ROWS = """
+const h = (tag, attrs, ...kids) => ({ ...attrs, kids: kids.flat() }), icon = nothing, bars = nothing, playGlyph = nothing, art = nothing, heart = nothing, addButton = nothing;
+const artistLink = nothing, albumLink = nothing, artistsOf = nothing, allowed = () => false, onRight = nothing, fmt = nothing, noButton = nothing;
+const row = songs(album, { from: "Night Ferry", head: false }).kids.flat().find((x) => x && x["data-vid"] === album[0].video_id);
+const play = playButton("Night Ferry", () => !!current() && P.from === "Night Ferry", () => playList(album, 0, "Night Ferry"));
+"""
+
+
+@engines
+@pytest.mark.parametrize("what", PRESS)
+def test_play_asks_again_for_a_song_that_failed(engine, what):
+    got = page(engine, "server.song = false;" + START + f"""
+    const failed = {{ button, sounds: audio.sounds }};  // YouTube refused for a moment
+    server.song = true;
+    {PRESS[what]}; await settle();
+    return {{ failed, asked: streams.length, title: current().title, ...now() }};
+    """, fn("songs") + fn("playButton") + ROWS)
+    assert got == {"failed": {"button": "Play", "sounds": False}, "asked": 2, "title": "Harbour", "sounds": True, "at": 0}
+
+
+@engines
+def test_play_takes_a_song_that_broke_off_from_where_it_was(engine):
+    got = page(engine, START + """
+    audio.currentTime = 100; audio.fail(2); await settle();  // the server is up: YouTube dropped the song half way
+    server.song = false; togglePlay(); await settle();       // the first try fails too
+    server.song = true; togglePlay(); await settle();
+    return now();
+    """)
+    assert got == {"sounds": True, "at": 100}
+
+
+def test_the_word_about_a_failure_does_not_stop_a_second_try():
+    got = page("chromium", """
+    let answer;
+    healthInFlight = new Promise((r) => { answer = r; });  // whether the server is there takes a moment to find out
+    server.song = false;""" + START + """
+    server.song = true; togglePlay(); await settle();
+    answer({}); await settle();
+    return now();
+    """)
+    assert got == {"sounds": True, "at": 0}

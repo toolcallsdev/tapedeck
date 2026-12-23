@@ -594,7 +594,8 @@ _LIKED_LISTS = {"liked music"}
 
 def _playlist_title(path: str) -> str:
     stem = PurePosixPath(path).stem
-    return re.sub(r"(?i)[-_ ]+videos?$", "", stem).strip() or stem
+    # Only from where a run of dashes starts: tried from each dash of a long one, it takes time with the square of its length.
+    return re.sub(r"(?i)(?<![-_ ])[-_ ]+videos?$", "", stem).strip() or stem
 
 
 def _your_video(row: list[str]) -> bool:

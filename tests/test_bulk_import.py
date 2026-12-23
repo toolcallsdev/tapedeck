@@ -1,6 +1,7 @@
 """Bringing a whole library over: Spotify, Apple Music and Google Takeout account exports."""
 import random
 import threading
+import time
 
 import pytest
 import requests
@@ -692,6 +693,15 @@ def test_the_videos_you_uploaded_are_not_songs_you_like():
     }
     lib = exports.read(exports.Export.from_files({k: v.encode() for k, v in files.items()}))
     assert ([(t.video_id, t.title) for t in lib.likes], lib.playlists) == ([("aaaaaaaaaaa", "1979")], [])
+
+
+def test_a_playlist_file_name_made_to_be_slow_is_read_in_no_time():
+    files = {f"Takeout/y/playlists/{'-' * 20_000}x.csv": b"Video ID,Playlist Video Creation Timestamp\naaaaaaaaaaa,2024\n",
+             "Takeout/y/playlists/Road - trip--videos.csv": b"Video ID,Playlist Video Creation Timestamp\naaaaaaaaaaa,2024\n"}
+    began = time.process_time()
+    lib = exports.read(exports.Export.from_files(files))
+    assert time.process_time() - began < 0.4
+    assert "Road - trip" in [p.name for p in lib.playlists]
 
 
 def test_video_ids_are_ascii_and_odd_values_are_coerced():

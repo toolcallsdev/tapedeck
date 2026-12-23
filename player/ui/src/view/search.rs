@@ -2,7 +2,7 @@
 //! shows its kind only: songs as a list, the others as a grid of covers.
 
 use super::El;
-use super::detail::{SONG_COLS, plain_scroll};
+use super::detail::SONG_COLS;
 use super::parts::{Cols, empty, list_header, section_head};
 use crate::app::{App, Load, Message, open_route};
 use crate::covers::PX_SHELF;
@@ -108,6 +108,6 @@ impl App {
     fn cover_grid<'a>(&'a self, items: &'a [Track]) -> El<'a> {
         let per = self.cards_per_page().max(1);
         let rows = items.chunks(per).map(|chunk| row(chunk.iter().map(|t| self.page_card(t, None))).into());
-        plain_scroll(container(column(rows).push(Space::new().height(self.list_bottom()))).padding([0.0, th::PANEL_INSET_L - th::CARD_PAD]))
+        self.list_scroll(container(column(rows).push(Space::new().height(self.list_bottom()))).padding([0.0, th::PANEL_INSET_L - th::CARD_PAD]).into())
     }
 }

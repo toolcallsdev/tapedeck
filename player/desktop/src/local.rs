@@ -2182,6 +2182,12 @@ impl SessionStore for DesktopStore {
     fn save_include_videos(&self, on: bool) {
         self.inner.save_include_videos(on)
     }
+    fn spatial(&self) -> bool {
+        self.inner.spatial()
+    }
+    fn save_spatial(&self, on: bool) {
+        self.inner.save_spatial(on)
+    }
 }
 
 #[cfg(test)]

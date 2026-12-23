@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+UNTITLED = "Unknown song"  # for a play stored without a title: the apps can't read a list with a song that has none
+
 
 @dataclass
 class Track:

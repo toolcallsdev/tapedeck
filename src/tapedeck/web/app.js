@@ -1574,7 +1574,7 @@ async function loadPlaylists() {
 const LIB = { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
-  const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=500", "/api/profile"].map((u) => api(u).catch(() => null)));
+  const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=5000", "/api/profile"].map((u) => api(u).catch(() => null)));
   if (TOKEN !== asked) return;
   if (Array.isArray(likes)) { LIKED.clear(); likes.forEach((t) => t.video_id && LIKED.add(t.video_id)); LIB.likes = likes.length; }
   if (Array.isArray(owned)) {
@@ -2007,7 +2007,7 @@ function drawTiles() {
   const box = $("#tiles");
   if (!box) return;
   const feed = feedNow(), list = [{ href: "#/library/likes", name: "Liked Songs", art: tile("heart", "liked"), play: () => playUrl("/api/likes", "Liked Songs"), menu: likedMenu }];
-  if (LIB.owned) list.push({ href: "#/library/downloaded", name: "Downloads", art: tile("download-simple", "downloads"), play: () => playUrl("/api/library?limit=500", "Downloads"), menu: ownedMenu });
+  if (LIB.owned) list.push({ href: "#/library/downloaded", name: "Downloads", art: tile("download-simple", "downloads"), play: () => playUrl("/api/library?limit=5000", "Downloads"), menu: ownedMenu });
   list.push(...shownPlaylists().slice(0, 4).map((p) => ({ href: `#/my/${p.id}`, name: p.name, art: playlistArt(p.id, 160), play: () => playUrl(`/api/my/playlists/${encodeURIComponent(p.id)}`, p.name), menu: (a) => openListMenu(a, p.id) })));
   for (const s of feed ? feed.shelves.filter((x) => isMix(x) && x.items.length) : []) list.push({ href: `#/mix/${encodeURIComponent(s.id)}`, name: s.title, art: art(s.items[0], 160), play: () => playAll(wanted(s.items), s.title), menu: (a) => showMenu(a, mixItems(s)) });
   const most = PHONE() ? 6 : 8, per = PHONE() || view.clientWidth < 820 ? 2 : 4, n = Math.min(list.length, most);
@@ -2022,7 +2022,7 @@ const urlMenu = (url, name, more = []) => (a) => {
   const then = (fn) => async () => { try { const l = songsIn(await api(url)); if (l.length) fn(l); else toast("No songs there yet"); } catch (err) { toast(plainError(err), true); } };
   showMenu(a, [["play", "Play", () => playUrl(url, name)], ["queue", "Add all to the queue", then(enqueueAll)], ...more.map(([ic, label, fn]) => [ic, label, then(fn)]), ["copy", "Copy song list", then((l) => copyText(songList(name, l), "Song list copied"))]]);
 };
-const likedMenu = (a) => urlMenu("/api/likes", "Liked Songs", [...only("download", ["download-simple", "Download all", (l) => downloadAll(l, "Liked Songs")])])(a), ownedMenu = urlMenu("/api/library?limit=500", "Downloads");
+const likedMenu = (a) => urlMenu("/api/likes", "Liked Songs", [...only("download", ["download-simple", "Download all", (l) => downloadAll(l, "Liked Songs")])])(a), ownedMenu = urlMenu("/api/library?limit=5000", "Downloads");
 async function playUrl(url, from) {
   const asked = TOKEN;
   try {
@@ -2308,7 +2308,7 @@ function vLikes() {
   }, loadingBand(), vLikes);
 }
 function vLibrary() {
-  return showing("owned", "/api/library?limit=500", (rows) => {
+  return showing("owned", "/api/library?limit=5000", (rows) => {
     const tracks = rows.map((r) => ({ ...r, kind: "song", owned: true }));
     view.replaceChildren(...band({ kind: "On your server", title: "Downloads", picture: tile("download-simple", "downloads"), tint: "#1d5c48", tracks, meta: tracks.length ? `${songsAndTime(tracks)} in your music folder` : "",
       controls: [tracks.length ? shuffleButton() : null, roundButton("list-checks", "Download activity", () => { location.hash = "#/activity"; })] }),
@@ -2385,14 +2385,14 @@ function jobRow(j) {
   const run = j.status === "queued" || j.status === "running", ic = run ? "download-simple" : j.status === "failed" ? "warning" : j.status === "undone" ? "arrow-counter-clockwise" : "check-circle";
   const done = run ? (j.total ? `${j.done || 0} of ${j.total} songs` : j.status === "queued" ? "waiting" : "starting") : `${plural(j.done || 0, "song")}${j.failed ? `, ${j.failed} failed` : j.status === "undone" ? ", undone" : ""}`;
   const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : "You", when(j.created), done].filter(Boolean).join(" · "),
-    run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.done && j.status !== "undone" ? pillButton("Undo", () => undo(j), "ghost") : null);
+    run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.added ? pillButton("Undo", () => undo(j), "ghost") : null);
   row.title = j.error || "";
   row.classList.add(j.status);
   return row;
 }
 const meter = (share, full = false) => h("span", { class: `meter${full ? " full" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}%` }, h("i", { style: `width:${clamp(share) * 100}%` }));
 async function undo(j) {
-  if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.done, "file")} it added to your library.`, "Delete files")) return;
+  if (!await ask(`Undo ${j.label || "this download"}?`, `Deletes the ${plural(j.added, "file")} it added to your library.`, "Delete files")) return;
   try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); if (routeName() === "activity") vActivity(); }
   catch (err) { toast(err.message, true); }
 }

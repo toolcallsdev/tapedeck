@@ -522,7 +522,7 @@ class YTM:
             t.album = t.album or a.get("title")
         return tracks
 
-    def playlist_tracks(self, playlist_id: str, limit: int = 100) -> tuple[dict, list[Track]]:
+    def playlist_tracks(self, playlist_id: str, limit: int | None = 100) -> tuple[dict, list[Track]]:
         p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
         return p, [_track(t) for t in p.get("tracks") or [] if isinstance(t, dict) and t.get("videoId")]
 

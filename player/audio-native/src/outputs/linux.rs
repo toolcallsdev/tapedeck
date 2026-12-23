@@ -105,11 +105,16 @@ fn named(name: String) -> Output {
 }
 
 /// The names a person can pick from: every device that takes the float samples we send. A card itself (`hw:`, `hdmi:`)
-/// mostly doesn't; the sound server and ALSA's `plughw:` play on the same card and convert.
-pub(crate) fn names() -> Vec<String> {
+/// mostly doesn't; the sound server and ALSA's `plughw:` play on the same card and convert. `open` is the one we play
+/// on: a device of ALSA's own can't be opened a second time, so it is missing from cpal's list while it works.
+pub(crate) fn names(open: Option<&str>) -> Vec<String> {
     let all = cpal::default_host().output_devices();
     let floats = |d: &cpal::Device| crate::output_config(d).is_ok_and(|c| c.sample_format() == cpal::SampleFormat::F32);
-    all.map(|ds| ds.filter(floats).filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
+    let mut names: Vec<String> = all.map(|ds| ds.filter(floats).filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    if let Some(open) = open.filter(|o| !is_server(o) && !names.iter().any(|n| n == o)) {
+        names.push(open.to_owned());
+    }
+    names
 }
 
 impl Watch {
@@ -148,9 +153,8 @@ impl Watch {
         if self.opened.as_ref().is_none_or(|o| is_server(&o.name)) {
             return self.server.load(Ordering::Acquire).then(ask).flatten();
         }
-        // A device of ALSA's own that is in use can't be opened a second time, so it is missing from cpal's list
-        // while it works: only believe the list after the stream failed. Just opened, it is there.
-        let here = if anyway { names().into_iter().map(named).collect() } else { self.opened.clone().into_iter().collect() };
+        // Only ask after the stream failed and was closed (see `names`). Just opened, it is there.
+        let here = if anyway { names(None).into_iter().map(named).collect() } else { self.opened.clone().into_iter().collect() };
         Some(Look { ours: self.opened.clone(), here })
     }
 
@@ -231,7 +235,7 @@ mod tests {
         let has = |list: &[String], name: &str| list.iter().any(|n| n == name);
         let all: Vec<String> = cpal::default_host().output_devices().unwrap().filter_map(|d| d.name().ok()).collect();
         assert!(has(&all, "td_float") && has(&all, "td_whole"), "ALSA lists the test cards: {all:?}");
-        let offered = names();
+        let offered = names(None);
         assert!(has(&offered, "td_float") && !has(&offered, "td_whole"), "offered: {offered:?}");
     }
 

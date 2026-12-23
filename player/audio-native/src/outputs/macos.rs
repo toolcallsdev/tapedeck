@@ -99,7 +99,7 @@ unsafe extern "C" fn changed(_: AudioObjectID, _: UInt32, _: *const AudioObjectP
 }
 
 /// The names a person can pick from.
-pub(crate) fn names() -> Vec<String> {
+pub(crate) fn names(_: Option<&str>) -> Vec<String> {
     devices().into_iter().filter_map(output).map(|o| o.name).collect()
 }
 

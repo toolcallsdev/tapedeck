@@ -373,8 +373,9 @@ impl NativePlayer {
                         continue;
                     }
                     moved_at = None;
+                    let open = sp.open.lock().unwrap().clone().filter(|_| stream.is_some());
                     // Listing speakers can be slow; only a pick needs the list.
-                    let available = if want.is_some() { outputs::names() } else { Vec::new() };
+                    let available = if want.is_some() { outputs::names(open.as_deref()) } else { Vec::new() };
                     let switched = speaker_check(
                         &sp,
                         &available,
@@ -1145,7 +1146,9 @@ impl AudioBackend for NativePlayer {
         song.or_else(|| self.shared.no_output.load(Ordering::Relaxed).then(|| NO_OUTPUT.to_owned()))
     }
     fn output_devices(&self) -> Vec<String> {
-        outputs::names()
+        let works = !self.speakers.reopen.load(Ordering::Relaxed);
+        let open = self.speakers.open.lock().unwrap().clone().filter(|_| works);
+        outputs::names(open.as_deref())
     }
     fn output_device(&self) -> Option<String> {
         self.speakers.want.lock().unwrap().clone()

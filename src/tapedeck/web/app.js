@@ -1723,6 +1723,7 @@ function deletePlaylist(p) {
   GONE.set(p.id, setTimeout(() => sendDelete(p.id, tok), DELETE_UNDO_MS));
   renderLibrary();
   drawTiles();
+  takeOffProfile(p.id);
   if (openPlaylistId() === p.id) location.hash = PHONE() ? "#/library" : "#/discover";
   toast(`Deleted ${p.name}`, false, { label: "Undo", fn: () => {
     clearTimeout(GONE.get(p.id)); GONE.delete(p.id);  // nothing was sent: it is simply back
@@ -1737,11 +1738,11 @@ async function sendDelete(id, tok) {
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
   } catch (err) {
     GONE.delete(id);  // it is still there: show it again
-    if (TOKEN === tok) { toast(err.message, true); loadPlaylists(); }
+    if (TOKEN === tok) { toast(err.message, true); loadPlaylists(); if (["profile", "recap"].includes(routeName())) vProfile(); }
     return;
   }
   GONE.delete(id);
-  if (TOKEN === tok) loadPlaylists();
+  if (TOKEN === tok) { SWR.delete("profile"); loadPlaylists(); }  // Profile as it is remembered still has it
 }
 // The tab is closing with Undo still running: they did confirm, so send it now.
 function sendDeletes(tok = TOKEN) {

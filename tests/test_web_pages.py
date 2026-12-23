@@ -212,3 +212,49 @@ def test_a_playlist_can_be_renamed_from_your_library_while_its_songs_come_in():
     console.log(JSON.stringify([view.querySelector(".band h1").textContent, rows()]));
     """)
     assert got == ["Summer", ["Harbour", "Lantern"]]
+
+
+# Profile over a server with two playlists. later(): the 5 seconds of Undo are over, and the server is asked to delete.
+PROFILE = """
+const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set(k, v), $ = (sel) => view.querySelector(sel);
+let lists = [{ id: "td-2", name: "Quiet", count: 3 }, { id: "td-1", name: "Road trip", count: 8 }], refuses = false, timers = [];
+const api = async () => structuredClone({ display_name: "Maya", role: "person", stats: { downloads: 9 }, playlists: lists, recent: [] });
+const fetch = async (url) => {
+  if (!refuses) lists = lists.filter((l) => !url.endsWith(l.id));
+  return { ok: !refuses, json: async () => ({ error: "not now" }) };
+};
+const setTimeout = (f) => timers.push(f), later = async () => { for (const f of timers.splice(0)) f(); await settle(); };
+const location = { hash: "#/profile" }, PHONE = () => false, PROFILE = {}, recapMonths = () => [[]], loadingBand = () => [el()];
+const band = ({ meta }) => [h("p", { class: "band-m" }, meta)], carousel = (cards) => h("div", { class: "row" }, cards);
+const [face, mosaic, playButton, moreButton] = Array(4).fill(el);
+const [onRight, drawWrapped, renderLibrary, drawTiles, loadPlaylists, toast] = Array(6).fill(nothing);
+const seen = () => [($(".band-m") || {}).textContent, view.querySelectorAll("h2, .card .t").map((x) => x.textContent)];
+"""
+PEOPLE = (APP.parent / "people.js").read_text()
+
+
+@pytest.mark.parametrize(("refuses", "after"), [
+    (False, ["1 playlist · 9 songs downloaded", ["Your playlists", "Quiet"]]),
+    (True, ["2 playlists · 9 songs downloaded", ["Your playlists", "Quiet", "Road trip"]]),
+], ids=["deleted", "refused"])
+def test_a_playlist_deleted_from_its_card_leaves_profile_at_once(refuses, after):
+    profile = [m[0] for m in re.finditer(r"^(?:async )?function \w*Profile\(.*?^}$", PEOPLE, re.MULTILINE | re.DOTALL)]
+    parts = [const(n) for n in ("GONE", "DELETE_UNDO_MS", "openPlaylistId", "deleteRequest", "tap", "hrefOf", "plural", "routeName")]
+    parts += [fn(n) for n in ("showing", "card", "sectionHead", "deletePlaylist", "sendDelete")]
+    got = page([PROFILE, *parts, *profile], f"""
+    refuses = {json.dumps(refuses)};
+    await vProfile();
+    deletePlaylist({{ id: "td-1", name: "Road trip" }});
+    const during = seen();
+    await vProfile();  // they went elsewhere and came back before the 5 seconds were over
+    const back = seen();
+    await later();
+    const after = seen();
+    const opened = vProfile(), remembered = seen()[1].includes("Road trip");  // before the server answers
+    await opened;
+    deletePlaylist({{ id: "td-2", name: "Quiet" }});
+    deletePlaylist({{ id: "td-1", name: "Road trip" }});
+    console.log(JSON.stringify({{ during, back, after, remembered, none: seen() }}));
+    """)
+    left = ["1 playlist · 9 songs downloaded", ["Your playlists", "Quiet"]]
+    assert got == {"during": left, "back": left, "after": after, "remembered": refuses, "none": ["0 playlists · 9 songs downloaded", []]}

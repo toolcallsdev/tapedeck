@@ -30,8 +30,8 @@ struct AgentPermissions: View {
     /// The five permission rows: symbol, title, line.
     private static let rows = [
         Row(symbol: "music.note.list", title: "Read the library", line: "Agents can list downloaded songs", which: .library),
-        Row(symbol: "sparkles", title: "Read your home shelves", line: "Agents can see what Home recommends", which: .feed),
-        Row(symbol: "heart.fill", title: "Read likes", line: "Agents can see liked songs and top artists", which: .likes),
+        Row(symbol: "sparkles", title: "Read your home shelves", line: "Agents can see what Home recommends and your top artists", which: .feed),
+        Row(symbol: "heart.fill", title: "Read likes", line: "Agents can see liked songs", which: .likes),
         Row(symbol: "arrow.down.circle.fill", title: "Start downloads", line: "Downloads an agent starts are labelled", which: .download),
         Row(symbol: "list.bullet.rectangle", title: "See download jobs", line: "Agents can read the Activity list", which: .jobs),
     ]

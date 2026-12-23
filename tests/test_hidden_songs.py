@@ -1,5 +1,6 @@
 """What the owner hides from "AI agents and friends", or keeps from agents with a switch, stays hidden in every answer that
 has it: the Downloads page, the marks on search results and the list of downloads."""
+import re
 from pathlib import Path
 
 import pytest
@@ -112,3 +113,18 @@ def test_only_your_own_downloads_carry_their_number(world):
     assert numbers(world.omar) == {OPEN: None, "omarsOwnOne": omars}
     assert numbers(world.sara) == {OPEN: None, "omarsOwnOne": None}
     assert numbers(world.owner) == {HIDDEN: private, OPEN: private, "omarsOwnOne": omars}, "the owner may undo any"
+
+
+@pytest.mark.parametrize("app,row", [
+    ("player/ui/src/view/settings.rs", r'\(icon::\w+, ("[^"]*", "[^"]*"), Permission::(\w+)\)'),
+    ("ios/Tapedeck/Sources/Pages/AgentPermissions.swift", r'Row\(symbol: "[^"]*", (title: "[^"]*", line: "[^"]*"), which: \.(\w+)\)'),
+    ("src/tapedeck/web/settings.js", r'\["(?=(?:library|feed|likes|jobs)", ("[^"]*", "[^"]*"))(\w+)"'),
+], ids=["desktop", "iphone", "web"])
+def test_the_switch_that_names_your_top_artists_is_the_one_that_keeps_agents_from_them(world, app, row):
+    switches = re.findall(row, (Path(__file__).resolve().parents[1] / app).read_text(encoding="utf-8"))
+    assert len(switches) >= 4, "the rows of the page look different now: fix the pattern"
+    world.owner.ok("POST", "/api/events", {"track": song("a"), "event": "finish"})
+    assert [a["name"] for a in world.agent.ok("GET", "/api/taste")] == ["Artist A"]
+    [named] = [perm.lower() for words, perm in switches if "top artists" in words]
+    world.owner.ok("PUT", "/api/permissions", {named: False})
+    assert world.agent("GET", "/api/taste").status_code == 403, f"turning off {named!r} did not"

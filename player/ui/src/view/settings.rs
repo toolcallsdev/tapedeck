@@ -14,8 +14,8 @@ use tapedeck_core::{Permission, PrivateRule};
 /// The five agent permission rows: icon, title, line.
 const PERMISSIONS: [(char, &str, &str, Permission); 5] = [
     (icon::MUSIC_NOTES, "Read the library", "Agents can list downloaded songs", Permission::Library),
-    (icon::SPARKLE, "Read the Genius feed", "Agents can see your home shelves", Permission::Feed),
-    (icon::HEART, "Read likes", "Agents can see liked songs and top artists", Permission::Likes),
+    (icon::SPARKLE, "Read the Genius feed", "Agents can see home shelves and top artists", Permission::Feed),
+    (icon::HEART, "Read likes", "Agents can see liked songs", Permission::Likes),
     (icon::DOWNLOAD, "Start downloads", "Downloads an agent starts are labelled", Permission::Download),
     (icon::LIST_CHECKS, "See download jobs", "Agents can read the Activity list", Permission::Jobs),
 ];

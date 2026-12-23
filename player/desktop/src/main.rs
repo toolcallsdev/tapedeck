@@ -8,13 +8,17 @@
 //! Dev capture (for checking screens against `design/final/*.png`), all optional:
 //!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
 //!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
-//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|profile|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|myplaylist:<id>|login
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|import|queue|now|profile|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|myplaylist:<id>|book:<id>|podcast:<id>|login
 //!   TAPEDECK_IMPORT=<path>          on the Bring your library page, import this export zip, folder or file
 //!   TAPEDECK_PLAY=<video_id>        start playing this song first
 //!   TAPEDECK_IMPORT_LINK=<link>     import this playlist link as the pane's "Import as playlist" does (opens its page)
 //!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
 //!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
 //!   TAPEDECK_QUEUE_SHELF=<id>:<n>   once audio plays, add the first n songs of feed shelf <id> to the queue
+//!   TAPEDECK_BOOK=<s>:<step>,…      do these at these times after start, and print where the book is before each:
+//!                                   play=<id>[@<second>], seek=<second>, forward, back, toggle, speed=<rate>,
+//!                                   chapter-end (the sleep timer), queue=<video_id>, song=<video_id>, jump=<n> (in the
+//!                                   queue), connect (the form in Settings), say (only print)
 //!   TAPEDECK_VOLUME=<0..1>          playback volume (default 0.1 whenever the harness starts playback)
 //!   TAPEDECK_FOCUS=<shelf>,<item>   put the Discover focus outline on this cover
 //!   TAPEDECK_DRAG=<n>,<dy>          after the queue is staged, lift the n-th Next up row and hold it dy px away
@@ -359,6 +363,8 @@ enum Msg {
     /// Cover bytes for the Now Playing artwork of this song.
     Art(String, Option<Vec<u8>>),
     FirstFrame,
+    /// `TAPEDECK_BOOK`: this one's turn.
+    BookStep(Message),
     /// The Bring your library picker closed: the chosen export, or nothing.
     Picked(Option<std::path::PathBuf>),
     /// The profile picture picker closed.
@@ -404,6 +410,8 @@ fn route_from_env(v: &str) -> Option<Route> {
         "artist" => Route::Artist(arg.into()),
         "playlist" => Route::Playlist(arg.into()),
         "myplaylist" => Route::MyPlaylist(arg.into()),
+        "book" => Route::Book(arg.into()),
+        "podcast" => Route::Podcast(arg.into()),
         _ => return None,
     })
 }
@@ -426,6 +434,34 @@ fn menu_from_env(v: &str) -> Option<Menu> {
         }
         _ => return None,
     })
+}
+
+/// One step of `TAPEDECK_BOOK`, as the button or list row that does it sends it.
+fn book_step(v: &str) -> Option<(f64, Message)> {
+    use tapedeck_ui::books::Msg as Bk;
+    let (secs, step) = v.trim().split_once(':')?;
+    let (what, arg) = step.split_once('=').unwrap_or((step, ""));
+    let book = |m| Message::Books(Box::new(m));
+    let song = || tapedeck_core::Track { video_id: Some(arg.to_owned()), title: arg.to_owned(), ..Default::default() };
+    let m = match what {
+        "play" => {
+            let (id, from) = arg.split_once('@').map_or((arg, None), |(id, s)| (id, s.parse().ok()));
+            book(Bk::Play(id.to_owned(), from))
+        }
+        "seek" => Message::Seek(arg.parse().ok()?),
+        "forward" => Message::Next,
+        "back" => Message::Prev,
+        "toggle" => Message::TogglePlay,
+        "speed" => book(Bk::Speed(arg.parse().ok()?)),
+        "chapter-end" => Message::SleepTimer(Some(tapedeck_ui::sleep::Sleep::EndOfSong)),
+        "queue" => Message::Enqueue(song(), false),
+        "song" => Message::PlayList(vec![song()], 0),
+        "jump" => Message::QueueJump(arg.parse().ok()?),
+        "connect" => book(Bk::Ask(true)),
+        "say" => Message::Ignore,
+        _ => return None,
+    };
+    Some((secs.parse().ok()?, m))
 }
 
 /// `http://localhost:4570` -> 4570.
@@ -489,7 +525,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     };
     let play_shelf = shelf_arg("TAPEDECK_PLAY_SHELF");
     let queue_shelf = shelf_arg("TAPEDECK_QUEUE_SHELF");
-    let plays = play_shelf.is_some() || env("TAPEDECK_PLAY").is_some();
+    let plays = play_shelf.is_some() || env("TAPEDECK_PLAY").is_some() || env("TAPEDECK_BOOK").is_some();
     // It may be the middle of the night: the harness never plays loud.
     if let Some(v) = env("TAPEDECK_VOLUME").and_then(|v| v.parse::<f32>().ok()).or(plays.then_some(0.1)) {
         tasks.push(app.update(Message::Volume(v.min(0.15))).map(Msg::App));
@@ -532,6 +568,9 @@ fn boot() -> (Desktop, Task<Msg>) {
     }
     for secs in env("TAPEDECK_NEXT_AT").iter().flat_map(|v| v.split(',')).filter_map(|v| v.trim().parse::<f64>().ok()) {
         tasks.push(after(secs, Msg::App(Message::Next)));
+    }
+    for (secs, m) in env("TAPEDECK_BOOK").iter().flat_map(|v| v.split(',')).filter_map(book_step) {
+        tasks.push(after(secs, Msg::BookStep(m)));
     }
     if let Some((name, secs)) = env("TAPEDECK_SPEAKER").and_then(|v| {
         let (n, s) = v.rsplit_once('@')?;
@@ -780,6 +819,13 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
         Msg::Remote(r) => {
             let act = nowplaying::act(&r, &now(&d.app));
             Task::batch(act.into_iter().map(|m| d.app.update(m).map(Msg::App)))
+        }
+        Msg::BookStep(m) => {
+            let (what, a) = (format!("{m:?}"), &d.app);
+            let line = a.current_track().map(|t| t.book.as_ref().map_or_else(|| t.title.clone(), |b| format!("{} [{}]", b.title, a.book_line(b))));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64() % 1000.0);
+            println!("{now:.2} {line:?} at {:.2} of {:?}, playing {}, speed {} -> {what}", a.position(), a.audio_duration(), a.audio_playing(), a.play_rate());
+            d.app.update(m).map(Msg::App)
         }
         Msg::Art(id, bytes) => {
             if let Some(b) = bytes {

@@ -233,9 +233,10 @@ impl App {
         });
         let mut privacy = Vec::new();
         if let Some(on) = who.and_then(|w| w.history_encrypted) {
+            let books = if self.books.shelves.state == tapedeck_core::BookState::Off { "" } else { ". Your place in audiobooks is kept by Audiobookshelf, not here" };
             privacy.push(opt(
                 "Encrypt my listening history",
-                Some("Only your password opens it. Not this server's owner, not an AI agent".to_owned()),
+                Some(format!("Only your password opens it. Not this server's owner, not an AI agent{books}")),
                 w::toggle(on, Some(Message::LockAsk(if self.lock.is_some() { None } else { Some(!on) }))),
             ));
             if let Some(l) = &self.lock {

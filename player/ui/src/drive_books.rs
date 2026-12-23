@@ -83,6 +83,8 @@ struct Reader {
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Where the server says they are in the first book.
     at: std::sync::Arc<std::sync::Mutex<f64>>,
+    /// Audiobookshelf is away: no place is taken.
+    away: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Reader {
@@ -91,7 +93,8 @@ impl Reader {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
         let (asked, at) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(300.0)));
-        let (log, place) = (asked.clone(), at.clone());
+        let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, place, off) = (asked.clone(), at.clone(), away.clone());
         std::thread::spawn(move || {
             for socket in server.incoming().map_while(Result::ok) {
                 let mut r = BufReader::new(socket);
@@ -113,8 +116,17 @@ impl Reader {
                 let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
                 let path = target.split('?').next().unwrap_or("");
                 log.lock().unwrap().push(format!("{method} {path} {}", String::from_utf8_lossy(&body)).trim().to_owned());
-                let (status, said) = match answer_to(path, *place.lock().unwrap()) {
-                    Some(v) => ("200 OK", v.to_string()),
+                let at = *place.lock().unwrap();
+                let (status, said) = match answer_to(path, at) {
+                    _ if path.ends_with("/place") && off.load(std::sync::atomic::Ordering::Relaxed) => ("502 Bad Gateway", r#"{"detail":"Audiobookshelf did not answer"}"#.to_owned()),
+                    Some(v) => {
+                        // As Audiobookshelf does, it keeps the place it takes.
+                        if path == format!("/api/books/{TIME_MACHINE}/place") {
+                            let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            *place.lock().unwrap() = said["at"].as_f64().unwrap();
+                        }
+                        ("200 OK", v.to_string())
+                    }
                     None => ("404 Not Found", "{}".to_owned()),
                 };
                 let _ = write!(r.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len());
@@ -124,7 +136,7 @@ impl Reader {
         d.app.client = Client::new(&base, Some("t".into())).unwrap();
         d.kept = Some(Vec::new());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut me = Self { d, rt, asked, at };
+        let mut me = Self { d, rt, asked, at, away };
         let load = me.d.app.books_load();
         me.d.keep(load);
         me.answers();
@@ -184,6 +196,15 @@ impl Reader {
             self.say(Message::Tick(Instant::now()));
         }
         self.answers();
+    }
+    /// The wait before a place is sent again is over.
+    fn send_again(&mut self) {
+        let n = self.d.app.books.unsent.as_ref().expect("a place that waits").n;
+        self.say(book_msg(Bk::Again(n)));
+        self.answers();
+    }
+    fn away(&self, on: bool) {
+        self.away.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     fn places(&self) -> Vec<String> {
         self.asked.lock().unwrap().iter().filter_map(|a| a.split_once("/place ").map(|(_, b)| b.to_owned())).collect()
@@ -318,11 +339,11 @@ fn only_the_place_leaves_the_app() {
     r.answers();
     assert_eq!(r.places().last().unwrap(), r#"{"at":100.0,"listened":0.0}"#, "after a jump");
     r.listen(5.0);
-    assert_eq!(r.d.app.untold_place(), Some((TIME_MACHINE.into(), 105.0, 5.0)), "what the app says as it quits");
+    assert_eq!(r.d.app.untold_places(), [(TIME_MACHINE.to_owned(), 105.0, 5.0)], "what the app says as it quits");
     r.say(Message::PlayList(vec![song("s2", "c")], 0));
     r.answers();
     assert_eq!(r.places().last().unwrap(), r#"{"at":105.0,"listened":5.0}"#, "when something else starts");
-    assert_eq!(r.d.app.untold_place(), None);
+    assert!(r.d.app.untold_places().is_empty());
     // The end: told, and what was queued while it played comes next.
     r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(590.0))));
     r.answers();
@@ -349,6 +370,131 @@ fn only_the_place_leaves_the_app() {
     let at = |s: &str| asked.iter().position(|a| a.starts_with(s)).unwrap_or_else(|| panic!("{s}: {asked:?}"));
     assert!(at(&format!("POST /api/books/{TIME_MACHINE}/place")) < at("POST /api/logout"), "{asked:?}");
     assert_eq!(r.d.calls.borrow().speed, Some(1.0));
+}
+
+/// Two apps, one place: a book left paused here goes on from where another app went on to, and does not overwrite it.
+#[test]
+fn a_book_left_paused_goes_on_from_the_place_another_app_went_on_to() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.listen(16.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    // Nobody else moved it: the server has what it was told here.
+    r.say(Message::TogglePlay);
+    r.answers();
+    assert_eq!((r.d.app.position(), r.d.app.audio_playing()), (316.0, true));
+    r.say(Message::TogglePlay);
+    r.answers();
+    *r.at.lock().unwrap() = 450.0;
+    r.asked.lock().unwrap().clear();
+    r.say(Message::TogglePlay);
+    assert!(r.d.app.audio_playing(), "it plays at once");
+    r.answers();
+    assert_eq!((r.d.app.position(), r.d.app.audio_playing()), (450.0, true));
+    r.listen(1.0);
+    assert!(r.places().iter().all(|p| p.starts_with(r#"{"at":45"#)), "the older place was told: {:?}", r.places());
+    // A jump made here while the server was asked is what they want.
+    r.say(Message::TogglePlay);
+    r.answers();
+    *r.at.lock().unwrap() = 100.0;
+    r.say(Message::TogglePlay);
+    r.say(Message::Next);
+    r.answers();
+    assert_eq!(r.d.app.position(), 481.0);
+    // So is a chapter chosen while it is paused.
+    r.listen(1.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    *r.at.lock().unwrap() = 100.0;
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(500.0))));
+    r.answers();
+    assert_eq!(r.d.app.position(), 500.0);
+    // The server has that jump by now, so a newer place is another app's again.
+    r.listen(1.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    r.say(Message::Prev);
+    r.say(Message::Tick(Instant::now()));
+    r.answers();
+    *r.at.lock().unwrap() = 520.0;
+    r.say(Message::TogglePlay);
+    r.answers();
+    assert_eq!(r.d.app.position(), 520.0);
+    // Back to it from a song that was queued after it: another app may have gone on meanwhile, too.
+    r.listen(1.0);
+    r.say(Message::Enqueue(song("s1", "c"), false));
+    r.say(Message::QueueJump(1));
+    r.answers();
+    *r.at.lock().unwrap() = 550.0;
+    r.say(Message::QueueJump(0));
+    r.answers();
+    assert_eq!((r.d.app.position(), r.d.app.audio_playing()), (550.0, true));
+}
+
+/// The answer to "play this book" may be slow: what was chosen meanwhile stays.
+#[test]
+fn a_slow_book_does_not_replace_what_was_chosen_meanwhile() {
+    let slow = |meanwhile: &dyn Fn(&mut Reader)| {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        let asked = r.d.kept.replace(Vec::new());
+        meanwhile(&mut r);
+        r.d.kept = asked;
+        r.answers();
+        r.d.app.current_track().and_then(Track::play_id).map(str::to_owned)
+    };
+    assert_eq!(slow(&|_| ()).as_deref(), Some(TIME_MACHINE));
+    assert_eq!(slow(&|r| r.say(Message::PlayList(vec![song("s1", "c")], 0))).as_deref(), Some("s1"));
+    assert_eq!(slow(&|r| r.say(Message::Enqueue(song("s1", "c"), false))).as_deref(), Some("s1"), "queued with nothing playing, it plays");
+    assert_ne!(slow(&|r| r.say(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 0.0)))))).as_deref(), Some(TIME_MACHINE));
+    assert_eq!(slow(&|r| r.d.app.following = Some("host".into())), None);
+}
+
+/// A place the server did not take is kept and sent again, whatever plays by then, but never over a newer one.
+#[test]
+fn a_place_that_was_not_taken_is_sent_again() {
+    let paused_at_316_while_away = || {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.away(true);
+        r.listen(16.0);
+        r.say(Message::TogglePlay);
+        r.answers();
+        r.asked.lock().unwrap().clear();
+        r
+    };
+    let mut r = paused_at_316_while_away();
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    r.answers();
+    r.send_again();
+    assert_eq!(r.d.app.untold_places(), [(TIME_MACHINE.to_owned(), 316.0, 16.0)], "still away: it waits, and the app says it as it quits");
+    r.asked.lock().unwrap().clear();
+    r.away(false);
+    r.send_again();
+    assert_eq!(r.places(), [r#"{"at":316.0,"listened":16.0}"#], "with the listening of both that failed, and once");
+    assert!(r.d.app.untold_places().is_empty());
+    // Another app has gone on since: its place is the newer one.
+    let mut r = paused_at_316_while_away();
+    *r.at.lock().unwrap() = 500.0;
+    r.away(false);
+    r.send_again();
+    assert!(r.places().is_empty(), "{:?}", r.places());
+    // Played again before it got through: from there, not from the server's older place.
+    let mut r = paused_at_316_while_away();
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    assert_eq!(r.d.app.position(), 316.0);
+    // Signing out tells it while the token still works, and it is never told for the next person.
+    let mut r = paused_at_316_while_away();
+    r.away(false);
+    r.d.kept = Some(Vec::new());
+    r.say(Message::SignOut);
+    r.answers();
+    assert_eq!(r.places(), [r#"{"at":316.0,"listened":16.0}"#]);
 }
 
 #[test]
@@ -435,12 +581,16 @@ fn a_book_goes_on_through_its_files_and_after_a_broken_line() {
     assert_eq!(r.d.calls.borrow().books.len(), n, "not the next file, nor over and over");
     r.press("Retry");
     assert_eq!((r.loaded(), r.d.app.audio_playing()), ((format!("{TIME_MACHINE}/audio/1"), 20.0), true));
-    // A jump while it is broken: Play loads it at the new place.
+    // A jump while it is broken loads it at the new place, playing as it was. So does a chapter.
     broke(&mut r);
     r.answers();
     r.say(Message::Next);
-    r.say(Message::TogglePlay);
     assert_eq!((r.loaded().1, r.d.app.audio_playing()), (50.0, true));
+    broke(&mut r);
+    r.answers();
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(500.0))));
+    assert_eq!((r.loaded().1, r.d.app.audio_playing()), (215.0, true));
+    r.say(Message::Seek(335.0));
     // This whole server is gone: the banner says so, and when it is back the book goes on by itself.
     r.d.calls.borrow_mut().error = Some("stream error: refused".into());
     r.say(Message::Tick(Instant::now()));

@@ -344,11 +344,12 @@ impl Queue {
         out
     }
 
-    /// The book that played is over: what was queued after it plays, else it waits at its start.
+    /// The book that played is over: it leaves the queue and what was queued after it plays, else it waits at its start.
     pub fn book_over(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
         if let Some(i) = self.current.filter(|i| i + 1 < self.tracks.len()) {
-            self.load(i + 1, true, &mut out);
+            self.tracks.remove(i); // done: Repeat all and Previous do not start it over
+            self.load(i, true, &mut out);
         }
         out
     }
@@ -918,11 +919,14 @@ mod tests {
         // What is queued while it plays comes after it, and then Autoplay goes on from that song.
         q.enqueue(&song("c"), false, 0.0);
         q.keep_place("b1", Place { at: 90.0, finished: false, updated: 1.0 });
-        let fx = q.book_over();
-        assert!(matches!(&fx[0], Effect::Load { video_id, .. } if video_id == "c"));
+        let fx = q.next(90.0);
         assert!(fx.iter().any(|e| matches!(e, Effect::FetchAutoplay { after, exclude, .. } if after == "c" && exclude == &["c"])));
         // Back to it: from where they were.
         assert!(matches!(q.prev(0.0).unwrap()[..], [Effect::LoadBook { index: 0, play: true }]));
         assert_eq!(q.current().unwrap().book.as_ref().unwrap().start(), 90.0);
+        // Over, it leaves the queue: Repeat all and Previous do not start it again.
+        let fx = q.book_over();
+        assert!(matches!(&fx[0], Effect::Load { video_id, .. } if video_id == "c"));
+        assert_eq!((ids(&q), q.current_index()), (vec!["c"], Some(0)));
     }
 }

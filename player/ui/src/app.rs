@@ -3124,7 +3124,7 @@ impl App {
                 self.import_polling = false; // its answer will be dropped, so nothing else would clear this
                 let old = self.client.clone();
                 let base = self.login.0.clone();
-                let place = self.untold_place();
+                let places = self.untold_places();
                 self.books = Default::default();
                 self.restore_book_speed();
                 self.store.clear();
@@ -3228,7 +3228,7 @@ impl App {
                             let _ = old.delete_playlist(&id).await;
                         }
                         // Where they are in a book, while the token still works.
-                        if let Some((id, at, listened)) = place {
+                        for (id, at, listened) in places {
                             let _ = old.keep_place(&id, at, listened).await;
                         }
                         // A host who signs out ends the jam now, instead of leaving the guests waiting for them.
@@ -6325,7 +6325,7 @@ fn report_frames(frames: &[Instant]) {
     );
 }
 
-async fn sleep(d: Duration) {
+pub(crate) async fn sleep(d: Duration) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // iced's `tokio` feature provides the runtime.
@@ -6399,7 +6399,9 @@ mod tests {
             c.paused = true;
         }
         fn seek(&mut self, s: f64) {
-            self.0.borrow_mut().seeks.push(s);
+            let mut c = self.0.borrow_mut();
+            c.seeks.push(s);
+            c.pos = s;
         }
         fn output_devices(&self) -> Vec<String> {
             vec!["MacBook Pro Speakers".into(), "Kitchen (AirPlay)".into()]

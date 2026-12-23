@@ -226,6 +226,10 @@ pub struct BookPlayer {
     /// Listening not reported yet, and the place reported last.
     heard: f64,
     kept: f64,
+    /// Nothing is told for now ([`BookPlayer::hold`]).
+    held: bool,
+    /// How often someone jumped.
+    moves: u32,
 }
 
 /// The last of these starts that is not after `s`.
@@ -265,6 +269,7 @@ impl BookPlayer {
 
     pub fn open(&mut self, book: Book, at: f64, play: bool) -> Vec<Do> {
         self.book = Some(book);
+        self.held = false;
         self.heard = 0.0;
         self.kept = at;
         let mut out = vec![Do::Speed(self.rate())];
@@ -279,8 +284,17 @@ impl BookPlayer {
         out
     }
 
+    /// While the server is asked for a newer place nothing is told, or the old one could overwrite it.
+    pub fn hold(&mut self, on: bool) {
+        self.held = on;
+    }
+    pub fn moves(&self) -> u32 {
+        self.moves
+    }
+
     /// Something else plays now: tell the place, and give a song its own speed.
     pub fn leave(&mut self) -> Vec<Do> {
+        self.held = false;
         let mut out = self.flush();
         if self.book.take().is_some() {
             self.go_to = None;
@@ -307,10 +321,11 @@ impl BookPlayer {
     /// What there is to tell and was not told yet: the place, and the listening since the last time.
     pub fn untold(&self) -> Option<(f64, f64)> {
         let told = (self.at - self.kept).abs() < 0.5 && self.heard < 1.0;
-        (self.on() && !told).then_some((self.at, (self.heard * 10.0).round() / 10.0))
+        (self.on() && !self.held && !told).then_some((self.at, (self.heard * 10.0).round() / 10.0))
     }
 
-    fn flush(&mut self) -> Vec<Do> {
+    /// Tell the place now, also one the sound never came to.
+    pub fn flush(&mut self) -> Vec<Do> {
         let Some((at, listened)) = self.untold() else { return Vec::new() };
         self.kept = at;
         self.heard = 0.0;
@@ -381,13 +396,14 @@ impl BookPlayer {
         (out, stopped)
     }
 
-    /// Go to second `s` of the book; `playing`: the sound is on.
-    pub fn seek(&mut self, s: f64, playing: bool) -> Vec<Do> {
+    /// Go to second `s` of the book; `playing`: the sound is on; `broken`: it broke off, so nothing but a new load plays.
+    pub fn seek(&mut self, s: f64, playing: bool, broken: bool) -> Vec<Do> {
         let Some(b) = &self.book else { return Vec::new() };
         let to = s.clamp(0.0, (b.duration - 1.0).max(0.0));
         let file = last_from(b.files.iter().map(|f| f.start), to).unwrap_or(0);
         let mut out = Vec::new();
-        if file != self.file {
+        self.moves += 1;
+        if file != self.file || broken {
             self.cue(to, playing, &mut out);
         } else {
             let at = to - b.files.get(file).map_or(0.0, |f| f.start);
@@ -476,7 +492,7 @@ mod tests {
             self.run(d);
         }
         fn seek(&mut self, s: f64) {
-            let d = self.books.seek(s, !self.paused);
+            let d = self.books.seek(s, !self.paused, false);
             self.run(d);
             self.tell();
         }
@@ -537,7 +553,7 @@ mod tests {
         assert_eq!((r.books.at(), r.saved.len()), (110.0, 0));
         // A jump in the same file: the old place still sounds for a moment.
         let mut r = start(10.0);
-        let d = r.books.seek(50.0, true);
+        let d = r.books.seek(50.0, true, false);
         r.run(d);
         for old in [10.25, 10.5] {
             r.pos = old;
@@ -552,7 +568,7 @@ mod tests {
     #[test]
     fn a_sound_that_never_arrives_is_believed_in_the_end() {
         let mut r = start(10.0);
-        let d = r.books.seek(50.0, true);
+        let d = r.books.seek(50.0, true, false);
         r.run(d);
         r.pos = 10.0;
         r.play_on(11.0);
@@ -669,6 +685,28 @@ mod tests {
         assert_eq!(d, [Do::Load { file: 1, at: 52.5, play: true }]);
         r.run(d);
         assert_eq!(r.books.at(), 112.5);
+    }
+
+    #[test]
+    fn after_the_sound_broke_off_a_jump_inside_the_same_file_loads_it_again() {
+        let mut r = start(10.0);
+        assert_eq!(r.books.seek(20.0, true, true), [Do::Load { file: 0, at: 20.0, play: true }]);
+        // And one to a part that never comes is told all the same.
+        let _ = r.books.seek(200.0, true, false);
+        assert_eq!(r.books.flush(), [Do::Save { at: 200.0, listened: 0.0 }]);
+    }
+
+    #[test]
+    fn while_the_newer_place_is_asked_for_the_old_one_is_not_told() {
+        let mut r = start(10.0);
+        r.books.hold(true);
+        r.play_on(5.0);
+        r.pause();
+        assert!(r.saved.is_empty() && r.books.untold().is_none());
+        r.books.hold(false);
+        let d = r.books.flush();
+        r.run(d);
+        assert_eq!(r.saved, [(15.0, 5.0)]);
     }
 
     #[test]

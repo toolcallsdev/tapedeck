@@ -685,7 +685,7 @@ def test_history_summary_matches_genius_contract_and_filters_to_keep(tmp_path):
     assert "UChid" not in h["artists"]
     assert "v3000000000" not in h["last"]
 
-    assert s.history_summary(keep=set()) == {"last": {}, "hours": {}, "artists": {}}
+    assert s.history_summary(keep=set()) == {"last": {}, "hours": {}, "artists": {}, "via": {}}
     all_h = s.history_summary()
     assert "v3000000000" in all_h["last"]
 

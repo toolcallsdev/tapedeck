@@ -14,8 +14,10 @@ protocol PlayQueue: AnyObject {
     /// Previous can move back to an earlier song.
     var hasPrevious: Bool { get }
     /// Next can move to another song (the lock screen's Next, and skipping a song that won't play). Under Repeat One
-    /// `next` is nil while this stays true.
+    /// and in Listen Along `next` is nil while this stays true.
     var canSkipForward: Bool { get }
+    /// Listen Along: the friend's next song follows `current`, so its end moves on to nothing in this queue.
+    var holdsAtEnd: Bool { get set }
 
     /// The player this queue drives: its position decides skips, and the queue can pause, stop or show a notice on it.
     /// Held weakly.
@@ -25,6 +27,10 @@ protocol PlayQueue: AnyObject {
     /// Songs after `current` changed by themselves (Autoplay added some): the player prepares the new `next`.
     var onUpcoming: (() -> Void)? { get set }
 
+    /// The listener chose something the server has to be asked for first (a radio). It may play only while `choice` is still the
+    /// number returned here: everything chosen later moves it on, and so does every pause.
+    func newChoice() -> Int
+    var choice: Int { get }
     /// A new queue from `client`'s server: these songs, playing the one at `index`.
     func replace(with tracks: [Track], startAt index: Int, client: Client)
     /// The listener pressed Next. False when nothing new is current yet (the queue ended, or Autoplay is still fetching).
@@ -33,6 +39,10 @@ protocol PlayQueue: AnyObject {
     @discardableResult func skipBack() -> Bool
     /// `current` played to its end; the queue moves to the song that was `next`. False when nothing new is current yet.
     @discardableResult func finished() -> Bool
+    /// Someone paused: nothing starts by itself until Play.
+    func paused()
+    /// The server's length for a song that was queued without one.
+    func setLength(_ seconds: Int, of id: String)
     /// Empties the queue.
     func clear()
 

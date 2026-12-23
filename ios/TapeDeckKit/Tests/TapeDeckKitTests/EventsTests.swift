@@ -84,6 +84,15 @@ final class FakeSender: EventSender, @unchecked Sendable {
     }
 }
 
+/// A server that never answers; `meanwhile` happens before the send gives up.
+struct GoneSender: EventSender {
+    let meanwhile: @Sendable () -> Void
+    func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
+        meanwhile()
+        throw .network("timed out")
+    }
+}
+
 final class OutboxTests: XCTestCase {
     func song(_ id: String) -> Track { Track(title: id.uppercased(), videoId: id) }
     func makeBox(_ sender: EventSender, store: OutboxStore = MemoryOutboxStore(), account: String = "me") -> Outbox {
@@ -221,6 +230,38 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(store.load(), [])
     }
 
+    func testSigningInDoesntWaitForTheLastAccountsServer() async {
+        let bob = FakeSender()
+        let box = Outbox(store: MemoryOutboxStore())
+        let theirs = song("b1")
+        box.setAccount("alice", sender: GoneSender {
+            box.setAccount("bob", sender: bob)
+            box.append(theirs, .play)
+        })
+        box.append(song("a1"), .play)
+        let stop = await box.flush()
+        XCTAssertEqual(stop, .empty)
+        XCTAssertEqual(bob.sent, ["play:b1"], "Bob's events go out once Alice's server has given up")
+        XCTAssertEqual(box.pending.map(\.track.videoId), ["a1"], "Alice's are kept")
+    }
+
+    func testAnOpinionNeverOvertakesAnOlderOneOfTheSameSong() async throws {
+        let s = FakeSender([.network("offline")])
+        let box = makeBox(s)
+        box.append(song("a"), .like)
+        await box.flush()   // offline: the like waits
+        try await box.send(song("a"), .dislike, through: s)
+        XCTAssertEqual(s.sent, ["like:a", "dislike:a"], "the server goes by the last one it hears")
+        XCTAssertEqual(box.pending, [])
+
+        // Nothing of this song waits: it goes at once, and the page hears that it wasn't saved.
+        box.append(song("b"), .play)
+        s.answer([.network("offline")])
+        do { try await box.send(song("b"), .dislike, through: s); XCTFail("sent") }
+        catch { XCTAssertEqual(error, .network("offline")) }
+        XCTAssertEqual(box.pending.map(\.event), [.play])
+    }
+
     func testAnOldFileWithoutAccountsStillLoads() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -351,6 +392,22 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(server.heard.map(\.event), [.play, .skip, .play])
         XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [23, 23, 0])
     }
+
+    /// "Don't recommend this" goes straight out and hangs; the heart tapped meanwhile finds no connection and waits.
+    func testAHeartTappedDuringASlowDislikeStillCountsAfterIt() async throws {
+        let server = SlowServer(), start = server.now, a = song("a"), b = song("b")
+        let box = Outbox(store: MemoryOutboxStore(), account: "me", sender: server, now: { server.now })
+        server.takes = [20]
+        server.meanwhile = {
+            box.append(b, .like)
+            box.append(a, .like)
+        }
+        try await box.send(a, .dislike, through: server)
+        server.now += 3600
+        await box.flush()
+        XCTAssertEqual(server.heard.map(\.event), [.dislike, .like, .like])
+        XCTAssertEqual(server.heard.map { $0.at.timeIntervalSince(start) }, [20, 0, 20], "another song keeps its own time")
+    }
 }
 
 /// Keeps each event under the time it names, or else the time it arrives, on a clock the test moves.
@@ -358,6 +415,8 @@ private final class SlowServer: EventSender, @unchecked Sendable {
     var now = Date(timeIntervalSince1970: 1_800_000_000)
     /// How long each request takes, in seconds; nil: it fails. At once when there are no more.
     var takes: [TimeInterval?] = []
+    /// Happens once, while the next request is on its way.
+    var meanwhile: (() -> Void)?
     var heard: [(event: PlayEvent, at: Date)] = []
 
     func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) { try hear(event, nil) }
@@ -365,7 +424,41 @@ private final class SlowServer: EventSender, @unchecked Sendable {
 
     private func hear(_ event: PlayEvent, _ at: Date?) throws(ClientError) {
         guard let seconds = takes.isEmpty ? 0 : takes.removeFirst() else { throw .network("offline") }
+        meanwhile?()
+        meanwhile = nil
         now += seconds
         heard.append((event, at ?? now))
+    }
+}
+
+final class HeartsTests: XCTestCase {
+    /// A page's copy of the song stays as it was loaded: the tap has to be known without it.
+    func testATappedHeartHoldsOnEveryCopyOfTheSong() {
+        let loaded = Track(title: "A", videoId: "a"), other = Track(title: "B", videoId: "b", liked: true)
+        var hearts = Hearts()
+        hearts.set(loaded, true)
+        XCTAssertTrue(hearts.isLiked(loaded))
+        hearts.set(loaded, false)
+        XCTAssertFalse(hearts.isLiked(Track(title: "A", videoId: "a", liked: true)))
+        XCTAssertTrue(hearts.isLiked(other), "never tapped: as it was loaded")
+    }
+
+    /// The song was liked here and unliked on the computer: the next list from the server says so.
+    func testAFreshListSettlesAHeartUnlessTheTapIsNewer() {
+        let song = Track(title: "A", videoId: "a"), fresh = Track(title: "A", videoId: "a", liked: false)
+        var hearts = Hearts()
+        hearts.set(song, true)
+        let waiting = PendingEvent(track: song, event: .like, account: "me")
+        hearts.hear([fresh], asked: hearts.sent(waiting: [waiting]))
+        XCTAssertTrue(hearts.isLiked(song), "the server hadn't heard of the like when the list was asked for")
+
+        let before = hearts.sent(waiting: [])
+        hearts.set(song, false)
+        hearts.hear([Track(title: "A", videoId: "a", liked: true)], asked: before)
+        XCTAssertFalse(hearts.isLiked(song), "tapped after the list was asked for")
+
+        hearts.set(song, true)
+        hearts.hear([fresh], asked: hearts.sent(waiting: []))
+        XCTAssertFalse(hearts.isLiked(song))
     }
 }

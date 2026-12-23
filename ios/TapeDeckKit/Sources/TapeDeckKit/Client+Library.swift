@@ -4,7 +4,8 @@ import Foundation
 //
 // Who may do what is the server's decision (`src/tapedeck/service.py`). A person sees a `job` on each library
 // row; a person who isn't the owner sees only the jobs they started and may undo only those (403 otherwise).
-// Undo of a job that is still queued or running answers 409. These arrive here as `ClientError.status`.
+// Undo of a job that is still queued or running answers 409. These arrive here as `ClientError.status`; a refused download
+// arrives in the server's own words.
 extension Client {
     /// The songs downloaded into the server's Navidrome library, newest first.
     public func library(limit: Int = 5000) async throws(ClientError) -> [Track] {
@@ -28,7 +29,7 @@ extension Client {
     @discardableResult
     public func download(_ items: [DownloadItem]) async throws(ClientError) -> Job {
         struct Body: Encodable { let items: [DownloadItem] }
-        return try await send(request("POST", "api/downloads", json: Body(items: items)))
+        return try await send(request("POST", "api/downloads", json: Body(items: items)), explained: true)
     }
 
     /// Remove the files a finished job added. The answer is how many files were removed.

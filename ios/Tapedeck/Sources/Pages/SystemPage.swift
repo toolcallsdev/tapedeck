@@ -75,7 +75,7 @@ struct SystemPage: View {
             }
             SettingsSection(title: "Search", line: "Include user-uploaded tracks, live versions and unreleased songs from YouTube Music videos in search results.") { searchSettings }
             SettingsSection(title: "Recommendations", line: "The home feed rebuilds after 3 new plays, or every 30 minutes.") { recommendations(s) }
-            AgentPermissions(owner: who?.scope == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
+            AgentPermissions(owner: who?.role == "owner", reload: loads, demo: demo ? s.permissions : nil) { toast = $0 }
         }
         .padding(.horizontal, DS.inset)
         .padding(.top, 8)
@@ -93,7 +93,7 @@ struct SystemPage: View {
     private var account: some View {
         SettingsBox {
             SettingsRow(symbol: "person.crop.circle.fill", title: "Signed in as",
-                        line: who.map { "\(SystemText.capitalize($0.scope)) access" }) {
+                        line: who.map { "\(SystemText.capitalize($0.role)) access" }) {
                 SettingsValue(who.map { $0.username ?? $0.account } ?? "…")
             }
             SettingsRule(inset: DS.inset)

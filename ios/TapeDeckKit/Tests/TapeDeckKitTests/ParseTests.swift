@@ -70,6 +70,18 @@ final class ParseTests: XCTestCase {
         XCTAssertEqual(h.version, "0.2.0")
     }
 
+    /// Scope "owner" only says that a person signed in; the server's owner is the account called "owner".
+    func testWhoamiTellsTheServersOwnerFromTheOthers() throws {
+        func role(_ json: String) throws -> String { try Client.decoder.decode(WhoAmI.self, from: Data(json.utf8)).role }
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "owner", "role": "owner"}"#), "owner")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "omar", "role": "admin"}"#), "admin")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "sara", "role": "person"}"#), "person")
+        // A server from before roles doesn't send one.
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "owner"}"#), "owner")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "sara"}"#), "person")
+        XCTAssertEqual(try role(#"{"scope": "agent", "account": "owner"}"#), "agent")
+    }
+
     func testQuickPicksShelfIsRows() {
         XCTAssertTrue(Shelf(id: "genius-mix", title: "", subtitle: nil, items: []).isRows)
         XCTAssertFalse(Shelf(id: "songs", title: "", subtitle: nil, items: []).isRows)
@@ -93,6 +105,15 @@ final class URLTests: XCTestCase {
         for away in ["http://deck.example.com", "http://203.0.113.7:4540", "http://172.32.0.1"] {
             XCTAssertTrue(try Client(address: away).sendsPasswordInClear, away)
         }
+    }
+
+    /// iOS ignores NSAllowsArbitraryLoads when a narrower key stands beside it. With NSAllowsLocalNetworking there, only IP
+    /// addresses, .local names and names without a dot can be reached, and http://nas.lan:4540 never leaves the phone.
+    func testTheAppMayReachAPlainHttpServerByAnyName() throws {
+        let ios = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { u, _ in u.deletingLastPathComponent() }
+        let data = try Data(contentsOf: ios.appendingPathComponent("Tapedeck/Info.plist"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSAppTransportSecurity"] as? [String: Bool], ["NSAllowsArbitraryLoads": true])
     }
 
     func testAddressesAreCleanedOrRefused() throws {

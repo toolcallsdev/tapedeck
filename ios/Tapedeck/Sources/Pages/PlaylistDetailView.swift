@@ -238,7 +238,7 @@ struct PlaylistDetailView: View {
 
     @ViewBuilder private func rowMenu(_ item: MyPlaylistItem) -> some View {
         if QueueController.playable(item.track) { QueueMenuItems(track: item.track) }
-        AddToPlaylistMenu(track: item.track)
+        AddToPlaylistMenu(track: item.track, here: model.openID)
         Button("Remove from playlist", role: .destructive) { Task { await model.remove(item: item.id) } }
     }
 }

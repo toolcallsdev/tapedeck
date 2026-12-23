@@ -21,6 +21,18 @@ final class RecapTests: XCTestCase {
         XCTAssertEqual(RecapPeriod.year.query(now: now, calendar: cal), "2026")
     }
 
+    /// The server's months are Gregorian. An iPhone in Thailand counts in the Buddhist calendar from the start, one in
+    /// Saudi Arabia in the Umm al-Qura calendar.
+    func testPeriodQueriesAreGregorianWhateverCalendarThePhoneUses() {
+        let now = Date(timeIntervalSince1970: 1_798_772_400)
+        for id in [Calendar.Identifier.buddhist, .islamicUmmAlQura, .japanese, .persian] {
+            var cal = Calendar(identifier: id)
+            cal.timeZone = TimeZone(identifier: "America/Chicago")!
+            XCTAssertEqual(RecapPeriod.month.query(now: now, calendar: cal), "2026-12", "\(id)")
+            XCTAssertEqual(RecapPeriod.year.query(now: now, calendar: cal), "2026", "\(id)")
+        }
+    }
+
     func testDecodesTheServersAnswer() throws {
         let json = """
         {"period": "2026-12", "label": "December 2026", "plays": 3, "songs": 2, "artists": 2, "minutes": 9, "untimed": 0,

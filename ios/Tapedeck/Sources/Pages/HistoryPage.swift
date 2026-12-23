@@ -178,16 +178,18 @@ struct HistoryPage: View {
     private func remove(_ e: HistoryEntry) {
         withAnimation { list = list?.filter { $0.id != e.id } }
         confirming = false
-        change { try await $0.removeHistory(id: e.id) }
+        change([e]) { try await $0.removeHistory(id: e.id) }
     }
 
     private func clear() {
         confirming = false
+        let gone = list ?? []
         list = []
-        change { try await $0.removeHistory() }
+        change(gone) { try await $0.removeHistory() }
     }
 
-    private func change(_ call: @escaping (Client) async throws -> Int) {
+    /// `gone`: what was taken off the page before the server has answered.
+    private func change(_ gone: [HistoryEntry], _ call: @escaping (Client) async throws -> Int) {
         guard !demo, let client = session.client else { return }
         Task {
             do {
@@ -196,9 +198,13 @@ struct HistoryPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                // Show the server's list again, and say why the change did not stick.
-                notice = "History not changed: \(errorWords(error))"
+                // Put the entries back here: without a connection the reload below fails too. Then say why the change did
+                // not stick, again after the reload, which puts its own reason there when it fails.
+                let why = "History not changed: \(errorWords(error))"
+                withAnimation { list = HistoryEntry.putBack(gone, in: list ?? []) }
+                notice = why
                 await load()
+                notice = why
             }
         }
     }

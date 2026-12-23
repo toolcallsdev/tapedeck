@@ -49,6 +49,17 @@ final class DownloadStore {
         guard !start.isEmpty else { return }
         save()
         for t in start { if let id = t.videoId { downloader.start(id: id, url: client.streamURL(id)) } }
+        // A song listed without a length gets the server's now: offline nobody can be asked where it ends (`Player.askLength`).
+        Task {
+            for t in start where (t.duration ?? 0) <= 0 {
+                if let id = t.videoId, let length = (try? await client.listenAlongTrack(id))?.duration { setLength(length, of: id) }
+            }
+        }
+    }
+
+    /// The server's length for a song that was downloaded without one.
+    func setLength(_ seconds: Int, of id: String) {
+        if index.setLength(seconds, of: id) { save() }
     }
 
     /// A song, or every song of an album or playlist (listed by the server first).
@@ -82,6 +93,7 @@ final class DownloadStore {
 
     func removeAll() {
         for id in index.entries.map(\.id) { remove(id) }
+        problem = nil   // it names an album or playlist this account asked for
         if !demo { folder.sweep(keeping: index) }
     }
 

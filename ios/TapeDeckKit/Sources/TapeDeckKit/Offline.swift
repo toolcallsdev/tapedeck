@@ -85,6 +85,13 @@ public struct OfflineIndex: Codable, Equatable, Sendable {
         entries[i].state = .failed
     }
 
+    /// The length of a song that was listed without one. False when nothing changed.
+    public mutating func setLength(_ seconds: Int, of id: String) -> Bool {
+        guard seconds > 0, let i = entries.firstIndex(where: { $0.id == id }), (entries[i].track.duration ?? 0) <= 0 else { return false }
+        entries[i].track.duration = seconds
+        return true
+    }
+
     /// Forgets the song; the removed entry says which file to delete.
     @discardableResult
     public mutating func remove(_ id: String) -> OfflineEntry? {

@@ -1,48 +1,80 @@
 <div align="center">
 
-<img src="src/tapedeck/web/icon-512.png" width="88" alt="tapedeck icon">
+<img src="src/tapedeck/web/icon-512.png" width="80" alt="Tapedeck icon">
 
-# tapedeck
+# Tapedeck
 
-**Search any song, play it ad-free, and keep it in your own music library.**<br>
-A free, open-source music app for Mac, Windows, Linux, iPhone, and the web, backed by a self-hosted server for YouTube Music, Spotify, and Navidrome. No Google, Spotify, or Apple account needed.
+### Your music library, on your own computer.
+
+Search YouTube Music, play without ads, and save the songs you want as tagged files.<br>
+Free, open source and self-hosted. No Google, Spotify or Apple account.
 
 <p>
-  <a href="https://gettapedeck.pages.dev/#download"><strong>Download</strong></a> ·
-  <a href="https://gettapedeck.pages.dev">Website</a> ·
-  <a href="ios/README.md">iPhone App</a> ·
-  <a href="#run-it-as-a-server">Docker &amp; Server</a> ·
-  <a href="docs/api.md">API Docs</a>
+  <a href="https://gettapedeck.pages.dev/#download"><strong>Download</strong></a> &nbsp;·&nbsp;
+  <a href="#docker"><strong>Docker</strong></a> &nbsp;·&nbsp;
+  <a href="https://gettapedeck.pages.dev">Website</a> &nbsp;·&nbsp;
+  <a href="docs/api.md">API</a> &nbsp;·&nbsp;
+  <a href="#connect-an-ai-agent-mcp">MCP</a>
 </p>
 
 <p>
-  <a href="https://github.com/toolcallsdev/tapedeck/releases/latest"><img src="https://img.shields.io/github/v/release/toolcallsdev/tapedeck?label=desktop&color=5FD4A8&style=flat-square" alt="Latest desktop release"></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white&style=flat-square" alt="Python 3.11+"></a>
-  <a href="#docker"><img src="https://img.shields.io/badge/docker-ghcr.io-2496ED?logo=docker&logoColor=white&style=flat-square" alt="Docker image on GHCR"></a>
-  <a href="#connect-an-ai-agent-mcp"><img src="https://img.shields.io/badge/MCP-server-18181B?style=flat-square" alt="MCP server"></a>
-  <a href="https://www.navidrome.org/"><img src="https://img.shields.io/badge/Navidrome-compatible-0084FF?style=flat-square" alt="Navidrome compatible"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2F855A?style=flat-square" alt="GPL-3.0-or-later license"></a>
+  <a href="https://github.com/toolcallsdev/tapedeck/releases/latest"><img src="https://img.shields.io/github/v/release/toolcallsdev/tapedeck?label=release&color=5FD4A8&style=flat-square" alt="Latest release"></a>
+  <a href="#docker"><img src="https://img.shields.io/badge/docker-ghcr.io-5FD4A8?style=flat-square" alt="Docker image on GHCR"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-5FD4A8?style=flat-square" alt="GPL-3.0-or-later license"></a>
 </p>
 
-<br>
-
-[![A 15-second film of the tapedeck app: setup, Discover, search, and the phone layout](docs/screenshots/film.webp)](https://gettapedeck.pages.dev)
-
-<sub>Click the preview to watch with sound on <a href="https://gettapedeck.pages.dev">gettapedeck.pages.dev</a>.</sub>
+<img src="docs/images/hero.webp" width="100%" alt="Tapedeck's Home: your library on the left, mixes and quick picks in the middle, and a jam with friends on the right">
 
 </div>
 
----
+## What you get
 
-tapedeck works like Sonarr or Lidarr for single songs, albums, and playlists you pick yourself. Search the YouTube Music catalog or paste a playlist link from Spotify, Apple Music, or YouTube Music. Play songs right away through your own server. When you want to keep a track, tapedeck saves a tagged `.m4a` with cover art into the folder your [Navidrome](https://www.navidrome.org/) server reads, so it shows up in every Subsonic app you use.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/home.webp" alt="Mixes made for you and quick picks on Tapedeck's Home">
+      <h3>Home that learns</h3>
+      Pick a few artists on day one. After that it learns from what you finish, like and skip. <strong>Don't recommend this</strong> removes a song at once.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/player.webp" alt="The full-screen player in the colours of the album cover">
+      <h3>A player worth looking at</h3>
+      Lyrics that follow the song, Up next, a sleep timer and a speaker picker. Media keys and headphone buttons work on Mac, Windows and Linux.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/together.webp" alt="A jam with two friends, and a playlist being shared with people on the server">
+      <h3>Listen together</h3>
+      Start a jam and everyone hears the same second. Share a playlist to play or to edit together. Everyone on your server has their own login, likes and history.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/wrapped.webp" alt="Four Wrapped cards: top artist, top artists, top songs and the week in one picture">
+      <h3>Wrapped, any time</h3>
+      Your week, month or year as story cards, whenever you want to look back. Save any card as a picture.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/private.webp" alt="Tapedeck's settings for encrypting your listening history and hiding music from AI agents">
+      <h3>Your history is yours</h3>
+      Encrypt what you listened to, so only your password opens it. Hide a song, an artist or an album, and AI agents never see it.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/server.webp" alt="The admin page: people, plays, disk space and recent activity">
+      <h3>Your files, your server</h3>
+      Songs you keep are tagged <code>.m4a</code> files in a folder that <a href="https://www.navidrome.org/">Navidrome</a> and every Subsonic app can read. Add people and choose who may download, import or share.
+    </td>
+  </tr>
+</table>
 
-It needs no Google account, no Spotify account, and no API keys. It reads only public pages and endpoints.
+Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.0](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.0)
 
-## Get tapedeck
+## Get Tapedeck
 
 <a id="mac-app"></a>
 
-Each desktop app bundles its own local server, so you install one app and start listening.
+Each desktop app brings its own server, so you install one app and start listening.
 
 | Platform | Requirements | Download | Notes |
 |---|---|---|---|
@@ -53,8 +85,11 @@ Each desktop app bundles its own local server, so you install one app and start 
 | **Chromebook** *(Preview)* | 64-bit ChromeOS (Intel & ARM) | [**Setup guide**](https://gettapedeck.pages.dev/#chromebook) | Runs locally in ChromeOS Linux and installs as a Chrome app |
 | **Home Server** | Docker or Python 3.11+ | [**Docker**](#docker) · [**Python CLI**](#quick-start) | Web UI / PWA, HTTP/1.1 API, Navidrome downloads, MCP server |
 
+> [!IMPORTANT]
+> The app is not signed by Apple or Microsoft yet. macOS blocks the first launch until you click **Open Anyway**, and Windows 11 with Smart App Control on does not run it at all.
+
 <details>
-<summary><strong>First-launch notes (Mac, Windows, Chromebook)</strong></summary>
+<summary><strong>First launch, step by step (Mac, Windows, Chromebook)</strong></summary>
 
 <br>
 
@@ -71,69 +106,10 @@ Each desktop app bundles its own local server, so you install one app and start 
 
 </details>
 
-## What it does
-
-### Discover and play without ads
-
-![tapedeck Discover page with Quick picks, artist mixes, and the player queue](site/assets/discover.webp)
-
-- **Full YouTube Music catalog.** Search songs, albums, and artists from the desktop app, iPhone app, web UI, or terminal.
-- **Proxied audio streaming.** Your server forwards audio bytes as they arrive, so songs start before the full file downloads and your phone never talks to Google. Range requests work for seeking.
-- **Genius personal feed, with no account.** Pick a few artists on day one. After that, tapedeck learns from what you finish, like, and skip. Shelves include Quick picks, Listen again, artist mixes, Because you played, New to you, and new releases.
-- **Autoplay, repeat, and sleep timer.** When your queue ends, autoplay picks songs that fit using the same Genius ranker. Toggle repeat (off, all, one) or set a sleep timer from the player.
-- **Synced lyrics.** Pulled from YouTube Music and [LRCLIB](https://lrclib.net/), highlighted line by line when timings exist and shown as plain text when they do not.
-- **Desktop controls.** Media keys, headphone buttons and the system's media panel on macOS, Windows and Linux, a speaker picker, and a volume slider. The song pauses when your headphones disconnect.
-
-### Playlists, imports, and listening stats
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="site/assets/playlists.webp" alt="Importing a 201-song playlist into tapedeck">
-      <br>
-      <sub><strong>Bring your playlists.</strong> Paste a YouTube Music, Spotify, or Apple Music link, or import a full account export.</sub>
-    </td>
-    <td width="50%">
-      <img src="site/assets/profile.webp" alt="tapedeck Profile page with weekly listening minutes, streak, top artists, top songs, and playlists">
-      <br>
-      <sub><strong>Your Profile and stats.</strong> Weekly minutes, listening streaks, top artists, top songs, and imported Spotify history.</sub>
-    </td>
-  </tr>
-</table>
-
-- **Import playlists and libraries.** Paste a public YouTube Music, Spotify, or Apple Music playlist link and tapedeck rebuilds it in order. You can also import full library exports and Spotify listening history.
-- **Simple playlist management.** Press `+` on any song to add it to a playlist, or hold to remove it.
-- **Download into Navidrome.** Save AAC `.m4a` files in `Artist/Album/NN Title.m4a` with tags and cover art and no re-encode. Set the `NAVIDROME_*` variables to trigger a rescan after each download or undo.
-- **Undo any download.** tapedeck records every job and the files it wrote. `tapedeck undo JOB` deletes those files and cleans up empty album or artist folders.
-
-### Listen on your phone, at home or away
-
-<table>
-  <tr>
-    <td width="54%" valign="top">
-      <img src="site/assets/anywhere.webp" alt="Listen anywhere Tailscale setup window with QR code">
-      <br>
-      <sub><strong>Listen anywhere.</strong> The Mac app walks through Tailscale setup and displays a QR code for your phone.</sub>
-    </td>
-    <td width="23%" valign="top" align="center">
-      <img src="site/assets/iphone-discover.webp" alt="tapedeck iPhone app Discover screen">
-      <br>
-      <sub><strong>iPhone Discover</strong></sub>
-    </td>
-    <td width="23%" valign="top" align="center">
-      <img src="site/assets/iphone-queue.webp" alt="tapedeck iPhone app Up next queue">
-      <br>
-      <sub><strong>Up next queue</strong></sub>
-    </td>
-  </tr>
-</table>
-
-- **Native iPhone app.** Built in Swift with Liquid Glass on iOS 26.1+, synced lyrics, an Up next queue, offline downloads, and one-time QR code sign-in from the desktop app (**System > Phone > Pair a phone**). See the [iPhone build guide](ios/README.md).
-- **Installable web UI (PWA).** Plain HTML and JavaScript with no build step: Home, Search, Your Library, a full-screen player with lyrics, Wrapped, Friends, Settings, and Manage server. Open your server in Safari or Chrome and add it to your Home Screen.
-- **Multi-user home accounts.** Each person gets their own login, listening history, likes, playlists, and Genius feed while sharing the downloaded library.
-- **Plain HTTP/1.1 API.** Build your own client apps, even for older devices like iOS 13. See [`docs/api.md`](docs/api.md).
-
 ## Run it as a server
+
+> [!NOTE]
+> YouTube refuses audio on some data-center and VPN networks. A home connection works; `tapedeck check-stream` tells you about yours.
 
 ### Docker
 
@@ -156,7 +132,11 @@ Open `http://<your-server>:4540` from a browser on your LAN or tailnet to create
 docker exec tapedeck tapedeck token --show agent
 ```
 
-### Quick start
+<details>
+<summary><strong>Without Docker: the Python command line</strong></summary>
+
+<a id="quick-start"></a>
+<br>
 
 You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and [Deno](https://deno.com/) or Node.js 22+ (`yt-dlp` uses one of them to solve YouTube's JavaScript challenge). For terminal playback, install `mpv` or `ffmpeg` (without them, `tapedeck play --url` prints the audio URL).
 
@@ -185,6 +165,29 @@ tapedeck serve                          # listens on 0.0.0.0:4540
 ```
 
 Open `http://<your-server>:4540` and sign in. Keep the server on your LAN or a VPN such as Tailscale, or pass `--host 127.0.0.1`. On macOS, [`deploy/com.tapedeck.server.plist`](deploy/com.tapedeck.server.plist) runs the server as a `launchd` agent (update the home folder paths in the file first).
+
+</details>
+
+## What it uses, and what leaves your server
+
+| Service | What for | Account needed |
+|---|---|---|
+| YouTube Music | Search, all audio, lyrics, recommendations | No |
+| Spotify, Apple Music | Reading playlist links you paste and exports you import. No audio | No |
+| Spotify's public pages, SoundCloud | Finding related songs | No |
+| [LRCLIB](https://lrclib.net/) | Lyrics | No |
+| [Navidrome](https://www.navidrome.org/) | Optional: plays the files you save in other apps | Your own server |
+
+No telemetry. To play music, your devices only talk to your own server.
+
+One thing to know: so that YouTube Music's own shelves fit your taste without an account, Tapedeck reports **the owner's** plays to YouTube Music under one anonymous visitor ID. Songs you hide, other people's plays and plays by agents are never reported. Turn it off or get a new ID under **Settings › Recommendations**.
+
+## What is not finished
+
+- **Windows, Linux and Chromebook** are previews.
+- **iPhone:** you build the app with Xcode. It is not in the App Store.
+- Spotify shows only the first 100 songs of a playlist on its public page. Liked Songs are private: copy them to a public playlist or use an account export.
+- YouTube changes its player often. Keep `yt-dlp` current with `uv tool upgrade tapedeck`.
 
 ## Connect an AI agent (MCP)
 
@@ -242,13 +245,12 @@ tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environ
 | `TAPEDECK_BEHIND_TAILSCALE_SERVE` | unset | Set to `1` behind Tailscale Serve/Funnel so rate limits trust `X-Forwarded-For` on loopback |
 | `TAPEDECK_PROXY` | none | HTTP proxy for YouTube and Spotify traffic, e.g. `http://127.0.0.1:8080` |
 | `TAPEDECK_ON_STREAM_BLOCKED` | none | Command to run when YouTube refuses audio (at most once every 2 h) |
-| `TAPEDECK_BACKROOMS_DEV` | none | `1` points Backrooms links at `http://127.0.0.1:<port>` for local testing only |
 | `NAVIDROME_URL`, `NAVIDROME_USER`, `NAVIDROME_PASSWORD` | none | Trigger a Navidrome library rescan after downloads and undos |
 
 </details>
 
 <details>
-<summary><strong>How it works &amp; what leaves your server</strong></summary>
+<summary><strong>How it is built</strong></summary>
 
 <br>
 
@@ -263,8 +265,6 @@ tapedeck reads environment variables and `~/.config/tapedeck/env` (shell environ
 | Recommendations | YouTube Music radios, plus Spotify and SoundCloud search for related songs |
 | Storage | One SQLite file (WAL mode) |
 
-**What leaves your server:** tapedeck sends no telemetry. To fetch music it talks to YouTube Music, Spotify's public pages, SoundCloud, and LRCLIB. For Genius, it reports the owner's plays to YouTube Music under one saved anonymous visitor ID (`<data>/visitor_id`), so YouTube Music's home shelves learn your taste with no Google account. Hidden songs, plays by other accounts, and plays by agents are never reported. Delete `<data>/visitor_id` to start fresh.
-
 </details>
 
 ## Development
@@ -275,11 +275,7 @@ uv sync
 uv run pytest
 ```
 
-## Limits
-
-- Spotify shows only the first 100 tracks of a playlist on its public page. Your Liked Songs are private, so copy them to a public playlist or use an account export.
-- YouTube blocks audio on some data-center or VPN networks. Run `tapedeck check-stream` to test yours.
-- YouTube changes its player code often. Keep `yt-dlp` current with `uv tool upgrade tapedeck`.
+Found a bug or miss something? [Open an issue](https://github.com/toolcallsdev/tapedeck/issues). If Tapedeck is useful to you, a star helps other people find it.
 
 ## Legal
 

@@ -255,6 +255,8 @@ struct LoginView: View {
                 error = "Wrong username or password"
             } catch ClientError.status(429) {
                 error = "Too many tries. Wait 10 minutes."
+            } catch ClientError.rejected(let words) {
+                error = words   // the password was right, but this account can't sign in: the server says why
             } catch {
                 // Anything else means the address didn't answer as a tapedeck server; the line under the address says so.
                 health = .failed

@@ -8,7 +8,7 @@ public enum ClientError: Error, Equatable, LocalizedError {
     case network(String)
     case badAddress(String)
     case decode(String)
-    /// A 400 with the server's own words (`{"error": ...}`).
+    /// A refusal with the server's own words (`{"error": ...}`): a 400, or any refusal of a call that asks `send` for them.
     case rejected(String)
 
     public var errorDescription: String? {
@@ -109,7 +109,9 @@ public struct Client: Sendable {
         return r
     }
 
-    func send<T: Decodable>(_ r: URLRequest) async throws(ClientError) -> T {
+    /// `explained`: the page shows a refusal as it is, so one that came with the server's own words is `.rejected` with them.
+    /// Without it only a 400 is; the other callers go by the status and have words of their own.
+    func send<T: Decodable>(_ r: URLRequest, explained: Bool = false) async throws(ClientError) -> T {
         let data: Data, resp: URLResponse
         do { (data, resp) = try await session.data(for: r) } catch { throw .network(error.localizedDescription) }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -117,12 +119,19 @@ public struct Client: Sendable {
         case 200...299:
             do { return try Self.decoder.decode(T.self, from: data) } catch { throw .decode(String(describing: error)) }
         case 400:
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw .rejected(msg.flatMap { $0.isEmpty ? nil : $0 } ?? "The server said 400.")
+            throw .rejected(Self.words(data) ?? "The server said 400.")
         case 401: throw .unauthorized
         case 404: throw .notFound
-        default: throw .status(status)
+        default:
+            // Too many tries: sign-in has its own line for that one.
+            if explained, status != 429, let words = Self.words(data) { throw .rejected(words) }
+            throw .status(status)
         }
+    }
+
+    private static func words(_ data: Data) -> String? {
+        let said = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        return said.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public static let decoder: JSONDecoder = {
@@ -133,11 +142,15 @@ public struct Client: Sendable {
 
     /// No token: is there a tapedeck server at this address? A dead LAN address fails in 5 s, not a minute.
     public func health() async throws(ClientError) -> Health {
-        try await send(request("GET", "api/health", timeout: 5, auth: false))
+        do { return try await send(request("GET", "api/health", timeout: 5, auth: false)) } catch {
+            // Tapedeck never refuses this one: something else is at the address, and what it says is no reason to show.
+            if case .rejected = error { throw .status(400) }
+            throw error
+        }
     }
 
     public func login(username: String, password: String) async throws(ClientError) -> Login {
-        try await send(request("POST", "api/login", body: ["username": username, "password": password], auth: false))
+        try await send(request("POST", "api/login", body: ["username": username, "password": password], auth: false), explained: true)
     }
 
     public func whoami() async throws(ClientError) -> WhoAmI {

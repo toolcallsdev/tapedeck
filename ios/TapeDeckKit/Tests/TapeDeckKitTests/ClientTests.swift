@@ -53,6 +53,24 @@ final class ClientTests: XCTestCase {
         catch { XCTAssertEqual(error, .unauthorized) }
     }
 
+    /// The password was right, but an admin turned the account off, or it no longer opens the encrypted history.
+    func testARefusedSignInShowsTheServersWords() async {
+        for (status, words) in [(403, "This account is turned off. Ask the person who runs this server."),
+                                (409, "Your listening history is encrypted with your earlier password")] {
+            StubProtocol.answer = (status, #"{"error":"\#(words)"}"#)
+            do { _ = try await client.login(username: "sara", password: "right"); XCTFail("signed in") }
+            catch { XCTAssertEqual(error, .rejected(words)) }
+        }
+        // The sign-in page has its own line for this one.
+        StubProtocol.answer = (429, #"{"error":"too many wrong passwords; try again in a few minutes"}"#)
+        do { _ = try await client.login(username: "sara", password: "no"); XCTFail("signed in") }
+        catch { XCTAssertEqual(error, .status(429)) }
+        // Plain http to the https port of something else: that is no Tapedeck server, and the page says so.
+        StubProtocol.answer = (400, "<html>The plain HTTP request was sent to HTTPS port</html>")
+        do { _ = try await client.health(); XCTFail("answered") }
+        catch { XCTAssertEqual(error, .status(400)) }
+    }
+
     func testFeedSendsBearerToken() async throws {
         StubProtocol.answer = (200, #"{"generated":1.0,"shelves":[]}"#)
         let f = try await client.with(token: "tok").feed()

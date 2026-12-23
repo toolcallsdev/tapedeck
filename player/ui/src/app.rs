@@ -407,6 +407,8 @@ pub enum Message {
     Radio(String),
     RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
+    /// The server's answer to `Hide`: what is hidden now, or why it isn't.
+    Hidden(Result<String, String>),
     AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
     Tick(Instant),
     Frame(Instant),
@@ -991,6 +993,8 @@ pub struct App {
     /// Monotonic feed request counter and the sequence of the active manual refresh.
     feed_seq: u64,
     feed_refresh_seq: u64,
+    /// The first feed request that knows of the last change to the listening history: older answers still hold what was removed.
+    feed_from: u64,
     /// Bumped on sign-out and sign-in so late feed/page/cover responses from a previous account are dropped.
     session_gen: u64,
     /// Top y of each Discover shelf in the scrolled list, and the list's total height.
@@ -1356,9 +1360,10 @@ pub(crate) fn is_rows_shelf(id: &str) -> bool {
 pub(crate) const FRIENDS_ROW: usize = usize::MAX;
 
 /// A shelf that is one mix: Home shows it as a card in the row of mixes.
-/// The server said this device is no longer signed in.
+/// The server said this device is no longer signed in. The whole text, not a "401" in it: any other refusal can be the
+/// server's own sentence, with a username in it.
 pub(crate) fn signed_out(e: &str) -> bool {
-    e.contains("401") || e.contains("nauthori")
+    e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
 pub(crate) fn is_mix(id: &str) -> bool {
@@ -1410,6 +1415,7 @@ impl App {
             feed_refreshing: false,
             feed_seq: 0,
             feed_refresh_seq: 0,
+            feed_from: 0,
             session_gen: 0,
             shelf_y: (Vec::new(), 0.0),
             home_rows: Vec::new(),
@@ -1761,7 +1767,6 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
-    /// Owner scope: hide-from-agents, privacy changes, history and undo are offered.
     /// What this account may do here; a server without such a setting allows everything.
     pub(crate) fn may(&self) -> tapedeck_core::May {
         self.whoami.as_ref().and_then(|w| w.may).unwrap_or_default()
@@ -1772,8 +1777,14 @@ impl App {
         self.may().download.then(|| download_item(t)).flatten()
     }
 
+    /// Owner scope, which every person has and an agent doesn't: their own history and data are offered.
     pub(crate) fn is_owner(&self) -> bool {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
+    }
+
+    /// The server's owner, who alone hides things from agents and says what agents may do.
+    pub(crate) fn owns_server(&self) -> bool {
+        self.is_owner() && self.whoami.as_ref().is_some_and(|w| w.account == "owner")
     }
 
     /// May open the admin dashboard. A server without one sends no role.
@@ -2599,7 +2610,7 @@ impl App {
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
-            Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            Route::Discover | Route::Shelf(_) if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
                 let session = self.session_gen;
                 let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
@@ -3041,6 +3052,7 @@ impl App {
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
+                self.offline = None; // it answered, whatever the address used before did
                 self.route = Route::Discover;
                 Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status(), self.load_my_playlists(), self.load_sidebar(), self.social_load()])
             }
@@ -3198,16 +3210,19 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::FeedLoaded(session, seq, _) if session != self.session_gen || seq < self.feed_from => Task::none(),
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
                 save_cached_feed(&self.login.0, &f);
+                let waited = !matches!(self.feed, Load::Ready(_));
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
-                Task::batch([self.want_discover_covers(), self.onboarding_feed_landed()])
+                // A mix that was opened without a feed asks for its covers now.
+                let mix = if waited && matches!(self.route, Route::Shelf(_)) { self.enter(self.route.clone()) } else { Task::none() };
+                Task::batch([mix, self.want_discover_covers(), self.onboarding_feed_landed()])
             }
             Message::FeedLoaded(_, seq, Err(e)) => {
                 if seq >= self.feed_refresh_seq {
@@ -4442,7 +4457,17 @@ impl App {
                 Task::perform(async move { c.remove_history(None).await.map(|_| ()).map_err(err) }, Message::HistoryChanged)
             }
             Message::HistoryChanged(r) => match r {
-                Ok(()) => Task::none(),
+                // Home is made from the history. What was removed leaves it too, on this computer's disk and in what Undo keeps.
+                Ok(()) => {
+                    self.feed = Load::Idle;
+                    self.feed_refreshing = false;
+                    self.feed_from = self.feed_seq + 1;
+                    clear_cached_feed(&self.login.0);
+                    if let Some(n) = &mut self.not_for_me {
+                        n.feed = None;
+                    }
+                    if matches!(self.route, Route::Discover | Route::Shelf(_)) { self.load_feed(false) } else { Task::none() }
+                }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
             },
@@ -4487,22 +4512,16 @@ impl App {
                 Err(e) => self.toast(format!("Radio failed: {e}")),
             },
             Message::Hide(t) => {
-                let Some((kind, key, r#ref)) = palette::hide_rule(&t) else { return Task::none() };
+                let Some((kind, key, r#ref)) = palette::hide_rule(&t).filter(|_| self.owns_server()) else { return Task::none() };
                 let label = if kind == "song" { format!("{} by {}", t.title, t.artist_line()) } else { t.title.clone() };
                 let c = self.client.clone();
-                let l2 = label.clone();
-                let toast = self.toast(format!("Hidden from agents: {label}"));
-                Task::batch([
-                    toast,
-                    Task::perform(
-                        async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &l2).await.map_err(err) },
-                        |r| match r {
-                            Ok(_) => Message::RulesReload,
-                            Err(e) => Message::Downloaded(Err(format!("hide: {e}"))),
-                        },
-                    ),
-                ])
+                Task::perform(
+                    async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &label).await.map(|_| label).map_err(err) },
+                    Message::Hidden,
+                )
             }
+            Message::Hidden(Ok(label)) => Task::batch([self.toast(format!("Hidden from agents: {label}")), Task::done(Message::RulesReload)]),
+            Message::Hidden(Err(e)) => self.toast(format!("Not hidden: {e}")),
             Message::AutoplayLoaded(session, _, _) if session != self.session_gen => Task::none(),
             Message::AutoplayLoaded(_, g, r) => {
                 let fx = match r {
@@ -4818,6 +4837,8 @@ impl App {
                 _ => Task::none(),
             },
             Message::RetryNow => self.check_health_now(),
+            // Signed in meanwhile: this is the answer of the address used before.
+            Message::HealthChecked(_) if self.offline.is_none() => Task::none(),
             Message::HealthChecked(r) => match r {
                 Ok(_) => {
                     self.offline = None;
@@ -7239,7 +7260,7 @@ mod tests {
         assert!(matches!(app.social.sharing.as_ref().map(|s| &s.share), Some(Load::Loading)));
         app.story = Some((0, Instant::now()));
         app.avatar_busy = true;
-        let _ = app.update(so(So::Polled("jam-1".into(), Err("server said 401".into()))));
+        let _ = app.update(so(So::Polled("jam-1".into(), Err("signed out (401)".into()))));
         assert!(app.route == Route::Login && app.story.is_none() && !app.avatar_busy);
         // The same from every page this account's own requests answer to.
         for k in 0..6 {
@@ -7417,9 +7438,10 @@ mod tests {
         assert_eq!(app.update(ad(Ad::Confirm)).units(), 0);
         let _ = app.update(ad(Ad::Done(Some("sara".into()), Ok(("Sara was deleted.".into(), true)))));
         assert_eq!((app.admin.open.as_deref(), app.admin.busy), (None, false));
-        // A refusal is shown in the server's words.
-        let _ = app.update(ad(Ad::Done(None, Err("That username is taken".into()))));
-        assert_eq!(app.admin.note, Some((true, "That username is taken".into())));
+        // A refusal is shown in the server's words, and a username with 401 in it is not a sign-out.
+        let taken = "username 'apt401' is taken";
+        let _ = app.update(ad(Ad::Done(None, Err(taken.into()))));
+        assert_eq!((&app.route, app.admin.note.clone()), (&Route::Admin, Some((true, taken.into()))));
         // An answer about someone whose page was left says nothing on the next one's.
         let _ = app.update(ad(Ad::Open(Some("omar".into()))));
         let _ = app.update(ad(Ad::PasswordTyped(Secret("half-typed".into()))));
@@ -7503,8 +7525,9 @@ mod tests {
         assert_eq!(app.route, Route::Album("MPREb_a".into()));
         let _ = app.update(press("g", cs));
         assert_eq!(app.route, Route::Artist("UCx".into()));
-        let _ = app.update(press("p", cs));
-        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("Hidden from agents")));
+        let who = WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who)));
+        assert!(app.update(press("p", cs)).units() > 0);
     }
 
     #[test]
@@ -7897,6 +7920,56 @@ mod tests {
         let _ = app.view();
     }
 
+    /// Songs taken out of the listening history leave Home and the pages opened from it as well.
+    #[test]
+    fn songs_taken_out_of_the_history_leave_home() {
+        let played = |cover: &str| Feed {
+            generated: 0.0,
+            cold_start: false,
+            shelves: vec![tapedeck_core::Shelf {
+                id: "recently-played".into(),
+                title: "Recently played".into(),
+                subtitle: None,
+                items: vec![song("h1", cover), song("h2", cover)],
+            }],
+        };
+        for (change, page) in [
+            (vec![Message::HistoryRemove(1)], Route::Discover),
+            (vec![Message::HistoryClear, Message::HistoryClear], Route::Shelf("recently-played".into())),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
+            let _ = app.update(Message::NotForMe(Box::new(song("h2", "old"))));
+            let _ = app.update(Message::Go(page.clone()));
+            let _ = app.update(Message::Go(Route::History));
+            let now = crate::when::now_secs();
+            let _ = app.update(Message::HistoryLoaded(0, Ok(vec![entry(2, now), entry(1, now - 1.0)])));
+            for m in change {
+                let _ = app.update(m);
+            }
+            let _ = app.update(Message::HistoryChanged(Ok(())));
+            assert!(app.feed.ready().is_none(), "{page:?}: Home still holds them");
+            // Neither the answer to an older request brings them back, nor Undo of "Don't recommend this".
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(played("old"))));
+            let _ = app.update(Message::NotForMeUndo);
+            assert!(app.feed.ready().is_none(), "{page:?}: they came back");
+            let _ = app.update(Message::Back);
+            assert_eq!(app.route, page);
+            assert!(matches!(app.feed, Load::Loading), "{page:?}: the server is asked again");
+            let _ = app.view();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(played("new"))));
+            assert!(app.feed.ready().is_some());
+            if page != Route::Discover {
+                assert!(app.covers.is_wanted(&("new".into(), PX_SMALL)), "the page's covers");
+            }
+        }
+        // Back on Home before the server has answered.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
+        let _ = app.update(Message::HistoryChanged(Ok(())));
+        assert!(matches!(app.feed, Load::Loading));
+    }
+
     fn jobs() -> Vec<Job> {
         let job = |id: i64, status: &str, done: u32, failed: u32, actor: &str| Job {
             id,
@@ -8139,6 +8212,23 @@ mod tests {
         assert!(app.offline.is_some_and(|o| !o.checking));
         let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
         assert!(app.offline.is_none());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.
+    #[test]
+    fn signing_in_at_a_new_address_ends_offline() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Err("network: connection refused".into())));
+        // A check of the old address still waits for its answer when the person signs out and in.
+        let _ = app.update(Message::RetryNow);
+        assert!(app.offline.is_some_and(|o| o.checking));
+        let _ = app.update(Message::SignOut);
+        let _ = app.update(Message::LoginDone(Ok(Session { base: "http://127.0.0.1:10".into(), token: "t2".into() })));
+        assert!(app.offline.is_none(), "it says that the address that just answered can't be reached");
+        let _ = app.update(Message::HealthChecked(Err("network: timed out".into())));
+        assert!(app.offline.is_none(), "the old address gave up only now");
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
     }
@@ -9683,12 +9773,12 @@ mod tests {
 
         let _ = app.update(Message::JobsLoaded(old, Ok(jobs())));
         assert!(matches!(app.jobs, Load::Idle), "stale Jobs must be dropped");
-        let _ = app.update(Message::JobsLoaded(old, Err("server said 401".into())));
+        let _ = app.update(Message::JobsLoaded(old, Err("signed out (401)".into())));
         assert_eq!(app.route, Route::Discover, "stale Jobs 401 must not sign out the new session");
 
         let _ = app.update(Message::StatusLoaded(old, Ok(status(false))));
         assert!(matches!(app.status, Load::Idle), "stale Status must be dropped");
-        let _ = app.update(Message::StatusLoaded(old, Err("server said 401".into())));
+        let _ = app.update(Message::StatusLoaded(old, Err("signed out (401)".into())));
         assert_eq!(app.route, Route::Discover, "stale Status 401 must not sign out the new session");
 
         // Current-session answers still land normally.

@@ -239,3 +239,11 @@ def test_profile_endpoint(client, deck_env):
     assert client.put("/api/profile", headers=h(OWNER), json={"display_name": "  Rowan M  "}).json()["display_name"] == "Rowan M"
     assert client.get("/api/profile", headers=h(OWNER)).json()["display_name"] == "Rowan M"
     assert client.put("/api/profile", headers=h(OWNER), json={"display_name": "  "}).status_code == 400
+
+
+def test_profile_has_the_covers_of_every_playlist(client):  # Your Library in the web and desktop apps takes them from here
+    st = Store()
+    for n in range(30):
+        st.add_playlist_items(st.create_playlist(f"Mix {n}"), [_song(f"song{n:07d}", "Nights", "Frank Ocean")])
+    p = client.get("/api/profile", headers=h(OWNER)).json()
+    assert {x["name"]: len(x["covers"]) for x in p["playlists"]} == {f"Mix {n}": 1 for n in range(30)}

@@ -1309,19 +1309,28 @@ class Deck:
     def delete_playlist(self, pid: str) -> bool:
         return self.store.delete_playlist(self._playlist_id(pid))
 
-    def import_playlist(self, link) -> dict:
+    def import_playlist(self, link, into=None) -> dict:
         """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
-        background. The client polls `my_playlist` until `state` is "ready"."""
+        background. The client polls `my_playlist` until `state` is "ready". `into` (Retry): this account's own
+        playlist whose import stopped. It is filled up instead of making a new one, so its name, its sharing and the
+        songs added to it since stay."""
         self._owner_only("playlists")
         self.store.check_may("import")
         if not isinstance(link, str) or not link.strip():
             raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
         with _imports_lock:  # fail fast, before reading the link
             _check_import_room(self.account)
+        stopped = None
+        if into is not None:
+            stopped = self.store.playlist_meta(self._playlist_id(into))
+            if not stopped:
+                raise NotFound("no such playlist")
+            if stopped["state"] != "failed":
+                raise Conflict("That playlist has already finished importing.")
         source, name, wanted, truncated = importer.read_link(link, self.ytm)
         if not wanted:
             raise ValueError("That playlist has no songs Tapedeck can read")
-        name = _playlist_name(name)
+        name = stopped["name"] if stopped else _playlist_name(name)
         account, ytm = self.account, self.ytm
 
         reservation = _ImportReservation()
@@ -1331,7 +1340,11 @@ class Deck:
         pid = None
         started = False
         try:
-            pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
+            if stopped:
+                pid = into
+                self.store.set_playlist_state(pid, "importing")
+            else:
+                pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 
             def run():  # fill() logs a failure and marks the playlist "failed" itself
                 importer.fill(lambda: Store(account=account), ytm, pid, wanted, resolve=resolve_outside)

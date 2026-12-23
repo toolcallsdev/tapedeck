@@ -15,7 +15,7 @@ fn named(name: String) -> Output {
 }
 
 /// The names a person can pick from.
-pub(crate) fn names() -> Vec<String> {
+pub(crate) fn names(_: Option<&str>) -> Vec<String> {
     let all = cpal::default_host().output_devices();
     all.map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
 }
@@ -29,7 +29,7 @@ impl Watch {
     /// every device for its formats, too much to do on every check.
     pub fn look(&mut self, anyway: bool) -> Option<Look> {
         let changed = std::mem::take(&mut self.changed);
-        (changed || anyway).then(|| Look { ours: self.opened.clone(), here: names().into_iter().map(named).collect() })
+        (changed || anyway).then(|| Look { ours: self.opened.clone(), here: names(None).into_iter().map(named).collect() })
     }
 
     pub fn default(&self, host: &cpal::Host) -> Option<Output> {

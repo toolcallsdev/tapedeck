@@ -163,7 +163,9 @@ IMPORTING = """
 const ID = "td-1", kept = {}, swrRead = (k) => kept[k] || null, swrWrite = (k, v) => { kept[k] = v; };
 const song = (title) => ({ track: { title, video_id: title } }), list = { id: ID, name: "Road trip", state: "importing", items: [song("Harbour")] };
 const may = new Set(), imports = [];  // what this person may do, and the imports they asked for
+let trouble = null;
 const api = async (path, { method, body } = {}) => {
+  if (trouble) throw trouble;
   if (method === "PUT") list.name = body.name;
   if (method === "POST") { imports.push([path, body]); list.state = "importing"; }
   return structuredClone(list);
@@ -177,8 +179,8 @@ const moreButton = (label, open) => Object.assign(h("button", { class: "more" })
 const choose = (label) => view.querySelector(".more").items().find((x) => x[1] === label)[2]();
 const songs = (tracks) => h("div", {}, tracks.map((t) => h("p", { class: "song", text: t.title })));
 const rows = () => view.querySelectorAll(".song").map((x) => x.textContent), notes = () => view.querySelectorAll(".note").map((x) => x.textContent);
-const [mosaic, art, songsAndTime, shuffleButton, roundButton, backButton, fillButton] = Array(7).fill(nothing);
-const [loadPlaylists, toast, failed] = Array(3).fill(nothing);
+const [mosaic, art, songsAndTime, shuffleButton, roundButton, fillButton, loadPlaylists, toast] = Array(8).fill(nothing);
+const backButton = el, failed = (err) => h("div", { class: "err", text: err.message });
 """
 PEOPLE = (APP.parent / "people.js").read_text()
 ACT = re.search(r"^function act\(.*?^}$", PEOPLE, re.MULTILINE | re.DOTALL)[0]
@@ -203,6 +205,23 @@ def test_what_you_opened_on_a_playlist_stays_while_its_songs_come_in(chosen, sho
     console.log(JSON.stringify({{ open, then: rows() }}));
     """)
     assert got == {"open": [True, ["Harbour"]], "then": ["Harbour", "Lantern"]}
+
+
+def test_a_playlist_stays_when_one_look_at_its_import_fails():
+    got = page(IMPORT_PAGE, """
+    await vMyPlaylist(ID);
+    trouble = new TypeError("Failed to fetch");
+    await later();
+    const away = [rows(), !!view.querySelector(".err")];
+    trouble = null;
+    list.items.push(song("Lantern"));
+    await later();
+    const back = rows();
+    trouble = Object.assign(new Error("no such playlist"), { status: 404 });  // deleted on another device
+    await later();
+    console.log(JSON.stringify({ away, back, gone: view.textContent }));
+    """)
+    assert got == {"away": [["Harbour"], False], "back": ["Harbour", "Lantern"], "gone": "no such playlist"}
 
 
 def test_a_playlist_can_be_renamed_from_your_library_while_its_songs_come_in():

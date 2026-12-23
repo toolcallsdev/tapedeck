@@ -2449,7 +2449,11 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
     if (!live() || same) return;
     if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
     else draw(d);
-  } catch (err) { if (live() && (!old || quiet || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id))); }
+  } catch (err) {
+    if (!live()) return;
+    if (!old || !look || err.status === 404) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id)));
+    else if (quiet) lookAgain();  // one look at a running import failed: the page stays, and the next one may get through
+  }
 }
 // The name turns into a field in its own place: Enter saves, Escape leaves it as it was.
 function renameHere(id, name, done) {

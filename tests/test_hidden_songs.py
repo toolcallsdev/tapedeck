@@ -1,5 +1,6 @@
 """What the owner hides from "AI agents and friends", or keeps from agents with a switch, stays hidden in every answer that
 has it: the Downloads page, the marks on search results and the list of downloads."""
+import queue
 import re
 from pathlib import Path
 
@@ -52,6 +53,7 @@ def test_a_hidden_song_the_owner_downloaded_is_not_in_anyone_elses_library(world
 
 def test_someone_who_downloads_a_song_the_owner_has_and_hides_gets_it_like_any_other(world, tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_ensure_worker", lambda: None)
+    monkeypatch.setattr(service, "_jobs", queue.Queue())  # without what other tests left waiting
     (tmp_path / "song.m4a").write_bytes(b"x")
     log = Log()
     log.add(log.new_job("A download"), HIDDEN, None, tmp_path / "song.m4a", {"title": "Song", "artist": "Private Person"})

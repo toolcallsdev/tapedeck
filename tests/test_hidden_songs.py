@@ -55,6 +55,17 @@ def test_a_hidden_song_the_owner_downloaded_is_not_in_anyone_elses_library(world
     assert world.sara.ok("GET", "/api/status")["downloads"] == 2 and world.owner.ok("GET", "/api/status")["downloads"] == 4
 
 
+def test_one_search_goes_through_the_library_once_to_mark_what_is_owned(world, deck_env, monkeypatch):
+    downloaded("owner", (HIDDEN, "Private Person"), (OPEN, "Public Person"))
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Private Person"})
+    found = {"songs": deck_env.search("hi"), "albums": [Track(title="An album", kind="album")], "artists": [], "playlists": []}
+    monkeypatch.setattr(deck_env, "search_all", lambda q: found, raising=False)
+    read, files = [], Log.files
+    monkeypatch.setattr(Log, "files", lambda self, n=200: read.append(n) or files(self, n))
+    songs = world.sara.ok("GET", "/api/search?q=hi&kind=all")["songs"]
+    assert [t["owned"] for t in songs] == [False, True] and len(read) == 1
+
+
 def test_someone_who_downloads_a_song_the_owner_has_and_hides_gets_it_like_any_other(world, tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_ensure_worker", lambda: None)
     monkeypatch.setattr(service, "_jobs", queue.Queue())  # without what other tests left waiting

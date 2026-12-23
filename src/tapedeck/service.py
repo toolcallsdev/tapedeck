@@ -788,7 +788,12 @@ class Deck:
         at all while the owner keeps the library from it."""
         if self.scope != "owner" and not self.perms.get("library"):
             return set()
-        return {r["video_id"] for r in self._library_rows()} if self._owners_rules else self.log.owned()
+        return self._shared_songs if self._owners_rules else self.log.owned()
+
+    @cached_property
+    def _shared_songs(self) -> set[str]:
+        """Kept for the request: judging a big library by the owner's rules is slow, and one search asks four times."""
+        return {r["video_id"] for r in self._library_rows()}
 
     def _liked(self) -> set[str]:
         return self.store.liked() if self.scope == "owner" or self.perms.get("likes") else set()

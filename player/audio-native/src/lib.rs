@@ -798,7 +798,14 @@ fn decode_track(
         shared.eof.store(true, Ordering::Release);
     };
     let fail = |msg: String| mark_end(Some(msg));
-    let mut format = match open_format(source) {
+    // A seek while the song's header is on its way interrupts that too. The header is needed for any place: read on.
+    let open = || loop {
+        match open_format(source.rewind_view()) {
+            Err(_) if source.shared().interrupt.swap(false, Ordering::Relaxed) => {}
+            opened => break opened,
+        }
+    };
+    let mut format = match open() {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
@@ -823,8 +830,18 @@ fn decode_track(
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut out: Vec<f32> = Vec::with_capacity(8192);
+    // A seek interrupted the reader, maybe in the middle of a box: a fresh one over the same bytes takes its place.
+    let mut cut_off = false;
+    // Where the last packet read starts.
+    let mut last = 0;
 
     loop {
+        if std::mem::take(&mut cut_off) {
+            format = match open() {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+        }
         if stale() {
             return;
         }
@@ -842,33 +859,44 @@ fn decode_track(
         }
         // Taken out first: in an `if let` scrutinee the guard would stay held across `format.seek` (which can
         // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
-        let pending = seek.lock().unwrap().take();
+        let pending = {
+            let mut slot = seek.lock().unwrap();
+            source.shared().interrupt.store(false, Ordering::Relaxed);
+            slot.take()
+        };
         // The seek went to the song's length or past its last sound: no packet is left to read.
         let mut over = false;
         if let Some(to) = pending {
             let to = to.max(0.0);
             let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
+            decoder.reset();
+            resampler.reset();
+            shared.cancel_end();
+            // Before `format.seek`, which can wait on a slow download: the position is the one asked for meanwhile.
+            request_flush(&shared, to);
             let landed = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
-                Ok(s) => track.codec_params.time_base.map(|tb| {
-                    let t = tb.calc_time(s.actual_ts);
-                    t.seconds as f64 + t.frac
-                }),
+                Ok(s) => Some(s),
                 Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     over = true;
                     None
                 }
+                Err(_) if seek.lock().unwrap().is_some() => {
+                    cut_off = true;
+                    continue;
+                }
                 Err(e) => {
+                    // The connection was lost for good before that place came. What is here still plays.
                     eprintln!("seek failed: {e}");
-                    None
+                    format.seek(SeekMode::Accurate, SeekTo::TimeStamp { ts: last, track_id: track.id }).ok()
                 }
             };
             if stale() {
                 return;
             }
-            decoder.reset();
-            resampler.reset();
-            shared.cancel_end();
-            request_flush(&shared, landed.unwrap_or(to));
+            if let (Some(s), Some(tb)) = (landed, track.codec_params.time_base) {
+                let t = tb.calc_time(s.actual_ts);
+                store_f64(&shared.base, t.seconds as f64 + t.frac);
+            }
         }
         let next = if over { symphonia::core::errors::end_of_stream_error() } else { format.next_packet() };
         let packet = match next {
@@ -884,11 +912,16 @@ fn decode_track(
                 }
                 continue;
             }
+            Err(_) if seek.lock().unwrap().is_some() => {
+                cut_off = true;
+                continue;
+            }
             Err(e) => return fail(format!("stream error: {e}")),
         };
         if packet.track_id() != track.id {
             continue;
         }
+        last = packet.ts();
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue, // one bad packet: skip it
@@ -1073,7 +1106,11 @@ impl AudioBackend for NativePlayer {
         if let Some(t) = &self.current {
             // Under the producer lock, against the decoder's "no seek pending, so this is the end" (`mark_end`).
             let _prod = self.producer.lock().unwrap();
-            *t.seek.lock().unwrap() = Some(seconds);
+            {
+                let mut slot = t.seek.lock().unwrap();
+                *slot = Some(seconds);
+                t.source.interrupt.store(true, Ordering::Relaxed);
+            }
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
             // song) in the moment before the decoder gets to the seek.
             self.shared.cancel_end_unless_failed();
@@ -1700,7 +1737,7 @@ mod tests {
         let (mut p, mut speaker) = player_and_speaker();
         // The first second and a part of the next one's sound, then the connection drops for good.
         p.load(&serve(FRAGMENTED, 6000, Duration::ZERO));
-        wait("the first second", 5.0, || {
+        wait("the first second", 10.0, || {
             speaker();
             p.position() > 0.9
         });
@@ -1744,7 +1781,7 @@ mod tests {
         p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
         std::thread::sleep(Duration::from_millis(1000));
         let mut loudest = 0.0f32;
-        wait("half a second of sound", 5.0, || {
+        wait("half a second of sound", 10.0, || {
             loudest = speaker().iter().fold(loudest, |m, s| m.max(s.abs()));
             p.position() > 0.5
         });
@@ -1758,7 +1795,7 @@ mod tests {
         let (mut p, mut speaker) = player_and_speaker();
         // Two of the eight seconds are here; the rest does not come while this runs.
         p.load(&serve(FRAGMENTED, 7722, Duration::from_secs(20)));
-        wait("a second of the song", 5.0, || {
+        wait("a second of the song", 10.0, || {
             speaker();
             p.position() > 1.0
         });

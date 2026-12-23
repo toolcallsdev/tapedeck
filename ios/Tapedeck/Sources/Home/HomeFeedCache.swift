@@ -54,7 +54,7 @@ enum HomeFeedCache {
     static func clear() {
         memory.removeAll()
         misses.removeAll()
-        let dir = file("").deletingLastPathComponent()
-        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
+        // At once: Home asks for the saved feed again in the same breath, and must not find the old one.
+        try? FileManager.default.removeItem(at: file("").deletingLastPathComponent())
     }
 }

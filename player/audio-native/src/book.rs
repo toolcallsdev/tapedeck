@@ -238,6 +238,7 @@ struct Frame {
     exact: f64,
     samples: f64,
     rate: f64,
+    mono: bool,
     /// Where the encoder's own header is, in a frame that has one.
     info: usize,
 }
@@ -264,12 +265,18 @@ fn frame(b: &[u8]) -> Option<Frame> {
         exact: f64::from(bytes) / f64::from(rate),
         samples: if one { 1152.0 } else { 576.0 },
         rate: f64::from(rate),
+        mono,
         info: 4 + match (one, mono) {
             (true, false) => 32,
             (true, true) | (false, false) => 17,
             (false, true) => 9,
         },
     })
+}
+
+/// The rate and the number of channels an MP3 packet says it has.
+pub fn mp3_spec(packet: &[u8]) -> Option<(u32, usize)> {
+    frame(packet).map(|f| (f.rate as u32, if f.mono { 1 } else { 2 }))
 }
 
 impl Mp3 {

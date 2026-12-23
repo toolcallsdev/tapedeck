@@ -12,6 +12,12 @@ const FRAGMENTED: &[u8] = include_bytes!("../../tests/fixtures/fragmented.m4a");
 const MOOV_AT_END: &[u8] = include_bytes!("../../tests/fixtures/moov-at-end.m4a");
 /// 440 Hz, 32 kbit/s, 22 050 Hz mono, every frame on its own (no bit reservoir), no header frame.
 const TONE_MP3: &[u8] = include_bytes!("../../tests/fixtures/tone.mp3");
+/// The same at 48 000 Hz stereo.
+const STEREO_MP3: &[u8] = include_bytes!("../../tests/fixtures/tone-stereo.mp3");
+/// 3 s of silence, then 3 s of 440 Hz, as ffmpeg writes them (Apple's encoder): 44 100 Hz in the header, 22 050 Hz
+/// mono in the part symphonia decodes. The second one's header also says stereo.
+const HE_AAC: &[u8] = include_bytes!("../../tests/fixtures/he-aac.m4a");
+const HE_AAC_V2: &[u8] = include_bytes!("../../tests/fixtures/he-aac-v2.m4a");
 
 // ---- A server ----
 
@@ -102,11 +108,15 @@ impl Server {
 
 /// A constant bit rate MP3 as encoders write it: silent, then a tone from second `tone` on.
 fn mp3_file(secs: f64, tone: f64) -> Vec<u8> {
-    let first = frame(TONE_MP3).unwrap();
+    mp3_of(TONE_MP3, secs, tone)
+}
+
+fn mp3_of(file: &[u8], secs: f64, tone: f64) -> Vec<u8> {
+    let first = frame(file).unwrap();
     let mut tones = Vec::new();
     let mut at = 0;
-    while let Some(f) = TONE_MP3.get(at..).and_then(frame) {
-        tones.push(&TONE_MP3[at..(at + f.len).min(TONE_MP3.len())]);
+    while let Some(f) = file.get(at..).and_then(frame) {
+        tones.push(&file[at..(at + f.len).min(file.len())]);
         at += f.len;
     }
     // The first ones fade in, the last one may be cut short.
@@ -116,7 +126,7 @@ fn mp3_file(secs: f64, tone: f64) -> Vec<u8> {
     for n in 0..(secs / frame_secs) as usize {
         let end = ((n + 1) as f64 * first.exact) as usize;
         let start = out.len();
-        let from = if n as f64 * frame_secs < tone { &TONE_MP3[..4] } else { tones[n % tones.len()] };
+        let from = if n as f64 * frame_secs < tone { &file[..4] } else { tones[n % tones.len()] };
         out.extend_from_slice(from);
         out.resize(end, 0);
         let pad = u8::from(end - start > first.exact as usize);
@@ -563,6 +573,102 @@ fn an_mp3_song_says_its_length_and_seeks() {
     assert!((rig.p.duration().unwrap() - 60.0).abs() < 1.0);
     rig.p.seek(29.0);
     rig.wait("the tone", 5.0, |r| r.p.position() > 30.1 && r.tone_after().is_some());
+}
+
+// ---- The container says one thing, the decoder gives another ----
+
+/// `file` with the one place that has `from` changed to `to`.
+fn patched(file: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at: Vec<_> = (0..file.len()).filter(|&i| file[i..].starts_with(from)).collect();
+    assert_eq!((at.len(), from.len()), (1, to.len()));
+    [&file[..at[0]], to, &file[at[0] + from.len()..]].concat()
+}
+
+/// Play the whole of `body` from `at` at `speed`, as a song or as a book. What is heard has to last from there to
+/// `end`, with nothing before second `tone` of the file and 440 Hz from then on.
+fn plays_right(what: &str, body: &[u8], song: bool, (at, speed): (f64, f32), (tone, end): (f64, f64)) {
+    let what = format!("{what}, song {song}, from {at} at {speed}x");
+    let (_server, url) = Server::of(body.to_vec()).start();
+    let mut rig = Rig::new(false);
+    rig.p.set_speed(speed);
+    if song {
+        rig.p.load(&url);
+        if at > 0.0 {
+            rig.p.seek(at);
+        }
+    } else {
+        rig.p.load_at(&url, at);
+    }
+    rig.wait(&what, 20.0, |r| r.p.is_finished());
+    let (all, place, heard) = (rig.p.duration().unwrap(), rig.p.position(), rig.heard_secs() * f64::from(speed));
+    assert!((all - end).abs() < 0.1, "{what}: says it lasts {all}");
+    assert!((heard - (end - at)).abs() < 0.15, "{what}: {heard} s of it were heard");
+    assert!((place - end).abs() < 0.1, "{what}: ended at {place}");
+    let after = rig.tone_after().unwrap() * f64::from(speed);
+    assert!((after - (tone - at).max(0.0)).abs() < 0.1, "{what}: the tone came after {after}");
+    let h = rig.heard.lock().unwrap();
+    let last = &h[h.len() - 35_280..h.len() - 13_230];
+    let hz = last.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() * 2;
+    assert!((432..=448).contains(&hz), "{what}: 440 Hz is heard as {hz}");
+}
+
+/// The header has the rate of the whole sound, the decoder gives half of it; a file can say so in each of these ways.
+#[test]
+fn he_aac_has_its_own_speed_pitch_place_and_length() {
+    let (one, two): ([u8; 5], [u8; 7]) = ([0x13, 0x88, 0x56, 0xe5, 0xa0], [0x13, 0x88, 0x56, 0xe5, 0xa5, 0x48, 0x80]);
+    let files = [
+        ("HE-AAC, implicit", HE_AAC.to_vec()),
+        ("HE-AAC, explicit", patched(HE_AAC, &one, &[0x2b, 0x8a, 0x08, 0, 0])),
+        ("HE-AAC, not said", patched(HE_AAC, &one, &[0x13, 0x88, 0, 0, 0])),
+        ("HE-AAC v2, implicit", HE_AAC_V2.to_vec()),
+        ("HE-AAC v2, explicit", patched(HE_AAC_V2, &two, &[0xeb, 0x8a, 0x08, 0, 0, 0, 0])),
+    ];
+    for (what, body) in &files {
+        for song in [false, true] {
+            for from in [(0.0, 1.0), (2.0, 2.0)] {
+                plays_right(what, body, song, from, (3.07, 6.17));
+            }
+        }
+    }
+}
+
+/// Parts from different recordings, one after the other in one file.
+#[test]
+fn an_mp3_goes_on_when_its_rate_and_channels_change() {
+    for (what, a, b) in [("mono, stereo", TONE_MP3, STEREO_MP3), ("stereo, mono", STEREO_MP3, TONE_MP3)] {
+        let body = [mp3_of(a, 5.0, 5.0), mp3_of(b, 5.0, 0.0)].concat();
+        for song in [false, true] {
+            plays_right(what, &body, song, (0.0, 1.0), (5.0, 10.0));
+            plays_right(what, &body, song, (2.0, 2.0), (5.0, 10.0));
+        }
+        plays_right(what, &body, false, (7.0, 1.0), (5.0, 10.0));
+    }
+}
+
+#[test]
+fn what_cannot_be_decoded_is_an_error_and_not_a_sound() {
+    let files: [(&str, Vec<u8>); 5] = [
+        ("Opus", include_bytes!("../../tests/fixtures/opus.m4a").to_vec()),
+        ("ALAC", include_bytes!("../../tests/fixtures/alac.m4a").to_vec()),
+        ("FLAC", include_bytes!("../../tests/fixtures/flac.m4a").to_vec()),
+        ("E-AC-3", include_bytes!("../../tests/fixtures/eac3.m4a").to_vec()),
+        // Every packet is refused.
+        ("AAC that says mono and is stereo", patched(MOOV_AT_END, &[0x12, 0x10, 0x56, 0xe5, 0], &[0x12, 0x08, 0, 0, 0])),
+    ];
+    for (what, body) in files {
+        for song in [false, true] {
+            let (_server, url) = Server::of(body.clone()).start();
+            let mut rig = Rig::new(false);
+            if song { rig.p.load(&url) } else { rig.p.load_at(&url, 0.0) }
+            let t = Instant::now();
+            while !rig.p.is_finished() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let said = rig.p.error().unwrap_or_default();
+            assert!(said.starts_with("can't decode: "), "{what}, song {song}: {said:?}");
+            assert!(rig.heard.lock().unwrap().is_empty(), "{what}, song {song}: something was heard");
+        }
+    }
 }
 
 // ---- Counting frames ----

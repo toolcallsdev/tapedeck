@@ -30,7 +30,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 use stretch::Stretcher;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{CODEC_TYPE_MP3, DecoderOptions};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
@@ -775,12 +775,12 @@ impl View for HttpSource {
     }
 }
 
-fn probe_source(source: impl View) -> symphonia::core::errors::Result<Box<dyn FormatReader>> {
+fn probe_source(source: impl View, gapless: bool) -> symphonia::core::errors::Result<Box<dyn FormatReader>> {
     // MP4 ftyp+moov+sidx+first moof fit in the first ~4 KB; a 64 KB probe/read buffer starts decoding
     // on the very first HTTP chunk instead of over-buffering 256 KB.
     let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions { buffer_len: 64 * 1024 });
     symphonia::default::get_probe()
-        .format(&Hint::new(), mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+        .format(&Hint::new(), mss, &FormatOptions { enable_gapless: gapless, ..Default::default() }, &MetadataOptions::default())
         .map(|p| p.format)
 }
 
@@ -797,15 +797,21 @@ fn open_format(source: impl View) -> Result<Box<dyn FormatReader>, String> {
     let mp4 = source.again().read_exact(&mut head).is_err() || book::is_mp4(&head);
     let seekable = source.seekable_flag();
     seekable.store(!mp4, Ordering::Release);
-    match probe_source(source) {
+    let why = |e| format!("can't read the stream: {e}");
+    match probe_source(source, true) {
+        // An MP3 without its encoder's numbers: symphonia guesses the length from the first frames, and would cut
+        // the sound off there.
+        Ok(format) if !mp4 && format.default_track().is_some_and(|t| t.codec_params.delay.is_none()) => {
+            probe_source(fallback, false).map_err(why)
+        }
         Ok(format) => {
             seekable.store(true, Ordering::Release);
             Ok(format)
         }
         // I/O failure (cancelled, 404, connection lost): retrying the same download won't help.
         // Never put the URL in a message: it carries the token as `?t=`.
-        Err(symphonia::core::errors::Error::IoError(e)) => Err(format!("can't read the stream: {e}")),
-        Err(_) => probe_source(fallback).map_err(|e| format!("can't read the stream: {e}")),
+        Err(e @ symphonia::core::errors::Error::IoError(_)) => Err(why(e)),
+        Err(_) => probe_source(fallback, true).map_err(why),
     }
 }
 
@@ -859,7 +865,9 @@ fn decode_track(
     };
     let Some(track) = format.default_track().cloned() else { return fail("no audio track".into()) };
     let params = &track.codec_params;
-    let in_rate = params.sample_rate.unwrap_or(44_100);
+    // Only until the first packet is decoded: the decoder's own rate counts. Of HE-AAC symphonia decodes the core
+    // alone, at half the rate the container says: that sounds duller, but its speed, pitch and place are right.
+    let mut in_rate = params.sample_rate.unwrap_or(44_100);
     if !stale() {
         let n_frames = params.n_frames.filter(|&n| n > 0);
         if let (Some(n), Some(tb)) = (n_frames, params.time_base) {
@@ -872,20 +880,29 @@ fn decode_track(
             store_f64(&shared.duration, secs);
         }
     }
-    let mut decoder = match symphonia::default::get_codecs().make(params, &DecoderOptions::default()) {
-        Ok(d) => d,
-        Err(e) => return fail(format!("can't decode: {e}")),
+    let new_decoder = || {
+        symphonia::default::get_codecs()
+            .make(params, &DecoderOptions::default())
+            .map_err(|e| format!("can't decode: {e}"))
     };
-    let new_resampler = || Cubic::new(in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64);
-    let mut resampler = new_resampler();
+    let mut decoder = match new_decoder() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    // How many packets were bad before the first good one.
+    let mut bad = Some(0);
+    // The rate and channels of the last packet, when the MP3 decoder refused it for them.
+    let mut refused = None;
+    let new_resampler = |in_rate: u32| Cubic::new(in_rate as f64 / shared.out_rate.load(Ordering::Relaxed) as f64);
+    let mut resampler = new_resampler(in_rate);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut out: Vec<f32> = Vec::with_capacity(8192);
     // Only while the speed is not 1.
     let mut stretch: Option<Stretcher> = None;
     let mut stretched: Vec<f32> = Vec::new();
-    // Decoded frames still to throw away: they are before the place asked for.
-    let mut skip = 0u64;
+    // Seconds of decoded sound still to throw away: they are before the place asked for.
+    let mut skip = 0f64;
     let mut clock = Clock { pushed: 0, at: shared.position(), speed: 1.0 };
     // Put decoded sound (at the file's rate, already at `speed`) in the ring. False: this decoder was replaced.
     let mut push = |sound: &[f32], speed: f64, ahead: Option<u32>, clock: &mut Clock, resampler: &mut Cubic| -> bool {
@@ -960,7 +977,7 @@ fn decode_track(
         let rate_now = shared.rate_epoch.load(Ordering::Acquire);
         if rate_now != seen_rate.get() {
             seen_rate.set(rate_now);
-            resampler = new_resampler();
+            resampler = new_resampler(in_rate);
             let mut pending = seek.lock().unwrap();
             if pending.is_none() {
                 *pending = Some(shared.position());
@@ -980,10 +997,10 @@ fn decode_track(
             let last = load_f64(&shared.duration) - 0.05;
             let to = if last > 0.0 { to.clamp(0.0, last) } else { to.max(0.0) };
             skip = match b.seek(&mut format, track.id, params.time_base, to) {
-                Ok(from) => ((to - from) * in_rate as f64).round().max(0.0) as u64,
+                Ok(from) => (to - from).max(0.0),
                 Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     past_end = true;
-                    0
+                    0.0
                 }
                 Err(_) if b.src.interrupted() => continue,
                 Err(e) => return fail(format!("can't go to that place: {e}")),
@@ -1055,13 +1072,47 @@ fn decode_track(
         }
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(symphonia::core::errors::Error::DecodeError(_)) => {
-                skip = skip.saturating_sub(packet.dur());
+            Err(symphonia::core::errors::Error::DecodeError(e)) => {
+                // A second of nothing else from the start: not damage, but a file that can't be played.
+                bad = bad.map(|n| n + 1);
+                if bad == Some(50) {
+                    return fail(format!("can't decode: {e}"));
+                }
+                let lost = params.time_base.map_or(0.0, |tb| packet.dur() as f64 * f64::from(tb.numer) / f64::from(tb.denom));
+                skip = (skip - lost).max(0.0);
+                // Symphonia's MP3 decoder keeps to the rate and channels of its first packet. Two packets in a row
+                // that agree on others are no damage: another recording begins here.
+                let spec = *decoder.last_decoded().spec();
+                let other = book::mp3_spec(packet.buf())
+                    .filter(|s| params.codec == CODEC_TYPE_MP3 && *s != (spec.rate, spec.channels.count()));
+                if other.is_some() && other == refused {
+                    decoder = match new_decoder() {
+                        Ok(d) => d,
+                        Err(e) => return fail(e),
+                    };
+                }
+                refused = other;
                 continue; // one bad packet: skip it
             }
             Err(e) => return fail(format!("decode error: {e}")),
         };
+        bad = None;
+        refused = None;
         let spec = *decoded.spec();
+        if spec.rate != in_rate {
+            // What the stretcher still holds is at the old rate.
+            if let Some(s) = &mut stretch {
+                stretched.clear();
+                clock.at += s.finish(&mut stretched);
+                let speed = s.speed;
+                if !push(&stretched, 1.0, ahead, &mut clock, &mut resampler) {
+                    return;
+                }
+                stretch = Some(Stretcher::new(spec.rate, speed));
+            }
+            in_rate = spec.rate;
+            resampler = new_resampler(in_rate);
+        }
         let ch = spec.channels.count().max(1);
         let sb = sample_buf.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
         if sb.capacity() < decoded.capacity() * ch {
@@ -1074,9 +1125,9 @@ fn decode_track(
             let r = if ch > 1 { f[1] } else { l };
             stereo.extend_from_slice(&[l, r]);
         }
-        let early = skip.min((stereo.len() / CHANNELS) as u64);
-        skip -= early;
-        let sound = &stereo[early as usize * CHANNELS..];
+        let early = ((skip * f64::from(in_rate)).round() as usize).min(stereo.len() / CHANNELS);
+        skip = (skip - early as f64 / f64::from(in_rate)).max(0.0);
+        let sound = &stereo[early * CHANNELS..];
         let ok = match &mut stretch {
             None => push(sound, 1.0, ahead, &mut clock, &mut resampler),
             Some(s) => {

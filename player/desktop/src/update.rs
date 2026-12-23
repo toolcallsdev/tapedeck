@@ -1254,7 +1254,7 @@ impl Updater {
             Msg::Check { manual } => {
                 if matches!(self.banner, Banner::Working(_)) {
                     if manual {
-                        menu::info("Tapedeck is installing an update right now.");
+                        return Task::future(menu::info_async("Tapedeck is installing an update right now.".into())).discard();
                     }
                     return Task::none();
                 }
@@ -1285,7 +1285,8 @@ impl Updater {
                     Err(e) => {
                         eprintln!("update: check failed: {e}");
                         if manual {
-                            menu::info(&format!("Tapedeck couldn't check for updates: {e}."));
+                            let said = menu::info_async(format!("Tapedeck couldn't check for updates: {e}."));
+                            return Task::batch([Task::future(said).discard(), self.auto_exit()]);
                         }
                         return self.auto_exit();
                     }
@@ -1297,7 +1298,8 @@ impl Updater {
                 if !newer {
                     eprintln!("update: {} is current (latest {} {})", self.version_line(), m.version, m.build);
                     if manual {
-                        menu::info(&format!("{UP_TO_DATE} You have {}.", self.version_line()));
+                        let said = menu::info_async(format!("{UP_TO_DATE} You have {}.", self.version_line()));
+                        return Task::batch([Task::future(said).discard(), self.auto_exit()]);
                     }
                     return self.auto_exit();
                 }
@@ -2310,6 +2312,20 @@ mod tests {
         assert!(matches!(u.banner, Banner::None) && !u.checking);
         assert!(last_check(&u.cache).is_none());
         assert!(due(last_check(&u.cache), SystemTime::now(), CHECK_EVERY));
+    }
+
+    /// The window's loop also starts the next song, so an answer from the menu must not hold it until OK.
+    #[test]
+    fn the_answer_to_check_for_updates_does_not_hold_the_player_up() {
+        let current = Manifest { version: "0.1.0".into(), build: "1".into(), ..fixture_manifest() };
+        for (banner, m) in [
+            (Banner::None, Msg::Checked { manual: true, result: Ok(current) }),
+            (Banner::None, Msg::Checked { manual: true, result: Err("the update server answered 503".into()) }),
+            (Banner::Working(fixture_manifest()), Msg::Check { manual: true }),
+        ] {
+            let what = format!("{m:?}");
+            assert!(updater("says", banner).update(m).units() > 0, "answered inside update(): {what}");
+        }
     }
 
     /// A failed install says so in one sentence, keeps the release for Try Again, and a failed restore doesn't

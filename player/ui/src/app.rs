@@ -1017,6 +1017,9 @@ pub struct App {
     history: Vec<Route>,
     forward: Vec<Route>,
     pub(crate) login: (String, String, String, Option<String>),
+    /// The server ended the session, not the person: the account it was, empty when that was not known yet. `None` again once
+    /// somebody signs in.
+    pub session_ended: Option<String>,
     /// Is there a tapedeck server at the typed address, and which check is the latest.
     pub(crate) login_health: Load<Health>,
     health_seq: u64,
@@ -1458,6 +1461,7 @@ impl App {
             history: Vec::new(),
             forward: Vec::new(),
             login: (base, String::new(), String::new(), None),
+            session_ended: None,
             login_health: Load::Idle,
             health_seq: 0,
             feed: Load::Idle,
@@ -1827,11 +1831,19 @@ impl App {
         if e.contains("403") || e.contains("401") { self.load_whoami() } else { Task::none() }
     }
 
-    /// The server ended this session, nobody here did: the sign-in page says why.
+    /// The server ended this session, nobody here did: the sign-in page says why, and a jam this person hosts goes on.
     pub(crate) fn session_over(&mut self, why: &str) -> Task<Message> {
+        let who = self.account_id().unwrap_or_default().to_owned();
+        self.social.jam = None;
         let out = self.update(Message::SignOut);
         self.login.3 = Some(why.to_owned());
+        self.session_ended = Some(who);
         out
+    }
+
+    /// The signed-in account, once the server said which it is.
+    pub fn account_id(&self) -> Option<&str> {
+        self.whoami.as_ref().map(|w| w.account.as_str())
     }
 
     /// What this account may do here; a server without such a setting allows everything.
@@ -3164,6 +3176,7 @@ impl App {
             }
             Message::LoginDone(Ok(s)) => {
                 self.session_gen += 1;
+                self.session_ended = None;
                 self.store.save(&s);
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
@@ -3577,6 +3590,7 @@ impl App {
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
             // Playing on would lose every play and like without a word.
             Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
+                self.whoami = Some(w);
                 self.session_over("Your listening history is encrypted. Sign in with your username and password to open it.")
             }
             Message::WhoAmILoaded(_, Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),

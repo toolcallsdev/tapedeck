@@ -254,7 +254,7 @@ async fn pair(origin: String, code: String) -> Option<Connection> {
     if !token.starts_with("br_app_") || username.is_empty() {
         return None;
     }
-    Some(Connection { credentials: Session { base: origin, token }, username, paused: false, server_share: None })
+    Some(Connection { credentials: Session { base: origin, token }, username, paused: false, server_share: None, account: None })
 }
 
 fn revoke(connection: Connection) -> Task<Msg> {
@@ -505,7 +505,9 @@ enum Question {
 #[derive(Default)]
 pub struct Bridge {
     writer: Option<Writer>,
-    restore: Option<fn(&Client) -> Option<Connection>>,
+    restore: Option<fn(&Client) -> Option<(Connection, bool)>>,
+    /// The link of a session that the server ended. It goes on when the same account signs in again.
+    waiting: Option<Connection>,
     persist: bool,
     pending: Option<DeepLink>,
     generation: u64,
@@ -541,13 +543,34 @@ impl Bridge {
     fn restore_after_login(&mut self, app: &mut App) {
         if app.client().token().is_some()
             && let Some(load) = self.restore.take()
-            && let Some(connection) = load(app.client())
+            && let Some((connection, ours)) = load(app.client())
         {
-            self.attach(app, connection);
+            if ours { self.attach(app, connection) } else { self.waiting = Some(connection) }
+        }
+    }
+
+    /// Once the server has said who is signed in, that is saved with the link: a waiting one goes on when it is the same account.
+    fn settle_account(&mut self, app: &mut App) {
+        let unnamed = self.writer.as_ref().is_some_and(|w| w.connection.account.is_none());
+        if !unnamed && self.waiting.is_none() {
+            return;
+        }
+        let Some(who) = app.account_id().and_then(|id| session::person(app.client(), id)) else { return };
+        if let Some(link) = self.waiting.take_if(|c| c.account.as_ref() == Some(&who)) {
+            self.attach(app, link);
+        } else if !unnamed {
+            return;
+        }
+        if let Some(writer) = &mut self.writer {
+            writer.connection.account = Some(who);
+            if self.persist {
+                session::save_connection(&writer.local, Some(&writer.connection));
+            }
         }
     }
 
     fn attach(&mut self, app: &mut App, c: Connection) {
+        self.waiting = None;
         app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
         self.share = Some((app.client().clone(), c.clone()));
         self.resumed = false;
@@ -642,12 +665,19 @@ impl Bridge {
         }
         let account = self.writer.as_ref().map(|w| &w.local).or(self.question.as_ref().map(|(asked, _)| asked));
         if account.is_some_and(|a| !same_account(a, app.client())) {
-            return self.disconnect(app);
+            let Some(writer) = self.writer.take_if(|_| app.session_ended.is_some()) else { return self.disconnect(app) };
+            // Nobody pressed Sign out, and every device of the account uses this link: it waits, and is not given back.
+            let mut link = writer.connection.clone();
+            link.account = app.session_ended.as_deref().and_then(|id| session::person(&writer.local, id)).or(link.account);
+            self.waiting = Some(link);
+            let rest = self.disconnect(app); // what belongs to the session alone, such as a question that is up
+            return Task::batch([rest, crate::setup::blocking(move || drop(writer)).discard()]);
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
             return self.disconnect(app);
         }
         self.restore_after_login(app);
+        self.settle_account(app);
         if rules_changed && let Some(writer) = &mut self.writer {
             writer.checked = None;
         }
@@ -902,6 +932,7 @@ mod tests {
             username: "alice".into(),
             paused: true,
             server_share: None,
+            account: None,
         };
         let url = url::Url::parse(&format!("{origin}/api/backrooms")).unwrap();
         let runtime = iced::executor::Default::new().unwrap();
@@ -922,8 +953,7 @@ mod tests {
         let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
         let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
         let mut bridge = Bridge::new(&mut app, false);
-        let connection =
-            Connection { credentials: Session { base: base.into(), token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
+        let connection = Connection { credentials: Session { base: base.into(), token: "fixture".into() }, ..fixture_link() };
         bridge.attach(&mut app, connection);
         assert!(bridge.share.as_ref().is_some_and(|(_, c)| !c.paused));
         let _ = bridge.sync(&mut app, false, false);
@@ -1007,6 +1037,7 @@ mod tests {
             username: "alice".into(),
             paused: false,
             server_share: None,
+            account: None,
         }
     }
 
@@ -1227,12 +1258,7 @@ mod tests {
         bridge.persist = false;
         bridge.restore = Some(|client| {
             assert_eq!(client.token(), Some("fixture"));
-            Some(Connection {
-                credentials: Session { base: "http://127.0.0.1:9".into(), token: "fixture".into() },
-                username: "alice".into(),
-                paused: true,
-                server_share: None,
-            })
+            Some((Connection { paused: true, ..fixture_link() }, true))
         });
         let _ = bridge.sync(&mut app, false, false);
         assert!(bridge.writer.is_none());
@@ -1268,6 +1294,74 @@ mod tests {
         let _ = bridge.update(&mut app, Event::Loaded(seq, id, Some(t)));
         assert!(app.current_track().is_none());
         assert!(app.following.is_none());
+    }
+
+    /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks status and body by a request's first line.
+    fn both(answer: fn(&str) -> (&'static str, &'static str)) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                reader.read_exact(&mut vec![0; length.unwrap_or(0)]).unwrap();
+                let Some(line) = head.lines().next().map(|l| l.trim_end_matches(" HTTP/1.1").to_owned()) else { continue };
+                let (status, body) = answer(&line);
+                log.lock().unwrap().push(line);
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (origin, seen)
+    }
+
+    fn link_at(origin: &str) -> Connection {
+        Connection { credentials: Session { base: origin.into(), token: "br_app_fixture".into() }, ..fixture_link() }
+    }
+
+    /// The owner encrypted their history on the web, or set a new password there, and this app asks for the password again. Nobody
+    /// ended the link that every device of the account uses, nor the jam that goes on on their phone.
+    #[test]
+    fn a_session_the_server_ended_keeps_the_backrooms_link_and_the_jam() {
+        use tapedeck_core::{JamState, WhoAmI};
+        use tapedeck_ui::social::Msg as So;
+        let who = |account: &str, locked: bool| -> WhoAmI {
+            let v = json!({"scope": "owner", "account": account, "role": "owner", "history_encrypted": true, "history_locked": locked});
+            serde_json::from_value(v).unwrap()
+        };
+        for (locked, next) in [(true, "owner"), (false, "owner"), (true, "sara")] {
+            let (origin, seen) = both(|_| ("200 OK", "{}"));
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            bridge.attach(&mut app, link_at(&origin));
+            bridge.share = None;
+            let jam = JamState { id: "jam-1".into(), state: "live".into(), role: "host".into(), ..Default::default() };
+            let _ = app.update(Message::Social(Box::new(So::Entered(false, Ok(jam)))));
+            let out = if locked {
+                app.update(Message::WhoAmILoaded(0, Ok(who("owner", true))))
+            } else {
+                let _ = app.update(Message::WhoAmILoaded(0, Ok(who("owner", false))));
+                let _ = bridge.sync(&mut app, true, false);
+                app.update(Message::Reported(0, Err("signed out (401)".into())))
+            };
+            let _ = run(out.map(Msg::App));
+            assert!(app.client().token().is_none(), "it asks for the password");
+            let _ = run(bridge.sync(&mut app, true, false));
+            let sent = seen.lock().unwrap().clone();
+            let ended = |l: &String| l == "DELETE /api/integrations/pair" || l.starts_with("DELETE /api/backrooms") || l.ends_with("/leave");
+            assert!(!sent.iter().any(ended), "{sent:?}");
+            // The same account signs in and has it again, with its new session. Nobody else gets it.
+            let _ = app.update(Message::LoginDone(Ok(Session { base: origin, token: "password-session".into() })));
+            let _ = bridge.sync(&mut app, true, false);
+            assert!(bridge.writer.is_none(), "the server has not said who this is");
+            let _ = app.update(Message::WhoAmILoaded(2, Ok(who(next, false))));
+            let _ = bridge.sync(&mut app, true, false);
+            assert_eq!(app.backrooms.as_ref().unwrap().username.as_deref(), (next == "owner").then_some("alice"));
+        }
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.
@@ -1371,8 +1465,7 @@ mod tests {
             request
         });
         let client = Client::new(&origin, Some("local-only".into())).unwrap();
-        let connection =
-            Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
+        let connection = Connection { credentials: Session { base: origin, token: "fixture".into() }, ..fixture_link() };
         let mut writer = Writer::new(connection, client);
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
         let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true };

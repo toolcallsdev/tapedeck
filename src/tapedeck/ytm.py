@@ -33,10 +33,10 @@ class _ThreadLocalSession(requests.Session):
         return thread_session(self._pool_name, cookies=False).request(method, url, **kwargs)
 
     def post(self, url, *args, **kwargs):
-        """ytmusicapi parses the body before it looks at the status, so the web page YouTube refuses a server with
+        """ytmusicapi parses the body before it looks at the status, so a refusal that isn't JSON (mostly a web page)
         would come out as a JSON parser's error. An outage is raised here instead, like any other request's."""
         r = super().post(url, *args, **kwargs)
-        if r.status_code == 429 or r.status_code >= 500 or r.content.startswith(b"<"):
+        if r.status_code == 429 or r.status_code >= 500 or not r.content.lstrip().startswith(b"{"):
             r.raise_for_status()
         return r
 

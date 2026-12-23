@@ -252,8 +252,9 @@ def youtube_music_answers(monkeypatch):
 
 @pytest.mark.parametrize("answer", [(429, "Too Many Requests", "<html>Our systems have detected unusual traffic</html>"),
                                     (403, "Forbidden", "<!DOCTYPE html><title>Error 403</title>"),
+                                    (403, "Forbidden", "\n <html>"), (403, "Forbidden", ""),
                                     (503, "Service Unavailable", '{"error": {"message": "Try again later."}}')],
-                         ids=["rate-limit-page", "refusal-page", "server-error"])
+                         ids=["rate-limit-page", "refusal-page", "page-after-a-blank-line", "empty-refusal", "server-error"])
 def test_youtube_music_refusing_the_server_reads_as_no_answer(client, youtube_music_answers, monkeypatch, tmp_path, answer):
     youtube_music_answers(*answer)
     paths = ("/api/search?q=hello", "/api/search?q=hello&kind=all", "/api/album/MPREb_one", "/api/artist/UCone",

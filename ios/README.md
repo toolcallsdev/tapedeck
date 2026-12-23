@@ -59,7 +59,7 @@ Source: [Apple, Developer account overview](https://developer.apple.com/help/acc
 8. **Trust your developer profile.** The first time, the iPhone may say "Untrusted Developer". Open **Settings > General > VPN & Device Management**. Tap your Apple ID under **Developer App**, then tap **Trust**. The iPhone needs an internet connection for this. Then press Run again.
 
 9. **Sign in.** Scan a code from the Mac app, or type your details.
-   - **Scan a code.** On the Mac, open **System > Phone > Pair a phone**. In the iPhone app, tap **Scan a code** and allow the camera. Each code works once and expires after a few minutes. Scan it from inside the app: the iPhone's Camera app can't sign you in.
+   - **Scan a code.** In the Mac app, open **Settings** and click **Show a code** next to **Add your phone**. In the iPhone app, tap **Scan a code** and allow the camera. Each code works once and expires after a few minutes. Scan it from inside the app: the iPhone's Camera app can't sign you in.
    - **Type your details.** Enter the server address, your username and your password. With the Mac app, open **Profile > Replay welcome tour** and go to **Listen on your phone** to see the Mac's address. (That page's QR code opens the web player, not this app.) With your own server, the address is `http://<server IP>:4540`.
    - At home, put the iPhone on the same Wi-Fi. If it asks to find devices on your local network, tap **Allow**.
    - Away from home, use your Tailscale address or an https address.

@@ -156,7 +156,7 @@ struct LoginView: View {
             .padding(.top, 28)
             .id(Self.signInEdge)
 
-            // The Mac's System page: "Pair a phone", "Sign in on the phone app by scanning a code".
+            // The Mac's Settings: "Add your phone", "Scan a code with the phone app to sign in".
             VStack(spacing: 0) {
                 Button { focus = nil; scanning = true } label: {
                     Text("Scan a code instead").font(DS.link).foregroundStyle(DS.text)
@@ -314,9 +314,9 @@ private struct LoginHelp: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     item("Where do I find the address?",
-                         "It is the address of the computer that runs Tapedeck, followed by the port, for example 192.168.1.20:4540. The Mac app shows it under System. Your phone must be on the same Wi-Fi, or connected through Tailscale.")
+                         "It is the address of the computer that runs Tapedeck, followed by the port, for example 192.168.1.20:4540. The Mac app shows it in its Tapedeck menu, after Phones on this Wi-Fi. Your phone must be on the same Wi-Fi, or connected through Tailscale.")
                     item("Rather not type it?",
-                         "On the Mac, open System and choose Pair a phone. Then tap Scan a code here and point the camera at it.")
+                         "In the Mac app, open Settings and choose Show a code next to Add your phone. Then tap Scan a code here and point the camera at it.")
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Forgot the password?").font(DS.font(17, .bold)).foregroundStyle(DS.text)
                         Text("On the server, set a new one with this command.").font(DS.rowSubtitle).foregroundStyle(DS.text2)

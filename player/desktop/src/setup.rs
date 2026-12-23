@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tapedeck_ui::onboard::{self as ob, Step as OnboardStep};
 use tapedeck_ui::theme::{self as th, Type};
-use tapedeck_ui::{App, Message as AppMsg, Route, Session};
+use tapedeck_ui::{App, Message as AppMsg, Route, SessionStore};
 
 const TITLE: &str = "Welcome to Tapedeck";
 /// Written once the owner has a username and password; the warm fast path needs it, so quitting on
@@ -301,6 +301,8 @@ pub struct Setup {
     home: PathBuf,
     /// `Contents/Resources` when the app runs from a bundle (it holds the runtime archives).
     res: Option<PathBuf>,
+    /// Reads the session a person signed in with. In tests there is none: they don't open the real one.
+    saved: fn() -> Option<tapedeck_ui::Session>,
     /// The runtime unpack under way: started when the first setup screen opens, so the person's reading time
     /// covers it; handed to `prepare` on Continue.
     unpack: Option<Arc<Unpack>>,
@@ -593,7 +595,9 @@ fn runtime_up_to_date(p: &Paths, res: Option<&Path>) -> bool {
 impl Setup {
     /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
     pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
-        Self::boot_at(local::home(), bundle_resources(), dev, signed_in)
+        let (mut s, task) = Self::boot_at(local::home(), bundle_resources(), dev, signed_in);
+        s.saved = || crate::Keychain.load();
+        (s, task)
     }
 
     /// `boot` for a given home folder and `Contents/Resources` (tests use a temporary home).
@@ -604,6 +608,7 @@ impl Setup {
             p,
             home,
             res,
+            saved: || None,
             unpack: None,
             opened: Instant::now(),
             dev,
@@ -871,8 +876,7 @@ impl Setup {
 
     fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
         self.stage = Stage::Working(Step::SigningIn);
-        let token = std::fs::read_to_string(&self.p.env).ok().as_deref().and_then(local::owner_token);
-        let Some(token) = token else {
+        let Some(session) = local::own_session(&self.p, (self.saved)()) else {
             self.fault = Some(Fault::Failed("the env file has no owner token".into()));
             return Task::none();
         };
@@ -882,7 +886,6 @@ impl Setup {
         if let Some(t0) = self.continued.take() {
             eprintln!("setup: signed in {:.1} s after Continue", t0.elapsed().as_secs_f32());
         }
-        let session = Session { base: local::local_base(local::port(&self.p)), token };
         Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(Msg::App), Task::done(Msg::Poll)])
     }
 
@@ -2299,7 +2302,7 @@ mod tests {
     }
 
     fn test_app() -> App {
-        let session = Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
+        let session = tapedeck_ui::Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
     }
 
@@ -2330,8 +2333,14 @@ mod tests {
         assert!(!s.ready, "no ready card: the onboarding covers it");
         assert!(!s.covers_window(), "the setup's own screens are done; the player's onboarding has the window");
 
-        let (again, _) = Setup::boot_at(home, Some(res), false, true);
+        assert_eq!(app.client().token(), Some("owner-token-0123456789"));
+
+        let (mut again, _) = Setup::boot_at(home, Some(res), false, true);
         assert!(!again.welcomed && !again.covers_window(), "an existing install is never sent through it");
+        // Its person signed in with a password: that session is used, not the env file's token.
+        again.saved = || Some(tapedeck_ui::Session { base: local::local_base(local::DEFAULT_PORT), token: "rowan-session".into() });
+        let _ = again.sign_in(&mut app);
+        assert_eq!(app.client().token(), Some("rowan-session"));
     }
 
     /// A first run that quit after "Get started" picks the onboarding up again; an install that never started one

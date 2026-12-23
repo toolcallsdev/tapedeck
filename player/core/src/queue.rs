@@ -505,6 +505,13 @@ impl Queue {
         out
     }
 
+    /// Put a song that was removed back at its place `k`, or right after the current song when that is past it.
+    pub fn put_back(&mut self, t: Track, k: usize) {
+        if let Some(i) = self.current {
+            self.tracks.insert(k.clamp(i + 1, self.tracks.len()), t);
+        }
+    }
+
     pub fn next(&mut self, position: f64) -> Vec<Effect> {
         // Autoplay is off and nothing follows: this song plays on.
         if self.autoplay_off && self.is_last() { Vec::new() } else { self.move_on(position) }

@@ -74,9 +74,6 @@ impl App {
         if let Some(s) = self.share_overlay() {
             layers = layers.push(s);
         }
-        if let Some(s) = self.story_overlay() {
-            layers = layers.push(s);
-        }
         layers.into()
     }
 

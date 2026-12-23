@@ -26,7 +26,8 @@ const TOP_COLS: Cols = Cols { num: false, album: false, ..SONG_COLS };
 impl App {
     pub(crate) fn search_view(&self) -> El<'_> {
         let q = self.search_q.trim();
-        if q.is_empty() {
+        // Idle with text in the field: a link was pasted, which the pane takes care of, and nothing is being searched for.
+        if q.is_empty() || matches!(self.search, Load::Idle) {
             return empty(icon::SEARCH, "Search for music", "Songs, albums, artists and playlists. You can paste a link too.", None);
         }
         let filter = self.palette.filter;

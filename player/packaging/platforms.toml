@@ -138,9 +138,9 @@ code = ["desktop/src/main.rs::quiet"]
 
 [[feature]]
 name = "A paused player lets the output go"
-not_on = ["windows", "linux"]
+not_on = ["linux"]
 gap = true
-why = "Apple asks for it, so AirPods can switch to the iPhone. Elsewhere headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
+why = "Apple asks for it, so AirPods can switch to the iPhone, and a running output keeps a Windows PC awake. On Linux headphones that switch between devices could gain from it too, but it is untried: many ALSA devices can't stop and go on."
 code = ["audio-native/src/lib.rs::REST_AFTER"]
 
 [[feature]]
@@ -148,6 +148,12 @@ name = "Asking cpal for a speaker's format"
 not_on = ["macos"]
 why = "On a Mac outputs/macos.rs asks CoreAudio: cpal cannot read a speaker without a microphone there."
 code = ["audio-native/src/lib.rs::output_config"]
+
+[[feature]]
+name = "Spatial Audio on AirPods"
+not_on = ["windows", "linux"]
+why = "Apple's own player places stereo music around AirPods; Windows and Linux have no such call for them. The setting only shows on a Mac."
+code = ["audio-native/src/lib.rs::spatial", "audio-native/src/lib.rs::spatial_uid", "audio-native/src/lib.rs::open_spatial"]
 
 # Steps of .github/workflows/desktop.yml that do not run on every system.
 
@@ -195,12 +201,14 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 # someone has asked "do the other systems get this?" and raised the number; fewer is fine.
 
 [switches]
+"audio-native/src/lib.rs" = 5
 "core/src/client.rs" = 2
 "desktop/src/backrooms.rs" = 2
 "desktop/src/deeplink.rs" = 5
 "desktop/src/local.rs" = 14
 "desktop/src/main.rs" = 11
 "desktop/src/menu.rs" = 2
+"desktop/src/parting.rs" = 1
 "desktop/src/placement.rs" = 1
 "desktop/src/session.rs" = 3
 "desktop/src/setup.rs" = 10

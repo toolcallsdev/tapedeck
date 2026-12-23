@@ -88,6 +88,23 @@ impl Keychain {
     }
 }
 
+/// A setting kept as a file with "1" or "0" in it.
+fn switched_on(name: &str) -> bool {
+    support_file(name).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| matches!(s.trim(), "1" | "true"))
+}
+
+fn save_switch(name: &str, on: bool) {
+    if quiet_mode() {
+        return;
+    }
+    if let Some(f) = support_file(name) {
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
         if cfg!(target_os = "macos") {
@@ -163,35 +180,22 @@ impl SessionStore for Keychain {
         shortcuts_file().is_some_and(|f| f.exists())
     }
     fn include_videos(&self) -> bool {
-        support_file("include_videos")
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .is_some_and(|s| matches!(s.trim(), "1" | "true"))
+        switched_on("include_videos")
     }
     fn save_include_videos(&self, on: bool) {
-        if quiet_mode() {
-            return;
-        }
-        if let Some(f) = support_file("include_videos") {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, if on { "1" } else { "0" });
-        }
+        save_switch("include_videos", on);
+    }
+    fn spatial(&self) -> bool {
+        switched_on("spatial_audio")
+    }
+    fn save_spatial(&self, on: bool) {
+        save_switch("spatial_audio", on);
     }
     fn autoplay(&self) -> bool {
         support_file("autoplay").and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0")
     }
     fn save_autoplay(&self, on: bool) {
-        // Dev-harness runs never change the owner's saved switch.
-        if quiet_mode() {
-            return;
-        }
-        if let Some(f) = support_file("autoplay") {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, if on { "1" } else { "0" });
-        }
+        save_switch("autoplay", on);
     }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
@@ -242,6 +246,10 @@ fn remove_server(delete_data: bool, quiet: bool) -> ! {
     if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
         say(true, menu::NOTHING_HERE);
         std::process::exit(0);
+    }
+    if local::read_mode(&p) == Some(local::Mode::Local) {
+        // The sign-in kept for this server would make the next start look for it.
+        Keychain.clear();
     }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
@@ -301,6 +309,7 @@ mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+mod parting;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
 mod session;
@@ -730,6 +739,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     if ui_only {
         return t;
     }
+    parting::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
@@ -1340,7 +1350,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ended = a.run();
+    parting::send();
+    ended
 }
 
 #[cfg(test)]

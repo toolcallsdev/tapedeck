@@ -203,4 +203,29 @@ mod tests {
         assert_eq!(t.step(look(true), now), None);
         assert_eq!(t.step(look_at(Some(&airpods), vec![(mac.clone(), true), (airpods.clone(), false)]), now), None);
     }
+
+    fn old(opened: Option<&Output>, devices: Vec<(Output, bool)>) -> Look {
+        Look { ours: opened.cloned(), here: devices.into_iter().map(|(o, _)| o).collect() }
+    }
+
+    /// Wired headphones pulled out of a Mac without a T2 chip: the same device, now playing on its speakers.
+    #[test]
+    fn zz_old_look() {
+        let out = |key: &str, name: &str| Output { key: key.into(), name: name.into() };
+        let (mac, airpods) = (out("42", "Built-in Output"), out("57", "AirPods"));
+        let look = |on_jack: bool| old(Some(&mac), vec![(mac.clone(), on_jack), (airpods.clone(), false)]);
+        let (mut t, now) = (super::super::Tracker::default(), Instant::now());
+        assert_eq!(t.step(look(true), now), None);
+        assert_eq!(t.step(look(false), now).map(|o| o.name).as_deref(), Some("Built-in Output"));
+        // The plug going in keeps playing, and so does another output chosen while it is in.
+        assert_eq!(t.step(look(true), now), None);
+        assert_eq!(t.step(old(Some(&airpods), vec![(mac.clone(), true), (airpods.clone(), false)]), now), None);
+    }
+
+    #[test]
+    fn zz_mac_real() {
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--nocapture", "--test-threads", "1"]).output().unwrap();
+        let on: Vec<_> = devices().into_iter().map(|id| (id, output(id).map(|o| o.name), get(id, &source(), 0u32), on_jack(id))).collect();
+        panic!("ZZ {} devices {on:?}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
 }

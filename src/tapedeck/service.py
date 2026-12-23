@@ -1868,8 +1868,8 @@ class Deck:
         """Keep which songs are on a hidden album: one that came from Search doesn't say what album it is on."""
         try:
             songs = [t["video_id"] for t in self.album(rule["key"])["tracks"]]
-        except Exception:  # the rule holds for every song that names its album; learn_hidden_albums asks again
-            logger.warning("couldn't look up the songs on a hidden album", exc_info=True)
+        except Exception as e:  # the rule holds for every song that names its album; learn_hidden_albums asks again
+            logger.warning("couldn't look up the songs on a hidden album: %s", type(e).__name__)
             return
         self.store.add_rule_songs(rule["id"], songs)
 

@@ -479,9 +479,8 @@ fn prepare(
 ) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
     let env_text = std::fs::read_to_string(&p.env).ok();
-    let lib = library
-        .or_else(|| env_text.as_deref().and_then(|t| local::library_of(t, &home)))
-        .unwrap_or_else(|| home.join("Music/Tapedeck"));
+    let saved = env_text.as_deref().and_then(|t| local::library_of(t, &home));
+    let lib = library.or_else(|| saved.clone()).unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
     // The person's own server may still be starting: the app reopened at login, or the server is being upgraded.
     if own_server_marker(&p).exists() {
@@ -519,7 +518,12 @@ fn prepare(
     if moved && let Some(cli) = aw::cli() {
         std::thread::spawn(move || aw::follow(&cli, was, port)); // Tailscale can take half a minute when it hangs
     }
-    std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
+    // A folder already in use may be on a drive that isn't connected now. Only downloads need it, and the server copes.
+    if let Err(e) = std::fs::create_dir_all(&lib)
+        && saved.as_ref() != Some(&lib)
+    {
+        return Err(fail(e.into()));
+    }
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
     let installed = std::fs::read_to_string(local::runtime_dir(&p).join("RUNTIME.json")).ok();

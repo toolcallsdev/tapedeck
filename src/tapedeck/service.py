@@ -416,10 +416,11 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
             lost=(), made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
-    is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
-    done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
-    looked up; it counts as failed. `made` is told the id of a job created here."""
+    is passed in. Files the library already had are never claimed, so undo can't delete them (Tapedeck's own from before
+    a new or older database is listed, as no job's), but they count as done: a request that's already satisfied must look
+    the same as a fresh download (no ownership tell). `check` is asked before every song; a PermissionError from it ends
+    the job there. `lost`: (song, error) of what couldn't even be looked up; it counts as failed. `made` is told the id of
+    a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, [*lost]
@@ -460,9 +461,11 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
                 log.update_job(job, failed=len(failed), error=str(e)[:300])
             continue
         done += 1
+        about = {"title": t.title, "artist": t.artist, "album": meta.get("album"), "album_id": t.album_id, "cover": t.cover}
         if not created:
-            if video_of(path) == t.video_id:  # its own file, which the log knew elsewhere: the music folder was moved
-                log.moved(t.video_id, path)
+            # Its own file, which the log knew elsewhere (the music folder was moved) or not at all (a new or older database)
+            if video_of(path) == t.video_id and not log.moved(t.video_id, path):
+                log.add(None, t.video_id, t.spotify_id, path, about)
             say(f"= already in library {where(path, t)}")
             if job:
                 log.update_job(job, done=done)
@@ -474,8 +477,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             made(job)
             if actor == "agent":
                 log.ask(job, [x.video_id for x in tracks])
-        log.add(job, t.video_id, t.spotify_id, path, {"title": t.title, "artist": t.artist, "album": meta.get("album"),
-                                                       "album_id": t.album_id, "cover": t.cover})
+        log.add(job, t.video_id, t.spotify_id, path, about)
         log.update_job(job, done=done)
         say(f"✓ {where(path, t)}")
     if created_count > 0:

@@ -186,6 +186,24 @@ def test_downloading_again_finds_a_file_that_was_moved_to_the_new_folder(songs, 
     assert not moved.exists() and theirs.exists(), "undo knows the moved file, and leaves alone what Tapedeck didn't make"
 
 
+def test_a_song_saved_before_the_database_was_new_is_downloaded_again_once_asked_for(songs, monkeypatch, tmp_path):
+    """Remove Server and My Data keeps the music folder, and the next setup offers the same one."""
+    get(service.Deck("owner"), A)
+    saved, theirs = (config.library() / "Band" / "Singles" / f"Song {i}.m4a" for i in "ab")
+    theirs.write_bytes(m4a())  # a file of their own, with the name this song gets
+    monkeypatch.setenv("TAPEDECK_DATA", str(tmp_path / "new data"))
+    deck = service.Deck("owner")
+    for _ in range(2):
+        job = get(deck, A, B)
+        assert (job["status"], job["done"], job["failed"]) == ("done", 2, 0)
+        assert [(r["video_id"], r["title"], r["job"], r["path"]) for r in deck.library()] == [(A, "Song a", None, str(saved))]
+        assert deck.stream_source(A) == ("file", saved)
+        assert deck.stream_source(B)[0] == "url"
+        with pytest.raises(service.NotFound):  # this job didn't make the file, so it can't delete it
+            deck.undo(job["id"])
+    assert saved.exists() and theirs.exists()
+
+
 @pytest.mark.parametrize("how", ["turned off", "deleted", "stopped, then deleted"])
 @pytest.mark.parametrize("when", ["waiting", "being looked up", "running"])
 def test_what_someone_is_downloading_stops_when_their_account_is_shut(songs, deck_env, monkeypatch, how, when):

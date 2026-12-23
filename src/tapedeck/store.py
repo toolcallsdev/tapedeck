@@ -38,6 +38,7 @@ def hour_at(ts: float, tz_offset_min: int | None) -> int:
     return (time.localtime(ts) if tz_offset_min is None else time.gmtime(ts - tz_offset_min * 60)).tm_hour
 
 
+MORE_SONGS = "?"  # among the songs of a hidden album: some of them got no answer yet
 RULE_KINDS = ("song", "artist", "album")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
 
@@ -443,6 +444,8 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS private (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT,"
                 " ref TEXT, label TEXT, created REAL, account TEXT NOT NULL DEFAULT 'owner', UNIQUE(account, kind, key))"
             ),
+            # The songs on a hidden album (`rule`). In a table of its own, so an older Tapedeck can still open the database.
+            "CREATE TABLE IF NOT EXISTS private_songs (rule INTEGER NOT NULL, video_id TEXT NOT NULL, PRIMARY KEY (rule, video_id))",
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
             "CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE NOT NULL, created REAL)",
             (
@@ -1716,7 +1719,7 @@ class Store:
                 "playlists": playlists,
                 "followed_artists": self.followed_artists(),
                 "picks": self.picks(),
-                "private_rules": self.rules() if include_private_rules else [],
+                "private_rules": self.plain_rules() if include_private_rules else [],
             }
         finally:
             if started_tx and db.in_transaction:
@@ -2260,8 +2263,20 @@ class Store:
 
     # ---- privacy rules ----------------------------------------------------------------------
     def rules(self) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT id, kind, key, ref, label, created FROM private WHERE account=? ORDER BY id",
-                                                 (self.account,))]
+        """`songs`: the ids of the songs on a hidden album, in one text; None until they are known (service.Deck.add_rule),
+        with MORE_SONGS while only a part of them is."""
+        return [dict(r) for r in self.db.execute("""SELECT id, kind, key, ref, label, created,
+            (SELECT group_concat(video_id, ' ') FROM private_songs WHERE rule=private.id) AS songs
+            FROM private WHERE account=? ORDER BY id""", (self.account,))]
+
+    def plain_rules(self) -> list[dict]:
+        """The rules as they were made, for their owner to look at."""
+        return [{k: v for k, v in r.items() if k != "songs"} for r in self.rules()]
+
+    def add_rule_songs(self, rule_id: int, video_ids: list[str]) -> None:
+        with self._write_tx() as db:  # nothing when the rule is gone by now
+            db.execute("DELETE FROM private_songs WHERE rule=? AND video_id=?", (rule_id, MORE_SONGS))
+            db.executemany("INSERT OR IGNORE INTO private_songs SELECT id, ? FROM private WHERE id=?", [(v, rule_id) for v in video_ids])
 
     def add_rule(self, kind: str, key: str, ref: str | None = None, label: str | None = None) -> dict:
         """kind song: key=video_id. artist: key=normalised name, ref=channel id. album: key=album id, ref=normalised title."""
@@ -2298,6 +2313,7 @@ class Store:
 
     def remove_rule(self, rule_id: int) -> bool:
         cur = self.db.execute("DELETE FROM private WHERE id=? AND account=?", (rule_id, self.account))
+        self.db.execute("DELETE FROM private_songs WHERE rule NOT IN (SELECT id FROM private)")
         self.db.commit()
         return cur.rowcount > 0
 

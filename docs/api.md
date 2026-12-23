@@ -12,10 +12,10 @@ Base URL: `http://<your-server>:4540` (the default port; change it with `tapedec
 - **Agent token** (`TAPEDECK_AGENT_TOKEN`): the agent view.
   - Anything private is left out of personal lists (library, feed, likes, taste, jobs). There are no file paths and no history.
   - Privacy rules and events return 403.
-  - Songs an agent asked for itself are never hidden from it, because hiding them would reveal a rule.
+  - A song an agent asked for itself is never hidden from it in the library and the jobs, because that would reveal a rule. What you play and like still is.
   - Agents always get proxied audio, never the owned file.
-  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`.
-- **Person tokens** (`tapedeck account add NAME`, printed once; only a hash is stored): owner scope, but their own account. Each person has their own listening events, history, likes, taste and Genius feed. The downloaded library is shared; a person sees and undoes only the download jobs they started. Privacy rules and agent permissions belong to the `owner` account (agents only ever see it), so they are 403 for anyone else. `agent` and `owner` are reserved names. `tapedeck account list|remove NAME`; a removed person's token gets 401 at once.
+  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`. With `library` or `likes` off, no song is marked `owned` or `liked` for them either.
+- **Person tokens** (`tapedeck account add NAME`, printed once; only a hash is stored): owner scope, but their own account. Each person has their own listening events, history, likes, taste and Genius feed. The downloaded library is shared, except songs the owner (or an agent for them) downloaded and hides: others get those only when they asked for the same song. A person sees and undoes only the download jobs they started. Privacy rules and agent permissions belong to the `owner` account (agents only ever see it), so they are 403 for anyone else. `agent` and `owner` are reserved names. `tapedeck account list|remove NAME`; a removed person's token gets 401 at once.
 - The owner token is the `owner` account; agents always see the `owner` account, filtered.
 - The env tokens live in `~/.config/tapedeck/env` on the server. Print one with `tapedeck token --show owner|agent`.
 - `/mcp` is MCP Streamable HTTP for agents. It always runs in agent scope.
@@ -42,7 +42,7 @@ Errors are `{"error": "..."}` with:
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
 | GET | `/api/admin/overview` | `{server, storage, counts, navidrome, youtube, jobs, now_playing, activity}` for a dashboard; answers in about 2 s even when Navidrome or the music drive doesn't |
-| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device |
+| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device. `user.history_encrypted` tells why a song is private: true when it is their own encryption, not a song the owner hides |
 | GET | `/api/admin/activity?kind=all\|plays\|downloads\|people&limit=&before=` | `{activity:[{at, kind, what, text, user, private, track}], next}`; pass `next` back as `before` for older entries |
 | GET | `/api/admin/jobs?limit=` | `{jobs}`: everyone's downloads and library imports, unfinished first |
 | POST | `/api/admin/library/scan` | asks Navidrome to rescan and measures the music folder again → 202 `{navidrome, measuring}`. Deletes nothing |
@@ -130,7 +130,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
 | GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
-| GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`) |
+| GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song, a person only on what they downloaded (else `null`), an agent never |
 | GET | `/api/likes` | `[Track]` |
 | GET | `/api/dislikes?limit=200` | the songs you don't want recommended, the last one first: `[{at, track}]` (`at` in seconds, 1000 at most). Your own account only; the agent token gets 403 |
 | DELETE | `/api/dislikes/{video_id}` | take it back: the song may be recommended again, and it does not become liked → `{removed: 1}`, or 404 when it isn't on the list |
@@ -145,7 +145,7 @@ Search results, feed items and album tracks all have this shape:
 | POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
 | GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, created, finished}]` |
 | POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
-| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
+| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. For an album the server also looks up its songs, because one saved from Search doesn't name its album; when YouTube Music doesn't answer it asks again later. |
 | GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |
 | PATCH | `/api/backrooms` | the owner account only. `{"paused": bool}` pauses or resumes sharing for an app that doesn't have the link's token; it does what a PUT with `paused` does → the same answer as GET. 409 when nothing is linked |
@@ -298,7 +298,7 @@ Actions: `add {"tracks": [Track], "next": false}`, `remove {"item"}`, `move {"it
 - Adding only songs you hide from agents: 400 with a sentence. In a longer list they are skipped.
 - `item` is the queue item's `id`, never a position, so two people pressing Next at once skip one song: send `next {"item": <the one playing>}`; an item that is no longer playing is ignored.
 - Send `ended {"item"}` when your audio element ends. The first one moves everybody on. Without it the server moves on 1.5 s after the song's length.
-- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host.
+- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host. For a host with an encrypted history it waits until their own app asks for the jam, because only that can open what they turned down.
 
 **Staying in sync.** `position_ms` is right at `server_now_ms`. Keep the smallest `local clock - server_now_ms` you have seen; target = `position_ms + (now - offset - server_now_ms)` while not paused. Compare each second:
 - off by more than 2.5 s (the existing Listen Along limit), or just loaded, or resumed: seek to the target;

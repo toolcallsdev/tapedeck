@@ -687,8 +687,12 @@ async def r_rules(request):
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).rules()))
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"),
-                                                          data.get("label"))), 201)
+
+    def add():
+        rule = deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"), data.get("label"))
+        backrooms.recheck(request.state.account)
+        return rule
+    return ok(await _thread(add), 201)
 
 
 async def r_permissions(request):
@@ -1715,7 +1719,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             threading.Thread(target=lambda: _quiet(stream._visitor), daemon=True).start()
         backrooms.drop_person_links()  # only the owner's account may keep a Backrooms link here
         stop = threading.Event()
-        upkeep = [backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
+        upkeep = [service.learn_hidden_albums(stop, rt),
+                  backrooms.start_keepalive(stop),  # a phone's page can sleep while its song plays on
                   app.state.social.start(stop)]
         mcp_shutdown = anyio.Event()
         try:

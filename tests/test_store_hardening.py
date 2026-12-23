@@ -783,6 +783,9 @@ def test_filter_signature_includes_ref_and_exempt_and_is_order_independent():
     assert Filter("agent", r_no_ref).signature != Filter("agent", r_with_ref).signature
     assert Filter("agent", r_with_ref).signature != Filter("agent", r_with_ref, exempt={"aaaaaaaaaaa"}).signature
     assert Filter("agent", r_two_a).signature == Filter("agent", r_two_b).signature
+    # the songs of a hidden album become known later: a feed built before that is not the one to serve
+    album = {"kind": "album", "key": "MPREb_1", "ref": None, "songs": None}
+    assert Filter("agent", [album]).signature != Filter("agent", [{**album, "songs": "aaaaaaaaaaa"}]).signature
 
 
 def test_filter_is_private_meta_fails_closed_without_owner_or_exempt_bypass():

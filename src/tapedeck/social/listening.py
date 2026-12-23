@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 from .. import backrooms
 from ..models import Track
+from ..privacy import Filter
 from ..service import Deck, clean_song
 from . import db, people
 
@@ -111,11 +112,11 @@ class Listening:
 
     def _private(self, account: str, video_id: str) -> bool:
         """Asked on every read, so a rule added while a song plays takes it down. The catalog lookup behind it is
-        kept for as long as the rules stay the same."""
+        kept for as long as the rules, and the songs known to be on a hidden album, stay the same."""
         rules = db.open_store(account).rules()
         if not rules:
             return False
-        key = (account, video_id, repr(sorted((r["kind"], r["key"], r["ref"] or "") for r in rules)))
+        key = (account, video_id, Filter("agent", rules).signature)
         with self._lock:
             known = self._verdicts.get(key)
         if known and (not known[0] or self._now() - known[1] < RETRY):

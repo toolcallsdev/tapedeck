@@ -295,6 +295,7 @@ impl App {
         };
         let (song, artist) = match &p.track {
             Some(t) => (t.title.clone(), t.artist_line()),
+            None if p.user.history_encrypted => ("Listening privately".to_owned(), "Their history is encrypted".to_owned()),
             None => ("Private".to_owned(), "Hidden by the owner".to_owned()),
         };
         let who = column![w::one(p.user.display_name.as_str(), th::TILE, th::TEXT), w::one(p.device.as_str(), th::SECONDARY, th::TEXT_2)].width(Length::FillPortion(2));

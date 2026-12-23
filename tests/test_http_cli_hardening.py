@@ -166,6 +166,35 @@ def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monke
     assert open_modes and all(m == 0o600 for m in open_modes)
 
 
+@pytest.mark.parametrize("outside, lines", [
+    (None, 'TAPEDECK_OWNER_TOKEN=\nexport TAPEDECK_AGENT_TOKEN=""\n'),  # the example file's two lines, left empty
+    ("", ""),  # docker compose passes `${TAPEDECK_OWNER_TOKEN:-}` on as an empty variable
+])
+def test_an_empty_token_counts_as_not_set(tmp_path, monkeypatch, outside, lines):
+    from tapedeck import cli, config, server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+
+    def new_process():
+        for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
+            monkeypatch.setenv(name, "")
+            if outside is None:
+                del os.environ[name]
+
+    env_file = tmp_path / ".config" / "tapedeck" / "env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text("# mine\n" + lines, encoding="utf-8")
+    new_process()
+    cli.main(["token", "--init"])
+    new_process()
+    config.load_env_file()
+    toks = server.tokens()  # refuses to start without both
+    # One line each: the desktop app reads the first.
+    assert env_file.read_text(encoding="utf-8") == f"# mine\nTAPEDECK_OWNER_TOKEN={toks['owner']}\nTAPEDECK_AGENT_TOKEN={toks['agent']}\n"
+
+
 def test_cli_hide_album_rejects_zero_out_of_range_and_unicode_digits(deck_env, monkeypatch):
     from tapedeck import cli
     from tapedeck.models import Track

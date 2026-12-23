@@ -1537,7 +1537,7 @@ async function startRadio(t) {
 // ---------- your playlists ----------
 // Tapedeck's own playlists (/api/my/playlists). An agent or limited token gets 403 from them: then the sidebar's playlists
 // and every "Add to playlist" item and + button stay hidden (body.no-playlists) instead of showing errors.
-const MINE = { list: [], off: false };
+const MINE = { list: [], off: false, timer: null };
 const GONE = new Map();  // id -> timer: deleted playlists waiting out their 5 seconds of Undo before the server hears of it
 const DELETE_UNDO_MS = 5000, DELETE_HOLD_MS = 1000;
 const shownPlaylists = () => MINE.list.filter((p) => !GONE.has(p.id));
@@ -1551,17 +1551,25 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
   document.body.classList.remove("no-playlists");
   renderLibrary();
 }
-async function loadPlaylists() {
+// look: only to see how far an import is; the lists friends shared are not asked for again.
+async function loadPlaylists(look = false) {
   const asked = TOKEN;
-  loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
+  if (!look) loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
   try {
     const list = await api("/api/my/playlists");
     if (TOKEN !== asked) return;
-    MINE.list = list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
+    list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
+    if (look && JSON.stringify(list) === JSON.stringify(MINE.list)) return;
+    MINE.list = list;
     MINE.off = false;
   } catch (err) {
     if (err.status !== 403 || TOKEN !== asked) return;  // unreachable: keep what is on screen
     MINE.list = []; MINE.off = true;
+  } finally {
+    if (TOKEN === asked) {
+      clearTimeout(MINE.timer);  // while songs still come in, its row follows on every page
+      if (MINE.list.some((p) => p.state === "importing")) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
+    }
   }
   document.body.classList.toggle("no-playlists", MINE.off);
   renderLibrary();
@@ -2298,7 +2306,6 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
     if (TOKEN !== asked) return;
     const same = !quiet && old && JSON.stringify(old) === JSON.stringify(d);
     swrWrite(key, d);
-    if (old && old.state === "importing" && d.state !== "importing") loadPlaylists();  // its count and cover
     if (!live() || same) return;
     if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
     else draw(d);

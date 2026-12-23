@@ -195,3 +195,32 @@ def test_a_playlist_has_its_cover_in_your_library_as_soon_as_it_is_read():  # a 
     console.log(JSON.stringify({ shown, again: timers.size }));
     """)
     assert got == {"shown": [["Playlist · 8 songs", ["a", "b"]]], "again": 0}
+
+
+@needs_node
+def test_your_library_follows_an_import_to_its_end_on_any_page():
+    got = library("""
+    answers = [{ state: "importing", count: 0, covers: [] }, null, { state: "ready", count: 20, covers: ["a"] }];
+    await loadPlaylists();
+    await settle();
+    const first = shown;
+    await later();  // the network was away for a moment
+    const kept = shown;
+    await later();
+    console.log(JSON.stringify({ first, kept, shown, asked, again: timers.size }));
+    """)
+    coming = [["Playlist · importing…", []]]
+    assert got == {"first": coming, "kept": coming, "shown": [["Playlist · 20 songs", ["a"]]], "again": 0,
+                   "asked": ["shared", "yours", "yours", "yours"]}, "the lists friends shared are not asked for again"
+
+
+@needs_node
+def test_an_import_is_not_followed_after_signing_out():
+    got = library("""
+    answers = [{ state: "importing", count: 0, covers: [] }];
+    await loadPlaylists();
+    TOKEN = "";
+    await later();
+    console.log(JSON.stringify(asked));
+    """)
+    assert got == ["shared", "yours"]

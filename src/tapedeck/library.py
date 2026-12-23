@@ -50,6 +50,24 @@ def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
     m.save()
 
 
+def video_of(path: Path) -> str | None:
+    """The song a file Tapedeck downloaded holds, from its comment (YTM.meta writes it). None for any other file."""
+    from mutagen import MutagenError
+    from mutagen.mp4 import MP4
+    try:
+        comment = (MP4(path).get("\xa9cmt") or [""])[0]
+    except MutagenError:
+        return None
+    found = re.match(r"ytm:(\S+)", comment)
+    return found[1] if found else None
+
+
+def _place(dest: Path, video_id: str) -> Path:
+    """Where this song goes: `dest`, or a name with its id when another recording has that one (the clean and the explicit
+    release of an album have the same titles and track numbers)."""
+    return dest if video_of(dest) in (None, video_id) else dest.with_name(f"{dest.stem} [{video_id}].m4a")
+
+
 def fetch_audio(video_id: str, workdir: Path) -> tuple[Path, dict]:
     import yt_dlp
     opts = config.ytdl_opts(format=FORMAT, outtmpl=str(workdir / "%(id)s.%(ext)s"), noprogress=True, retries=10)
@@ -275,7 +293,7 @@ def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
     meta = {**meta}
     pre_artist = meta.get("album_artist") or meta.get("artist")
     if meta.get("title") and meta.get("album") and pre_artist:
-        early_dest = target_path(root, pre_artist, meta["album"], meta.get("track"), meta["title"])
+        early_dest = _place(target_path(root, pre_artist, meta["album"], meta.get("track"), meta["title"]), video_id)
         if early_dest.exists():
             return early_dest, False
     with tempfile.TemporaryDirectory(prefix="tapedeck-") as tmp:
@@ -285,7 +303,7 @@ def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
         meta["artist"] = meta.get("artist") or info.get("artist") or info.get("uploader")
         meta["album_artist"] = meta.get("album_artist") or meta["artist"]
         meta["year"] = meta.get("year") or info.get("release_year")
-        dest = target_path(root, meta["album_artist"], meta["album"], meta.get("track"), meta["title"])
+        dest = _place(target_path(root, meta["album_artist"], meta["album"], meta.get("track"), meta["title"]), video_id)
         if dest.exists():
             return dest, False
         tag(src, meta, fetch_cover(meta.get("cover_url") or info.get("thumbnail")))

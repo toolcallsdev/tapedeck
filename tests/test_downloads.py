@@ -4,6 +4,7 @@ import struct
 
 import pytest
 import requests
+from mutagen.mp4 import MP4
 
 from tapedeck import config, library, service, spotify
 from tapedeck.models import Track
@@ -88,3 +89,15 @@ def test_a_search_that_fails_does_not_stop_the_rest_of_a_spotify_playlist(songs,
     job = get(deck, {"spotify": "https://open.spotify.com/playlist/4444444444444444444444"})
     assert {r["title"] for r in deck.library()} == {"One", "Three"}
     assert (job["status"], job["total"], job["done"], job["failed"], job["error"]) == ("done", 3, 2, 1, "timed out")
+
+
+def test_two_recordings_with_the_same_names_are_both_saved(songs):
+    """The clean and the explicit release of an album have the same titles and track numbers."""
+    for i in (A, B):
+        songs[i] = Track(title="Song", artists=["Rapper"], video_id=i, album="Album")
+    deck = service.Deck("owner")
+    assert [get(deck, i)["done"] for i in (A, B, B)] == [1, 1, 1]
+    clean, explicit = (deck.stream_source(i)[1] for i in (A, B))
+    assert [MP4(f)["\xa9cmt"] for f in (clean, explicit)] == [[f"ytm:{A}"], [f"ytm:{B}"]]
+    assert [MP4(f)["\xa9nam"] for f in (clean, explicit)] == [["Song"], ["Song"]]
+    assert clean.name == "Song.m4a" and set(config.library().rglob("*")) == {clean.parent.parent, clean.parent, clean, explicit}

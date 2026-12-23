@@ -1189,7 +1189,7 @@ class Store:
             if slot_f >= PLAYLIST_END:  # an import numbers on from the last song, so it can be past that slot already
                 top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
                                  (self.account, playlist_id)).fetchone()[0]
-                slot_f = max(slot_f, top + 1)
+                slot_f = max(slot_f, top)  # not past it: the id decides between equal slots, and 0.6.0 adds at PLAYLIST_END
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",

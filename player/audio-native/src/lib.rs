@@ -822,6 +822,8 @@ fn decode_track(
         // Taken out first: in an `if let` scrutinee the guard would stay held across `format.seek` (which can
         // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
         let pending = seek.lock().unwrap().take();
+        // The seek went to the song's length or past its last sound: no packet is left to read.
+        let mut over = false;
         if let Some(to) = pending {
             let to = to.max(0.0);
             let time = Time { seconds: to.trunc() as u64, frac: to.fract() };
@@ -830,6 +832,10 @@ fn decode_track(
                     let t = tb.calc_time(s.actual_ts);
                     t.seconds as f64 + t.frac
                 }),
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    over = true;
+                    None
+                }
                 Err(e) => {
                     eprintln!("seek failed: {e}");
                     None
@@ -843,7 +849,8 @@ fn decode_track(
             shared.cancel_end();
             flush_and_wait(&shared, landed.unwrap_or(to), &cancel);
         }
-        let packet = match format.next_packet() {
+        let next = if over { symphonia::core::errors::end_of_stream_error() } else { format.next_packet() };
+        let packet = match next {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 mark_end(None);

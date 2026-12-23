@@ -147,6 +147,7 @@ class _CachedStaticFiles(StaticFiles):
                 resp.headers["Cache-Control"] = "no-cache"
             elif p.endswith((".js", ".css")):
                 # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                # (The ?v=2 on some is only for the service worker of 0.5.2; releases don't raise it.)
                 resp.headers["Cache-Control"] = "no-cache"
         return resp
 

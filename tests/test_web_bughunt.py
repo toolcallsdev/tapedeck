@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 APP = Path(__file__).parents[1] / "src/tapedeck/web/app.js"
+SETTINGS = APP.with_name("settings.js")
 NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
@@ -117,7 +118,7 @@ def test_sign_out_stops_the_music():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     const fetch = () => Promise.resolve();
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
@@ -159,13 +160,24 @@ def test_escape_closes_one_layer_at_a_time():
     assert _escape(False, False, False, True) == {"menu": False, "story": False, "fs": False, "panel": False, "focused": "#queue-btn"}
 
 
-def _space(tag: str, keyboard_focus: bool):
-    return run(fn("shortcutKey") + f"""
-    let toggled = 0, prevented = false;
-    globalThis.document = {{ activeElement: {{ tagName: {json.dumps(tag)}, matches: (q) => q === ":focus-visible" && {json.dumps(keyboard_focus)} }} }};
+def _space(tag: str, keyboard_focus: bool, kind: str = "", then: tuple = (), held: bool = False):
+    """Space on a control that got the focus with Tab or with a click, and `then` these events. When a key goes down, Chrome calls it
+    :focus-visible either way."""
+    m = re.search(r"^// Space plays or pauses, except .*?^}$", APP.read_text(), re.MULTILINE | re.DOTALL)
+    assert m, "app.js has no Space shortcut"
+    return run(f"""
+    let toggled = 0, prevented = false, keyDown = false;
+    const on = {{}}, byTab = {json.dumps(keyboard_focus)}, el = {{ tagName: {json.dumps(tag)}, type: {json.dumps(kind)}, matches: (q) => q === ":focus-visible" && (byTab || keyDown) }};
+    const say = (name) => (on[name] || []).forEach((f) => f({{ target: el }}));
+    globalThis.document = {{ activeElement: el, addEventListener: (name, f) => (on[name] ||= []).push(f) }};
     const $ = () => ({{ click() {{ toggled++; }} }});
     const slashToSearch = () => false;
-    shortcutKey({{ code: "Space", key: " ", preventDefault() {{ prevented = true; }} }});
+    {m.group(0)}
+    if (!byTab) say("pointerdown");
+    say("focusin");
+    keyDown = true;
+    {json.dumps(then)}.forEach(say);
+    shortcutKey({{ code: "Space", key: " ", repeat: {json.dumps(held)}, preventDefault() {{ prevented = true; }} }});
     console.log(JSON.stringify({{ toggled, prevented }}));
     """)
 
@@ -187,9 +199,20 @@ def test_space_presses_a_button_reached_with_the_keyboard():
     # Tab to a button or <summary>, press Space: the control acts (the browser's own Space), the music is left alone.
     assert _space("BUTTON", True) == {"toggled": 0, "prevented": False}
     assert _space("SUMMARY", True) == {"toggled": 0, "prevented": False}
-    # A button only clicked with the mouse keeps Space as play/pause, as does the page itself.
+    assert _space("INPUT", False, "text") == {"toggled": 0, "prevented": False}
+    # A button only clicked with the mouse keeps Space as play/pause, as do the seek bar and the page itself.
     assert _space("BUTTON", False) == {"toggled": 1, "prevented": True}
+    # To another window and back (the same element stays active), and a click on the button Tab had reached: clicked, both.
+    assert _space("BUTTON", False, then=("focusout", "focusin")) == {"toggled": 1, "prevented": True}
+    assert _space("BUTTON", True, then=("pointerdown",)) == {"toggled": 1, "prevented": True}
+    assert _space("INPUT", False, "range") == {"toggled": 1, "prevented": True}
     assert _space("BODY", False) == {"toggled": 1, "prevented": True}
+
+
+def test_space_held_down_plays_or_pauses_once():
+    # A held key keeps sending keydown. "Hold to delete" on a playlist asks for just that, and takes only the first one for itself.
+    assert _space("BUTTON", False, held=True) == {"toggled": 0, "prevented": True}
+    assert _space("BODY", False, held=True) == {"toggled": 0, "prevented": True}
 
 
 def test_stale_desktop_view_answers_do_not_overwrite_the_current_page():
@@ -292,18 +315,26 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
       return Promise.resolve();
     };
     const P = { queue: [{ video_id: "aaaaaaaaaaa", title: "S" }], i: 0, resumeAt: null, playWhenFetched: false };
+    reportNow.said = true;  // when the song began
     const current = () => P.queue[P.i];
     const artistsOf = () => "A";
     const audio = { paused: false, duration: 100, currentTime: 10, src: "/api/stream/aaaaaaaaaaa",
                     pause() { this.paused = true; reportNow(); },
                     removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
     signOut();
-    setTimeout(() => console.log(JSON.stringify(calls)), 0);
+    setTimeout(() => {
+      const first = calls.splice(0);
+      // The next person here plays nothing: their song on another device stays up when they come back to this tab and sign out.
+      TOKEN = "next";
+      reportNow();
+      signOut();
+      setTimeout(() => console.log(JSON.stringify([first, calls])), 0);
+    }, 0);
     """)
-    assert got == [
+    assert got == [[
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
-    ]
+    ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
 
 
 def test_prev_and_load_clear_pending_autoplay_play():
@@ -334,7 +365,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     let menuClosed = false, sleepEnded = false, played = 0, toasts = 0;
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => { menuClosed = true; }, endSleep = () => { sleepEnded = true; };
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
@@ -368,7 +399,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };
@@ -422,6 +453,122 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+# The buttons that take plays out of the history, on their two pages.
+FORGET = {"clear history": 'buttons["Clear history"]()', "remove one song": 'menus["Remove from history"]()',
+          "clear in settings": "buttons.Clear()", "reset taste": "buttons.Reset()"}
+
+
+def _forget(button: str) -> dict:
+    """One song heard to its end and then skipped (the server keeps a play and a finish, a play and a skip), then `button`, as
+    written on its page. The like and the other song's finish are not part of those listens."""
+    in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
+    assert len(in_settings) == 2, "settings.js has no Clear and Reset"
+    return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", "settings.js") + fn("dropPlays", "settings.js") + const("plural") + """
+    const said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {}, querySelectorAll: () => [] }), view = el();
+    // What the page remembers of that play, in memory and in this browser.
+    const SWR = new Map([["feed", {}], ["profile", {}]]), saved = new Set(["tapedeck.swr.feed"]), LIB = { artists: [{ title: "Ada Lane" }] };
+    globalThis.localStorage = { removeItem: (k) => saved.delete(k) };
+    globalThis.document = { querySelectorAll: () => [] };
+    const TOKEN = "tok", LIKED = new Set(), PRESSED = new Map(), P = { queue: [] }, swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
+    const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
+    let events = [{ ...song, id: 6, event: "skip" }, { ...song, id: 5, event: "play" }, { ...song, id: 4, event: "finish", video_id: "bbbbbbbbbbb" }, { ...song, id: 3, event: "like" }, { ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
+    const api = async (url, { method = "GET" } = {}) => {
+      if (url === "/api/profile") return { playlists: [], top_artists: events.some((e) => e.event === "play") ? [{ name: "Ada Lane", artist_id: "UC1" }] : [] };
+      if (method === "GET") return url.startsWith("/api/history") ? events : [];
+      const before = events.length, id = Number(url.split("/api/history/")[1]);
+      events = events.filter((e) => id && e.id !== id);
+      if (id && events.length === before) throw new Error("No such history entry");
+      return { removed: before - events.length };
+    };
+    const pillButton = (label, press) => { buttons[label] = press; return el(); }, twoClickButton = (label, again, cls, ic, press) => { buttons[label] = press; };
+    const songs = (tracks, { extra }) => { tracks.forEach((t, i) => extra(t, i).forEach(([, label, press]) => { menus[label] = press; })); return el(); };
+    const toast = (words) => said.push(words), ask = async () => true, live = () => true, fresh = () => live, vAllSettings = () => {};
+    const dayOf = () => 0, dayLabel = () => "Today", loadingRows = () => [], pageHead = el, empty = el, fillButton = el, h = el, failed = (err) => { throw err; };
+    """ + ";\n".join(in_settings) + """;
+    (async () => {
+      await vHistory();
+      await """ + FORGET[button] + """;
+      setTimeout(() => console.log(JSON.stringify({ said, events: events.map((e) => e.id), kept: [...SWR.keys(), ...saved, ...LIB.artists.map((a) => a.title)] })), 0);
+    })();
+    """)
+
+
+@pytest.mark.parametrize("button", ["clear history", "clear in settings"])
+def test_clearing_the_history_does_not_call_every_event_a_play(button):
+    assert _forget(button)["said"] == ["Listening history cleared"]
+
+
+@pytest.mark.parametrize("button", FORGET)
+def test_songs_taken_out_of_the_history_leave_home_profile_and_top_artists(button):
+    assert _forget(button)["kept"] == []
+
+
+def test_a_song_removed_from_the_history_takes_its_finish_and_skip_along():
+    # The page lists plays only, and Genius and Home learn more from the finish than from the play.
+    assert _forget("remove one song")["events"] == [4, 3]
+
+
+def test_the_update_window_waits_until_nobody_is_typing():
+    # It comes by a timer. The next key meant for the search field would go to it, and Space there presses Close: a day without it.
+    got = run(const("inField") + "\n" + const("UPDATE_COMMAND") + "\n" + const("updateIn") + "\n" + fn("lookForUpdate") + """
+    let opened = 0, next, wait;
+    const setTimeout = (fn, ms) => { next = fn; wait = ms; }, clearTimeout = () => {};
+    const TOKEN = "tok", HELD = [], $ = () => ({ hidden: true }), isChromeOS = () => true, isLocalHost = () => true, h = () => ({});
+    const openSheet = () => { opened += 1; return { addEventListener() {} }; };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.document = { activeElement: { tagName: "BODY" } };
+    let answered = () => { document.activeElement = { tagName: "INPUT", type: "search" }; };  // they begin while the server is asked
+    const api = async () => { answered(); return { version: "99.0.0" }; };
+    (async () => {
+      await lookForUpdate();
+      const typed = [opened, wait];
+      answered = () => { document.activeElement = { tagName: "INPUT", type: "range" }; };  // the volume slider: nobody types there
+      await next();
+      console.log(JSON.stringify({ typed, opened }));
+    })();
+    """)
+    assert got == {"typed": [0, 60000], "opened": 1}
+
+
+@pytest.mark.parametrize("opens", ['openFs("lyrics")', 'openRight("now")'])
+def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_opens_again(opens):
+    # The full-screen player, and the Now playing panel on the right.
+    got = run(const("LY") + "\n" + fn("openFs") + fn("openRight") + fn("loadLyrics") + """
+    globalThis.document = { activeElement: null };
+    const fs = { hidden: true, classList: { toggle() {} } }, FS = { tab: "lyrics" }, fsOpen = () => !fs.hidden, calm = { matches: true }, $ = () => ({ classList: { add() {} } });
+    const nothing = () => {}, [closeMenu, hold, showFsSong, updateProgressDisplay, fsTab, drawQueue, focusIn, drawRight, markRight] = Array(9).fill(nothing);
+    const right = {}, R = {}, PHONE = () => false, asked = [];
+    let fsReturn, song = "a";
+    const P = { i: 0 }, current = () => ({ video_id: song });
+    const api = async (url) => { if (asked.push(url.split("/").pop()) < 2) throw Object.assign(new Error("YouTube Music didn't answer"), { status: 502 }); return { lines: [{ t: null, text: `Words of ${song}` }] }; };
+    const drawn = [], drawLyrics = () => drawn.push(LY.data && LY.data.lines[0].text);
+    (async () => {
+      for (const s of ["a", "a", "a", "b"]) {  // b came on while nothing showed lyrics
+        song = s;
+        """ + opens + """;
+        await new Promise((r) => setTimeout(r, 0));
+        fs.hidden = true;
+      }
+      console.log(JSON.stringify({ asked, drawn }));
+    })();
+    """)
+    # "None" stands until the second answer, lyrics that came are not asked for again, and another song gets its own.
+    assert got == {"asked": ["a", "a", "b"], "drawn": [None, False, "Words of a", None, "Words of b"]}
+
+
+def test_pair_a_phone_asks_only_for_what_the_phone_app_can_do():
+    # The phone app reads the code with its camera; it has no field to type it in.
+    got = run(fn("pairRows", "settings.js") + """
+    const words = [], TOKEN = "tok", h = (tag, at = {}) => { if (at.text) words.push(at.text); return { lastChild: {}, isConnected: true, replaceChildren() {} }; };
+    let press;
+    const pillButton = (label, make) => { press = make; return h("button"); }, pref = h, icon = h, qrSvg = h, pairLink = () => "", isLocalHost = () => false, fmt = String;
+    const loadQr = async () => null, api = async () => ({ code: "ABCD2345EFGH", expires_in: 300 }), toast = (m) => { throw new Error(m); }, plainError = String;
+    pairRows();
+    press().then(() => { console.log(JSON.stringify(words)); process.exit(); });  // the seconds would count on
+    """)
+    assert got == ["Scan this in the phone app", "ABCD-2345-EFGH"]
 
 
 # The open queue panel. As in a browser, a row taken out of the page while it is dragged hears no more of the pointer.

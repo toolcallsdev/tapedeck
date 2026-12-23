@@ -405,7 +405,7 @@ globalThis.localStorage = Object.create({ getItem(k) { return this[k] ?? null; }
 globalThis.window = {};
 const nothing = () => {}, handoff = { detach: nothing }, audio = { pause: nothing, removeAttribute: nothing, load: nothing }, P = {}, S = {};
 const updateTimer = null, busyTimer = null, sendDeletes = async () => {};
-const [stopSocial, closeFs, closeRight, endSleep, renderNow] = Array(5).fill(nothing);
+const [stopSocial, closeFs, closeRight, endSleep, renderNow, reportNow] = Array(6).fill(nothing);
 """ + fn("signOut") + "globalThis.signOut = signOut;\n"
 
 

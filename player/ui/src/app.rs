@@ -7675,6 +7675,19 @@ mod tests {
         Message::Social(Box::new(m))
     }
 
+    /// Someone whose use of jams is turned off while they are in one is out of it: the buttons act here again.
+    #[test]
+    fn a_jam_they_may_no_longer_use_lets_go_of_the_player() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing());
+        let _ = app.update(so(So::Polled("jam-1".into(), Err("Ask the owner of this server to let you use jams and sharing".into()))));
+        assert!(app.social.jam.is_none());
+        let _ = app.update(Message::TogglePlay);
+        assert!(!app.audio.is_playing());
+    }
+
     /// In a jam the server decides: this app shows its queue, plays its song at its second, and its own buttons only ask.
     #[test]
     fn a_jam_plays_what_the_server_says() {

@@ -1,6 +1,13 @@
 // tapedeck web console. Vanilla JS, no build step. Every catalog string is inserted with textContent (no innerHTML).
 "use strict";
 
+// This script in the page of 0.5.2: that version's service worker still answers the first visit after its update, and takes
+// the page from its cache when the server is slow. Without that cache the reload brings the page that belongs to this script.
+if (!document.querySelector('script[src^="ui.js"]')) {
+  caches.delete("tapedeck-shell-v2").finally(() => location.reload());
+  throw new Error("The page of an older version: loading today's");
+}
+
 // Consume once, before the phone navigation stack sees the fragment. If signed out,
 // keep the link only in memory until login. Neither a resize nor Back replays it.
 function takeLink() {
@@ -157,12 +164,14 @@ function signOut() {
   if (tok) {
     // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.
     const deletes = sendDeletes(tok);
-    // Clear Backrooms "Listening to…" while the token is still valid, then end the session on the server.
-    const now = fetch("/api/backrooms/now", {
+    // Clear Backrooms "Listening to…" while the token is still valid, if this page set it (see reportNow), then end the
+    // session on the server.
+    const now = reportNow.said && fetch("/api/backrooms/now", {
       method: "POST",
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
+    reportNow.said = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
@@ -869,15 +878,23 @@ if ("mediaSession" in navigator) {
   set("stop", () => { stopHere(); if (jam.on) return; handoff.detach(); P.playWhenFetched = false; audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
-// A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
+// A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click. Asked when the
+// focus comes to it: once a key goes down, Chrome says yes for a clicked one too. An element that is still the active one
+// when it loses the focus gets it back: only the window lost it. A button that Escape gives the focus back to counts as reached
+// with the keyboard in Chrome, which then shows its ring.
+let focused = null, tabbed = false;
+document.addEventListener("focusin", (e) => { if (e.target !== focused) tabbed = e.target.matches(":focus-visible"); focused = e.target; });
+document.addEventListener("focusout", (e) => { if (e.target !== document.activeElement) focused = null; });
+document.addEventListener("pointerdown", () => { tabbed = false; }, true);
+const inField = () => /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement.type !== "range";
 function shortcutKey(e) {
   const el = document.activeElement;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") { if (slashToSearch()) e.preventDefault(); return; }
-  if (/INPUT|SELECT|TEXTAREA/.test(el.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (inField() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") {
-    if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && el.matches(":focus-visible")) return;
+    if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && tabbed) return;
     e.preventDefault();
-    $("#toggle").click();
+    if (!e.repeat) $("#toggle").click();  // held down, it is still one press
   }
   else if (e.key === "/" && slashToSearch()) e.preventDefault();
 }
@@ -908,6 +925,7 @@ function openRight(what) {
   right.hidden = false;
   $("#app").classList.add("with-right");
   drawRight();
+  if (what === "now") loadLyrics(current(), true);
   $("#right-b").scrollTop = 0;
   if (!was && !calm.matches) right.animate([{ opacity: 0, transform: "translateX(16px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: OUT });
   markRight();
@@ -1065,7 +1083,7 @@ function openFs(tab = null) {
   updateProgressDisplay();
   fsTab(FS.tab);
   drawQueue($("#fs-next-up"));
-  loadLyrics(current());
+  loadLyrics(current(), true);
   focusIn(fs, $("#fs-close"));
 }
 function closeFs(from = 0) {
@@ -1181,10 +1199,13 @@ function swipeDown(zone, sheet, close) {
 const LY = { vid: null, data: null, k: -1, look: 0, timer: null };  // data: null while loading, false when there are none
 const lyrBox = $("#fs-lyrics"), lyrY = new Spring(0, 90, 18);
 const wantsLyrics = () => fsOpen() || R.what === "now";
-async function loadLyrics(t) {
-  if (!t || LY.vid === t.video_id) return;
-  Object.assign(LY, { vid: t.video_id, data: null, k: -1, look: 0 });
-  drawLyrics();
+// again: the player or the right panel was just opened. "None" can also mean that nobody answered, so then the song is asked about once more.
+async function loadLyrics(t, again = false) {
+  if (!t || (LY.vid === t.video_id && !(again && LY.data === false))) return;
+  if (LY.vid !== t.video_id) {
+    Object.assign(LY, { vid: t.video_id, data: null, k: -1, look: 0 });
+    drawLyrics();
+  }
   let data = false;
   try {
     const d = await api(`/api/lyrics/${encodeURIComponent(t.video_id)}`);
@@ -1872,7 +1893,7 @@ function askDelete(p, back) {
   go.addEventListener("keydown", (e) => {
     if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === "Enter") { e.preventDefault(); fire(); }  // keyboard users can't hold easily: a plain Enter counts
-    else if (e.key === " ") { e.preventDefault(); start(); }
+    else if (e.key === " ") { e.preventDefault(); e.stopPropagation(); start(); }  // not Play or pause as well
   });
   go.addEventListener("keyup", (e) => { if (e.key === " ") release(); });
   go.addEventListener("click", (e) => e.preventDefault());
@@ -2462,19 +2483,22 @@ async function vHistory() {
   const live = fresh();
   const clear = pillButton("Clear history", async () => {
     if (!await ask("Clear your listening history?", "Likes stay, and Genius rebuilds from what is left.", "Clear history")) return;
-    try { const r = await api("/api/history", { method: "DELETE" }); toast(`Cleared ${plural(r.removed || 0, "play")}`); if (live()) vHistory(); }
+    try { await api("/api/history", { method: "DELETE" }); dropPlays(); toast("Listening history cleared"); if (live()) vHistory(); }
     catch (err) { toast(err.message, true); }
   }, "ghost");
   const head = pageHead("Listening history", { sub: "Genius learns from what you play", tools: [clear] });
   view.replaceChildren(...loadingRows(head));
   try {
-    // Plays only, and back-to-back plays of one song as one row (its Remove deletes all of them).
-    const rows = [];
+    // Plays only, and back-to-back plays of one song as one row. Its Remove deletes all of them, each with the finish or skip
+    // that ended it (newest first, so that one comes before its play).
+    const rows = [], ends = new Map();
     for (const r of await api("/api/history?limit=200")) {
+      if (r.event === "finish" || r.event === "skip") ends.set(r.video_id, [...(ends.get(r.video_id) || []), r.id]);
       if (r.event !== "play" || !r.video_id) continue;
-      const last = rows[rows.length - 1];
-      if (last && last.video_id === r.video_id && dayOf(new Date(last.ts * 1000)) === dayOf(new Date(r.ts * 1000))) last.ids.push(r.id);
-      else rows.push({ ...r, ids: [r.id] });
+      const last = rows[rows.length - 1], ids = [...(ends.get(r.video_id) || []), r.id];
+      ends.delete(r.video_id);
+      if (last && last.video_id === r.video_id && dayOf(new Date(last.ts * 1000)) === dayOf(new Date(r.ts * 1000))) last.ids.push(...ids);
+      else rows.push({ ...r, ids });
     }
     if (!live()) return;
     clear.hidden = !rows.length;
@@ -2483,7 +2507,7 @@ async function vHistory() {
     for (const r of rows) { const k = dayLabel(new Date(r.ts * 1000)); if (!days.has(k)) days.set(k, []); days.get(k).push(r); }
     const time = (r) => { const d = new Date(r.ts * 1000); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
     const forget = (r) => async () => {
-      try { for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" }); toast(`Removed ${r.title} from history`); if (live()) vHistory(); } catch (err) { toast(err.message, true); }
+      try { for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" }); dropPlays(); toast(`Removed ${r.title} from history`); if (live()) vHistory(); } catch (err) { toast(err.message, true); }
     };
     view.replaceChildren(head, ...[...days].map(([day, list]) => {
       const tracks = list.map((r) => ({ title: r.title, artists: r.artists, album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));
@@ -2935,6 +2959,8 @@ $("#back").disabled = NAV.n < 1;
 $("#back").addEventListener("click", () => history.back());
 $("#fwd").addEventListener("click", () => history.forward());
 function goBack(parent) { if (NAV.n > 0) history.back(); else location.hash = parent; }  // a page opened directly goes to its parent
+// A page that moves on by itself (an old address, your own share link): the next one takes its place, and its number.
+const moveOn = (hash) => { location.replace(hash); history.replaceState({ n: NAV.n }, ""); };
 for (const ev of ["wheel", "touchstart", "keydown"]) view.addEventListener(ev, () => { NAV.want = 0; }, { passive: true });
 // After every redraw of the page: what is playing, the size of the title, the bar at the top, the height it was left at.
 new MutationObserver(() => {
@@ -2975,7 +3001,7 @@ const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
 
 // ---------- router ----------
 const LIBRARY_TAB = ["library", "my", "shared", "activity", "settings", "import", "anywhere", "admin", "profile", "recap"];
-const moved = () => location.replace("#/settings");  // Privacy and Server, as they were: old links still lead somewhere
+const moved = () => moveOn("#/settings");  // Privacy and Server, as they were: old links still lead somewhere
 function route() {
   if (!TOKEN) return;
   if (pendingLink) {
@@ -3026,6 +3052,7 @@ async function lookForUpdate() {
   if (!TOKEN || !isChromeOS() || !isLocalHost() || Date.now() < Number(localStorage.getItem("update-later") || 0)) return;
   const { version } = await api("/api/update").catch(() => ({}));
   if (!version || TOKEN !== asked || HELD.length || !$("#play-prompt").hidden) return;
+  if (inField()) return updateIn(60000);  // it would take their next keys, and Space would press Close
   const later = () => localStorage.setItem("update-later", String(Date.now() + 864e5));
   openSheet("Update Tapedeck", h("div", { class: "sheet-b upd" },
     h("p", { class: "muted" }, `Tapedeck ${version} is out. `, h("a", { href: "https://github.com/toolcallsdev/tapedeck/releases/latest", target: "_blank", rel: "noopener", text: "See what's new" })),

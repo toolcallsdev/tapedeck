@@ -76,7 +76,7 @@ function createJam({ audio, api, load, again, queue, changed, blocked, over, has
       if (s) listen();
     } catch (err) {
       if (ask !== mine) return;
-      if (err.status === 404) return stop("lost");
+      if (err.status === 404 || err.status === 403) return stop("lost");  // 403: they may not use jams any more
       timer = setTimeout(() => { if (ask === mine) listen(tries + 1); }, WAITS[Math.min(tries, WAITS.length - 1)]);
     }
   }

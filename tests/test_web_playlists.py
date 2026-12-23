@@ -1,11 +1,15 @@
 """The web player adds songs to your own playlists: a song's menu, the + on a row, the playlist page, and no
-playlist controls for a token the server refuses (403)."""
+playlist controls for a token the server refuses (403). Smaller parts run in node, as in test_web_bughunt.py."""
 import os
+import re
 import shutil
 import subprocess
 
 import pytest
+from test_web_bughunt import APP, NODE, const, fn, run
 from test_web_repeat import find_playwright_and_chromium, repo
+
+needs_node = pytest.mark.skipif(not NODE, reason="node is not installed")
 
 
 def test_add_to_playlist_in_a_real_browser():
@@ -18,3 +22,104 @@ def test_add_to_playlist_in_a_real_browser():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "ALL OK" in result.stdout
+
+
+# The sheet that asks for a link: go() types one and presses its button. `answer` is what the server says to an import.
+LINK_SHEET = """
+const TOKEN = "t", asked = [], did = [];
+const h = (tag, attrs = {}, ...kids) => ({ tag, kids: kids.flat(), hidden: false, value: "", isConnected: true, focus() {}, select() {}, ...attrs, textContent: attrs.text });
+let sheet = null, answer = () => ({ id: "td-0123456789ab", name: "Road trip", state: "importing", total: 100, truncated: true });
+const all = (el, tag) => [el, ...(el.kids || []).flatMap((k) => all(k, tag))].filter((x) => x.tag === tag);
+const openSheet = (title, form) => { sheet = form; };
+globalThis.closeSheet = () => { all(sheet, "input")[0].isConnected = false; sheet = null; };
+const api = async (path, opts = {}) => { asked.push([opts.method || "GET", path, opts.body]); return answer(); };
+const location = { hash: "#/library" }, loadPlaylists = () => {}, plainError = (e) => e.message;
+const toast = (m) => did.push(m), searchFor = (q) => did.push(`looked up ${q}`), newPlaylist = null, only = (what, ...items) => items;
+const go = async (link) => { all(sheet, "input")[0].value = link; await sheet.onsubmit({ preventDefault() {} }); };
+const said = () => sheet && all(sheet, "p").filter((p) => !p.hidden).map((p) => p.textContent).at(-1);
+const fromLibrary = () => createItems().find((i) => i[1] === "Import from a link")[2]({});
+"""
+
+
+def link_sheet(js: str):
+    return run(LINK_SHEET + const("createItems") + fn("importLink") + "(async () => {" + js + "})();")
+
+
+@needs_node
+@pytest.mark.parametrize("link", ["https://music.youtube.com/playlist?list=PLabcdefghijkl0123", "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                                  "https://music.apple.com/us/playlist/road-trip/pl.u-AbCdEf123"])
+def test_import_from_a_link_makes_a_playlist_and_opens_it(link):
+    got = link_sheet(f"""
+    fromLibrary();
+    await go(" {link} ");
+    console.log(JSON.stringify({{ asked, hash: location.hash, open: !!sheet, said: did.at(-1) }}));
+    """)
+    assert got == {"asked": [["POST", "/api/my/playlists/import", {"link": link}]], "hash": "#/my/td-0123456789ab", "open": False,
+                   "said": "Importing the first 100 songs of Road trip"}
+
+
+@needs_node
+def test_a_link_that_cannot_be_imported_says_why_and_can_be_corrected():
+    got = link_sheet("""
+    answer = () => { throw new Error("Paste a YouTube Music, Spotify or Apple Music playlist link"); };
+    fromLibrary();
+    await go("https://example.com/x");
+    console.log(JSON.stringify({ said: said(), hash: location.hash, again: !all(sheet, "button").at(-1).disabled }));
+    """)
+    assert got == {"said": "Paste a YouTube Music, Spotify or Apple Music playlist link", "hash": "#/library", "again": True}
+
+
+@needs_node
+def test_a_link_pasted_on_the_empty_downloads_page_only_lists_its_songs():
+    got = link_sheet("const FILL = {" + re.search(r"^  link: .*$", APP.read_text(), re.MULTILINE)[0] + """ };
+    FILL.link[2]();
+    await go("https://open.spotify.com/album/x");
+    console.log(JSON.stringify({ asked, did, open: !!sheet }));
+    """)
+    assert got == {"asked": [], "did": ["looked up https://open.spotify.com/album/x"], "open": False}
+
+
+# A playlist's page, over a server that holds one playlist. A change (DELETE, PUT) is answered when the test calls answer().
+# `shown` is what was drawn last; go() is what the router does when someone opens another page.
+PLAYLIST_PAGE = """
+const TOKEN = "t", nothing = () => {}, song = (title) => ({ title, video_id: title.padEnd(11, "0"), artists: ["Juno Vale"] });
+const list = { id: "td-1", name: "Road trip", role: "owner", state: "ready", items: [{ id: 1, track: song("Harbour") }, { id: 2, track: song("Lantern") }] };
+let answer = null, shown = null, viewSeq = 0, save = null;
+const api = async (path, { method = "GET", body } = {}) => {
+  if (method !== "GET") await new Promise((r) => { answer = r; });
+  if (method === "DELETE") list.items = list.items.filter((i) => !path.endsWith(`/items/${i.id}`));
+  if (method === "PUT") list.name = body.name;
+  return structuredClone(list);
+};
+const settle = async () => { for (let k = 0; k < 10; k++) await new Promise((r) => setImmediate(r)); };
+const location = { hash: "#/my/td-1" }, view = { querySelector: nothing, replaceChildren(...els) { shown = Object.assign({}, ...els); } };
+const go = (hash, title) => { location.hash = hash; fresh(); view.replaceChildren({ title }); };
+const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set(k, v);
+const band = (b) => [b], songs = (tracks, more) => ({ tracks: tracks.map((t) => t.title), ...more }), empty = () => ({ tracks: [] });
+const moreButton = (label, open) => ({ open }), showMenu = (a, items) => items, pick = (items, label) => items.find((x) => x[1] === label)[2]();
+const editTitle = (title, now, label, fn) => { save = fn; }, loadingBand = () => [{ title: "loading" }], allowed = () => true, only = () => [];
+const [h, art, mosaic, byLine, songsAndTime, shuffleButton, roundButton, fillButton, backButton, failed, toast] = Array(11).fill(nothing);
+const asked = [], loadPlaylists = () => asked.push("playlists"), loadLibrary = () => asked.push("library");
+"""
+
+
+def playlist_page(js: str):
+    parts = [const("fresh"), const("RENAME"), const("openPlaylistId"), fn("listItems"), fn("vMyPlaylist"), fn("renameHere")]
+    return run(PLAYLIST_PAGE + "\n".join(parts) + "\n(async () => {" + js + "\nprocess.exit(); })();")
+
+
+@needs_node
+def test_your_library_is_read_again_when_an_import_is_complete():  # or its row says "importing…" and has no cover
+    got = playlist_page("""
+    list.state = "importing";
+    await vMyPlaylist("td-1");
+    asked.length = 0;
+    await vMyPlaylist("td-1", true);
+    const during = [...asked];
+    list.state = "ready";
+    await vMyPlaylist("td-1", true);
+    const after = asked.splice(0);
+    await vMyPlaylist("td-1", true);
+    console.log(JSON.stringify({ during, after, later: asked }));
+    """)
+    assert got == {"during": [], "after": ["playlists", "library"], "later": []}

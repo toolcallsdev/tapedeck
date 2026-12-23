@@ -1651,13 +1651,32 @@ function setRail(on) {
 }
 setRail((() => { try { return localStorage.getItem(RAIL_KEY) === "1"; } catch (e) { return false; } })());
 $("#lib-fold").addEventListener("click", () => setRail(!$("#app").classList.contains("rail")));
-const createItems = () => [["playlist", "New playlist", () => newPlaylist()], ...only("import", ["link", "Import from a link", importLink], ["download-simple", "Bring your library", () => { location.hash = "#/import"; }])];
+const createItems = () => [["playlist", "New playlist", () => newPlaylist()], ...only("import", ["link", "Import from a link", () => importLink()], ["download-simple", "Bring your library", () => { location.hash = "#/import"; }])];
 $("#lib-add").addEventListener("click", (e) => { e.stopPropagation(); showMenu(e.currentTarget, createItems()); });
-function importLink() {
+// The link becomes a playlist of yours. look: only list its songs, to download them (the empty Downloads page).
+function importLink(look = false) {
+  const asked = TOKEN;
   const field = h("input", { type: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
-  openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: (e) => { e.preventDefault(); const v = field.value.trim(); closeSheet(); if (v) searchFor(v); } },
-    h("p", { class: "muted", text: "Paste a YouTube Music playlist, or a public Spotify playlist, album or song." }), field,
-    h("div", { class: "sheet-end answers" }, h("button", { type: "submit", class: "pill primary" }, "Open"))));
+  const wrong = h("p", { class: "sheet-bad", role: "alert", hidden: true }), go = h("button", { type: "submit", class: "pill primary" }, look ? "Open" : "Import");
+  openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: async (e) => {
+    e.preventDefault();
+    const link = field.value.trim();
+    if (look || !link) { closeSheet(); if (link) searchFor(link); return; }
+    go.disabled = wrong.hidden = true;
+    go.textContent = "Reading the link…";
+    try {
+      const p = await api("/api/my/playlists/import", { method: "POST", body: { link } });
+      if (TOKEN !== asked) return;
+      toast(`Importing ${p.truncated ? `the first ${p.total} songs of ` : ""}${p.name}`);
+      if (!field.isConnected) return loadPlaylists();  // closed while the link was read: they are elsewhere by now
+      closeSheet();
+      location.hash = `#/my/${p.id}`;
+    } catch (err) {
+      if (!field.isConnected) { if (TOKEN === asked) toast(plainError(err), true); return; }
+      wrong.textContent = plainError(err); go.textContent = "Import"; wrong.hidden = go.disabled = false; field.select();
+    }
+  } }, h("p", { class: "muted", text: look ? "Paste a YouTube Music playlist, or a public Spotify playlist, album or song." : "Paste a link to a public YouTube Music, Spotify or Apple Music playlist." }), field, wrong,
+  h("div", { class: "sheet-end answers" }, go)));
   field.focus();
 }
 
@@ -1913,7 +1932,7 @@ async function playMix() {
 const FILL = {
   mix: ["play", "Play a mix", playMix],
   search: ["magnifying-glass", "Search music", () => { focusSearch(); }],
-  link: ["link", "Paste a playlist link", () => importLink()],
+  link: ["link", "Paste a playlist link", () => importLink(true)],
 };
 const fillButton = (kind) => { const [ic, label, fn] = FILL[kind]; return h("button", { type: "button", class: "pill primary", onclick: fn }, icon(ic), label); };
 const bone = (cls) => h("i", { class: `bone ${cls}` });
@@ -2276,6 +2295,7 @@ async function vMyPlaylist(id, quiet = false) {
     if (TOKEN !== asked) return;
     const same = !quiet && old && JSON.stringify(old) === JSON.stringify(d);
     swrWrite(key, d);
+    if (old && old.state === "importing" && d.state !== "importing") { loadPlaylists(); loadLibrary(); }  // its count and cover
     if (live() && !same) draw(d);
   } catch (err) { if (live() && (!old || quiet || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id))); }
 }

@@ -1020,16 +1020,17 @@ class Deck:
                 raise Unreachable(spotify.DOWN) from e
             if not wanted:
                 raise NotFound("Spotify artist not found")
-            tracks = self._resolve_tracks_parallel(wanted, limit=20)
             meta_fn = getattr(out_src, "artist_meta_by_id", None)
             canon_name, canon_cover = meta_fn(m.group(2)) if callable(meta_fn) else (None, None)
             counts: dict[str, int] = {}
             for t in wanted:
                 for a in (t.artists or []):
                     counts[a] = counts.get(a, 0) + 1
-            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else (
-                (tracks[0].get("artists") or ["Spotify Artist"])[0] if tracks else "Spotify Artist"
-            ))
+            name = canon_name or (max(counts, key=lambda a: counts[a]) if counts else "Spotify Artist")
+            # The radio mixes in other artists, and the page lists every song as this one's. Its credits are split at commas.
+            names = {key(a) for a in outside._artists(name)}
+            own = [t for t in wanted if names <= {key(a) for a in t.artists or []}]
+            tracks = self._resolve_tracks_parallel(own, limit=20)
             cover = canon_cover or next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"artist_id": artist_id, "name": name, "cover": cover,
                     "songs": self._catalog(tracks), "albums": [], "singles": [], "related": []}

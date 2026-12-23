@@ -268,6 +268,16 @@ def test_a_spotify_page_has_every_song_spotify_gives_and_says_when_there_may_be_
     assert page.get("truncated", False) is (kind == "playlist")
 
 
+@pytest.mark.parametrize(("artist", "credits"), [("Daft Punk", ["Daft Punk"]), ("Tyler, The Creator", ["Tyler", "The Creator"])])
+def test_a_spotify_artist_page_has_only_songs_of_that_artist(client, outside_fake, artist, credits):
+    # The page is made from the artist's radio, which mixes in others, and the apps list its songs without a name.
+    radio = [("One", credits), ("Midnight City", ["M83"]), ("Kids", ["MGMT", "The Creator"]), ("Two", ["Guest", *credits])]
+    outside_fake.artist_radio_by_id = lambda aid: [Track(title=t, artists=a, spotify_id=f"{i:022d}") for i, (t, a) in enumerate(radio)]
+    outside_fake.artist_meta_by_id = lambda aid: (artist, None)
+    page = client.get("/api/artist/spotify:artist:3333333333333333333333", headers=h(OWNER)).json()
+    assert (page["name"], [t["title"] for t in page["songs"]]) == (artist, ["One", "Two"])
+
+
 def test_parse_search_catalog_extracts_songs_albums_artists_and_playlists():
     payload = {
         "data": {

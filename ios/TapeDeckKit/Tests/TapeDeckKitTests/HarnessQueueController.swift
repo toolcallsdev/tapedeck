@@ -158,5 +158,5 @@ final class QueueController: PlayQueue {
 extension Outbox {
     /// The app's one outbox, in Application Support so events made offline survive the app being closed. `Session` sets
     /// its account at sign-in.
-    static let app = Outbox(store: FileOutboxStore(url: URL.applicationSupportDirectory.appending(path: "outbox/events.json")))
+    static let app = Outbox(store: FileOutboxStore(url: FileManager.default.temporaryDirectory.appending(path: "outbox/events.json")))
 }

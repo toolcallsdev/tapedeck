@@ -8,7 +8,7 @@ import Observation
 /// It owns one folder and touches nothing outside it.
 @MainActor @Observable
 final class StreamCache {
-    static let shared = StreamCache(root: URL.cachesDirectory.appending(path: "StreamCache"))
+    static let shared = StreamCache(root: FileManager.default.temporaryDirectory.appending(path: "StreamCache"))
 
     let root: URL
     private(set) var entries: [CacheEntry]

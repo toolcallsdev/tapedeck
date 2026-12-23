@@ -507,8 +507,7 @@ fn switch_to(
         let _end = shared.end_lock.lock().unwrap();
         shared.cancel_end_unless_failed();
         shared.out_rate.store(rate, Ordering::Relaxed);
-        // No stream runs now, so empty the ring here rather than trusting the new stream's first callback
-        // (a slow Bluetooth start could outlast the decoder's flush wait and play old-rate audio).
+        // No stream runs now, so empty the ring here rather than waiting for the new stream's first callback.
         cons.lock().unwrap().clear();
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
@@ -717,28 +716,15 @@ fn request_flush(shared: &Shared, base: f64) {
     shared.wake_output();
 }
 
-/// Wait (briefly) until the callback has done the flush, so samples pushed afterwards are
-/// never thrown away. Only decode threads call this, never the UI thread.
-fn wait_flushed(shared: &Shared, cancel: &AtomicBool) {
-    for _ in 0..200 {
-        if !shared.flush.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // Output stalled (device gone?): drop the request so position math stays sane.
-    shared.flush.store(false, Ordering::Release);
-}
-
-fn flush_and_wait(shared: &Shared, base: f64, cancel: &AtomicBool) {
-    request_flush(shared, base);
-    wait_flushed(shared, cancel);
-}
-
+/// Put samples in the ring: how many it took, or `None` once another song has it. It takes none until a flush that was
+/// asked for is done, however long the speaker needs to start: they would play after the old sound, or go with it.
 fn push_for_gen(shared: &Shared, producer: &Mutex<HeapProd<f32>>, generation: u64, samples: &[f32]) -> Option<usize> {
     let mut prod = producer.lock().unwrap();
     if shared.track_gen.load(Ordering::Acquire) != generation {
         return None;
+    }
+    if shared.flush.load(Ordering::Acquire) {
+        return Some(0);
     }
     Some(prod.push_slice(samples))
 }
@@ -812,11 +798,6 @@ fn decode_track(
         shared.eof.store(true, Ordering::Release);
     };
     let fail = |msg: String| mark_end(Some(msg));
-    // `load` asked for the flush; nothing of this track is pushed until the callback did it.
-    wait_flushed(&shared, &cancel);
-    if stale() {
-        return;
-    }
     let mut format = match open_format(source) {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -887,7 +868,7 @@ fn decode_track(
             decoder.reset();
             resampler.reset();
             shared.cancel_end();
-            flush_and_wait(&shared, landed.unwrap_or(to), &cancel);
+            request_flush(&shared, landed.unwrap_or(to));
         }
         let next = if over { symphonia::core::errors::end_of_stream_error() } else { format.next_packet() };
         let packet = match next {
@@ -1158,8 +1139,7 @@ mod tests {
         for _ in 0..3 {
             let t = Instant::now();
             p.load("http://127.0.0.1:9/never");
-            // Waiting would have run into the 200 ms flush timeout, which clears the request;
-            // the request still pending shows `load` did not wait. The time bound is loose
+            // The request still pending shows `load` did not wait. The time bound is loose
             // because this is a debug test on a shared machine (the app measures 0.05 ms).
             assert!(p.shared.flush.load(Ordering::Acquire), "load waited for the flush");
             assert!(t.elapsed() < Duration::from_millis(100), "load took {:?}", t.elapsed());

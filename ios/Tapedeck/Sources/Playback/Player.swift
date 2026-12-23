@@ -442,12 +442,21 @@ final class Player {
     }
 
     /// Skip to the next song with a notice; stop after three in a row, at the end of the queue, or to wait for the friend's next song.
-    private func streamFailed(_ track: Track, _ problem: String) {
-        switch TransportRules.failureAction(hasNext: queue.canSkipForward && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
+    /// When the server can't be reached, only a song that is on the phone can follow; without one this song stays, for Play.
+    private func streamFailed(_ track: Track, _ problem: String, reached: Bool) {
+        let later = upcoming
+        let kept = reached ? nil : later.firstIndex { deckSong($0, playing: false)?.url.isFileURL == true }
+        let hasNext = reached ? queue.canSkipForward : kept != nil
+        switch TransportRules.failureAction(hasNext: hasNext && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
-            showNotice("Skipped “\(track.title)”. \(problem)")
-            next()
+            if let kept {
+                showNotice("\(problem) Playing “\(later[kept].title)”, which is on this iPhone.")
+                editableQueue?.jumpUpcoming(kept)
+            } else {
+                showNotice("Skipped “\(track.title)”. \(problem)")
+                next()
+            }
         case .stop:
             skipsInARow = 0
             showNotice("Couldn't play “\(track.title)”. \(problem)", seconds: 12)
@@ -483,24 +492,22 @@ final class Player {
     }
 
     /// Asks the stream why it failed: the server's own words, or "can't reach the server". If it answers fine by now the song is
-    /// loaded once more, and skipped only when that fails too.
+    /// loaded once more, and skipped only when that fails too. A paused song stays where it is: Play loads it again.
     private func explainFailure(_ track: Track) {
-        guard !Self.demo, let id = track.videoId, let client else { return }
+        guard !Self.demo, isPlaying, let id = track.videoId, let client else { return }
         if let known = refused, known.id == id, time < 0.5 {
             refused = nil
-            streamFailed(track, known.problem)
+            streamFailed(track, known.problem, reached: true)
             return
         }
-        let url = client.streamURL(id)
         Task {
-            let problem: String?
-            do { problem = try await Self.streamProblem(url) } catch { problem = "Can't reach the server." }
-            guard current?.videoId == id, loadFailed else { return }
+            let (problem, reached) = await Self.streamProblem(client, id)
+            guard current?.videoId == id, loadFailed, isPlaying else { return }
             if problem == nil, retriedID != id {
                 retriedID = id
                 reload()
             } else {
-                streamFailed(track, problem ?? "It didn't load.")
+                streamFailed(track, problem ?? "It didn't load.", reached: reached)
             }
         }
     }
@@ -508,9 +515,10 @@ final class Player {
     /// The next song won't load. The server is asked why while this one still plays, so that the song after it starts at once when
     /// it fails again at its turn: iOS may stop an app that has gone silent in the background before an answer comes.
     private func askAhead(_ id: String) {
-        guard !Self.demo, let url = client?.streamURL(id) else { return }
+        guard !Self.demo, let client else { return }
         Task {
-            if let problem = try? await Self.streamProblem(url) { refused = (id, problem) }
+            let (problem, reached) = await Self.streamProblem(client, id)
+            if reached, let problem { refused = (id, problem) }
         }
     }
 
@@ -518,26 +526,29 @@ final class Player {
     private func watchStart(_ track: Track) {
         startCheck?.cancel()
         guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
-        let url = client.streamURL(id)
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let problem = try? await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
-            self.streamFailed(track, problem)
+            let (problem, reached) = await Self.streamProblem(client, id)
+            guard !Task.isCancelled, let problem, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
+            self.streamFailed(track, problem, reached: reached)
         }
     }
 
-    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine. Throws when the server can't be reached.
-    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async throws -> String? {
-        var req = URLRequest(url: url, timeoutInterval: timeout)
+    /// Asks the stream for its first bytes to learn why it won't play. No problem: it answers fine.
+    nonisolated static func streamProblem(_ client: Client, _ id: String) async -> (problem: String?, reached: Bool) {
+        var req = URLRequest(url: client.streamURL(id), timeoutInterval: 25)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard code >= 400 else { return nil }
-            return TransportRules.errorMessage(status: code, body: data)
-        } catch let error as URLError where error.code == .timedOut {
-            return "The server didn't start the stream in time."
+            return (code < 400 ? nil : TransportRules.errorMessage(status: code, body: data), true)
+        } catch {
+            // The home address on mobile data answers nothing at all; that too only shows as a timeout.
+            if (error as? URLError)?.code == .timedOut, (try? await client.health()) != nil {
+                return ("The server didn't start the stream in time.", true)
+            }
+            return ("Can't reach the server.", false)
         }
     }
 }

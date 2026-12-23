@@ -135,7 +135,7 @@ struct Writer {
     local: Client,
     tx: mpsc::Sender<(u64, Option<Snapshot>)>,
     revision: Arc<AtomicU64>,
-    /// The Backrooms answered that this link has ended.
+    /// The Backrooms answered that this link has ended, here or to the server.
     over: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     observed: Publisher,
@@ -466,13 +466,13 @@ fn same_account(a: &Client, b: &Client) -> bool {
     a.url("", &[]) == b.url("", &[]) && a.token() == b.token()
 }
 
-fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
-    let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
-    let url = local.url("api/backrooms", &[]);
-    let link = connection.as_ref().map(link_id);
-    // 409: the Backrooms told the server that this link has ended.
-    Task::future(async move { share_request(url, token, connection).await.filter(|s| *s == 409).and(link) })
-        .and_then(|link| Task::done(Msg::Backrooms(Event::Ended(link))))
+/// Hand the server this link. 409: the Backrooms told it that the link has ended, noted in `over` (`Writer`).
+async fn share(url: url::Url, local_token: String, link: Connection, over: Arc<AtomicBool>) -> Option<u16> {
+    let said = share_request(url, local_token, Some(link)).await;
+    if said == Some(409) {
+        over.store(true, Ordering::Release);
+    }
+    said
 }
 
 /// Take this link off the server. By now it may hold that of another computer, which stays.
@@ -487,12 +487,12 @@ pub enum Event {
     /// Yes or No on the card (`Question`).
     Answer(bool),
     Revoked(bool),
-    /// The server refused the link `.0` (`link_id`), because it has ended.
-    Ended(String),
     Follow(u64, FollowEvent, Instant),
     Loaded(u64, String, Option<Track>),
     /// Where the queued link `.0` may go.
     Scoped(u64, Scope),
+    /// The server has heard of the queued link `.0`.
+    Told(u64),
     /// The server gave no answer about the queued link `.0` a while ago.
     Again(u64),
 }
@@ -561,7 +561,7 @@ pub struct Bridge {
     /// That link was queued by Resume.
     resumed: bool,
     gate: Gate,
-    /// The queued link while `scope` runs, numbered so a newer one (or a disconnect) makes its answer stale.
+    /// The queued link until the server has heard of it, numbered so a newer one (or a disconnect) makes its answer stale.
     checking: Option<(u64, Client, Connection)>,
     check_seq: u64,
     /// The link waiting for the Profile page's answer, and whether that answer is kept.
@@ -669,8 +669,10 @@ impl Bridge {
                         session::save_connection(&writer.local, Some(&writer.connection));
                     }
                 }
-                if answer {
-                    return share(&server, Some(writer.connection.clone()));
+                if answer && let Some(token) = server.token().map(str::to_owned) {
+                    let url = server.url("api/backrooms", &[]);
+                    let (seq, said) = (self.check_seq, share(url, token, writer.connection.clone(), writer.over.clone()));
+                    return Task::future(said).map(move |_| Msg::Backrooms(Event::Told(seq)));
                 }
             }
             _ => (),
@@ -700,7 +702,7 @@ impl Bridge {
     /// The link was ended in the Backrooms or in the web page, or another computer connected since.
     fn ended(&mut self, app: &mut App) -> Task<Msg> {
         let Some(writer) = self.writer.take() else { return Task::none() };
-        (self.share, self.checking, self.asking) = (None, None, None);
+        self.asking = None;
         if self.persist {
             session::save_connection(&writer.local, None);
         }
@@ -728,7 +730,9 @@ impl Bridge {
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
             return self.disconnect(app);
         }
-        if self.writer.as_ref().is_some_and(|w| w.over.load(Ordering::Acquire)) {
+        // A pause goes out first: the server shares what the phone plays, through the link that took the place of this one too.
+        let on_its_way = self.share.is_some() || self.checking.is_some();
+        if !on_its_way && self.writer.as_ref().is_some_and(|w| w.over.load(Ordering::Acquire)) {
             return self.ended(app);
         }
         self.restore_after_login(app);
@@ -756,9 +760,8 @@ impl Bridge {
             return Task::none();
         }
         let Some((_, server, c)) = self.checking.take() else { return Task::none() };
-        if !self.writer.as_ref().is_some_and(|w| same_account(&w.local, &server)) {
-            return Task::none();
-        }
+        let Some(writer) = self.writer.as_ref().filter(|w| same_account(&w.local, &server)) else { return Task::none() };
+        let over = writer.over.clone();
         let Some(token) = server.token().map(str::to_owned) else { return Task::none() };
         let url = server.url("api/backrooms", &[]);
         let linked = link_id(&c);
@@ -770,20 +773,24 @@ impl Bridge {
                 self.checking = Some((seq, server, c));
                 Task::future(async move {
                     let goes_on = matches!(pause_request(url, token, linked, false).await, Some(200..=299));
-                    (!goes_on).then_some(Event::Scoped(seq, scope))
+                    Msg::Backrooms(if goes_on { Event::Told(seq) } else { Event::Scoped(seq, scope) })
                 })
-                .and_then(|new| Task::done(Msg::Backrooms(new)))
             }
-            Step::Put => share(&server, Some(c)),
             // The server shares what the phone plays until it has heard of the pause: said again while it gives no answer.
-            pause @ (Step::Pause | Step::Delete) => Task::future(async move {
-                let mut said = if pause == Step::Pause { pause_request(url.clone(), token.clone(), linked, true).await } else { Some(405) };
-                if said == Some(405) {
-                    said = share_request(url, token, None).await;
-                }
-                said
-            })
-            .then(move |said| if said.is_some_and(|status| status < 500) { Task::none() } else { later(seq) }),
+            way @ (Step::Put | Step::Pause | Step::Delete) => {
+                self.checking = Some((seq, server, c.clone()));
+                Task::future(async move {
+                    if way == Step::Put {
+                        return share(url, token, c, over).await;
+                    }
+                    let mut said = if way == Step::Pause { pause_request(url.clone(), token.clone(), linked, true).await } else { Some(405) };
+                    if said == Some(405) {
+                        said = share_request(url, token, None).await;
+                    }
+                    said
+                })
+                .then(move |said| if said.is_some_and(|s| s < 500) { Task::done(Msg::Backrooms(Event::Told(seq))) } else { later(seq) })
+            }
             Step::Nothing => Task::none(),
             Step::Ask { question, keep } => {
                 self.asking = Some((server, keep));
@@ -885,7 +892,10 @@ impl Bridge {
                 self.share = self.writer.as_ref().map(|w| (w.local.clone(), w.connection.clone()));
                 Task::none()
             }
-            Event::Ended(link) if self.writer.as_ref().is_some_and(|w| link_id(&w.connection) == link) => self.ended(app),
+            Event::Told(seq) => {
+                self.checking.take_if(|(at, ..)| *at == seq);
+                Task::none()
+            }
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
                 let FollowEvent::Activity(frame) = event else {

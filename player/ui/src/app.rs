@@ -2801,7 +2801,7 @@ impl App {
         let q = self.search_q.trim().to_owned();
         self.palette.sel = 0;
         self.palette.act = 0;
-        self.palette.import = palette::import_link(&q);
+        self.palette.import = palette::import_link(&q).filter(|_| self.may().import);
         if matches!(self.palette.import, Some((palette::Source::Apple, _))) {
             // An Apple Music link: nothing to search for; the pane offers the import.
             self.palette.spotify = None;
@@ -2809,7 +2809,8 @@ impl App {
             self.search = Load::Idle;
             return Task::none();
         }
-        if let Some(link) = palette::spotify_link(&q) {
+        // A link they may do nothing with is searched for, like any other text.
+        if let Some(link) = palette::spotify_link(&q).filter(|_| self.palette.import.is_some() || self.may().download) {
             if matches!(self.search, Load::Loading) {
                 self.search = Load::Idle; // the answer to what was typed before is dropped
             }

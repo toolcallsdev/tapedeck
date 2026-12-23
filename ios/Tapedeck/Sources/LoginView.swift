@@ -7,10 +7,13 @@ import TapeDeckKit
 /// server command) is behind "Need help?".
 struct LoginView: View {
     @Environment(Session.self) private var session
+    @Environment(\.scenePhase) private var phase
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
     @State private var health = Health.idle
+    /// Asking the typed address. The next check stops it, so an old answer never replaces a newer one.
+    @State private var asking: Task<Void, Never>?
     /// Under the password: a wrong password or too many tries, nothing else.
     @State private var error: String?
     /// Fields left empty when Sign in was tapped. Each shows its line in its own slot until something is typed in it.
@@ -68,6 +71,11 @@ struct LoginView: View {
             if ProcessInfo.processInfo.arguments.contains("-TapedeckScan") { scanning = true }
             #endif
         }
+        // The first request to a home address makes iOS ask about the local network, and that request may fail before the
+        // answer. The app is active again after the answer, and after a visit to the Settings app: ask the server again.
+        .onChange(of: phase) { _, now in
+            if now == .active, health == .checking || health == .failed { check() }
+        }
         .fullScreenCover(isPresented: $scanning) { PairScanner().environment(session) }
         .sheet(isPresented: $help) { LoginHelp() }
     }
@@ -99,7 +107,7 @@ struct LoginView: View {
             if empty.contains(.address) {
                 fieldError("Enter the server address", "login-address-error")
             } else if health == .failed {
-                fieldError("No Tapedeck server answers at this address", "login-address-error")
+                fieldError(PairText.noAnswer("No Tapedeck server answers at this address", from: address), "login-address-error")
             }
             if sendsPasswordInClear {
                 Text("This address isn't encrypted and isn't on your home network, so your password would cross the internet in plain text. Use an https address or your Tailscale address.")
@@ -189,8 +197,7 @@ struct LoginView: View {
     }
 
     /// A field that gets the keyboard drops its own line from the last Sign in tap ("Enter …", or the wrong password
-    /// under the password), since it is being fixed. "No Tapedeck server" stays: it is still true until the address
-    /// changes.
+    /// under the password), since it is being fixed. "No Tapedeck server" stays: it is still true until the next check.
     private func clearStale(_ field: Field) {
         empty.remove(field)
         if field == .password { error = nil }
@@ -225,14 +232,15 @@ struct LoginView: View {
     }
 
     private func check() {
+        asking?.cancel()
         let a = address
         health = a.trimmingCharacters(in: .whitespaces).isEmpty ? .idle : .checking
         guard health == .checking else { return }
-        Task {
+        asking = Task {
             try? await Task.sleep(for: .milliseconds(500))
-            guard a == address else { return }
+            guard !Task.isCancelled else { return }
             let h = try? await (try? Client(address: a))?.health()
-            guard a == address else { return }
+            guard !Task.isCancelled else { return }
             if let h, h.answer.name == "tapedeck" { health = .ok(clear: h.at.sendsPasswordInClear) } else { health = .failed }
         }
     }

@@ -298,6 +298,26 @@ fn a_song_can_be_turned_down_and_taken_back() {
     assert!(d.app.card_menu.is_none() && d.app.queue.current().is_none());
 }
 
+/// "Don't recommend this" on the only song of a shelf takes that shelf away and changes nothing else on Home; Undo brings it
+/// back, also when Home was laid out in between.
+#[test]
+fn turning_down_the_only_song_of_a_shelf_takes_only_the_shelf_away() {
+    let mut d = home(Size::new(1440.0, 1200.0));
+    let mut f = d.app.feed().unwrap().clone();
+    f.shelves[2].items.truncate(1);
+    let _ = d.app.update(Message::FeedLoaded(0, 2, Ok(f)));
+    let rows = |d: &mut Drive| {
+        d.settle();
+        ["Listen again", "More", "Friends are listening to"].map(|title| d.find(title).len())
+    };
+    let before = rows(&mut d);
+    let _ = d.app.update(Message::NotForMe(Box::new(song("listen-again0", "c"))));
+    let without = rows(&mut d);
+    let _ = d.app.update(Message::Resized(d.size));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!([before, without, rows(&mut d)], [[1, 1, 0], [0, 1, 0], [1, 1, 0]]);
+}
+
 /// Settings is one place: every group is on it, and it reaches the server only through "Manage server".
 #[test]
 fn settings_are_in_one_place() {
@@ -583,6 +603,57 @@ fn what_a_person_may_not_do_is_not_shown() {
         d.app.album = Load::Ready(serde_json::from_value(serde_json::json!({"album_id": "a", "title": "A", "tracks": []})).unwrap());
         assert_eq!(d.app.page_download().is_some(), may);
     }
+}
+
+/// Nor in the command pane, where a pasted link is read too.
+#[test]
+fn the_command_pane_offers_only_what_a_person_may_do() {
+    const SPOTIFY: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
+    const YOUTUBE: &str = "https://music.youtube.com/playlist?list=PLx1y2abcdef";
+    let person = |download: bool, import: bool| {
+        let (mut app, _) = test_app();
+        let who = serde_json::json!({
+            "scope": "owner", "account": "sara", "username": "sara", "role": "person",
+            "may": {"download": download, "import": import, "social": true}
+        });
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        let _ = app.update(Message::PlayList(vec![song("x", "c")], 0));
+        let _ = app.update(Message::CommandPalette(true));
+        app
+    };
+    let mut wrong = Vec::new();
+    for (download, import) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut app = person(download, import);
+        for (typed, action, may) in [
+            ("", Action::Download, download),
+            ("", Action::Paste, import),
+            ("abba", Action::Download, download),
+            ("abba", Action::Paste, import),
+            (SPOTIFY, Action::DownloadAll, download),
+            (SPOTIFY, Action::ImportPlaylist, import),
+            (YOUTUBE, Action::ImportPlaylist, import),
+            ("https://music.apple.com/gb/album/currents/1440838039", Action::ImportPlaylist, import),
+        ] {
+            let _ = app.update(Message::SearchInput(typed.into()));
+            if typed == "abba" {
+                let list = Track { title: "Hits".into(), kind: Kind::Playlist, playlist_id: Some("PLa".into()), ..Default::default() };
+                let _ = app.update(Message::SearchDone(app.search_seq, Ok(SearchAll { playlists: vec![list], ..search_result() })));
+            }
+            let _ = app.view();
+            let rows: Vec<_> = palette::items(&app).into_iter().map(|i| palette::actions(&app, i)).collect();
+            // A row that does nothing is no better than one that is refused.
+            if rows.iter().flatten().any(|a| a.action == action) != may || rows.iter().any(Vec::is_empty) {
+                wrong.push((download, import, typed, action));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(may download, may import, typed, action): {wrong:#?}");
+    // A YouTube Music playlist still opens: looking at it brings nothing over. The row says so, and Return does it.
+    let mut app = person(true, false);
+    let _ = app.update(Message::SearchInput(YOUTUBE.into()));
+    assert_eq!(palette::link_title(&app).as_deref(), Some("Open playlist"));
+    let first = palette::actions(&app, PItem::Link).remove(0);
+    assert!(matches!((first.action, first.caps), (Action::Go(Route::Playlist(_)), [crate::widgets::Cap::Ret])));
 }
 
 /// Search opened over the full-screen player took every key and showed nothing; messages never showed there.

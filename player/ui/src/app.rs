@@ -7598,6 +7598,56 @@ mod tests {
         assert_eq!(app.story.map(|(i, _)| i), Some(1));
     }
 
+    /// "This week" is the label every week: the picture of the second one must not replace the first one's.
+    #[test]
+    fn a_second_weeks_story_keeps_the_first_picture() {
+        const INNER: &str = "TAPEDECK_TEST_STORY";
+        if std::env::var_os(INNER).is_none() {
+            // The Pictures folder is found through HOME, which every test here shares: this one runs again in a process with its own.
+            let home = std::env::temp_dir().join(format!("tapedeck-story-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let me = format!("{}::a_second_weeks_story_keeps_the_first_picture", module_path!().split_once("::").unwrap().1);
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = test.args(["--exact", &me, "--nocapture"]).env("HOME", &home).env(INNER, "1").output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let save = |shade: u8| {
+            let shot = window::Screenshot::new(vec![shade; 64 * 64 * 4], Size::new(64, 64), 1.0);
+            save_story(&shot, Size::new(64.0, 64.0), Size::new(32.0, 32.0), "This week", 5).unwrap()
+        };
+        let first = save(10);
+        let before = std::fs::read(&first).unwrap();
+        let second = save(200);
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), before, "last week's picture is still last week's");
+    }
+
+    /// What the server refused is said and then goes away, like every other message.
+    #[test]
+    fn a_refused_setting_shows_a_message_that_leaves() {
+        let no = || "server said 500".to_owned();
+        let mut stay = Vec::new();
+        for answer in [
+            Message::PrivacySettingsSaved(0, false, None, Err(no())),
+            Message::DataExported(0, Err(no())),
+            Message::TasteReset(0, Err(no())),
+            Message::ProxyTested(0, Err(no())),
+            Message::ProxySaved(0, Err(no())),
+        ] {
+            let (mut app, _) = test_app();
+            let timer = app.update(answer).units();
+            let (_, said, _) = app.toast.take().expect("a message");
+            assert!(said.ends_with(": server said 500"), "{said}");
+            if timer == 0 {
+                stay.push(said);
+            }
+        }
+        assert!(stay.is_empty(), "nothing takes these away: {stay:?}");
+    }
+
     #[test]
     fn copy_link_needs_a_link() {
         let (mut app, _) = test_app();

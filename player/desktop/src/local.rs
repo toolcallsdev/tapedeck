@@ -526,13 +526,13 @@ pub fn runtime_dir(p: &Paths) -> PathBuf {
 }
 
 /// `fs::rename` for Windows, tried again for up to 5 s: a server that was just stopped, or an antivirus scan of new
-/// files, can still hold a file in the folder for a moment (errors 5, access denied, and 32, sharing violation).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// files, can still hold a file in the folder for a moment (errors 5, access denied, and 32, sharing violation). Not when
+/// `to` exists: a folder in the way gives the same errors, and doesn't go away by itself.
 fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
     let mut tries = 20;
     loop {
         match fs::rename(from, to) {
-            Err(e) if tries > 1 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+            Err(e) if tries > 1 && matches!(e.raw_os_error(), Some(5 | 32)) && !to.exists() => {
                 tries -= 1;
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -989,15 +989,18 @@ pub fn stage_runtime(
         let _ = fs::remove_dir_all(&partial);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&partial, &staged.dir) {
+    if let Err(e) = rename_patiently(&partial, &staged.dir) {
         if checked(&staged.dir) {
             // Another unpack of the same build finished first: use its checked folder.
             let _ = fs::remove_dir_all(&partial);
         } else {
             // An unchecked leftover the sweep couldn't move (a file held open on Windows): try once more.
-            let retried = to_trash(&staged.dir).is_ok() && fs::rename(&partial, &staged.dir).is_ok();
+            let retried = to_trash(&staged.dir).is_ok() && rename_patiently(&partial, &staged.dir).is_ok();
             if !retried {
                 let _ = fs::remove_dir_all(&partial);
+                if !staged.dir.exists() {
+                    return Err(e.into()); // nothing is in the way: a new file stayed open
+                }
                 return Err(LocalError::Io(format!(
                     "could not replace {} ({e}); move it to the Trash and try again",
                     staged.dir.display()
@@ -1153,7 +1156,7 @@ pub fn activate_runtime(p: &Paths, staged: &Staged) -> Result<(), LocalError> {
     if previous.as_deref() == Some(build.as_str()) {
         to_trash(&dest)?;
     }
-    fs::rename(&staged.dir, &dest)?;
+    rename_patiently(&staged.dir, &dest)?;
     point_current(p, &build)?;
     for e in fs::read_dir(&root)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();

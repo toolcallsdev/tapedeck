@@ -323,6 +323,7 @@ class Jams:
     def _settle(self, jam: Jam, now: float) -> None:
         """Bring the jam up to now. Someone who may not take part any more is out of it: they can't leave by themselves.
         A rule its person adds while it plays takes their songs out again; only the owner account has rules."""
+        self._secret(jam)  # noted at every look: a jam is written only when it changes, and by then an account can be gone
         jam.settle(now)
         for pid, p in list(jam.here().items()):
             source, _, account = p["who"].partition(":")

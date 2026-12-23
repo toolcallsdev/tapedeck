@@ -1054,6 +1054,7 @@ async def r_encryption(request):
         signed_out = 0
         if on:
             signed_out = sealed.turn_on(store, password, stamp, keep=token)
+            request.app.state.social.jams.settle()  # a jam they are in stays off the disk from now on, whatever happens to the account
         else:
             sealed.turn_off(store, password, stamp)
         if on and store.account == OWNER:

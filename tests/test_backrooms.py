@@ -273,6 +273,15 @@ def test_a_pause_made_in_the_web_page_holds_when_the_mac_app_starts_again(client
     assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
 
 
+def test_a_resume_in_the_mac_app_that_never_arrived_counts_at_its_next_start(client, wire):
+    """It pauses a server on another computer without the token (PATCH). That server didn't answer when Resume was pressed."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert client.patch("/api/backrooms?linked=1", headers=H, json={"paused": True}).json()["paused"] is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+    assert now(client, SONG).json() == {"shared": True}
+
+
 def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire):
     """The Mac app has its own copy: only the Backrooms can end that one."""
     client.put("/api/backrooms", headers=H, json=LINK)

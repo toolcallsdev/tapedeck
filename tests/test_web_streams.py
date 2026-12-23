@@ -22,6 +22,7 @@ def listeners(*events: str) -> str:
 # itself (the "pause" event comes after "error"), WebKit leaves `paused` false. Only a new src gets either going again.
 PAGE = """
 const server = { up: true, proxy: false, song: true }, streams = [], toasts = [];
+const turns = async (n) => { for (let k = 0; k < n; k++) await new Promise((r) => setImmediate(r)); };
 class Media {
   constructor() { Object.assign(this, { on: {}, paused: true, error: null, readyState: 0, currentTime: 0, duration: NaN, ended: false, volume: 0.5, waiting: [], url: "", dead: false }); }
   addEventListener(name, f, o = {}) { (this.on[name] ||= []).push({ f, once: o.once }); }
@@ -40,7 +41,7 @@ class Media {
     Object.assign(this, { url, paused: true, error: null, readyState: 0, currentTime: 0, duration: NaN, ended: false, dead: false });
     streams.push(url);
     const mine = streams.length;
-    setImmediate(() => {
+    turns(5).then(() => {
       if (mine !== streams.length) return;
       if (!server.up || !server.song) { this.fail(4); return this.refuse("NotSupportedError"); }
       Object.assign(this, { readyState: 4, duration: 200 });
@@ -60,7 +61,7 @@ class Media {
   get sounds() { return !this.paused && !this.error && this.readyState > 2; }
 }
 const audio = new Media();
-const settle = async () => { for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r)); };
+const settle = () => turns(20);
 // The 5-second health check runs when the test says so, and the clock can be moved on.
 const timers = new Map(), realNow = Date.now;
 let timerId = 0, ahead = 0;
@@ -169,7 +170,9 @@ def test_a_song_that_broke_off_goes_on_by_itself_when_the_server_is_back(engine)
 PAUSES = {
     "button": BREAKS_OFF + 'if (button === "Pause") togglePlay(); else did.pause();',  # Chromium's button says Play by then
     "lock screen": BREAKS_OFF + "did.pause();",
-    "headphones": BREAKS_OFF + "did.stop();",
+    "stop on the headphones": BREAKS_OFF + "did.stop();",
+    "headphones taken out": START + "await goesAway(100); audio.readyState = 2; audio.tell('waiting'); await settle(); audio.pause();",  # the phone pauses it
+    "a first song that was only put ready": "server.up = false; setList(album, 0, '', false);",
     "a song that never started": "server.up = false;" + START + "did.pause();",
     "while asking for the server": START + """
         let answer;
@@ -192,6 +195,7 @@ def test_a_sleep_timer_that_ends_while_the_server_is_away_keeps_the_song_stopped
     got = page(engine, "SLEEP.at = Date.now() + 15 * 60000;" + BREAKS_OFF + """
     ahead += 3600e3; await comesBack();
     audio.tell("timeupdate"); await settle();
+    await api("/api/jams"); await settle();
     return { ...now(), timer: SLEEP.at, button };
     """)
     assert got == {"sounds": False, "at": 100, "timer": 0, "button": "Play"}

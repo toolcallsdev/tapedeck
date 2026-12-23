@@ -2,9 +2,10 @@ import SwiftUI
 import TapeDeckKit
 
 /// Up Next, Apple Music's way (spec §13): four equal capsule toggles (Shuffle, Repeat, Autoplay, Sleep timer), on =
-/// a light capsule with a dark glyph; then "Continue Playing" and every song after this one in 56 pt rows with a
-/// reorder handle. Tap a row to play it, drag one (long press) to move it, swipe one away to take it out. The list
-/// fades out above the scrubber. Nothing here reads the clock, so a drag never fights a redraw.
+/// a light capsule with a dark glyph; then the playing song, "Continue Playing" and every song after this one in 56 pt
+/// rows with a reorder handle. Tap a row to play it, drag one (long press) to move it, swipe one away to take it out.
+/// Everything under the toggles scrolls: a small screen or large text leaves no height for a list under fixed headings.
+/// The list fades out above the scrubber. Nothing here reads the clock, so a drag never fights a redraw.
 struct NPUpNext: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -23,29 +24,7 @@ struct NPUpNext: View {
         let q = player.editableQueue
         VStack(alignment: .leading, spacing: 0) {
             modes(q, now).padding(.horizontal, NP.inset)
-            if let track = now.track {
-                Text("Playing").font(NP.section).foregroundStyle(.white)
-                    .padding(.horizontal, NP.inset).padding(.top, 20).padding(.bottom, 4)
-                    .accessibilityAddTraits(.isHeader)
-                NPQueueRow(track: track, playing: true, isPlaying: now.isPlaying)
-                    .padding(.leading, NP.inset).padding(.trailing, NP.inset - 8).frame(height: NP.rowH)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Continue Playing").font(NP.section).foregroundStyle(.white)
-                    .accessibilityAddTraits(.isHeader)
-                Text(continueLine(now.upcoming.count, autoplay: q?.autoplay ?? true))
-                    .font(NP.rowArtist).foregroundStyle(NP.secondary).lineLimit(1)
-            }
-            .padding(.horizontal, NP.inset)
-            .padding(.top, 16)
-            .padding(.bottom, 4)
-            if now.upcoming.isEmpty {
-                NPEmpty(symbol: "music.note.list", title: "Nothing Up Next",
-                        line: q?.autoplay == false ? "Turn on Autoplay to keep the music going."
-                                                   : "Autoplay adds songs like this one.")
-            } else {
-                list(NPQueueEntry.make(now.upcoming), q)
-            }
+            list(NPQueueEntry.make(now.upcoming), q, now)
         }
         .overlay(alignment: .top) {
             if let hint {
@@ -63,7 +42,7 @@ struct NPUpNext: View {
         }
     }
 
-    /// "3 songs · Autoplay on": what is queued and what happens after it (it stays above the list, clear of the fade).
+    /// "3 songs · Autoplay on": what is queued and what happens after it (above the songs, clear of the fade).
     private func continueLine(_ count: Int, autoplay: Bool) -> String {
         let songs = count == 0 ? "No songs" : count == 1 ? "1 song" : "\(count) songs"
         return "\(songs) \u{00B7} Autoplay \(autoplay ? "on" : "off")"
@@ -178,8 +157,37 @@ struct NPUpNext: View {
 
     // MARK: The list
 
-    private func list(_ entries: [NPQueueEntry], _ q: QueueController?) -> some View {
+    private func list(_ entries: [NPQueueEntry], _ q: QueueController?, _ now: NowPlayingModel.Now) -> some View {
         List {
+            Group {
+                if let track = now.track {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Playing").font(NP.section).foregroundStyle(.white)
+                            .padding(.horizontal, NP.inset).padding(.top, 16).padding(.bottom, 4)
+                            .accessibilityAddTraits(.isHeader)
+                        NPQueueRow(track: track, playing: true, isPlaying: now.isPlaying)
+                            .padding(.leading, NP.inset).padding(.trailing, NP.inset - 8).frame(height: NP.rowH)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Continue Playing").font(NP.section).foregroundStyle(.white)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(continueLine(entries.count, autoplay: q?.autoplay ?? true))
+                        .font(NP.rowArtist).foregroundStyle(NP.secondary).lineLimit(1)
+                }
+                .padding(.horizontal, NP.inset)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
+                if entries.isEmpty {
+                    NPEmpty(symbol: "music.note.list", title: "Nothing Up Next",
+                            line: q?.autoplay == false ? "Turn on Autoplay to keep the music going."
+                                                       : "Autoplay adds songs like this one.")
+                        .padding(.top, 20)
+                }
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets())
             ForEach(entries) { entry in
                 NPQueueRow(track: entry.track)
                     .contentShape(Rectangle())

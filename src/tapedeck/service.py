@@ -1657,7 +1657,9 @@ class Deck:
                     credit_ids = [a.get("id") if isinstance(a, dict) else None for a in credits]
                 else:
                     full = self.ytm.song(track["video_id"]).to_dict()
-                track = {**full, **{k: v for k, v in track.items() if v and (k != "artists" or artists_valid)}}
+                # An artist id that comes from here goes with the names from here: the sender's can be several in one text.
+                keep = artists_valid and (track.get("artist_id") or not full.get("artists"))
+                track = {**full, **{k: v for k, v in track.items() if v and (k != "artists" or keep)}}
             except Exception as e:
                 if not (isinstance(e, (LookupError, OSError, requests.RequestException))
                         or type(e).__module__.startswith("ytmusicapi")):

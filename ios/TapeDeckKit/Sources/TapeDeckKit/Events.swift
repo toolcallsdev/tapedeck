@@ -56,6 +56,37 @@ extension Client: EventSender {
     }
 }
 
+/// The hearts tapped on this phone since it opened, by video id. Every page asks here: a page's own copy of a song keeps the
+/// `liked` it was loaded with.
+public struct Hearts: Sendable {
+    private var tapped: [String: Bool] = [:]
+
+    public init() {}
+
+    public func isLiked(_ track: Track) -> Bool {
+        track.videoId.flatMap { tapped[$0] } ?? track.liked
+    }
+
+    public mutating func set(_ track: Track, _ liked: Bool) {
+        if let id = track.videoId { tapped[id] = liked }
+    }
+
+    /// The hearts the server knows of: a list asked for now may be older than the ones still waiting to be sent.
+    public func sent(waiting: [PendingEvent]) -> Hearts {
+        var known = self
+        for e in waiting { if let id = e.track.videoId { known.tapped[id] = nil } }
+        return known
+    }
+
+    /// Songs the server just sent. What they say counts, since another device may have changed a like; not for a heart that
+    /// changed after they were asked for (`asked`: what `sent` gave then).
+    public mutating func hear(_ songs: [Track], asked: Hearts) {
+        for t in songs {
+            if let id = t.videoId, let was = asked.tapped[id], tapped[id] == was { tapped[id] = t.liked }
+        }
+    }
+}
+
 /// One event waiting to be sent, and the account it belongs to.
 public struct PendingEvent: Codable, Equatable, Sendable {
     public var id: UUID
@@ -164,6 +195,33 @@ public final class Outbox: @unchecked Sendable {
         }
     }
 
+    /// Sends a like, unlike or dislike straight away and throws when it can't, for a page that then takes it back. While an
+    /// older one of the same song waits here, it waits behind that one instead: the server goes by the last one it hears.
+    public func send(_ track: Track, _ event: PlayEvent, through sender: EventSender) async throws(ClientError) {
+        let (who, older) = lock.withLock { (account, !opinions(on: track, by: account).isEmpty) }
+        guard !older else {
+            append(track, event)
+            await flush()
+            return
+        }
+        try await sender.event(track, event)
+        // The server keeps it under the time it arrived, so one tapped meanwhile that still waits may not name an earlier time.
+        lock.withLock {
+            let newer = opinions(on: track, by: who)
+            if newer.isEmpty { return }
+            for i in newer { queue[i].at = now() }
+            store.save(queue)
+        }
+    }
+
+    /// Where an account's likes, unlikes and dislikes of a song wait in `queue`. Called with the lock held.
+    private func opinions(on track: Track, by account: String?) -> [Int] {
+        queue.indices.filter {
+            let e = queue[$0]
+            return e.account == account && e.track.videoId == track.videoId && [PlayEvent.like, .unlike, .dislike].contains(e.event)
+        }
+    }
+
     /// Whether an event that failed this way may be accepted on a later try. Any other 4xx never will.
     static func retries(_ e: ClientError) -> Bool {
         switch e {
@@ -209,8 +267,13 @@ public final class Outbox: @unchecked Sendable {
                 return .unauthorized
             } catch {
                 if Self.retries(error) {
-                    lock.withLock { flushing = false }
-                    return .offline(error)
+                    // Another account may have signed in while this one's server gave no answer: its events go out now.
+                    let done: Bool = lock.withLock {
+                        if account == head.account { flushing = false }
+                        return !flushing
+                    }
+                    if done { return .offline(error) }
+                    continue
                 }
                 // Refused for good (or taken with an odd answer): done with it.
             }

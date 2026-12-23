@@ -275,9 +275,18 @@ impl App {
             rows.push(item(icon::EYE_SLASH, "Hide from agents", RowAct::Hide));
         }
         if let Some(job) = t.job.filter(|_| self.is_owner()) {
-            rows.push(w::menu_row(icon::UNDO, "Undo this download", th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
+            rows.push(w::menu_row(icon::UNDO, self.undo_label(job), th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
         }
         w::menu_box(rows)
+    }
+
+    /// Undoing a download deletes the file of every song that came with it: the first press says how many and asks.
+    pub(crate) fn undo_label(&self, job: i64) -> String {
+        if self.undo_confirm != Some(job) {
+            return "Undo this download".to_owned();
+        }
+        let n = self.library.ready().map_or(0, |l| l.iter().filter(|t| t.job == Some(job)).count());
+        format!("Delete {}?", super::profile::plural(n, "file"))
     }
 
     /// A song the app may be told to stop suggesting (one it can play, asked by a person).
@@ -328,8 +337,8 @@ impl App {
         w::menu_box(rows)
     }
 
-    /// "Add to playlist": "New playlist" (made with this song in it), then the newest playlists and the ones shared with
-    /// this person to edit. Both get at least half of the rows, so many of one kind don't hide the other.
+    /// "Add to playlist": "New playlist" (made with this song in it), then every playlist, and the ones shared with this
+    /// person to edit. More than fit scroll.
     pub(crate) fn add_to_menu<'a>(&'a self, t: &'a Track) -> El<'a> {
         let here = match &self.route {
             Route::MyPlaylist(id) => Some(id.as_str()),
@@ -337,9 +346,9 @@ impl App {
         };
         let own = self.my_playlists.ready().map_or(&[][..], |v| v.as_slice()).iter().map(|p| (p.id.as_str(), p.name.as_str()));
         let shared = self.social.with_me.iter().filter(|x| x.role == "editor").filter_map(|x| Some((x.id.as_deref()?, x.name.as_str())));
-        let shared: Vec<_> = shared.filter(|(id, _)| Some(*id) != here).collect();
-        let room = th::ADD_MENU_ROWS.saturating_sub(shared.len()).max(th::ADD_MENU_ROWS / 2);
-        let lists: Vec<_> = own.filter(|(id, _)| Some(*id) != here).take(room).chain(shared).take(th::ADD_MENU_ROWS).collect();
+        let lists: Vec<_> = own.chain(shared).filter(|(id, _)| Some(*id) != here).collect();
+        // Half a row at the end says that the list goes on.
+        let shown = if lists.len() > th::ADD_MENU_ROWS { th::ADD_MENU_ROWS as f32 - 0.5 } else { lists.len() as f32 };
         let mut rows: Vec<El<'a>> = vec![
             w::menu_head("Add to playlist"),
             w::menu_row(icon::PLUS, "New playlist", th::TEXT, Message::NewPlaylist(Some(t.clone()))),
@@ -347,7 +356,7 @@ impl App {
         if !lists.is_empty() {
             rows.push(w::menu_divider());
         }
-        rows.extend(lists.into_iter().map(|(id, name)| {
+        let lists = column(lists.into_iter().map(|(id, name)| {
             // Already holds this song: a tick, and picking it says so instead of adding it twice.
             let held = self.picker_has.as_ref().is_some_and(|(v, ids)| t.video_id.as_ref() == Some(v) && ids.contains(id));
             if held {
@@ -356,6 +365,13 @@ impl App {
                 w::menu_row(icon::PLAYLIST, name, th::TEXT, Message::AddToPlaylist(id.to_owned(), t.clone()))
             }
         }));
+        rows.push(
+            scrollable(lists)
+                .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
+                .width(Length::Fill)
+                .height(shown * th::MENU_ROW)
+                .into(),
+        );
         w::menu_box(rows)
     }
 

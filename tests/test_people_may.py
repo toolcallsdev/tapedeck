@@ -87,7 +87,8 @@ def test_a_download_waiting_in_line_is_refused_once_they_may_not(world, monkeypa
     """A long list queued yesterday doesn't go on filling the drive after the owner says no."""
     job = download(world.sara).json()["id"]
     may(world, "sara", download=False)
-    monkeypatch.setattr(service, "run_job", lambda *a, **k: pytest.fail("downloaded anyway"))
+    monkeypatch.setattr(service, "expand", lambda *a, **k: pytest.fail("looked up anyway"))
+    monkeypatch.setattr(service, "download", lambda *a: pytest.fail("downloaded anyway"))
     service._jobs.put((None, None))
     service._work()
     j = world.owner.ok("GET", "/api/jobs")[0]

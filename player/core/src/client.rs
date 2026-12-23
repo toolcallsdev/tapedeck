@@ -52,7 +52,7 @@ pub fn playlist_item_body(track: &Track) -> serde_json::Value {
 /// A slot past any real one: the server sorts by slot, so the song lands last.
 pub const PLAYLIST_END: f64 = 1e9;
 
-/// Longest a playlist read may take (the app polls these every 1.5 s while an import runs).
+/// Longest the server may be silent during a playlist read (the app polls these every 1.5 s while an import runs).
 /// Tests use a short one so the hung-server test runs fast.
 pub const POLL_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
@@ -68,6 +68,8 @@ pub fn with_scheme(base: &str) -> String {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// The same, for `get_polled`.
+    polls: reqwest::Client,
     base: Url,
     token: Option<String>,
 }
@@ -84,14 +86,13 @@ impl Client {
         }
         // The admin page lists devices by this name ("Tapedeck on Mac").
         let os = if cfg!(target_os = "macos") { "Mac" } else if cfg!(windows) { "Windows" } else { "Linux" };
-        let http = reqwest::Client::builder()
+        let http = || reqwest::Client::builder()
             .user_agent(format!("Tapedeck/{} ({os})", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(5))
             // A feed rebuild or a stream check paces YouTube Music calls and can pass 20 s; 120 s still ends a hung request.
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Ok(Self { http, base, token })
+            .timeout(std::time::Duration::from_secs(120));
+        let build = |b: reqwest::ClientBuilder| b.build().unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self { http: build(http()), polls: build(http().read_timeout(POLL_TIMEOUT)), base, token })
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -208,13 +209,10 @@ impl Client {
         }
     }
 
+    /// An account that can't sign in though the password was right (turned off) comes back in the server's own words.
     pub async fn login(&self, username: &str, password: &str) -> Result<Login, Error> {
-        self.send_json(
-            reqwest::Method::POST,
-            "api/login",
-            json!({ "username": username, "password": password }),
-        )
-        .await
+        let body = json!({ "username": username, "password": password });
+        self.ask(reqwest::Method::POST, "api/login", &[], Some(body)).await
     }
 
     /// `tz`: minutes behind UTC, so "Late night" is said at night where the listener is.
@@ -344,6 +342,20 @@ impl Client {
     /// No token needed: is there a tapedeck server at this address?
     pub async fn health(&self) -> Result<Health, Error> {
         self.http_get_open("api/health").await
+    }
+
+    /// Where a request to this address ends up, when that is another one: a proxy in front of the server often only sends http on
+    /// to https. Sign in there, because a password sent here crosses the network in plain text and may be lost with the redirect,
+    /// and the token is never passed on.
+    pub async fn moved_to(&self) -> Result<Option<String>, Error> {
+        let asked = self.url("api/health", &[]);
+        let resp = self.http.get(asked.clone()).send().await?;
+        let at = resp.url().clone();
+        if at == asked || (asked.scheme() == "https" && at.scheme() != "https") {
+            return Ok(None);
+        }
+        Self::decode::<Health>(resp).await?; // no password for a page that is not Tapedeck's
+        Ok(at.as_str().strip_suffix("/api/health").map(str::to_owned))
     }
 
     async fn http_get_open<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -775,15 +787,14 @@ impl Client {
         self.get_polled(&format!("api/my/playlists/{id}")).await
     }
 
-    /// A read the app repeats while an import runs: it ends after [`POLL_TIMEOUT`] so a hung request
-    /// can't hold the next poll back (it comes back as `Network`, like no answer at all).
+    /// A read the app repeats while an import runs: it ends after [`POLL_TIMEOUT`] without a byte so a hung request
+    /// can't hold the next poll back (it comes back as `Network`, like no answer at all). A long playlist on a slow
+    /// line may take longer than that to arrive.
     async fn get_polled<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        let mut req = self.http.get(self.url(path, &[]));
+        let mut req = self.polls.get(self.url(path, &[]));
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let req = req.timeout(POLL_TIMEOUT);
         Self::decode(req.send().await?).await
     }
 
@@ -890,6 +901,56 @@ mod tests {
         assert!(matches!(one, Err(Error::Network(_))), "{one:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
         hold.join().unwrap();
+    }
+
+    /// A long playlist over a slow line takes longer than a hung server gets, but it never stops arriving.
+    #[test]
+    fn a_long_playlist_opens_over_a_slow_line() {
+        use std::io::{Read, Write};
+        let items: Vec<_> = (0..400).map(|i| json!({ "id": i, "slot": i as f64, "track": { "title": format!("Song {i}"), "video_id": format!("{i:011}") } })).collect();
+        let body = json!({ "id": "td-1", "name": "Long", "state": "ready", "items": items }).to_string().into_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]);
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            for part in body.chunks(body.len() / 12) {
+                if s.write_all(part).is_err() {
+                    return; // the app hung up: the assert below says so
+                }
+                std::thread::sleep(POLL_TIMEOUT / 6);
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("t".into())).unwrap();
+        let got = rt.block_on(c.my_playlist("td-1"));
+        server.join().unwrap();
+        assert_eq!(got.map(|p| p.items.len()).map_err(|e| e.to_string()), Ok(400));
+    }
+
+    /// The password was right, but an admin turned the account off: the person reads the server's sentence.
+    #[test]
+    fn a_refused_sign_in_says_why() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !got.ends_with(b"}") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                got.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"error":"This account is turned off. Ask the person who runs this server."}"#;
+            write!(socket, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), None).unwrap();
+        let said = rt.block_on(c.login("sara", "right")).unwrap_err().to_string();
+        assert_eq!(said, "This account is turned off. Ask the person who runs this server.");
+        server.join().unwrap();
     }
 
     /// Typed without `http://`, an address used to parse as a scheme-only URL and the first API call panicked.

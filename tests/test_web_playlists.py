@@ -176,6 +176,7 @@ const api = async () => {
   if (!got) throw new Error("no answer");
   return [{ id: "td-1", name: "Road trip", created: 1, ...got }];
 };
+const loadLibrary = () => asked.push("likes");
 let shown = null, draws = 0, home = null;  // home: the box of Home's shortcuts, while Home is open
 const rows = () => libraryRows().slice(2).map((r) => [r.sub, r.art]), renderLibrary = () => { shown = rows(); draws++; };
 const nothing = () => {}, [tap, onRight, bars, playButton, syncPlays, markFrom, feedNow] = Array(7).fill(nothing);
@@ -214,7 +215,7 @@ def test_your_library_follows_an_import_to_its_end_on_any_page():
     """)
     coming = [["Playlist · importing…", []]]
     assert got == {"first": coming, "kept": coming, "shown": [["Playlist · 20 songs", ["a"]]], "again": 0,
-                   "asked": ["shared", "yours", "yours", "yours"]}, "the lists friends shared are not asked for again"
+                   "asked": ["shared", "yours", "yours", "yours", "likes"]}, "the likes it brought are, the lists friends shared are not"
 
 
 @needs_node

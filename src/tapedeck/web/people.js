@@ -346,7 +346,7 @@ function vAdminUser(account) {
           toast(r.signed_out ? `Password changed. ${plural(r.signed_out, "device")} signed out.` : "Password changed");
           await refresh();
         }) }, h("div", { class: "form-2" }, labelled("Password", pw), h("button", { type: "submit", class: "pill" }, "Set password"))))
-          : u.you ? sect("Password", "", h("p", { class: "muted" }, "To change your own password, run this on the server: ", h("code", { text: `tapedeck account password ${u.account}` }))) : null,
+          : u.you ? sect("Password", "", h("p", { class: "muted" }, "To change your own password, run this in a terminal on the server: ", h("code", { text: u.password_command }))) : null,
       ], [mayBox(u, path, refresh), access.length ? sect("Access", "", box(...access)) : null, sessions ? devicesBox(u, sessions, path, refresh) : null]),
     ];
   }, { old: "" });
@@ -401,7 +401,7 @@ function vAdminDownloads() {
     const row = setRow({ failed: "warning", undone: "arrow-counter-clockwise", done: "check-circle" }[j.status] || "download-simple", j.label || "Private download", [j.by, done, ago(j.created), j.error].filter(Boolean).join(" · "),
       busy && j.total ? meter(j.done / j.total) : chip(j.status, { done: "ok", failed: "bad" }[j.status] || ""),
       j.can_undo ? twoClickButton("Undo", `Delete ${plural(j.added, "file")}`, "pill small danger", "arrow-counter-clockwise", async () => {
-        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); refresh(); } catch (err) { toast(plainError(err), true); }
+        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); loadLibrary(); refresh(); } catch (err) { toast(plainError(err), true); }
       }) : null);
     row.classList.add(j.status);
     return row;

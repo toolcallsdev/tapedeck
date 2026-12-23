@@ -21,6 +21,8 @@ final class Player {
     /// Moves on whenever the songs after the current one change, so a page listing them draws again.
     private(set) var queueRevision = 0
     private(set) var hasPrevious = false
+    /// Goes up when a song runs out by itself. The sleep timer watches it: a song on repeat ends without `current` changing.
+    private(set) var songsEnded = 0
     /// A short line about a song that was skipped or couldn't play; it clears itself.
     private(set) var notice: String?
 
@@ -47,6 +49,12 @@ final class Player {
     @ObservationIgnored private var seekTarget: (to: Double, at: ContinuousClock.Instant)?
     private static let seekPatience: Duration = .seconds(2)
     @ObservationIgnored private var skipsInARow = 0
+    /// The current song's item failed. A failed item never plays again: the song has to be loaded afresh.
+    @ObservationIgnored private var loadFailed = false
+    /// The song that was loaded a second time because its stream answered fine after it had failed.
+    @ObservationIgnored private var retriedID: String?
+    /// Songs whose length the server is being asked for.
+    @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
     @ObservationIgnored private var resumeAfterInterruption = false
@@ -55,6 +63,8 @@ final class Player {
     /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
     @ObservationIgnored private var needsSessionActivation = true
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// When the song began, going by the lock screen, which counts on by itself from the last `updateNowPlaying`.
+    @ObservationIgnored var lockScreenStart = Date()
     /// The lock screen's cover, and the song it belongs to.
     @ObservationIgnored var artwork: (id: String, art: MPMediaItemArtwork)?
 
@@ -76,8 +86,9 @@ final class Player {
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init)
             MainActor.assumeIsolated {
-                // Headphones unplugged: iOS already paused the player; keep our state honest.
-                if reason == .oldDeviceUnavailable, let self, self.isPlaying { self.pause() }
+                // Headphones unplugged: iOS already paused the player; keep our state honest. With the queue at its end, Autoplay's
+                // next song must not start out loud either.
+                if reason == .oldDeviceUnavailable, let self { self.isPlaying ? self.pause() : self.queue.paused() }
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
             }
         })
@@ -114,7 +125,7 @@ final class Player {
     private func queueMoved(play: Bool) {
         queueRevision += 1
         loadCurrent()
-        if play { resume() } else if isPlaying { pause() }
+        if play { resume() } else if isPlaying { halt() }
     }
 
     /// Autoplay added songs behind the current one: hand the new next song to the engine.
@@ -150,6 +161,13 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// Loads the current song again and goes on where it stood.
+    private func reload() {
+        let resumeAt = time
+        loadCurrent()
+        if resumeAt > 0 { seek(to: resumeAt) }
+    }
+
     /// Everything about a new current song that is not the audio: the clock, the buttons, the artwork.
     private func songChanged(to track: Track) {
         current = track
@@ -157,6 +175,8 @@ final class Player {
         lastTick = nil
         seekTarget = nil
         songListened = 0
+        loadFailed = false
+        if track.videoId != retriedID { retriedID = nil }
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
@@ -173,7 +193,9 @@ final class Player {
 
     /// Tells the engine which song follows the current one. Runs after every change to the queue or the audio route.
     private func prepareNext() {
-        guard music.currentID != nil else { return }
+        askLength(queue.current)
+        askLength(queue.next)
+        guard music.currentID != nil, !loadFailed else { return }
         let crossfade = PlaybackSettings.crossfade(defaults)
         guard crossfade > 0 || PlaybackSettings.isGapless(defaults), let next = queue.next, let song = deckSong(next, playing: false) else {
             music.prepare(next: nil, overlap: 0)
@@ -182,6 +204,25 @@ final class Player {
         let overlap = CrossfadeRules.overlap(trigger: .naturalEnd, setting: crossfade, outgoingDuration: duration,
                                              incomingDuration: Double(next.duration ?? 0), incomingReady: true, airPlay: Self.onAirPlay)
         music.prepare(next: song, overlap: overlap)
+    }
+
+    /// The server lists some songs without a length (a Home row, a like imported by an older server), and the stream's header can
+    /// say twice the real one. So the server is asked for it, and the song ends there even if it is already playing. A download
+    /// keeps the answer for when there is no connection.
+    private func askLength(_ track: Track?) {
+        guard !Self.demo, let track, (track.duration ?? 0) <= 0, let id = track.videoId, let client,
+              askingLength.insert(id).inserted else { return }
+        Task {
+            defer { askingLength.remove(id) }
+            var known = DownloadStore.shared.index.entry(id)?.track.duration
+            if (known ?? 0) <= 0 { known = (try? await client.listenAlongTrack(id))?.duration }
+            guard let length = known, let end = StreamEndRules.end(serverDuration: length) else { return }
+            DownloadStore.shared.setLength(length, of: id)
+            queue.setLength(length, of: id)
+            if current?.videoId == id { current?.duration = length }
+            music.setEnd(end, of: id)
+            upcomingChanged()
+        }
     }
 
     /// The phone is playing to an AirPlay speaker. Songs hand over gaplessly there; the two-player fade stays off.
@@ -210,6 +251,7 @@ final class Player {
 
     /// The deck moved on to the queued song by itself (gapless or a crossfade).
     private func songAdvanced(to id: String) {
+        songsEnded += 1
         queue.finished()
         queueRevision += 1
         guard let track = queue.current, track.videoId == id else { loadCurrent(); return }   // the queue disagrees: play its song
@@ -222,10 +264,11 @@ final class Player {
 
     /// A song reached its end with nothing queued behind it: the next song loads, or the queue stops at the end.
     private func songEnded() {
+        songsEnded += 1
         if queue.finished() {
             loadCurrent()
         } else {
-            pause()
+            halt()
             seek(to: 0)
         }
     }
@@ -233,12 +276,11 @@ final class Player {
     /// A song that can't load (a kept copy that won't play, a dead link) shouldn't leave the player silent.
     private func itemFailed() {
         guard let track = current, let id = track.videoId else { return }
+        loadFailed = true
         if let url = music.currentURL, url.isFileURL {
             cache.remove(id)   // a kept copy that won't play is forgotten, so the song streams instead
             DownloadStore.shared.remove(id)   // so is a download that won't play
-            let resumeAt = time
-            loadCurrent()
-            if resumeAt > 0 { seek(to: resumeAt) }
+            reload()
             return
         }
         explainFailure(track)
@@ -256,6 +298,8 @@ final class Player {
         if isPlaying, seconds > 0.5 { startCheck?.cancel() }
         lastTick = seconds
         time = seconds
+        // The first sound can come seconds after Play, and a song can wait for the network: the lock screen counted on meanwhile.
+        if isPlaying, abs(Date().timeIntervalSince(lockScreenStart) - seconds) > 1 { updateNowPlaying() }
         if isPlaying, seconds > 0 { queue.playing() }
         queue.progress(position: seconds, duration: duration)
         // Safety net: the item's end time should have ended the song; if the stream runs on past it, end it here.
@@ -284,15 +328,24 @@ final class Player {
     func resume() {
         guard current != nil else { return }
         activateAudioSession()
+        if loadFailed { reload() }
         music.play()
         isPlaying = true
         runDemoClock()
         updateNowPlaying()
     }
 
+    /// The listener, the sleep timer, a call or unplugged headphones: nothing starts by itself after this, until Play.
     func pause() {
+        queue.paused()
+        halt()
+    }
+
+    /// Nothing to play just now. Unlike after `pause`, a song that is still being looked for starts when it comes.
+    func halt() {
         music.pause()
         isPlaying = false
+        resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
         lastTick = nil
         updateNowPlaying()
     }
@@ -345,8 +398,10 @@ final class Player {
     /// A call or Siri pauses; when it ends and iOS says to, the song carries on.
     private func interrupted(_ type: AVAudioSession.InterruptionType?, _ options: AVAudioSession.InterruptionOptions) {
         guard current != nil else { return }
-        if type == .began { needsSessionActivation = true }
-        if type == .began, isPlaying { pause(); resumeAfterInterruption = true }
+        if type == .began {
+            needsSessionActivation = true
+            if isPlaying { pause(); resumeAfterInterruption = true } else { queue.paused() }
+        }
         if type == .ended, resumeAfterInterruption, options.contains(.shouldResume) { resume() }
         if type == .ended { resumeAfterInterruption = false }
     }
@@ -369,9 +424,9 @@ final class Player {
         notice = nil
     }
 
-    /// Skip to the next song with a notice; stop after three in a row or at the end of the queue.
+    /// Skip to the next song with a notice; stop after three in a row, at the end of the queue, or to wait for the friend's next song.
     private func streamFailed(_ track: Track, _ problem: String) {
-        switch TransportRules.failureAction(hasNext: queue.canSkipForward, skippedInARow: skipsInARow) {
+        switch TransportRules.failureAction(hasNext: queue.canSkipForward && !queue.holdsAtEnd, skippedInARow: skipsInARow) {
         case .skip:
             skipsInARow += 1
             showNotice("Skipped “\(track.title)”. \(problem)")
@@ -379,7 +434,7 @@ final class Player {
         case .stop:
             skipsInARow = 0
             showNotice("Couldn't play “\(track.title)”. \(problem)", seconds: 12)
-            pause()
+            halt()
         }
     }
 
@@ -410,14 +465,21 @@ final class Player {
         }
     }
 
-    /// Asks the stream why it failed: the server's own words, or "can't reach the server".
+    /// Asks the stream why it failed: the server's own words, or "can't reach the server". If it answers fine by now the song is
+    /// loaded once more, and skipped only when that fails too.
     private func explainFailure(_ track: Track) {
         guard !Self.demo, let id = track.videoId, let client else { return }
         let url = client.streamURL(id)
         Task {
-            let problem = await Self.streamProblem(url) ?? "Can't reach the server."
-            guard current?.videoId == id else { return }
-            streamFailed(track, problem)
+            let problem: String?
+            do { problem = try await Self.streamProblem(url) } catch { problem = "Can't reach the server." }
+            guard current?.videoId == id, loadFailed else { return }
+            if problem == nil, retriedID != id {
+                retriedID = id
+                reload()
+            } else {
+                streamFailed(track, problem ?? "It didn't load.")
+            }
         }
     }
 
@@ -429,13 +491,13 @@ final class Player {
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let problem = await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
+            guard let problem = try? await Self.streamProblem(url), self.current?.videoId == id, self.time < 0.5 else { return }
             self.streamFailed(track, problem)
         }
     }
 
-    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine, or the network is down.
-    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async -> String? {
+    /// Asks the stream for its first bytes to learn why it won't play. nil: it answers fine. Throws when the server can't be reached.
+    nonisolated static func streamProblem(_ url: URL, timeout: TimeInterval = 25) async throws -> String? {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
@@ -445,8 +507,6 @@ final class Player {
             return TransportRules.errorMessage(status: code, body: data)
         } catch let error as URLError where error.code == .timedOut {
             return "The server didn't start the stream in time."
-        } catch {
-            return nil
         }
     }
 }

@@ -1,6 +1,7 @@
 """Bringing a whole library over: Spotify, Apple Music and Google Takeout account exports."""
 import random
 import threading
+import time
 
 import pytest
 import requests
@@ -676,6 +677,33 @@ def test_a_takeout_in_another_language_is_recognised_by_its_rows():
     assert lib.artists == [{"name": "L'Artiste", "artist_id": "UCartist0000000000000001"}]
 
 
+def test_the_videos_you_uploaded_are_not_songs_you_like():
+    # Google's own columns: developers.google.com/data-portability/schema-reference/youtube
+    me = "UC" + "m" * 22
+    files = {
+        "Takeout/y/video metadata/videos.csv":
+            "Video ID,Approx Duration (ms),Video Audio Language,Video Category,Video Description (Original),Channel ID,"
+            "Video Title (Original),Privacy,Video State,Video Create Timestamp\n"
+            f"hhhhhhhhhh1,213000,en,People & Blogs,Our garden party,{me},Garden party,Private,Processed,2019-06-01T10:00:00+00:00\n",
+        "Takeout/y/video metadata/video texts.csv":
+            "Video ID,Create Time,Description Text Segments,Title Text Segments,Update Time\n"
+            "hhhhhhhhhh1,2019-06-01T10:00:00+00:00,Our garden party,Garden party,2019-06-01T10:00:00+00:00\n",
+        "Takeout/y/music (library and uploads)/music library songs.csv":
+            "Video ID,Song Title,Album Title,Artist Name 1\naaaaaaaaaaa,1979,Mellon Collie,The Smashing Pumpkins\n",
+    }
+    lib = exports.read(exports.Export.from_files({k: v.encode() for k, v in files.items()}))
+    assert ([(t.video_id, t.title) for t in lib.likes], lib.playlists) == ([("aaaaaaaaaaa", "1979")], [])
+
+
+def test_a_playlist_file_name_made_to_be_slow_is_read_in_no_time():
+    files = {f"Takeout/y/playlists/{'-' * 20_000}x.csv": b"Video ID,Playlist Video Creation Timestamp\naaaaaaaaaaa,2024\n",
+             "Takeout/y/playlists/Road - trip--videos.csv": b"Video ID,Playlist Video Creation Timestamp\naaaaaaaaaaa,2024\n"}
+    began = time.process_time()
+    lib = exports.read(exports.Export.from_files(files))
+    assert time.process_time() - began < 0.4
+    assert "Road - trip" in [p.name for p in lib.playlists]
+
+
 def test_video_ids_are_ascii_and_odd_values_are_coerced():
     files = {"Takeout/x/playlists/Mix-videos.csv": "Video ID,Playlist Video Creation Timestamp\n"
                                                    "ééééééééééé,2024\naaaaaaaaaaa,2024\n".encode(),
@@ -870,6 +898,14 @@ def test_imported_likes_are_taste_not_listening_history(deck_env, tmp_path):
     s.settle_items(iid, [(it, {"video_id": f"liked{n:06d}", "title": f"L{n}"}) for n, it in enumerate(s.pending_items(iid, 5))])
     assert [h["event"] for h in s.history(100)] == ["play"], "History shows what you played"
     assert len(s.liked()) == 5, "the likes still count"
+
+
+def test_an_imported_like_keeps_the_length_of_its_match(deck_env, tmp_path):
+    """The iPhone ends a song at the server's length: YouTube's stream claims twice the real one."""
+    s = Store(tmp_path / "t.db")
+    iid = s.start_import("spotify", [], [{"title": "L", "artists": ["X"]}], [])
+    s.settle_items(iid, [(s.pending_items(iid, 1)[0], {"video_id": "liked000000", "title": "L", "duration": 215})])
+    assert [t["duration"] for t in s.liked_tracks()] == [215]
 
 
 def test_imported_likes_keep_one_order_whatever_batches_they_came_in(ytm, monkeypatch):

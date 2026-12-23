@@ -1,6 +1,6 @@
 //! The session a person signed in with (server address + token) on a Mac, as a file the owner alone can read:
 //! `~/Library/Application Support/tapedeck/session`, mode 0600. Other systems keep it in their credential store,
-//! and in such a file in the app's support folder only when that store can't keep it.
+//! and in such a file in the app's support folder only when that store can't keep it. The Backrooms link is kept the same way.
 //! It is for another computer's server (remote mode), or a password sign-in to this computer's own (local mode).
 //!
 //! It used to live only in the Keychain. The app is signed ad hoc, so every new build looked like a different
@@ -73,6 +73,8 @@ pub struct Connection {
     /// The answer to "share the link with the signed-in server?" when that server is not this computer's own.
     /// `None` until asked. Kept in the record of the music account (server + token) it was asked for.
     pub server_share: Option<bool>,
+    /// That account whatever its session (`person`), once the server said who it is: a new session of it gets the link back.
+    pub account: Option<String>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -80,55 +82,71 @@ impl std::fmt::Debug for Connection {
 }
 
 fn account(client: &tapedeck_core::Client) -> Option<String> {
+    Some(on_server(client, client.token()?))
+}
+
+/// The music account `id` on the client's server. `None` for an empty id: the server hasn't said which it is.
+pub fn person(client: &tapedeck_core::Client, id: &str) -> Option<String> {
+    (!id.is_empty()).then(|| on_server(client, id))
+}
+
+fn on_server(client: &tapedeck_core::Client, what: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(client.url("", &[]).as_str());
     hash.update([0]);
-    hash.update(client.token()?);
-    Some(format!("{:x}", hash.finalize()))
+    hash.update(what);
+    format!("{:x}", hash.finalize())
 }
 
 fn backrooms_entry() -> Option<keyring::Entry> {
     keyring::Entry::new("tapedeck", "backrooms").ok()
 }
 
-pub fn load_connection(client: &tapedeck_core::Client) -> Option<Connection> {
+/// The saved link, and whether this session saved it. If not, `Connection::account` says whose it is.
+pub fn load_connection(client: &tapedeck_core::Client) -> Option<(Connection, bool)> {
     let owner = account(client)?;
-    let raw = if cfg!(target_os = "macos") {
-        fs::read_to_string(crate::support_file("backrooms")?).ok()?
-    } else {
-        backrooms_entry()?.get_password().ok()?
+    // Except on a Mac the file is there only when the credential store refused the last change, so it is the newer one.
+    let raw = match fs::read_to_string(crate::support_file("backrooms")?) {
+        Ok(raw) => raw,
+        Err(_) if cfg!(target_os = "macos") => return None,
+        Err(_) => backrooms_entry()?.get_password().ok()?,
     };
     from_record(&raw, &owner)
 }
 
-/// The saved link, only for the music account (`account`) that saved it.
-fn from_record(raw: &str, owner: &str) -> Option<Connection> {
+/// The saved link, for the session (`account`) that saved it, or with the account it belongs to.
+fn from_record(raw: &str, owner: &str) -> Option<(Connection, bool)> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    if value["owner"].as_str()? != owner { return None; }
+    let ours = value["owner"].as_str()? == owner;
+    let account = value["account"].as_str().map(str::to_owned);
+    if !ours && account.is_none() { return None; }
     let mut credentials = parse(raw)?;
     credentials.base = tapedeck_core::backrooms::trusted_origin(&credentials.base)?;
-    Some(Connection {
+    let link = Connection {
         credentials,
         username: value["username"].as_str()?.into(),
         paused: value["paused"].as_bool()?,
         server_share: value["serverShare"].as_bool(),
-    })
+        account,
+    };
+    Some((link, ours))
 }
 
 pub fn save_connection(client: &tapedeck_core::Client, connection: Option<&Connection>) -> bool {
     let raw = record(account(client), connection);
-    if cfg!(target_os = "macos") {
-        crate::support_file("backrooms").is_some_and(|path| write(&path, &raw).is_ok())
-    } else {
-        backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok())
+    let Some(file) = crate::support_file("backrooms") else { return false };
+    if !cfg!(target_os = "macos") && backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok()) {
+        let _ = fs::remove_file(file);
+        return true;
     }
+    write(&file, &raw).is_ok()
 }
 
 fn record(owner: Option<String>, connection: Option<&Connection>) -> String {
     match connection {
         Some(c) => serde_json::json!({"owner":owner, "username":c.username, "paused":c.paused,
-            "serverShare":c.server_share, "base":c.credentials.base, "token":c.credentials.token}).to_string(),
+            "serverShare":c.server_share, "account":c.account, "base":c.credentials.base, "token":c.credentials.token}).to_string(),
         None => "{}".into(),
     }
 }
@@ -179,9 +197,10 @@ mod tests {
                 username: "alice".into(),
                 paused: true,
                 server_share: Some(true),
+                account: None,
             };
             let raw = record(Some(friend.clone()), Some(&link));
-            let back = from_record(&raw, &friend).unwrap();
+            let back = from_record(&raw, &friend).unwrap().0;
             assert_eq!((back.username.as_str(), back.paused, back.server_share), ("alice", true, Some(true)));
             assert_eq!(back.credentials, link.credentials);
             // Another server with the same token, or the same server with another token: nothing, not even the answer.
@@ -190,8 +209,15 @@ mod tests {
             }
             // A link saved before the question existed has no answer yet.
             let old = r#"{"owner":"OWNER","username":"alice","paused":false,"base":"https://thebackrooms.app","token":"br_app_x"}"#;
-            assert_eq!(from_record(&old.replace("OWNER", &friend), &friend).unwrap().server_share, None);
+            assert_eq!(from_record(&old.replace("OWNER", &friend), &friend).unwrap().0.server_share, None);
             assert!(from_record("{}", &friend).is_none());
+            // Once the server said who it is, another session of theirs finds it too, marked as not its own.
+            let (home, new) = (client(base, "t1"), client(base, "t2"));
+            let raw = record(Some(friend.clone()), Some(&Connection { account: person(&home, "maya"), ..link }));
+            assert!(from_record(&raw, &friend).unwrap().1);
+            let (back, ours) = from_record(&raw, &account(&new).unwrap()).unwrap();
+            assert!(!ours && back.account == person(&new, "maya"));
+            assert!(back.account != person(&new, "sara") && back.account != person(&client(elsewhere, "t1"), "maya"));
         }
     }
 

@@ -545,7 +545,7 @@ pub const SKEL_ROWS: usize = 6;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;
-/// Playlists the "Add to playlist" menu lists before "New playlist".
+/// Playlists the "Add to playlist" menu shows at once, under "New playlist"; the rest scroll.
 pub const ADD_MENU_ROWS: usize = 8;
 /// How often a playlist reloads while its import runs.
 pub const PLAYLIST_POLL_MS: u64 = 1500;

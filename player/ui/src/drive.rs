@@ -854,10 +854,106 @@ fn a_song_turned_down_leaves_what_is_still_to_come() {
     let made_again = d.app.feed.ready().cloned().unwrap();
     let _ = d.app.update(Message::PlayShelf(0, 0));
     let _ = d.app.update(Message::Go(Route::History));
-    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 1, "the server is asked for Home at once");
+    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 2, "the server is asked for Home and Profile at once");
     let _ = d.app.update(Message::FeedLoaded(0, d.app.feed_seq, Ok(made_again)));
     no(&mut d, "genius-mix2");
     assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
+}
+
+/// Where this computer has no server of its own, the sign-in form leads back to setting one up on it.
+#[test]
+fn the_sign_in_form_leads_back_to_a_server_on_this_computer() {
+    let link = "Set up Tapedeck on this computer instead";
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    d.app.route = Route::Login;
+    d.settle();
+    assert!(d.find(link).is_empty(), "it has one");
+    d.app.can_set_up_here = true;
+    d.settle();
+    d.shot("sign-in");
+    let mut out = Vec::new();
+    d.at = mouse::Cursor::Available(d.at_text(link));
+    let mut ui = UserInterface::build(d.app.view(), d.size, std::mem::take(&mut d.cache), &mut d.r);
+    for e in [iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left), iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)] {
+        let _ = ui.update(&[Event::Mouse(e)], d.at, &mut d.r, &mut clipboard::Null, &mut out);
+    }
+    d.cache = ui.into_cache();
+    assert!(matches!(out[..], [Message::SetUpHere]), "{out:?}");
+}
+
+/// Continue with a link the server refuses (a playlist that is still private) goes on, and the next steps say why nothing was
+/// imported. Tapedeck itself says it when the welcome was closed before the answer.
+#[test]
+fn a_link_refused_after_continue_is_said() {
+    let said = "YouTube Music won't show this playlist: it's private or it doesn't exist. In YouTube Music, set its privacy to Public or Unlisted.";
+    let line = format!("Can't import that link: {said}");
+    for closed_first in [false, true] {
+        let mut d = Drive::new(Size::new(980.0, 660.0));
+        d.app.client = answering("400 Bad Request", serde_json::json!({ "error": said })).0;
+        let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+        let refused = run(d.app.update(Message::Onboard(Ob::Next)), 1).remove(0);
+        if closed_first {
+            let _ = d.app.update(Message::Onboard(Ob::Finish));
+            let _ = d.app.update(refused);
+            assert!(toast_is(&d.app, &line), "{:?}", d.app.toast);
+            continue;
+        }
+        let _ = d.app.update(refused);
+        for step in [Step::Phone, Step::Done] {
+            assert_eq!(d.app.onboarding_step(), Some(step));
+            d.frame();
+            d.shot(&format!("refused-{step:?}"));
+            assert_eq!(d.find(&line).len(), 1, "{step:?}");
+            let _ = d.app.update(Message::Onboard(Ob::Next));
+        }
+    }
+}
+
+/// Spotify shows an app without an account the first 100 songs of a playlist: the welcome doesn't call that every song, and
+/// the playlist's page says it too, like for one imported from the search pane.
+#[test]
+fn a_cut_off_playlist_from_the_welcome_says_so() {
+    let mut d = Drive::new(Size::new(980.0, 660.0));
+    let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+    let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+    let _ = d.app.update(Message::Onboard(Ob::Import));
+    let _ = d.app.update(answer(&d.app, Ob::Imported(Ok(started("td-1", 100, true)))));
+    for (missed, line) in [
+        (0, "The first 100 songs are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+        (2, "2 of them aren't in the catalog; the rest are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+    ] {
+        let _ = d.app.update(answer(&d.app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 100 - missed, missed)))));
+        d.frame();
+        d.shot(&format!("cut-off-{missed}"));
+        assert_eq!(d.find(line).len(), 1, "{line}");
+    }
+    let _ = d.app.update(Message::Onboard(Ob::Finish));
+    let _ = d.app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+    let _ = d.app.update(page(&d.app, "td-1", Ok(my_list("td-1", "ready", 100, 0))));
+    assert_eq!(d.app.playlist_notes(), [Note::Truncated]);
+}
+
+/// The app's own server has no `tapedeck` command to type: your own page under Manage server hands out the one that works.
+#[test]
+fn your_own_page_hands_out_the_command_that_sets_your_password() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    d.app.admin.tab = crate::admin::Tab::Users;
+    d.app.admin.open = Some("owner".into());
+    for (command, buttons) in [(None, 0), (Some("tapedeck account password owner"), 1)] {
+        let me = serde_json::json!({ "account": "owner", "display_name": "Maya", "role": "owner", "you": true, "can": {"edit": true}, "password_command": command });
+        d.app.admin.users = Load::Ready(vec![serde_json::from_value(me).unwrap()]);
+        d.settle();
+        assert_eq!(d.find("Copy command").len(), buttons, "an older server sends no command");
+    }
+    d.shot("own-page");
+    let copy = d.at_text("Copy command");
+    d.click(copy);
+    assert!(toast_is(&d.app, "Command copied"), "{:?}", d.app.toast);
 }
 
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
@@ -900,10 +996,32 @@ fn a_playlist_shared_for_editing_is_in_the_add_menu() {
         let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
         assert!(in_menu("Road trip"), "beside {own} of their own");
         assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
-        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own);
         let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
         assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
     }
+}
+
+/// The "Add to playlist" menu holds every playlist. It gets no taller for that: the older ones are a scroll away.
+#[test]
+fn an_older_playlist_is_a_scroll_away_in_the_add_menu() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let mine = lists(&d.app, Ok((0..30).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+    let _ = d.app.update(mine);
+    let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+    let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+    d.settle();
+    d.shot("add-menu-30");
+    let _ = d.app.update(Message::PickerHas("more1".into(), Ok(vec!["td-29".into()])));
+    // Home and the sidebar have these names too: below and right of where the menu opened are only its own.
+    let mut row = |what: &str| d.find(what).into_iter().find(|r| r.x > 400.0 && r.y > 400.0).unwrap_or_else(|| panic!("{what} can't get a song")).center();
+    let (newest, oldest) = (row("Mine 0"), row("Mine 29"));
+    d.move_to(newest);
+    d.wheel(0.0, -5000.0);
+    d.shot("add-menu-30-end");
+    // At its end the last row is where the menu ends.
+    d.click(Point::new(oldest.x, 400.0 + (th::ADD_MENU_ROWS as f32 + 1.0) * th::MENU_ROW));
+    assert_eq!(d.app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some("Already in Mine 29"));
 }
 
 /// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
@@ -1174,6 +1292,24 @@ fn every_row_of_the_command_pane_can_be_reached() {
     assert_eq!((new, scrolled, typed, pasted), ([true; 2], true, true, true), "(new results, by the wheel, typing on, pasting)");
 }
 
+/// A search that failed says so in the command pane, also where "Paste a playlist link" is in the list.
+#[test]
+fn a_failed_search_says_so_in_the_pane() {
+    const SAID: &str = "Search failed: YouTube Music didn't answer";
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::CommandPalette(true));
+    let _ = d.app.update(Message::SearchInput("abba".into()));
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("YouTube Music didn't answer".into())));
+    d.settle();
+    d.shot("pane-failed");
+    assert!(!d.find("Paste a playlist link").is_empty());
+    assert_eq!(d.find(SAID).len(), 1);
+    // Not under a link that is pasted next: nothing is searched for then.
+    let _ = d.app.update(Message::SearchInput("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into()));
+    d.settle();
+    assert!(d.find(SAID).is_empty());
+}
+
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has
 /// closed and after Back, shows results or that there are none, never the grey rows of a search on its way.
 #[test]
@@ -1199,6 +1335,18 @@ fn the_search_page_does_not_wait_for_a_pasted_link() {
         let _ = d.app.update(Message::Back);
         assert_eq!(d.find("Search for music").len(), 1, "{link}, after Back");
     }
+}
+
+/// The server sends Profile twelve playlists and how many there are: that number is the one under the name.
+#[test]
+fn profile_says_how_many_playlists_there_are() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let cards: Vec<_> = (0..12).map(|n| serde_json::json!({ "id": format!("td-{n}"), "name": format!("Mix {n}"), "count": 1 })).collect();
+    let sent = serde_json::json!({ "account": "sara", "display_name": "Sara", "stats": {}, "playlist_count": 40, "playlists": cards });
+    d.app.route = Route::Profile;
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(serde_json::from_value(sent).unwrap())));
+    d.settle();
+    assert_eq!(d.find("40 playlists").len(), 1, "it says {} times 12 playlists", d.find("12 playlists").len());
 }
 
 /// Nothing on a resting page asks for another frame: an idle app costs no power.

@@ -101,6 +101,17 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(p.recent[0].track.videoId, "lmnopqrstuv")
     }
 
+    /// The server may send only the first twelve playlists, with the number of all of them beside.
+    func testProfileCountsThePlaylistsItWasNotSent() throws {
+        let cards = (1...12).map { #"{"id": "td-\#($0)", "name": "List \#($0)"}"# }.joined(separator: ",")
+        func count(_ extra: String) throws -> Int {
+            let json = #"{"account": "sam", "display_name": "Sam", "stats": {}, \#(extra)"playlists": [\#(cards)]}"#
+            return try Client.decoder.decode(Profile.self, from: Data(json.utf8)).playlistCount
+        }
+        XCTAssertEqual(try count(#""playlist_count": 15, "#), 15)
+        XCTAssertEqual(try count(""), 12)
+    }
+
     func testAProfileWithNothingPlayedDecodes() throws {
         let p = try Client.decoder.decode(Profile.self, from: Data(#"{"account":"sam","display_name":"sam","stats":{}}"#.utf8))
         XCTAssertEqual(p.stats, ProfileStats())
@@ -157,6 +168,14 @@ final class ProfileTests: XCTestCase {
         let east = try XCTUnwrap(TimeZone(secondsFromGMT: 3600))
         XCTAssertEqual(HistoryEntry.lines(Array(list.prefix(3)), now: day + 7200, zone: east), [.day("Today"), .entry(0), .entry(1), .entry(2)])
         XCTAssertEqual(HistoryEntry.lines([], now: day, zone: utc), [])
+    }
+
+    func testHistoryPutBackIsWhereItWas() {
+        let list = [(4, 50.0), (3, 40.0), (2, 40.0), (1, 10.0)].map { HistoryEntry(id: $0.0, ts: $0.1, title: "t", event: "play") }
+        XCTAssertEqual(HistoryEntry.putBack(list, in: []), list, "all of it, after a clear that failed")
+        let one = HistoryEntry.putBack([list[2]], in: [list[0], list[3]])
+        XCTAssertEqual(HistoryEntry.putBack([list[1]], in: one), list, "two single ones, in any order")
+        XCTAssertEqual(HistoryEntry.putBack([list[1]], in: list), list, "the page was read again meanwhile and has it already")
     }
 
     // MARK: what each call sends

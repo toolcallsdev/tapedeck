@@ -1695,7 +1695,7 @@ impl App {
         })
     }
 
-    /// An import is matching on the server: the Import page polls it.
+    /// An import is matching on the server: polled on every page, since Your Library shows what it brings.
     pub(crate) fn import_running(&self) -> bool {
         self.import.ready().and_then(|j| j.as_ref()).is_some_and(ImportJob::running)
     }
@@ -4157,7 +4157,8 @@ impl App {
                     self.import_note = None;
                     self.import_skipped = skipped;
                     self.import = Load::Ready(Some(*job));
-                    Task::none()
+                    // Its playlists are on the server already, still importing; `PlaylistPoll` follows them from there.
+                    self.load_my_playlists()
                 }
                 Err((true, e)) => self.failed_or_signed_out(e, |a, e| a.import_note = Some((true, e))),
                 Err((false, e)) => {
@@ -4168,6 +4169,7 @@ impl App {
             Message::ImportLoaded(session, _) if session != self.import_session => Task::none(), // signed out since
             Message::ImportLoaded(_, r) => {
                 self.import_polling = false;
+                let ran = self.import_running();
                 match r {
                     Ok(j) => self.import = Load::Ready(j.map(|b| *b)),
                     // A failed poll keeps what is on screen and the next tick tries again; signed out still signs out.
@@ -4177,7 +4179,8 @@ impl App {
                     }
                     Err(e) => return self.failed_or_signed_out(e, |a, e| a.import = Load::Failed(e)),
                 }
-                Task::none()
+                // Over: Your Library shows what it brought, the likes too.
+                if ran && !self.import_running() { Task::batch([self.load_my_playlists(), self.load_sidebar()]) } else { Task::none() }
             }
             Message::ImportPoll(_) if self.import_polling => Task::none(), // the last answer hasn't come back yet
             Message::ImportPoll(_) => self.load_import(),
@@ -6046,7 +6049,7 @@ impl App {
             _ => None,
         });
         let mut subs = vec![keys];
-        if self.route == Route::Import && self.import_running() {
+        if self.import_running() && self.offline.is_none() {
             subs.push(iced::time::every(Duration::from_millis(th::IMPORT_POLL_MS)).map(Message::ImportPoll));
         }
         if let Some(ms) = self.tick_interval_ms() {

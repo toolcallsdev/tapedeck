@@ -224,3 +224,16 @@ def test_an_import_is_not_followed_after_signing_out():
     console.log(JSON.stringify(asked));
     """)
     assert got == ["shared", "yours"]
+
+
+@needs_node
+def test_a_shared_playlist_you_remove_leaves_your_library_at_once():  # the lists friends shared can take seconds to come again
+    social = (APP.parent / "social.js").read_text()
+    got = library(re.search(r"^async function leavePlaylist\(.*?^}$", social, re.MULTILINE | re.DOTALL)[0] + """
+    const location = { hash: "#/my/td-9" }, PHONE = () => false, said = [], toast = (m) => said.push([m, shown]);
+    SOCIAL.withMe = [{ id: "td-9", name: "Mix", by: { name: "Omar" }, covers: [] }];
+    answers = [{}, { state: "ready", count: 8, covers: ["a"] }];  // the removal, then your own playlists
+    await leavePlaylist({ id: "td-9", name: "Mix" });
+    console.log(JSON.stringify(said));
+    """)
+    assert got == [["Mix is out of your library", [["Playlist · 8 songs", ["a"]]]]]

@@ -214,6 +214,7 @@ const copyJoined = (d) => saveCopy(`/api/social/playlists/${encodeURIComponent(d
 async function leavePlaylist(d) {
   try {
     await api(`/api/social/playlists/${encodeURIComponent(d.id)}/membership`, { method: "DELETE" });
+    SOCIAL.withMe = SOCIAL.withMe.filter((p) => p.id !== d.id);
     await loadPlaylists();
     location.hash = PHONE() ? "#/library" : "#/discover";
     toast(`${d.name} is out of your library`);

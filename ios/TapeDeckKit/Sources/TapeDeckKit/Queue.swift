@@ -233,6 +233,12 @@ public struct Queue: Sendable {
             if play && i + 1 >= tracks.count { load(0, play: true, &out) }
             return out
         }
+        if autoplayOff {
+            // Autoplay was switched off while this was in flight: the picks are dropped, and the music stops after the queue.
+            isFetching = false
+            playWhenFetched = false
+            return out
+        }
         let have = Set(tracks.compactMap(\.videoId))
         var seen = Set<String>()
         let fresh = more.filter { t in
@@ -266,7 +272,8 @@ public struct Queue: Sendable {
             load(0, play: true, &out)
             return out
         }
-        return [.pause]
+        // Switched off while Next waited: nothing follows, and this song plays on.
+        return autoplayOff ? [] : [.pause]
     }
 
     /// Someone paused: an Autoplay answer still on its way adds its picks, but doesn't start playing.

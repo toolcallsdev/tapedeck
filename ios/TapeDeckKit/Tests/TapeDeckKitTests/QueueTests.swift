@@ -345,6 +345,27 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
     }
 
+    func testAutoplayAskedBeforeItWasSwitchedOffAddsNothing() {
+        var q = Queue()
+        let g = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+        _ = q.setAutoplay(false)
+        var fx = q.autoplayArrived(generation: g, tracks: [song("x"), song("y")])
+        XCTAssertEqual(ids(q), ["a", "b"], "the late picks are dropped")
+        XCTAssertTrue(fx.isEmpty && !q.isFetching, "\(fx)")
+        XCTAssertEqual(q.onEnded().last, .pause, "the music stops after the queue")
+        // Next was pressed at the end while the answer was in flight: nothing follows any more, and this song plays on.
+        for failed in [false, true] {
+            q = Queue()
+            let g2 = fetchGen(q.playList(["a", "b"].map(song), start: 1, position: 0))!
+            _ = q.next(position: 1)
+            _ = q.setAutoplay(false)
+            fx = failed ? q.autoplayFailed(generation: g2) : q.autoplayArrived(generation: g2, tracks: [song("x")])
+            XCTAssertEqual(ids(q), ["a", "b"])
+            XCTAssertTrue(fx.isEmpty, "\(fx)")
+            XCTAssertNotNil(fetchGen(q.setAutoplay(true)), "on again asks again")
+        }
+    }
+
     func testRemovingTheLastSongUnderRepeatAllGoesToTheFirst() {
         var q = Queue()
         q.setRepeat(.all)

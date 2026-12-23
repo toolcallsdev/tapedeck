@@ -5,16 +5,10 @@ import re
 import subprocess
 
 import pytest
-from test_web_bughunt import APP, NODE, const, fn, media_actions
+from test_web_bughunt import APP, NODE, const, fn, listeners, media_actions
 
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 engines = pytest.mark.parametrize("engine", ["chromium", "webkit"])
-
-
-def listeners(*events: str) -> str:
-    """Every top-level `audio.addEventListener(event, ...)` of app.js for these events."""
-    found = re.finditer(rf'^audio\.addEventListener\("(?:{"|".join(events)})", (?:.*\);(?: *//.*)?$|(?s:.*?)^\}}\);$)', APP.read_text(), re.MULTILINE)
-    return "\n".join(m.group(0) for m in found)
 
 
 # A stream that can't be loaded: error 4, play() is refused and asks for nothing. A song cut off half way: Chromium gives

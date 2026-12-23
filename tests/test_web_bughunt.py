@@ -27,6 +27,12 @@ def const(name: str) -> str:
     return m.group(0)
 
 
+def listeners(*events: str) -> str:
+    """Every top-level `audio.addEventListener(event, ...)` of app.js for these events."""
+    found = re.finditer(rf'^audio\.addEventListener\("(?:{"|".join(events)})", (?:.*\);(?: *//.*)?$|(?s:.*?)^\}}\);$)', APP.read_text(), re.MULTILINE)
+    return "\n".join(m.group(0) for m in found)
+
+
 # The rest of the page these functions speak to: nobody is in a jam and no sheet is open.
 PAGE = """
 Object.assign(globalThis, { jam: { on: false, hold() {}, pausedOutside() {}, stop() {} }, stopSocial() {}, updateTimer: null, closeSheet: () => false });
@@ -467,3 +473,42 @@ def test_shuffle_off_with_a_very_long_list_answers_at_once():
     console.log(JSON.stringify({ mixed, restored: P.queue.every((t, k) => t === back[k]), quick: user + system < 1e6 }));
     """)
     assert got == {"mixed": True, "restored": True, "quick": True}
+
+
+# A song search found, so it plays alone and Autoplay is asked at once: `land` is its answer. The <audio> does what the HTML standard
+# says about the end: it is paused then, and play() starts it from the beginning.
+LISTENS = """
+const nothing = () => {}, renderNow = nothing, renderQueue = nothing, reportNow = nothing, setPlayIcon = nothing, syncPosition = nothing, setPlaybackState = nothing, sleepTick = nothing, toast = nothing;
+const SHUFFLE = false, SLEEP = { at: 0, endOfSong: false }, endSleep = () => { SLEEP.endOfSong = false; }, handoff = { following: false, detach() {} };
+const updateProgressDisplay = () => ({ c: audio.currentTime, d: audio.duration }), streamUrl = (id) => "/api/stream/" + id;
+let REPEAT = "off", answer;
+const on = {}, tell = (name) => on[name].forEach((f) => f());
+const audio = { currentTime: 0, duration: 200, paused: true, ended: false, addEventListener(name, f) { (on[name] ||= []).push(f); },
+  set src(url) { Object.assign(this, { currentTime: 0, paused: true, ended: false }); },
+  pause() { this.paused = true; },
+  play() { if (this.ended) this.at(0); this.paused = false; tell("playing"); return Promise.resolve(); },
+  at(seconds) { this.currentTime = seconds; this.ended = seconds === this.duration; if (this.ended) this.paused = true; tell("timeupdate"); if (this.ended) tell("ended"); } };
+const sent = [], api = (path, { body } = {}) => {
+  if (path === "/api/events") sent.push(`${body.event} ${body.track.title}`);
+  return new Promise((r) => { if (path.startsWith("/api/autoplay/")) answer = r; });
+};
+const land = async (picks) => { answer(picks); await new Promise((r) => setTimeout(r)); };
+const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") }));
+"""
+
+
+def listens(js: str) -> list[str]:
+    """What the server is told while someone hears `Harbour`."""
+    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
+    state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
+    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
+               + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
+
+
+@pytest.mark.parametrize("js,sent", [
+    ("audio.at(10); next(); next(); next();", ["play Harbour", "skip Harbour"]),  # Autoplay takes seconds: nothing seems to happen
+    ("audio.at(10); next(); next(); await land([lantern]); audio.at(10); next(); next();", ["play Harbour", "skip Harbour", "play Lantern", "skip Lantern"]),
+    ("audio.at(10); next(); await land([]); togglePlay(); audio.at(200);", ["play Harbour", "skip Harbour", "finish Harbour"]),  # nothing came
+])
+def test_next_pressed_again_while_autoplay_looks_is_one_skip(js, sent):
+    assert listens(js) == sent

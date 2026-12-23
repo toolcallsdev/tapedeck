@@ -240,7 +240,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -331,9 +331,9 @@ function leaveCurrent() {
 
 function recordSkip() {
   const t = current();
-  if (!t || !P.sentPlay || P.sentFinish) return;
+  if (!t || !P.sentPlay || P.sentFinish || P.sentSkip) return;  // after Next this song can play on, until Autoplay answers
   const pos = audio.currentTime || 0;
-  if (pos < 30) event(t, "skip");  // Spotify's rule: a listen past 30 s is a real listen, never a skip
+  if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
 // from: what the list is called ("Quick picks", an album title): the queue and the player say it, and that page's play
@@ -493,7 +493,7 @@ function load(i, autoplay = true) {
   P.resumeAt = null;
   if (P.seekOnLoad) { audio.removeEventListener("loadedmetadata", P.seekOnLoad); P.seekOnLoad = null; }
   P.i = i;
-  P.sentPlay = P.sentFinish = false;
+  P.sentPlay = P.sentFinish = P.sentSkip = false;
   const t = current();
   audio.src = streamUrl(t.video_id);
   if (autoplay) {
@@ -736,7 +736,7 @@ audio.addEventListener("ended", () => {
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
   if (REPEAT === "one") {  // the same song again, counted as a new listen
-    P.sentPlay = P.sentFinish = false;
+    P.sentPlay = P.sentFinish = P.sentSkip = false;
     audio.currentTime = 0;
     audio.play().catch(() => {});
     return;

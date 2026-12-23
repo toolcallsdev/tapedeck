@@ -198,6 +198,7 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 "core/src/client.rs" = 2
 "desktop/src/backrooms.rs" = 2
 "desktop/src/deeplink.rs" = 5
+"desktop/src/last_report.rs" = 1
 "desktop/src/local.rs" = 14
 "desktop/src/main.rs" = 11
 "desktop/src/menu.rs" = 2

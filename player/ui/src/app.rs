@@ -3025,6 +3025,7 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 let jam = self.social.jam_id();
+                let stopped = self.social.stopped.take();
                 self.account = None;
                 self.onboarding = None;
                 self.pairing = None;
@@ -3145,6 +3146,9 @@ impl App {
                     async move {
                         if let Some(id) = pending {
                             let _ = old.delete_playlist(&id).await;
+                        }
+                        if let Some(song) = stopped {
+                            let _ = old.social_now(Some(song)).await;
                         }
                         // A host who signs out ends the jam now, instead of leaving the guests waiting for them.
                         if let Some(id) = jam {
@@ -6550,6 +6554,25 @@ mod tests {
         assert!(matches!(app.likes, Load::Idle), "the last account's likes");
         assert!(matches!(app.history_list, Load::Idle), "the last account's history");
         assert!(matches!(app.profile, Load::Idle), "the last account's profile");
+    }
+
+    /// The server counts a song on by itself until it ends. Signing out in the middle of one says that it stopped, while the
+    /// session still works, or friends see an hour's mix for the whole hour.
+    #[test]
+    fn signing_out_takes_the_song_down_for_friends() {
+        let (mut app, _) = test_app();
+        let (client, asked) = answering("200 OK", serde_json::json!({}));
+        app.client = client;
+        let sharing = tapedeck_core::Sharing { server: true, backrooms: false };
+        let _ = app.update(so(crate::social::Msg::Friends(Ok(tapedeck_core::Friends { sharing, ..Default::default() }))));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = run(app.update(Message::SignOut), 1);
+        let sent = asked.lock().unwrap().clone();
+        let lines: Vec<&str> = sent.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(lines, ["POST /api/social/now", "POST /api/logout"]);
+        let now = &sent[0].1["now"];
+        assert!(now["video_id"] == "v1" && now["paused"] == true, "{now}");
     }
 
     /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.

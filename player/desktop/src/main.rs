@@ -283,6 +283,7 @@ mod backrooms;
 mod deeplink;
 /// The modal card the update window and the Move to Applications prompt share.
 mod dialog;
+mod last_report;
 mod local;
 mod menu;
 mod nowplaying;
@@ -715,6 +716,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     if ui_only {
         return t;
     }
+    last_report::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
@@ -1325,7 +1327,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ended = a.run();
+    last_report::send();
+    ended
 }
 
 #[cfg(test)]

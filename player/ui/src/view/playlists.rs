@@ -15,10 +15,10 @@ pub(crate) fn missed_line(n: usize) -> String {
     if n == 1 { "1 song wasn't found on YouTube Music".to_owned() } else { format!("{n} songs weren't found on YouTube Music") }
 }
 
-/// "Matching songs… n of total" (or "n so far" when the total is unknown).
+/// "Matching songs… n of total" (or "n so far" when the total is unknown). `n` counts songs the person added too.
 pub(crate) fn matching_line(n: usize, total: Option<u32>) -> String {
     match total {
-        Some(t) => format!("Matching songs\u{2026} {n} of {t}"),
+        Some(t) => format!("Matching songs\u{2026} {} of {t}", n.min(t as usize)),
         None => format!("Matching songs\u{2026} {n} so far"),
     }
 }
@@ -207,6 +207,7 @@ mod tests {
         assert_eq!(missed_line(1), "1 song wasn't found on YouTube Music");
         assert_eq!(missed_line(3), "3 songs weren't found on YouTube Music");
         assert_eq!(matching_line(12, Some(50)), "Matching songs\u{2026} 12 of 50");
+        assert_eq!(matching_line(60, Some(50)), "Matching songs\u{2026} 50 of 50", "ten were there before the import");
         assert_eq!(matching_line(4, None), "Matching songs\u{2026} 4 so far");
     }
 }

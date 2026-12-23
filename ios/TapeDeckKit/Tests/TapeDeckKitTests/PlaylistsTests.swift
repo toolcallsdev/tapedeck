@@ -81,6 +81,7 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(PlaylistText.missedLine(1), "1 song wasn't found on YouTube Music")
         XCTAssertEqual(PlaylistText.missedLine(3), "3 songs weren't found on YouTube Music")
         XCTAssertEqual(PlaylistText.matchingLine(12, total: 50), "Matching songs\u{2026} 12 of 50")
+        XCTAssertEqual(PlaylistText.matchingLine(60, total: 50), "Matching songs\u{2026} 50 of 50", "ten were there before the import")
         XCTAssertEqual(PlaylistText.matchingLine(4, total: nil), "Matching songs\u{2026} 4 so far")
     }
 

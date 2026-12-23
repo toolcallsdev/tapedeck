@@ -267,9 +267,9 @@ public enum PlaylistText {
         n == 1 ? "1 song wasn't found on YouTube Music" : "\(n) songs weren't found on YouTube Music"
     }
 
-    /// "Matching songs… n of total" (or "n so far" when the total is unknown).
+    /// "Matching songs… n of total" (or "n so far" when the total is unknown). `n` counts songs the person added too.
     public static func matchingLine(_ n: Int, total: Int?) -> String {
-        if let total { return "Matching songs\u{2026} \(n) of \(total)" }
+        if let total { return "Matching songs\u{2026} \(min(n, total)) of \(total)" }
         return "Matching songs\u{2026} \(n) so far"
     }
 

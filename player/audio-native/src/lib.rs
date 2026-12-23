@@ -2092,7 +2092,7 @@ mod tests {
     /// moves. (Not on Windows: its build machines have no sound device at all.)
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    #[ignore = "opens this computer's real output (silently)"]
+    #[cfg_attr(not(target_os = "macos"), ignore)]
     fn headphones_taken_away_pause_the_song_and_coming_back_does_not_start_it() {
         use real::{TestHeadphones, picks};
         let name = "Tapedeck Test Headphones";
@@ -2137,7 +2137,7 @@ mod tests {
     /// seek meanwhile lands, and Play goes on from there.
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "opens this computer's real output (silently)"]
+    #[cfg_attr(not(target_os = "macos"), ignore)]
     fn a_paused_player_lets_the_headphones_go() {
         let name = "Tapedeck Rest Headphones";
         let on = real::TestHeadphones::connect(name);
@@ -2166,7 +2166,7 @@ mod tests {
     /// output for a moment.)
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "opens this computer's real output (silently)"]
+    #[cfg_attr(not(target_os = "macos"), ignore)]
     fn headphones_back_from_a_call_are_opened_again() {
         let name = "Tapedeck Call Headphones";
         let on = real::TestHeadphones::connect(name);
@@ -2203,7 +2203,7 @@ mod tests {
     /// Nothing picked: the system's own speaker opens and plays.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    #[ignore = "opens this computer's real output (silently)"]
+    #[cfg_attr(not(target_os = "macos"), ignore)]
     fn the_system_default_plays() {
         let mut p = NativePlayer::new().unwrap();
         p.set_volume(0.0);

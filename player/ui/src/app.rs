@@ -7684,6 +7684,22 @@ mod tests {
         }
     }
 
+    /// The keyboard's outline is a place on Home. With a new Home it must not end up on another song, which Return would play.
+    #[test]
+    fn a_new_home_does_not_move_the_outline_to_another_song() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        let _ = app.update(Message::Focus(Some((0, 2))));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        assert_eq!(app.focus, Some((0, 2)), "it is where it was");
+        let mut newer = feed();
+        newer.shelves[0].items.remove(0);
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer)));
+        assert_eq!(app.focus, None);
+    }
+
     #[test]
     fn home_gathers_the_mixes_into_one_row() {
         let (mut app, _) = test_app();

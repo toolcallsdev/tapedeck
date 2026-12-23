@@ -1221,6 +1221,26 @@ mod chrome {
     }
 }
 
+#[cfg(windows)]
+mod screen {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    /// Where the window is, and the part of its screen that is free (the taskbar is not).
+    pub fn placed(hwnd: HWND) -> Option<(RECT, RECT)> {
+        let mut window = RECT::default();
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the calls only write into the two structs above, which outlive them; `cbSize` tells the second one's size.
+        let ok = unsafe {
+            GetWindowRect(hwnd, &mut window) != 0 && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen) != 0
+        };
+        ok.then_some((window, screen.rcWork))
+    }
+
+    pub fn fit(_: HWND) {}
+}
+
 #[cfg(not(target_os = "macos"))]
 mod quiet {
     pub fn frontmost() -> Option<i32> {
@@ -1359,6 +1379,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_is_kept_without_a_keyring_service() {
+        const CHILD: &str = "TAPEDECK_TEST_NO_KEYRING";
+        if std::env::var_os(CHILD).is_none() {
+            // In a process of its own: an empty home folder and a session bus nobody answers on.
+            let home = std::env::temp_dir().join(format!("tapedeck-no-keyring-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::the_login_is_kept_without_a_keyring_service"])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let login = Session { base: "http://192.168.1.20:4540".into(), token: "fixture".into() };
+        Keychain.save(&login);
+        assert_eq!(Keychain.load(), Some(login), "the next start finds the login");
+        Keychain.clear();
+        assert_eq!(Keychain.load(), None, "signed out");
+    }
+
+    /// The player asks for more room than many laptop screens have beside the taskbar.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_larger_than_the_screen_is_brought_inside_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let (no, none) = (std::ptr::null_mut(), std::ptr::null());
+        // SAFETY: a hidden window of a built-in class, made, measured and destroyed on this thread.
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), none, WS_OVERLAPPEDWINDOW, 200, 200, 20_000, 20_000, no, no, no, none.cast()) };
+        assert!(!hwnd.is_null());
+        let (before, free) = screen::placed(hwnd).unwrap();
+        screen::fit(hwnd);
+        let (r, _) = screen::placed(hwnd).unwrap();
+        unsafe { DestroyWindow(hwnd) };
+        assert!(before.right > free.right && before.bottom > free.bottom, "it starts larger than the screen");
+        assert_eq!((r.left, r.top, r.right, r.bottom), (free.left, free.top, free.right, free.bottom));
+    }
 
     #[test]
     fn a_second_click_while_the_open_panel_is_up_does_nothing() {

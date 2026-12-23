@@ -54,7 +54,7 @@ features = ["sync-secret-service", "crypto-rust"]
 windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage_Streams", "Win32_Foundation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 # Win32 calls the app makes at start (who listens on the server's port, the tapedeck:// handler) instead of starting
 # powershell and reg.exe; the version already in Cargo.lock through other crates.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # rfd's Linux dialogs go through the XDG desktop portal (file picker) and zenity (message boxes).
 [target.'cfg(target_os = "linux")'.dependencies]

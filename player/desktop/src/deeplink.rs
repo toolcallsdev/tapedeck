@@ -225,6 +225,9 @@ fn set_user_value(subkey: &str, name: &str, value: &str) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
+#[cfg(windows)]
+fn show_version(_: &str, _: &Path) {}
+
 #[cfg(target_os = "linux")]
 fn register() -> io::Result<()> {
     let home = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| crate::local::home().join(".local/share"));
@@ -265,6 +268,17 @@ mod tests {
         assert!(primary(&dir, "", tx.clone()).unwrap());
         assert!(!primary(&dir, "tapedeck://play/dQw4w9WgXcQ?t=42", tx).unwrap());
         assert!(matches!(iced::futures::executor::block_on(rx.next()), Some(Some(DeepLink::Play { seconds: 42, .. }))));
+    }
+
+    /// `player.ipc` only hands a second launch's link to the first one: on a full disk, where it can't be written, the app
+    /// still opens. (A folder in its place makes the same open fail.)
+    #[test]
+    fn the_app_opens_when_the_file_for_links_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("tapedeck-ipc-full-{}", std::process::id()));
+        fs::create_dir_all(dir.join("player.ipc")).unwrap();
+        let (tx, _rx) = unbounded();
+        let first = primary(&dir, "", tx);
+        assert!(matches!(first, Ok(true)), "the only player running did not open: {first:?}");
     }
 
     /// CI only (it writes this user's tapedeck:// handler): what registering the handler costs each start.
@@ -309,6 +323,33 @@ mod tests {
         // SAFETY: a NUL-terminated key name under HKEY_CURRENT_USER that this test made.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
         assert_eq!(got, (Some(value.to_owned()), Some(String::new())));
+    }
+
+    /// An update doesn't run Setup, so the updated app puts its version in Settings > Apps itself (under a throwaway key).
+    #[cfg(windows)]
+    #[test]
+    fn settings_shows_the_version_an_update_put_in_place() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        let entry = format!(r"Software\TapedeckTest-apps-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("tapedeck-apps-{}", std::process::id()));
+        let (installed, unzipped) = (dir.join("Installed"), dir.join("unzipped"));
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir_all(&unzipped).unwrap();
+        show_version(&entry, &unzipped);
+        let without_setup = read_user_value(&entry, "DisplayVersion");
+        // What Setup wrote: its folder, with a backslash at the end.
+        set_user_value(&entry, "InstallLocation", &format!("{}\\", installed.display()).to_lowercase()).unwrap();
+        set_user_value(&entry, "DisplayVersion", "0.5.2").unwrap();
+        show_version(&entry, &unzipped);
+        let from_another_copy = read_user_value(&entry, "DisplayVersion");
+        show_version(&entry, &installed);
+        let updated = read_user_value(&entry, "DisplayVersion");
+        let wide: Vec<u16> = entry.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated key name under HKEY_CURRENT_USER that this test made.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
+        assert_eq!(without_setup, None, "a copy Setup didn't install gets no entry");
+        assert_eq!(from_another_copy.as_deref(), Some("0.5.2"), "another copy leaves the installed one's entry alone");
+        assert_eq!(updated.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 
     /// The installer writes the handler the app writes (so the uninstaller removes it).

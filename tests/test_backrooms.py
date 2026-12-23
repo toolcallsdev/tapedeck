@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import requests
 from starlette.testclient import TestClient
 
 from tapedeck import backrooms
@@ -19,13 +20,15 @@ H = {"Authorization": f"Bearer {OWNER}"}
 @pytest.fixture
 def wire(deck_env, monkeypatch):
     """Every request the server would send Backrooms, and a privacy rule hiding one song."""
-    w = SimpleNamespace(calls=[], code=200, asked=[], ended=())
+    w = SimpleNamespace(calls=[], code=200, asked=[], ended=(), down=False)
 
     def send(link, method, body=None, path="activity"):
         if path != "activity":  # about the link itself, not about a song
             w.asked.append((method, path, link["token"]))
         else:
             w.calls.append((link["base"], link["token"], method, body))
+        if w.down:
+            raise requests.ConnectionError
         return 401 if link["token"] in w.ended else w.code
 
     monkeypatch.setattr(backrooms, "_send", send)
@@ -263,9 +266,14 @@ def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire)
     assert (got["connected"], got["ended"]) == (False, True)
     assert wire.asked == [("DELETE", "pair", TOKEN)]
     client.put("/api/backrooms", headers=H, json=LINK)
-    wire.code = 503
-    got = client.delete("/api/backrooms?end=1", headers=H).json()
-    assert (got["connected"], got["ended"]) == (False, False), "the page can say that one step is left"
+    wire.ended = {TOKEN}
+    assert client.delete("/api/backrooms?end=1", headers=H).json()["ended"] is True, "it was over already"
+    wire.ended = ()
+    for no_answer in ({"code": 503}, {"down": True}):
+        client.put("/api/backrooms", headers=H, json=LINK)
+        vars(wire).update(no_answer)
+        got = client.delete("/api/backrooms?end=1", headers=H).json()
+        assert (got["connected"], got["ended"]) == (False, False), "the page can say that one step is left"
 
 
 def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client, wire):
@@ -297,5 +305,25 @@ def test_a_link_that_has_ended_is_not_taken(client, wire):
     client.delete("/api/backrooms", headers=H)
     client.put("/api/backrooms", headers=H, json=old)
     assert client.get("/api/backrooms", headers=H).json()["connected"] is False, "nor does it show as connected"
-    wire.code = 503
-    assert client.put("/api/backrooms", headers=H, json=new).status_code == 200, "no answer is no reason to refuse one"
+    for no_answer in ({"code": 503}, {"down": True}):
+        vars(wire).update(no_answer)
+        assert client.put("/api/backrooms", headers=H, json=new).status_code == 200, "no answer is no reason to refuse one"
+        client.delete("/api/backrooms", headers=H)
+
+
+def test_pause_in_an_app_whose_own_link_has_ended_still_stops_the_sharing(client, wire):
+    """That app still says "Connected", and "Sharing is paused" after the press: the link that took its place has to stop."""
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+    client.put("/api/backrooms", headers=H, json=old)
+    client.put("/api/backrooms", headers=H, json=new)
+    wire.ended = {TOKEN}
+    now(client, SONG)
+    assert client.put("/api/backrooms", headers=H, json={**old, "paused": True}).status_code == 409
+    assert client.get("/api/backrooms", headers=H).json()["paused"] is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert [(token, m) for _, token, m, _ in wire.calls] == [(new["token"], "PUT"), (new["token"], "DELETE")]
+    assert client.put("/api/backrooms", headers=H, json=new).json()["paused"] is True, "the other app starting is nobody's Resume"
+    # Paused in the app with the good link: the old one saying so again does not take that app's Resume away.
+    client.put("/api/backrooms", headers=H, json={**new, "paused": True})
+    client.put("/api/backrooms", headers=H, json={**old, "paused": True})
+    assert client.put("/api/backrooms", headers=H, json=new).json()["paused"] is False

@@ -128,6 +128,8 @@ def adopt(account: str, data: dict) -> dict:
         old = Store(account=account).backrooms()
         if not old or old["token"] != token:
             if _over(link):  # an app that hasn't noticed must not replace the link that took its place
+                if old and paused and not old["paused"]:  # its Pause still counts: it tells the person that sharing is paused
+                    _keep(account, {**old, "paused": True, "held": True})
                 raise Conflict("This Backrooms link has ended. Connect again")
         elif old["paused"] and old.get("held") and not paused:
             link = {**link, "paused": True, "held": True}  # the Mac app starting with its saved link is nobody's Resume

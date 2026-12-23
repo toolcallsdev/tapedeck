@@ -26,14 +26,21 @@ class Blocked(Exception):
 
 
 class Gone(LookupError):
-    """The video was taken down or made private."""
+    """This one video can't be had: it was taken down, made private, or needs a signed-in adult."""
+
+
+def _bot_check(reason: str) -> bool:
+    """YouTube doubts the server ("Sign in to confirm you're not a bot"), not one song ("Sign in to confirm your age")."""
+    return "not a bot" in reason or ("Sign in to confirm" in reason and "confirm your age" not in reason)
 
 
 def classify(e: Exception) -> Exception:
     """yt-dlp's error as Blocked, Gone, or itself."""
     msg = str(e)
-    if "not a bot" in msg or "Sign in to confirm" in msg:
+    if _bot_check(msg):
         return Blocked()
+    if "confirm your age" in msg:
+        return Gone("This song is age-restricted on YouTube, so it can't be played here.")
     if any(w in msg for w in ("Video unavailable", "This video is unavailable", "has been removed", "Private video")):
         return Gone("This song isn't on YouTube anymore.")
     return e
@@ -115,7 +122,7 @@ def test_proxy_connection(proxy_url: str | None, video_id: str = "dQw4w9WgXcQ") 
         status = j.get("playabilityStatus") if isinstance(j, dict) else {}
         if not isinstance(status, dict) or status.get("status") != "OK":
             reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages")) if isinstance(status, dict) else ""
-            if "not a bot" in reason or "Sign in to confirm" in reason:
+            if _bot_check(reason):
                 return False, "YouTube blocked this exit — try another proxy or VPN location"
             why = (reason.strip() or (status.get("status") if isinstance(status, dict) else None) or "unplayable")
             return False, f"YouTube refused playback {label}: {why[:120]}"
@@ -216,7 +223,7 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
         status = {}
     if status.get("status") != "OK":
         reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
-        if "not a bot" in reason or "Sign in to confirm" in reason:
+        if _bot_check(reason):
             raise Blocked()
         if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
             raise Gone("This song isn't on YouTube anymore.")

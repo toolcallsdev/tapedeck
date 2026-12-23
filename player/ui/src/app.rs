@@ -7134,7 +7134,8 @@ mod tests {
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("c"));
     }
 
-    /// A poll that was on its way when the jam was left must not bring it back; asking to join does.
+    /// A poll that was on its way when the jam was left must not bring it back; asking to join does, here or on another
+    /// device.
     #[test]
     fn a_jam_just_left_is_not_entered_again_by_a_poll() {
         use crate::social::Msg as So;
@@ -7151,6 +7152,16 @@ mod tests {
         let _ = app.update(so(So::Join("CODE".into())));
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, true, 0.0)))));
         assert!(app.social.jam.is_some());
+        // Asked before the server knew that it was left: not believed, also when the answer comes after that.
+        let _ = app.update(so(So::Leave));
+        let _ = app.update(so(So::Poll));
+        let _ = app.update(so(So::Left(false, Ok(()))));
+        let _ = app.update(so(polled()));
+        assert!(app.social.elsewhere.is_none());
+        // Asked after: this account has joined it again on another device.
+        let _ = app.update(so(So::Poll));
+        let _ = app.update(so(polled()));
+        assert!(app.social.jam.is_none() && app.social.elsewhere.is_some(), "offered, not started");
     }
 
     /// Review: the end of a song is said once, a sleeping app stays asleep, and a jam that was left stays left.

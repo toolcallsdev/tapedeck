@@ -44,7 +44,6 @@ pub fn keep(app: &App) {
 /// The app is quitting.
 pub extern "C" fn send() {
     let Some(w) = WAITING.lock().ok().and_then(|mut now| now.take()) else { return };
-    let _ = w.go.send(());
     let _ = w.done.recv_timeout(LIMIT);
 }
 

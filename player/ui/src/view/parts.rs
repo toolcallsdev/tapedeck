@@ -337,7 +337,7 @@ impl App {
         };
         let own = self.my_playlists.ready().map_or(&[][..], |v| v.as_slice()).iter().map(|p| (p.id.as_str(), p.name.as_str()));
         let shared = self.social.with_me.iter().filter(|x| x.role == "editor").filter_map(|x| Some((x.id.as_deref()?, x.name.as_str())));
-        let shared: Vec<_> = shared.filter(|(id, _)| Some(*id) != here).collect();
+        let shared: Vec<_> = shared.filter(|(id, _)| Some(*id) != here).take(0).collect();
         let room = th::ADD_MENU_ROWS.saturating_sub(shared.len()).max(th::ADD_MENU_ROWS / 2);
         let lists: Vec<_> = own.filter(|(id, _)| Some(*id) != here).take(room).chain(shared).take(th::ADD_MENU_ROWS).collect();
         let mut rows: Vec<El<'a>> = vec![

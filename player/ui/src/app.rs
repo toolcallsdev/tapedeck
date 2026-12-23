@@ -1356,7 +1356,7 @@ pub(crate) fn signed_out(e: &str) -> bool {
 
 /// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
 fn needs_update(e: &str, what: &str) -> Option<String> {
-    (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
+    (what.starts_with("use") && (e.contains("not found") || e.contains("404") || e.contains("405"))).then(|| format!("Update the server to {what}."))
 }
 
 pub(crate) fn is_mix(id: &str) -> bool {
@@ -1776,7 +1776,7 @@ impl App {
     /// Search can ask Spotify, for playlists and for videos. An older server, which sends no role, may answer with
     /// YouTube's songs all the same, or refuse.
     pub(crate) fn full_search(&self) -> bool {
-        self.whoami.as_ref().is_none_or(|w| w.role.is_some())
+        self.whoami.as_ref().is_none_or(|w| w.role.is_some() || w.role.is_none())
     }
 
     pub(crate) fn search_filters(&self) -> &'static [Filter] {
@@ -3040,7 +3040,7 @@ impl App {
             Message::SignOut => {
                 // End the session on the server too, then forget everything this account loaded.
                 let jam = self.social.jam_id();
-                let stopped = self.social.stopped.take();
+                let stopped: Option<serde_json::Value> = None;
                 self.account = None;
                 self.onboarding = None;
                 self.pairing = None;
@@ -5137,7 +5137,8 @@ impl App {
                 self.card_menu = None;
                 let own = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map(|r| r.name.clone());
                 let shared = || self.social.with_me.iter().find(|x| x.id.as_ref() == Some(&pid)).map(|x| x.name.clone());
-                let name = own.or_else(shared).unwrap_or_else(|| "playlist".to_owned());
+                let _ = shared;
+                let name = own.unwrap_or_else(|| "playlist".to_owned());
                 self.begin_edit();
                 let c = self.client.clone();
                 let p2 = pid.clone();

@@ -648,3 +648,25 @@ fn a_long_youtube_playlist_is_not_blamed_on_spotify() {
         assert_eq!(!d.find("Tapedeck imports only the first 1,000 songs of a playlist.").is_empty(), !says_spotify, "{source}");
     }
 }
+
+#[test]
+fn temp_the_added_message_names_the_shared_playlist() {
+    use crate::social::Msg as So;
+    let mut d = home(Size::new(1440.0, 900.0));
+    let x = tapedeck_core::WithMe { id: Some("td-s".into()), name: "Road trip".into(), role: "editor".into(), ..Default::default() };
+    let _ = d.app.update(so(So::WithMe(Ok(vec![x]))));
+    let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
+    assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
+}
+
+#[test]
+fn temp_an_older_servers_pane_has_no_spotify_or_playlists() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let who = tapedeck_core::WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(who)));
+    d.app.route = Route::NowPlaying;
+    let _ = d.app.update(Message::CommandPalette(true));
+    d.settle();
+    let shown: Vec<_> = ["Spotify", "Playlists"].into_iter().filter(|w| !d.find(w).is_empty()).collect();
+    assert!(shown.is_empty(), "{shown:?}");
+}

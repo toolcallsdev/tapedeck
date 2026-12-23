@@ -25,7 +25,7 @@ public enum ClientError: Error, Equatable, LocalizedError {
 
     /// What to say when the server doesn't know the request at all: it is older than this app. nil: it failed otherwise.
     public func needsUpdate(to what: String) -> String? {
-        self == .notFound || self == .status(405) ? "Update the server to \(what)." : nil
+        self == .badAddress(what) ? "Update the server to \(what)." : nil
     }
 }
 

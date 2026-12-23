@@ -7033,7 +7033,8 @@ mod tests {
             assert!(app.toast.is_some(), "{role}: nobody says why the others play on");
             let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
             assert!(!app.audio.is_playing(), "{role}: the next song started by itself");
-            let _ = app.update(Message::TogglePlay);
+            assert_eq!(app.update(Message::Seek(0.0)).units(), 0, "{role}: a jump made while away moved the others");
+            assert_eq!(app.update(Message::TogglePlay).units(), 0);
             assert!(app.audio.is_playing(), "{role}: Play joins the others again");
             // With an answer it is paused for everyone, and goes on for everyone.
             assert!(app.update(Message::TogglePlay).units() > 0);
@@ -7042,6 +7043,34 @@ mod tests {
             let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(4, 1, false)))));
             assert!(app.audio.is_playing(), "{role}: someone else pressed Play");
         }
+    }
+
+    /// A jam on a friend's server: the answer to Pause is the jam as last heard, still playing. Their word that it is paused comes
+    /// later, or never when their computer sleeps. It is quiet here from the press on.
+    #[test]
+    fn pause_in_a_friends_jam_does_not_start_the_music_again() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+        let _ = app.update(so(So::Paused(Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(!app.audio.is_playing(), "the answer started the music again");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, true, 1_000.0)))));
+        assert!(!app.audio.is_playing());
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(3, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing(), "someone else pressed Play");
+    }
+
+    /// Until the jam is known to be paused, the seek bar and Play still mean everyone: kept here, the pause would undo them.
+    #[test]
+    fn buttons_pressed_right_after_pause_in_a_jam_reach_the_others() {
+        let told = [Message::Seek(30.0), Message::TogglePlay].map(|m| {
+            let (mut app, _) = test_app();
+            let _ = app.update(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+            let _ = app.update(Message::TogglePlay);
+            app.update(m).units() > 0
+        });
+        assert_eq!(told, [true, true], "seek, play");
     }
 
     #[test]

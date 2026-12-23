@@ -218,7 +218,7 @@ def test_a_saved_proxy_reaches_an_import_or_download_that_is_already_running(cli
     used = []
 
     class Net:
-        status_code, reason, text = 200, "OK", "{}"
+        status_code, reason, text, content = 200, "OK", "{}", b"{}"
 
         def request(self, method, url, **kw):
             used.append((kw["proxies"] or {}).get("https"))

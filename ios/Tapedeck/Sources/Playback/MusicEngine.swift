@@ -26,6 +26,8 @@ protocol MusicDeck: AnyObject {
     var itemTime: Double { get }
     var itemDuration: Double? { get }           // the song's end if known, else the item's duration once numeric
     var pausesAtEnd: Bool { get set }           // actionAtItemEnd .pause when true, .advance when false
+    /// The last item that failed did so because iOS restarted its media service: its file or stream is fine.
+    var servicesWereReset: Bool { get }
     /// Reported by the deck: a 0.5 s tick of the current item, the id of an item that played to its end, an item that failed,
     /// and the time set by `setBoundary` being reached.
     var onTick: ((Double) -> Void)? { get set }
@@ -83,6 +85,7 @@ final class QueueDeck: MusicDeck {
     private var itemObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
+    private(set) var servicesWereReset = false
 
     var onTick: ((Double) -> Void)?
     var onItemEnd: ((String) -> Void)?
@@ -118,9 +121,10 @@ final class QueueDeck: MusicDeck {
         }
         failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             let failed = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            let reset = Self.meansReset(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
             MainActor.assumeIsolated {
                 guard let self, let failed else { return }
-                self.reportFailure(failed)
+                self.reportFailure(failed, reset: reset)
             }
         }
     }
@@ -165,8 +169,8 @@ final class QueueDeck: MusicDeck {
         if let end = song.end { item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600) }
         let status = item.observe(\.status, options: [.new]) { [weak self, weak item] _, _ in
             guard let item, item.status == .failed else { return }
-            let key = ObjectIdentifier(item)
-            Task { @MainActor in self?.reportFailure(key) }
+            let key = ObjectIdentifier(item), reset = Self.meansReset(item.error)
+            Task { @MainActor in self?.reportFailure(key, reset: reset) }
         }
         entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, status: status)
         return item
@@ -182,11 +186,14 @@ final class QueueDeck: MusicDeck {
     }
 
     /// Tells `onFailed` about an item once, however many ways it failed.
-    private func reportFailure(_ key: ObjectIdentifier) {
+    private func reportFailure(_ key: ObjectIdentifier, reset: Bool) {
         guard let entry = entries[key], !entry.failed else { return }
         entries[key]?.failed = true
+        servicesWereReset = reset
         onFailed?(entry.id)
     }
+
+    private nonisolated static func meansReset(_ error: Error?) -> Bool { (error as? AVError)?.code == .mediaServicesWereReset }
 
     /// Entries of items that left the queue (played or removed) are dropped.
     private func prune() {
@@ -310,6 +317,8 @@ final class MusicEngine {
     private var deck: MusicDeck { decks[active] }
     private var idle: MusicDeck { decks[1 - active] }
 
+    /// The current song failed because iOS restarted its media service, not because of its file or stream.
+    var servicesWereReset: Bool { deck.servicesWereReset }
     /// Active deck volume.
     var outputVolume: Float { deck.volume }
     /// The current song's length as the deck knows it (its end time, else the item's duration).

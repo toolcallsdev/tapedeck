@@ -293,6 +293,12 @@ final class Player {
     private func itemFailed() {
         guard let track = current, let id = track.videoId else { return }
         loadFailed = true
+        if music.servicesWereReset {
+            // Every player went down with iOS's media service: the song's file is fine and stays.
+            halt()
+            showNotice("iOS restarted its sound service. If Play stays silent, close Tapedeck and open it again.", seconds: 12)
+            return
+        }
         if let url = music.currentURL, url.isFileURL {
             cache.remove(id)   // a kept copy that won't play is forgotten, so the song streams instead
             DownloadStore.shared.remove(id)   // so is a download that won't play

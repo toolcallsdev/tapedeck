@@ -219,10 +219,11 @@ class Admin:
     def now_playing(self) -> list[dict]:
         out = []
         for p in self._live.playing():
-            private = self._hidden(p["account"], p["track"]) or Store(account=p["account"]).encrypted
+            encrypted = Store(account=p["account"]).encrypted
+            private = encrypted or self._hidden(p["account"], p["track"])
             if face := self._faces.get(p["account"]):
-                out.append({"user": face, "device": p["device"], "started": p["started"], "private": private,
-                            "track": None if private else p["track"]})
+                out.append({"user": {**face, "history_encrypted": encrypted}, "device": p["device"], "started": p["started"],
+                            "private": private, "track": None if private else p["track"]})
         return out
 
     def overview(self) -> dict:

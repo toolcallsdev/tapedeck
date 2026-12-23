@@ -42,7 +42,7 @@ Errors are `{"error": "..."}` with:
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
 | GET | `/api/admin/overview` | `{server, storage, counts, navidrome, youtube, jobs, now_playing, activity}` for a dashboard; answers in about 2 s even when Navidrome or the music drive doesn't |
-| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device |
+| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device. `user.history_encrypted` tells why a song is private: true when it is their own encryption, not a song the owner hides |
 | GET | `/api/admin/activity?kind=all\|plays\|downloads\|people&limit=&before=` | `{activity:[{at, kind, what, text, user, private, track}], next}`; pass `next` back as `before` for older entries |
 | GET | `/api/admin/jobs?limit=` | `{jobs}`: everyone's downloads and library imports, unfinished first |
 | POST | `/api/admin/library/scan` | asks Navidrome to rescan and measures the music folder again → 202 `{navidrome, measuring}`. Deletes nothing |

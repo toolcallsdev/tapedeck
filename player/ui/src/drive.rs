@@ -461,6 +461,25 @@ fn a_new_password_never_erases_a_history_unasked() {
     }
 }
 
+/// "Listening now" doesn't put someone's own encryption down to the owner.
+#[test]
+fn listening_now_says_whose_choice_it_is_that_a_song_is_not_shown() {
+    let mut d = Drive::new(Size::new(1440.0, 1700.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "ali", "username": "ali", "role": "admin"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    let mut shown = |now: serde_json::Value| {
+        let o = serde_json::from_value(serde_json::json!({ "now_playing": [{ "user": now, "device": "Tapedeck on Mac", "private": true, "track": null }] }));
+        d.app.admin.overview = Load::Ready(o.unwrap());
+        d.frame();
+        ["Hidden by the owner", "Listening privately", "Their history is encrypted"].map(|words| d.find(words).len())
+    };
+    assert_eq!(shown(serde_json::json!({ "account": "sara", "display_name": "Sara", "history_encrypted": true })), [0, 1, 1]);
+    assert_eq!(shown(serde_json::json!({ "account": "owner", "display_name": "Maya", "history_encrypted": false })), [1, 0, 0]);
+    assert_eq!(shown(serde_json::json!({ "account": "owner", "display_name": "Maya" })), [1, 0, 0], "a server that doesn't say yet");
+}
+
 /// "Don't recommend this" on a song you like: Undo gives the like back, and so does a server that refuses.
 #[test]
 fn turning_a_liked_song_down_can_be_taken_back_whole() {

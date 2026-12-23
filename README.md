@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src/tapedeck/web/icon-512.png" width="80" alt="Tapedeck icon">
+<img src="docs/images/icon.webp" width="80" alt="Tapedeck icon">
 
 # Tapedeck
 

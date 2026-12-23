@@ -226,3 +226,15 @@ def test_the_menu_of_a_playlist_plays_the_songs_that_are_in_it_now():
     menu.find((item) => item[1] === "Play")[2]();
     console.log(JSON.stringify([meanwhile, played]));
     """) == [[], ["Harbour", "Lantern"]]
+
+
+def test_the_next_person_to_sign_in_sees_all_of_your_library():
+    got = page("""
+    start(); await settle();
+    LIB.filter = "artists"; renderLibrary();  // Maya presses the Artists chip, then signs out
+    const maya = sidebar;
+    server.playlists = [{ id: "td-2", name: "Gym", count: 3, created: 1, state: "ready" }];
+    TOKEN = "sara"; start(); await settle();
+    console.log(JSON.stringify([maya, sidebar]));
+    """)
+    assert got == [[], ["Liked Songs", "Downloads", "Gym"]]

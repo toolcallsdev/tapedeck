@@ -1571,7 +1571,7 @@ const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot
 const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
 function resetPlaylists() {  // a new session starts with nothing of the last one on screen
   MINE.list = []; MINE.off = false;
-  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), ...(swrRead("lib", true) || {}) });
+  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null, ...(swrRead("lib", true) || {}) });
   LIB.covers = new Map(LIB.covers);
   LIKED.clear();
   PRESSED.clear();

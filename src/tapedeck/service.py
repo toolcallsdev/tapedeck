@@ -34,7 +34,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download
-from .models import Track, Unreachable
+from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
 from .store import MAY, OWNER, ImportRunning, Store, _printable, clean_display_name
@@ -1124,8 +1124,7 @@ class Deck:
         """Recently played and Jump back in, under Quick picks. Read from history on every open, because a cached feed
         would show what you had played half an hour ago. Listen again gives way to them."""
         no = self.store.disliked()
-        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no
-                 and t.get("title")]  # a play whose details couldn't be fetched has none, and the apps need one
+        songs = [{**t, "kind": "song"} for t in self.store.recent_songs(RECENT_ROW + len(no)) if t["video_id"] not in no]
         songs, albums = songs[:RECENT_ROW], self.store.recent_albums()
         rows = []
         if len(songs) >= 3:
@@ -1644,6 +1643,8 @@ class Deck:
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
         check_video_id(track.get("video_id"))
+        if track.get("title") == UNTITLED:  # an app plays it from History: the catalog may know its title by now
+            track = {**track, "title": None}
         agent_filter = Filter("agent", self.store.rules()) if self.admin else None
         raw_artists = track.get("artists")
         artists_valid = (

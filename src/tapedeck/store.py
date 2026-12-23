@@ -23,6 +23,7 @@ from typing import Self
 
 from . import config, sealed
 from .match import norm, song_key
+from .models import UNTITLED
 from .privacy import key
 
 OPINIONS = ("like", "unlike", "dislike")  # of one song, the latest one counts
@@ -1609,7 +1610,7 @@ class Store:
                        (self.account, *e.values()))
 
     def history(self, n: int) -> list[dict]:
-        return [dict(r) for r in self.heard.execute(
+        return [{**dict(r), "title": r["title"] or UNTITLED} for r in self.heard.execute(
             "SELECT rowid AS id, ts, video_id, title, artist, album, album_id, artist_id, cover, event FROM events"
             " WHERE account=? AND NOT imported ORDER BY ts DESC, rowid DESC LIMIT ?", (self.account, n))]
 
@@ -1792,7 +1793,7 @@ class Store:
             for r in rows:
                 vid = r["video_id"]
                 merged[vid] = _merge_event_track(merged.get(vid), r)
-        return [(when[v], merged[v]) for v in ids if v in merged]
+        return [(when[v], {**merged[v], "title": merged[v]["title"] or UNTITLED}) for v in ids if v in merged]
 
     def history_summary(self, keep: set[str] | None = None) -> dict:
         """Per song: last play time and local play hours; per artist, and per kind of pick over
@@ -2059,7 +2060,7 @@ class Store:
         return [{k: v for k, v in a.items() if k != "last"} for a in top]
 
     def top_songs_since(self, since: float, n: int = 5) -> list[dict]:
-        """Songs by plays since `since`; a tie goes to the one played last."""
+        """Songs by plays since `since`; a tie goes to the one played last. A song nobody knows the title of is left out."""
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
             vid = r["video_id"]
@@ -2071,16 +2072,17 @@ class Store:
                 _merge_event_track(entry, r)
             entry["last"] = r["ts"]
             entry["plays"] += 1
-        top = sorted(out.values(), key=lambda s: (-s["plays"], -s["last"]))[:n]
+        top = sorted((s for s in out.values() if s["title"]), key=lambda s: (-s["plays"], -s["last"]))[:n]
         return [{k: v for k, v in s.items() if k != "last"} for s in top]
 
     def recent_songs(self, n: int = 5) -> list[dict]:
-        """The last `n` different songs played, newest first, with when."""
+        """The last `n` different songs played, newest first, with when. A play whose details couldn't be fetched has no
+        title: it is left out, the apps need one."""
         rows = self.heard.execute(
             "SELECT ts, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration FROM ("
             " SELECT ts, rowid AS rid, video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration,"
             " ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY ts DESC, rowid DESC) AS rn"
-            " FROM events WHERE account=? AND event='play' AND ts>=?"
+            " FROM events WHERE account=? AND event='play' AND ts>=? AND title<>''"
             ") WHERE rn = 1 ORDER BY ts DESC, rid DESC LIMIT ?",
             (self.account, time.time() - self.RECENT_DAYS * 86400, n),
         )

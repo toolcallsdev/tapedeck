@@ -14,6 +14,7 @@ from functools import cached_property
 from pathlib import PurePath
 
 from . import __version__, avatar, config, live, navidrome, sealed
+from .models import UNTITLED
 from .privacy import Filter
 from .service import BadRequest, Deck, NotFound, clamp
 from .settings import ServerSettings, check_may
@@ -299,7 +300,8 @@ class Admin:
             private = self._hidden(r["account"], t)
             by = f" by {', '.join(t['artists'])}" if t["artists"] else ""
             text = f"{who} played a private song" if private else f"{who} played {t['title'] or 'a song'}{by}"
-            yield r["id"], self._entry(r["ts"], "play", text, r["account"], private, None if private else t)
+            yield r["id"], self._entry(r["ts"], "play", text, r["account"], private,
+                                       None if private else {**t, "title": t["title"] or UNTITLED})
 
     def _downloads(self, ts: float, top: int, n: int):
         done = [(_when(j["finished"] or j["created"]), j["id"], j) for j in self._all_jobs()

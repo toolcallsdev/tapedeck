@@ -259,7 +259,8 @@ impl Read for HttpSource {
         let mut s = self.shared.state.lock().unwrap();
         loop {
             if self.shared.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                // Not `ErrorKind::Interrupted`: that means "try again", which symphonia's packet read does without end.
+                return Err(io::Error::other("cancelled"));
             }
             let have = s.data.len() as u64;
             if self.pos < have {

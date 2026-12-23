@@ -2037,19 +2037,23 @@ class Store:
         return {r[0]: (r[1], round(r[2] / 60)) for r in rows}
 
     def profile_stats(self, now: float | None = None) -> dict:
-        """This week's minutes and plays, and the run of days (server local time) with at least one play."""
+        """This week's minutes and plays, and the run of days with at least one play: the listener's days, or the server's
+        while no client has said what their clock is."""
         now = now or time.time()
+        tz = self.clock()
+        zone = "localtime" if tz is None else f"{-tz} minutes"
         plays, minutes = self.listening_totals(now - 7 * 86400, now, self.account).get(self.account, (0, 0))
         days = {
             datetime.date.fromisoformat(r[0]).toordinal()
             for r in self.heard.execute(
-                "SELECT DISTINCT date(ts, 'unixepoch', 'localtime') FROM events"
+                "SELECT DISTINCT date(ts, 'unixepoch', ?) FROM events"
                 " WHERE account=? AND ts<=? AND ts>=? AND event IN ('play','finish')",
-                (self.account, now, now - self.STREAK_DAYS_MAX * 86400),
+                (zone, self.account, now, now - self.STREAK_DAYS_MAX * 86400),
             )
             if r[0]
         }
-        day = datetime.date.fromtimestamp(now).toordinal()
+        today = self.db.execute("SELECT date(?, 'unixepoch', ?)", (now, zone)).fetchone()[0]
+        day = datetime.date.fromisoformat(today).toordinal()
         if day not in days:  # nothing yet today: yesterday's run still counts until the day ends
             day -= 1
         streak = 0

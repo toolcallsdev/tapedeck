@@ -34,6 +34,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download, video_of
+from .live import music_folder
 from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -413,12 +414,12 @@ def _scan_async(say) -> None:
 
 def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
             actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
-            lost=()) -> tuple[int | None, int, list]:
+            lost=(), made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
     done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
     asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
-    looked up; it counts as failed."""
+    looked up; it counts as failed. `made` is told the id of a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
     done, created_count, fetched, failed = 0, 0, 0, [*lost]
@@ -470,6 +471,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
         fetched += 1
         if job is None:
             job = log.new_job(label=f"{t.title} — {t.artist}", actor=actor)
+            made(job)
             if actor == "agent":
                 log.ask(job, [x.video_id for x in tracks])
         log.add(job, t.video_id, t.spotify_id, path, {"title": t.title, "artist": t.artist, "album": meta.get("album"),
@@ -490,6 +492,12 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
     files = log.job_files(job)
     if not files:
         raise NotFound(f"no files recorded for job {job}")
+    away = {root for root in {f.parents[2] for f in files if not f.exists()}  # <root>/Album artist/Album/Song.m4a
+            if not any(root.glob("*"))}  # a drive that isn't connected, not deleted files (its mount point can stay, empty)
+    kept = [f for f in files if f.parents[2] in away]
+    files = [f for f in files if f.parents[2] not in away]
+    if not files:
+        raise ValueError("The folder these songs are in is missing or empty, so nothing was removed. Connect its drive and undo again")
     try:
         lib_root = config.library().resolve()
     except SystemExit:
@@ -517,7 +525,7 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
                     break
                 raise
         say(f"removed {f}")
-    log.forget_job(job)
+    log.forget_job(job, kept)
     _scan_async(say)
     return removed
 
@@ -1763,8 +1771,9 @@ class Deck:
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
-    def event(self, track: dict, event: str) -> dict:
-        """Record a listening event. Returns the track with what the catalog knew about it filled in."""
+    def event(self, track: dict, event: str, at: float | None = None) -> dict:
+        """Record a listening event that happened `at` (None: now). Returns the track with what the catalog knew about it
+        filled in."""
         self._listener_only("recording plays")  # agents can't fake plays to steer your feed
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
@@ -1810,7 +1819,7 @@ class Deck:
                 logger.warning("no catalog details for %s; storing the event as sent", track["video_id"])
         ends = event in ("finish", "skip")
         via = self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None
-        self.store.add_event(track, event, via=via)
+        self.store.add_event(track, event, ts=at, via=via)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
         if event == "play" and agent_filter is not None and self.store.visitor_reporting():
@@ -1934,11 +1943,14 @@ class Deck:
     def proxy_status(self) -> dict:
         self._owner_only("proxy settings")
         self._admin_only("proxy settings")
-        return config.proxy_info()
+        return {**config.proxy_info(), "locked": config.locked("TAPEDECK_PROXY")}
 
     def set_proxy(self, url: str | None) -> dict:
         self._owner_only("proxy settings")
         self._admin_only("proxy settings")
+        config.resolve_masked_proxy(url, config.proxy())  # an address that is no good is refused first
+        if config.locked("TAPEDECK_PROXY"):  # the environment wins at every start. A 400: the apps show its words
+            raise BadRequest("The proxy is set by TAPEDECK_PROXY where this server is started. Change it there")
         info = config.apply_proxy(url)
         self.runtime.reset_network()
         return info
@@ -2053,12 +2065,12 @@ class Deck:
             return "url", resolve_stream(video_id)
         return "url", self.runtime.streams.resolve(video_id)
 
-    def _sources(self, downloads: int) -> list[dict]:
+    def _sources(self, downloads: int, library_ok: bool) -> list[dict]:
         """Everything the feed is built from and whether it answers (health.py), for the owner."""
         st = self.store
         return [*self.runtime.source_health(),
                 local_source("history", st.count_events(("play",))), local_source("likes", len(st.liked())),
-                local_source("library", downloads, None if config.library().is_dir() or not downloads
+                local_source("library", downloads, None if library_ok or not downloads
                              else "the music folder is not there"), local_source("taste-picks", len(st.picks())),
                 local_source("spotify-history", st.outside_stats("spotify")["plays"])]
 
@@ -2075,14 +2087,15 @@ class Deck:
              "account": self.account,
              "permissions": self.perms}
         if self.scope == "owner":
+            folder = music_folder()
             s.update(downloads=len(self._library_rows()) if self._owners_rules else self.log.count(), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
-                     library=str(config.library()), vpn_switch_requested=health["switch_requested"])
+                     library=folder["library"], vpn_switch_requested=health["switch_requested"])
             if self.admin:
                 pinfo = config.proxy_info()
                 s["proxy_configured"] = pinfo["configured"]
                 s["proxy_url"] = pinfo["url"]
-                s["sources"] = self._sources(s["downloads"])
+                s["sources"] = self._sources(s["downloads"], folder["library_ok"])
         else:
             s["downloads"] = len(self._library_rows()) if self.perms.get("library") else None
         return s

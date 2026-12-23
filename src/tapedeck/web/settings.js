@@ -277,7 +277,7 @@ function navidromeSection(n, change) {
 function proxySection(p) {
   const state = (x) => (x.configured ? "In use for the catalog, covers and audio" : "Not set. A VPN that runs on the server is used by itself");
   const put = async (url) => { const r = await api("/api/proxy", { method: "PUT", body: { url } }); dropFeedCache(); toast(r.configured ? "Proxy saved and in use" : "Proxy cleared"); say(row, state(r)); };
-  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
+  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { locked: p.locked, mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
   const said = h("p", { class: "pref-said", role: "status", hidden: true }), input = row.querySelector("input");
   row.querySelector(".pref-e").append(act("", "Test", async () => { said.hidden = true; const r = await api("/api/proxy/test", { method: "POST", body: { url: input.value.trim() || null } }); said.textContent = r.detail; said.className = `pref-said ${r.ok ? "ok" : "bad"}`; said.hidden = false; }, "ghost"));
   return prefs("Proxy and VPN", row, said);

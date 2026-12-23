@@ -7,13 +7,14 @@ below your own rank, and give only a role below your own.
 import importlib.metadata
 import logging
 import math
+import os
 import platform
 import re
 from datetime import datetime
 from functools import cached_property
 from pathlib import PurePath
 
-from . import __version__, avatar, config, live, navidrome, sealed
+from . import __version__, avatar, live, navidrome, sealed
 from .models import UNTITLED
 from .privacy import Filter
 from .service import BadRequest, Deck, NotFound, clamp
@@ -230,7 +231,8 @@ class Admin:
     def overview(self) -> dict:
         """The dashboard in one answer. Slow things are looked up in the background and waited for only briefly."""
         now = live.now()
-        disks = self._live.disks.get(wait=1)[0] or {"library_disk": None, "data_disk": None, "same_disk": False}
+        disks = self._live.disks.get(wait=1)[0] or {"library_path": os.environ.get("TAPEDECK_LIBRARY") or None,
+                                                    "library_disk": None, "data_disk": None, "same_disk": False}
         folder, measured, measuring = self._live.folder.get()
         nd = {"reachable": None, "version": None, "scanning": None, "songs": None, "last_scan": None, "error": None}
         if configured := navidrome.configured():
@@ -238,17 +240,13 @@ class Admin:
         folders = [PurePath(p).parent for p in self.deck.log.paths()]  # <music>/Album artist/Album/Song.m4a
         totals, busy = self.store.totals(now), self.deck.log.busy(now - 86400)
         busy["running"] += totals.pop("importing")
-        try:
-            path = str(config.library())
-        except SystemExit:  # no library is set
-            path = None
         health = self.deck.runtime.streams.health_snapshot()
         return {
             "server": {"version": __version__, "yt_dlp": importlib.metadata.version("yt-dlp"),
                        "python": platform.python_version(),
                        "system": {"Darwin": "macOS"}.get(platform.system(), platform.system()),
                        "started": self._live.started, "uptime": max(0, int(now - self._live.started))},
-            "storage": {"library_path": path, **disks, "database_bytes": self.store.database_bytes(),
+            "storage": {**disks, "database_bytes": self.store.database_bytes(),
                         **(folder or {"library_bytes": None, "library_files": None, "missing": None}),
                         "measured": measured, "measuring": measuring},
             "counts": {"songs": len(folders), "albums": len(set(folders)), "artists": len({f.parent for f in folders}),

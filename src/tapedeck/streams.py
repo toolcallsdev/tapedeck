@@ -30,6 +30,7 @@ CHECK_VIDEO = "MX7FSAnRPug"  # a stable, ordinary song used to test that YouTube
 BLOCKED_TRIGGER_EVERY = 2 * 3600
 BOT_CHECK_TRIGGER_EVERY = 15 * 60  # a bot-flagged exit refuses every song, so don't wait two hours to move
 BOT_CHECK = "YouTube bot check"  # the health detail that says so
+READING_KEPT = 6 * 3600  # a player can ask for more of a song this long after the last part, as long as YouTube's addresses live
 PREFETCH_MAX = 32
 PREFETCH_WORKERS = 2  # each lookup takes YouTube ~2-3 s; two at a time keeps it gentle
 LOOKUP_WAIT = 30.0  # seconds anyone waits for a lookup, on a thread every other request shares
@@ -156,6 +157,7 @@ class StreamManager:
         self._streams_lock = threading.Lock()
         self._streams_gen: dict[str, int] = {}
         self._reset_epoch: int = 0
+        self._reading: dict[int, float] = {}  # a player and its song, as one hash -> when it last got a part from YouTube
         self._closed: bool = False
 
         self._health: dict = {"youtube": None, "at": None, "detail": "not checked yet", "switch_requested": None}
@@ -382,9 +384,23 @@ class StreamManager:
                     inflight.pop(video_id, None)
             slot[0].set()
 
+    def reading(self, player: int) -> bool:
+        """Whether this player is in the middle of YouTube's file of a song (`player`: one hash of both)."""
+        with self._streams_lock:
+            return time.time() - self._reading.get(player, 0) < READING_KEPT
+
+    def note_reading(self, player: int, on: bool = True) -> None:
+        with self._streams_lock:
+            self._reading.pop(player, None)
+            if on:
+                self._reading[player] = time.time()  # now the last one: the first is the oldest
+                if len(self._reading) > 2000:
+                    del self._reading[next(iter(self._reading))]
+
     def reset(self) -> None:
         with self._streams_lock:
             self._reset_epoch += 1
+            self._reading.clear()
             streams = self._streams_map()
             inflight = self._inflight_map()
             for k in set(streams) | set(inflight) | set(self._streams_gen):

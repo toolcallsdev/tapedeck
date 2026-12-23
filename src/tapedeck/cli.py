@@ -147,9 +147,15 @@ def cmd_get(a) -> None:
             scanned = True
         print(m, file=sys.stderr if m.startswith(("✗", "navidrome")) else sys.stdout)
 
-    job, done, failed = service.run_job(
-        tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, lost=lost,
-    )
+    made: list[int] = []
+    try:
+        job, done, failed = service.run_job(
+            tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, lost=lost, made=made.append,
+        )
+    except BaseException:  # Ctrl-C: nothing else would close the job, and a running one can't be undone
+        for job in made:
+            deck.log.update_job(job, status="failed", total=len(tracks) + len(lost), error="stopped before it finished")
+        raise
     if job:
         deck.log.update_job(
             job, status="failed" if failed and not done else "done", total=len(tracks) + len(lost), failed=len(failed),
@@ -180,7 +186,7 @@ def cmd_undo(a) -> None:
     from .library import Log
     try:
         service.undo_job(a.job, Log(), say=print)
-    except LookupError as e:
+    except (LookupError, service.Conflict) as e:
         raise SystemExit(str(e)) from e
 
 
@@ -225,13 +231,15 @@ def cmd_token(a) -> None:
     if a.init:
         if scope() != "owner":
             raise SystemExit("token setup is owner-only")
-        text = path.read_text() if path.exists() else ""
+        text = before = path.read_text(encoding="utf-8-sig") if path.exists() else ""
         added = []
         for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
+            # An empty one is not set, and must not stay above the real one: the desktop app reads the first.
+            text = re.sub(rf"^(?:export\s+)?{name}=[ \t\"']*(?:\n|\Z)", "", text, flags=re.MULTILINE)
             if not re.search(rf"^(?:export\s+)?{name}=\S", text, re.MULTILINE):
                 text = text.rstrip("\n") + f"\n{name}={secrets.token_urlsafe(24)}\n"
                 added.append(name)
-        if added or not path.exists():
+        if text != before or not path.exists():
             _write_env_atomic(path, text.lstrip("\n"))
         else:
             os.chmod(path, 0o600)

@@ -398,8 +398,8 @@ pub enum Message {
     SaveVolume(u64),
     ToggleMute,
     Like(Track),
-    /// The server's answer to a play, finish, skip or like.
-    Reported(u64, Result<(), String>),
+    /// The server's answer to a play, finish, skip or like; `.1` is the song whose heart it was.
+    Reported(u64, Option<String>, Result<(), String>),
     Download(DownloadItem, String),
     /// Download several items as one job ("Download all" on Likes).
     DownloadMany(Vec<DownloadItem>, String),
@@ -1139,6 +1139,9 @@ pub struct App {
     pub(crate) drag: Option<Drag>,
     /// Like state changed in this session (video id → liked), over what the server sent.
     pub(crate) liked: HashMap<String, bool>,
+    /// Songs whose heart changed since the liked songs were last asked for, and how many of its presses the server hasn't
+    /// answered: that list may be older than these.
+    hearts: HashMap<String, u32>,
     pub(crate) track_start: Instant,
     pub(crate) now: Instant,
     mods: Modifiers,
@@ -1518,6 +1521,7 @@ impl App {
             queue_focus: None,
             drag: None,
             liked: HashMap::new(),
+            hearts: HashMap::new(),
             track_start: now,
             now,
             mods: Modifiers::default(),
@@ -1960,12 +1964,25 @@ impl App {
     /// the playlists' covers and the artists played most.
     fn load_sidebar(&mut self) -> Task<Message> {
         let session = self.session_gen;
-        let (a, b, c) = (self.client.clone(), self.client.clone(), self.client.clone());
+        let (a, c) = (self.client.clone(), self.client.clone());
         Task::batch([
             Task::perform(async move { a.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
-            Task::perform(async move { b.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r)),
+            self.load_likes(),
             Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
         ])
+    }
+
+    /// The liked songs. What the answer says about a heart counts unless that heart changes from now on, or its press is
+    /// still on its way.
+    fn load_likes(&mut self) -> Task<Message> {
+        self.hearts.retain(|_, waiting| *waiting > 0);
+        let (c, session) = (self.client.clone(), self.session_gen);
+        Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
+    }
+
+    fn set_liked(&mut self, v: &str, on: bool) {
+        self.liked.insert(v.to_owned(), on);
+        self.hearts.entry(v.to_owned()).or_default();
     }
 
     /// Albums and artists for Your Library, from what is downloaded and what is played most.
@@ -2111,10 +2128,7 @@ impl App {
                 let c = self.client.clone();
                 Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
-            Route::Likes => {
-                let c = self.client.clone();
-                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
-            }
+            Route::Likes => self.load_likes(),
             Route::History => {
                 let c = self.client.clone();
                 Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, move |r| Message::HistoryLoaded(session, r))
@@ -2492,7 +2506,8 @@ impl App {
     /// Tell the server what happened to a song.
     fn report(&self, track: Track, event: tapedeck_core::Event) -> Task<Message> {
         let (c, session) = (self.client.clone(), self.session_gen);
-        Task::perform(async move { c.event(&track, event).await.map(|_| ()).map_err(err) }, move |r| Message::Reported(session, r))
+        let heart = track.video_id.clone().filter(|_| matches!(event, tapedeck_core::Event::Like | tapedeck_core::Event::Unlike));
+        Task::perform(async move { c.event(&track, event).await.map(|_| ()).map_err(err) }, move |r| Message::Reported(session, heart, r))
     }
 
     /// Covers of what a queue list draws: the playing song and the ones after it, from the `skip`th.
@@ -2636,12 +2651,11 @@ impl App {
                 Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
-                let session = self.session_gen;
                 self.unliked.clear();
                 if !matches!(self.likes, Load::Ready(_)) {
                     self.likes = Load::Loading;
                 }
-                Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
+                self.load_likes()
             }
             Route::TurnedDown => self.load_turned_down(),
             Route::NowPlaying => {
@@ -3110,6 +3124,7 @@ impl App {
                 self.lyrics = None;
                 self.lyrics_retried.clear();
                 self.liked.clear();
+                self.hearts.clear();
                 self.whoami = None;
                 self.turned_down = Load::Idle;
                 self.lock = None;
@@ -3519,6 +3534,13 @@ impl App {
             Message::LikesLoaded(_, r) => match r {
                 Ok(l) => {
                     let t = self.want_covers(l.iter().take(40), PX_SMALL, true);
+                    // Every liked song is in it: a heart changed on another device since is right again, wherever it shows.
+                    let on: HashSet<&str> = l.iter().filter_map(|t| t.video_id.as_deref()).collect();
+                    for (v, liked) in &mut self.liked {
+                        if !self.hearts.contains_key(v) && !self.turning.contains_key(v) {
+                            *liked = on.contains(v.as_str());
+                        }
+                    }
                     self.likes = Load::Ready(l);
                     t
                 }
@@ -3767,7 +3789,8 @@ impl App {
             Message::Like(t) => {
                 let was = self.is_liked(&t);
                 if let Some(v) = &t.video_id {
-                    self.liked.insert(v.clone(), !was);
+                    self.set_liked(v, !was);
+                    *self.hearts.entry(v.clone()).or_default() += 1;
                 }
                 // Unliked on the Likes page: the row fades out, then leaves the list.
                 let prune = match &t.video_id {
@@ -3781,9 +3804,14 @@ impl App {
                 let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
                 Task::batch([self.report(t, ev), self.toast(msg), prune])
             }
-            // Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-            Message::Reported(session, Err(e)) if session == self.session_gen && e.contains("403") => self.load_whoami(),
-            Message::Reported(..) => Task::none(),
+            Message::Reported(session, _, _) if session != self.session_gen => Task::none(),
+            Message::Reported(_, heart, r) => {
+                if let Some(waiting) = heart.as_ref().and_then(|v| self.hearts.get_mut(v)) {
+                    *waiting = waiting.saturating_sub(1);
+                }
+                // Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
+                if r.is_err_and(|e| e.contains("403")) { self.load_whoami() } else { Task::none() }
+            }
             Message::CardMenu(m) => {
                 self.menu = None;
                 self.card_menu = m.map(|b| (b.0, b.1, false));
@@ -3812,7 +3840,7 @@ impl App {
                 if let Load::Ready(l) = &mut self.likes {
                     l.retain(|x| x.video_id.as_ref() != Some(&v));
                 }
-                self.liked.insert(v, false);
+                self.set_liked(&v, false);
                 self.menu = None;
                 self.hover = None;
                 self.focus = None;
@@ -3868,13 +3896,7 @@ impl App {
             // The server still has it turned down: ask it what is true now.
             Message::TakenBack(_, Err(e)) => {
                 let said = self.toast(format!("Not saved, it still isn't recommended: {e}"));
-                let c = self.client.clone();
-                let session = self.session_gen;
-                let likes = if matches!(self.likes, Load::Ready(_)) {
-                    Task::perform(async move { c.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r))
-                } else {
-                    Task::none()
-                };
+                let likes = if matches!(self.likes, Load::Ready(_)) { self.load_likes() } else { Task::none() };
                 Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
             }
             Message::SetKeepOn(_) | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
@@ -5326,7 +5348,7 @@ impl App {
             self.likes = Load::Ready(l);
         }
         if let Some(v) = &was.song.video_id {
-            self.liked.insert(v.clone(), was.liked);
+            self.set_liked(v, was.liked);
         }
         Some((was.song, was.liked))
     }
@@ -7769,6 +7791,31 @@ mod tests {
         assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
     }
 
+    /// A heart changed on the phone after it was changed here: Liked Songs from the server puts it right.
+    #[test]
+    fn a_like_changed_on_another_device_shows_here() {
+        for on_phone in [true, false] {
+            let (mut app, _) = test_app();
+            let t = Track { liked: on_phone, ..song("l1", "c") };
+            let list = |on: bool| Message::LikesLoaded(0, Ok(if on { vec![Track { liked: true, ..song("l1", "c") }] } else { Vec::new() }));
+            let saved = || Message::Reported(0, Some("l1".into()), Ok(()));
+            let _ = app.update(Message::Go(Route::Likes));
+            let _ = app.update(Message::Like(t.clone()));
+            assert_eq!(app.is_liked(&t), !on_phone);
+            // A list read before the press was saved doesn't turn the heart back, whichever answer comes first.
+            let _ = app.update(list(on_phone));
+            assert_eq!(app.is_liked(&t), !on_phone, "on its way");
+            let _ = app.update(saved());
+            let _ = app.update(list(on_phone));
+            assert_eq!(app.is_liked(&t), !on_phone, "asked for before the press");
+            // Changed back on the phone, and Liked Songs opened again here.
+            let _ = app.update(Message::Go(Route::Discover));
+            let _ = app.update(Message::Go(Route::Likes));
+            let _ = app.update(list(on_phone));
+            assert_eq!(app.is_liked(&t), on_phone, "the server knows better now");
+        }
+    }
+
     /// The owner token of the server's own computer opens no encrypted history: the app asks for the password instead
     /// of playing on while every play and like is refused.
     #[test]
@@ -7784,8 +7831,8 @@ mod tests {
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(app.route, Route::Discover, "signed in with the password: all is well");
         // Encrypted on the web while music plays here: the next play is refused, so the app asks what it may open.
-        assert_eq!(app.update(Message::Reported(0, Ok(()))).units(), 0);
-        assert_eq!(app.update(Message::Reported(0, Err("server said 403".into()))).units(), 1);
+        assert_eq!(app.update(Message::Reported(0, None, Ok(()))).units(), 0);
+        assert_eq!(app.update(Message::Reported(0, None, Err("server said 403".into()))).units(), 1);
         let _ = app.update(Message::WhoAmILoaded(0, Ok(who(true))));
         assert_eq!(app.route, Route::Login);
         assert!(app.login.3.as_deref().is_some_and(|e| e.contains("encrypted")), "it says why: {:?}", app.login.3);

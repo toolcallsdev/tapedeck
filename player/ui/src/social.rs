@@ -303,14 +303,12 @@ impl App {
 
     /// In a jam, a player action goes to the server and comes back to everyone. `None`: not one of those.
     pub(crate) fn jam_takes(&mut self, m: &Message) -> Option<Task<Message>> {
-        if let Message::TogglePlay = m
-            && let Some(j) = self.social.jam.as_mut().filter(|j| j.held)
-        {
-            // Back from the sleep timer: join the others where they are now.
-            j.held = false;
-            let (paused, target) = (j.state.paused, j.target(now_ms()));
-            self.play_state(!paused);
-            self.jam_seek(target);
+        if matches!(m, Message::TogglePlay) && self.social.jam.as_ref().is_some_and(|j| j.held) {
+            // Back from the sleep timer.
+            if self.audio_failed() {
+                return Some(self.update(Message::RetryPlay));
+            }
+            self.jam_join();
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
@@ -391,6 +389,15 @@ impl App {
         }
     }
 
+    /// Play was pressed here: join the others where they are now.
+    pub(crate) fn jam_join(&mut self) {
+        self.jam_unhold();
+        let Some(j) = self.social.jam.as_ref().filter(|j| j.item().is_some()) else { return };
+        let (paused, target) = (j.state.paused, j.target(now_ms()));
+        self.play_state(!paused);
+        self.jam_seek(target);
+    }
+
     /// A song was chosen here: it is meant to be heard here.
     pub(crate) fn jam_unhold(&mut self) {
         if let Some(j) = &mut self.social.jam {
@@ -459,6 +466,8 @@ impl App {
         let same = item.is_some() && (item == jam.turn || (jam.turn.is_none() && playing_id.is_some() && playing_id == next_id));
         let tracks: Vec<Track> = jam.state.queue.iter().map(|q| q.track.clone()).collect();
         let (paused, target) = (jam.state.paused || jam.held, jam.target(now_ms()) + if jam.state.paused { 0.0 } else { jam.lag });
+        // Someone pressed Play after a pause: one that broke off here is loaded again.
+        let same = same && (paused || self.audio_playing() || !self.audio_failed());
         let name = jam.state.name.clone();
         if let Some(j) = &mut self.social.jam {
             j.turn = item;

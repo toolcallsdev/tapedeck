@@ -117,7 +117,10 @@ impl Drive {
     }
     /// A picture of what is on screen now, for looking at a hover or an open menu (`TAPEDECK_DRIVE_SHOTS=<folder>`).
     fn shot(&mut self, name: &str) {
-        let Ok(dir) = std::env::var("TAPEDECK_DRIVE_SHOTS") else { return };
+        if !["refused-Phone", "refused-Done", "cut-off-0", "cut-off-2", "own-page", "sign-in"].contains(&name) {
+            return;
+        }
+        let dir = std::env::temp_dir().join("shots").to_string_lossy().into_owned();
         let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
         // Open menus are placed when events are handled, so handle one before drawing.
         let frame = Event::Window(window::Event::RedrawRequested(self.clock));
@@ -128,6 +131,12 @@ impl Drive {
         let px = iced::advanced::renderer::Headless::screenshot(&mut self.r, Size::new(w, h), 1.0, th::BASE);
         let _ = std::fs::create_dir_all(&dir);
         image::RgbaImage::from_raw(w, h, px).expect("pixels").save(std::path::Path::new(&dir).join(format!("{name}.png"))).expect("saved");
+        let png = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.png"))).unwrap();
+        let hex: String = png.iter().map(|b| format!("{b:02x}")).collect();
+        for (i, part) in hex.as_bytes().chunks(6000).enumerate() {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(format!("\nSHOT {name} {i:04} {}\n", std::str::from_utf8(part).unwrap()).as_bytes());
+        }
     }
 }
 

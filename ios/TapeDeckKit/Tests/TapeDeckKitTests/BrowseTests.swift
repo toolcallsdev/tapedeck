@@ -100,6 +100,7 @@ final class BrowseTextTests: XCTestCase {
         XCTAssertEqual(BrowseText.time(-3), "0:00")
         XCTAssertEqual(BrowseText.total(19 * 60 + 10), "19 min")
         XCTAssertEqual(BrowseText.total(3600 + 4 * 60), "1 hr 4 min")
+        XCTAssertEqual(BrowseText.total(7199), "2 hr 0 min")
         let t = { (d: Int) in Track(title: "x", duration: d) }
         XCTAssertEqual(BrowseText.songsAndTime([t(1200), t(2640)]), "2 songs · 1 hr 4 min")
         XCTAssertEqual(BrowseText.songsAndTime([t(60)]), "1 song · 1 min")

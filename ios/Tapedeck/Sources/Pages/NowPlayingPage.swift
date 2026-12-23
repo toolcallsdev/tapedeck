@@ -233,8 +233,8 @@ struct NowPlayingPage: View {
     }
 
     private func likeButton(_ track: Track) -> some View {
-        let liked = model.isLiked(track)
-        return Button { Haptic.light(); model.toggleLike(track) } label: {
+        let liked = session.hearts.isLiked(track)
+        return Button { Haptic.light(); session.toggleLike(track) } label: {
             Image(systemName: liked ? "heart.fill" : "heart")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(liked ? DS.accent : .white)
@@ -252,10 +252,10 @@ struct NowPlayingPage: View {
     /// "…": Like, add to a playlist, download, Start radio, the album and artist pages, and Copy link.
     private func moreMenu(_ track: Track) -> some View {
         Menu {
-            let liked = model.isLiked(track)
+            let liked = session.hearts.isLiked(track)
             Button(liked ? "Remove from Likes" : "Like", systemImage: liked ? "heart.slash" : "heart") {
                 Haptic.light()
-                model.toggleLike(track)
+                session.toggleLike(track)
             }
             AddToPlaylistMenu(track: track)
             downloadItem(track)
@@ -300,9 +300,11 @@ struct NowPlayingPage: View {
 
     /// "Start radio": songs that follow from this one replace the queue, as the row menus' Start radio does.
     private func startRadio(from videoId: String) {
+        let choice = player.queue.newChoice()
         Task {
             do {
                 let list = try await Browse(session: session).radio(videoId)
+                guard player.queue.choice == choice else { return }
                 guard let first = list.firstIndex(where: ShelfQueue.playable), let client = session.client else {
                     player.showNotice("No radio for this song")
                     return
@@ -311,7 +313,7 @@ struct NowPlayingPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                player.showNotice("Radio failed: \(Browse.message(error))")
+                if player.queue.choice == choice { player.showNotice("Radio failed: \(Browse.message(error))") }
             }
         }
     }

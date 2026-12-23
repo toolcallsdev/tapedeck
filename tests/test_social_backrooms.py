@@ -6,6 +6,7 @@ from fake_backrooms import FakeBackrooms
 from social_kit import Clock, World, now, song
 
 from tapedeck import backrooms
+from tapedeck.store import Store
 
 A, B, C, D = (song(x) for x in "abcd")
 
@@ -145,6 +146,18 @@ def test_changes_are_sent_again_and_stopping_or_deleting_removes_the_copy(rooms,
     alice.owner.ok("DELETE", f"/api/my/playlists/{pid}")
     alice.tend()
     assert rooms.shares == {}
+
+
+def test_a_stopped_import_that_starts_again_stays_with_its_friends(rooms, mix):
+    alice, old = mix
+    alice.owner.ok("POST", f"/api/social/playlists/{old}/share", {"to": "backrooms", "friends": ["bob"]})
+    with Store().db as db:
+        db.execute("UPDATE playlists SET state='failed', source_url='https://open.spotify.com/playlist/x'")
+    new, _ = Store().restart_import("https://open.spotify.com/playlist/x")
+    alice.tend()
+    assert [(s["ref"], s["title"], s["friends"]) for s in rooms.shares.values()] == [(new, "Road trip", ["bob"])]
+    [url] = [f"https://thebackrooms.app/listen/playlist/{code}" for code in rooms.shares]
+    assert alice.owner.ok("GET", f"/api/social/playlists/{new}/share")["backrooms"]["url"] == url
 
 
 def test_sharing_through_the_backrooms_needs_a_link_and_a_backrooms_that_can(home, rooms, mix):

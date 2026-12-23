@@ -55,7 +55,7 @@ extension Client {
     }
 
     public func setVisitorReporting(_ enabled: Bool) async throws(ClientError) -> PrivacySettings {
-        try await send(request("PUT", "api/privacy/settings", json: ["visitor_reporting": enabled]))
+        try await send(request("PUT", "api/privacy/settings", json: ["visitor_reporting": enabled]), explained: true)
     }
 
     public func resetVisitorId() async throws(ClientError) -> PrivacySettings {

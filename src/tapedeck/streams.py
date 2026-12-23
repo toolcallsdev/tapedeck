@@ -33,7 +33,7 @@ BOT_CHECK = "YouTube bot check"  # the health detail that says so
 READING_KEPT = 6 * 3600  # a player can ask for more of a song this long after the last part, as long as YouTube's addresses live
 PREFETCH_MAX = 32
 PREFETCH_WORKERS = 2  # each lookup takes YouTube ~2-3 s; two at a time keeps it gentle
-LOOKUP_WAIT = 30.0  # seconds anyone waits for a lookup, on a thread every other request shares
+LOOKUP_WAIT = 30.0  # seconds anyone waits for a lookup, on one of the threads all songs share
 
 
 class _BoundedLifoQueue:

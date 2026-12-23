@@ -1,5 +1,6 @@
 """Tapedeck's own playlists, and importing one from a YouTube Music, Spotify or Apple Music link."""
 import json
+import time
 
 import pytest
 from starlette.testclient import TestClient
@@ -47,6 +48,18 @@ def test_a_song_added_at_the_end_is_the_last_one_also_while_an_import_adds_more(
     assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Song A", "Song B", "Import 1", "Import 2", "Later 1", "Later 2"]
     s.add_playlist_item("navidrome1", A, end)  # its other songs are in Navidrome, which this can't see: the slot stays far away
     assert s.playlist_items("navidrome1")[0]["slot"] == end
+
+
+def test_a_song_an_older_server_adds_is_the_last_one_too(tmp_path):
+    """After going back to 0.6.0 or 0.5.2: they store the slot the apps send as it is, and sort by slot, then by id."""
+    s, end = Store(tmp_path / "t.db"), 1e9
+    pid = s.create_playlist("Mix")
+    for n in (1, 2, 3):
+        s.add_playlist_item(pid, {**A, "video_id": f"song{n:07d}", "title": f"Song {n}"}, end)
+    s.db.execute("INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added) VALUES (?,?,?,?,?,?)",
+                 (s.account, pid, end, B["video_id"], json.dumps(B), time.time()))
+    s.db.commit()
+    assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Song 1", "Song 2", "Song 3", "Song B"]
 
 
 def test_playlists_are_per_account(tmp_path):

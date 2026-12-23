@@ -5,7 +5,7 @@
 //! (`App::jam_takes`), so the controls, the queue panel and the media keys need no second version. Only Pause stops the
 //! sound here first: a server that is gone gives no answer.
 
-use crate::app::{App, Load, Message, RightPanel, Route, signed_out};
+use crate::app::{App, Load, Message, RightPanel, Route, SIGNED_OUT, signed_out};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use iced::Task;
 use serde_json::{Value, json};
@@ -705,6 +705,8 @@ impl App {
                     }
                 }
             }
+            // Asked every 10 seconds, also while nothing plays: the first to hear that the session is over.
+            Msg::Jams(Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),
             Msg::Jams(Err(_)) => Task::none(),
             Msg::Start => {
                 if self.social.jam.is_some() || std::mem::replace(&mut self.social.busy, true) {
@@ -767,7 +769,7 @@ impl App {
                 let follow = self.jam_follow(s, false);
                 Task::batch([follow, self.jam_poll()])
             }
-            Msg::Polled(_, Err(e)) if signed_out(&e) => self.update(Message::SignOut),
+            Msg::Polled(_, Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),
             Msg::Polled(id, Err(e)) => {
                 // The last one: they may not use jams any more (a 403).
                 if e.contains("not found") || e.contains("not in") || e.contains("let you use jams") {

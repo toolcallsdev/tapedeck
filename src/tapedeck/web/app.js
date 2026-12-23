@@ -266,6 +266,7 @@ function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+const PAGE_ID = Math.random();  // two tabs of one browser are two players
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
@@ -280,7 +281,7 @@ function reportNow() {
   } : null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
-  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID } }).catch(() => {});
 }
 
 const handoff = createHandoff({

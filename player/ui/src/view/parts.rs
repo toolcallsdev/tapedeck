@@ -275,9 +275,18 @@ impl App {
             rows.push(item(icon::EYE_SLASH, "Hide from agents", RowAct::Hide));
         }
         if let Some(job) = t.job.filter(|_| self.is_owner()) {
-            rows.push(w::menu_row(icon::UNDO, "Undo this download", th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
+            rows.push(w::menu_row(icon::UNDO, self.undo_label(job), th::DANGER, Message::RowAction(i, RowAct::Undo(job))));
         }
         w::menu_box(rows)
+    }
+
+    /// Undoing a download deletes the file of every song that came with it: the first press says how many and asks.
+    pub(crate) fn undo_label(&self, job: i64) -> String {
+        if self.undo_confirm != Some(job) {
+            return "Undo this download".to_owned();
+        }
+        let n = self.library.ready().map_or(0, |l| l.iter().filter(|t| t.job == Some(job)).count());
+        format!("Delete {}?", super::profile::plural(n, "file"))
     }
 
     /// A song the app may be told to stop suggesting (one it can play, asked by a person).

@@ -57,9 +57,9 @@ public struct Job: Decodable, Identifiable, Hashable, Sendable {
 
     public var byAgent: Bool { actor == "agent" }
 
-    /// "Started by owner · 20 songs", or "Started by an agent · 1 song".
+    /// "Started by owner · 20 songs" for the server's owner, "Started by an agent · 1 song", or "Started by sam · 1 song".
     public var startedLine: String {
-        "Started by \(byAgent ? "an agent" : "owner") · \(total) song\(total == 1 ? "" : "s")"
+        "Started by \(byAgent ? "an agent" : actor ?? "owner") · \(total) song\(total == 1 ? "" : "s")"
     }
 
     /// "7 / 20" beside the progress bar of a running job.
@@ -145,6 +145,14 @@ public enum LibraryText {
         }
     }
 
+    /// Songs from A to Z by title, or by first artist and then title, ignoring case (Your Library's sort menu).
+    public static func alphabetical(_ rows: [Track], byArtist: Bool = false) -> [Track] {
+        rows.sorted {
+            let c = byArtist ? ($0.artists.first ?? "").localizedCaseInsensitiveCompare($1.artists.first ?? "") : .orderedSame
+            return (c == .orderedSame ? $0.title.localizedCaseInsensitiveCompare($1.title) : c) == .orderedAscending
+        }
+    }
+
     /// "20 songs · 1 hr 4 min" from the rows' lengths (`songs_and_time`).
     public static func songsAndTime(_ tracks: [Track]) -> String {
         let n = tracks.count
@@ -154,8 +162,8 @@ public enum LibraryText {
 
     /// "1 hr 4 min" or "19 min" (`fmt_total`).
     public static func total(seconds: Int) -> String {
-        let h = seconds / 3600
-        let m = Int((Double(seconds % 3600) / 60).rounded())
+        let mins = Int((Double(seconds) / 60).rounded())   // before the split, or 59:30 reads "60 min"
+        let h = mins / 60, m = mins % 60
         return h > 0 ? "\(h) hr \(m) min" : "\(m) min"
     }
 

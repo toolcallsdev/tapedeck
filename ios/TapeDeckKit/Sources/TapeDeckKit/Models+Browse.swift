@@ -207,8 +207,8 @@ public enum BrowseText {
 
     /// `1 hr 4 min` / `19 min`.
     public static func total(_ seconds: Int) -> String {
-        let s = max(0, seconds)
-        let h = s / 3600, m = Int((Double(s % 3600) / 60).rounded())
+        let mins = Int((Double(max(0, seconds)) / 60).rounded())
+        let h = mins / 60, m = mins % 60
         return h > 0 ? "\(h) hr \(m) min" : "\(m) min"
     }
 

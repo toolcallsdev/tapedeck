@@ -156,8 +156,10 @@ public struct WhoAmI: Codable, Sendable {
     public var account: String
     public var username: String?
     public var permissions: Permissions
+    /// "owner", "admin", "person" or "agent". The scope can't tell the server's owner: it is "owner" for every person.
+    public var role: String
 
-    enum CodingKeys: String, CodingKey { case scope, account, username, permissions }
+    enum CodingKeys: String, CodingKey { case scope, account, username, permissions, role }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -165,6 +167,9 @@ public struct WhoAmI: Codable, Sendable {
         account = try c.decode(String.self, forKey: .account)
         username = try c.decodeIfPresent(String.self, forKey: .username)
         permissions = try c.decodeIfPresent(Permissions.self, forKey: .permissions) ?? Permissions()
+        // A server from before roles sends none. There the owner, and every agent, has the account "owner".
+        let older = account == "owner" ? scope : "person"
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? older
     }
 }
 

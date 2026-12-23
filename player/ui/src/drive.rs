@@ -627,6 +627,102 @@ fn a_song_turned_down_leaves_what_is_still_to_come() {
     assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
 }
 
+/// Where this computer has no server of its own, the sign-in form leads back to setting one up on it.
+#[test]
+fn the_sign_in_form_leads_back_to_a_server_on_this_computer() {
+    let link = "Set up Tapedeck on this computer instead";
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    d.app.route = Route::Login;
+    d.settle();
+    assert!(d.find(link).is_empty(), "it has one");
+    d.app.can_set_up_here = true;
+    d.settle();
+    d.shot("sign-in");
+    let mut out = Vec::new();
+    d.at = mouse::Cursor::Available(d.at_text(link));
+    let mut ui = UserInterface::build(d.app.view(), d.size, std::mem::take(&mut d.cache), &mut d.r);
+    for e in [iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left), iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)] {
+        let _ = ui.update(&[Event::Mouse(e)], d.at, &mut d.r, &mut clipboard::Null, &mut out);
+    }
+    d.cache = ui.into_cache();
+    assert!(matches!(out[..], [Message::SetUpHere]), "{out:?}");
+}
+
+/// Continue with a link the server refuses (a playlist that is still private) goes on, and the next steps say why nothing was
+/// imported. Tapedeck itself says it when the welcome was closed before the answer.
+#[test]
+fn a_link_refused_after_continue_is_said() {
+    let said = "YouTube Music won't show this playlist: it's private or it doesn't exist. In YouTube Music, set its privacy to Public or Unlisted.";
+    let line = format!("Can't import that link: {said}");
+    for closed_first in [false, true] {
+        let mut d = Drive::new(Size::new(980.0, 660.0));
+        d.app.client = answering("400 Bad Request", serde_json::json!({ "error": said })).0;
+        let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+        let refused = run(d.app.update(Message::Onboard(Ob::Next)), 1).remove(0);
+        if closed_first {
+            let _ = d.app.update(Message::Onboard(Ob::Finish));
+            let _ = d.app.update(refused);
+            assert!(toast_is(&d.app, &line), "{:?}", d.app.toast);
+            continue;
+        }
+        let _ = d.app.update(refused);
+        for step in [Step::Phone, Step::Done] {
+            assert_eq!(d.app.onboarding_step(), Some(step));
+            d.frame();
+            d.shot(&format!("refused-{step:?}"));
+            assert_eq!(d.find(&line).len(), 1, "{step:?}");
+            let _ = d.app.update(Message::Onboard(Ob::Next));
+        }
+    }
+}
+
+/// Spotify shows an app without an account the first 100 songs of a playlist: the welcome doesn't call that every song, and
+/// the playlist's page says it too, like for one imported from the search pane.
+#[test]
+fn a_cut_off_playlist_from_the_welcome_says_so() {
+    let mut d = Drive::new(Size::new(980.0, 660.0));
+    let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+    let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+    let _ = d.app.update(Message::Onboard(Ob::Import));
+    let _ = d.app.update(answer(&d.app, Ob::Imported(Ok(started("td-1", 100, true)))));
+    for (missed, line) in [
+        (0, "The first 100 songs are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+        (2, "2 of them aren't in the catalog; the rest are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+    ] {
+        let _ = d.app.update(answer(&d.app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 100 - missed, missed)))));
+        d.frame();
+        d.shot(&format!("cut-off-{missed}"));
+        assert_eq!(d.find(line).len(), 1, "{line}");
+    }
+    let _ = d.app.update(Message::Onboard(Ob::Finish));
+    let _ = d.app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+    let _ = d.app.update(page(&d.app, "td-1", Ok(my_list("td-1", "ready", 100, 0))));
+    assert_eq!(d.app.playlist_notes(), [Note::Truncated]);
+}
+
+/// The app's own server has no `tapedeck` command to type: your own page under Manage server hands out the one that works.
+#[test]
+fn your_own_page_hands_out_the_command_that_sets_your_password() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner"
+    })).unwrap())));
+    d.app.route = Route::Admin;
+    d.app.admin.tab = crate::admin::Tab::Users;
+    d.app.admin.open = Some("owner".into());
+    for (command, buttons) in [(None, 0), (Some("tapedeck account password owner"), 1)] {
+        let me = serde_json::json!({ "account": "owner", "display_name": "Maya", "role": "owner", "you": true, "can": {"edit": true}, "password_command": command });
+        d.app.admin.users = Load::Ready(vec![serde_json::from_value(me).unwrap()]);
+        d.settle();
+        assert_eq!(d.find("Copy command").len(), buttons, "an older server sends no command");
+    }
+    d.shot("own-page");
+    let copy = d.at_text("Copy command");
+    d.click(copy);
+    assert!(toast_is(&d.app, "Command copied"), "{:?}", d.app.toast);
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {

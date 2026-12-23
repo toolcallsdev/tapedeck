@@ -63,6 +63,8 @@ final class Player {
     /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
     @ObservationIgnored private var needsSessionActivation = true
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// When the song began, going by the lock screen, which counts on by itself from the last `updateNowPlaying`.
+    @ObservationIgnored var lockScreenStart = Date()
     /// The lock screen's cover, and the song it belongs to.
     @ObservationIgnored var artwork: (id: String, art: MPMediaItemArtwork)?
 
@@ -291,6 +293,8 @@ final class Player {
         if isPlaying, seconds > 0.5 { startCheck?.cancel() }
         lastTick = seconds
         time = seconds
+        // The first sound can come seconds after Play, and a song can wait for the network: the lock screen counted on meanwhile.
+        if isPlaying, abs(Date().timeIntervalSince(lockScreenStart) - seconds) > 1 { updateNowPlaying() }
         if isPlaying, seconds > 0 { queue.playing() }
         queue.progress(position: seconds, duration: duration)
         // Safety net: the item's end time should have ended the song; if the stream runs on past it, end it here.

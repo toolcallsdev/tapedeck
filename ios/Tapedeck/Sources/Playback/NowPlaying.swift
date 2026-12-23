@@ -27,9 +27,10 @@ extension Player {
     }
 
     /// Title, artist, album, length, position and cover for the lock screen. iOS moves the position on by itself from the rate,
-    /// so this runs on changes (a new song, play, pause, seek), not on every tick.
+    /// so this runs on changes (a new song, play, pause, seek) and when the sound turns out to be behind, not on every tick.
     func updateNowPlaying() {
         guard let track = current else { clearNowPlaying(); return }
+        lockScreenStart = Date().addingTimeInterval(-time)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artistLine,

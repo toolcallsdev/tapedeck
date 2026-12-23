@@ -22,6 +22,11 @@ public enum ClientError: Error, Equatable, LocalizedError {
         case .rejected(let m): m
         }
     }
+
+    /// What to say when the server doesn't know the request at all: it is older than this app. nil: it failed otherwise.
+    public func needsUpdate(to what: String) -> String? {
+        self == .notFound || self == .status(405) ? "Update the server to \(what)." : nil
+    }
 }
 
 /// The TapeDeck server API, as the Mac app's `player/core/src/client.rs` uses it.

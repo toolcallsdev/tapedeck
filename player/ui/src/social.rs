@@ -10,7 +10,7 @@ use iced::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tapedeck_core::{Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
+use tapedeck_core::{Error, Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
 
 /// The friends list reloads this often while it can be seen.
 pub const POLL_MS: u64 = 10_000;
@@ -69,6 +69,13 @@ impl Jam {
 const JAM_ADD: usize = 200;
 const JAM_BEFORE: usize = 5;
 
+/// The songs a new jam starts with, and which of them is playing. (Everything in the queue has a video id.)
+fn jam_start(queue: &[Track], playing: Option<usize>) -> (Vec<Track>, usize) {
+    let index = playing.unwrap_or(0);
+    let from = index.saturating_sub(JAM_BEFORE);
+    (queue.iter().skip(from).take(JAM_ADD).cloned().collect(), index - from)
+}
+
 /// A report that a song ended is repeated after this long when the jam has not moved on.
 const ENDED_AGAIN: Duration = Duration::from_secs(5);
 
@@ -89,6 +96,12 @@ pub struct Social {
     waved: HashSet<String>,
     /// The jam that was just left: an answer that was on its way must not bring it back.
     left: Option<String>,
+    /// The server has not answered yet that it was left.
+    leaving: bool,
+    /// The first answer about jams after a start or a sign-in has come.
+    looked: bool,
+    /// Id and name of a jam this account is in that does not play here, such as one begun on another device.
+    pub elsewhere: Option<(String, String)>,
     /// Polls so far (see `REST_EVERY`).
     polls: u32,
     pub with_me: Vec<WithMe>,
@@ -100,6 +113,8 @@ pub struct Social {
     pub busy: bool,
     /// What was last said about this device: song, playing, and where it was when.
     told: Option<(String, bool, f64, Instant)>,
+    /// While the server counts a song on: the report that says it stopped.
+    pub(crate) stopped: Option<Value>,
 }
 
 impl Social {
@@ -139,6 +154,8 @@ pub enum Msg {
     Jams(Result<Jams, String>),
     Start,
     Join(String),
+    /// Listen on this device too, to the jam of `Social::elsewhere`.
+    Here,
     Wave(String),
     Entered(bool, Result<JamState, String>),
     Polled(String, Result<JamState, String>),
@@ -149,7 +166,7 @@ pub enum Msg {
     CopyInvite,
     InviteBackrooms,
     Leave,
-    Left(bool),
+    Left(bool, Result<(), String>),
 }
 
 fn words<E: std::fmt::Display>(e: E) -> String {
@@ -267,8 +284,19 @@ impl App {
             json!({ "video_id": t.video_id, "title": t.title, "artist": t.artist_line(), "album": t.album, "cover": t.cover,
                     "position_ms": (at * 1000.0) as i64, "duration_ms": (length * 1000.0) as i64, "paused": !playing })
         });
+        // As paused, not `null`: that would also take down what another device of this person plays.
+        self.social.stopped = body.clone().filter(|_| playing).map(|mut b| {
+            b["paused"] = json!(true);
+            b
+        });
         let c = self.client().clone();
         Task::perform(async move { c.social_now(body).await.ok() }, |_| Message::Ignore)
+    }
+
+    /// The last report to send when the app ends in the middle of a song (`Client::social_now`). Without it the server
+    /// counts the song on until it ends.
+    pub fn stopped_report(&self) -> Option<&Value> {
+        self.social.stopped.as_ref()
     }
 
     // ------------------------------------------------------------ jams
@@ -286,6 +314,10 @@ impl App {
             return Some(Task::none());
         }
         let jam = self.social.jam.as_ref()?;
+        if matches!(m, Message::TogglePlay) && !jam.state.can_control && !jam.state.paused {
+            // This guest may not pause it for everyone: it stops on this device only.
+            return Some(self.update(Message::Pause));
+        }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
         let act = match m {
@@ -313,6 +345,7 @@ impl App {
 
     /// Play a list from `i`: here, or for everyone in the jam.
     pub(crate) fn start_list(&mut self, tracks: &[Track], i: usize) -> Task<Message> {
+        self.play_seq += 1;
         if self.social.jam.is_some() {
             self.jam_unhold();
             let list: Vec<Track> = tracks.iter().skip(i).filter(|t| t.video_id.is_some()).take(100).cloned().collect();
@@ -382,6 +415,7 @@ impl App {
         let ended = s.state == "ended";
         if new && !ended {
             self.take_control(); // Listen Along would go on moving the player too
+            self.play_seq += 1; // and a radio still on its way would play for everyone here
         }
         match &mut self.social.jam {
             Some(j) if j.state.id == s.id => {
@@ -484,6 +518,9 @@ impl App {
             Msg::For(session, m) => if session == s_ { self.social_update(*m) } else { Task::none() },
             Msg::Poll => {
                 self.social.polls = self.social.polls.wrapping_add(1);
+                if !self.social.leaving {
+                    self.social.left = None; // asked from here on, an answer with that jam means it was joined again elsewhere
+                }
                 if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
             }
             Msg::Friends(Ok(f)) => {
@@ -505,6 +542,7 @@ impl App {
                     f.sharing.server = on;
                 }
                 self.social.told = None;
+                self.social.stopped = None;
                 Task::perform(async move { c.share_listening(on).await.map(|_| ()).map_err(words) }, move |r| back(s_, Msg::Listening(on, r)))
             }
             Msg::Listening(on, Ok(())) => {
@@ -619,10 +657,18 @@ impl App {
 
             Msg::Jams(Ok(j)) => {
                 self.social.invites = j.invites.into_iter().filter(|i| !self.social.waved.contains(&i.code)).collect();
-                // A jam this account is in already (another start of the app): go on with it when nothing plays here.
-                match j.jam {
-                    Some(s) if self.social.jam.is_none() && !self.social.busy && self.current_track().is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id) => self.social_update(Msg::Entered(false, Ok(s))),
-                    _ => Task::none(),
+                let first = !std::mem::replace(&mut self.social.looked, true);
+                let jam = j.jam.filter(|s| self.social.jam.is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id));
+                match jam {
+                    // Starting or joining one: that answer says which jam it is, and until then the panel stays as it is.
+                    _ if self.social.busy => Task::none(),
+                    // Another start of the app: go on with it when nothing plays here. Any other time it was begun on
+                    // another device, and playing it here is this person's to choose.
+                    Some(s) if first && self.current_track().is_none() => self.social_update(Msg::Entered(false, Ok(s))),
+                    jam => {
+                        self.social.elsewhere = jam.map(|s| (s.id, s.name));
+                        Task::none()
+                    }
                 }
             }
             Msg::Jams(Err(_)) => Task::none(),
@@ -630,11 +676,7 @@ impl App {
                 if self.social.jam.is_some() || std::mem::replace(&mut self.social.busy, true) {
                     return Task::none();
                 }
-                let songs: Vec<Track> = self.queue_tracks().iter().filter(|t| t.video_id.is_some()).cloned().collect();
-                let playing = self.current_track().and_then(|t| t.video_id.clone());
-                let index = playing.and_then(|v| songs.iter().position(|t| t.video_id.as_ref() == Some(&v))).unwrap_or(0);
-                let from = index.saturating_sub(JAM_BEFORE);
-                let (songs, index): (Vec<Track>, _) = (songs.into_iter().skip(from).take(JAM_ADD).collect(), index - from);
+                let (songs, index) = jam_start(self.queue_tracks(), self.current_index());
                 let (at, paused) = (self.position() * 1000.0, !self.audio_playing());
                 Task::perform(async move { c.start_jam(&songs, index, at, paused).await.map_err(words) }, move |r| back(s_, Msg::Entered(true, r)))
             }
@@ -647,6 +689,20 @@ impl App {
                 self.social.invites.retain(|i| i.code != code);
                 Task::perform(async move { c.join_jam(&code).await.map_err(words) }, move |r| back(s_, Msg::Entered(false, r)))
             }
+            Msg::Here => {
+                let Some((id, _)) = self.social.elsewhere.clone() else { return Task::none() };
+                if std::mem::replace(&mut self.social.busy, true) {
+                    return Task::none();
+                }
+                // No rev is -1, so the answer comes at once: where the jam is now.
+                let state = async move {
+                    match c.jam(&id, -1).await {
+                        Ok(s) if s.state == "ended" => Err(over(s.reason.as_deref(), &s.name)),
+                        r => r.map_err(words),
+                    }
+                };
+                Task::perform(state, move |r| back(s_, Msg::Entered(false, r)))
+            }
             Msg::Wave(code) => {
                 self.social.invites.retain(|i| i.code != code);
                 self.social.waved.insert(code);
@@ -656,6 +712,7 @@ impl App {
                 self.social.busy = false;
                 match r {
                     Ok(s) => {
+                        self.social.elsewhere = None;
                         let left_out = s.left_out;
                         let follow = self.jam_follow(s, true);
                         let said = match (started, left_out) {
@@ -667,7 +724,8 @@ impl App {
                         let panel = self.open_right(RightPanel::Friends);
                         Task::batch([follow, self.jam_poll(), panel, self.toast(said)])
                     }
-                    Err(e) => self.toast(e),
+                    // It may be over, or this account is in another one: look again, so the panel shows what is true.
+                    Err(e) => Task::batch([self.toast(e), self.jams_load()]),
                 }
             }
             Msg::Polled(id, _) if self.social.jam.as_ref().is_none_or(|j| j.state.id != id) => Task::none(),
@@ -714,9 +772,25 @@ impl App {
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
                 self.social.left = Some(id.clone());
-                Task::perform(async move { c.leave_jam(&id).await.ok() }, move |_| back(s_, Msg::Left(host)))
+                self.social.leaving = true;
+                let leave = async move {
+                    match c.leave_jam(&id).await {
+                        // 404: it is over, or this person is out of it, already.
+                        Ok(_) | Err(Error::NotFound | Error::Said(404, _)) => Ok(()),
+                        Err(e) => Err(words(e)),
+                    }
+                };
+                Task::perform(leave, move |r| back(s_, Msg::Left(host, r)))
             }
-            Msg::Left(host) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
+            Msg::Left(host, Ok(())) => {
+                self.social.leaving = false;
+                self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into())
+            }
+            Msg::Left(_, Err(e)) => {
+                self.social.leaving = false;
+                self.social.left = None; // so the next poll leads back to it
+                self.toast(format!("You are still in the jam: {e}"))
+            }
         }
     }
 
@@ -764,6 +838,19 @@ mod tests {
         for no in ["https://thebackrooms.app/listen/bob/K7QMZ2XH4PNA", "https://thebackrooms.app/listen/jam/short", "https://music.youtube.com/playlist?list=PL1", "http://h/#/shared/", "http://h/#/library/x", "jam"] {
             assert_eq!(link(no), None, "{no}");
         }
+    }
+
+    /// A list may hold a song twice: the jam goes on from the copy that plays, not from the first one.
+    #[test]
+    fn a_jam_starts_at_the_copy_that_plays() {
+        let song = |i: usize| Track { video_id: Some(if i == 39 { "v2".into() } else { format!("v{i}") }), ..Default::default() };
+        let queue: Vec<Track> = (0..50).map(song).collect();
+        for (playing, first) in [(39, "v34"), (2, "v0")] {
+            let (songs, index) = jam_start(&queue, Some(playing));
+            let ids: Vec<&str> = songs.iter().filter_map(|t| t.video_id.as_deref()).collect();
+            assert_eq!((ids[0], ids[index], ids[index + 1]), (first, "v2", format!("v{}", playing + 1).as_str()));
+        }
+        assert_eq!(jam_start(&[], None).1, 0);
     }
 
     #[test]

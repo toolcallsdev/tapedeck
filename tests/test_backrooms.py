@@ -1,4 +1,5 @@
 """The account's Backrooms link: the Mac app hands it to the server, and any device on the account shows."""
+import hashlib
 import time
 from types import SimpleNamespace
 
@@ -47,6 +48,12 @@ def client(wire):
 
 def now(c, song):
     return c.post("/api/backrooms/now", headers=H, json={"now": song})
+
+
+def app_pauses(c, link, paused=True):
+    """The desktop app on a server that is on another computer: it says which link it has, and never sends the token."""
+    r = c.patch(f"/api/backrooms?linked={hashlib.sha256(link['token'].encode()).hexdigest()}", headers=H, json={"paused": paused})
+    return r.json()["paused"]
 
 
 def test_link_is_owner_only_and_the_token_never_comes_back(client, wire):
@@ -273,6 +280,15 @@ def test_a_pause_made_in_the_web_page_holds_when_the_mac_app_starts_again(client
     assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
 
 
+def test_a_resume_in_the_mac_app_that_never_arrived_counts_at_its_next_start(client, wire):
+    """It pauses a server on another computer without the token (PATCH). That server didn't answer when Resume was pressed."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert app_pauses(client, LINK) is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+    assert now(client, SONG).json() == {"shared": True}
+
+
 def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire):
     """The Mac app has its own copy: only the Backrooms can end that one."""
     client.put("/api/backrooms", headers=H, json=LINK)
@@ -346,3 +362,22 @@ def test_pause_in_an_app_whose_own_link_has_ended_still_stops_the_sharing(client
     client.put("/api/backrooms", headers=H, json={**new, "paused": True})
     client.put("/api/backrooms", headers=H, json={**old, "paused": True})
     assert client.put("/api/backrooms", headers=H, json=new).json()["paused"] is False
+
+
+def test_the_same_pause_on_a_server_on_another_computer_holds_too(client, wire):
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+
+    def new_app_starts():
+        return client.put("/api/backrooms", headers=H, json=new).json()["paused"]
+    client.put("/api/backrooms", headers=H, json=new)
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is True, "the other app starting is nobody's Resume"
+    assert app_pauses(client, new, False) is False
+    # Paused in the web page: the old app starting, left paused earlier, says so again and that does not end the hold.
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is True
+    # Paused in the app with the good link: the old one saying so again does not take that app's Resume away.
+    assert app_pauses(client, new) is True
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is False

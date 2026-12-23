@@ -62,11 +62,12 @@ impl Filter {
             Filter::Playlists => Some("playlists"),
         }
     }
-    pub fn next(self) -> Filter {
-        Filter::ALL[(self as usize + 1) % Filter::ALL.len()]
+    /// The next of the filters on screen (`App::search_filters`).
+    pub fn next(self, of: &[Filter]) -> Filter {
+        of[(self as usize + 1) % of.len()]
     }
-    pub fn prev(self) -> Filter {
-        Filter::ALL[(self as usize + Filter::ALL.len() - 1) % Filter::ALL.len()]
+    pub fn prev(self, of: &[Filter]) -> Filter {
+        of[(self as usize + of.len() - 1) % of.len()]
     }
 }
 
@@ -215,7 +216,7 @@ pub fn items(app: &App) -> Vec<PItem> {
             out.extend((i + 1..n).take(crate::theme::PANE_UPNEXT_ROWS).map(PItem::Queued));
         }
         out.extend([Nav::Discover, Nav::Library, Nav::Likes, Nav::Queue].map(PItem::Nav));
-        out.push(PItem::Import);
+        out.extend(app.may().import.then_some(PItem::Import));
         return out;
     }
     if app.palette.filter == Filter::All {
@@ -238,7 +239,7 @@ pub fn items(app: &App) -> Vec<PItem> {
         }
         out.push(PItem::ShowAll);
     }
-    if app.palette.filter == Filter::All {
+    if app.palette.filter == Filter::All && app.may().import {
         out.push(PItem::Import);
     }
     out
@@ -280,7 +281,7 @@ const fn row(glyph: char, label: &'static str, caps: &'static [Cap], action: Act
 
 const RET: &[Cap] = &[Cap::Ret];
 
-/// Actions for one result, primary first (that is what ↵ runs).
+/// Actions for one result that this person may do, primary first (that is what ↵ runs).
 pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
     let song = |t: Option<&Track>| {
         let mut v = vec![
@@ -301,7 +302,7 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         v.push(row(icon::EYE_SLASH, "Hide from agents", &[Cap::Shift, Cap::Cmd, Cap::K("P")], Action::Hide));
         v
     };
-    match item {
+    let mut rows = match item {
         PItem::Song(_) | PItem::Queued(_) => song(item.track(app)),
         PItem::Album(_) => {
             let t = item.track(app);
@@ -355,7 +356,14 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
             Some(p) => vec![row(icon::PLAYLIST, "Open playlist", RET, Action::Go(Route::MyPlaylist(p.id.clone())))],
             None => Vec::new(),
         },
-    }
+    };
+    let may = app.may();
+    rows.retain(|r| match r.action {
+        Action::Download | Action::DownloadAll => may.download,
+        Action::Hide => app.owns_server(),
+        _ => true,
+    });
+    rows
 }
 
 const IMPORT: &str = "Import as playlist";
@@ -410,14 +418,10 @@ pub fn import_link(q: &str) -> Option<(Source, String)> {
         return ok.then(|| (Source::Spotify, q.to_owned()));
     }
     let rest = q.strip_prefix("https://music.apple.com/").or_else(|| q.strip_prefix("https://embed.music.apple.com/"))?;
-    let mut seg = rest.split('/');
-    let (cc, kind, slug, id) = (seg.next()?, seg.next()?, seg.next()?, seg.next()?);
-    let id = id.split(['?', '#']).next().unwrap_or("");
-    let ok = cc.len() == 2
-        && cc.chars().all(|c| c.is_ascii_lowercase())
-        && matches!(kind, "playlist" | "album")
-        && !slug.is_empty()
-        && !id.is_empty();
+    // The name between the kind and the id is optional, and the country may be in upper case.
+    let mut seg = rest.split(['?', '#']).next()?.split('/');
+    let (cc, kind, first) = (seg.next()?, seg.next()?, seg.next()?);
+    let ok = cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) && matches!(kind, "playlist" | "album") && !first.is_empty();
     ok.then(|| (Source::Apple, q.to_owned()))
 }
 
@@ -528,9 +532,9 @@ mod tests {
 
     #[test]
     fn filter_cycles_both_ways() {
-        assert_eq!(Filter::All.next(), Filter::Songs);
-        assert_eq!(Filter::Playlists.next(), Filter::All);
-        assert_eq!(Filter::All.prev(), Filter::Playlists);
+        assert_eq!(Filter::All.next(&Filter::ALL), Filter::Songs);
+        assert_eq!(Filter::Playlists.next(&Filter::ALL), Filter::All);
+        assert_eq!(Filter::All.prev(&Filter::ALL), Filter::Playlists);
         assert_eq!(Filter::Songs.kind(), Some("songs"));
         assert_eq!(Filter::Playlists.kind(), Some("playlists"));
         assert_eq!(Filter::All.kind(), None);
@@ -576,10 +580,13 @@ mod tests {
         assert_eq!(src("spotify:album:1A2GTWGtFfWp7KSQTwWOyo"), Some(Source::Spotify));
         assert_eq!(src("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"), Some(Source::Apple));
         assert_eq!(src("https://music.apple.com/gb/album/currents/1440838039?i=1"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/us/playlist/pl.u-AbCdEf123"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/US/playlist/my-mix/pl.u-AbCdEf123?l=en"), Some(Source::Apple));
         // Songs, other pages and words are not playlists.
         assert_eq!(src("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"), None);
         assert_eq!(src("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"), None);
         assert_eq!(src("https://music.apple.com/us/artist/tame-impala/462715"), None);
+        assert_eq!(src("https://music.apple.com/us/playlist/?l=en"), None);
         assert_eq!(src("today's hits"), None);
     }
 

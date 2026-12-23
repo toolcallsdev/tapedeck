@@ -475,7 +475,7 @@ async def r_my_playlist(request):
 
 async def r_my_playlist_import(request):
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"), data.get("into"))), 201)
 
 
 IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
@@ -674,11 +674,12 @@ async def r_backrooms(request):
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
-    data, change = await body(request), backrooms.pause if request.method == "PATCH" else backrooms.adopt
+    data = await body(request)
 
     def apply():
         paused = backrooms.status(account)["paused"]
-        out = change(account, data)
+        out = (backrooms.pause(account, data, linked=request.query_params.get("linked")) if request.method == "PATCH"
+               else backrooms.adopt(account, data))
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)
         return out
@@ -814,7 +815,7 @@ def r_whoami(request):
     d = deck(request)
     out = {"scope": request.state.scope, "account": request.state.account, "username": None,
            "permissions": d.permissions(), "may": d.may(), "server_name": d.store.server_name() or settings.NAME, "role": "agent",
-           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted}
+           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted, "history_locked": d.store.locked}
     if request.state.scope == "owner":
         out.update(username=d.store.login_for(d.account), role=d.store.role(d.account), display_name=d.store.shown_name(),
                    avatar=avatar.url(d.account, d.store.avatar_version()))

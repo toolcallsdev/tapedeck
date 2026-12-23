@@ -1133,6 +1133,7 @@ impl Setup {
             }
             Msg::AccountSaved(Ok(user)) => {
                 mark_account_ok(&self.p);
+                self.form = AccountForm::default(); // saved: a later run of setup must not call it lost
                 self.username = Some(user);
                 // An install from before accounts gets the ready card (phone address and login) and the tour too.
                 self.first_run = true;

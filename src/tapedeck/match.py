@@ -61,11 +61,12 @@ LETTERS = str.maketrans({"ı": "i", "ی": "ي", "ى": "ي", "ے": "ي", "ک": "�
 THRESHOLD = 0.8
 ARTIST_GATE = 0.7
 MAX_DRIFT = 10  # seconds
+MAX_NAME = 1000  # characters of a name that are read: the patterns take time with the square of a text's length
 
 
 def clean_title(title: str) -> str:
     """"goosebumps (Official Video)" → "goosebumps". Only whole video tags go; "(Audio Bullys Remix)" stays."""
-    return _VIDEO_WORDS.sub("", title or "").strip() or (title or "")
+    return _VIDEO_WORDS.sub("", (title or "")[:MAX_NAME]).strip() or (title or "")
 
 
 def _ignorable(part: str) -> bool:
@@ -97,7 +98,7 @@ def _split(s: str) -> tuple[str, list[str]]:
             return " "
         return f" {m.group(1)} "
 
-    segments = DASH.split(BRACKETED.sub(bracket, s or ""))
+    segments = DASH.split(BRACKETED.sub(bracket, (s or "")[:MAX_NAME]))
     kept = [segments[0]]
     for seg in segments[1:]:
         (removed if _ignorable(seg) else kept).append(seg)
@@ -178,7 +179,7 @@ def _strip_credited_with(title: str, credited: set[str]) -> str:
         parts = _all_names([wm.group(1)])
         return " " if parts and all(p in credited for p in parts) else m.group(0)
 
-    return BRACKETED.sub(repl, title)
+    return BRACKETED.sub(repl, title[:MAX_NAME])
 
 
 def _artist(want: Track, cand: Track) -> float:

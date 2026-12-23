@@ -77,8 +77,8 @@ const SETTLE: Duration = Duration::from_millis(250);
 /// How many looks (one per `DEVICE_CHECK`) a newly picked speaker gets to open before the system default plays instead:
 /// one just plugged in can need a moment, one that another program holds may never open.
 const PICK_TRIES: u32 = 3;
-/// `Speakers::failed` of a picked speaker that did open. It is asked for as long as it takes: the song must not go on
-/// out loud on the default because the headphones it played on stopped answering.
+/// `Speakers::failed` of a picked speaker that did open. It is asked for as long as it is connected: the song must not
+/// go on out loud on the default because the headphones it played on stopped answering.
 const OPENED: u32 = u32::MAX;
 
 /// How long after a pause the output stops. Apple (WWDC23 session 10233): "avoid
@@ -444,12 +444,10 @@ fn speaker_check<D, S>(
     let want = sp.want.lock().unwrap().clone();
     let forced = sp.reopen.load(Ordering::Relaxed);
     let mut pick = want.as_deref();
-    if sp.failed.load(Ordering::Relaxed) == PICK_TRIES {
-        if want.as_ref().is_some_and(|w| available.contains(w)) {
-            pick = None;
-        } else {
-            sp.failed.store(0, Ordering::Relaxed);
-        }
+    if !want.as_ref().is_some_and(|w| available.contains(w)) {
+        sp.failed.store(0, Ordering::Relaxed);
+    } else if sp.failed.load(Ordering::Relaxed) == PICK_TRIES {
+        pick = None;
     }
     let Some(target) = pick_device(pick, available, default) else { return false };
     if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
@@ -461,9 +459,12 @@ fn speaker_check<D, S>(
     match open(device) {
         Ok(st) => {
             *stream = Some(st);
+            // Not when another one was picked meanwhile. Under the lock: a pick right after this starts its own count.
+            let want = sp.want.lock().unwrap();
             if want.as_ref() == Some(&target) {
                 sp.failed.store(OPENED, Ordering::Relaxed);
             }
+            drop(want);
             *sp.open.lock().unwrap() = Some(target);
             sp.reopen.store(false, Ordering::Relaxed);
             true

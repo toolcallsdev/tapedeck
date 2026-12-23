@@ -4,7 +4,7 @@
 //! scroll in, and the loading / empty states.
 
 use super::El;
-use crate::app::{App, Hover, Menu, Message, Route, RowAct, list_id, open_route};
+use crate::app::{App, Hover, Menu, Message, Route, RowAct, list_id, open_route, rows_id};
 use crate::covers::{PX_SHELF, PX_SMALL};
 use crate::fx;
 use crate::theme::{self as th, icon};
@@ -412,11 +412,10 @@ impl App {
         let first = ((((top - head_h) / row_h).floor().max(0.0)) as usize).saturating_sub(4).min(n);
         let count = ((h / row_h).ceil() as usize + 8).min(n - first);
         let rows = iced::widget::keyed_column((first..first + count).map(|i| (i, build(i))));
+        let rows = column![Space::new().height(first as f32 * row_h), rows, Space::new().height((n - first - count) as f32 * row_h)];
         let list = column![
             container(head).height(head_h),
-            Space::new().height(first as f32 * row_h),
-            rows,
-            Space::new().height((n - first - count) as f32 * row_h),
+            container(rows).id(rows_id()),
             tail,
             Space::new().height(self.list_bottom()),
         ];

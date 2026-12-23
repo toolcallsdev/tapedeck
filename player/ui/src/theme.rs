@@ -451,9 +451,14 @@ pub const NUM_COL: f32 = 24.0;
 pub const TIME_COL: f32 = 44.0;
 /// The same with hours in it, beside a book's seek rail.
 pub const TIME_COL_BOOK: f32 = 56.0;
-/// A book's jump buttons: the round arrow, and the seconds in it, as shares of a song's skip icon.
-pub const JUMP: f32 = 1.3;
-pub const JUMP_NUM: f32 = 0.45;
+/// A book's jump buttons: the round arrow, as a share of a song's skip icon. The seconds in it, as shares of the arrow:
+/// their size, and how far they stand from its middle, away from the arrowhead and down.
+pub const JUMP: f32 = 1.6;
+pub const JUMP_NUM: f32 = 0.32;
+pub const JUMP_X: f32 = 0.02;
+pub const JUMP_Y: f32 = 0.08;
+/// The names under a book's title keep at least this share of their line.
+pub const NAMES_MIN: f32 = 0.2;
 /// What a book or a show is about: its type, and the longest line that reads well. A show without episodes says so in this height.
 pub const ABOUT: Type = ty(14.5, 22.0, SANS);
 pub const ABOUT_W: f32 = 640.0;

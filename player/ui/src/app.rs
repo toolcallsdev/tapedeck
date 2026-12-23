@@ -1123,7 +1123,7 @@ pub struct App {
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
     story_share: bool,
     /// Which size of the huge page title fits, by title and width.
-    pub(crate) title_fit: std::cell::RefCell<HashMap<(String, u32), usize>>,
+    pub(crate) title_fit: std::cell::RefCell<HashMap<(String, u32, usize), (usize, String, usize)>>,
     /// When the app started (skeleton pulse phase).
     pub(crate) started: Instant,
     pub(crate) position: f64,
@@ -1330,6 +1330,17 @@ pub(crate) fn discover_id() -> Id {
 }
 pub(crate) fn list_id() -> Id {
     Id::new("list")
+}
+/// The rows of the page's list, inside `list_id`.
+pub(crate) fn rows_id() -> Id {
+    Id::new("rows")
+}
+pub(crate) fn settings_id() -> Id {
+    Id::new("settings")
+}
+/// The password question under the encryption switch.
+pub(crate) fn lock_form_id() -> Id {
+    Id::new("lock-form")
 }
 pub(crate) fn palette_input_id() -> Id {
     Id::new("palette-input")
@@ -3002,9 +3013,9 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let done = self.handle(message);
-        match self.book_follow() {
-            Some(told) => Task::batch([done, told]),
-            None => done,
+        match (self.book_follow(), self.chapters_follow()) {
+            (None, None) => done,
+            (told, shown) => Task::batch([Some(done), told, shown].into_iter().flatten()),
         }
     }
 
@@ -3963,7 +3974,7 @@ impl App {
             }
             Message::LockAsk(on) => {
                 self.lock = on.map(|on| LockForm { on, ..Default::default() });
-                Task::none()
+                if self.lock.is_some() { self.show_question(lock_form_id()) } else { Task::none() }
             }
             Message::LockTyped(p) => {
                 if let Some(l) = &mut self.lock {
@@ -5448,6 +5459,11 @@ impl App {
             .cloned()
             .collect();
         Task::batch([self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelf.iter(), PX_SHELF, true)])
+    }
+
+    /// A question that opens under its row in Settings comes into view.
+    pub(crate) fn show_question(&self, form: Id) -> Task<Message> {
+        crate::widgets::reveal(crate::widgets::Reveal { list: settings_id(), what: Some(form), part: None, above: None, covered: (0.0, self.list_bottom()), from: None }).discard()
     }
 
     /// The current page is waiting for its data (its skeleton pulses).

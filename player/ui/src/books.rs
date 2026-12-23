@@ -4,9 +4,12 @@
 //! system's panel need no second version. How a book plays is `tapedeck_core::books`, the web player's rules.
 
 use crate::admin::Secret;
-use crate::app::{App, Load, Message, Route, SideFilter, signed_out, sleep};
+use crate::app::{App, Load, Message, RightPanel, Route, SideFilter, signed_out, sleep};
 use crate::covers::{PX_LARGE, PX_SHELF};
 use crate::sleep::Timer;
+use crate::theme as th;
+use crate::view::books::{ON_PAGE, ON_PANEL, ON_PLAYER, list_of};
+use crate::widgets::{Reveal, reveal};
 use iced::Task;
 use iced::widget::{Id, operation};
 use std::collections::HashMap;
@@ -62,6 +65,18 @@ struct Known {
     taken: u64,
 }
 
+/// Which list of chapters is on a surface: the page or the panel it is in, whether that is the phone layout's, and the book.
+type List = (Option<Route>, Option<RightPanel>, bool, String);
+
+/// A list of chapters on screen.
+struct Listed {
+    list: List,
+    /// The chapter it shows: the one that plays, or where they stopped.
+    chapter: Option<usize>,
+    /// Where it was scrolled to for that. It stands elsewhere: someone scrolled it by hand.
+    put: Option<f32>,
+}
+
 #[derive(Default)]
 pub struct Books {
     pub player: BookPlayer,
@@ -70,6 +85,10 @@ pub struct Books {
     pub account: Load<BookAccount>,
     pub page: Load<Book>,
     pub show: Load<Show>,
+    /// That page did not come because their sign-in to Audiobookshelf has ended.
+    pub ended: bool,
+    /// The lists of chapters on the page, in the right panel and in the full player.
+    listed: [Option<Listed>; 3],
     pub form: Option<Form>,
     /// Disconnect was pressed once.
     pub confirm: bool,
@@ -80,9 +99,16 @@ pub struct Books {
     trouble: Option<Trouble>,
     known: HashMap<String, Known>,
     reports: u64,
+    /// Reports up to this one were another Audiobookshelf name's: what the server says to them is no news here.
+    others: u64,
+    /// How often a book was asked for to play it.
+    asks: u64,
     /// The last place the server did not take. It is sent again, also after the book gave way to a song.
     pub unsent: Option<Report>,
 }
+
+/// One press of Play on a book: which one, and what was in the queue.
+type Press = (u64, u64, Option<usize>);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -91,12 +117,14 @@ pub enum Msg {
     /// The window came to the front: another app may have gone on with a book.
     Refresh,
     Shelves(Result<Shelves, String>),
-    Page(String, Result<Box<Book>, String>),
-    Show(String, Result<Show, String>),
+    Page(String, Result<Box<Book>, (u16, String)>),
+    Show(String, Result<Show, (u16, String)>),
+    /// The list of chapters on surface `.0` is scrolled to `.1` for the chapter it shows.
+    Listed(u8, f32),
     /// Play this one from a second of it, or (`None`) from where they stopped, in whichever app that was.
     Play(String, Option<f64>),
     /// The answer to that, for the press it belongs to (`App::book_press`).
-    Fetched((u64, u64), Option<f64>, Result<Box<Book>, String>),
+    Fetched(Press, Option<f64>, Result<Box<Book>, String>),
     /// Where the server says they are in book `.0`, which plays on here after a pause; `.1`: its jumps when this was asked.
     Caught(String, u32, Result<Box<Book>, String>),
     /// What the server said to a place: its status and words when it refused.
@@ -123,11 +151,23 @@ pub enum Msg {
 fn words<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
+/// The status and the words of a refusal (0: it did not come from the server).
+fn refused(e: Error) -> (u16, String) {
+    let code = match e {
+        Error::NotFound => 404,
+        Error::Said(code, _) => code,
+        _ => 0,
+    };
+    (code, e.to_string())
+}
 pub(crate) fn go(m: Msg) -> Message {
     Message::Books(Box::new(m))
 }
 fn back(session: u64, m: Msg) -> Message {
     go(Msg::For(session, Box::new(m)))
+}
+pub(crate) fn form_id() -> Id {
+    Id::new("book-form")
 }
 pub(crate) fn url_id() -> Id {
     Id::new("book-url")
@@ -163,7 +203,7 @@ impl App {
             self.books.page = Load::Loading;
         }
         let (s, c, of) = (self.session(), self.client().clone(), id.clone());
-        Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Page(of.clone(), r)))
+        Task::perform(async move { c.book(&id).await.map(Box::new).map_err(refused) }, move |r| back(s, Msg::Page(of.clone(), r)))
     }
 
     pub(crate) fn show_enter(&mut self, id: String) -> Task<Message> {
@@ -171,7 +211,7 @@ impl App {
             self.books.show = Load::Loading;
         }
         let (s, c, of) = (self.session(), self.client().clone(), id.clone());
-        Task::perform(async move { c.podcast(&id).await.map_err(words) }, move |r| back(s, Msg::Show(of.clone(), r)))
+        Task::perform(async move { c.podcast(&id).await.map_err(refused) }, move |r| back(s, Msg::Show(of.clone(), r)))
     }
 
     // ------------------------------------------------------------ what the views ask
@@ -296,8 +336,8 @@ impl App {
     }
 
     /// What tells one press of Play from the next, and whether something else took the queue since.
-    fn book_press(&self) -> (u64, u64) {
-        (self.playback_intent, self.queue.generation())
+    fn book_press(&self) -> Press {
+        (self.books.asks, self.queue.generation(), self.queue.current_index())
     }
 
     /// Remember the place everywhere it shows, and tell the server.
@@ -323,12 +363,7 @@ impl App {
         self.books.reports += 1;
         let (s, c, r) = (self.session(), self.client().clone(), Report { id: id.clone(), at, listened, n: self.books.reports, again });
         Task::perform(async move { c.keep_place(&id, at, listened).await }, move |said| {
-            back(s, Msg::Kept(r.clone(), match said {
-                Ok(_) => Ok(()),
-                Err(Error::NotFound) => Err((404, String::new())),
-                Err(Error::Said(code, said)) => Err((code, said)),
-                Err(e) => Err((0, e.to_string())),
-            }))
+            back(s, Msg::Kept(r.clone(), said.map(|_| ()).map_err(refused)))
         })
     }
 
@@ -427,6 +462,71 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ the lists of chapters
+
+    /// The chapter of `b` that plays, or the one they stopped in.
+    pub(crate) fn chapter_in(&self, b: &Book) -> Option<usize> {
+        if self.books.player.plays(&b.id) {
+            return self.books.player.chapter().map(|(i, _)| i);
+        }
+        let at = b.start();
+        b.chapters.iter().position(|c| b.started() && (c.start..c.end).contains(&at))
+    }
+
+    /// The lists of chapters on screen, by surface, and the chapter each of them has to show.
+    fn chapter_lists(&self) -> [Option<(List, Option<usize>)>; 3] {
+        let of = |b: &Book, route, panel| ((route, panel, self.narrow(), b.id.clone()), self.chapter_in(b));
+        let playing = self.book_on().filter(|_| self.chapters_listed() > 0);
+        let page = match &self.route {
+            Route::Queue => playing,
+            Route::Book(id) => self.books.page.ready().filter(|b| b.id == *id && b.chapters.len() > 1),
+            _ => None,
+        };
+        let full = self.route == Route::NowPlaying;
+        let panel = self.right_shown().filter(|p| !full && *p != RightPanel::Friends);
+        [
+            page.map(|b| of(b, Some(self.route.clone()), None)),
+            playing.zip(panel).map(|(b, p)| of(b, None, Some(p))),
+            playing.filter(|_| full).map(|b| of(b, None, None)),
+        ]
+    }
+
+    /// After every message: a list of chapters that just opened shows the one that plays, or where they stopped, and goes
+    /// on with the book as long as nobody scrolled it by hand.
+    pub(crate) fn chapters_follow(&mut self) -> Option<Task<Message>> {
+        let mut tasks = Vec::new();
+        for ((surface, now), was) in [ON_PAGE, ON_PANEL, ON_PLAYER].into_iter().zip(self.chapter_lists()).zip(&mut self.books.listed) {
+            let Some((list, chapter)) = now else {
+                *was = None;
+                continue;
+            };
+            let from = match was {
+                Some(l) if l.list == list => {
+                    if std::mem::replace(&mut l.chapter, chapter) == chapter {
+                        continue;
+                    }
+                    l.put
+                }
+                _ => {
+                    *was = Some(Listed { list, chapter, put: None });
+                    None
+                }
+            };
+            tasks.push((surface, chapter, from));
+        }
+        let all = tasks.into_iter().map(|(surface, chapter, from)| self.show_chapter(surface, chapter, from));
+        Some(all.collect::<Vec<_>>()).filter(|t| !t.is_empty()).map(Task::batch)
+    }
+
+    fn show_chapter(&self, surface: u8, chapter: Option<usize>, from: Option<f32>) -> Task<Message> {
+        let (list, rows) = list_of(surface);
+        // The bar with the title lies over a book's page, and the small player over the end of a narrow one.
+        let bar = if matches!(self.route, Route::Book(_)) { th::STICKY_H } else { 0.0 };
+        let covered = if surface == ON_PAGE { (bar, self.list_bottom()) } else { (0.0, 0.0) };
+        let part = chapter.map(|i| (i as f32 * th::ROW, th::ROW));
+        reveal(Reveal { list, what: part.map(|_| rows), part, above: Some(2.0 * th::ROW), covered, from }).map(move |y| go(Msg::Listed(surface, y)))
+    }
+
     // ------------------------------------------------------------ messages
 
     pub(crate) fn books_update(&mut self, m: Msg) -> Task<Message> {
@@ -457,7 +557,10 @@ impl App {
                         self.books.page = Load::Ready(*b);
                         self.want_cover(hero, PX_LARGE)
                     }
-                    Err(e) => self.failed_or_signed_out(e, |a, e| if a.books.page.ready().is_none() { a.books.page = Load::Failed(e) }),
+                    Err((code, e)) => {
+                        self.books.ended = code == 409;
+                        self.failed_or_signed_out(e, |a, e| if a.books.page.ready().is_none() { a.books.page = Load::Failed(e) })
+                    }
                 }
             }
             Msg::Show(id, r) => {
@@ -470,7 +573,10 @@ impl App {
                         self.books.show = Load::Ready(x);
                         self.want_cover(hero, PX_LARGE)
                     }
-                    Err(e) => self.failed_or_signed_out(e, |a, e| if a.books.show.ready().is_none() { a.books.show = Load::Failed(e) }),
+                    Err((code, e)) => {
+                        self.books.ended = code == 409;
+                        self.failed_or_signed_out(e, |a, e| if a.books.show.ready().is_none() { a.books.show = Load::Failed(e) })
+                    }
                 }
             }
             Msg::Play(id, from) => {
@@ -483,6 +589,7 @@ impl App {
                     return Task::batch([moved, play]);
                 }
                 self.take_control();
+                self.books.asks += 1;
                 let press = self.book_press();
                 Task::perform(async move { c.book(&id).await.map(Box::new).map_err(words) }, move |r| back(s, Msg::Fetched(press, from, r)))
             }
@@ -528,27 +635,46 @@ impl App {
                     Ok(_) => told,
                 }
             }
+            Msg::Listed(surface, y) => {
+                if let Some(l) = &mut self.books.listed[usize::from(surface)] {
+                    l.put = Some(y);
+                }
+                Task::none()
+            }
+            Msg::Kept(r, _) if r.n <= self.books.others => Task::none(),
             Msg::Kept(r, Ok(())) => {
                 let known = self.books.known.entry(r.id.clone()).or_default();
                 if r.n > known.taken {
                     (known.at, known.taken) = (r.at, r.n);
                 }
+                // An older one that waits is over: it would take them back.
+                self.books.unsent.take_if(|u| u.id == r.id && u.n < r.n);
                 // A jump made while it was paused: it is there now, so a newer place is another app's.
                 if self.books.player.plays(&r.id) && !self.audio.is_playing() && (self.books.player.at() - r.at).abs() < SAME {
                     self.books.left = self.books.player.moves();
                 }
                 Task::none()
             }
-            Msg::Kept(r, Err((code, e))) => {
+            Msg::Kept(mut r, Err((code, e))) => {
                 if signed_out(&e) {
                     return self.update(Message::SignOut);
                 }
-                // The book is gone, or a newer place was taken or waits.
-                if code == 404 || self.books.known.get(&r.id).is_some_and(|k| k.taken > r.n) || self.books.unsent.as_ref().is_some_and(|u| u.id == r.id) {
+                // The book is gone, or a newer place was taken.
+                if code == 404 || self.books.known.get(&r.id).is_some_and(|k| k.taken > r.n) {
                     return Task::none();
                 }
-                // Their sign-in there ended: say it, and let Your Library lead to Settings.
-                let said = if code == 409 && !r.again { Task::batch([self.toast(e), self.books_load()]) } else { Task::none() };
+                // Of two that were not taken the newer one waits, with the listening of both.
+                let waits = self.books.unsent.as_mut().filter(|u| u.id == r.id);
+                let first = waits.is_none();
+                if let Some(u) = waits {
+                    if u.n > r.n {
+                        u.listened += r.listened;
+                        return Task::none();
+                    }
+                    r.listened += u.listened;
+                }
+                // Their sign-in there ended: say it, once, and let Your Library lead to Settings.
+                let said = if code == 409 && first && !r.again { Task::batch([self.toast(e), self.books_load()]) } else { Task::none() };
                 let n = r.n;
                 self.books.unsent = Some(r);
                 Task::batch([said, Task::perform(sleep(AGAIN), move |_| back(s, Msg::Again(n)))])
@@ -590,7 +716,7 @@ impl App {
 
             Msg::Account(r) => match r {
                 Ok(a) => {
-                    self.books.account = Load::Ready(a);
+                    self.book_account_is(a);
                     Task::none()
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| if a.books.account.ready().is_none() { a.books.account = Load::Failed(e) }),
@@ -603,7 +729,7 @@ impl App {
                 // The first field that is still empty.
                 let id = if form.url.as_ref().is_some_and(String::is_empty) { url_id() } else if form.username.is_empty() { username_id() } else { password_id() };
                 self.books.form = Some(form);
-                operation::focus(id)
+                Task::batch([operation::focus(id), self.show_question(form_id())])
             }
             Msg::Url(v) => self.typed(|f| if f.url.is_some() { f.url = Some(v) }),
             Msg::Username(v) => self.typed(|f| f.username = v),
@@ -618,7 +744,7 @@ impl App {
                 Task::perform(async move { c.book_sign_in(url.as_deref(), &name, &password).await.map_err(words) }, move |r| back(s, Msg::SignedIn(r)))
             }
             Msg::SignedIn(Ok(a)) => {
-                self.books.account = Load::Ready(a);
+                self.book_account_is(a);
                 self.books.form = None;
                 Task::batch([self.books_load(), self.toast("Your audiobooks and podcasts are in Your Library".into())])
             }
@@ -636,11 +762,22 @@ impl App {
                 Task::perform(async move { c.book_sign_out().await.map_err(words) }, move |r| back(s, Msg::Disconnected(r)))
             }
             Msg::Disconnected(Ok(a)) => {
-                self.books.account = Load::Ready(a);
+                self.book_account_is(a);
                 Task::batch([self.books_load(), self.toast("Disconnected from Audiobookshelf".into())])
             }
             Msg::Disconnected(Err(e)) => Task::batch([self.toast(e.clone()), self.failed_or_signed_out(e, |_, _| {})]),
         }
+    }
+
+    /// Whose Audiobookshelf this is now. Another name, another server or none: a place that waits is not theirs.
+    fn book_account_is(&mut self, a: BookAccount) {
+        let k = &mut self.books;
+        if k.account.ready().is_some_and(|b| (&b.username, &b.url) != (&a.username, &a.url)) {
+            k.unsent = None;
+            k.known.clear();
+            k.others = k.reports;
+        }
+        k.account = Load::Ready(a);
     }
 
     fn typed(&mut self, set: impl FnOnce(&mut Form)) -> Task<Message> {

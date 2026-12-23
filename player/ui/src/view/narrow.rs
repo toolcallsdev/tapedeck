@@ -331,14 +331,14 @@ impl App {
         };
         let chapters = self.playing_chapters(ON_PLAYER);
         // One long recording with nothing queued after it: no empty box under the player.
-        if book.is_some() && chapters.is_empty() && lines.is_empty() {
+        if book.is_some() && chapters.is_none() && lines.is_empty() {
             return top.into();
         }
-        let inside: El<'_> = if chapters.is_empty() && book.is_none() {
+        let inside: El<'_> = if chapters.is_none() && book.is_none() {
             column![tabs, Space::new().height(th::S12), column(lines).spacing(th::NP_LYRIC_GAP_390)].into()
         } else {
             // A book: its chapters, then what was queued after it.
-            super::detail::plain_scroll(column(chapters).extend(lines))
+            super::detail::named_scroll(super::books::list_of(ON_PLAYER).0, column(chapters).extend(lines))
         };
         let panel = container(inside)
             .width(Length::Fill)

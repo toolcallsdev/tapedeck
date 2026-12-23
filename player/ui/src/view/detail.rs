@@ -11,7 +11,7 @@ use crate::fx;
 use crate::theme::{self as th, icon, motion};
 use crate::widgets as w;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, column, container, image, opaque, row, scrollable, stack};
+use iced::widget::{Id, Space, button, column, container, image, opaque, row, scrollable, stack};
 use iced::{Color, Length};
 use tapedeck_core::{DownloadItem, Kind, Track};
 
@@ -79,17 +79,24 @@ impl App {
 
     /// The largest title size that keeps `title` on one line in `room`; a very long one wraps at the smallest.
     pub(crate) fn title_type(&self, title: &str, room: f32) -> th::Type {
-        let key = (title.to_owned(), room as u32);
-        if let Some(&i) = self.title_fit.borrow().get(&key) {
-            return th::TITLES[i];
+        self.title_lines(title, room, usize::MAX).0
+    }
+
+    /// The same, with the title as it is shown: cut with "…" when `most` lines are not enough. Also how many lines it takes.
+    fn title_lines(&self, title: &str, room: f32, most: usize) -> (th::Type, String, usize) {
+        let key = (title.to_owned(), room as u32, most);
+        if let Some((i, shown, n)) = self.title_fit.borrow().get(&key) {
+            return (th::TITLES[*i], shown.clone(), *n);
         }
-        let i = th::TITLES.iter().position(|t| w::text_width(title, *t) <= room).unwrap_or(th::TITLES_FIT - 1);
+        let one = th::TITLES.iter().position(|t| w::text_width(title, *t) <= room);
+        let i = one.unwrap_or(th::TITLES_FIT - 1);
+        let (shown, n) = if one.is_some() { (title.to_owned(), 1) } else { w::cut_lines(title, th::TITLES[i], room, most) };
         let mut fit = self.title_fit.borrow_mut();
         if fit.len() > 200 {
             fit.clear();
         }
-        fit.insert(key, i);
-        th::TITLES[i]
+        fit.insert(key, (i, shown.clone(), n));
+        (th::TITLES[i], shown, n)
     }
 
     /// Hero art from a page's own cover.
@@ -126,7 +133,12 @@ impl App {
     /// The band, the controls and the notes, exactly `BAND_H + BAND_CONTROLS + notes_h` high.
     pub(super) fn band<'a>(&'a self, b: Band<'a>) -> El<'a> {
         let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
-        let title: El<'a> = b.field.unwrap_or_else(|| w::t(b.title, self.title_type(b.title, room), th::TEXT).into());
+        // As many lines as leave the line under them its place.
+        let most = (th::BAND_H - 2.0 * th::S24 - th::LABEL.line - th::S4 - th::S12 - th::BODY.line) / th::TITLES[th::TITLES_FIT - 1].line;
+        let title: El<'a> = b.field.unwrap_or_else(|| {
+            let (ty, title, _) = self.title_lines(b.title, room, most as usize);
+            w::t(title, ty, th::TEXT).into()
+        });
         let text = column![w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S12), b.meta].width(Length::Fill);
         let top = container(row![b.art, text].spacing(th::S24).align_y(iced::Alignment::End))
             .align_bottom(th::BAND_H)
@@ -153,16 +165,16 @@ impl App {
     }
 
     /// The band in the phone layout: the title under the cover, not squeezed beside it. Also how high it is, without its
-    /// controls: a long title takes up to three lines.
-    pub(super) fn band_390<'a>(&'a self, b: Band<'a>) -> (El<'a>, f32) {
+    /// controls: a long title takes up to three lines. `meta_h`: how high its line about the thing is, which may be two.
+    pub(super) fn band_390<'a>(&'a self, b: Band<'a>, meta_h: f32) -> (El<'a>, f32) {
         let room = self.panel_width() - 2.0 * th::S24;
-        let ty = self.title_type(b.title, room);
+        let (ty, title, n) = self.title_lines(b.title, room, 3);
         // Lines break between words, so they are never quite full.
-        let lines = if w::text_width(b.title, ty) <= room { 1.0 } else { (w::text_width(b.title, ty) * 1.15 / room).ceil().clamp(2.0, 3.0) };
+        let lines = if w::text_width(b.title, ty) <= room { 1.0 } else { (w::text_width(b.title, ty) * 1.15 / room).ceil().clamp(2.0, 3.0).max(n as f32) };
         // One that just fits stays on its line whatever the renderer rounds to.
         let wrap = if lines > 1.0 { Wrapping::Word } else { Wrapping::None };
-        let title = container(w::t(b.title, ty, th::TEXT).wrapping(wrap)).height(lines * ty.line).clip(true);
-        let h = th::S20 + th::BAND_COVER + th::S16 + th::LABEL.line + th::S4 + lines * ty.line + th::S8 + th::BODY.line + th::S12;
+        let title = container(w::t(title, ty, th::TEXT).wrapping(wrap)).height(lines * ty.line).clip(true);
+        let h = th::S20 + th::BAND_COVER + th::S16 + th::LABEL.line + th::S4 + lines * ty.line + th::S8 + meta_h + th::S12;
         let body = column![b.art, Space::new().height(th::S16), w::t(b.kind, th::LABEL, th::TEXT), Space::new().height(th::S4), title, Space::new().height(th::S8), b.meta];
         let top = container(body)
             .height(h)
@@ -414,7 +426,16 @@ impl App {
 
 /// A page body that scrolls and isn't a list.
 pub(crate) fn plain_scroll<'a>(content: impl Into<El<'a>>) -> El<'a> {
-    scrollable(content).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())).height(Length::Fill).into()
+    down(content).into()
+}
+
+/// The same with a name, so that something in it can be brought into view (`w::reveal`).
+pub(crate) fn named_scroll<'a>(id: Id, content: impl Into<El<'a>>) -> El<'a> {
+    down(content).id(id).into()
+}
+
+fn down<'a>(content: impl Into<El<'a>>) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())).height(Length::Fill)
 }
 
 #[cfg(test)]

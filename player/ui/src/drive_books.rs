@@ -6,6 +6,13 @@ use tapedeck_core::{Book, BookState};
 
 const TIME_MACHINE: &str = "3e70cf43-9d12";
 const NIGHT_SIGNALS: &str = "5a92c60c-633a";
+/// Books on no shelf, for their pages: one of a hundred chapters stopped in the 73rd, one with a narrator, one with a
+/// long title by several people, and one whose sign-in has ended.
+const HUNDRED: &str = "a-hundred";
+const NARRATED: &str = "a-narrated";
+const LONG: &str = "a-long";
+const ENDED: &str = "a-ended";
+const LONG_TITLE: &str = "The Remarkable Voyages, Misfortunes, Opinions and Late Education of Bartholomew Quill, Lighthouse Keeper, as Told by His Sister";
 
 /// What the small server has: a book of 10 minutes in two files with six chapters, one of three hours that nobody has
 /// begun, and a show of three episodes. `at`: where they are in the first.
@@ -41,6 +48,23 @@ fn chapters() -> serde_json::Value {
     names.iter().zip(starts.windows(2)).map(|(t, s)| serde_json::json!({"title": t, "start": s[0], "end": s[1]})).collect()
 }
 
+fn on_no_shelf(id: &str) -> Option<serde_json::Value> {
+    let (title, author, narrator, year, length, at) = match id {
+        HUNDRED => ("A Hundred Evenings by the Fire", "Tess Marlow", "Jon Abery", "1931", 60000.0, 43330.0),
+        NARRATED => ("The Clockmaker of Fen Street", "Arthur Rowan Dale", "Stephen Marsh", "2017", 15000.0, 1200.0),
+        LONG => (LONG_TITLE, "Edith Harrowgate, Wilfred Ambrose Penhallow, Constance Mary Underhill and Thomas Greville", "Miriam Aldous", "1894", 15000.0, 1200.0),
+        _ => return None,
+    };
+    let n = if id == HUNDRED { 100 } else { 5 };
+    let each = length / f64::from(n);
+    let chapters: Vec<_> = (0..n).map(|i| serde_json::json!({"title": format!("Evening {}", i + 1), "start": f64::from(i) * each, "end": f64::from(i + 1) * each})).collect();
+    Some(serde_json::json!({
+        "id": id, "title": title, "author": author, "narrator": narrator, "series": null, "show": null, "published": null, "duration": length,
+        "cover": format!("/api/books/{TIME_MACHINE}/cover?v=1"), "place": {"at": at, "finished": false, "updated": 3.0},
+        "year": year, "description": "Made up for this test.", "chapters": chapters, "files": [{"start": 0, "duration": length}]
+    }))
+}
+
 fn answer_to(path: &str, at: f64) -> Option<serde_json::Value> {
     let all = library(at);
     let list = |of: &str| all[of].as_array().unwrap().clone();
@@ -66,6 +90,9 @@ fn answer_to(path: &str, at: f64) -> Option<serde_json::Value> {
         return Some(s);
     }
     let id = path.strip_prefix("/api/books/")?;
+    if let Some(b) = on_no_shelf(id) {
+        return Some(b);
+    }
     let mut b = books.into_iter().chain(episodes).find(|b| b["id"] == id)?;
     let s = b["duration"].as_f64()?;
     let time_machine = id == TIME_MACHINE;
@@ -118,6 +145,7 @@ impl Reader {
                 log.lock().unwrap().push(format!("{method} {path} {}", String::from_utf8_lossy(&body)).trim().to_owned());
                 let at = *place.lock().unwrap();
                 let (status, said) = match answer_to(path, at) {
+                    _ if path.ends_with(ENDED) => ("409 Conflict", r#"{"error":"Sign in to Audiobookshelf again in Settings"}"#.to_owned()),
                     _ if path.ends_with("/place") && off.load(std::sync::atomic::Ordering::Relaxed) => ("502 Bad Gateway", r#"{"detail":"Audiobookshelf did not answer"}"#.to_owned()),
                     Some(v) => {
                         // As Audiobookshelf does, it keeps the place it takes.
@@ -151,11 +179,14 @@ impl Reader {
             let Some(mut s) = iced_runtime::task::into_stream(Task::batch(tasks)) else { break };
             let mut got = Vec::new();
             // Timers (a toast that goes away) are not waited for.
+            let d = &mut self.d;
             let _ = self.rt.block_on(async {
                 tokio::time::timeout(Duration::from_millis(400), async {
                     while let Some(a) = s.next().await {
-                        if let iced_runtime::Action::Output(m) = a {
-                            got.push(m);
+                        match a {
+                            iced_runtime::Action::Output(m) => got.push(m),
+                            iced_runtime::Action::Widget(op) => d.operate(op),
+                            _ => {}
                         }
                     }
                 })
@@ -175,9 +206,45 @@ impl Reader {
         let t = self.d.app.update(m);
         self.d.keep(t);
     }
+    /// What the app asks for while `f` runs, kept back: its answers come later, or not at all.
+    fn asks(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Task<Message>> {
+        let before = self.d.kept.replace(Vec::new());
+        f(self);
+        std::mem::replace(&mut self.d.kept, before).unwrap()
+    }
+    fn answer(&mut self, asked: Vec<Task<Message>>) {
+        self.d.kept.as_mut().unwrap().extend(asked);
+        self.answers();
+    }
+    /// Go to `s`, and the sound is there: what is told of it.
+    fn jump(&mut self, s: f64) -> Vec<Task<Message>> {
+        self.asks(|r| {
+            r.say(Message::Seek(s));
+            r.say(Message::Tick(Instant::now()));
+        })
+    }
+    fn go(&mut self, to: Route) {
+        self.say(Message::Go(to));
+        self.answers();
+    }
+    fn resize(&mut self, size: Size) {
+        self.d.size = size;
+        self.say(Message::Resized(size));
+        self.answers();
+    }
+    /// Where this text is in the window, when it is wholly in view, on the right of `x`.
+    fn in_view(&mut self, x: f32, what: &str) -> Option<iced::Rectangle> {
+        self.d.in_view().into_iter().find(|(t, at)| t == what && at.x > x).map(|(_, at)| at)
+    }
     /// Press what says this on screen.
     fn press(&mut self, what: &str) {
         let p = self.d.at_text(what);
+        self.d.click(p);
+        self.answers();
+    }
+    /// The same on a page that is scrolled.
+    fn press_in_view(&mut self, what: &str) {
+        let p = self.in_view(0.0, what).unwrap_or_else(|| panic!("{what:?} is out of view")).center();
         self.d.click(p);
         self.answers();
     }
@@ -296,7 +363,7 @@ fn a_book_plays_in_the_one_player_with_controls_of_its_own() {
     // A chapter in the list: a press on it goes there, a press on the one that plays pauses it.
     r.press("The Sunset of Mankind");
     assert_eq!(r.d.app.position(), 500.0);
-    r.press("The Sunset of Mankind");
+    r.press_in_view("The Sunset of Mankind"); // the list went on with it
     assert!(!r.d.app.audio_playing());
     // Nothing of a song's: no heart, no playlist, no lyrics, no shuffle or repeat to press.
     for size in [WIDE, Size::new(390.0, 844.0)] {
@@ -450,6 +517,10 @@ fn a_slow_book_does_not_replace_what_was_chosen_meanwhile() {
     assert_eq!(slow(&|r| r.say(Message::Enqueue(song("s1", "c"), false))).as_deref(), Some("s1"), "queued with nothing playing, it plays");
     assert_ne!(slow(&|r| r.say(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 0.0)))))).as_deref(), Some(TIME_MACHINE));
     assert_eq!(slow(&|r| r.d.app.following = Some("host".into())), None);
+    assert_eq!(slow(&|r| r.say(book_msg(Bk::Play("7bfbf60a".into(), None)))), None, "the second book pressed is the one that comes");
+    // Looking for something chooses nothing: the book still comes.
+    assert_eq!(slow(&|r| r.say(Message::SearchInput("w".into()))).as_deref(), Some(TIME_MACHINE));
+    assert_eq!(slow(&|r| r.say(Message::Go(Route::Search))).as_deref(), Some(TIME_MACHINE));
 }
 
 /// A place the server did not take is kept and sent again, whatever plays by then, but never over a newer one.
@@ -495,6 +566,291 @@ fn a_place_that_was_not_taken_is_sent_again() {
     r.say(Message::SignOut);
     r.answers();
     assert_eq!(r.places(), [r#"{"at":316.0,"listened":16.0}"#]);
+}
+
+/// Audiobookshelf may take half a minute to say no, so two reports can be under way at a time.
+#[test]
+fn of_two_places_under_way_the_newer_one_wins() {
+    let two = || {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.listen(4.0);
+        let (older, newer) = (r.jump(320.0), r.jump(550.0));
+        r.asked.lock().unwrap().clear();
+        r.away(true);
+        (r, older, newer)
+    };
+    // Neither is taken, whichever is refused first: the newer one waits, with the listening of both.
+    for newer_first in [false, true] {
+        let (mut r, older, newer) = two();
+        let (a, b) = if newer_first { (newer, older) } else { (older, newer) };
+        r.answer(a);
+        r.answer(b);
+        assert_eq!(r.d.app.untold_places(), [(TIME_MACHINE.to_owned(), 550.0, 4.0)], "newer first: {newer_first}");
+        r.away(false);
+        r.send_again();
+        assert_eq!((*r.at.lock().unwrap(), r.places().last().unwrap().as_str()), (550.0, r#"{"at":550.0,"listened":4.0}"#));
+    }
+    // Only the newer one is taken: the older one is over.
+    let (mut r, older, newer) = two();
+    r.answer(older);
+    assert_eq!(r.d.app.untold_places().first().map(|p| p.1), Some(320.0));
+    r.away(false);
+    r.answer(newer);
+    assert!(r.d.app.untold_places().is_empty(), "{:?}", r.d.app.untold_places());
+    assert_eq!(*r.at.lock().unwrap(), 550.0);
+}
+
+/// A place that waits is this Audiobookshelf name's, never the next one's.
+#[test]
+fn a_place_that_waits_is_not_told_for_another_name() {
+    let account = |name: Option<&str>| -> tapedeck_core::BookAccount {
+        serde_json::from_value(serde_json::json!({"state": if name.is_some() { "on" } else { "off" }, "username": name, "ready": true, "can_choose": false, "url": null})).unwrap()
+    };
+    let waiting = || {
+        let mut r = Reader::at_book(WIDE);
+        r.say(book_msg(Bk::Account(Ok(account(Some("sara"))))));
+        r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+        r.answers();
+        r.away(true);
+        r.listen(16.0);
+        r.say(Message::TogglePlay);
+        r.answers();
+        assert_eq!(r.d.app.untold_places().len(), 1);
+        r.away(false);
+        r.asked.lock().unwrap().clear();
+        // The other name never began it.
+        *r.at.lock().unwrap() = 0.0;
+        r
+    };
+    let mut r = waiting();
+    r.say(book_msg(Bk::SignedIn(Ok(account(Some("omar"))))));
+    r.answers();
+    assert!(r.d.app.untold_places().is_empty() && r.places().is_empty(), "{:?} {:?}", r.d.app.untold_places(), r.places());
+    let mut r = waiting();
+    // One still under way when they disconnect, and refused after that.
+    let late = r.jump(400.0);
+    r.say(book_msg(Bk::Disconnected(Ok(account(None)))));
+    assert!(r.d.app.books.unsent.is_none());
+    r.away(true);
+    r.answer(late);
+    assert!(r.d.app.books.unsent.is_none(), "{:?}", r.d.app.books.unsent);
+    // The same name again, after its sign-in had ended: the place is still theirs.
+    let mut r = waiting();
+    r.say(book_msg(Bk::SignedIn(Ok(account(Some("sara"))))));
+    assert_eq!(r.d.app.untold_places().len(), 1);
+}
+
+/// Every list of chapters opens where the listener is, and goes on with the book until they look around in it themselves.
+#[test]
+fn a_list_of_chapters_shows_the_one_that_plays() {
+    // The first x a list's rows can be at: the panel is on the right of the page.
+    let there = |r: &mut Reader, x: f32, n: usize, what: &str| {
+        let size = r.d.size;
+        let row = r.in_view(x, &format!("Evening {n}")).unwrap_or_else(|| panic!("{what} at {size:?}: chapter {n} is out of view"));
+        let above = r.in_view(x, &format!("Evening {}", n - 1)).unwrap_or_else(|| panic!("{what} at {size:?}: nothing above chapter {n}"));
+        assert!(above.y < row.y);
+        row.y
+    };
+    for size in [WIDE, Size::new(1280.0, 720.0), Size::new(1024.0, 700.0), Size::new(390.0, 844.0)] {
+        let mut r = Reader::new(size);
+        let narrow = size.width < 760.0;
+        let panel = size.width - 330.0;
+        r.go(Route::Book(HUNDRED.into()));
+        there(&mut r, 0.0, 73, "the page, stopped");
+        r.say(book_msg(Bk::Play(HUNDRED.into(), None)));
+        r.answers();
+        r.go(Route::Queue);
+        there(&mut r, 0.0, 73, "the queue");
+        r.go(Route::NowPlaying);
+        there(&mut r, 0.0, 73, "the player");
+        // It goes on by itself, a row at a time, and by a jump.
+        for (at, n) in [(73.0 * 600.0 + 1.0, 74), (89.0 * 600.0 + 1.0, 90), (99.0 * 600.0 + 1.0, 100), (3.0 * 600.0 + 1.0, 4)] {
+            r.say(Message::Seek(at));
+            r.answers();
+            there(&mut r, 0.0, n, "the player, later");
+        }
+        r.say(Message::Back);
+        r.answers();
+        there(&mut r, 0.0, 4, "the queue, later");
+        if size.width >= th::COLLAPSE_BELOW && !narrow {
+            r.go(Route::Likes);
+            for p in [RightPanel::Queue, RightPanel::NowPlaying] {
+                r.say(Message::Seek(72.0 * 600.0 + 1.0));
+                r.answers();
+                r.say(Message::ShowRight(p));
+                r.answers();
+                there(&mut r, panel, 73, "the panel");
+                r.say(Message::Seek(40.0 * 600.0 + 1.0));
+                r.answers();
+                there(&mut r, panel, 41, "the panel, later");
+                r.say(Message::ToggleColumn);
+                r.answers();
+            }
+        }
+        // Someone who scrolled a list by hand is left alone, until it is opened again.
+        r.go(Route::Book(HUNDRED.into()));
+        let y = there(&mut r, 0.0, if size.width >= th::COLLAPSE_BELOW { 41 } else { 4 }, "the page, playing");
+        r.d.move_to(Point::new(size.width / 2.0, y));
+        for _ in 0..12 {
+            r.d.wheel(0.0, -60.0);
+        }
+        r.d.settle();
+        let at = r.d.app.list_view.0;
+        r.say(Message::Seek(80.0 * 600.0 + 1.0));
+        r.answers();
+        assert_eq!(r.d.app.list_view.0, at, "scrolled by hand at {size:?}");
+        r.go(Route::Likes);
+        r.say(Message::Back);
+        r.answers();
+        there(&mut r, 0.0, 81, "the page, opened again");
+    }
+    // What is in view already stays where it is: a page opened in its first chapters keeps its cover and title.
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), Some(100.0))));
+    r.answers();
+    assert_eq!(r.d.app.list_view.0, 0.0);
+}
+
+/// However long the title is, who wrote it and the time left stand under it, and what is cut says so.
+#[test]
+fn a_long_title_leaves_room_for_the_line_under_it() {
+    for (size, panel) in [(WIDE, false), (WIDE, true), (Size::new(1024.0, 700.0), false), (Size::new(390.0, 844.0), false)] {
+        let mut r = Reader::new(size);
+        if panel {
+            r.say(Message::ShowRight(RightPanel::Queue));
+        }
+        let narrow = size.width < 760.0;
+        r.go(Route::Book(NARRATED.into()));
+        let left = |r: &mut Reader| r.d.in_view().into_iter().find(|(t, _)| t.contains("3 hr 50 min left"));
+        // At the top: a page opens where they stopped.
+        let top = |r: &mut Reader| {
+            r.d.move_to(Point::new(size.width / 2.0, 400.0));
+            for _ in 0..30 {
+                r.d.wheel(0.0, 60.0);
+            }
+            r.d.settle();
+        };
+        top(&mut r);
+        let ordinary = left(&mut r).expect("an ordinary title").1;
+        r.go(Route::Book(LONG.into()));
+        top(&mut r);
+        let (_, at) = left(&mut r).unwrap_or_else(|| panic!("no time left at {size:?}, panel {panel}"));
+        let band = r.d.app.panel_width();
+        let titles: Vec<_> = r.d.in_view().into_iter().filter(|(t, b)| t.starts_with("The Remarkable") && b.height > 80.0).collect();
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert!(at.width >= ordinary.width - 20.0, "the time left is cut: {at:?}, {ordinary:?}");
+        let (title, on) = &titles[0];
+        assert!(on.y + on.height <= at.y, "{on:?} {at:?}");
+        if narrow {
+            assert_eq!(on.height, 3.0 * 44.0);
+        } else {
+            assert_eq!(at.y, ordinary.y, "the line stands where it always does");
+        }
+        // It ends in "…" when it is cut, after as many words as there is room for.
+        let whole = title == LONG_TITLE;
+        assert!(whole || title.ends_with('\u{2026}') && title.len() > 40, "{title:?} in {band}");
+        assert!(!whole || size == WIDE && !panel, "{size:?} {panel}");
+    }
+}
+
+/// In a narrow window a book's line is two: who wrote it, and then, the time left first, the rest.
+#[test]
+fn a_narrow_page_says_how_much_is_left() {
+    for (id, author) in [(NARRATED, "Arthur Rowan Dale"), (LONG, "Edith Harrowgate, Wilfred Ambrose Penhallow, Constance Mary Underhill and Thomas Greville")] {
+        let mut r = Reader::new(Size::new(390.0, 844.0));
+        r.go(Route::Book(id.into()));
+        let (who, facts) = (r.d.find(author)[0], r.d.find("4 hr 10 min, 3 hr 50 min left \u{b7} Read by Stephen Marsh \u{b7} 2017").into_iter().chain(r.d.find("4 hr 10 min, 3 hr 50 min left \u{b7} Read by Miriam Aldous \u{b7} 1894")).next());
+        let facts = facts.expect("the time left first");
+        assert!(facts.y >= who.y + who.height, "{who:?} {facts:?}");
+        assert!(facts.width >= crate::widgets::text_width("4 hr 10 min, 3 hr 50 min left \u{2026}", th::BODY), "{facts:?}");
+        assert!(r.d.find(" \u{b7} ").is_empty(), "no dot with nothing after it");
+    }
+}
+
+/// A question in Settings that opens under the last row on screen comes into view.
+#[test]
+fn a_form_that_opens_in_settings_is_in_view() {
+    let mut r = Reader::new(Size::new(1280.0, 720.0));
+    let _ = r.d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({"scope": "owner", "account": "owner", "username": "tester", "role": "owner", "history_encrypted": false})).unwrap())));
+    r.go(Route::Settings);
+    r.say(book_msg(Bk::Account(Ok(serde_json::from_value(serde_json::json!({"state": "off", "username": null, "ready": true, "can_choose": true, "url": null})).unwrap()))));
+    r.answers();
+    r.d.move_to(Point::new(800.0, 400.0));
+    // Until this row is the last one on screen.
+    let last = |r: &mut Reader, what: &str| {
+        for _ in 0..100 {
+            if r.in_view(300.0, what).is_some() {
+                return;
+            }
+            r.d.wheel(0.0, -20.0);
+        }
+        panic!("no {what}");
+    };
+    last(&mut r, "Connect");
+    r.press_in_view("Connect");
+    for what in ["Address", "Username", "Password", "Cancel", "Sign in"] {
+        assert!(r.in_view(300.0, what).is_some(), "{what} is out of view");
+    }
+    r.say(book_msg(Bk::Ask(false)));
+    last(&mut r, "Encrypt my listening history");
+    r.say(Message::LockAsk(Some(true)));
+    r.answers();
+    for what in ["Your other devices are signed out.", "Cancel", "Encrypt"] {
+        assert!(r.in_view(300.0, what).is_some(), "{what} is out of view");
+    }
+}
+
+/// Their Audiobookshelf sign-in ended: trying again can't help, signing in does.
+#[test]
+fn a_page_whose_sign_in_has_ended_leads_to_settings() {
+    for page in [Route::Book(ENDED.into()), Route::Podcast(ENDED.into())] {
+        let mut r = Reader::new(WIDE);
+        r.go(page.clone());
+        assert_eq!(r.d.find("Sign in to Audiobookshelf again in Settings").len(), 1);
+        assert!(r.d.find("Retry").is_empty(), "{page:?}");
+        r.press("Open Settings");
+        assert_eq!(r.d.app.route, Route::Settings);
+    }
+    // Any other fault: Retry.
+    let mut r = Reader::new(WIDE);
+    r.go(Route::Book("nowhere".into()));
+    assert_eq!((r.d.find("Retry").len(), r.d.find("Open Settings").len()), (1, 0));
+}
+
+/// The seconds in the two round arrows touch neither the arrowhead nor the ring.
+#[test]
+fn the_seconds_stand_clear_of_their_arrow() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.say(Message::TogglePlay);
+    for size in [WIDE, Size::new(390.0, 844.0)] {
+        r.resize(size);
+        for route in [Route::Book(TIME_MACHINE.into()), Route::NowPlaying] {
+            r.go(route.clone());
+            for (glyph, secs, back) in [(th::icon::UNDO, "15", true), (th::icon::REFRESH, "30", false)] {
+                let Some(ring) = r.d.find(&glyph.to_string()).first().copied() else {
+                    assert!(back && size != WIDE, "{glyph} on {route:?}"); // the small player has only the way forward
+                    continue;
+                };
+                let text = r.d.find(secs)[0];
+                // In shares of the arrow's own box, measured from its middle; the arrowhead on the left, as on "back".
+                let g = ring.width;
+                let side = if back { 1.0 } else { -1.0 };
+                let (x, y) = ((text.center_x() - ring.center_x()) * side / g, (text.center_y() - ring.center_y()) / g);
+                let (half, cap) = (text.width / 2.0 / g, text.height * 0.71 / 2.0 / g);
+                // The foot of the arrowhead ends 0.06 above the middle, the ring's inside is 0.31 away from it.
+                assert!(y - cap > -0.05, "{secs} on {route:?} at {size:?} runs into the arrowhead: {}", y - cap);
+                for (cx, cy) in [(x - half, y + cap), (x + half, y + cap)] {
+                    assert!(cx.hypot(cy) < 0.31, "{secs} touches the ring: {cx} {cy}");
+                }
+                assert!(text.height >= 9.0, "{secs} is {} px", text.height);
+            }
+            r.say(Message::Back);
+        }
+    }
 }
 
 #[test]
@@ -787,5 +1143,82 @@ fn every_page_of_a_book_is_drawn_and_comes_to_rest() {
             r.say(Message::Go(Route::Collection));
         }
         shot(&mut r, "18-library-expired");
+    }
+}
+
+/// The pages the reviews changed, with a hundred chapters, long names, a narrator and an ended sign-in, and an album and
+/// a playlist beside them, whose band is the same (`TAPEDECK_DRIVE_SHOTS=<folder>`).
+#[test]
+fn the_pages_of_hard_books_are_drawn() {
+    for size in [WIDE, Size::new(1280.0, 720.0), Size::new(1024.0, 700.0), Size::new(390.0, 844.0)] {
+        let mut r = Reader::new(size);
+        for px in [PX_SMALL, PX_SHELF, PX_LARGE] {
+            r.d.app.covers.arrived((format!("/api/books/{TIME_MACHINE}/cover?v=1"), px), Ok(drawn([122, 58, 18], [217, 140, 61])));
+        }
+        let _ = r.d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({"scope": "owner", "account": "owner", "username": "tester", "role": "owner", "history_encrypted": false})).unwrap())));
+        let shot = |r: &mut Reader, name: &str| {
+            r.answers();
+            r.d.move_to(Point::new(2.0, 2.0));
+            assert!(r.d.settle() < 60, "{name} at {size:?}");
+            r.d.shot(&format!("after-{}x{}-{name}", size.width, size.height));
+        };
+        let up = |r: &mut Reader| {
+            r.d.move_to(Point::new(size.width / 2.0, 400.0));
+            for _ in 0..90 {
+                r.d.wheel(0.0, 60.0);
+            }
+        };
+        let (wide, panel) = (size.width >= 760.0, size.width >= th::COLLAPSE_BELOW);
+        for (name, title, n) in [("album", "Rooms by the Sea", 9), ("album-two-lines", "Slow Weather for the Northern Towns", 9)] {
+            r.say(Message::Go(Route::Album(name.into())));
+            let tracks = (0..n).map(|i| Track { duration: Some(200 + i), ..song(&format!("Song {i}"), "none") }).collect();
+            r.say(Message::AlbumLoaded(0, Ok(Album { album_id: name.into(), title: title.into(), year: Some("2019".into()), artists: vec!["Ada Lind".into()], cover: None, tracks })));
+            shot(&mut r, name);
+        }
+        r.go(Route::Book(HUNDRED.into()));
+        shot(&mut r, "page-stopped");
+        r.go(Route::Book(NARRATED.into()));
+        up(&mut r);
+        shot(&mut r, "page-narrator");
+        r.go(Route::Book(LONG.into()));
+        up(&mut r);
+        shot(&mut r, "page-long-title");
+        r.go(Route::Book(HUNDRED.into()));
+        r.say(book_msg(Bk::Play(HUNDRED.into(), None)));
+        r.answers();
+        // Bars move while it plays.
+        r.say(Message::TogglePlay);
+        shot(&mut r, "page-playing");
+        if panel {
+            r.say(Message::ShowRight(RightPanel::Queue));
+            shot(&mut r, "panel-queue");
+            r.say(Message::ShowRight(RightPanel::NowPlaying));
+            shot(&mut r, "panel-now");
+            r.go(Route::Book(LONG.into()));
+            up(&mut r);
+            shot(&mut r, "page-long-title-with-panel");
+            r.say(Message::ToggleColumn);
+        }
+        r.go(Route::Queue);
+        shot(&mut r, "queue");
+        r.go(Route::NowPlaying);
+        shot(&mut r, "player");
+        r.go(Route::Book(ENDED.into()));
+        shot(&mut r, "page-sign-in-ended");
+        r.go(Route::Settings);
+        r.say(book_msg(Bk::Account(Ok(serde_json::from_value(serde_json::json!({"state": "off", "username": null, "ready": true, "can_choose": true, "url": null})).unwrap()))));
+        r.answers();
+        r.d.move_to(Point::new(size.width * 0.6, 400.0));
+        for (what, ask) in [("Audiobookshelf", book_msg(Bk::Ask(true))), ("Encrypt my listening history", Message::LockAsk(Some(true)))] {
+            for _ in 0..100 {
+                if r.in_view(if wide { 300.0 } else { 0.0 }, what).is_some() {
+                    break;
+                }
+                r.d.wheel(0.0, -20.0);
+            }
+            r.say(ask);
+            shot(&mut r, if what == "Audiobookshelf" { "form" } else { "password" });
+            r.say(book_msg(Bk::Ask(false)));
+        }
     }
 }

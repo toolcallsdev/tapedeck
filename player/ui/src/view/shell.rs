@@ -422,11 +422,7 @@ impl App {
             RightPanel::NowPlaying => self.right_now(),
             RightPanel::Friends => self.right_friends(),
         };
-        column![
-            head,
-            scrollable(body).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())).height(Length::Fill)
-        ]
-        .into()
+        column![head, super::detail::named_scroll(super::books::list_of(ON_PANEL).0, body)].into()
     }
 
     fn right_queue(&self) -> El<'_> {
@@ -442,9 +438,8 @@ impl App {
                 0
             }
         };
-        let chapters = self.playing_chapters(ON_PANEL);
-        if !chapters.is_empty() {
-            col = col.push(Space::new().height(th::S16)).push(label("Chapters".to_owned())).push(column(chapters));
+        if let Some(chapters) = self.playing_chapters(ON_PANEL) {
+            col = col.push(Space::new().height(th::S16)).push(label("Chapters".to_owned())).push(chapters);
         }
         // Nothing follows a book by itself: with nothing queued the list ends here.
         if self.book_on().is_some() && self.queue.tracks().len() <= start {
@@ -513,10 +508,9 @@ impl App {
                 )
                 .push(Space::new().height(th::S16));
         }
-        let chapters = self.playing_chapters(ON_PANEL);
-        if !chapters.is_empty() {
+        if let Some(chapters) = self.playing_chapters(ON_PANEL) {
             // The rows' own padding hangs over the panel's inset, so they line up with the title.
-            let rows = container(column(chapters)).padding(Padding { right: -th::S8, left: -th::S8, ..Padding::ZERO });
+            let rows = container(chapters).padding(Padding { right: -th::S8, left: -th::S8, ..Padding::ZERO });
             col = col.push(w::t("Chapters", th::TILE, th::TEXT)).push(Space::new().height(th::S8)).push(rows).push(Space::new().height(th::S16));
         }
         if let Some((k, n)) = self.queue.current_index().and_then(|i| self.queue.tracks().get(i + 1).map(|n| (i + 1, n))) {

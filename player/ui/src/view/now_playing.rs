@@ -235,15 +235,14 @@ impl App {
             Space::new().into()
         };
         // A book's chapters come first, and what was queued after it only when something was.
-        let chapters = self.playing_chapters(ON_PLAYER);
         let mut list = column![Space::new().height(th::LYRIC_PAD)];
-        if !chapters.is_empty() {
-            list = list.push(container(w::t("Chapters", th::SECTION, th::TEXT)).padding(Padding { left: th::S12, bottom: th::S12, ..Padding::ZERO })).push(column(chapters)).push(Space::new().height(th::S24));
+        if let Some(chapters) = self.playing_chapters(ON_PLAYER) {
+            list = list.push(container(w::t("Chapters", th::SECTION, th::TEXT)).padding(Padding { left: th::S12, bottom: th::S12, ..Padding::ZERO })).push(chapters).push(Space::new().height(th::S24));
         }
         if self.book_on().is_none() || self.queue.tracks().len() > start {
             list = list.push(head).push(empty).push(column(rows));
         }
-        super::detail::plain_scroll(list.push(Space::new().height(th::S24)))
+        super::detail::named_scroll(super::books::list_of(ON_PLAYER).0, list.push(Space::new().height(th::S24)))
     }
 }
 

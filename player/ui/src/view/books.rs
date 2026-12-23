@@ -5,12 +5,12 @@ use super::El;
 use super::detail::Band;
 use super::parts::{empty, section_head};
 use super::settings::{act, opt};
-use crate::app::{App, Hover, Message, Route};
-use crate::books::{Form, Msg, SPEEDS, go, page_of, password_id, url_id, username_id};
+use crate::app::{App, Hover, Load, Message, Route, list_id, rows_id};
+use crate::books::{Form, Msg, SPEEDS, form_id, go, page_of, password_id, url_id, username_id};
 use crate::fx::{self, Look};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill};
-use iced::widget::{Space, column, container, mouse_area, row, stack, text_input};
+use iced::widget::{Id, Space, column, container, mouse_area, row, stack, text_input};
 use iced::{Color, Length, Padding};
 use tapedeck_core::books::{clock_time, hours};
 use tapedeck_core::{Book, BookState};
@@ -19,6 +19,15 @@ use tapedeck_core::{Book, BookState};
 pub(crate) const ON_PAGE: u8 = 0;
 pub(crate) const ON_PANEL: u8 = 1;
 pub(crate) const ON_PLAYER: u8 = 2;
+
+/// What scrolls on that surface, and the chapters in it.
+pub(crate) fn list_of(surface: u8) -> (Id, Id) {
+    match surface {
+        ON_PAGE => (list_id(), rows_id()),
+        ON_PANEL => (Id::new("panel-list"), Id::new("panel-rows")),
+        _ => (Id::new("player-list"), Id::new("player-rows")),
+    }
+}
 
 /// "1.5×"
 fn times(r: f32) -> String {
@@ -64,14 +73,13 @@ impl App {
     fn chapter_line<'a>(&'a self, b: &'a Book, i: usize, surface: u8) -> El<'a> {
         let c = &b.chapters[i];
         let plays = self.books.player.plays(&b.id);
-        let now = plays && self.books.player.chapter().is_some_and(|(k, _)| k == i);
-        let stopped = b.start();
-        let here = !plays && b.started() && (c.start..c.end).contains(&stopped);
+        let here = self.chapter_in(b) == Some(i);
+        let now = plays && here;
         self.line(Line {
             at: (surface, i),
             mark: w::t((i + 1).to_string(), th::BODY, th::TEXT_2).into(),
             title: &c.title,
-            sub: here.then(|| format!("You stopped here, {} in", clock_time(stopped - c.start))),
+            sub: (here && !plays).then(|| format!("You stopped here, {} in", clock_time(b.start() - c.start))),
             time: clock_time(c.end - c.start),
             now,
             press: if now { Message::TogglePlay } else { go(Msg::Play(b.id.clone(), Some(c.start))) },
@@ -79,9 +87,10 @@ impl App {
     }
 
     /// The chapters of the book that plays, for the queue and the players.
-    pub(crate) fn playing_chapters(&self, surface: u8) -> Vec<El<'_>> {
-        let Some(b) = self.book_on() else { return Vec::new() };
-        (0..self.chapters_listed()).map(|i| self.chapter_line(b, i, surface)).collect()
+    pub(crate) fn playing_chapters(&self, surface: u8) -> Option<El<'_>> {
+        let b = self.book_on()?;
+        let n = Some(self.chapters_listed()).filter(|&n| n > 0)?;
+        Some(container(column((0..n).map(|i| self.chapter_line(b, i, surface)))).id(list_of(surface).1).into())
     }
 
     /// How many those are: none for a song, or for one long chapter.
@@ -89,15 +98,30 @@ impl App {
         self.book_on().map(|b| b.chapters.len()).filter(|&n| n > 1).unwrap_or(0)
     }
 
+    /// `detail_state` for these two pages: when their Audiobookshelf sign-in has ended only Settings can help.
+    fn book_state<'a, T>(&'a self, l: &'a Load<T>, retry: Message) -> Option<El<'a>> {
+        match l {
+            Load::Failed(e) if self.books.ended => {
+                let open = w::pill(None, "Open Settings", &[], Pill::Secondary, false, Some(Message::Go(Route::Settings)));
+                Some(empty(icon::WARNING, "Couldn't load this page", e.as_str(), Some(open)))
+            }
+            _ => self.detail_state(l, retry),
+        }
+    }
+
     pub(crate) fn book_view(&self) -> El<'_> {
         let Route::Book(id) = &self.route else { return Space::new().into() };
-        if let Some(s) = self.detail_state(&self.books.page, Message::Go(Route::Book(id.clone()))) {
+        if let Some(s) = self.book_state(&self.books.page, Message::Go(Route::Book(id.clone()))) {
             return s;
         }
         let Some(b) = self.books.page.ready() else { return Space::new().into() };
         let heard = b.place.is_some_and(|p| p.finished) || b.started();
         let length = if heard { format!("{}, {}", hours(b.duration), b.facts().to_lowercase()) } else { hours(b.duration) };
-        let facts = [b.narrator.as_ref().map(|n| format!("Read by {n}")), b.year.clone(), Some(length)];
+        let mut facts = [b.narrator.as_ref().map(|n| format!("Read by {n}")), b.year.clone(), Some(length)];
+        // What does not fit is cut at the end, and how much is left is what a listener looks for.
+        if self.narrow() {
+            facts.rotate_right(1);
+        }
         let n = if b.chapters.len() > 1 { b.chapters.len() } else { 0 };
         let head = (n > 0).then_some("Chapters");
         self.lines_page(self.book_band("Audiobook", &b.title, b.author.as_deref(), facts, b.cover.as_ref(), !b.files.is_empty()), head, n, |i| self.chapter_line(b, i, ON_PAGE), about("About this book", b.description.as_deref()))
@@ -105,7 +129,7 @@ impl App {
 
     pub(crate) fn podcast_view(&self) -> El<'_> {
         let Route::Podcast(id) = &self.route else { return Space::new().into() };
-        if let Some(s) = self.detail_state(&self.books.show, Message::Go(Route::Podcast(id.clone()))) {
+        if let Some(s) = self.book_state(&self.books.show, Message::Go(Route::Podcast(id.clone()))) {
             return s;
         }
         let Some(s) = self.books.show.ready() else { return Space::new().into() };
@@ -136,30 +160,39 @@ impl App {
         })
     }
 
-    fn book_band<'a>(&'a self, kind: &'a str, title: &'a str, author: Option<&'a str>, facts: impl IntoIterator<Item = Option<String>>, cover: Option<&'a String>, can_play: bool) -> Band<'a> {
+    /// The band, and how high the line about the book is in it: two lines in the phone layout.
+    fn book_band<'a>(&'a self, kind: &'a str, title: &'a str, author: Option<&'a str>, facts: impl IntoIterator<Item = Option<String>>, cover: Option<&'a String>, can_play: bool) -> (Band<'a>, f32) {
         let facts = facts.into_iter().flatten().filter(|f| !f.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
-        let mut meta = row![].align_y(iced::Center);
-        if let Some(a) = author.filter(|a| !a.is_empty()) {
-            meta = meta.push(w::one(a, th::TILE, th::TEXT).shrink()).push(w::t(" \u{b7} ", th::BODY, th::TEXT_2));
-        }
-        Band {
+        let (meta, meta_h): (El<'a>, f32) = match author.filter(|a| !a.is_empty()) {
+            None => (w::one(facts, th::BODY, th::TEXT_2).into(), th::BODY.line),
+            Some(a) if self.narrow() => (column![w::one(a, th::TILE, th::TEXT), w::one(facts, th::BODY, th::TEXT_2)].into(), th::TILE.line + th::BODY.line),
+            Some(a) => {
+                // Many names give way, or nothing would be left for the rest.
+                let dot = " \u{b7} ";
+                let room = self.panel_width() - 3.0 * th::S24 - th::BAND_COVER;
+                let names = (room - w::text_width(dot, th::BODY) - w::text_width(&facts, th::BODY)).max(room * th::NAMES_MIN);
+                (row![w::one(a, th::TILE, th::TEXT).shrink().max_width(names.floor()), w::t(dot, th::BODY, th::TEXT_2), w::one(facts, th::BODY, th::TEXT_2).shrink()].align_y(iced::Center).into(), th::BODY.line)
+            }
+        };
+        let band = Band {
             art: self.hero_art(cover, th::BAND_COVER, th::R_SHELF_COVER),
             kind,
             title,
             field: None,
-            meta: meta.push(w::one(facts, th::BODY, th::TEXT_2).shrink()).into(),
+            meta,
             hue: self.hue(cover),
             controls: Vec::new(),
             notes: Vec::new(),
             notes_h: 0.0,
             can_play,
-        }
+        };
+        (band, meta_h)
     }
 
     /// A page of a book or a show: the band, `n` lines, and what is said about it under them.
-    fn lines_page<'a>(&'a self, b: Band<'a>, head: Option<&'a str>, n: usize, line: impl Fn(usize) -> El<'a>, tail: El<'a>) -> El<'a> {
+    fn lines_page<'a>(&'a self, (b, meta_h): (Band<'a>, f32), head: Option<&'a str>, n: usize, line: impl Fn(usize) -> El<'a>, tail: El<'a>) -> El<'a> {
         let (hue, title, can_play) = (b.hue, b.title, b.can_play);
-        let (band, after) = if self.narrow() { self.band_390(b) } else { (self.band(b), th::BAND_H) };
+        let (band, after) = if self.narrow() { self.band_390(b, meta_h) } else { (self.band(b), th::BAND_H) };
         let mut top = column![band];
         let mut head_h = after + th::BAND_CONTROLS;
         if let Some(h) = head {
@@ -175,8 +208,12 @@ impl App {
     /// Back 15 or forward 30 seconds, where a song has previous and next: `d` across, its arrow `size`.
     pub(crate) fn jump_button<'a>(&'a self, back: bool, size: f32, d: f32, ink: Color) -> El<'a> {
         let (glyph, secs, on, name) = if back { (icon::UNDO, "15", Message::Prev, "back-15") } else { (icon::REFRESH, "30", Message::Next, "forward-30") };
-        let ty = th::Type { size: size * th::JUMP_NUM, line: size * th::JUMP_NUM, font: th::SANS_BOLD };
-        let face = stack![container(w::ico(glyph, size * th::JUMP, ink)).center(d), container(w::t(secs, ty, ink)).center(d)];
+        let ring = size * th::JUMP;
+        let ty = th::Type { size: ring * th::JUMP_NUM, line: ring * th::JUMP_NUM, font: th::SANS_BOLD };
+        // Space on one side moves what is centred by half of it.
+        let (x, y) = (2.0 * ring * th::JUMP_X, 2.0 * ring * th::JUMP_Y);
+        let off = Padding { top: y, left: if back { x } else { 0.0 }, right: if back { 0.0 } else { x }, bottom: 0.0 };
+        let face = stack![container(w::ico(glyph, ring, ink)).center(d), container(w::t(secs, ty, ink)).center(d).padding(off)];
         fx::press(face, Some(on)).name(name).look(move |h, _| Look { bg: Some(th::fade(th::FILL_1, h)), border: th::radius(d / 2.0), ..Look::default() }).into()
     }
 
@@ -249,7 +286,7 @@ fn sign_form(f: &Form) -> El<'_> {
     let end = row![Space::new().width(Length::Fill), w::pill(None, "Cancel", &[], Pill::Ghost, false, Some(go(Msg::Ask(false)))), sign].spacing(th::S8).align_y(iced::Center);
     c = c.push(Space::new().height(th::S4)).push(end);
     let card = container(c).padding(th::S16).width(Length::Fill).style(w::surface(th::FILL_1, None, th::R_CARD));
-    container(card).padding(Padding { top: th::S4, bottom: th::S12, ..Padding::ZERO }).into()
+    container(card).id(form_id()).padding(Padding { top: th::S4, bottom: th::S12, ..Padding::ZERO }).into()
 }
 
 fn about<'a>(title: &'a str, text: Option<&'a str>) -> El<'a> {

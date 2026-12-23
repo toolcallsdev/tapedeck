@@ -49,9 +49,8 @@ impl App {
             None => container(w::t("Nothing playing", th::BODY_SM, th::TEXT_3)).center_y(th::ROW).padding([0.0, th::S8]).into(),
         });
         // A book's chapters come between it and what was queued after it (their height is in `queue_list_top`).
-        let chapters = self.playing_chapters(ON_PAGE);
-        if !chapters.is_empty() {
-            list = list.push(label("Chapters", th::DAY_LABEL)).push(column(chapters));
+        if let Some(chapters) = self.playing_chapters(ON_PAGE) {
+            list = list.push(label("Chapters", th::DAY_LABEL)).push(chapters);
         }
         // Nothing follows a book by itself, so with nothing queued there is nothing more to say.
         let alone = self.book_on().is_some() && upcoming == 0;

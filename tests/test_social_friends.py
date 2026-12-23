@@ -1,4 +1,7 @@
 """What friends are listening to: people on this server who allow it."""
+import threading
+import time
+
 import pytest
 from social_kit import World, now, song
 
@@ -110,6 +113,28 @@ def test_a_song_that_cannot_be_checked_is_private(world, deck_env):
     world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Someone else", "label": "x"})
     world.owner.ok("POST", "/api/social/now", now(A))  # FakeYTM has no song_row: the lookup fails
     assert friends(world.sara) == []
+
+
+def test_the_list_does_not_wait_for_a_youtube_music_that_gives_no_answer(world, catalog, deck_env):
+    answers, asked, song_row = threading.Event(), [], deck_env.song_row
+
+    def silent(vid):
+        asked.append(vid)
+        answers.wait(15)  # half the client's own time limit
+        return song_row(vid)
+    deck_env.song_row = silent
+    share(world.owner)
+    world.clock.tick(100)
+    played(world, "owner", B, 50)
+    played(world, "owner", A, 1)
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Someone else", "label": "x"})
+    began = time.monotonic()
+    seen = friends(world.sara)
+    assert time.monotonic() - began < 10
+    assert seen == friends(world.sara) == [], "a song that is still being checked is private"
+    assert sorted(asked) == [A["video_id"], B["video_id"]], "the next poll waits for the same lookups and starts none"
+    answers.set()
+    assert friends(world.sara)[0]["track"]["title"] == "Song A"
 
 
 def _pause(world, link, how, on):

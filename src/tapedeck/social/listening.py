@@ -5,12 +5,14 @@ on by itself until the song ends. When nothing plays, a person's last song stand
 """
 import logging
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 
 from .. import backrooms
 from ..models import Track
 from ..service import Deck
+from ..store import upkeep_thread
 from . import db, people
 
 logger = logging.getLogger("tapedeck")
@@ -18,6 +20,7 @@ logger = logging.getLogger("tapedeck")
 UNKNOWN_LENGTH_MS = 600_000  # a song whose length no one told us is taken down after this
 LOOK_BACK = 5  # how many of a person's last songs may be checked for one that can be shown
 RETRY = 60.0  # a song that could not be checked is private, and asked about again after this many seconds
+CHECK_WAIT = 1.5  # seconds one answer waits for songs being checked; the ones that take longer are in a later answer
 
 
 class Listening:
@@ -26,6 +29,7 @@ class Listening:
         self._lock = threading.Lock()
         self._playing: dict[str, dict] = {}  # account -> {track, position_ms, duration_ms, at}
         self._verdicts: OrderedDict[tuple, tuple[bool, float]] = OrderedDict()  # (account, song, rules) -> private?, when
+        self._checks: dict[tuple, threading.Event] = {}  # the ones being looked up right now, by the same key
 
     def settings(self, account: str) -> dict:
         people.check(account)
@@ -69,7 +73,8 @@ class Listening:
         return {"shared": playing is not None and self._shares(account)}
 
     def friends(self, account: str) -> list[dict]:
-        rows = [row for other in people.others(account) if (row := self._row(other))]
+        until = time.monotonic() + CHECK_WAIT
+        rows = [row for other in people.others(account) if (row := self._row(other, until))]
         return sorted(rows, key=lambda r: (not r["playing"], -r["at"]))
 
     def _since(self, account: str) -> float | None:
@@ -84,42 +89,55 @@ class Listening:
     def _shares(self, account: str) -> bool:
         return self._since(account) is not None
 
-    def _row(self, account: str) -> dict | None:
+    def _row(self, account: str, until: float) -> dict | None:
         since = self._since(account)
         if since is None:
             return None
         recent = [s for s in db.open_store(account).recent_songs(LOOK_BACK) if s["ts"] >= since]
-        what = self._current(account, since, recent) or self._last(account, recent)
+        what = self._current(account, since, recent, until) or self._last(account, recent, until)
         return what and {"id": f"server:{account}", "source": "server", **people.person(account), **what}
 
-    def _current(self, account: str, since: float, recent: list[dict]) -> dict | None:
+    def _current(self, account: str, since: float, recent: list[dict], until: float) -> dict | None:
         with self._lock:
             p = self._playing.get(account)
         if not p or p["at"] < since:
             return None
         position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
-        if position >= (p["duration_ms"] or UNKNOWN_LENGTH_MS) or self._private(account, p["track"]["video_id"]):
+        if position >= (p["duration_ms"] or UNKNOWN_LENGTH_MS) or self._private(account, p["track"]["video_id"], until):
             return None
         # The history knows the song better (every artist, album id) than the one line a device reports.
         track = next((_song(s) for s in recent if s["video_id"] == p["track"]["video_id"]), p["track"])
         return {"playing": True, "track": track, "position_ms": position, "duration_ms": p["duration_ms"],
                 "at": self._now() - position / 1000}
 
-    def _last(self, account: str, recent: list[dict]) -> dict | None:
-        song = next((s for s in recent if not self._private(account, s["video_id"])), None)
+    def _last(self, account: str, recent: list[dict], until: float) -> dict | None:
+        song = next((s for s in recent if not self._private(account, s["video_id"], until)), None)
         return song and {"playing": False, "track": _song(song), "at": song["ts"]}
 
-    def _private(self, account: str, video_id: str) -> bool:
+    def _private(self, account: str, video_id: str, until: float) -> bool:
         """Asked on every read, so a rule added while a song plays takes it down. The catalog lookup behind it is
-        kept for as long as the rules stay the same."""
+        kept for as long as the rules stay the same. It has a thread of its own: YouTube Music can take 30 s to not
+        answer, and a song still being looked up `until` then is private in this answer."""
         rules = db.open_store(account).rules()
         if not rules:
             return False
         key = (account, video_id, repr(sorted((r["kind"], r["key"], r["ref"] or "") for r in rules)))
         with self._lock:
             known = self._verdicts.get(key)
-        if known and (not known[0] or self._now() - known[1] < RETRY):
-            return known[0]
+            if known and (not known[0] or self._now() - known[1] < RETRY):
+                return known[0]
+            if key not in self._checks:
+                done = threading.Event()
+                upkeep_thread("privacy-check", lambda: self._check(key, done))
+                self._checks[key] = done
+            done = self._checks[key]
+        done.wait(max(0.0, until - time.monotonic()))
+        with self._lock:
+            known = self._verdicts.get(key)
+        return known is None or known[0]
+
+    def _check(self, key: tuple, done: threading.Event) -> None:
+        account, video_id, _ = key
         try:
             private = Deck("owner", account=account).private_check(video_id)
         except Exception:  # a doubt is private: never show what we couldn't check
@@ -129,7 +147,8 @@ class Listening:
             self._verdicts[key] = (private, self._now())
             while len(self._verdicts) > 500:
                 self._verdicts.popitem(last=False)
-        return private
+            del self._checks[key]
+        done.set()
 
 
 def _song(event: dict) -> dict:

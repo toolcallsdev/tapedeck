@@ -228,7 +228,7 @@ Empty state (`friends: []`), in this order: `people == 0` and `backrooms == "not
 `POST /api/social/now {"now": Now|null}` → `{"shared": bool}`. Says what this device plays, for people on this server. `Now` is the body of `/api/backrooms/now`: `{video_id, title, artist, album, cover?, position_ms, duration_ms, paused}`. Send it on start, pause, resume, seek and stop, **not** on a timer: the server counts the position on by itself until the song ends.
 - **The web player keeps sending `/api/backrooms/now`**, which now feeds both. The desktop app publishes to Backrooms by itself, so it must send **`/api/social/now`**, or the song would be published twice.
 
-Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, the song is treated as private. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
+Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, or not in time because YouTube Music is slow, the song is treated as private in that answer. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
 
 `GET /api/social/people` → `[{"id": "sara", ...Person}]`: the other accounts on this server, to share with or invite.
 

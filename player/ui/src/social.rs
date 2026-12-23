@@ -677,7 +677,8 @@ impl App {
             }
             Msg::Polled(_, Err(e)) if signed_out(&e) => self.update(Message::SignOut),
             Msg::Polled(id, Err(e)) => {
-                if e.contains("not found") || e.contains("not in") {
+                // The last one: they may not use jams any more (a 403).
+                if e.contains("not found") || e.contains("not in") || e.contains("let you use jams") {
                     self.social.jam = None;
                     self.queue_unmirror();
                     return self.toast("That jam is over.".into());

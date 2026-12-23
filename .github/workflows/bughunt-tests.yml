@@ -1,0 +1,77 @@
+# Temporary, only on tmp/bughunt-* branches: compile and run the Rust and Swift tests without the full build.
+name: bughunt-tests
+on:
+  push:
+    branches: ["tmp/bughunt-**"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_TOOLCHAIN: "1.97.1"
+jobs:
+  linux:
+    if: contains(github.event.head_commit.message, '[linux]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
+      - working-directory: player
+        run: cargo test --no-fail-fast -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
+  windows:
+    if: contains(github.event.head_commit.message, '[win]')
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - working-directory: player
+        run: cargo test --no-fail-fast -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
+  mac:
+    if: contains(github.event.head_commit.message, '[mac]')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - working-directory: player
+        run: cargo test --no-fail-fast -p tapedeck-core -p tapedeck-audio-native -p tapedeck-ui -p tapedeck-desktop
+  # The kit is plain Foundation, so Linux can run its tests while GitHub's Macs are busy.
+  kit:
+    if: contains(github.event.head_commit.message, '[kit]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: swift --version
+      - working-directory: ios/TapeDeckKit
+        run: |
+          grep -rlE '^import Foundation$' Sources Tests | xargs sed -i 's/^import Foundation$/import Foundation\n#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif/'
+          printf '%s\n' 'import Foundation' 'import FoundationNetworking' 'extension URLSession { func bytes(for r: URLRequest) async throws -> (AsyncThrowingStream<UInt8, Error>, URLResponse) { throw URLError(.unsupportedURL) } }' > Sources/TapeDeckKit/LinuxShim.swift
+          swift test --skip testFollowAuthenticatesWithoutUrlSecretsAndStopsOnEnded
+  ios:
+    if: contains(github.event.head_commit.message, '[ios]')
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - working-directory: ios/TapeDeckKit
+        run: swift test
+      - working-directory: ios
+        run: >
+          xcodebuild -project Tapedeck.xcodeproj -scheme Tapedeck -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO -quiet build
+  python:
+    if: contains(github.event.head_commit.message, '[py]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+      - run: uv run python -m pytest -q tests -rf
+      - run: uv run ruff check .

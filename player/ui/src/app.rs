@@ -5525,7 +5525,8 @@ impl App {
             return Task::batch([self.run(fx), ended]);
         }
         self.jam_tick();
-        let moved_on = finished && !self.held_at_end && self.following.is_none();
+        // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
+        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none();
         if moved_on {
             fx.extend(self.queue.on_ended());
         }

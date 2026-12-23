@@ -112,8 +112,9 @@ def test_top_artists_since_preserves_comma_artist_names(tmp_path):
         "play",
         ts=now - 20,
     )
+    s.add_event({"video_id": "alonesong01", "title": "Alone", "artists": ["Earth, Wind & Fire"], "artist_id": "UCewf"}, "play", ts=now - 3000)
     top = s.top_artists_since(now - 3600, n=5)
-    assert [a["name"] for a in top] == ["Tyler, The Creator", "Khruangbin"]
+    assert [a["name"] for a in top] == ["Tyler, The Creator", "Khruangbin", "Earth, Wind & Fire"]
 
 
 # ---- Fix 4: 3-part song_key in Store.titles() and Deck.autoplay() ----

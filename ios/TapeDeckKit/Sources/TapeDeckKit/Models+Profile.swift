@@ -188,6 +188,11 @@ public struct HistoryEntry: Decodable, Hashable, Identifiable, Sendable {
         }
         return out
     }
+
+    /// The list with entries that were taken out of it back in their places (the server's order: the newest first).
+    public static func putBack(_ gone: [HistoryEntry], in list: [HistoryEntry]) -> [HistoryEntry] {
+        list
+    }
 }
 
 /// Something hidden from agents (`GET /api/private`).

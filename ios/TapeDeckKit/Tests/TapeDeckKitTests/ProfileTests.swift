@@ -163,6 +163,16 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(HistoryEntry.lines([], now: day, zone: utc), [])
     }
 
+    func testHistoryPutBackIsWhereItWas() {
+        let list = [(4, 50.0), (2, 40.0), (3, 40.0), (1, 10.0)].map { HistoryEntry(id: $0.0, ts: $0.1, title: "t", event: "play") }
+            .sorted { ($0.ts, $0.id) > ($1.ts, $1.id) }
+        XCTAssertEqual(list.map(\.id), [4, 3, 2, 1])
+        XCTAssertEqual(HistoryEntry.putBack(list, in: []), list, "all of it, after a clear that failed")
+        let one = HistoryEntry.putBack([list[2]], in: [list[0], list[3]])
+        XCTAssertEqual(HistoryEntry.putBack([list[1]], in: one), list, "two single ones, in any order")
+        XCTAssertEqual(HistoryEntry.putBack([list[1]], in: list), list, "the page was read again meanwhile and has it already")
+    }
+
     // MARK: what each call sends
 
     func testHistoryAsksForALimitWithTheToken() async throws {

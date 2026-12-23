@@ -136,6 +136,17 @@ final class ClientTests: XCTestCase {
         catch { XCTAssertEqual(error, .status(502)) }
     }
 
+    /// Lyrics and lengths can wait a minute for YouTube Music: they must not take up the connections of everything else.
+    func testLookupsHaveConnectionsOfTheirOwn() throws {
+        let app = try Client(address: "http://pi:4540", token: "t")
+        XCTAssertTrue(app.session === URLSession.shared)
+        XCTAssertFalse(app.forLookups.session === app.session)
+        XCTAssertTrue(app.forLookups.session === app.forLookups.session, "one more set of connections, not one for each request")
+        XCTAssertEqual(app.forLookups.base, app.base)
+        XCTAssertEqual(app.forLookups.token, "t")
+        XCTAssertTrue(client.forLookups.session === client.session, "a session given on purpose is used for everything")
+    }
+
     func testNonTapedeckAnswerIsADecodeError() async {
         StubProtocol.answer = (200, "<html>router login</html>")
         do { _ = try await client.health(); XCTFail() }

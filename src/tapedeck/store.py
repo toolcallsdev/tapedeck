@@ -215,7 +215,7 @@ def close_all_thread_conns() -> None:
     """Run PRAGMA optimize and close the pooled SQLite connections at shutdown: this thread's, those of threads that have
     ended, and those of the threads that answer requests, which rest by then. A background thread (a feed, a download,
     an import) may still be reading: closed from here, its connection crashes the whole process inside SQLite. It keeps
-    it, and the end of the process closes it safely."""
+    it until the process ends, so the write-ahead log has to be emptied after this (sealed.empty_log)."""
     close_thread_conns()
     with _POOLS_LOCK:
         pools = list(_ALL_POOLS)
@@ -865,7 +865,8 @@ class Store:
                 db.execute("INSERT INTO session_info (token_sha256, account, device, last_seen)"
                            " SELECT token_sha256, account, ?, ? FROM sessions WHERE token_sha256=?"
                            " ON CONFLICT(token_sha256) DO UPDATE SET last_seen=excluded.last_seen,"
-                           " device=COALESCE(session_info.device, excluded.device)", (device, now, h))
+                           # "Tapedeck" alone is an iPhone from before its app was known by its User-Agent
+                           " device=COALESCE(NULLIF(session_info.device, 'Tapedeck'), excluded.device, session_info.device)", (device, now, h))
         finally:
             self.db.execute("PRAGMA busy_timeout=30000")  # what connect() sets
 
@@ -1189,7 +1190,7 @@ class Store:
             if slot_f >= PLAYLIST_END:  # an import numbers on from the last song, so it can be past that slot already
                 top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
                                  (self.account, playlist_id)).fetchone()[0]
-                slot_f = max(slot_f, top + 1)
+                slot_f = max(slot_f, top)  # not past it: the id decides between equal slots, and 0.6.0 adds at PLAYLIST_END
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",
@@ -1241,6 +1242,21 @@ class Store:
                         " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, source, source_url, state, now, now))
         self.db.commit()
         return pid
+
+    def restart_import(self, source_url: str) -> tuple[str, str] | None:
+        """(id, name) of the playlist whose import of this link stopped, "importing" again, for an app that didn't say it is
+        a Retry. Under a new id: the apps up to 0.6.0 take the answer for a new playlist and delete the stopped one, which
+        would take the songs added to it since, its name and its sharing along. None unless exactly one stopped."""
+        pid = "td-" + secrets.token_hex(6)
+        with self._write_tx() as db:
+            stopped = db.execute("SELECT id, name FROM playlists WHERE account=? AND source_url=? AND state='failed'",
+                                 (self.account, source_url)).fetchall()
+            if len(stopped) != 1:
+                return None
+            old, name = stopped[0]
+            db.execute("UPDATE playlists SET id=?, state='importing', missed=NULL, updated=? WHERE id=?", (pid, time.time(), old))
+            db.execute("UPDATE playlist_items SET playlist_id=? WHERE account=? AND playlist_id=?", (pid, self.account, old))
+        return pid, name
 
     def playlists(self, has: str | None = None) -> list[dict]:
         """has: a video id; each row then says whether that song is in it (the "Add to playlist" menu ticks those)."""
@@ -1545,9 +1561,10 @@ class Store:
             for (pid,) in db.execute(
                 "SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'", (iid,)
             ).fetchall():
+                # +seq: sorted here. By seq alone SQLite takes the primary key, and reads the whole import for every playlist.
                 missed = [_label(json.loads(r[0]), r[1]) for r in db.execute(
                     "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
-                    " ORDER BY seq", (iid, pid))]
+                    " ORDER BY +seq", (iid, pid))]
                 unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                        " state='pending'", (iid, pid)).fetchone()
                 db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
@@ -1649,10 +1666,19 @@ class Store:
             return cur.rowcount
         try:
             with self._write_tx() as db:
+                self._note_cleared(db)
                 return self._delete_events(db, f"event IN ({','.join('?' * len(self.LISTENING))})", self.LISTENING,
                                            damaged=True) + self._delete_outside(db)
         finally:
             sealed.close(self)
+
+    def _note_cleared(self, db: sqlite3.Connection) -> None:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (f"cleared:{self.account}", json.dumps(time.time())))
+
+    def cleared_at(self) -> float:
+        """When this account last cleared its listening history: a listen from before, still waiting in an app, stays gone."""
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"cleared:{self.account}",)).fetchone()
+        return json.loads(row[0]) if row else 0.0
 
     def _delete_events(self, db: sqlite3.Connection, which: str, args=(), damaged: bool = False) -> int:
         """Delete this account's events that match. On disk an encrypted one says nothing, so those are found in the
@@ -1677,6 +1703,7 @@ class Store:
         dislike never resurrect as liked."""
         wipe_events = (*self.LISTENING, "dislike")
         with self._write_tx() as db:
+            self._note_cleared(db)
             # Find songs whose latest opinion is 'dislike' so removing dislike doesn't resurrect an earlier 'like'.
             disliked_now = [v for v, (ev, _) in self._latest(("like", "unlike", "dislike")).items() if ev == "dislike"]
             removed = 0
@@ -1808,10 +1835,11 @@ class Store:
         db = self.heard
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
+            # +ts: sorted here. By ts alone SQLite takes the index by time, and reads the whole history for every chunk.
             rows = db.execute(
                 "SELECT video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
                 f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))})"
-                " ORDER BY ts, rowid",
+                " ORDER BY +ts, rowid",
                 (self.account, *chunk),
             )
             for r in rows:
@@ -2017,6 +2045,7 @@ class Store:
     # ---- Profile page ------------------------------------------------------------------------
     UNKNOWN_LENGTH = 600.0    # a play whose song length isn't known counts at most 10 minutes
     LONGEST_PLAY = 1800.0     # and no play counts more than 30, whatever the gaps say
+    FINISH_AT = 0.9           # the apps send "finish" at 90% of a song, which then plays on
     STREAK_DAYS_MAX = 400     # a streak is counted over at most this many days (bounded read)
     RECENT_DAYS = 90          # "Recently played" looks this far back
 
@@ -2025,15 +2054,17 @@ class Store:
         """account -> (plays, minutes) between `since` and `now`, for everyone or one account: `account` must be this
         store's own. An encrypted account is missing from everyone's.
 
-        Minutes are estimated from the event stream: a play lasts until the next play, finish or skip, at most the
-        song's length (10 minutes when unknown) and at most 30 minutes."""
+        Minutes are estimated from the event stream: a play lasts until the next play or skip, and one with a finish the
+        whole song unless they came sooner; at most the song's length (10 minutes when unknown) and at most 30 minutes.
+        recap.build counts the same way."""
         now = time.time() if now is None else now
         rows = (self.heard if account else self.db).execute(
-            "SELECT account, COUNT(*), SUM(MAX(0, MIN(until - ts, COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
-            " SELECT account, event, ts, duration, LEAD(ts, 1, ?) OVER (PARTITION BY account ORDER BY ts, rowid) AS until"
-            " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')"
-            + (" AND account=?" if account else "") + ") WHERE event='play' GROUP BY account",
-            (self.UNKNOWN_LENGTH, self.LONGEST_PLAY, now, since, now, *([account] if account else [])))
+            "SELECT account, COUNT(*), SUM(MAX(0, MIN(CASE stop WHEN 'finish' THEN MIN((until - ts) / ?, later - ts) ELSE until - ts END,"
+            " COALESCE(NULLIF(duration, 0), ?), ?))) FROM ("
+            " SELECT account, event, ts, duration, LEAD(event) OVER w AS stop, LEAD(ts, 1, ?) OVER w AS until, LEAD(ts, 2, ?) OVER w AS later"
+            " FROM events WHERE ts>=? AND ts<=? AND event IN ('play','finish','skip')" + (" AND account=?" if account else "")
+            + " WINDOW w AS (PARTITION BY account ORDER BY ts, rowid)) WHERE event='play' GROUP BY account",
+            (self.FINISH_AT, self.UNKNOWN_LENGTH, self.LONGEST_PLAY, now, now, since, now, *([account] if account else [])))
         return {r[0]: (r[1], round(r[2] / 60)) for r in rows}
 
     def profile_stats(self, now: float | None = None) -> dict:

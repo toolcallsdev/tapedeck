@@ -255,6 +255,8 @@ pub enum Msg {
     PasswordStart(bool),
     PasswordTyped(Secret),
     PasswordSave,
+    /// Your own: the server's command goes on the clipboard.
+    CopyPasswordCommand(String),
     Role(bool),
     /// The first press asks, the second does it.
     Ask(Option<Ask>),
@@ -377,7 +379,7 @@ impl App {
             Msg::Overview(Err(e)) | Msg::Users(Err(e)) | Msg::Done(_, Err(e)) | Msg::Settings(Err(e)) | Msg::Saved(_, _, Err(e)) | Msg::NavSaid(Err(e))
                 if crate::app::signed_out(&e) =>
             {
-                self.update(Message::SignOut)
+                self.session_over(crate::app::SIGNED_OUT)
             }
             Msg::Tab(t) => {
                 self.admin.forget_typed();
@@ -563,6 +565,7 @@ impl App {
                 let Some(n) = self.admin.name.clone().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) else { return Task::none() };
                 self.admin_change("Name changed.".into(), false, move |c, id| async move { c.admin_change_user(&id, json!({ "display_name": n })).await })
             }
+            Msg::CopyPasswordCommand(command) => Task::batch([iced::clipboard::write(command), self.toast("Command copied".into())]),
             Msg::RemovePicture => self.admin_change("Picture removed.".into(), false, |c, id| async move { c.admin_remove_avatar(&id).await }),
             Msg::Kind(k) => {
                 self.admin.kind = k.min(KINDS.len() - 1);

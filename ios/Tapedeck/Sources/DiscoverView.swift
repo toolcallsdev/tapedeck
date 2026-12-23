@@ -14,13 +14,16 @@ struct DiscoverView: View {
     @State private var error: String?
     @State private var chip = HomeChip.all
     @State private var loadedAt: Date?
+    /// `session.clears` when `feed` was loaded: one from before plays were cleared shows songs that are gone.
+    @State private var feedClears = 0
     /// The shelf whose "Show all" page is open.
     @State private var allShelf: String?
     @State private var more: MoreTarget?
 
     var body: some View {
         // The feed on screen, else the one saved last time (read once, then kept in memory).
-        let shown = (feed ?? session.demoFeed ?? HomeFeedCache.cached(session))?.without(Set(session.turnedDown.keys))
+        let current = feedClears == session.clears ? feed : nil
+        let shown = (current ?? session.demoFeed ?? HomeFeedCache.cached(session))?.without(Set(session.turnedDown.keys))
         // The person looks at Home: the app is open, on this tab, without a "Show all" page over it (a new feed may not have
         // its shelf). Coming back to the app is not an appearance, nor is coming back to this tab under the dock.
         let showing = phase != .background && router.tab == .discover && allShelf == nil
@@ -56,7 +59,7 @@ struct DiscoverView: View {
             .sheet(item: $more) { SongSheet(track: $0.track) }
         }
         .tint(DS.text)
-        .task(id: showing) { if showing { await load(refresh: false) } }
+        .task(id: showing ? session.clears : -1) { if showing { await load(refresh: false) } }
     }
 
     private func page(_ feed: Feed) -> some View {
@@ -87,12 +90,15 @@ struct DiscoverView: View {
     private func load(refresh: Bool) async {
         if let demo = session.demoFeed { feed = demo; return }
         guard let client = session.client else { return }
-        if !refresh, feed != nil, let at = loadedAt, Date().timeIntervalSince(at) < 60 { return }
+        let clears = session.clears
+        if !refresh, feed != nil, feedClears == clears, let at = loadedAt, Date().timeIntervalSince(at) < 60 { return }
         do {
             let asked = session.hearts.sent(waiting: Outbox.app.pending)
             let loaded = try await client.feed(refresh: refresh)
             session.hearts.hear(loaded.shelves.flatMap(\.items), asked: asked)
+            if session.clears != clears { return }   // plays were cleared meanwhile, and the page asks again
             feed = loaded
+            feedClears = clears
             loadedAt = Date()
             error = nil
             HomeFeedCache.save(loaded, for: session)

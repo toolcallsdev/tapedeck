@@ -10,9 +10,11 @@ import math
 import os
 import platform
 import re
+import shlex
+import sys
 from datetime import datetime
 from functools import cached_property
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 from . import __version__, avatar, live, navidrome, sealed
 from .models import UNTITLED
@@ -32,16 +34,35 @@ _SYSTEMS = (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Cr
             ("Windows", "Windows"), ("Macintosh", "Mac"), ("(Mac", "Mac"), ("Linux", "Linux"))
 
 
+def iphone_app(ua: str) -> bool:
+    """The iPhone app sets no User-Agent: iOS sends "Tapedeck/<build> CFNetwork/<version> Darwin/<version>" for it."""
+    return ua.startswith("Tapedeck/") and " CFNetwork/" in ua
+
+
 def device_name(ua: str) -> str | None:
     """"Safari on iPhone", "Tapedeck on Mac": a User-Agent as a person would say it. None when it says nothing."""
     app = "Tapedeck" if ua.startswith("Tapedeck/") else next((n for k, n in _BROWSERS if k in ua), None)
-    system = next((n for k, n in _SYSTEMS if k in ua), None)
+    system = "iPhone" if iphone_app(ua) else next((n for k, n in _SYSTEMS if k in ua), None)
     if app and system:
         return f"{app} on {system}"
     if app or system:
         return app or system
     m = re.match(r"[A-Za-z][\w.-]{1,29}", ua)
     return m[0] if m else None
+
+
+def password_command(account: str) -> str:
+    """What sets someone's own password, for a terminal on this computer. The desktop app keeps its server in a folder of its
+    own (with a RUNTIME.json) and puts no `tapedeck` on the PATH, so there it is that folder's Python."""
+    args = ["account", "password", account]
+    if not Path(sys.prefix, "RUNTIME.json").is_file():
+        return shlex.join(["tapedeck", *args])
+    args = [sys.executable, "-I", "-c", "from tapedeck.cli import main; main()", *args]
+    if sys.platform != "win32":
+        return shlex.join(args)
+    # The server runs as pythonw, which can't ask anything. In this form it works in PowerShell and in the old Command Prompt.
+    args[0] = args[0].replace("pythonw.exe", "python.exe")
+    return 'powershell -Command "& ' + " ".join("'" + a.replace("'", "''") + "'" for a in args) + '"'
 
 
 class Admin:
@@ -66,6 +87,8 @@ class Admin:
                 "can": self._can(u)} for u in self.store.people()]
         for u in out:
             del u["avatar_version"]
+            if u["you"]:
+                u["password_command"] = password_command(u["account"])
         return sorted(out, key=lambda u: (-RANK[u["role"]], u["display_name"].lower(), u["account"]))
 
     def create(self, data: dict) -> dict:

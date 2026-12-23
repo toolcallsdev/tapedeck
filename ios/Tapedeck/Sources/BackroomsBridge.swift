@@ -6,7 +6,7 @@ import TapeDeckKit
 /// phone. The difference is where the link lives. The TapeDeck server holds it for the whole account, so this app
 /// stores no Backrooms token:
 /// - What this phone plays goes to the server (`POST /api/backrooms/now`), which checks the privacy rules and tells
-///   Backrooms.
+///   Backrooms, and the people on this server when this person shares with them. That needs no Backrooms link.
 /// - A pairing code is traded for a link, shown for a Yes or No, handed to the server, and dropped.
 /// - Listen Along uses the bearer that comes inside its own link, in memory, for as long as the stream is open.
 @MainActor @Observable
@@ -17,10 +17,13 @@ final class BackroomsLink {
     /// The pairing code being typed.
     var code = ""
     private(set) var pairing = false
-    /// A connect or disconnect is on its way to the server.
+    /// A connect, pause or disconnect is on its way to the server.
     private(set) var busy = false
-    /// "Pause sharing" on this phone: it stops saying what it plays. The Mac app's own pause is `status.paused`.
+    /// "Pause sharing" with a server from before 0.6.0, which can't pause the link for this phone: the phone stops saying
+    /// what it plays. App versions that knew only this one left it set, so `refresh` makes it a pause of the link.
     private(set) var pausedHere = false
+    /// Sharing is paused, for the account (`status.paused`) or on this phone.
+    var sharingPaused: Bool { status?.shares(pausedHere: pausedHere) == false }
     /// The friend this phone is listening along with.
     private(set) var following: String?
     /// The Mac app's toast. The toast clears it when it leaves.
@@ -63,7 +66,7 @@ final class BackroomsLink {
     /// The song the player should hold while following. Another one means you picked something else.
     @ObservationIgnored private var expected: String?
     @ObservationIgnored private var playAt = 0
-    /// The queue's `choice` when a song link was opened.
+    /// The queue's `choice` when a song link was opened, or when Listen Along last moved the player.
     @ObservationIgnored private var playChoice: Int?
 
     private var demo: Bool {
@@ -109,6 +112,7 @@ final class BackroomsLink {
             status = nil
             refused = false
             active = false
+            session?.told = nil
             queued = nil
             publisher = ActivityPublisher()
             return
@@ -130,6 +134,7 @@ final class BackroomsLink {
             guard current(client) else { return }   // signed out, or another account, while it was asked
             status = fresh
             refused = false
+            if pausedHere, fresh.connected, fresh.canPause { try? await pauseLink(true) }
             report()
         } catch ClientError.notFound, ClientError.status(403) {
             if current(client) { status = nil }
@@ -196,7 +201,7 @@ final class BackroomsLink {
         case .follow(let origin, let host, let token):
             detach()
             following = host
-            _ = player?.queue.newChoice()     // a radio still loading was asked for before this
+            playChoice = player?.queue.newChoice()   // a radio still loading was asked for before this
             player?.queue.holdsAtEnd = true   // Autoplay moving on by itself would look like you picked something else
             expected = player?.current?.videoId
             report()   // a follower shares nothing
@@ -278,9 +283,28 @@ final class BackroomsLink {
         }
     }
 
+    /// Pauses or resumes the account's link, as every app does: nobody sees what any of its devices plays meanwhile, in
+    /// Backrooms or on this server.
     func togglePause() {
-        setPausedHere(!pausedHere)
-        report()
+        guard status?.canPause == true else {
+            setPausedHere(!pausedHere)
+            report()
+            return
+        }
+        Task {
+            do { try await pauseLink(!sharingPaused) } catch { say("Not changed: \(errorWords(error))") }
+            report()
+        }
+    }
+
+    private func pauseLink(_ pause: Bool) async throws {
+        guard !busy, let client = session?.client else { return }
+        busy = true
+        defer { busy = false }
+        let changed = try await client.pauseBackrooms(pause)
+        guard current(client) else { return }
+        status = changed
+        setPausedHere(false)
     }
 
     private func setPausedHere(_ paused: Bool) {
@@ -288,8 +312,8 @@ final class BackroomsLink {
         if !demo { UserDefaults.standard.set(paused, forKey: Self.pausedKey) }
     }
 
-    /// Takes down this phone's song and removes the server's copy of the link. The link itself ends in the Mac app
-    /// or in Backrooms: this app has no token to end it with.
+    /// Takes down this phone's song and has the server, which holds the token, end the link. When Backrooms doesn't answer,
+    /// or the server is too old to ask it, the person ends the link there.
     func disconnect() {
         guard !busy else { return }
         if demo {
@@ -305,8 +329,10 @@ final class BackroomsLink {
             defer { busy = false }
             _ = try? await client.reportNow(nil)
             do {
-                status = try await client.forgetBackrooms()
-                say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
+                let gone = try await client.forgetBackrooms()
+                status = gone
+                say(gone.ended == true ? "Disconnected from Backrooms."
+                    : "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
             } catch {
                 say("Not changed: \(errorWords(error))")
             }
@@ -330,16 +356,16 @@ final class BackroomsLink {
     }
 
     private func playerChanged() {
-        // The Mac app leaves Listen Along when you pick something else to play. Here that shows as a song Listen
-        // Along didn't put on.
-        if stream != nil, player?.current?.videoId != expected { detach() }
+        // The Mac app leaves Listen Along when you pause or pick something else to play. Here Next shows only as a song
+        // Listen Along didn't put on.
+        if stream != nil, player?.current?.videoId != expected || takenOver() { detach() }
         report()
     }
 
     /// Tells the server about a new song, play or pause, a seek, and every two minutes while a song plays.
     private func report() {
-        guard !demo, !busy, !refused, let player, let status, status.connected else { return }
-        let sharing = following == nil && !pausedHere && !status.paused
+        guard !demo, !busy, !refused, let player, status != nil else { return }
+        let sharing = following == nil && !sharingPaused
         guard sharing, let track = player.current, let id = track.videoId, DeepLink.videoId(id) else {
             if active {
                 active = false
@@ -370,6 +396,7 @@ final class BackroomsLink {
                 queued = nil
                 // Another sign-in since this loop began: its songs go with its own client, not this one.
                 guard current(client) else { queued = nil; return }
+                session?.told = next
                 do {
                     _ = try await client.reportNow(next)
                     retryAt = 0
@@ -411,6 +438,13 @@ final class BackroomsLink {
         }
     }
 
+    /// Something else was chosen, or the music was stopped, on this phone since the link was opened or the friend last moved the
+    /// player: nothing may start by itself then. A call or Siri doesn't end Listen Along when the song goes on after it.
+    private func takenOver() -> Bool {
+        if following != nil, player?.resumeAfterInterruption == true { playChoice = player?.queue.choice }
+        return player?.queue.choice != playChoice
+    }
+
     private func followed(_ gen: Int, _ update: FollowUpdate) {
         guard gen == generation, stream != nil else { return }
         guard case .activity(let next) = update.event else {
@@ -418,6 +452,8 @@ final class BackroomsLink {
             say("Listen Along ended.")
             return
         }
+        // Headphones that went away between two songs changed nothing that `watchPlayer` sees.
+        guard !takenOver() else { detach(); return }
         if let old = frame, old.frame.serverNowMs > next.serverNowMs { return }
         frame = (next, update.at)
         // A song you put on yourself has your own queue behind it, so Listen Along starts it again by itself.
@@ -442,8 +478,8 @@ final class BackroomsLink {
     private func loaded(_ gen: Int, _ id: String, _ track: Track?) {
         guard gen == generation, loading == id else { return }
         loading = nil
-        // A link's song comes too late when something else was chosen, or paused, meanwhile.
-        if following == nil, player?.queue.choice != playChoice { return }
+        // The song comes too late when something else was chosen, or paused, meanwhile.
+        guard !takenOver() else { detach(); return }
         guard let track, ShelfQueue.playable(track) else {
             detach()
             say("Could not load this song.")
@@ -483,6 +519,7 @@ final class BackroomsLink {
         } else if !player.isPlaying {
             player.resume()
         }
+        playChoice = player.queue.choice   // its own songs and pauses count too
     }
 
     private static func ms(_ seconds: Double) -> UInt64 {

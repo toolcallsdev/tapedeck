@@ -194,6 +194,7 @@ struct HistoryPage: View {
         Task {
             do {
                 _ = try await call(client)
+                session.playsCleared()
                 notice = nil
             } catch ClientError.unauthorized {
                 session.signedOut()

@@ -2,7 +2,7 @@
 //! shows its kind only: songs as a list, the others as a grid of covers.
 
 use super::El;
-use super::detail::{SONG_COLS, plain_scroll};
+use super::detail::SONG_COLS;
 use super::parts::{Cols, empty, list_header, section_head};
 use crate::app::{App, Load, Message, open_route};
 use crate::covers::PX_SHELF;
@@ -71,11 +71,18 @@ impl App {
             column(s.songs.iter().take(TOP_SONGS).enumerate().map(|(i, t)| self.track_row(i, t, TOP_COLS, true, None))),
         ]
         .width(Length::FillPortion(3));
-        let mut top_row = row![].spacing(th::S16);
-        if let Some(top) = s.artists.first().or_else(|| s.albums.first()) {
-            top_row = top_row.push(column![section_head("Top result", Space::new().into()), self.top_result(top)].width(Length::FillPortion(2)));
-        }
-        let mut page = column![top_row.push(songs), Space::new().height(th::SECTION_GAP)];
+        let first: El<'a> = match s.artists.first().or_else(|| s.albums.first()) {
+            Some(top) => {
+                let top = column![section_head("Top result", Space::new().into()), self.top_result(top)].width(Length::FillPortion(2));
+                if self.panel_width() < th::TOP_RESULT_BESIDE {
+                    column![top, songs].spacing(th::SECTION_GAP).into()
+                } else {
+                    row![top, songs].spacing(th::S16).into()
+                }
+            }
+            None => songs.into(),
+        };
+        let mut page = column![first, Space::new().height(th::SECTION_GAP)];
         for (title, items) in [("Artists", &s.artists), ("Albums", &s.albums), ("Playlists", &s.playlists)] {
             if !items.is_empty() {
                 page = page.push(self.strip(title, items, None));
@@ -101,6 +108,6 @@ impl App {
     fn cover_grid<'a>(&'a self, items: &'a [Track]) -> El<'a> {
         let per = self.cards_per_page().max(1);
         let rows = items.chunks(per).map(|chunk| row(chunk.iter().map(|t| self.page_card(t, None))).into());
-        plain_scroll(container(column(rows).push(Space::new().height(self.list_bottom()))).padding([0.0, th::PANEL_INSET_L - th::CARD_PAD]))
+        self.list_scroll(container(column(rows).push(Space::new().height(self.list_bottom()))).padding([0.0, th::PANEL_INSET_L - th::CARD_PAD]).into())
     }
 }

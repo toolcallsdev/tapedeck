@@ -74,6 +74,13 @@ const until = async (what, fn, ms = 12000) => { const end = Date.now() + ms; let
     await until("the link is copied", async () => (await sara.toast()) === "Link copied");
     const link = await sara.page.evaluate(() => navigator.clipboard.readText());
     ok(link.startsWith(`${base}/#/shared/`), "it opens on this server");
+    const letOmar = (what) => sara.page.locator(".sheet .who", { hasText: "Omar" }).getByRole("tab", { name: what }).click();
+    await sara.page.locator(".sheet .pill", { hasText: "Copy invite" }).click();
+    await until("the invite is copied", async () => /^Invite copied/.test(await sara.toast()));
+    await letOmar("Can play");
+    await until("taking editing away says that the invite ended", async () => /old invite to edit no longer works/.test(await sara.toast()));
+    await letOmar("Can edit");
+    await until("and Omar may edit again", async () => (await sara.api(`/api/social/playlists/${list.id}/share`)).people[0].role === "editor");
     await sara.page.keyboard.press("Escape");
     ok(await sara.page.locator("#sheet").count() === 0, "Escape closes the sheet");
     await omar.page.evaluate(() => loadPlaylists());

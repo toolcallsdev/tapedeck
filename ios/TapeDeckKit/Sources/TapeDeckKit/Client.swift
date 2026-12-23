@@ -49,6 +49,12 @@ public struct Client: Sendable {
         self.session = session
     }
 
+    private static let lookups = URLSession(configuration: .default)
+
+    /// The same server over connections of their own, for what it asks YouTube Music about: a song's length and its lyrics. Without
+    /// an answer there they wait up to a minute, and iOS opens only six connections at once to a plain http server for a session.
+    var forLookups: Client { session === URLSession.shared ? Client(base: base, token: token, session: Self.lookups) : self }
+
     /// True when a password would cross the internet unencrypted: plain http to a host that isn't on the home
     /// network (a private or loopback IP, a `.local` name or a bare name). Sign-in warns before it sends one.
     public var sendsPasswordInClear: Bool {
@@ -200,8 +206,11 @@ public struct Client: Sendable {
         return try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1"), tz] : [tz]))
     }
 
-    /// End this device's session on the server.
-    public func logout() async throws(ClientError) {
+    /// End this device's session on the server. `playing`: what it last said it plays (`reportNow`). A song that still plays
+    /// there is taken down first, while the token works. One that is paused, or was never put up, is not: the server keeps one
+    /// song for the whole account, so "nothing plays" would take down what another device plays by now.
+    public func logout(playing: NowPlaying?) async throws(ClientError) {
+        if playing?.paused == false { _ = try? await reportNow(nil) }
         let _: [String: Bool]? = try? await send(request("POST", "api/logout", body: [:]))
     }
 }

@@ -54,8 +54,8 @@ def test_listens_that_waited_in_an_app_keep_the_time_they_happened(client):
     past = client.get("/api/history", headers=h(OWNER)).json()
     assert [(e["video_id"], e["event"]) for e in past] == [(s, e) for s in reversed(songs) for e in ("finish", "play")]
     assert past[-1]["ts"] == start and past[0]["ts"] == start + 4 * 240 + 216
-    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 18
-    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 18
+    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 20
+    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 20
 
     def playing():
         return client.get("/api/admin/now-playing", headers=h(OWNER)).json()["now_playing"]
@@ -63,6 +63,24 @@ def test_listens_that_waited_in_an_app_keep_the_time_they_happened(client):
     began = time.time() - 100
     _report(client, "stillplayin", "play", at=began)
     assert [(p["track"]["video_id"], p["started"]) for p in playing()] == [("stillplayin", began)]
+
+
+@pytest.mark.parametrize("clear", [("DELETE", "/api/history"), ("POST", "/api/privacy/reset-taste")], ids=["clear", "reset taste"])
+def test_listens_from_before_the_history_was_cleared_stay_gone(client, clear):
+    train = time.time() - 7200
+    _report(client, "homeplayed1", "play")
+    assert client.request(*clear, headers=h(OWNER)).status_code == 200
+    _report(client, "trainsong01", "play", at=train)  # what the phone still had, sent when its app is opened next
+    _report(client, "trainsong01", "finish", at=train + 180)
+    assert client.get("/api/history", headers=h(OWNER)).json() == []
+    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["plays"] == 0
+    # A like is an opinion, which clearing keeps, and what is played after the clear counts.
+    _report(client, "trainliked1", "like", at=train)
+    _report(client, "latersong01", "play")
+    _report(client, "latersong02", "play", at=time.time())
+    assert [t["video_id"] for t in client.get("/api/likes", headers=h(OWNER)).json()] == ["trainliked1"]
+    assert {e["video_id"] for e in client.get("/api/history", headers=h(OWNER)).json() if e["event"] == "play"} == {
+        "latersong01", "latersong02"}
 
 
 def test_a_time_that_cannot_be_right_counts_as_now(client):

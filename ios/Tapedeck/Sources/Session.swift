@@ -14,6 +14,14 @@ final class Session {
     var turnedDown: [String: Bool] = [:]
     /// Hearts tapped on this phone, the same on every page. Those that still wait to be sent are here after a restart too.
     var hearts = Hearts()
+    /// Goes up when plays are taken out of the listening history on this phone: Home is made from them, so it starts over.
+    private(set) var clears = 0
+    func playsCleared() {
+        HomeFeedCache.clear()
+        clears += 1
+    }
+    /// What this phone last told the server it plays; nil: nothing (`BackroomsLink`). Signing out takes back only that.
+    @ObservationIgnored var told: NowPlaying?
 
     static let addressKey = "server-address"
     static let accountKey = "account"
@@ -109,6 +117,7 @@ final class Session {
     /// gives no answer, each of these requests takes over a minute to fail.
     func signOut() async {
         guard let old = client else { return }
+        let playing = told   // `BackroomsLink` forgets it once nobody is signed in
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
         _ = RecentSearches.clear()         // nor what they searched for and heard
@@ -119,8 +128,7 @@ final class Session {
         turnedDown = [:]
         hearts = Hearts()
         await Outbox.app.flush()   // what this account played, while its token still works
-        _ = try? await old.reportNow(nil)   // Backrooms stops showing this phone's song
-        try? await old.logout()
+        try? await old.logout(playing: playing)   // friends stop seeing this phone's song
         if client == nil { Outbox.app.setAccount(nil, sender: nil) }   // unless someone signed in meanwhile
     }
 

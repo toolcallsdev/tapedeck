@@ -3,10 +3,12 @@ nothing."): /api/admin/* for the owner and the people the owner makes admins. Ev
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,7 +17,8 @@ import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
-from tapedeck import service
+from tapedeck import admin, service
+from tapedeck.admin import device_name
 from tapedeck.server import create_app
 from tapedeck.store import Store
 
@@ -350,6 +353,22 @@ def test_one_device_can_be_signed_out_without_the_others(client):
     assert client.get("/api/whoami", headers=h(mac)).status_code == 401
 
 
+def test_the_iphone_app_is_listed_as_an_iphone(client):
+    """It sets no User-Agent of its own: iOS sends this one, which names no system."""
+    app = "Tapedeck/1 CFNetwork/3860.700.1 Darwin/25.6.0"
+    person("sara")
+    token, old = sign_in(client, "sara", ua=app), sign_in(client, "sara", ua=app)
+    db = Store().db
+    db.execute("UPDATE session_info SET device='Tapedeck' WHERE token_sha256=?", (hashlib.sha256(old.encode()).hexdigest(),))
+    db.commit()  # a phone that signed in before its name was known
+    for t in (token, old):
+        Store().touch("sara", t, device_name(app))
+    rows = client.get("/api/admin/users/sara/sessions", headers=h(OWNER)).json()["sessions"]
+    assert [s["device"] for s in rows] == ["Tapedeck on iPhone"] * 2
+    assert device_name("Tapedeck/0.6.0 (Mac)") == "Tapedeck on Mac"
+    assert device_name("Music/1.0 CFNetwork/3860.700.1 Darwin/25.6.0") == "Music", "another app's word is taken as it is"
+
+
 def test_signing_out_your_own_devices_keeps_this_one(client):
     person("ali", "admin")
     here, there = sign_in(client, "ali"), sign_in(client, "ali")
@@ -601,6 +620,47 @@ def test_listening_now_says_whose_choice_it_is_that_a_song_is_not_shown(client):
     hers = ["Listening privately", "Their history is encrypted"]
     assert said(OWNER) == {"sara": hers, "owner": ["Song A", "Artist A"]}
     assert said(ali) == {"sara": hers, "owner": ["Private", "The owner keeps this song private"]}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell runs the command")
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+def test_the_password_command_on_your_own_page_works_on_the_desktop_apps_server(client, tmp_path, monkeypatch):
+    """That server is in a folder of the app, and there is no `tapedeck` on the PATH."""
+    Store().set_login("owner", "maya", PW)
+    runtime = tmp_path / "Application Support" / "current"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "RUNTIME.json").write_text("{}")
+    (runtime / "bin/python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (runtime / "bin/python3").chmod(0o755)
+    monkeypatch.setattr(sys, "prefix", str(runtime))
+    monkeypatch.setattr(sys, "executable", str(runtime / "bin/python3"))
+    page = (Path(__file__).parents[1] / "src/tapedeck/web/people.js").read_text(encoding="utf-8")
+    code = re.search(r"^function vAdminUser\(.*?^}$", page, re.MULTILINE | re.DOTALL).group(0) + """
+    const user = JSON.parse(process.argv[1]), ME = user, ROLE = {}, codes = [];
+    const h = (tag, attrs) => { if (tag === "code") codes.push(attrs.text); return { querySelector() {} }; };
+    const [face, chip, icon, act, toggle, setRow, sect, box, labelled, columns, nameInput, passwordInput, plural, dayName, ago, mayBox, devicesBox, sending, twoClickButton]
+      = Array(19).fill(() => null);
+    const api = async (path) => path.endsWith("/sessions") ? { sessions: [] } : user;
+    const adminPage = async (tab, load, draw) => { draw(await load(), () => {}); console.log(JSON.stringify(codes)); };
+    vAdminUser(user.account);"""
+    shown = subprocess.run(["node", "-e", code, json.dumps(users(client)["owner"])], capture_output=True, text=True, timeout=20, check=True)
+    [command] = json.loads(shown.stdout)
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT")} | {"PATH": "/usr/bin:/bin"}
+    ran = subprocess.run(command + " --password-stdin", shell=True, input="a-new-password\n", capture_output=True, text=True, timeout=60, env=env, check=False)
+    assert ran.returncode == 0, ran.stderr
+    sign_in(client, "maya", "a-new-password")
+
+
+def test_the_password_command_fits_the_server_and_is_only_for_yourself(client, monkeypatch):
+    person("ali", "admin")
+    assert users(client)["owner"]["password_command"] == "tapedeck account password owner"
+    assert "password_command" not in users(client)["ali"]
+    assert users(client, sign_in(client, "ali"))["ali"]["password_command"] == "tapedeck account password ali"
+    monkeypatch.setattr(admin.Path, "is_file", lambda _: True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "executable", "C:\\Users\\Pat O'Hara\\current\\pythonw.exe")
+    assert admin.password_command("owner") == ("powershell -Command \"& 'C:\\Users\\Pat O''Hara\\current\\python.exe' '-I' '-c' "
+                                               "'from tapedeck.cli import main; main()' 'account' 'password' 'owner'\"")
 
 
 def test_the_overview_adds_up(client, tmp_path):
@@ -959,7 +1019,7 @@ def test_a_name_removed_from_the_command_line_is_not_handed_to_someone_new(clien
 def test_the_user_object_has_exactly_the_agreed_fields(client):
     assert set(users(client)["owner"]) == {
         "account", "username", "display_name", "avatar", "role", "disabled", "you", "created", "last_seen", "sessions", "plays",
-        "minutes", "plays_week", "minutes_week", "downloads", "playlists", "can", "may", "may_set", "history_encrypted"}
+        "minutes", "plays_week", "minutes_week", "downloads", "playlists", "can", "may", "may_set", "history_encrypted", "password_command"}
 
 
 def test_what_an_agent_downloaded_for_the_owner_is_as_private_as_the_owners(client):

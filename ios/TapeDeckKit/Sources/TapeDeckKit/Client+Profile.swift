@@ -77,9 +77,14 @@ extension Client {
         try await send(jsonRequest("PUT", "api/backrooms", ["base": base, "token": token, "username": username, "paused": paused]))
     }
 
-    /// Removes the server's copy of the link.
+    /// Pauses or resumes the account's link, for all its devices. Only a server that says `canPause` knows this.
+    public func pauseBackrooms(_ paused: Bool) async throws(ClientError) -> BackroomsStatus {
+        try await send(jsonRequest("PATCH", "api/backrooms", ["paused": paused]), explained: true)
+    }
+
+    /// Removes the server's copy of the link and ends the link itself, so the Mac app's copy stops working too.
     public func forgetBackrooms() async throws(ClientError) -> BackroomsStatus {
-        try await send(request("DELETE", "api/backrooms"))
+        try await send(request("DELETE", "api/backrooms", query: [("end", "1")]))
     }
 
     /// Tells the server what this device plays (`nil`: nothing). The server checks the privacy rules and passes on
@@ -97,6 +102,6 @@ extension Client {
 
     /// One song by its id, for Listen Along and song links.
     public func listenAlongTrack(_ videoId: String) async throws(ClientError) -> Track {
-        try await send(request("GET", "api/track/\(videoId)"))
+        try await forLookups.send(request("GET", "api/track/\(videoId)"))
     }
 }

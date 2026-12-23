@@ -156,3 +156,59 @@ def test_try_again_on_home_works_more_than_once():
     console.log(JSON.stringify(shown()));
     """)
     assert got == "New picks"
+
+
+# A playlist that is still being imported. later() is the page's next look at it: its timers run when the test says so.
+IMPORTING = """
+const ID = "td-1", kept = {}, swrRead = (k) => kept[k] || null, swrWrite = (k, v) => { kept[k] = v; };
+const song = (title) => ({ track: { title, video_id: title } }), list = { id: ID, name: "Road trip", state: "importing", items: [song("Harbour")] };
+const api = async (path, { method, body } = {}) => { if (method === "PUT") list.name = body.name; return structuredClone(list); };
+let timers = [];
+const setTimeout = (f) => timers.push(f), clearTimeout = nothing;
+const later = async () => { for (const f of timers.splice(0)) f(); await settle(); };
+const location = { hash: `#/my/${ID}` }, allowed = () => false, only = () => [], loadingBand = () => [el()], empty = el;
+const band = ({ title, controls, notes }) => [h("header", { class: "band" }, h("h1", { text: title }), controls, notes)];
+const moreButton = (label, open) => Object.assign(h("button", { class: "more" }), { items() { return open(this); } }), showMenu = (a, items) => items;
+const choose = (label) => view.querySelector(".more").items().find((x) => x[1] === label)[2]();
+const songs = (tracks) => h("div", {}, tracks.map((t) => h("p", { class: "song", text: t.title })));
+const rows = () => view.querySelectorAll(".song").map((x) => x.textContent);
+const [mosaic, art, songsAndTime, shuffleButton, roundButton, backButton, fillButton] = Array(7).fill(nothing);
+const [loadPlaylists, loadLibrary, toast, failed] = Array(4).fill(nothing);
+"""
+IMPORT_PAGE = [IMPORTING, const("openPlaylistId"), const("RENAME"), *map(fn, ("listItems", "vMyPlaylist", "renameHere", "editTitle", "askDelete"))]
+
+
+@pytest.mark.parametrize(("chosen", "shown", "cancel"), [
+    ("Rename", ".title-edit", ".title-edit .ghost"), ("Delete playlist", ".del-pill", ".del-cancel"),
+])
+def test_what_you_opened_on_a_playlist_stays_while_its_songs_come_in(chosen, shown, cancel):
+    got = page(IMPORT_PAGE, f"""
+    await vMyPlaylist(ID);
+    const looking = later();  // the server is already answering when it is chosen
+    choose("{chosen}");
+    await looking;
+    list.items.push(song("Lantern"));
+    await later();
+    const open = [!!view.querySelector("{shown}"), rows()];
+    list.state = "ready";
+    if (open[0]) view.querySelector("{cancel}").click();
+    await later();
+    console.log(JSON.stringify({{ open, then: rows() }}));
+    """)
+    assert got == {"open": [True, ["Harbour"]], "then": ["Harbour", "Lantern"]}
+
+
+def test_a_playlist_can_be_renamed_from_your_library_while_its_songs_come_in():
+    got = page(IMPORT_PAGE, """
+    kept[`my:${ID}`] = { ...list, items: [] };  // as it was when it was last open
+    RENAME.id = ID;
+    await vMyPlaylist(ID);
+    await later();
+    const field = view.querySelector(".title-field");
+    if (field) { field.value = "Summer"; view.querySelector(".title-edit").fire("submit"); }
+    await settle();
+    list.items.push(song("Lantern"));
+    await later();
+    console.log(JSON.stringify([view.querySelector(".band h1").textContent, rows()]));
+    """)
+    assert got == ["Summer", ["Harbour", "Lantern"]]

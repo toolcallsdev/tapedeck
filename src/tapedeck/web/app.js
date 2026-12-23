@@ -2273,10 +2273,12 @@ async function openListMenu(anchor, id) {
 }
 
 // One of your own playlists, or one shared with you. quiet: redraw in place (after a remove or a rename).
-async function vMyPlaylist(id, quiet = false) {
+// look: nothing was changed here, so the redraw can wait.
+async function vMyPlaylist(id, quiet = false, look = !quiet) {
   if (quiet && openPlaylistId() !== id) return;  // they went to another page while the change was saved
   const live = fresh(), asked = TOKEN, key = `my:${id}`, old = swrRead(key);
   const again = () => { loadPlaylists(); vMyPlaylist(id, true); };
+  const lookAgain = () => setTimeout(() => { if (live()) vMyPlaylist(id, true, true); }, 1500);
   const draw = (d) => {
     const tracks = d.items.map((i) => i.track), mine = !d.role || d.role === "owner", canEdit = d.role !== "viewer";
     const dropItem = (item) => async () => {
@@ -2289,7 +2291,7 @@ async function vMyPlaylist(id, quiet = false) {
       notes: d.state === "importing" ? [h("p", { class: "note muted", text: "Still bringing in songs…" })] : [] }),
     tracks.length ? songs(tracks, { from: d.name, extra: (t, i) => (canEdit ? [["trash", "Remove from this playlist", dropItem(d.items[i])]] : []), by: d.shared ? (i) => d.items[i].added_by || d.by : null })
       : empty("music-notes", "No songs yet", canEdit ? "Press + on any song, or right-click it, to add it here." : "", canEdit ? fillButton("search") : null));
-    if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500);
+    if (d.state === "importing") lookAgain();
     if (RENAME.id === id && mine) { RENAME.id = null; renameHere(id, d.name, again); }
   };
   if (!quiet) { if (old) draw(old); else view.replaceChildren(...loadingBand()); loadPlaylists(); }
@@ -2299,7 +2301,9 @@ async function vMyPlaylist(id, quiet = false) {
     const same = !quiet && old && JSON.stringify(old) === JSON.stringify(d);
     swrWrite(key, d);
     if (old && old.state === "importing" && d.state !== "importing") { loadPlaylists(); loadLibrary(); }  // its count and cover
-    if (live() && !same) draw(d);
+    if (!live() || same) return;
+    if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
+    else draw(d);
   } catch (err) { if (live() && (!old || quiet || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id))); }
 }
 // The name turns into a field in its own place: Enter saves, Escape leaves it as it was.

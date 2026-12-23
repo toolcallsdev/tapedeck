@@ -3133,11 +3133,11 @@ mod tests {
         assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
     }
 
-    /// Review findings 3 and 4: "Connect to a server" and a reused command-line server discard the unpack: a running
-    /// one stops, a finished one's staged folder goes to the Trash.
+    /// "Connect to a server" and a reused command-line server discard the unpack: a running one stops, a finished one's
+    /// staged folder is deleted.
     #[cfg(unix)]
     #[test]
-    fn discard_cancels_a_running_unpack_and_trashes_a_finished_one() {
+    fn discard_cancels_a_running_unpack_and_deletes_a_finished_one() {
         let (home, res) = bundle("discard", true, 6 << 20);
         let p = paths(&home);
         let running = Unpack::start(res.clone(), p.clone(), std::env::consts::ARCH);
@@ -3151,6 +3151,27 @@ mod tests {
         finished.discard().join().unwrap();
         assert!(!finished.reusable());
         assert_eq!(entries(&runtime_root(&p)), Vec::<String>::new());
+    }
+
+    /// An app that quits while it deletes an unused runtime leaves a part of it. That part no longer counts as checked:
+    /// setup would install it with files missing. (Folders that can't be emptied stand in for the quit.)
+    #[cfg(unix)]
+    #[test]
+    fn a_half_deleted_runtime_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("half-deleted").join("t1-test.staged");
+        let locked: Vec<PathBuf> = (0..30).map(|n| dir.join(format!("lib{n}"))).collect();
+        for d in &locked {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("file"), "").unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        fs::write(dir.join(CHECKED), "").unwrap();
+        let _ = discard_staged(&Staged { dir: dir.clone(), build: "t1-test".into() });
+        assert!(!checked(&dir));
+        for d in &locked {
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+        }
     }
 
     /// Timing only: `TAPEDECK_PERF_RES=<folder with runtime-<arch>.tar.xz/.json> cargo test -p tapedeck-desktop
@@ -3267,6 +3288,93 @@ mod tests {
         scanner.join().unwrap();
         assert_eq!(switched, Ok(()));
         assert_eq!(current_build(&p).as_deref(), Some("b2-x86_64"));
+    }
+
+    /// An update from 0.6.0, which ran each build from a folder of its own, while its server runs. The old server is gone
+    /// before the new one starts: from its old folder it would pass for a server the person runs, and setup would then
+    /// remove ours. The same on a computer where PowerShell is blocked, so nobody can tell what the task does.
+    #[cfg(windows)]
+    #[test]
+    fn an_update_from_0_6_0_replaces_the_running_server() {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if let Ok(powershell) = std::env::var(MARK) {
+            return update_from_0_6_0(powershell == "answers");
+        }
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it registers the real task
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let python = Command::new("python").args(["-c", "import sys; print(sys.base_prefix)"]).output().unwrap();
+        let python = String::from_utf8_lossy(&python.stdout).trim().to_owned();
+        let mut failed = Vec::new();
+        for (powershell, port) in [("answers", 4551), ("is blocked", 4552)] {
+            // A home of its own, by its long name: Windows reports the server's program that way.
+            let home = fs::canonicalize(tmp(&format!("from-0.6.0-{port}"))).unwrap();
+            let home = PathBuf::from(home.to_string_lossy().trim_start_matches(r"\\?\"));
+            let p = paths(&home);
+            for build in ["b0", "b1.staged"] {
+                stand_in_server(&python, &runtime_root(&p).join(build));
+            }
+            save_port(&p, port).unwrap();
+            fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+            fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-0123456789\n").unwrap();
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "local::tests::an_update_from_0_6_0_replaces_the_running_server", "--nocapture"]);
+            c.env(MARK, powershell).env("USERPROFILE", &home);
+            if powershell == "is blocked" {
+                c.env("PATH", r"C:\Windows\System32"); // schtasks is there, PowerShell is in a folder below it
+            }
+            let out = c.output().unwrap();
+            if !out.status.success() {
+                failed.push(format!("PowerShell {powershell}: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// `dir` gets this computer's Python with a `tapedeck` in it that answers every request like a healthy server.
+    #[cfg(windows)]
+    fn stand_in_server(python: &str, dir: &Path) {
+        let copied = Command::new("robocopy")
+            .args([python, dir.to_str().unwrap(), "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/XD"])
+            .args(["test", "__pycache__", "site-packages", "tcl", "Doc", "include", "libs"])
+            .output()
+            .unwrap();
+        assert!(dir.join("pythonw.exe").is_file(), "robocopy: {}", String::from_utf8_lossy(&copied.stdout));
+        let package = dir.join("Lib").join("site-packages").join("tapedeck");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let cli = r#"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Answer(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true,"name":"tapedeck"}')
+def main(args):
+    ThreadingHTTPServer(('0.0.0.0', int(args[-1])), Answer).serve_forever()
+"#;
+        fs::write(package.join("cli.py"), cli).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn update_from_0_6_0(powershell: bool) {
+        assert_eq!(host::powershell("'yes'").is_some(), powershell);
+        let p = paths(&home());
+        let port = port(&p);
+        fs::create_dir_all(p.log.parent().unwrap()).unwrap();
+        fs::write(current_file(&p), "b0\n").unwrap();
+        bootstrap(&p).unwrap();
+        let before = (wait_healthy(port, 60), managed_listener(port), runtime_dir(&p));
+        let updated = activate_runtime(&p, &Staged { dir: runtime_root(&p).join("b1.staged"), build: "b1".into() });
+        let still_there = healthy(port);
+        let started = bootstrap(&p);
+        let after = (wait_healthy(port, 60), managed_listener(port), runtime_dir(&p));
+        host::stop(&p);
+        host::unregister(&p).unwrap();
+        assert_eq!(before, (Ok(()), true, runtime_root(&p).join("b0")));
+        assert_eq!((updated, still_there, started), (Ok(()), false, Ok(())), "(updated, the old server still answers, started)");
+        assert_eq!(after, (Ok(()), true, p.runtime.clone()));
     }
 
     #[test]

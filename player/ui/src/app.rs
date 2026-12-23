@@ -6590,19 +6590,28 @@ mod tests {
     /// session still works, or friends see an hour's mix for the whole hour.
     #[test]
     fn signing_out_takes_the_song_down_for_friends() {
-        let (mut app, _) = test_app();
-        let (client, asked) = answering("200 OK", serde_json::json!({}));
-        app.client = client;
-        let sharing = tapedeck_core::Sharing { server: true, backrooms: false };
-        let _ = app.update(so(crate::social::Msg::Friends(Ok(tapedeck_core::Friends { sharing, ..Default::default() }))));
-        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
-        let _ = app.update(Message::Tick(Instant::now()));
-        let _ = run(app.update(Message::SignOut), 1);
-        let sent = asked.lock().unwrap().clone();
-        let lines: Vec<&str> = sent.iter().map(|(line, _)| line.as_str()).collect();
-        assert_eq!(lines, ["POST /api/social/now", "POST /api/logout"]);
-        let now = &sent[0].1["now"];
-        assert!(now["video_id"] == "v1" && now["paused"] == true, "{now}");
+        for shared in [true, false] {
+            let (mut app, _) = test_app();
+            let (client, asked) = answering("200 OK", serde_json::json!({}));
+            app.client = client;
+            let sharing = tapedeck_core::Sharing { server: true, backrooms: false };
+            let _ = app.update(so(crate::social::Msg::Friends(Ok(tapedeck_core::Friends { sharing, ..Default::default() }))));
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            let _ = app.update(Message::Tick(Instant::now()));
+            if !shared {
+                let _ = app.update(so(crate::social::Msg::ShareListening(false)));
+            }
+            let _ = run(app.update(Message::SignOut), 1);
+            let sent = asked.lock().unwrap().clone();
+            let lines: Vec<&str> = sent.iter().map(|(line, _)| line.as_str()).collect();
+            if !shared {
+                assert_eq!(lines, ["POST /api/logout"], "sharing was turned off in the middle of the song");
+                continue;
+            }
+            assert_eq!(lines, ["POST /api/social/now", "POST /api/logout"]);
+            let now = &sent[0].1["now"];
+            assert!(now["video_id"] == "v1" && now["paused"] == true, "{now}");
+        }
     }
 
     /// The Mac app's setup signs in to its own server, which may sit on 4541 to 4560 when 4540 was taken.

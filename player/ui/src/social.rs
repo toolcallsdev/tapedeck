@@ -518,6 +518,7 @@ impl App {
                     f.sharing.server = on;
                 }
                 self.social.told = None;
+                self.social.stopped = None;
                 Task::perform(async move { c.share_listening(on).await.map(|_| ()).map_err(words) }, move |r| back(s_, Msg::Listening(on, r)))
             }
             Msg::Listening(on, Ok(())) => {

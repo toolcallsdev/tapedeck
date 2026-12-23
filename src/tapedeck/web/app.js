@@ -2281,7 +2281,8 @@ function listItems(d, id, b = null) {
       ["trash", "Delete playlist", async () => { if (open && b && b.isConnected) return askDelete({ id, name: d.name }, b); if (await ask(`Delete ${d.name}?`, "You have 5 seconds to undo it.", "Delete")) deletePlaylist({ id, name: d.name }); }, { danger: true }]] : [["x", "Remove from your library", () => leavePlaylist(d), { danger: true }]])];
 }
 async function openListMenu(anchor, id) {
-  try { const d = swrRead(`my:${id}`) || await api(`/api/my/playlists/${encodeURIComponent(id)}`); showMenu(anchor, listItems(d, id)); } catch (err) { toast(plainError(err), true); }
+  closeMenu();  // another list's menu does not stay up while this one's songs are asked for
+  try { const d = await api(`/api/my/playlists/${encodeURIComponent(id)}`); showMenu(anchor, listItems(d, id)); } catch (err) { toast(plainError(err), true); }
 }
 
 // One of your own playlists, or one shared with you. quiet: redraw in place (after a remove or a rename).

@@ -30,10 +30,10 @@ def const(name: str) -> str:
 
 # The server and the parts of the page that only draw. Timers run when a test says so.
 PAGE = """
-const server = { likes: new Set(), playlists: [], job: null, up: true, saves: true };
+const server = { likes: new Set(), playlists: [], items: [], job: null, up: true, saves: true };
 const held = [];
 const hold = (path) => { let go; held.push([path, new Promise((r) => { go = r; })]); return go; };  // the next answer to `path` waits for go()
-const song = (id = "harbour0000") => ({ kind: "song", video_id: id, title: "Harbour", artists: ["Juno Vale"], liked: server.likes.has(id) });
+const song = (id = "harbour0000", title = "Harbour") => ({ kind: "song", video_id: id, title, artists: ["Juno Vale"], liked: server.likes.has(id) });
 async function fetch(path, opts = {}) {
   const k = held.findIndex(([p]) => p === path);
   if (k >= 0) await held.splice(k, 1)[0][1];
@@ -43,7 +43,8 @@ async function fetch(path, opts = {}) {
     const { track, event } = JSON.parse(opts.body);
     server.likes[event === "like" ? "add" : "delete"](track.video_id);
   }
-  const answer = { "/api/my/import": server.job, "/api/my/playlists": server.playlists, "/api/likes": [...server.likes].map(song), "/api/library": [],
+  const answer = { "/api/my/import": server.job, "/api/my/playlists": server.playlists, "/api/library": [],
+    "/api/likes": [...server.likes].map((id) => song(id)), "/api/my/playlists/td-1": { id: "td-1", name: "Road trip", items: server.items },
     "/api/social/playlists": { with_me: [] }, "/api/health": { name: "tapedeck", host: "mac" }, "/api/backrooms": { connected: true },
     "/api/whoami": { scope: "owner", role: "owner", account: "maya", display_name: "Maya" },
     "/api/profile": { playlists: [], top_artists: [] } }[path.split("?")[0]];
@@ -71,8 +72,9 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { on
 const goTo = async (hash) => { location.hash = hash; route(); await settle(); };
 let sidebar = [];  // Your Library, as it was last drawn
 const renderLibrary = () => { sidebar = libraryRows().map((r) => r.name); }, setHeart = (b, on) => { b.on = on; };
-for (const name of ["signOut", "swrRead", "swrWrite", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "fold",
-  "drawMe", "drawTiles", "closeMenu", "showField", "markLibrary", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "moved",
+for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "fold",
+  "drawMe", "drawTiles", "showField", "markLibrary", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "moved",
+  "songs", "songsAndTime", "roundButton", "moreButton",
   "offlineBannerText", "unreachableText", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection",
 ]) globalThis[name] = () => null;
 globalThis.CSS = { escape: String };
@@ -80,15 +82,21 @@ let TOKEN = "maya", ME = null, HOST = "", pendingLink = null, viewSeq = 0, undo 
 let importSending = false, importTimer = null, adminTimer = null, activityTimer = null, healthTimer = null, healthInFlight = null;
 const said = [], toast = (words, isError = false, action = null) => { said.push(isError ? "error" : words); undo = action && action.fn; };
 const likesPage = [], vLikes = () => likesPage.push(server.likes.has("harbour0000"));  // Liked Songs asks for its list: is the song in it?
+let menu = [], played = [];
+const showMenu = (anchor, items) => { menu = items; }, closeMenu = () => { menu = []; }, only = (what, ...items) => items;
+const playAll = (tracks) => { played = tracks.map((t) => t.title); };
+const band = () => [], loadingBand = band, RENAME = { id: null };
 const calm = { matches: true }, NAV = {}, PROFILE = {}, NO = new Set(), IMPORT_GUIDE = [], SOCIAL = { withMe: [], link: null };
 const likedMenu = null, ownedMenu = null;
 const n = String, plural = (x, what) => `${x} ${what}`, PHONE = () => false, allowed = () => true;
 """
 CODE = "".join(map(const, (
     "MINE", "GONE", "LIB", "LIKED", "PRESSED", "SAVING", "isLiked", "shownPlaylists", "fresh", "LIBRARY_TAB", "vImport", "reachable", "isAdmin",
+    "SWR", "who", "openPlaylistId",
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
     "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "setOffline", "health", "checkHealth",
+    "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu",
 )))
 
 
@@ -204,3 +212,17 @@ def test_a_heart_pressed_while_the_library_loads_stays_as_pressed(liked, when):
     }
     """)
     assert (got["heart"], got["shown"], got["count"], got["server"]) == (not liked, not liked, int(not liked), not liked)
+
+
+def test_the_menu_of_a_playlist_plays_the_songs_that_are_in_it_now():
+    assert page("""
+    server.items = [{ id: 1, track: song() }];
+    await goTo("#/my/td-1"); await goTo("#/discover");  // its page was open once
+    server.items.push({ id: 2, track: song("lantern0000", "Lantern") });  // from another page, or on another device
+    showMenu({}, ["the menu of another list"]);
+    const go = hold("/api/my/playlists/td-1"), opening = openListMenu({}, "td-1");
+    const meanwhile = menu;
+    go(); await opening;
+    menu.find((item) => item[1] === "Play")[2]();
+    console.log(JSON.stringify([meanwhile, played]));
+    """) == [[], ["Harbour", "Lantern"]]

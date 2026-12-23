@@ -746,6 +746,49 @@ def test_pictures_of_what_they_play_are_not_kept_on_disk(client, tmp_path, monke
     assert kept() == 1
 
 
+@pytest.mark.parametrize("what", ["a picture asked for", "a picture being written", "the pictures of their Home"])
+def test_a_picture_on_its_way_while_it_is_turned_on_is_not_kept_on_disk(client, tmp_path, monkeypatch, what):
+    from tapedeck import server
+    asked, go = threading.Event(), threading.Event()
+
+    class Picture:
+        status_code, headers = 200, {"content-type": "image/jpeg"}
+
+        def iter_content(self, n):
+            asked.set()
+            assert go.wait(20)
+            return [b"\xff\xd8\xff picture"]
+
+        def close(self):
+            pass
+    monkeypatch.setattr(server, "_fetch_cover", lambda u: Picture())
+    server._covers.clear()
+    person()
+    sara = sign_in(client)
+    urls = [f"https://lh3.googleusercontent.com/{n}" for n in range(9)]  # more than are fetched at the same time
+    monkeypatch.setattr(service.Deck, "feed", lambda self, refresh=False: {"shelves": [{"items": [{"cover": u} for u in urls]}]})
+    if what == "a picture being written":
+        write = server._DEFAULT_COVERS.disk_write
+        monkeypatch.setattr(server._DEFAULT_COVERS, "disk_write", lambda u, data: (lock(client, sara), write(u, data)))
+        go.set()
+    with ThreadPoolExecutor(1) as other:
+        if what == "the pictures of their Home":
+            asking = other.submit(get, client, "/api/feed", sara)
+        else:
+            asking = other.submit(client.get, "/api/cover", headers=h(sara), params={"u": urls[0]})
+        assert asked.wait(10)
+        if not go.is_set():
+            lock(client, sara)
+            go.set()
+        asking.result(20)
+    assert get(client, "/api/whoami", sara)["history_encrypted"]
+    end = time.monotonic() + 10
+    while server._DEFAULT_COVERS._warming and time.monotonic() < end:
+        time.sleep(0.02)
+    assert server._covers, "it is there for the next look, in memory"
+    assert list((tmp_path / "data" / "covers").glob("*")) == []
+
+
 def test_an_encrypted_owners_plays_teach_no_visitor(client, tmp_path):
     """The visitor's id is a file here, and its YouTube Music home follows from what was played."""
     person("owner")

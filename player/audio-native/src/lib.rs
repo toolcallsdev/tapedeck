@@ -667,9 +667,10 @@ impl CallbackState {
         }
         s.played.fetch_add(played, Ordering::Relaxed);
         // The epoch first, then eof (see `Shared::cancel_end`): an end seen here is recorded under the epoch it
-        // belongs to, even if a load or seek lands in between.
+        // belongs to, even if a load or seek lands in between. Paused, a song moved to its end waits there for Play: the
+        // app starts the next one when it hears of an end.
         let epoch = s.end_epoch.load(Ordering::Acquire);
-        if s.eof.load(Ordering::Acquire) && cons.is_empty() {
+        if playing && s.eof.load(Ordering::Acquire) && cons.is_empty() {
             s.finished_at.store(epoch, Ordering::Release);
         }
     }

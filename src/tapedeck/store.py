@@ -1459,7 +1459,8 @@ class Store:
         now = time.time()
         with self._write_tx() as db:
             heard, liked_now = self.heard, set()  # an opened history does not show what this transaction adds
-            if not db.execute("SELECT 1 FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone():
+            imp = db.execute("SELECT created FROM imports WHERE id=? AND account=?", (iid, self.account)).fetchone()
+            if not imp:
                 return  # the account was deleted while its import ran: bring nothing back
             for item, hit in done:
                 added = 0
@@ -1484,7 +1485,9 @@ class Store:
                         liked_now.add(hit["video_id"])
                         arts = [str(a).strip() for a in (hit.get("artists") or []) if isinstance(a, str) and a.strip()]
                         self._put_event(db, {
-                            "ts": now, "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
+                            # its place in the export, not when it was matched: a slow lookup settles later
+                            "ts": imp["created"] + item["seq"] / 1e6,
+                            "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
                             "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
                             "cover": hit.get("cover"), "event": "like", "duration": hit.get("duration"), "imported": 1,
                             "artists_json": json.dumps(arts) if arts else None, "via": None})
@@ -1734,7 +1737,7 @@ class Store:
             prev = best.get(vid)
             if prev is None or pos > (prev[0], prev[1]):
                 best[vid] = (r["ts"], r["rowid"], r["event"])
-        # By row too: likes imported together share one time.
+        # By row too: likes imported together by 0.6.0 or older share one time.
         return {vid: (ev, ts) for vid, (ts, _, ev) in sorted(best.items(), key=lambda x: x[1][:2], reverse=True)}
 
     def liked(self) -> set[str]:

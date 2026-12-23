@@ -870,7 +870,15 @@ def test_imported_likes_are_taste_not_listening_history(deck_env, tmp_path):
     assert len(s.liked()) == 5, "the likes still count"
 
 
-def test_imported_likes_keep_one_order_whatever_batches_they_came_in(ytm):
+def test_imported_likes_keep_one_order_whatever_batches_they_came_in(ytm, monkeypatch):
+    real, slow = ytm.match, {"Song 2", "Song 5"}
+
+    def match(want):
+        if want.title in slow:
+            slow.discard(want.title)
+            raise requests.ReadTimeout("YouTube Music took too long")
+        return real(want)
+    monkeypatch.setattr(ytm, "match", match)
     store, titles = Store(account="owner"), [f"Song {i}" for i in range(30)]
     iid = store.start_import("spotify", [], [{"title": t, "artists": ["X"]} for t in titles], [])
     assert bulk.run(iid, "owner", ytm, lambda a: Store(account=a), service.match_cached, sleep=lambda s: None) == "done"

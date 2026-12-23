@@ -442,8 +442,8 @@ FORGET = {"clear history": 'buttons["Clear history"]()', "remove one song": 'men
 
 
 def _forget(button: str) -> dict:
-    """One song heard to its end (the server keeps a play and a finish), then `button`, as written on its page. The like and
-    the other song's finish are not part of that listen."""
+    """One song heard to its end and then skipped (the server keeps a play and a finish, a play and a skip), then `button`, as
+    written on its page. The like and the other song's finish are not part of those listens."""
     in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
     assert len(in_settings) == 2, "settings.js has no Clear and Reset"
     return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", SETTINGS) + fn("dropPlays", SETTINGS) + const("plural") + """
@@ -454,12 +454,13 @@ def _forget(button: str) -> dict:
     globalThis.document = { querySelectorAll: () => [] };
     const TOKEN = "tok", LIKED = new Set(), swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
     const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
-    let events = [{ ...song, id: 4, event: "finish", video_id: "bbbbbbbbbbb" }, { ...song, id: 3, event: "like" }, { ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
+    let events = [{ ...song, id: 6, event: "skip" }, { ...song, id: 5, event: "play" }, { ...song, id: 4, event: "finish", video_id: "bbbbbbbbbbb" }, { ...song, id: 3, event: "like" }, { ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
     const api = async (url, { method = "GET" } = {}) => {
       if (url === "/api/profile") return { playlists: [], top_artists: events.some((e) => e.event === "play") ? [{ name: "Ada Lane", artist_id: "UC1" }] : [] };
       if (method === "GET") return url.startsWith("/api/history") ? events : [];
       const before = events.length, id = Number(url.split("/api/history/")[1]);
       events = events.filter((e) => id && e.id !== id);
+      if (id && events.length === before) throw new Error("No such history entry");
       return { removed: before - events.length };
     };
     const pillButton = (label, press) => { buttons[label] = press; return el(); }, twoClickButton = (label, again, cls, ic, press) => { buttons[label] = press; };
@@ -485,7 +486,7 @@ def test_songs_taken_out_of_the_history_leave_home_profile_and_top_artists(butto
     assert _forget(button)["kept"] == []
 
 
-def test_a_song_removed_from_the_history_takes_its_finish_along():
+def test_a_song_removed_from_the_history_takes_its_finish_and_skip_along():
     # The page lists plays only, and Genius and Home learn more from the finish than from the play.
     assert _forget("remove one song")["events"] == [4, 3]
 

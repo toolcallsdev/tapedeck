@@ -51,11 +51,16 @@ test("every visit renews the kept app", async () => {
   assert.deepEqual([await get("/", "navigate"), await get("/app.js"), await get("/ui.js")], ["net", "net", "cache"]);
 });
 
+const files = [...web("index.html").matchAll(/(?:<script src|<link rel="stylesheet" href)="([^"]+)"/g)].map((m) => `/${m[1]}`);
+test("the first visit keeps every script and stylesheet of the page, under the address the page asks for", () => {
+  const kept = vm.runInNewContext(`${web("sw.js")};SHELL_ASSETS`, { self: { addEventListener() {} } });
+  assert.ok(files.length > 5);
+  assert.deepEqual(files.filter((f) => !kept.includes(f)), []);
+});
+
 // The first visit after an update from 0.5.2 is still answered by 0.5.2's worker. It takes each file from the network or from its
 // own cache, whichever comes first, so the page of one version can get the scripts of the other.
 test("today's page takes no file from the cache of 0.5.2", () => {
-  const files = [...web("index.html").matchAll(/(?:<script src|<link rel="stylesheet" href)="([^"]+)"/g)].map((m) => `/${m[1]}`);
-  assert.ok(files.length > 5);
   assert.deepEqual(files.filter((f) => ["/style.css", "/icons.css", "/handoff.js", "/app.js"].includes(f)), []);
 });
 test("today's app.js in the page of 0.5.2 loads the page of today", async () => {

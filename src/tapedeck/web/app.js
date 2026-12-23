@@ -1199,10 +1199,30 @@ function toggleLike(t, b = null) {
   if (!t || !t.video_id) return;
   const on = !isLiked(t);
   showLiked(t, on, b);
-  event(t, on ? "like" : "unlike");
   // An unliked row leaves Liked Songs 120 ms later.
   if (location.hash === "#/library/likes" && !on) document.querySelectorAll(`.song[data-vid="${CSS.escape(t.video_id)}"]`).forEach((r) => fold(r));
-  toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: () => { toggleLike(t); if (location.hash === "#/library/likes") route(); } });
+  toast(on ? "Added to Liked Songs" : "Removed from Liked Songs", false, { label: "Undo", fn: async () => { await toggleLike(t); if (location.hash === "#/library/likes") route(); } });
+  return saveLike(t, on);
+}
+// Presses on one song are sent one after the other, so the last one is what the server keeps. When that one can't be saved,
+// the heart goes back to what the server has.
+const SAVING = new Map();  // video id -> { has: liked on the server, last: the newest press }, while a press is on its way
+function saveLike(t, on) {
+  const asked = TOKEN, id = t.video_id, s = SAVING.get(id) || { has: !on, last: Promise.resolve() };
+  SAVING.set(id, s);
+  const mine = s.last.then(async () => {
+    try {
+      if (TOKEN !== asked) return;
+      await api("/api/events", { method: "POST", body: { track: t, event: on ? "like" : "unlike" } });
+      s.has = on;
+    } catch (err) {
+      if (s.last !== mine || TOKEN !== asked) return;
+      showLiked(t, s.has);
+      if (!on && location.hash === "#/library/likes") { NAV.want = view.scrollTop; route(); }  // its row had left
+      toast(plainError(err), true);
+    } finally { if (s.last === mine) SAVING.delete(id); }
+  });
+  return (s.last = mine);
 }
 function showLiked(t, on, b = null) {
   t.liked = on;

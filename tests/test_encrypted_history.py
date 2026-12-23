@@ -1,6 +1,7 @@
 """Encrypted listening history (owner request 2026-12-22: "encrypt your listening history from the agents as well"):
 only the person's own password opens it. Everything goes through HTTP; the raw files on disk are read only to show
 what someone with a copy of them could learn."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -983,6 +984,28 @@ def test_a_play_that_was_on_its_way_while_it_was_turned_on_is_never_written_plai
     late.store.db.rollback()
     get(client, "/api/history", phone, status=401)
     assert on_disk(tmp_path) == {}
+
+
+@pytest.mark.parametrize("since", ["now", "0.6.0"])
+def test_an_older_version_that_may_not_write_a_play_lets_go_of_the_database(client, since):
+    """After going back to 0.5.2: it writes a play with these two calls and never rolls back, so the others would wait."""
+    person()
+    lock(client, sign_in(client))
+    if since == "0.6.0":  # a database that version has opened, and then this one
+        with Store()._write_tx() as db:
+            for name, sql in db.execute("SELECT name, sql FROM sqlite_master WHERE name LIKE '%_stay_sealed'").fetchall():
+                db.execute(f"DROP TRIGGER {name}")
+                db.execute(sql.replace("ROLLBACK", "ABORT"))
+            sealed.prepare(db)
+    plain = ("INSERT INTO events (ts, video_id, title, event, account) VALUES (1, 'x', 'Midnight Confession', 'play', 'sara')",
+             "INSERT INTO outside_plays (account, source, ts, title, artist, ms) VALUES ('sara', 'spotify', 1, 'x', 'y', 1)")
+    with contextlib.closing(sqlite3.connect(Store()._path)) as old, contextlib.closing(sqlite3.connect(Store()._path, timeout=0)) as other:
+        for sql in plain:
+            with pytest.raises(sqlite3.IntegrityError, match="encrypted"):
+                old.execute(sql)
+                old.commit()
+            other.execute("BEGIN IMMEDIATE")  # anyone else can write
+            other.rollback()
 
 
 def test_a_password_changed_while_it_was_being_turned_on_wins(client):

@@ -92,13 +92,14 @@ _TABLES = (
     " DELETE FROM session_keys WHERE token_sha256=OLD.token_sha256; END"),
     ("CREATE TRIGGER IF NOT EXISTS pair_key_gone AFTER DELETE ON pair_codes BEGIN"
     " DELETE FROM pair_code_keys WHERE code_sha256=OLD.code_sha256; END"),
-    # The last word: no code path, no request that began earlier and no older version writes a plain play here.
+    # The last word: no code path, no request that began earlier and no older version writes a plain play here. ROLLBACK,
+    # because 0.5.2 does not end a transaction whose write is refused: with ABORT it would keep everyone else from writing.
     ("CREATE TRIGGER IF NOT EXISTS events_stay_sealed BEFORE INSERT ON events WHEN NEW.enc_payload IS NULL"
     " AND EXISTS (SELECT 1 FROM account_keys WHERE account=NEW.account) BEGIN"
-    " SELECT RAISE(ABORT, 'this listening history is encrypted'); END"),
+    " SELECT RAISE(ROLLBACK, 'this listening history is encrypted'); END"),
     ("CREATE TRIGGER IF NOT EXISTS plays_stay_sealed BEFORE INSERT ON outside_plays"
     " WHEN EXISTS (SELECT 1 FROM account_keys WHERE account=NEW.account) BEGIN"
-    " SELECT RAISE(ABORT, 'this listening history is encrypted'); END"),
+    " SELECT RAISE(ROLLBACK, 'this listening history is encrypted'); END"),
 )
 
 
@@ -112,6 +113,9 @@ def prepare(db: sqlite3.Connection) -> None:
         return
     if "enc_payload" not in _columns(db, "events"):
         db.execute("ALTER TABLE events ADD COLUMN enc_payload BLOB")
+    for r in db.execute("SELECT name FROM sqlite_master WHERE name IN ('events_stay_sealed', 'plays_stay_sealed')"
+                        " AND sql LIKE '%RAISE(ABORT%'").fetchall():
+        db.execute(f"DROP TRIGGER {r[0]}")  # as 0.6.0 made it
     for sql in _TABLES:
         db.execute(sql)
     if "key_id" not in _columns(db, "account_keys"):

@@ -3,8 +3,7 @@
 Time is always handed in. Nothing here runs on a timer: `settle(now)` works out what has happened since anyone last
 looked (songs that ended, people who dropped out), so a jam nobody watches costs nothing and a restart loses nothing.
 """
-from ..models import Track
-from ..service import Conflict, check_video_id
+from ..service import Conflict, check_video_id, clean_song
 
 PEOPLE_MAX = 32
 QUEUE_MAX = 500
@@ -16,7 +15,6 @@ NEAR_END_MS = 3000  # a player's "ended" counts from here on; earlier it is a mi
 UNKNOWN_END_MS = 30_000  # the same for a song whose length nobody knows
 RESTART_MS = 4000  # Previous starts the song over once it is this far in
 TEXT_MAX = 300
-LENGTH_MAX = 86400
 MS_MAX = 2**31 - 1
 
 NOT_ALLOWED = "Only the host can change what's playing in this jam"
@@ -25,17 +23,16 @@ OVER = "That jam is over, or the code is wrong"
 
 def clean_track(t) -> dict:
     """A song as it may travel to other people: catalog fields only, bounded, never a file path or a like."""
-    if not isinstance(t, dict) or not isinstance(t.get("title"), str) or not t["title"].strip():
-        raise ValueError("a song needs a title and video_id")
+    if not isinstance(t, dict) or not isinstance(t.get("title"), str):
+        raise ValueError("a song needs a title and video_id")  # noqa: TRY004  (400 to the client)
     check_video_id(t.get("video_id"))
-    out = Track.from_dict({k: t.get(k) for k in ("title", "artists", "album", "video_id", "album_id", "artist_id", "cover", "duration")
-                           if t.get(k) is not None}).to_dict()
+    out = clean_song({k: t.get(k) for k in ("title", "artists", "album", "video_id", "album_id", "artist_id", "cover", "duration")
+                      if t.get(k) is not None})
+    if not out["title"]:
+        raise ValueError("a song needs a title and video_id")
     for k in ("title", "album", "album_id", "artist_id"):
         out[k] = out[k][:TEXT_MAX] if isinstance(out[k], str) else None
     out["artists"] = [a[:TEXT_MAX] for a in out["artists"][:10]]
-    duration = out["duration"]
-    known = isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration < LENGTH_MAX
-    out["duration"] = duration if known else None
     out["cover"] = out["cover"] if isinstance(out["cover"], str) and out["cover"].startswith("https://") and len(out["cover"]) < 1000 else None
     return out
 

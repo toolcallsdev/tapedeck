@@ -1026,6 +1026,8 @@ pub struct App {
     /// Monotonic feed request counter and the sequence of the active manual refresh.
     feed_seq: u64,
     feed_refresh_seq: u64,
+    /// The latest feed request has no answer yet.
+    feed_out: bool,
     /// The first feed request that knows of the last change to the listening history: older answers still hold what was removed.
     feed_from: u64,
     /// Bumped on sign-out and sign-in so late feed/page/cover responses from a previous account are dropped.
@@ -1460,6 +1462,7 @@ impl App {
             health_seq: 0,
             feed: Load::Idle,
             feed_refreshing: false,
+            feed_out: false,
             feed_seq: 0,
             feed_refresh_seq: 0,
             feed_from: 0,
@@ -2197,6 +2200,7 @@ impl App {
             return Task::none();
         }
         self.feed_seq += 1;
+        self.feed_out = true;
         let seq = self.feed_seq;
         if refresh {
             self.feed_refreshing = true;
@@ -2703,7 +2707,10 @@ impl App {
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
-            Route::Discover | Route::Shelf(_) if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            // The server answers an old Home at once and makes the new one behind it, for the next time it is asked. So Home asks
+            // each time it is opened, and shows what it has meanwhile.
+            Route::Discover if !self.feed_out => self.load_feed(false),
+            Route::Shelf(_) if !self.feed_out && !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
                 let session = self.session_gen;
                 let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
@@ -3213,6 +3220,7 @@ impl App {
                 self.route = Route::Login;
                 self.feed = Load::Idle;
                 self.feed_refreshing = false;
+                self.feed_out = false;
                 clear_cached_feed(&base);
                 self.shelf_y = (Vec::new(), 0.0);
                 self.focus = None;
@@ -3325,8 +3333,15 @@ impl App {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
-                save_cached_feed(&self.login.0, &f);
+                self.feed_out &= seq < self.feed_seq;
                 let waited = !matches!(self.feed, Load::Ready(_));
+                // An open menu goes by its song's place on Home, and an open mix may be gone from the new one. Unless Refresh was
+                // pressed they stay as they are: Home asks again when it is opened.
+                let gone = matches!(&self.route, Route::Shelf(id) if !f.shelves.iter().any(|s| s.id == *id));
+                if !waited && seq != self.feed_refresh_seq && (gone || self.menu.is_some()) {
+                    return Task::none();
+                }
+                save_cached_feed(&self.login.0, &f);
                 self.feed = Load::Ready(f);
                 self.layout_shelves();
                 self.layout_quick_cols();
@@ -3338,6 +3353,7 @@ impl App {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
+                self.feed_out &= seq < self.feed_seq;
                 self.failed_or_signed_out(e, |a, e| {
                     if !matches!(a.feed, Load::Ready(_)) {
                         a.feed = Load::Failed(e);
@@ -5000,6 +5016,7 @@ impl App {
                 Ok(_) => {
                     self.offline = None;
                     self.covers.retry();
+                    self.feed_out = false; // what was asked before may never be answered
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());

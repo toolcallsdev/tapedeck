@@ -187,7 +187,8 @@ public struct Client: Sendable {
     }
 
     /// End this device's session on the server.
-    public func logout() async throws(ClientError) {
+    public func logout(playing: NowPlaying? = nil) async throws(ClientError) {
+        _ = try? await reportNow(nil)
         let _: [String: Bool]? = try? await send(request("POST", "api/logout", body: [:]))
     }
 }

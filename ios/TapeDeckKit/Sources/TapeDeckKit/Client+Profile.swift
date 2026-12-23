@@ -77,6 +77,10 @@ extension Client {
         try await send(jsonRequest("PUT", "api/backrooms", ["base": base, "token": token, "username": username, "paused": paused]))
     }
 
+    public func pauseBackrooms(_ paused: Bool) async throws(ClientError) -> BackroomsStatus {
+        try await backrooms()
+    }
+
     /// Removes the server's copy of the link.
     public func forgetBackrooms() async throws(ClientError) -> BackroomsStatus {
         try await send(request("DELETE", "api/backrooms"))

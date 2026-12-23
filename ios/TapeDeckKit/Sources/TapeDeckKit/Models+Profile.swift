@@ -226,6 +226,9 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
     public var connected: Bool
     public var username: String?
     public var paused: Bool
+    public var canPause: Bool { false }
+    public var ended: Bool? { nil }
+    public func shares(pausedHere: Bool) -> Bool { connected && !pausedHere && !paused }
 
     public init(connected: Bool = false, username: String? = nil, paused: Bool = false) {
         self.connected = connected; self.username = username; self.paused = paused

@@ -10,7 +10,8 @@ use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use coreaudio_sys::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString,
+    AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString, kAudioDevicePropertyDeviceUID,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
     kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyRunLoop,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
@@ -79,6 +80,28 @@ fn output(id: AudioObjectID) -> Option<Output> {
     // SAFETY: CoreAudio gives the caller its own reference to the name.
     let name = unsafe { CFString::wrap_under_create_rule(s) }.to_string();
     Some(Output { key: id.to_string(), name })
+}
+
+/// The device's own id for the rest of macOS, when it is Bluetooth headphones: the ones Spatial Audio is for.
+pub(crate) fn headphones_uid(o: &Output) -> Option<String> {
+    let id: AudioObjectID = o.key.parse().ok()?;
+    let transport = get(id, &address(kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal), 0u32)?;
+    if transport != kAudioDeviceTransportTypeBluetooth && transport != kAudioDeviceTransportTypeBluetoothLE {
+        return None;
+    }
+    uid(id)
+}
+
+fn uid(id: AudioObjectID) -> Option<String> {
+    let s: CFStringRef = get(id, &address(kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal), std::ptr::null())?;
+    // SAFETY: CoreAudio gives the caller its own reference to the id.
+    (!s.is_null()).then(|| unsafe { CFString::wrap_under_create_rule(s) }.to_string())
+}
+
+/// This Mac's default output, whatever it is.
+#[cfg(test)]
+pub(crate) fn any_uid() -> Option<String> {
+    uid(default_id()?)
 }
 
 /// What the device runs at now, as float samples (its audio unit converts those to what the hardware takes). Asking for

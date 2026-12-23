@@ -240,16 +240,19 @@ def test_a_database_from_before_permissions_keeps_working(deck_env, tmp_path):
     assert may(world, "sara", download=False)["may"]["download"] is False
 
 
-@pytest.mark.parametrize("change", [{"may": {"social": False}}, {"disabled": True}])
+@pytest.mark.parametrize("change", [{"may": {"social": False}}, {"disabled": True}, None], ids=["may not", "turned off", "deleted"])
 def test_someone_kept_from_jams_is_out_of_the_one_they_are_in(world, change):
     """They can't leave by themselves any more: every jam address refuses them."""
     def start(host):
         jam = host.ok("POST", "/api/jams", {"queue": [A], "index": 0, "position_ms": 0, "paused": False})
         return f"/api/jams/{jam['id']}", jam["invite"]["code"]
+
+    def keep_out(account):
+        world.owner.ok("PATCH" if change else "DELETE", f"/api/admin/users/{account}", change)
     path, code = start(world.sara)
     world.omar.ok("POST", "/api/jams/join", {"code": code})
-    world.owner.ok("PATCH", "/api/admin/users/omar", change)
+    keep_out("omar")
     assert [p["name"] for p in world.sara.ok("GET", path)["people"]] == ["Sara"]
     world.owner.ok("POST", "/api/jams/join", {"code": code})
-    world.owner.ok("PATCH", "/api/admin/users/sara", change)
+    keep_out("sara")
     assert world.owner.ok("GET", path)["state"] == "ended", "without its host a jam is over"

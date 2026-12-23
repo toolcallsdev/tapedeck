@@ -11,7 +11,8 @@ from collections.abc import Callable
 
 from .. import backrooms
 from ..models import Track
-from ..service import Deck
+from ..privacy import Filter
+from ..service import Deck, clean_song
 from ..store import upkeep_thread
 from . import db, people
 
@@ -72,6 +73,12 @@ class Listening:
                 del self._playing[account]
         return {"shared": playing is not None and self._shares(account)}
 
+    def plays_another(self, account: str, now) -> bool:
+        """After `report(now)`: whether another device still plays a different song. Then `now` is a paused one."""
+        with self._lock:
+            p = self._playing.get(account)
+        return bool(p and now and now["video_id"] != p["track"]["video_id"] and self._position(p) is not None)
+
     def friends(self, account: str) -> list[dict]:
         until = time.monotonic() + CHECK_WAIT
         rows = [row for other in people.others(account) if (row := self._row(other, until))]
@@ -102,13 +109,18 @@ class Listening:
             p = self._playing.get(account)
         if not p or p["at"] < since:
             return None
-        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
-        if position >= (p["duration_ms"] or UNKNOWN_LENGTH_MS) or self._private(account, p["track"]["video_id"], until):
+        position = self._position(p)
+        if position is None or self._private(account, p["track"]["video_id"], until):
             return None
         # The history knows the song better (every artist, album id) than the one line a device reports.
         track = next((_song(s) for s in recent if s["video_id"] == p["track"]["video_id"]), p["track"])
         return {"playing": True, "track": track, "position_ms": position, "duration_ms": p["duration_ms"],
                 "at": self._now() - position / 1000}
+
+    def _position(self, p: dict) -> int | None:
+        """Where a playing song is now, or None past its end."""
+        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
+        return position if position < (p["duration_ms"] or UNKNOWN_LENGTH_MS) else None
 
     def _last(self, account: str, recent: list[dict], until: float) -> dict | None:
         song = next((s for s in recent if not self._private(account, s["video_id"], until)), None)
@@ -116,12 +128,13 @@ class Listening:
 
     def _private(self, account: str, video_id: str, until: float) -> bool:
         """Asked on every read, so a rule added while a song plays takes it down. The catalog lookup behind it is
-        kept for as long as the rules stay the same. It has a thread of its own: YouTube Music can take 30 s to not
-        answer, and a song still being looked up `until` then is private in this answer."""
+        kept for as long as the rules, and the songs known to be on a hidden album, stay the same. It has a thread of its
+        own: YouTube Music can take 30 s to not answer, and a song still being looked up `until` then is private in this
+        answer."""
         rules = db.open_store(account).rules()
         if not rules:
             return False
-        key = (account, video_id, repr(sorted((r["kind"], r["key"], r["ref"] or "") for r in rules)))
+        key = (account, video_id, Filter("agent", rules).signature)
         with self._lock:
             known = self._verdicts.get(key)
             if known and (not known[0] or self._now() - known[1] < RETRY):
@@ -158,6 +171,7 @@ def _song(event: dict) -> dict:
 def _track(now: dict, song: dict) -> dict:
     cover = now.get("cover")
     duration = song["durationMs"]
-    return Track(title=song["title"], artists=[song["subtitle"]] if song["subtitle"] else [], album=song["detail"],
-                 video_id=song["itemId"], duration=duration // 1000 if duration else None,
-                 cover=cover if isinstance(cover, str) and cover.startswith("https://") else None).to_dict()
+    track = Track(title=song["title"], artists=[song["subtitle"]] if song["subtitle"] else [], album=song["detail"],
+                  video_id=song["itemId"], duration=duration // 1000 if duration else None,
+                  cover=cover if isinstance(cover, str) and cover.startswith("https://") else None)
+    return clean_song(track.to_dict())

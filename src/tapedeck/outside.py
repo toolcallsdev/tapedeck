@@ -431,12 +431,12 @@ class Sources:
         self._cache = TTLCache(max_size=CACHE_MAX, clock=lambda: time.monotonic())
         self._lock = self._cache._lock
 
-    def off_disk(self, when: Callable[[], bool]) -> "Sources":
-        """The same services, pools and answers in memory, but what is asked here is not written to the disk cache when
-        `when()`, asked at that moment."""
+    def off_disk(self, keep: Callable[[Callable[[], None]], None]) -> "Sources":
+        """The same services, pools and answers in memory, but what is asked here is written to the disk cache only when
+        `keep(write)`, called at that moment, does so."""
         twin, write = copy.copy(self), self._db_set
         if write is not None:
-            twin._db_set = lambda key, answer: None if when() else write(key, answer)
+            twin._db_set = lambda key, answer: keep(lambda: write(key, answer))
         return twin
 
     def close(self) -> None:

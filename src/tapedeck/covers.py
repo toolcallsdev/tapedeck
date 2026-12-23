@@ -204,11 +204,12 @@ class CoverCache:
                 return True
         return self.disk_read(u, touch=False) is not None
 
-    def get(self, u: str, *, fetch_fn: Callable[[str], object] | None = None, keep: bool = True) -> tuple[bytes, str, str] | str:
+    def get(self, u: str, *, fetch_fn: Callable[[str], object] | None = None,
+            keep: Callable[[], bool] = lambda: True) -> tuple[bytes, str, str] | str:
         """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch
         per URL at a time; a second ask (a browser while the warm-up fetches it) waits for that one. An error line when
-        the upstream has no usable image. keep=False leaves no trace on disk: for a person whose listening history is
-        encrypted, the pictures they look at would show it."""
+        the upstream has no usable image. While `keep()` is false it leaves no trace on disk: for a person whose listening
+        history is encrypted, the pictures they look at would show it."""
         hit = None
         wait_ev = None
         owner = False
@@ -230,7 +231,7 @@ class CoverCache:
         if hit:
             return hit
         try:
-            disk_hit = self.disk_read(u, touch=keep)
+            disk_hit = self.disk_read(u, touch=keep())
             if disk_hit:
                 data, ctype, etag = disk_hit
             else:
@@ -248,8 +249,10 @@ class CoverCache:
                 finally:
                     r.close()
                 etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-                if keep:
+                if keep():
                     self.disk_write(u, data)
+                    if not keep():  # encrypted just now: the folder may have been emptied before this was written
+                        self.disk_path(u).unlink(missing_ok=True)
             with self._covers_lock:
                 covers = self._covers_map()
                 covers[u] = (data, ctype, etag)

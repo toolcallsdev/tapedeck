@@ -134,13 +134,13 @@ async def jam(request):
     account, jams_ = server._owner_scope(request), _social(request).jams
     until = anyio.current_time() + max(0.0, min(float(q.get("wait", 0)), WAIT_MAX))
     known = int(q.get("rev", -1))
-    state = await server._thread(lambda: jams_.view(account, jam_id))
+    state = await server._thread(lambda: jams_.view(account, jam_id, request.state.key))
     while state["rev"] == known and state["state"] == "live" and anyio.current_time() < until:
         for _ in range(4):  # look for a change by someone else four times a second, and let the clock run once
             await anyio.sleep(0.25)
             if jams_.rev(jam_id) != known:
                 break
-        state = await server._thread(lambda: jams_.view(account, jam_id))
+        state = await server._thread(lambda: jams_.view(account, jam_id, request.state.key))
     return server.ok(await server._thread(lambda: _jam_answer(request, state)))
 
 

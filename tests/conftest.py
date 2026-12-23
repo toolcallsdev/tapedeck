@@ -1,7 +1,16 @@
+import os
+import tempfile
+
 import pytest
 
 from tapedeck import service
 from tapedeck.models import Track
+
+# A home of their own for all tests, so none can open the history or the settings of whoever runs them. For the whole run and not
+# test by test: a thread can outlive the test that started it. The data folder is the one in this home, also where a test sets HOME.
+_home = tempfile.TemporaryDirectory(prefix="tapedeck-tests-", ignore_cleanup_errors=True)
+os.environ["HOME"] = _home.name
+os.environ.pop("TAPEDECK_DATA", None)
 
 
 class FakeYTM:

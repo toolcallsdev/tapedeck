@@ -1,4 +1,5 @@
 """What friends are listening to: people on this server who allow it."""
+import json
 import threading
 import time
 
@@ -34,6 +35,21 @@ def test_a_friend_who_shares_shows_the_song_playing_now(world):
     assert (f["position_ms"], f["duration_ms"]) == (65000, 200000), "the server counts the position on by itself"
     assert f["at"] == world.clock.at - 65
     assert friends(world.sara) == [], "you are not in your own list"
+
+
+def test_half_an_emoji_in_what_someone_plays_does_not_break_the_list(world):
+    """A request can carry half a character as an escape, no answer can: nobody who may see them would get the list."""
+    share(world.sara)
+    half = "\ud83d"
+
+    def play(**odd):
+        body = now({**A, "title": f"Song {half}", "artists": [f"Artist {half}"], "album": f"Album {half}", "cover": A["cover"] + half, **odd})
+        return world.client.post("/api/social/now", headers={**world.sara.headers, "Content-Type": "application/json"},
+                                 content=json.dumps(body)).status_code
+    assert play() == 200
+    [f] = friends(world.omar)
+    assert [f["track"][k] for k in ("title", "artists", "album", "cover")] == ["Song", ["Artist"], "Album", A["cover"]]
+    assert play(title=half) == 400, "no title is left"
 
 
 def played(world, account, s, ago):

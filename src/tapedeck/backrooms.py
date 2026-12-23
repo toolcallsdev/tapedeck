@@ -26,7 +26,7 @@ ORIGIN = "https://thebackrooms.app"
 TOKEN = re.compile(r"\Abr_app_[0-9a-f-]{36}\.[\w-]{43}\Z", re.IGNORECASE)
 USERNAME = re.compile(r"\A[a-z0-9_]{3,20}\Z")
 VIDEO = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
-UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]")
+UNSAFE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff]")
 KEEPALIVE = 100.0  # seconds between updates while a song plays; Backrooms drops activity after 180
 DRIFT_MS = 2000  # a reported position this far from the expected one is a seek
 MAX_MS = 2147483647
@@ -66,7 +66,7 @@ def _origin(base) -> str | None:
 
 
 def _label(value) -> str | None:
-    """Backrooms takes at most 180 UTF-16 units with no control or direction-override characters."""
+    """Backrooms takes at most 180 UTF-16 units with no control, direction-override or half characters."""
     if not isinstance(value, str):
         return None
     out, left = [], 180
@@ -125,8 +125,25 @@ def adopt(account: str, data: dict) -> dict:
         raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
     link = {"base": base, "token": token, "username": username, "paused": paused}
     with _acct_lock(account):
+        old = Store(account=account).backrooms()
+        if not old or old["token"] != token:
+            if _over(link):  # an app that hasn't noticed must not replace the link that took its place
+                if old and paused and not old["paused"]:  # its Pause still counts: it tells the person that sharing is paused
+                    _keep(account, {**old, "paused": True, "held": True})
+                raise Conflict("This Backrooms link has ended. Connect again")
+        elif old["paused"] and old.get("held") and not paused:
+            link = {**link, "paused": True, "held": True}  # the Mac app starting with its saved link is nobody's Resume
         _keep(account, link)
     return status(account)
+
+
+def _over(link: dict) -> bool:
+    """Whether the Backrooms says this link has ended: it was disconnected, or another device connected since. Without an
+    answer it counts as good."""
+    try:
+        return _send(link, "GET", path="friends") == 401
+    except requests.RequestException:
+        return False
 
 
 def _keep(account: str, link: dict) -> None:
@@ -138,14 +155,15 @@ def _keep(account: str, link: dict) -> None:
 
 
 def pause(account: str, data: dict) -> dict:
-    """Pause or resume the link this server already holds, for an app that doesn't have its token."""
+    """Pause or resume the link this server already holds, for an app that doesn't have its token. A pause made here
+    is `held`: the app that has the token doesn't know of it."""
     if set(data) != {"paused"} or not isinstance(data["paused"], bool):
         raise BadRequest("paused must be true or false")
     with _acct_lock(account):
         link = Store(account=account).backrooms()
         if not link:
             raise Conflict("This server is not connected to the Backrooms")
-        _keep(account, {**link, "paused": data["paused"]})
+        _keep(account, {**link, "paused": data["paused"], "held": data["paused"]})
     return status(account)
 
 
@@ -163,11 +181,25 @@ def drop_person_links() -> int:
     return removed
 
 
-def forget(account: str) -> dict:
+def forget(account: str, end: bool = False) -> dict:
+    """Drop this server's copy of the link. `end` also ends the link itself, so the Mac app's own copy stops working
+    too; `ended` in the answer says whether the Backrooms did that."""
     with _acct_lock(account):
+        link = Store(account=account).backrooms()
+        if link:  # while the server still can: the song a phone plays would stay up for minutes
+            _clear(account, link)
+        ended = not (end and link) or _end(link)
         Store(account=account).set_backrooms(None)
         _pop_seen(account)
-    return status(account)
+    return {**status(account), "ended": ended} if end else status(account)
+
+
+def _end(link: dict) -> bool:
+    try:
+        code = _send(link, "DELETE", path="pair")
+    except requests.RequestException:
+        return False
+    return 200 <= code < 300 or code == 401  # 401: it was over already
 
 
 def _private(account: str, video_id: str) -> bool:
@@ -178,9 +210,9 @@ def _private(account: str, video_id: str) -> bool:
         return True
 
 
-def _send(link: dict, method: str, body: dict | None = None) -> int:
+def _send(link: dict, method: str, body: dict | None = None, path: str = "activity") -> int:
     req = requests.request if requests.request is not _ORIG_REQUESTS_REQUEST else http_pool.thread_session("backrooms").request
-    response = req(method, f"{link['base']}/api/integrations/activity", json=body, timeout=4,
+    response = req(method, f"{link['base']}/api/integrations/{path}", json=body, timeout=4,
                    allow_redirects=False, headers={"Authorization": f"Bearer {link['token']}"})
     if hasattr(response, "__enter__") and hasattr(response, "__exit__"):
         with response:
@@ -247,6 +279,14 @@ def report(account: str, now, clock: float | None = None) -> dict:
         return {"shared": True}
 
 
+def recheck(account: str) -> None:
+    """After a new privacy rule: take the song down if it is hidden now. No device reports one that simply plays on."""
+    with _acct_lock(account):
+        link, seen = Store(account=account).backrooms(), _seen.get(account)
+        if link and seen and seen.get("id") and _private(account, seen["id"]):
+            _clear(account, link)
+
+
 def tick(clock: float | None = None) -> int:
     """Keep each playing song alive in Backrooms until its end; a sleeping phone page sends nothing."""
     at = time.monotonic() if clock is None else clock
@@ -271,7 +311,7 @@ def tick(clock: float | None = None) -> int:
             if not link or link["paused"]:
                 _pop_seen(account)
                 continue
-            if _private(account, body["itemId"]):  # a rule added while the song plays
+            if _private(account, body["itemId"]):  # a rule added while the song plays, from the command line
                 _clear(account, link)
                 continue
             fresh = {**body, "positionMs": pos}

@@ -298,7 +298,7 @@ Actions: `add {"tracks": [Track], "next": false}`, `remove {"item"}`, `move {"it
 - Adding only songs you hide from agents: 400 with a sentence. In a longer list they are skipped.
 - `item` is the queue item's `id`, never a position, so two people pressing Next at once skip one song: send `next {"item": <the one playing>}`; an item that is no longer playing is ignored.
 - Send `ended {"item"}` when your audio element ends. The first one moves everybody on. Without it the server moves on 1.5 s after the song's length.
-- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host.
+- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host. For a host with an encrypted history it waits until their own app asks for the jam, because only that can open what they turned down.
 
 **Staying in sync.** `position_ms` is right at `server_now_ms`. Keep the smallest `local clock - server_now_ms` you have seen; target = `position_ms + (now - offset - server_now_ms)` while not paused. Compare each second:
 - off by more than 2.5 s (the existing Listen Along limit), or just loaded, or resumed: seek to the target;

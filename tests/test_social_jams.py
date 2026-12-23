@@ -366,6 +366,23 @@ def test_autoplay_that_comes_late_or_fails_first_still_carries_on(world, deck_en
     assert (got["paused"], playing(got)) == (False, "Radio 0")
 
 
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
+def test_autoplay_leaves_out_what_the_host_turned_down(world, deck_env, encrypted):
+    deck_env.radio = lambda vid, limit=25: [deck_env._t(B["video_id"], "Song B", "Artist B"),
+                                            *(deck_env._t(f"radio{i:06d}", f"Radio {i}", f"Band {i}") for i in range(4))]
+    world.social.jams.spawn = lambda work: work()
+    Store().set_login("sara", "sara", "a-long-password")
+    signed_in = world.client.post("/api/login", json={"username": "sara", "password": "a-long-password"}).json()["token"]
+    world.sara.headers = {"Authorization": f"Bearer {signed_in}"}
+    world.sara.ok("POST", "/api/events", {"track": B, "event": "dislike"})
+    if encrypted:  # only her own app can open what she turned down: not Omar's, whoever of them asks first
+        world.sara.ok("PUT", "/api/privacy/encryption", {"on": True, "password": "a-long-password"})
+    path = together(world, A)
+    assert "Song B" not in titles(world.omar.ok("GET", path))
+    world.clock.tick(1)
+    assert titles(world.sara.ok("GET", path)) == ["Song A", "Radio 0", "Radio 1", "Radio 2", "Radio 3"]
+
+
 def test_a_new_person_never_steps_into_a_deleted_persons_jam(world):
     host = {"Authorization": f"Bearer {OWNER}"}
     path = together(world, A, B)

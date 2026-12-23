@@ -1,8 +1,10 @@
 """Downloads from the request to the file on the disk: the worker, the tags and the record of what was saved. Only
 YouTube is made up."""
+import os
 import re
 import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -263,3 +265,37 @@ def test_a_download_started_with_ids_only_is_listed_by_name(songs, deck_env, mon
         assert listed(item) == "Today's Top Hits"
     assert listed({"album_id": "MPREb_1"}, label="Greatest Hits (Deluxe)") == "Greatest Hits (Deluxe)"
     assert listed({"video_id": A, "title": "One (Live)"}, {"video_id": B}) == "One (Live) (+1)"
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """What library.py sees of Windows: it refuses a file whose whole path is over 259 characters, the temporary one too."""
+    def within_limit(call):
+        def run(source, target):
+            if len(str(target)) > 259:
+                raise FileNotFoundError(2, "The system cannot find the path specified", str(target))
+            return call(source, target)
+        return run
+
+    monkeypatch.setattr(library, "os", SimpleNamespace(**{**vars(os), "name": "nt", "getpid": lambda: 12345,
+                                                          "replace": within_limit(os.replace), "link": within_limit(os.link)}))
+    monkeypatch.setattr(library, "threading", SimpleNamespace(get_ident=lambda: 12345))  # much longer on a Mac
+
+
+def test_songs_with_long_names_are_saved_on_windows(songs, windows):
+    concerto = "The Four Seasons, Violin Concerto in E Major, Op. 8 No. 1, RV 269, called the Spring, recorded in the Musikverein: "
+    for i, movement in ((A, "I. Allegro"), (B, "II. Largo e pianissimo sempre")):
+        songs[i] = Track(title=concerto + movement, artists=["Anne-Sophie Mutter", "Wiener Philharmoniker", "Herbert von Karajan"],
+                         video_id=i, album="Vivaldi: The Four Seasons & Tartini: The Devil's Trill Sonata")
+    deck = service.Deck("owner")
+    job = get(deck, A, B, C)
+    assert (job["done"], job["error"]) == (3, None)
+    first, second, short = (deck.stream_source(i)[1] for i in (A, B, C))
+    assert first != second and first.name.startswith("The Four Seasons") and first.parent.name.startswith("Vivaldi_ The Four")
+    assert short == config.library() / "Band" / "Singles" / "Song c.m4a", "names that fit stay as they are"
+
+
+def test_names_windows_keeps_for_devices_are_not_used_there(windows):
+    root = Path("music")
+    assert library.target_path(root, "AUX", "con.", None, "Nul") == root / "_AUX" / "_con" / "_Nul.m4a"
+    assert library.target_path(root, "Auxiliary", "COM10", 1, "NUL") == root / "Auxiliary" / "COM10" / "01 NUL.m4a"

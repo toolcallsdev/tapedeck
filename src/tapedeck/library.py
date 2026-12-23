@@ -29,8 +29,20 @@ def safe(name: str | None) -> str:
 
 
 def target_path(root: Path, album_artist: str, album: str, track: int | None, title: str) -> Path:
-    stem = f"{track:02d} {safe(title)}" if track else safe(title)
-    return Path(root) / safe(album_artist) / safe(album) / f"{stem}.m4a"
+    names = [safe(album_artist), safe(album), f"{track:02d} {safe(title)}" if track else safe(title)]
+    if os.name == "nt":
+        names = _for_windows(root, names)
+    return Path(root) / names[0] / names[1] / f"{names[2]}.m4a"
+
+
+def _for_windows(root: Path, names: list[str]) -> list[str]:
+    """Windows takes no path over 259 characters and no name of a device. The longest names are cut, all to one length,
+    until the path fits with the id that _place can add; two songs cut to the same name are told apart by that id."""
+    room = 259 - len(str(root)) - len("///.m4a") - len(" [aaaaaaaaaaa]")
+    sizes = [len(n.encode("utf-16-le")) // 2 for n in names]  # as Windows counts
+    most = next((n for n in range(180, 20, -1) if sum(min(size, n) for size in sizes) <= room), 20)
+    cut = [n.encode("utf-16-le")[:2 * most].decode("utf-16-le", errors="ignore").rstrip(" .") for n in names]
+    return [f"_{n}" if re.match(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) *(\.|$)", n, re.IGNORECASE) else n for n in cut]
 
 
 def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
@@ -320,7 +332,7 @@ def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
             return dest, False
         tag(src, meta, fetch_cover(meta.get("cover_url") or info.get("thumbnail")))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+        part = dest.parent / f".{os.getpid()}.{threading.get_ident()}.part"  # short: Windows limits the whole path
         try:
             try:
                 os.replace(src, part)

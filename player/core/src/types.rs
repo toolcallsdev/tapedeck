@@ -876,6 +876,8 @@ pub struct AdminUser {
     pub may: Option<May>,
     pub may_set: MaySet,
     pub history_encrypted: bool,
+    /// On yourself only: what sets your password, run in a terminal on the server.
+    pub password_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

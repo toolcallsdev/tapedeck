@@ -34,7 +34,7 @@ Errors are `{"error": "..."}` with:
 
 | Method | Path | Returns |
 |---|---|---|
-| GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
+| GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them. You yourself also have `password_command`: what to run in a terminal on the server to set your own password |
 | POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
 | GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere, stops their downloads at the next song and keeps their data |
 | DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays; downloads still running or in line stop at the next song |

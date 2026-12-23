@@ -160,7 +160,11 @@ async function openShare(pid, name) {
   const what = [["none", "Off"], ["viewer", "Can play"], ["editor", "Can edit"]];
   function row(p) {
     const now = (s.people.find((x) => x.id === p.id) || {}).role || "none";
-    return personRow(p, null, choose(what, now, (v) => change(`/people/${encodeURIComponent(p.id)}`, v === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: v } }), `What ${p.name} can do`));
+    const pick = (v) => {
+      const invited = s.invite;  // taking editing away ends it, for the others who have it too
+      change(`/people/${encodeURIComponent(p.id)}`, v === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: v } }, () => { if (invited && !s.invite) toast("The old invite to edit no longer works. Copy a new one for others"); });
+    };
+    return personRow(p, null, choose(what, now, pick, `What ${p.name} can do`));
   }
   function draw() {
     const shared = s.link || s.invite || s.people.length || s.backrooms.url;
@@ -371,8 +375,8 @@ async function loadJams(first = false) {
     if (TOKEN !== asked) return;
     const was = news();
     SOCIAL.invites = got.invites || [];
-    // Back after a reload: straight in. With something else on, or a jam begun on another device: ask first.
-    if (!jam.on) { if (got.jam && first && P.i < 0) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
+    // Back after a reload: straight in. With something else on, or on its way (a link was opened), or a jam begun on another device: ask first.
+    if (!jam.on) { if (got.jam && first && P.i < 0 && !handoff.on) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
     if (first || news() !== was) jamChanged();  // asked every 10 s: with nothing new, the page is left alone
   } catch { /* an older server: no jams */ }
 }

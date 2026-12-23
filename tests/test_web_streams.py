@@ -236,6 +236,19 @@ def test_play_takes_up_a_song_that_was_paused_while_the_server_was_away(engine):
     assert got == {"sounds": True, "at": 60}
 
 
+@engines
+def test_a_song_paused_before_the_server_went_away_goes_on_when_what_was_loaded_runs_out(engine):
+    got = page(engine, START + """
+    togglePlay(); await settle(); await goesAway(20);
+    const silent = !audio.sounds;
+    await comesBack(); togglePlay(); await settle();
+    const loaded = { ...now(), streams: streams.length };
+    audio.currentTime = 40; audio.runDry(); await settle();
+    return { silent, loaded, later: { ...now(), streams: streams.length } };
+    """)
+    assert got == {"silent": True, "loaded": {"sounds": True, "at": 20, "streams": 1}, "later": {"sounds": True, "at": 40, "streams": 2}}
+
+
 proxied = pytest.mark.parametrize("proxy", [False, True], ids=["direct", "behind a proxy"])  # Tailscale Serve: it answers 502 for a server that is gone
 
 
@@ -377,6 +390,45 @@ def test_a_pause_in_a_jam_holds_when_the_server_is_back(engine, pause):
     """, jam=JAM)
     quiet = {"sounds": False, "held": True}
     assert got == {"back": quiet, "following": quiet, "acts": [], "sounds": True, "held": False, "off": 0}
+
+
+# A clock for the sleep timer: `minutes` go by, and what was due in them runs.
+CLOCK = """
+const due = new Map();
+globalThis.setTimeout = (f, ms = 0) => { due.set(++timerId, { f, at: Date.now() + ms }); return timerId; };
+globalThis.clearTimeout = (id) => due.delete(id);
+const minutes = async (n) => { ahead += n * 60e3; for (const [id, d] of [...due]) if (d.at <= Date.now()) { due.delete(id); d.f(); } await settle(); };
+"""
+SILENCES = {  # the sleep timer's 30 minutes run out while nothing plays, and then the others go on
+    "the host paused": (JOIN + "setSleep(30); await minutes(25); await news({ paused: true }); await minutes(10);", "await news({ paused: false });", JAM),
+    "between two songs of a jam": (JOIN + "setSleep(30); await minutes(29.9); audio.ended = audio.paused = true; audio.tell('ended'); await minutes(0.2);",
+                                   "await news({ index: 1, position_ms: 0 });", JAM),
+    # handoff.js starts the song again for as long as it follows the friend
+    "the friend you listen along with paused": (START + "handoff.following = true; handoff.detach = () => { handoff.following = false; }; setSleep(30); await minutes(28); audio.pause(); await minutes(2.5);",
+                                                "if (handoff.following) audio.play();", NO_JAM),
+}
+
+
+@engines
+@pytest.mark.parametrize("silence", SILENCES)
+def test_a_sleep_timer_that_ends_in_a_silence_keeps_this_speaker_silent(engine, silence):
+    before, goes_on, jam = SILENCES[silence]
+    got = page(engine, before + "const quiet = !audio.sounds;" + goes_on + """await settle();
+    const later = { sounds: audio.sounds, timer: SLEEP.at };
+    togglePlay(); await settle();
+    return { quiet, later, sounds: audio.sounds };
+    """, CLOCK + fn("setSleep") + listeners("ended"), jam=jam)
+    assert got == {"quiet": True, "later": {"sounds": False, "timer": 0}, "sounds": True}, "until Play"
+
+
+def test_a_sleep_timer_set_anew_or_turned_off_leaves_the_music_on():
+    got = page("chromium", START + """
+    setSleep(15); setSleep(60); await minutes(20);
+    const anew = audio.sounds;
+    setSleep(null); await minutes(60);
+    return { anew, off: audio.sounds };
+    """, CLOCK + fn("setSleep"))
+    assert got == {"anew": True, "off": True}
 
 
 OVER = {  # a server that was away for minutes ends the jam, or no longer knows it

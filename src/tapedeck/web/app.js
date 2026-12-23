@@ -84,6 +84,7 @@ const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 // 2026-12-08 on a fresh server: 2.7-4.1 s to first sound, 0.87 s with covers blocked). Three are left for the song.
 const COVER_SLOTS = 3;
 const coverQueue = [];
+const coverLoaded = new Set();  // what came through the line: this browser has it now
 let coverBusy = 0;
 function pumpCovers() {
   while (coverBusy < COVER_SLOTS && coverQueue.length) {
@@ -95,7 +96,7 @@ function pumpCovers() {
     coverBusy += 1;
     let freed = false;
     const free = () => { if (freed) return; freed = true; coverBusy -= 1; pumpCovers(); };
-    img.addEventListener("load", free, { once: true });
+    img.addEventListener("load", () => { coverLoaded.add(img.dataset.src); free(); }, { once: true });
     img.addEventListener("error", free, { once: true });
     setTimeout(free, 8000);  // a cover that never answers must not hold its slot
     img.src = img.dataset.src;
@@ -171,7 +172,7 @@ function signOut() {
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
-    reportNow.said = false;  // the next person who signs in here has put nothing up yet
+    reportNow.said = reportNow.again = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
@@ -259,18 +260,23 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, heard: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+const PAGE_ID = Math.random();  // two tabs of one browser are two players, and a paused song ends the one its own page had told before
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
+// One report at a time: the server takes them one by one, half a minute each while YouTube Music gives no answer, and six that
+// wait would leave the browser no connection for the music. What changed meanwhile is told after it, as it is by then.
 function reportNow() {
   if (!TOKEN) return;
+  if (reportNow.busy) { reportNow.again = true; return; }
+  reportNow.again = false;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {
@@ -280,7 +286,11 @@ function reportNow() {
   } : null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
-  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+  reportNow.busy = true;
+  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID } }).catch(() => {}).finally(() => {
+    reportNow.busy = false;
+    if (reportNow.again) reportNow();
+  });
 }
 
 const handoff = createHandoff({
@@ -306,8 +316,8 @@ $("#follow-leave").addEventListener("click", handoff.detach);
 window.addEventListener("pagehide", handoff.detach);
 // A page closed while a song plays takes the song down at once: otherwise the server would keep it "playing" in
 // Backrooms until it ends. A paused song is left alone: the server stops renewing it, so Backrooms lets it go 1 to 3
-// minutes after the pause (its activity lasts 3 minutes from the last report). `keepalive` lets the request finish
-// while the page is closing.
+// minutes after the pause (its activity lasts 3 minutes from the last report). Not one whose pause the server has yet to
+// hear of. `keepalive` lets the request finish while the page is closing.
 function clearNow() {
   if (!TOKEN) return;
   fetch("/api/backrooms/now", {
@@ -316,7 +326,7 @@ function clearNow() {
     body: JSON.stringify({ now: null }),
   }).catch(() => {});
 }
-window.addEventListener("pagehide", () => { if (!audio.paused) clearNow(); });
+window.addEventListener("pagehide", () => { if (!audio.paused || reportNow.again) clearNow(); });
 window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reportNow(); });
 
@@ -353,7 +363,7 @@ function recordSkip() {
   const t = current();
   if (!t || !P.sentPlay || P.sentFinish || P.sentSkip) return;  // after Next this song can play on, until Autoplay answers
   const pos = audio.currentTime || 0;
-  if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
+  if (pos < 30 && !P.heard) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
 // Someone chose what plays. The function it returns says whether that is still the last choice, by the same person: a list the
@@ -414,6 +424,7 @@ function topUp(thenPlay = false) {
       if (play && P.i + 1 >= P.queue.length) load(0);
       return;
     }
+    if (P.stopAtEnd) { P.playWhenFetched = P.fetching = false; return; }  // Autoplay was switched off meanwhile: the same, and a song that plays goes on
     const have = new Set(P.queue.map((x) => x.video_id));
     const fresh = (more || []).filter((t) => t.video_id && !have.has(t.video_id));
     fresh.forEach((t) => P.auto.add(t.video_id));
@@ -427,7 +438,7 @@ function topUp(thenPlay = false) {
     else if (play && !fresh.length) audio.pause();
   }).catch(() => {
     if (seq !== P.fetchSeq) return;
-    if (P.playWhenFetched) audio.pause();
+    if (P.playWhenFetched && !P.stopAtEnd) audio.pause();
     P.playWhenFetched = false;
     P.fetching = false;
   });
@@ -734,7 +745,7 @@ audio.addEventListener("playing", () => {
   P.endedAt = 0;
   setPlayIcon(true, false);
   syncPosition();
-  if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
+  if (!P.sentPlay) { P.sentPlay = true; P.heard = false; event(current(), "play"); }
   reportNow();
 });
 audio.addEventListener("pause", () => { if (!audio.error) jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
@@ -761,6 +772,7 @@ audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
+  if (c >= 30) P.heard = true;  // still so after it is started over
   if (d && c / d >= 0.9 && P.sentPlay && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
 });
@@ -798,7 +810,7 @@ async function streamTrouble(isError) {
   setOffline(true);
 }
 audio.addEventListener("error", () => streamTrouble(true));
-audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
+audio.addEventListener("stalled", () => streamTrouble(false));  // also while paused: Safari says it once, and then waits for that connection for ever
 // It played on until the server was back, and only now has nothing left. (While the server is away, the health check looks after it.)
 audio.addEventListener("waiting", () => { if (P.resumeAt && !healthTimer) streamTrouble(false); });
 let seeking = false;
@@ -1011,7 +1023,7 @@ function queueRow(t, k, list, base) {
     });
   }
   return h("li", { class: "q-row", "data-k": k, oncontextmenu: onRight((a) => openMenu(a, t)) },
-    art(t, 96, "", true),
+    art(t, 96, "", coverLoaded.has(cover(t, 96))),  // the list is drawn anew at every change: a cover it had doesn't blink
     h("button", { type: "button", class: "two", title: "Play this song", "aria-label": `Play ${t.title}`, onclick: () => playAt(k) }, h("b", { class: "ttl", text: t.title }), h("span", { class: "sub", text: artistsOf(t) })),
     addedBy(k),
     !jam.on && pickedForYou(t) ? noButton(t) : null,
@@ -1598,7 +1610,7 @@ async function share(t) {
 // ---------- sleep timer ----------
 // Stops playback after a while, or when the playing song ends. The last 10 s fade out where the browser allows it
 // (iPhone ignores audio.volume, so there it just pauses on time).
-const SLEEP = { at: 0, endOfSong: false, from: null };
+const SLEEP = { at: 0, endOfSong: false, from: null, timer: null };
 const SLEEP_FADE_MS = 10000;
 function sleepLabel() {
   if (SLEEP.endOfSong) return "Sleep timer: end of song";
@@ -1607,14 +1619,17 @@ function sleepLabel() {
 }
 // The timer is over: volume back to what it was before the fade, nothing running, buttons plain.
 function endSleep() {
+  clearTimeout(SLEEP.timer);
   if (SLEEP.from != null) audio.volume = SLEEP.from;
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
+function sleepNow() { handoff.detach(); jam.hold(); P.endedAt = 0; P.playWhenFetched = false; stopHere(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
+  // sleepTick runs only while a song plays: a jam or a friend that is silent just then must not start the music here when they go on.
+  if (SLEEP.at) SLEEP.timer = setTimeout(sleepNow, min * 60000);
   SLEEP.endOfSong = min === "end";
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.toggle("on", !!(SLEEP.at || SLEEP.endOfSong));
   toast(min === null ? "Sleep timer off" : min === "end" ? "Stopping when this song ends" : `Stopping in ${min} min`);
@@ -1834,12 +1849,12 @@ async function newPlaylist(t = null) {
     if (t) toast(`Added to ${p.name}`);
   } catch (err) { toast(err.message, true); }
 }
-// The second menu, in the same place as the first (like the sleep timer's): New playlist, then up to 8, never the open one.
-// Yours come first, but always leave room for some that others share with you to edit.
+// The second menu, in the same place as the first (like the sleep timer's): New playlist, then every other one, never the open
+// one. Yours come first, then those that others share with you to edit.
 function openAddMenu(anchor, t) {
   const here = openPlaylistId();
   const own = shownPlaylists().filter((p) => p.id !== here), shared = SOCIAL.withMe.filter((p) => p.id && p.role === "editor" && p.id !== here);
-  const lists = [...own.slice(0, Math.max(8 - shared.length, 4)), ...shared].slice(0, 8);
+  const lists = [...own, ...shared];
   const m = $("#menu");
   showMenu(anchor, [["plus", "New playlist", () => newPlaylist(t)], ...(lists.length ? ["hr"] : []), ...lists.map((p) => ["playlist", p.name, () => addToPlaylist(p, t), { pid: p.id }])], { title: "Add to playlist" });
   m.dataset.addFor = t.video_id || "";
@@ -2392,7 +2407,8 @@ function drawDetail(kind, d, id) {
   const meta = album ? [linked(by && `#/artist/${by}`, names, "strong"), [names ? "" : null, d.year, songsAndTime(tracks)].filter((x) => x != null && x !== undefined).join(" · ")] : [names ? h("span", { class: "strong", text: names }) : null, `${names ? " · " : ""}${songsAndTime(tracks)}`];
   const what = { kind, title, artists: d.artists || [], artist_id: by, album_id: album ? id : null, playlist_id: album ? null : id };
   view.replaceChildren(...band({ kind: album ? "Album" : "Playlist", title, picture: art(d, 600, "", true), tracks, meta,
-    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))] }),
+    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))],
+    notes: d.truncated ? [h("p", { class: "note muted", text: "Spotify shows only the first 100 songs to apps without an account." })] : [] }),
   tracks.length ? songs(tracks, { from: title, covers: !album, album: !album }) : empty("music-notes", "No songs here"));
 }
 function drawArtist(d, id) {
@@ -2404,7 +2420,8 @@ function drawArtist(d, id) {
     controls: [shuffleButton(), list.length ? roundButton("radio", "Start radio", () => startRadio(list[0])) : null,
       moreButton(title, (a) => openMenu(a, { kind: "artist", title, artist_id: id, artists: [] }, [], list))] }),
   ...(list.length ? [h("section", { class: "popular" }, sectionHead("Popular"), popular)] : []),
-  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })));
+  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })),
+  ...([list, d.albums, d.singles, d.related].some((l) => l && l.length) ? [] : [empty("music-notes", "No songs here")]));
 }
 
 // The menu of one of your playlists, or one shared with you. b: the page's three dots, when that page is open.

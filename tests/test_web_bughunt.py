@@ -4,9 +4,12 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
+
+from tapedeck.social.listening import Listening
 
 APP = Path(__file__).parents[1] / "src/tapedeck/web/app.js"
 SETTINGS = APP.with_name("settings.js")
@@ -182,9 +185,9 @@ def _space(tag: str, keyboard_focus: bool, kind: str = "", then: tuple = (), hel
     """)
 
 
-@pytest.mark.parametrize(("own", "shared", "listed"), [(1, 1, (1, 1)), (12, 1, (7, 1)), (12, 12, (4, 4)), (2, 12, (2, 6))])
-def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared, listed):
-    # The menu holds 8. With 8 or more playlists of your own, one that somebody shared with you to edit was never in it.
+@pytest.mark.parametrize(("own", "shared"), [(1, 1), (30, 12)])
+def test_add_to_playlist_lists_every_playlist_that_takes_songs(own, shared):
+    # Yours and those somebody shared with you to edit. It listed 8, and there is no other way to add a song to the rest.
     got = run(f"const OWN = {own}, SHARED = {shared};" + fn("openAddMenu") + """
     const openPlaylistId = () => "open", api = () => new Promise(() => {}), $ = () => ({ dataset: {} });
     const shownPlaylists = () => ["open", ...Array(OWN).keys()].map((n) => ({ id: `${n}`, name: "own" }));
@@ -192,7 +195,7 @@ def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared
     const showMenu = (_, rows) => console.log(JSON.stringify(rows.slice(2).map((r) => r[1])));
     openAddMenu(null, { video_id: "aaaaaaaaaaa" });
     """)
-    assert got == ["own"] * listed[0] + ["shared"] * listed[1]
+    assert got == ["own"] * own + ["shared"] * shared
 
 
 def test_space_presses_a_button_reached_with_the_keyboard():
@@ -316,6 +319,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     };
     const P = { queue: [{ video_id: "aaaaaaaaaaa", title: "S" }], i: 0, resumeAt: null, playWhenFetched: false };
     reportNow.said = true;  // when the song began
+    reportNow.again = true;  // and its pause still waits
     const current = () => P.queue[P.i];
     const artistsOf = () => "A";
     const audio = { paused: false, duration: 100, currentTime: 10, src: "/api/stream/aaaaaaaaaaa",
@@ -323,7 +327,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
                     removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
     signOut();
     setTimeout(() => {
-      const first = calls.splice(0);
+      const first = [...calls.splice(0), { left: reportNow.again }];
       // The next person here plays nothing: their song on another device stays up when they come back to this tab and sign out.
       TOKEN = "next";
       reportNow();
@@ -334,7 +338,81 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     assert got == [[
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
+        {"left": False},
     ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
+
+
+# What the server is told about the song: `answer()` ends the report on its way. With YouTube Music silent each one takes half a minute.
+REPORTS = """
+const nothing = () => {}, setPlayIcon = nothing, setPlaybackState = nothing, syncPosition = nothing, event = nothing, artistsOf = nothing;
+const TOKEN = "maya", handoff = { following: false }, P = { sentPlay: true }, open = [], told = [], bodies = [], say = (body, { now } = body) => { bodies.push(body); told.push(now ? `${now.title} ${now.position_ms / 1000}${now.paused ? " paused" : ""}` : "nothing"); };
+const audio = { on: {}, src: "/api/stream/x", paused: false, currentTime: 0, duration: 200, addEventListener(name, f) { (this.on[name] ||= []).push(f); } };
+const api = (path, { body }) => { say(body); return new Promise((yes, no) => open.push({ yes, no })); };
+const window = { addEventListener: (name, f) => { window.close = f; } }, fetch = async (path, { body }) => say(JSON.parse(body));
+let song;
+const current = () => song, tell = (name) => audio.on[name].forEach((f) => f());
+const answer = async (how = "yes") => { open.shift()[how]({}); await new Promise((r) => setTimeout(r)); };
+const plays = (title) => { song = { title, video_id: title.padEnd(11, "0") }; audio.paused = false; tell("playing"); }, pause = () => { audio.paused = true; tell("pause"); };
+const cued = (title) => { song = { title, video_id: title.padEnd(11, "0") }; audio.paused = true; reportNow(); };  // as load() does
+"""
+
+
+def reports(js: str, show: str = "told"):
+    closes = re.search(r'^window\.addEventListener\("pagehide", .*clearNow.*$', APP.read_text(), re.MULTILINE).group(0)
+    return run("\n".join([REPORTS, const("PAGE_ID"), fn("reportNow"), fn("clearNow"), closes, listeners("playing", "pause", "seeked")])
+               + "(async () => {" + js + f"console.log(JSON.stringify({show})); }})();")
+
+
+def test_what_plays_is_told_one_report_at_a_time():
+    # The server takes them one after the other, and a browser has six connections for everything.
+    assert reports("""
+    ["Harbour", "Lantern", "Meadow"].forEach(plays);
+    audio.currentTime = 60; tell("seeked");
+    told.push(open.length);
+    await answer("no"); pause(); await answer(); await answer();
+    told.push(open.length);
+    """) == ["Harbour 0", 1, "Meadow 60", "Meadow 60 paused", 0], "and the last one says what is true then"
+
+
+@pytest.mark.parametrize(("js", "told", "plays_on"), [
+    ("plays('Harbour'); plays('Lantern'); pause(); await answer();", ["Harbour 0", "Lantern 0 paused"], False),
+    ("plays('Harbour'); pause(); cued('Lantern'); await answer();", ["Harbour 0", "Lantern 0 paused"], False),
+    ("plays('Harbour'); await answer(); cued('Lantern'); plays('Lantern'); pause(); await answer();", ["Harbour 0", "Lantern 0 paused", "Lantern 0 paused"], False),
+    ("plays('Harbour'); await answer(); pause(); cued('Lantern'); await answer();", ["Harbour 0", "Harbour 0 paused", "Lantern 0 paused"], False),
+    ("plays('Harbour'); await answer(); cued('Lantern'); await answer(); plays('Lantern'); await answer();", ["Harbour 0", "Lantern 0 paused", "Lantern 0"], True),
+], ids=["next, pause", "pause, next one cued", "a jam's next song, pause", "the pause was told", "no report was skipped"])
+def test_a_pause_that_waited_takes_down_the_song_told_before_it(js, told, plays_on, deck_env):
+    # The server keeps a song that plays when it hears of another one that is paused, unless both come from one page.
+    said, bodies = reports(js, "[told, bodies]")
+    assert said == told
+    server = Listening(time.time)
+    for body in bodies:
+        server.report("owner", body["now"], body["page"])
+    assert server.plays_another("owner", {"video_id": "another song"}) is plays_on
+
+
+@pytest.mark.parametrize(("js", "told"), [
+    ("plays('Harbour'); pause(); window.close();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); window.close();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); await answer(); pause(); window.close();", ["Harbour 0", "Harbour 0 paused"]),  # the server lets a paused song go by itself
+], ids=["the pause still waits", "it plays", "the pause was told"])
+def test_closing_the_page_takes_down_a_song_the_server_has_as_playing(js, told):
+    assert reports(js) == told
+
+
+def test_two_tabs_say_what_they_play_as_two_players():
+    """They share the sign-in and the browser, and a paused song in one must not end what the other plays."""
+    first, second = (run(fn("reportNow") + const("PAGE_ID") + """
+    const TOKEN = "tok", handoff = { following: false }, audio = { paused: false, duration: 100, currentTime: 10, src: "x" };
+    const current = () => ({ video_id: "aaaaaaaaaaa", title: "S" }), artistsOf = () => "A", said = [];
+    const api = (url, opts) => { said.push(opts.body); return Promise.resolve(); };
+    reportNow();
+    audio.paused = true;
+    reportNow();
+    setTimeout(() => console.log(JSON.stringify(said)));
+    """) for _ in range(2))
+    assert [s["now"]["paused"] for s in first] == [False, True]
+    assert first[0]["page"] == first[1]["page"] != second[0]["page"]
 
 
 def test_prev_and_load_clear_pending_autoplay_play():
@@ -634,6 +712,65 @@ def test_the_check_for_jams_draws_only_what_is_new():
     assert got == [0, 1, 0, 1, 0]
 
 
+@pytest.mark.parametrize(("link", "opens"), [
+    ("#/play/dQw4w9WgXcQ", {"jam": False, "plays": "The song of the link", "following": False, "offered": "Maya's jam"}),
+    ("#/listen-along/sara?token=t.t.t&origin=https%3A%2F%2Fthebackrooms.app", {"jam": False, "plays": None, "following": True, "offered": "Maya's jam"}),
+    (None, {"jam": True, "plays": None, "following": False, "offered": None}),  # a reload: straight back in
+], ids=["a song", "listen along", "no link"])
+def test_a_link_opens_although_you_are_in_a_jam_on_another_device(link, opens):
+    got = run("""
+    const audio = Object.assign(new EventTarget(), { duration: NaN, paused: true, play: async () => {}, pause() {} });
+    const TOKEN = "maya", P = { i: -1 }, SOCIAL = { invites: [], elsewhere: null }, jamChanged = () => {}, newChoice = () => {};
+    jam.enter = () => { jam.on = true; };
+    let track, plays = null;  // the server knows its jams; the song it asks YouTube Music for
+    const api = (path, { signal } = {}) => (path === "/api/jams" ? Promise.resolve({ jam: { name: "Maya's jam" }, invites: [] })
+      : new Promise((yes, no) => { track = () => yes({ video_id: "dQw4w9WgXcQ", title: "The song of the link" }); signal.addEventListener("abort", () => no(new Error("aborted"))); }));
+    globalThis.fetch = () => new Promise(() => {});  // the Backrooms: the stream is open, nothing said yet
+    """ + APP.with_name("handoff.js").read_text() + fn("enterJam", "social.js") + fn("loadJams", "social.js") + """
+    const handoff = createHandoff({ audio, api, cue(t) { P.i = 0; plays = t.title; }, status() {}, notify() {} });
+    (async () => {
+      const link = """ + json.dumps(link) + """;
+      if (link) handoff.open(link);  // as route() does at the start, just before the jams are asked for
+      await loadJams(true);
+      if (track) track();
+      setTimeout(() => { console.log(JSON.stringify({ jam: jam.on, plays, following: handoff.following, offered: (SOCIAL.elsewhere || {}).name || null })); process.exit(0); });
+    })();""")
+    assert got == opens
+
+
+# A long list plays and this browser has none of its covers. `asks` holds the covers being fetched, `land` answers them all.
+COVERS = """
+const asks = [], shows = new Set(), coverSeen = { observe() {}, unobserve() {} }, coverShown = { observe: (img) => shows.add(img), unobserve: (img) => shows.delete(img) };
+class El {
+  constructor() { Object.assign(this, { dataset: {}, on: {}, isConnected: true, classList: { add() {}, toggle() {} } }); }
+  addEventListener(name, f) { this.on[name] = f; }
+  append() {}
+  getAttribute(name) { return this[name]; }
+  set src(url) { this.url = url; asks.push(this); }
+  get src() { return this.url; }
+}
+const h = (tag, attrs) => { const el = new El(); if (attrs && attrs.src) el.src = attrs.src; return el; };
+const TOKEN = "maya", REPEAT = "off", icon = h, bars = h, onRight = (f) => f, jamLine = h, addedBy = h, artistsOf = h, pickedForYou = () => false, togglePlay = 0, clearQueue = 0;
+const P = { i: 0, queue: Array.from({ length: 1000 }, (_, k) => ({ video_id: "v" + k, title: "Song", cover: "https://img.example/" + k })) };
+const comeIntoView = (n) => { for (const img of [...shows].slice(0, n)) { coverShown.unobserve(img); queueCover(img, true); } pumpCovers(); };
+const land = () => { while (asks.length) asks.shift().on.load?.(); };
+const setTimeout = () => {};
+"""
+
+
+def test_a_long_queue_asks_for_its_covers_in_turn():
+    slots = re.search(r"^const COVER_SLOTS = .*?(?=^function pumpCovers)", APP.read_text(), re.MULTILINE | re.DOTALL).group(0)
+    got = run(COVERS + slots + "\n".join([const("cover"), const("current"), *map(fn, ("pumpCovers", "queueCover", "coverImg", "art", "queueRow", "queueParts"))]) + """
+    queueParts();
+    const drawn = asks.length; land();
+    comeIntoView(10);
+    const together = asks.length; land();
+    P.i = 1; shows.clear(); queueParts();  // the next song: every row is drawn again
+    console.log(JSON.stringify({ drawn, together, again: asks.length }));
+    """)
+    assert got == {"drawn": 1, "together": 3, "again": 10}, "only the playing song's at once; the ones already here don't blink"
+
+
 # An album of three: the first two were heard, the third plays. Autoplay's picks land when the test says so.
 QUEUE = """
 const toasts = [], toast = (m) => toasts.push(m), nothing = () => {}, renderQueue = nothing, renderNow = nothing, reportNow = nothing, renderShuffle = nothing, handoff = { following: false, detach() {} };
@@ -726,14 +863,15 @@ const sent = [], api = (path, { body } = {}) => {
 };
 const land = async (picks) => { answer(picks); await new Promise((r) => setTimeout(r)); };
 const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") }));
+const AUTOPLAY_KEY = "", keep = nothing;
 """
 
 
 def listens(js: str) -> list[str]:
     """What the server is told while someone hears `Harbour`."""
-    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
+    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next", "prev")
     state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
-    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
+    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), fn("setAutoplay", "settings.js"), listeners("playing", "timeupdate", "ended")])
                + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
 
 
@@ -757,8 +895,26 @@ def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
     assert got == ["play Harbour", "skip Harbour", "finish Harbour", "play Harbour", "skip Harbour"]
 
 
+@pytest.mark.parametrize("back", ["prev();", "audio.at(0);"], ids=["Previous starts it over", "the seek bar is dragged to the start"])
+def test_a_song_heard_for_two_minutes_and_started_over_is_no_skip(back):
+    # Previous again leaves it, here for itself: it is the only song.
+    heard = listens(f"audio.at(125); {back} audio.at(1); prev();")
+    assert heard == ["play Harbour", "play Harbour"]
+    assert listens(f"audio.at(125); {back} audio.at(1); prev(); audio.at(10); next();") == [*heard, "skip Harbour"]
+
+
 def test_repeat_one_counts_every_time():
     assert listens("REPEAT = 'one'; audio.at(200); audio.at(200);") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+@pytest.mark.parametrize("js,sent", [
+    ("setAutoplay(false); await land([lantern]); audio.at(200);", ["play Harbour", "finish Harbour"]),
+    ("audio.at(200); setAutoplay(false); await land([lantern]);", ["play Harbour", "finish Harbour"]),  # it had ended and waited for them
+    ("setAutoplay(false); setAutoplay(true); await land([lantern]); audio.at(200);", ["play Harbour", "finish Harbour", "play Lantern"]),
+    ("audio.at(10); next(); setAutoplay(false); await land(Promise.reject(new Error('no answer'))); sent.push(audio.paused);", ["play Harbour", "skip Harbour", False]),  # it plays on
+])
+def test_autoplay_switched_off_drops_the_songs_it_was_looking_for(js, sent):
+    assert listens(js) == sent
 
 
 # Lists that take the server a while: `answer(path)` is its answer. `started` is what began to play.

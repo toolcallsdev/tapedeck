@@ -174,7 +174,7 @@ def cmd_status(a) -> None:
     print(f"{deck.log.count() if deck.filter.owner else len(rows)} file(s) downloaded")
     for r in rows:
         if deck.filter.owner:
-            print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {r['path']}")
+            print(f"  job {r['job'] or '-'}  {(r.get('created') or '')[:19]}  {r['path']}")
         else:  # an agent isn't told the job, the time or the path
             print(f"  {r['title']} — {', '.join(r['artists'])}")
 
@@ -185,7 +185,7 @@ def cmd_undo(a) -> None:
     from . import service
     from .library import Log
     try:
-        service.undo_job(a.job, Log(), say=print)
+        service.undo_job(a.job, Log(), say=print, scan=service._scan)  # a scan in the background would end with this process
     except (LookupError, service.Conflict) as e:
         raise SystemExit(str(e)) from e
 
@@ -324,6 +324,14 @@ def cmd_account(a) -> None:
 
     def encrypted(name: str) -> bool:
         return Store(account=name).encrypted
+    if a.name and a.action in ("password", "remove"):
+        # NAME is the username, or the account's own name: that one stays when the username changes, and someone new can
+        # have the old username since.
+        name = a.name.strip().lower()
+        a.name = store.account_for_username(name) or name
+        if a.name != name and name in ("owner", *(r["name"] for r in store.accounts())):
+            raise SystemExit(f"{name!r} is two people: {name} (login: {store.login_for(name) or 'none'}) and {a.name} (login: {name}). "
+                             "Use the name only one of them has. Nothing was changed")
     if a.action == "add":
         if not a.name:
             raise SystemExit("usage: tapedeck account add NAME")
@@ -357,9 +365,12 @@ def cmd_account(a) -> None:
         store.set_login(a.name, user, pw, current, a.forget_history)
         print(f"{a.name} signs in as {user!r}; their other devices were signed out")
     elif a.action == "remove":
+        if a.name == "owner":
+            raise SystemExit("the owner can't be removed")
+        login = store.login_for(a.name) if a.name else None
         if not a.name or not store.remove_account(a.name):
             raise SystemExit(f"no account {a.name!r}")
-        print(f"{a.name} removed; their login and devices no longer work")
+        print(f"{a.name}{f' (login: {login})' if login not in (None, a.name) else ''} removed; their login and devices no longer work")
     else:
         print(f"  owner  (login: {store.login_for('owner') or 'none yet: tapedeck account password owner'}"
               f"{', encrypted history' if encrypted('owner') else ''})")

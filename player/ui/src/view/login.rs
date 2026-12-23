@@ -90,10 +90,15 @@ impl App {
         let hint = row![
             w::t("Forgot the password? On the server, run ", th::SECONDARY_SM, th::TEXT_3),
             w::t("tapedeck account password owner", th::NUM, th::TEXT_2),
+            w::t("Or, in the Tapedeck app on that computer, open Manage server, Users and your name.", th::SECONDARY_SM, th::TEXT_3),
         ]
         .align_y(iced::Center)
         .wrap();
-        let card = card.push(Space::new().height(th::LOGIN_BUTTON_GAP)).push(sign_in).push(Space::new().height(th::LOGIN_HINT_GAP)).push(hint);
+        let mut card = card.push(Space::new().height(th::LOGIN_BUTTON_GAP)).push(sign_in).push(Space::new().height(th::LOGIN_HINT_GAP)).push(hint);
+        if self.can_set_up_here {
+            let link = crate::onboard::quiet("Set up Tapedeck on this computer instead", false, Message::SetUpHere);
+            card = card.push(Space::new().height(th::LOGIN_HINT_GAP)).push(link);
+        }
         let panel = container(card)
             .padding(Padding { top: th::LOGIN_PAD, right: th::LOGIN_PAD, bottom: th::LOGIN_PAD_BOTTOM, left: th::LOGIN_PAD })
             .style(w::surface(th::PANEL, Some(th::LINE), th::R_PANEL));

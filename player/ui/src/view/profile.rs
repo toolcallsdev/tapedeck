@@ -142,7 +142,7 @@ impl App {
             .into(),
             None => w::t(p.display_name.as_str(), self.title_type(&p.display_name, room), th::TEXT).into(),
         };
-        let mut facts = vec![plural(p.playlists.len(), "playlist")];
+        let mut facts = vec![plural(p.playlists.len().max(p.playlist_count as usize), "playlist")];
         if p.stats.downloads > 0 {
             facts.push(format!("{} downloaded", plural(p.stats.downloads as usize, "song")));
         }

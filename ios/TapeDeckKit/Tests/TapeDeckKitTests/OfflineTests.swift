@@ -95,6 +95,19 @@ final class OfflineIndexTests: XCTestCase {
         XCTAssertNil(index.remove("bbb"))
     }
 
+    func testALengthThatCameLateIsKeptWithTheDownload() {
+        var index = OfflineIndex()
+        var known = song("bbb")
+        known.duration = 200
+        _ = index.want([song("aaa"), known], at: t0)
+        XCTAssertTrue(index.setLength(215, of: "aaa"))
+        XCTAssertEqual(index.entry("aaa")?.track.duration, 215)
+        XCTAssertFalse(index.setLength(215, of: "bbb"), "the length it was listed with stays")
+        XCTAssertFalse(index.setLength(215, of: "zzz"), "never downloaded")
+        XCTAssertFalse(index.setLength(0, of: "aaa"))
+        XCTAssertEqual(index.entries.map(\.track.duration), [215, 200])
+    }
+
     func testPlayerPrefersTheLocalFileOnlyWhenItIsReallyThere() {
         let root = URL(fileURLWithPath: "/d")
         var index = OfflineIndex()
@@ -231,6 +244,15 @@ final class OfflineClientTests: XCTestCase {
         let songs = try await client.songsToDownload(Track(title: "Mix", playlistId: "PL1", kind: .playlist))
         XCTAssertEqual(StubProtocol.seen.first?.url?.path, "/api/playlist/PL1")
         XCTAssertEqual(songs.map(\.videoId), ["abc"])
+    }
+
+    /// The Downloads page prints it after "Couldn't download ...".
+    func testAnAlbumOrPlaylistThatCantBeListedShowsTheServersWords() async {
+        StubProtocol.answer = (502, #"{"error":"YouTube didn't answer. Try again in a moment."}"#)
+        for item in [Track(title: "Currents", albumId: "MPREb_1", kind: .album), Track(title: "Mix", playlistId: "PL1", kind: .playlist)] {
+            do { _ = try await client.songsToDownload(item); XCTFail("listed") }
+            catch { XCTAssertEqual(error, .rejected("YouTube didn't answer. Try again in a moment.")) }
+        }
     }
 
     func testASongIsItselfAndAnArtistIsNothing() async throws {

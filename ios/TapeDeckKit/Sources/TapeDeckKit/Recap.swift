@@ -15,9 +15,12 @@ public enum RecapPeriod: String, CaseIterable, Sendable {
         }
     }
 
-    /// The server's `period`: "week", "2026-12" or "2026", in the listener's own calendar.
+    /// The server's `period`: "week", "2026-12" or "2026", by the listener's own clock. Always the Gregorian year and month:
+    /// the phone's calendar can be another one (Buddhist in Thailand, where 2026 is 2569).
     public func query(now: Date = Date(), calendar: Calendar = .current) -> String {
-        let c = calendar.dateComponents([.year, .month], from: now)
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let c = gregorian.dateComponents([.year, .month], from: now)
         let year = c.year ?? 2000, month = c.month ?? 1
         switch self {
         case .week: return "week"

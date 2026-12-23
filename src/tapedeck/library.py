@@ -265,7 +265,7 @@ class Log:
         rows = self.db.execute("SELECT path FROM files WHERE video_id=? ORDER BY rowid DESC", (video_id,)).fetchall()
         return next((Path(r[0]) for r in rows if os.path.exists(r[0])), None)  # Path.exists raises for a folder we can't open
 
-    def add(self, job: int, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
+    def add(self, job: int | None, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
         m = meta or {}
         copies = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchall()
         self.db.executemany("DELETE FROM files WHERE path=?",  # this file takes the place of a lost one
@@ -276,11 +276,12 @@ class Log:
                          m.get("artist"), m.get("album"), m.get("album_id"), m.get("cover")))
         self.db.commit()
 
-    def moved(self, video_id: str, path: Path) -> None:
-        """The file recorded for this song, if there is one, is at `path` now. It still belongs to the job that made it."""
-        self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
-                        (str(path), video_id))
+    def moved(self, video_id: str, path: Path) -> bool:
+        """The file recorded for this song is at `path` now. It still belongs to the job that made it. False when none is."""
+        cur = self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
+                              (str(path), video_id))
         self.db.commit()
+        return cur.rowcount > 0
 
     def job_files(self, job: int) -> list[Path]:
         return [Path(r[0]) for r in self.db.execute("SELECT path FROM files WHERE job=?", (job,))]

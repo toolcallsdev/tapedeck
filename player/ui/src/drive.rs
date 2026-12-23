@@ -515,6 +515,30 @@ fn the_menu_on_a_card_closes() {
     assert!(d.app.card_menu.is_none());
 }
 
+/// "Add to playlist" offers the playlists someone shared for editing, also to a person with many of their own, and never
+/// one shared for listening only.
+#[test]
+fn a_playlist_shared_for_editing_is_in_the_add_menu() {
+    use crate::social::Msg as So;
+    let shared = |id: &str, name: &str, role: &str| tapedeck_core::WithMe { id: Some(id.into()), name: name.into(), role: role.into(), ..Default::default() };
+    for own in [1, 12] {
+        let mut d = home(Size::new(1440.0, 900.0));
+        let mine = lists(&d.app, Ok((0..own).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+        let _ = d.app.update(mine);
+        let _ = d.app.update(so(So::WithMe(Ok(vec![shared("td-s", "Road trip", "editor"), shared("td-v", "Look only", "viewer")]))));
+        let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+        let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+        d.settle();
+        // The sidebar lists these names too: only what is inside the menu counts.
+        let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
+        assert!(in_menu("Road trip"), "beside {own} of their own");
+        assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
+        assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
+    }
+}
+
 /// What the server's owner does not allow is not offered.
 #[test]
 fn what_a_person_may_not_do_is_not_shown() {

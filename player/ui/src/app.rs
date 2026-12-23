@@ -5110,7 +5110,9 @@ impl App {
             Message::AddToPlaylist(pid, t) => {
                 self.menu = None;
                 self.card_menu = None;
-                let name = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map_or_else(|| "playlist".to_owned(), |r| r.name.clone());
+                let own = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == pid)).map(|r| r.name.clone());
+                let shared = || self.social.with_me.iter().find(|x| x.id.as_ref() == Some(&pid)).map(|x| x.name.clone());
+                let name = own.or_else(shared).unwrap_or_else(|| "playlist".to_owned());
                 self.begin_edit();
                 let c = self.client.clone();
                 let p2 = pid.clone();

@@ -88,12 +88,13 @@ final class Session {
 
     /// Keep a new session and start using it. Both sign-in paths end here.
     private func begin(_ login: Login, at c: Client, address: String, account name: String) {
-        // Downloads belong to one account on one server. A 401 keeps them for the same person signing back in, so a
+        // Downloads and searches belong to one account on one server. A 401 keeps them for the same person signing back in, so a
         // different account or server clears them here, before anything of the new account is stored. The server is
         // compared as an address, so "192.168.1.20:4540" typed and "http://192.168.1.20:4540" scanned are one server.
         let d = UserDefaults.standard
         if d.string(forKey: Self.accountKey) != name || !Client.names(d.string(forKey: Self.addressKey), c.base) {
             DownloadStore.shared.removeAll()
+            _ = RecentSearches.clear()
         }
         Keychain.write(login.token)
         d.set(address, forKey: Self.addressKey)
@@ -109,6 +110,8 @@ final class Session {
         guard let old = client else { return }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
+        _ = RecentSearches.clear()         // nor what they searched for and heard
+        HomeFeedCache.clear()
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil

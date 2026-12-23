@@ -313,7 +313,7 @@ function pairRows() {
       const [made, qrcode] = await Promise.all([api("/api/pair", { method: "POST" }), loadQr()]);
       if (TOKEN !== asked) return;
       const ends = Date.now() + made.expires_in * 1000, left = h("span");
-      area.replaceChildren(qrSvg(qrcode, pairLink(made.code)), h("div", { class: "pair-side" }, h("p", { text: "Scan this in the phone app, or type the code:" }), h("p", { class: "mono pair-code", text: made.code.match(/.{1,4}/g).join("-") }), h("p", { class: "pair-left" }, icon("timer"), " ", left)));
+      area.replaceChildren(qrSvg(qrcode, pairLink(made.code)), h("div", { class: "pair-side" }, h("p", { text: "Scan this in the phone app" }), h("p", { class: "mono pair-code", text: made.code.match(/.{1,4}/g).join("-") }), h("p", { class: "pair-left" }, icon("timer"), " ", left)));
       const tick = () => {
         const s = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
         if (!area.isConnected || !s) clearInterval(timer);

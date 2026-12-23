@@ -523,3 +523,16 @@ def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_op
     """)
     # "None" stands until the second answer, and lyrics that came are not asked for again.
     assert got == {"asked": 2, "drawn": [None, False, "Fold the paper"]}
+
+
+def test_pair_a_phone_asks_only_for_what_the_phone_app_can_do():
+    # The phone app reads the code with its camera; it has no field to type it in.
+    got = run(fn("pairRows", SETTINGS) + """
+    const words = [], TOKEN = "tok", h = (tag, at = {}) => { if (at.text) words.push(at.text); return { lastChild: {}, isConnected: true, replaceChildren() {} }; };
+    let press;
+    const pillButton = (label, make) => { press = make; return h("button"); }, pref = h, icon = h, qrSvg = h, pairLink = () => "", isLocalHost = () => false, fmt = String;
+    const loadQr = async () => null, api = async () => ({ code: "ABCD2345EFGH", expires_in: 300 }), toast = (m) => { throw new Error(m); }, plainError = String;
+    pairRows();
+    press().then(() => { console.log(JSON.stringify(words)); process.exit(); });  // the seconds would count on
+    """)
+    assert got == ["Scan this in the phone app", "ABCD-2345-EFGH"]

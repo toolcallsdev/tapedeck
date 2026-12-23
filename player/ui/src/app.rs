@@ -1884,9 +1884,14 @@ impl App {
         self.position = s;
     }
 
+    /// The song never made a sound: its stream could not be loaded. The backend calls that finished too.
+    fn failed_to_start(&self) -> bool {
+        !self.reported_playing && self.audio.error().is_some()
+    }
+
     /// The music stopped because the last song ended, and Play has nothing to go on to.
     fn queue_over(&self) -> bool {
-        !self.audio.is_playing() && (self.held_at_end || self.audio.is_finished()) && self.queue.is_last()
+        !self.audio.is_playing() && (self.held_at_end || self.audio.is_finished()) && !self.failed_to_start() && self.queue.is_last()
     }
 
     pub(crate) fn play_state(&mut self, on: bool) {
@@ -2443,6 +2448,11 @@ impl App {
                     self.held_at_end = false;
                     // A new try: an old failure of this song must not keep its next failure quiet.
                     self.row_errors.remove(&video_id);
+                    // Retry would load this song, not the one the toast is about.
+                    if matches!(self.toast_retry, Some(Message::RetryPlay)) {
+                        self.toast = None;
+                        self.toast_retry = None;
+                    }
                     self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
@@ -3654,6 +3664,8 @@ impl App {
                     Task::none()
                 }
             },
+            // Its decoder is gone: only loading it again can play it.
+            Message::TogglePlay if self.failed_to_start() && !self.audio.is_playing() => self.update(Message::RetryPlay),
             Message::TogglePlay if self.queue_over() => {
                 let fx = self.queue.replay();
                 self.run(fx)
@@ -5507,7 +5519,7 @@ impl App {
         // started, so it is not a play: it stays current with its red row and Retry, instead of logging "finish" and
         // starting the next song, which fails the same way while the server is refused (2026-12-12: ~110 songs at
         // ~3 a second). A song that breaks after it started still moves on, as before.
-        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let failed_to_start = self.failed_to_start();
         let finished = self.audio.is_finished() && !failed_to_start;
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
@@ -5563,6 +5575,10 @@ impl App {
                 None => self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg),
             };
             if new {
+                // Silent, so shown as paused: Play then tries it again. In a jam Play and Pause are everybody's.
+                if failed_to_start && self.social.jam.is_none() {
+                    self.audio.pause();
+                }
                 return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
@@ -6033,7 +6049,7 @@ impl App {
         if !self.audio.is_playing() {
             return Some(1000);
         }
-        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let failed_to_start = self.failed_to_start();
         let waiting_autoplay = self.audio.is_finished() && self.queue.is_fetching();
         let dur = self.duration();
         let near_end = !failed_to_start

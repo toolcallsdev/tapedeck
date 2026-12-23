@@ -12,6 +12,9 @@ pub const REMOVE_TEXT: &str = if cfg!(target_os = "macos") {
 };
 pub const KEEP_DATA: &str = "Remove Server, Keep My Data";
 pub const DELETE_DATA: &str = "Remove Server and My Data";
+/// Windows only, after a yes to `REMOVE_TEXT`.
+const DELETE_ASK: &str = "Delete your Tapedeck data too? Accounts, playlists, likes and listening history go to the Recycle Bin. \
+Choose No to keep them.";
 pub const REMOVED: &str = match crate::local::Os::CURRENT {
     crate::local::Os::Mac => "Tapedeck's server is removed. To finish, drag Tapedeck from Applications to the Trash.",
     // The installer's copy is removed in Settings > Apps; a copy from the zip is just its folder.
@@ -229,8 +232,15 @@ fn parse_remove_choice(r: MessageDialogResult) -> Option<bool> {
     match r {
         MessageDialogResult::Custom(s) if s == KEEP_DATA => Some(false),
         MessageDialogResult::Custom(s) if s == DELETE_DATA => Some(true),
-        MessageDialogResult::Yes => Some(false),
-        MessageDialogResult::No => Some(true),
+        _ => None,
+    }
+}
+
+/// The answer to `DELETE_ASK`.
+fn parse_delete_choice(r: MessageDialogResult) -> Option<bool> {
+    match r {
+        MessageDialogResult::Yes => Some(true),
+        MessageDialogResult::No => Some(false),
         _ => None,
     }
 }
@@ -238,14 +248,17 @@ fn parse_remove_choice(r: MessageDialogResult) -> Option<bool> {
 /// `Some(false)`: remove the server, keep data. `Some(true)`: remove data too. `None`: cancelled.
 /// Non-blocking so iced repaints closed popovers and keeps playback ticks running while the dialog is up.
 pub async fn confirm_remove_async() -> Option<bool> {
-    let r = AsyncMessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title(REMOVE_ITEM)
-        .set_description(REMOVE_TEXT)
-        .set_buttons(MessageButtons::YesNoCancelCustom(KEEP_DATA.into(), DELETE_DATA.into(), "Cancel".into()))
-        .show()
-        .await;
-    parse_remove_choice(r)
+    let ask = |text: &str, buttons| {
+        AsyncMessageDialog::new().set_level(MessageLevel::Warning).set_title(REMOVE_ITEM).set_description(text).set_buttons(buttons).show()
+    };
+    // Windows' message box can't show our words on its buttons, only Yes and No: there it takes two questions.
+    if cfg!(windows) {
+        return match ask(REMOVE_TEXT, MessageButtons::OkCancel).await {
+            MessageDialogResult::Ok => parse_delete_choice(ask(DELETE_ASK, MessageButtons::YesNoCancel).await),
+            _ => None,
+        };
+    }
+    parse_remove_choice(ask(REMOVE_TEXT, MessageButtons::YesNoCancelCustom(KEEP_DATA.into(), DELETE_DATA.into(), "Cancel".into())).await)
 }
 
 pub async fn info_async(text: String) {
@@ -286,9 +299,13 @@ mod tests {
     fn remove_dialog_results_map_to_delete_data_choice() {
         assert_eq!(parse_remove_choice(MessageDialogResult::Custom(KEEP_DATA.into())), Some(false));
         assert_eq!(parse_remove_choice(MessageDialogResult::Custom(DELETE_DATA.into())), Some(true));
-        assert_eq!(parse_remove_choice(MessageDialogResult::Yes), Some(false));
-        assert_eq!(parse_remove_choice(MessageDialogResult::No), Some(true));
-        assert_eq!(parse_remove_choice(MessageDialogResult::Cancel), None);
-        assert_eq!(parse_remove_choice(MessageDialogResult::Ok), None);
+        // Windows shows a plain Yes and No instead of those two: neither may be taken for one of them.
+        for plain in [MessageDialogResult::Yes, MessageDialogResult::No, MessageDialogResult::Cancel, MessageDialogResult::Ok] {
+            assert_eq!(parse_remove_choice(plain.clone()), None, "{plain:?}");
+        }
+        // Its second question, "Delete your Tapedeck data too?".
+        assert_eq!(parse_delete_choice(MessageDialogResult::Yes), Some(true));
+        assert_eq!(parse_delete_choice(MessageDialogResult::No), Some(false));
+        assert_eq!(parse_delete_choice(MessageDialogResult::Cancel), None);
     }
 }

@@ -512,6 +512,8 @@ pub enum Message {
     TakenBack(u64, Box<Track>, bool, Result<(), String>),
     /// Settings: keep this computer awake while phones play from it (the desktop shell does it).
     SetKeepOn(bool),
+    /// The sign-in form: run the server on this computer after all (the desktop shell shows its first screen).
+    SetUpHere,
     /// The songs turned down, for Settings and their own page.
     TurnedDownLoaded(u64, Result<Vec<tapedeck_core::TurnedDown>, String>),
     /// Recommend this one again.
@@ -1078,6 +1080,8 @@ pub struct App {
     pub(crate) history_rows: Vec<HRow>,
     pub(crate) history_focus: Option<usize>,
     pub(crate) history_confirm: bool,
+    /// The download job whose files the next press in the open row menu deletes.
+    pub(crate) undo_confirm: Option<i64>,
     /// Download jobs (`/api/jobs`): the Activity page and the nav badge.
     pub(crate) jobs: Load<Vec<Job>>,
     /// Privacy: agent permissions, hide-from-agents rules, visitor toggle, and instant data actions.
@@ -1150,6 +1154,8 @@ pub struct App {
     turning: HashMap<String, Option<tapedeck_core::Event>>,
     /// "Keep my music on" for a server on this computer; `None` where there is no such switch.
     pub keep_on: Option<bool>,
+    /// This computer has no server of its own: the sign-in form leads back to setting one up.
+    pub can_set_up_here: bool,
     pub(crate) turned_down: Load<Vec<tapedeck_core::TurnedDown>>,
     pub(crate) lock: Option<LockForm>,
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
@@ -1503,6 +1509,7 @@ impl App {
             history_rows: Vec::new(),
             history_focus: None,
             history_confirm: false,
+            undo_confirm: None,
             jobs: Load::Idle,
             permissions: Load::Idle,
             rules: Load::Idle,
@@ -1556,6 +1563,7 @@ impl App {
             not_for_me: None,
             turning: HashMap::new(),
             keep_on: None,
+            can_set_up_here: false,
             turned_down: Load::Idle,
             lock: None,
             story_share: false,
@@ -3175,7 +3183,7 @@ impl App {
                         let c = Client::new(&base, None).map_err(err)?;
                         let l = c.login(&user, &pass).await.map_err(|e| match e {
                             tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
-                            tapedeck_core::Error::Status(429) => "Too many tries. Wait 10 minutes.".to_owned(),
+                            tapedeck_core::Error::Status(429) | tapedeck_core::Error::Said(429, _) => "Too many tries. Wait 10 minutes.".to_owned(),
                             e => e.to_string(),
                         })?;
                         Ok(Session { base, token: l.token })
@@ -4104,7 +4112,7 @@ impl App {
                 let likes = if matches!(self.likes, Load::Ready(_)) { self.load_likes() } else { Task::none() };
                 Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
             }
-            Message::SetKeepOn(_) | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
+            Message::SetKeepOn(_) | Message::SetUpHere | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
             Message::TurnedDownLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::TurnedDownLoaded(_, r) => {
                 self.turned_down = r.map_or_else(Load::Failed, Load::Ready);
@@ -5056,6 +5064,7 @@ impl App {
             }
             Message::OpenMenu(m) => {
                 self.menu = m;
+                self.undo_confirm = None;
                 // A playlist picker asks which playlists already hold its song, to tick them.
                 let song = match m {
                     Some(Menu::AddTo(i)) => self.list_rows().get(i).cloned(),
@@ -5085,6 +5094,10 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::RowAction(_, RowAct::Undo(job)) if self.undo_confirm != Some(job) => {
+                self.undo_confirm = Some(job); // the menu stays open and asks
+                Task::none()
             }
             Message::RowAction(i, a) => {
                 self.menu = None;
@@ -8366,6 +8379,29 @@ mod tests {
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
     }
 
+    /// "Undo this download" stands in the menu of one song and deletes the files of every song that came with it: it says
+    /// how many and waits for a second press.
+    #[test]
+    fn undoing_a_download_from_a_songs_menu_asks_first() {
+        let (mut app, _) = test_app();
+        let who = WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who)));
+        let _ = app.update(Message::Go(Route::Library));
+        let rows = [("a", 7), ("b", 7), ("c", 8), ("d", 7)].map(|(id, job)| Track { job: Some(job), ..song(id, "c") });
+        let _ = app.update(Message::LibraryLoaded(0, Ok(rows.to_vec())));
+        let undo = |app: &mut App| app.update(Message::RowAction(0, RowAct::Undo(7))).units();
+        // Closed and opened again, it starts over.
+        for _ in 0..2 {
+            let _ = app.update(Message::OpenMenu(None));
+            let _ = app.update(Message::OpenMenu(Some(Menu::Row(0))));
+            assert_eq!(app.undo_label(7), "Undo this download");
+            assert_eq!(undo(&mut app), 0, "three files are deleted and nobody was asked");
+            assert_eq!((app.menu, app.undo_label(7).as_str()), (Some(Menu::Row(0)), "Delete 3 files?"));
+            let _ = app.view();
+        }
+        assert_eq!((undo(&mut app), app.menu), (1, None));
+    }
+
     /// Play next on a song Autoplay had picked makes it the listener's: the Queue page keeps it and the rest of the list under
     /// "Next up", with their count, handles and Clear queue.
     #[test]
@@ -9834,7 +9870,7 @@ mod tests {
         let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
         let _ = app.update(refused);
         let import = &app.onboarding.as_ref().unwrap().import;
-        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then try this link again.")), "{import:?}");
     }
 
     #[test]
@@ -10527,6 +10563,24 @@ mod tests {
             let _ = app.update(imported);
             assert_eq!(app.pl_sync.list.0, asked);
         }
+    }
+
+    /// One playlist is done and another link is in the field: Continue brings that one over too, and no link twice.
+    #[test]
+    fn continue_imports_a_second_link_after_the_first_is_done() {
+        const SECOND: &str = "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd";
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = app.update(Message::Onboard(Ob::Link(LINK.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1);
+        let _ = app.update(answer(&app, Ob::Imported(Ok(started("td-1", 2, false)))));
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 2, 0)))));
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 0, "that one is done");
+        let _ = app.update(Message::Onboard(Ob::Back));
+        let _ = app.update(Message::Onboard(Ob::Link(SECOND.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1, "the second link never left the app");
+        assert_eq!(app.onboarding.as_ref().unwrap().imported.as_deref(), Some(SECOND));
     }
 
     /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.

@@ -337,6 +337,21 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
 
 
+def test_two_tabs_say_what_they_play_as_two_players():
+    """They share the sign-in and the browser, and a paused song in one must not end what the other plays."""
+    first, second = (run(fn("reportNow") + const("PAGE_ID") + """
+    const TOKEN = "tok", handoff = { following: false }, audio = { paused: false, duration: 100, currentTime: 10, src: "x" };
+    const current = () => ({ video_id: "aaaaaaaaaaa", title: "S" }), artistsOf = () => "A", said = [];
+    const api = (url, opts) => { said.push(opts.body); return Promise.resolve(); };
+    reportNow();
+    audio.paused = true;
+    reportNow();
+    console.log(JSON.stringify(said));
+    """) for _ in range(2))
+    assert [s["now"]["paused"] for s in first] == [False, True]
+    assert first[0]["page"] == first[1]["page"] != second[0]["page"]
+
+
 def test_prev_and_load_clear_pending_autoplay_play():
     got = run(fn("prev") + fn("load") + """
     const REPEAT = "off";

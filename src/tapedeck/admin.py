@@ -10,9 +10,11 @@ import math
 import os
 import platform
 import re
+import shlex
+import sys
 from datetime import datetime
 from functools import cached_property
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 from . import __version__, avatar, live, navidrome, sealed
 from .models import UNTITLED
@@ -44,6 +46,20 @@ def device_name(ua: str) -> str | None:
     return m[0] if m else None
 
 
+def password_command(account: str) -> str:
+    """What sets someone's own password, for a terminal on this computer. The desktop app keeps its server in a folder of its
+    own (with a RUNTIME.json) and puts no `tapedeck` on the PATH, so there it is that folder's Python."""
+    args = ["account", "password", account]
+    if not Path(sys.prefix, "RUNTIME.json").is_file():
+        return shlex.join(["tapedeck", *args])
+    args = [sys.executable, "-I", "-c", "from tapedeck.cli import main; main()", *args]
+    if sys.platform != "win32":
+        return shlex.join(args)
+    # The server runs as pythonw, which can't ask anything. In this form it works in PowerShell and in the old Command Prompt.
+    args[0] = args[0].replace("pythonw.exe", "python.exe")
+    return 'powershell -Command "& ' + " ".join("'" + a.replace("'", "''") + "'" for a in args) + '"'
+
+
 class Admin:
     """What the owner or an admin can see and do. Raises PermissionError for everyone else."""
 
@@ -66,6 +82,8 @@ class Admin:
                 "can": self._can(u)} for u in self.store.people()]
         for u in out:
             del u["avatar_version"]
+            if u["you"]:
+                u["password_command"] = password_command(u["account"])
         return sorted(out, key=lambda u: (-RANK[u["role"]], u["display_name"].lower(), u["account"]))
 
     def create(self, data: dict) -> dict:

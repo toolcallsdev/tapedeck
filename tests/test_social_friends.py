@@ -250,8 +250,10 @@ def test_what_played_while_paused_stays_private_when_the_link_ends(world, monkey
 def test_a_second_device_pausing_another_song_does_not_take_the_playing_one_down(world):
     share(world.sara)
     world.sara.ok("POST", "/api/social/now", now(A))
-    world.sara.ok("POST", "/api/social/now", now(B, 20, paused=True))
+    world.sara.ok("POST", "/api/social/now", {**now(B, 20, paused=True), "page": 2})
     assert friends(world.omar)[0]["track"]["title"] == "Song A"
+    world.sara.ok("POST", "/api/social/now", now(B, 0, paused=True))
+    assert friends(world.omar) == [], "the first one plays it no more: it has another song up"
 
 
 def test_pictures_show_and_a_turned_off_account_does_not(world):

@@ -596,6 +596,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     let (mut setup, setup_task) = setup::Setup::boot(dev, app.client().token().is_some());
     perf_mark("setup checked");
     app.keep_on = setup.keep_on_choice();
+    app.can_set_up_here = setup.can_set_up_here();
     #[cfg(target_os = "windows")]
     {
         app.desktop_menu = Some(tapedeck_ui::DesktopMenu {
@@ -796,8 +797,10 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             let t = d.setup.update(m, &mut d.app).map(Msg::Setup);
             sync_desktop_menu(&mut d.app, &d.setup);
             d.app.keep_on = d.setup.keep_on_choice();
+            d.app.can_set_up_here = d.setup.can_set_up_here();
             t
         }
+        Msg::App(Message::SetUpHere) => update_inner(d, Msg::Setup(setup::Msg::SetUpHere)),
         Msg::App(Message::StoryToBackrooms(p)) => {
             let copied = (|| {
                 if d.clipboard.is_none() {

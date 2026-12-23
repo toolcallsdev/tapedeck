@@ -265,7 +265,15 @@ def _clear(account: str, link: dict) -> None:
         _set_seen(account, {"id": None})
 
 
-def report(account: str, now, clock: float | None = None) -> dict:
+def let_go(account: str, player: int) -> None:
+    """This device stopped while another one plays. The Backrooms show one song, the other device's by now, which may have
+    told them by itself: so tell them nothing, but don't keep this device's song alive there any longer."""
+    with _acct_lock(account):
+        if _seen.get(account, {}).get("player") == player:
+            _pop_seen(account)
+
+
+def report(account: str, now, clock: float | None = None, player: int | None = None) -> dict:
     """A device says what it plays (`now`), or that it plays nothing (None)."""
     at = time.monotonic() if clock is None else clock
     song = None if now is None else _song(now)
@@ -287,7 +295,8 @@ def report(account: str, now, clock: float | None = None) -> dict:
             return {"shared": False}
         if not _deliver(account, link, "PUT", song):
             return {"shared": False}
-        _set_seen(account, {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song})
+        _set_seen(account, {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song,
+                            "player": player})
         return {"shared": True}
 
 

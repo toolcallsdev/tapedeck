@@ -59,6 +59,9 @@ const CREATING: &str = "Creating…";
 const NO_USERNAME: &str = "Pick a username.";
 const NO_PASSWORD: &str = "Pick a password.";
 const MISMATCH: &str = "The two passwords don't match.";
+const OWN_SERVER_LOGIN: &str = "This computer already runs a Tapedeck server, and the app uses that one. What you just typed was not saved: \
+on your phone, sign in with the username and password that server has.";
+const LOGIN_UNKNOWN: &str = "Your username and password were not saved. Tapedeck asks for them again the next time you open it.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
 const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
@@ -139,6 +142,8 @@ pub enum Fault {
     SwitchedOff,
     Stopped,
     UpgradeFailed,
+    /// What was typed on "Create your account" was not saved, and why; shown once setup has signed in.
+    AccountNotSaved(String),
     Failed(String),
 }
 
@@ -163,6 +168,8 @@ pub enum Msg {
     Continue,
     /// The welcome's "Use a Tapedeck server on another computer instead".
     ConnectRemote,
+    /// The way back from there: the sign-in form's "Set up Tapedeck on this computer instead".
+    SetUpHere,
     Prepared(Result<Prepared, Fault>),
     Started(Result<Prepared, Fault>),
     TryAgain,
@@ -260,6 +267,10 @@ struct AccountForm {
 }
 
 impl AccountForm {
+    fn touched(&self) -> bool {
+        !(self.username.is_empty() && self.password.is_empty() && self.again.is_empty())
+    }
+
     /// The form's own checks before the server's: a username, and the same password twice.
     fn check(&self) -> Result<(String, String), &'static str> {
         let user = self.username.trim().to_lowercase();
@@ -720,21 +731,27 @@ impl Setup {
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
             None => {
-                let existing = std::fs::read_to_string(&s.p.env).ok().and_then(|t| local::library_of(&t, &s.home));
-                s.stage = Stage::Choose(Choice {
-                    local: true,
-                    folder: s.home.join("Music/Tapedeck"),
-                    existing,
-                    folder_error: false,
-                });
-                // First run: unpack while the person reads this screen (and maybe changes the folder).
-                s.unpack = s.start_unpack();
-                s.welcomed = true;
-                s.covers = welcome_covers();
+                s.choose();
                 Task::none()
             }
         };
         (s, Task::batch([task, Task::done(Msg::MenuTick), Task::done(Msg::Poll)]))
+    }
+
+    /// The first screen. Nothing is saved before "Get started".
+    fn choose(&mut self) {
+        let existing = std::fs::read_to_string(&self.p.env).ok().and_then(|t| local::library_of(&t, &self.home));
+        self.mode = None;
+        self.stage = Stage::Choose(Choice {
+            local: true,
+            folder: self.home.join("Music/Tapedeck"),
+            existing,
+            folder_error: false,
+        });
+        // First run: unpack while the person reads this screen (and maybe changes the folder).
+        self.unpack = self.start_unpack();
+        self.welcomed = true;
+        self.covers = welcome_covers();
     }
 
     /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
@@ -875,6 +892,14 @@ impl Setup {
         t
     }
 
+    /// "Create your account" is filled in while the server starts, and only then it turns out that no account can be made
+    /// now. Say so when something was typed.
+    fn account_not_saved(&mut self, why: String) {
+        if std::mem::take(&mut self.form).touched() {
+            self.fault = Some(Fault::AccountNotSaved(why));
+        }
+    }
+
     fn stage_is_off(&self) -> bool {
         matches!(self.stage, Stage::Off)
     }
@@ -957,6 +982,12 @@ impl Setup {
                 }
                 self.update(Msg::Continue, app)
             }
+            Msg::SetUpHere => {
+                if self.can_set_up_here() {
+                    self.choose();
+                }
+                Task::none()
+            }
             Msg::ChangeFolder => {
                 let Stage::Choose(c) = &mut self.stage else { return Task::none() };
                 let music = self.home.join("Music");
@@ -1031,6 +1062,7 @@ impl Setup {
                 if prep.reused {
                     // F4: a hand-made server set up from the command line; its owner manages logins there.
                     mark_account_ok(&self.p);
+                    self.account_not_saved(OWN_SERVER_LOGIN.to_owned());
                     return self.finish(app);
                 }
                 let p = self.p.clone();
@@ -1039,6 +1071,11 @@ impl Setup {
             }
             Msg::LoginChecked(Ok(Some(user))) => {
                 mark_account_ok(&self.p);
+                // The data of an earlier install was kept, and its account with it.
+                self.account_not_saved(format!(
+                    "Tapedeck on this computer already has an account, {user}, and its password still counts. What you just typed was not saved: \
+                     on your phone, sign in as {user}."
+                ));
                 self.username = Some(user);
                 self.finish(app)
             }
@@ -1053,6 +1090,7 @@ impl Setup {
             Msg::LoginChecked(Err(f)) => {
                 // The owner token still works: sign in and ask for the account on a later launch.
                 eprintln!("setup: couldn't check the owner login: {f:?}");
+                self.account_not_saved(LOGIN_UNKNOWN.to_owned());
                 self.finish(app)
             }
             Msg::AccountField(field, v) => {
@@ -1095,6 +1133,7 @@ impl Setup {
             }
             Msg::AccountSaved(Ok(user)) => {
                 mark_account_ok(&self.p);
+                self.form = AccountForm::default(); // saved: a later run of setup must not call it lost
                 self.username = Some(user);
                 // An install from before accounts gets the ready card (phone address and login) and the tour too.
                 self.first_run = true;
@@ -1473,6 +1512,11 @@ impl Setup {
         (cfg!(target_os = "macos") && self.local()).then(|| self.keep_on == Some(true))
     }
 
+    /// This computer has no server of its own, and none is being set up: the sign-in form offers it.
+    pub fn can_set_up_here(&self) -> bool {
+        !self.dev && self.mode != Some(Mode::Local) && self.stage_is_off()
+    }
+
     /// True when this computer runs its own local server (for the Windows in-app menu).
     pub fn is_local(&self) -> bool {
         self.mode == Some(Mode::Local)
@@ -1698,6 +1742,7 @@ fn fault_body<'a>(f: &'a Fault, in_setup: bool) -> El<'a> {
         Fault::UpgradeFailed => {
             (UPGRADE_FAILED, true, vec![pill("OK", true, Msg::DismissFault), pill(SHOW_LOG, false, Msg::ShowLog)])
         }
+        Fault::AccountNotSaved(why) => (why.as_str(), false, vec![pill("OK", true, Msg::DismissFault)]),
         Fault::Failed(e) => {
             let again = if in_setup { Msg::TryAgain } else { Msg::DismissFault };
             (e.as_str(), true, vec![pill(TRY_AGAIN, true, again), pill(SHOW_LOG, false, Msg::ShowLog)])
@@ -2737,6 +2782,31 @@ mod tests {
         assert!(!done.welcomed, "already onboarded");
     }
 
+    /// "Use a Tapedeck server on another computer instead" is one press on the first screen, and later starts show only the
+    /// sign-in form. That form leads back to the first screen, for someone who wants the server on this computer after all.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn a_server_elsewhere_can_be_given_up_for_one_on_this_computer() {
+        let (home, res) = fake_bundle("elsewhere");
+        let (mut s, _) = Setup::boot_at(home.clone(), Some(res.clone()), false, false);
+        let mut app = test_app();
+        assert!(!s.can_set_up_here(), "the first screen is up");
+        let _ = s.update(Msg::ConnectRemote, &mut app);
+        assert!(!s.busy() && s.can_set_up_here(), "the sign-in form shows");
+
+        let (mut again, _) = Setup::boot_at(home.clone(), Some(res), false, false);
+        assert!(!again.busy() && again.can_set_up_here(), "and at the next start");
+        let _ = again.update(Msg::SetUpHere, &mut app);
+        assert!(matches!(&again.stage, Stage::Choose(c) if c.local) && again.covers_window(), "the first screen, as on a first start");
+        assert!(!again.can_set_up_here());
+        let _ = again.update(Msg::Continue, &mut app);
+        assert!(matches!(again.stage, Stage::Working(_)), "\"Get started\" sets this computer up");
+
+        local::write_mode(&local::paths(&home), Mode::Local).unwrap();
+        let (own, _) = Setup::boot_at(home, None, false, false);
+        assert!(!own.can_set_up_here(), "this computer has its own server");
+    }
+
     /// Create Account pressed while the server still starts is kept, and sent once the server answers.
     #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
     #[test]
@@ -2753,6 +2823,68 @@ mod tests {
         let _ = s.update(Msg::LoginChecked(Ok(None)), &mut app);
         assert!(matches!(s.stage, Stage::Account));
         assert!(!s.form.queued && s.form.saving, "sent once the server answered");
+    }
+
+    /// The account form is filled in while the server starts. When it turns out that there is a login already (the data of an
+    /// earlier install, a server of the person's own), or that nobody can say, what was typed is not dropped without a word.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn a_username_and_password_that_were_not_saved_are_not_dropped_without_a_word() {
+        let (home, _) = fake_bundle("kept-login");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let own_server = || Msg::Started(Ok(Prepared { reused: true, ..Default::default() }));
+        let kept = || Msg::LoginChecked(Ok(Some("maya".into())));
+        let unknown = || Msg::LoginChecked(Err(internal()));
+        let setup = |typed: &[(Field, &str)], sent: bool, answer: Msg| {
+            let (mut s, _) = Setup::boot_at(home.clone(), None, false, false);
+            let mut app = test_app();
+            s.keep_on = Some(false); // the question about sleep is another page
+            s.stage = Stage::Working(Step::Starting);
+            for (f, v) in typed {
+                let _ = s.update(Msg::AccountField(*f, (*v).into()), &mut app);
+            }
+            if sent {
+                let _ = s.update(Msg::CreateAccount, &mut app);
+                assert!(s.form.queued, "the button says Creating");
+            }
+            let _ = s.update(answer, &mut app);
+            assert!(!s.busy() && !s.form.touched(), "signed in, and no password is kept");
+            match s.fault {
+                Some(Fault::AccountNotSaved(why)) => Some(why),
+                other => {
+                    assert_eq!(other, None);
+                    None
+                }
+            }
+        };
+        let whole = [(Field::Username, "rowan"), (Field::Password, "secret1"), (Field::Again, "secret1")];
+        let why = setup(&whole, true, kept()).expect("rowan's password was neither saved nor refused");
+        assert!(why.contains("sign in as maya"), "{why}");
+        assert!(setup(&whole[..1], false, kept()).is_some(), "the page went away while they typed");
+        assert_eq!(setup(&whole, true, own_server()).as_deref(), Some(OWN_SERVER_LOGIN));
+        assert_eq!(setup(&whole, true, unknown()).as_deref(), Some(LOGIN_UNKNOWN));
+        for answer in [kept(), own_server(), unknown()] {
+            assert_eq!(setup(&[], false, answer), None, "nothing was typed");
+        }
+
+        // Saved, and setup runs again later (Try Again on a card about the server): nothing was lost, so nothing is said.
+        let (mut s, _) = Setup::boot_at(home, None, false, false);
+        let mut app = test_app();
+        s.keep_on = Some(false);
+        s.stage = Stage::Account;
+        for (f, v) in whole {
+            let _ = s.update(Msg::AccountField(f, v.into()), &mut app);
+        }
+        let _ = s.update(Msg::CreateAccount, &mut app);
+        assert!(s.form.saving);
+        let _ = s.update(Msg::AccountSaved(Ok("rowan".into())), &mut app);
+        for answer in [Msg::LoginChecked(Ok(Some("rowan".into()))), unknown()] {
+            let _ = s.update(Msg::TryAgain, &mut app);
+            let _ = s.update(answer, &mut app);
+            assert!(!s.busy());
+            assert_eq!(s.fault, None, "rowan's password was saved");
+        }
     }
 
     /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish

@@ -4013,6 +4013,10 @@ impl App {
                 if let Load::Ready(l) = &mut self.turned_down {
                     l.retain(|d| d.track.video_id != t.video_id);
                 }
+                // Turned down on another device, its heart may still show here: that is no press to send after this.
+                if let Some(v) = &t.video_id {
+                    self.set_liked(v, false);
+                }
                 let said = self.toast(format!("{} can be recommended again", t.title));
                 Task::batch([said, self.take_back(*t, tapedeck_core::Event::Unlike)])
             }

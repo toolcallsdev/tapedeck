@@ -480,7 +480,7 @@ fn prepare(
     let fail = |e: LocalError| Fault::Failed(e.to_string());
     let env_text = std::fs::read_to_string(&p.env).ok();
     let lib = library
-        .or_else(|| env_text.as_deref().and_then(local::library_of))
+        .or_else(|| env_text.as_deref().and_then(|t| local::library_of(t, &home)))
         .unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
     // The person's own server may still be starting: the app reopened at login, or the server is being upgraded.
@@ -711,7 +711,7 @@ impl Setup {
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
             None => {
-                let existing = std::fs::read_to_string(&s.p.env).ok().as_deref().and_then(local::library_of);
+                let existing = std::fs::read_to_string(&s.p.env).ok().and_then(|t| local::library_of(&t, &s.home));
                 s.stage = Stage::Choose(Choice {
                     local: true,
                     folder: s.home.join("Music/Tapedeck"),
@@ -2658,6 +2658,9 @@ mod tests {
         let (s, _) = Setup::boot_at(home.clone(), None, false, false);
         let Stage::Choose(c) = &s.stage else { panic!("the first screen is up") };
         assert_eq!(c.existing.as_deref(), Some(music.as_path()), "the folder \"Get started\" uses");
+        if cfg!(windows) {
+            assert_eq!(local::library_of("TAPEDECK_LIBRARY=~\\Music\\navidrome", &home), Some(music.clone()));
+        }
         // Later launches read the file themselves. This copy has no server inside, so setup stops after the folder.
         assert!(prepare(p.clone(), home, None, None, None).is_err());
         assert!(music.is_dir());

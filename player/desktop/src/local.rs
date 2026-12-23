@@ -409,8 +409,9 @@ pub fn merge_env(existing: Option<&str>, library: &Path) -> String {
     out
 }
 
-pub fn library_of(env_text: &str) -> Option<PathBuf> {
-    env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(PathBuf::from)
+/// The music folder the env file names, `~` read as the home folder like the server does.
+pub fn library_of(env_text: &str, home: &Path) -> Option<PathBuf> {
+    env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(|v| expand_user(v, home))
 }
 
 /// The server goes to YouTube through a proxy (Settings, or `TAPEDECK_PROXY` set by hand).
@@ -2077,7 +2078,7 @@ fn data_to_trash(p: &Paths, home: &Path) -> Result<PathBuf, LocalError> {
 /// whose user does not exist is returned as it is.
 fn expand_user(v: &str, home: &Path) -> PathBuf {
     let Some(rest) = v.strip_prefix('~') else { return PathBuf::from(v) };
-    let (name, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (name, tail) = rest.split_at(rest.find(std::path::is_separator).unwrap_or(rest.len()));
     let base = if name.is_empty() { Some(home.to_path_buf()) } else { user_home(name) };
     match base {
         Some(b) => {
@@ -2528,7 +2529,7 @@ mod tests {
             merge_env(Some("# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\n"), Path::new("/m")),
             "# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\nTAPEDECK_LIBRARY=/m\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n"
         );
-        assert_eq!(library_of(&merge_env(None, Path::new("/m/T"))), Some(PathBuf::from("/m/T")));
+        assert_eq!(library_of(&merge_env(None, Path::new("/m/T")), Path::new("/h")), Some(PathBuf::from("/m/T")));
     }
 
     #[test]

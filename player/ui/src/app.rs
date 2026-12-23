@@ -4802,13 +4802,10 @@ impl App {
             Message::RetryPlay => {
                 self.toast = None;
                 self.toast_retry = None;
-                let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) else { return Task::none() };
-                self.row_errors.remove(&v);
                 self.jam_unhold();
-                self.audio.load(&self.client.stream_url(&v));
-                self.position = 0.0;
-                self.reported_playing = false;
-                Task::none()
+                // A new listen: a song that broke off has its end behind it already.
+                let fx = self.queue.replay();
+                self.run(fx)
             }
             Message::OfflineTick(now) => match self.offline {
                 Some(o) if !o.checking && now >= o.next => self.check_health_now(),

@@ -145,6 +145,22 @@ def test_a_song_downloaded_again_after_its_file_was_lost_plays_from_the_new_file
     assert [r["path"] for r in deck.library()] == [str(copy)], "one song, one entry in Downloads"
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens everything")
+def test_a_song_whose_old_folder_cannot_be_opened_is_downloaded_again(songs, monkeypatch, tmp_path):
+    deck = service.Deck("owner")
+    get(deck, A)
+    old, new = config.library(), tmp_path / "new"
+    new.mkdir()
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(new))
+    old.chmod(0)
+    try:
+        assert get(deck, A)["status"] == "done"
+        copy, = new.rglob("*.m4a")
+        assert deck.stream_source(A) == ("file", copy)
+    finally:
+        old.chmod(0o755)
+
+
 def test_the_copy_that_is_there_is_played_when_an_older_one_is_gone(songs, tmp_path):
     log, old, new = service.Deck("owner").log, tmp_path / "old.m4a", tmp_path / "new.m4a"
     for path in (old, new):

@@ -269,7 +269,7 @@ class Log:
         m = meta or {}
         copies = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchall()
         self.db.executemany("DELETE FROM files WHERE path=?",  # this file takes the place of a lost one
-                            [(r[0],) for r in copies if not Path(r[0]).exists()])
+                            [(r[0],) for r in copies if not os.path.exists(r[0])])
         self.db.execute("""INSERT OR REPLACE INTO files (job, video_id, spotify_id, path, created, title, artist, album,
                            album_id, cover) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                         (job, video_id, spotify_id, str(path), datetime.now(UTC).isoformat(), m.get("title"),

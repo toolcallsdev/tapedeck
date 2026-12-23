@@ -7743,6 +7743,48 @@ mod tests {
         assert_eq!(calls.borrow().seeks.len(), 1);
     }
 
+    /// The next song starts while the seek bar is held: the drag was for the song before, so letting go leaves this one alone.
+    #[test]
+    fn a_seek_drag_ends_with_its_song() {
+        use crate::social::Msg as So;
+        for (jam, moves_on) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, calls) = test_app();
+            if jam {
+                let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+            } else {
+                let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c")], 0));
+            }
+            let _ = app.update(crate::widgets::seek_moved(130.0));
+            assert_eq!(app.shown_position(), 130.0);
+            if jam {
+                let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 0.0)))));
+            } else {
+                play_to_the_end(&mut app, &calls);
+            }
+            assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+            // The pointer may still move before the button comes up.
+            if moves_on {
+                let _ = app.update(crate::widgets::seek_moved(131.0));
+            }
+            assert_eq!(app.shown_position(), app.position, "the bar shows the song that plays");
+            let seeks = calls.borrow().seeks.clone();
+            let asked = app.update(Message::SeekRelease).units();
+            assert_eq!((&calls.borrow().seeks, asked), (&seeks, 0), "the next song jumped (jam: {jam}, moved: {moves_on})");
+            // The next drag works as ever.
+            let _ = app.update(crate::widgets::seek_moved(20.0));
+            let _ = app.update(Message::SeekRelease);
+            assert_eq!(calls.borrow().seeks.last(), Some(&20.0));
+        }
+        // Repeat One starts the same song again: going back to that place is still what the hand is doing.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "c")], 0));
+        app.queue.set_repeat(Repeat::One);
+        let _ = app.update(crate::widgets::seek_moved(130.0));
+        play_to_the_end(&mut app, &calls);
+        let _ = app.update(Message::SeekRelease);
+        assert_eq!(calls.borrow().seeks, [130.0]);
+    }
+
     #[test]
     fn row_menus_act_on_their_row() {
         let (mut app, _) = test_app();
@@ -7760,6 +7802,19 @@ mod tests {
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Removed 2 files"));
         let _ = app.update(Message::Undone(Err("server said 409".into())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
+    }
+
+    /// Play next on a song Autoplay had picked makes it the listener's: the Queue page keeps it and the rest of the list under
+    /// "Next up", with their count, handles and Clear queue.
+    #[test]
+    fn play_next_on_an_autoplay_pick_keeps_the_list_under_next_up() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c"), song("c", "c")], 0));
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("p1", "c"), song("p2", "c")])));
+        assert_eq!(app.manual_upcoming(), 2);
+        let _ = app.update(Message::Enqueue(song("p2", "c"), true));
+        assert_eq!(app.manual_upcoming(), 3, "p2, b and c");
     }
 
     fn search_result() -> SearchAll {
@@ -8392,6 +8447,27 @@ mod tests {
         assert_eq!(calls.borrow().loads, loads + 1, "stuck on a song that had played");
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v2"));
         assert!(!app.row_errors.contains_key("v2"), "the next song was blamed for the last one's error");
+    }
+
+    /// It was not heard to the end, though: no "finish" is sent. A tick's requests can only be counted, and a clean end makes
+    /// one more.
+    #[test]
+    fn a_song_that_breaks_in_the_middle_is_not_finished() {
+        let sent = |error: Option<&str>| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList((0..6).map(|i| song(&format!("v{i}"), "c")).collect(), 0));
+            calls.borrow_mut().pos = 10.0; // of 200
+            let _ = app.update(Message::Tick(Instant::now()));
+            {
+                let mut c = calls.borrow_mut();
+                c.error = error.map(str::to_owned);
+                c.finished = true;
+            }
+            let sent = app.update(Message::Tick(Instant::now())).units();
+            assert_eq!(app.queue.current_index(), Some(1), "moves on either way");
+            sent
+        };
+        assert_eq!(sent(Some("stream error: connection lost: server said 502")) + 1, sent(None));
     }
 
     #[test]

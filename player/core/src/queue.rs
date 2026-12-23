@@ -696,6 +696,48 @@ mod tests {
         assert!(!q.next(45.0).iter().any(|e| matches!(e, Effect::Report(_, Event::Skip))));
     }
 
+    /// Next on the last song waits for Autoplay and people press it again: the song is left once, when the pick starts.
+    #[test]
+    fn next_on_the_last_song_is_one_skip_and_only_when_it_is_left() {
+        let skips = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Report(_, Event::Skip))).count();
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a")], 0, 0.0)).unwrap();
+        q.on_playing();
+        let mut fx = q.next(5.0);
+        fx.extend(q.next(6.0));
+        fx.extend(q.next(7.0));
+        fx.extend(q.autoplay_arrived(g, vec![song("b")]));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })), "{fx:?}");
+        assert_eq!(skips(&fx), 1, "{fx:?}");
+        // No pick came: this song was not left, and can still be heard to its end.
+        q.on_playing();
+        let mut fx = q.next(5.0);
+        fx.extend(q.autoplay_failed(g));
+        assert_eq!(fx, [Effect::Pause]);
+        // Autoplay is off and nothing follows: the song plays on.
+        q.set_autoplay(false);
+        assert!(q.next(6.0).is_empty());
+        // Repeat All, switched on while Next waits, goes on to the first song: this one is left then.
+        for failed in [false, true] {
+            let mut q = Queue::default();
+            let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+            q.on_playing();
+            let mut fx = q.next(5.0);
+            q.set_repeat(Repeat::All);
+            fx.extend(if failed { q.autoplay_failed(g) } else { q.autoplay_arrived(g, vec![song("c")]) });
+            assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 0, play: true, .. })), "{fx:?}");
+            assert_eq!(skips(&fx), 1, "{fx:?}");
+        }
+        // The last song was removed and the one before it started meanwhile: Autoplay's pick ends that one, not the listener.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 1, 0.0)).unwrap();
+        q.remove(1, true, 0.0);
+        q.on_playing();
+        let fx = q.autoplay_arrived(g, vec![song("c")]);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { index: 1, play: true, .. })), "{fx:?}");
+        assert_eq!(skips(&fx), 0, "{fx:?}");
+    }
+
     #[test]
     fn finish_reported_once_at_90_percent() {
         let mut q = Queue::default();
@@ -785,7 +827,7 @@ mod tests {
         q.set_autoplay(false);
         let fx = q.play_list(&[song("a")], 0, 0.0);
         assert!(fetch_gen(&fx).is_none());
-        assert_eq!(q.next(100.0), vec![Effect::Pause]);
+        assert_eq!(q.on_ended().last(), Some(&Effect::Pause));
         assert!(fetch_gen(&q.set_autoplay(true)).is_some());
         assert!(q.autoplay());
     }

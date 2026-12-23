@@ -6850,6 +6850,17 @@ mod tests {
         let _ = app.update(Message::TogglePlay);
         assert_eq!((calls.borrow().loads, calls.borrow().paused), (loads + 1, false));
         assert!(app.queue.is_fetching());
+        // The sleep timer stopped at the end of the last song. A change of speaker meanwhile makes the backend say
+        // "not finished" again; the song is over all the same.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        play_to_the_end(&mut app, &calls);
+        calls.borrow_mut().finished = false;
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!((calls.borrow().loads, calls.borrow().paused), (loads + 1, false));
     }
 
     #[test]
@@ -8312,6 +8323,16 @@ mod tests {
         assert_eq!(calls.borrow().loads, loads + 1, "Play did not load the failed song again");
         assert!(app.audio_playing());
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+        // The album's button tries it too, also when nothing follows it: the album has not ended.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+        let _ = app.update(Message::PlayRow(19));
+        fail(&mut app, &calls);
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::PagePlay);
+        assert_eq!((calls.borrow().loads, app.queue.current_index()), (loads + 1, Some(19)));
         // In a jam that button plays and pauses for everyone, so it goes on showing what the jam does.
         let (mut app, calls) = test_app();
         let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));

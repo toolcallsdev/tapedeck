@@ -1767,6 +1767,11 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
+    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
+    fn ask_if_refused(&self, e: &str) -> Task<Message> {
+        if e.contains("403") { self.load_whoami() } else { Task::none() }
+    }
+
     /// What this account may do here; a server without such a setting allows everything.
     pub(crate) fn may(&self) -> tapedeck_core::May {
         self.whoami.as_ref().and_then(|w| w.may).unwrap_or_default()
@@ -3902,7 +3907,7 @@ impl App {
                 if self.not_for_me.as_ref().is_some_and(|n| n.song.video_id == t.video_id) {
                     self.turn_back_up();
                 }
-                self.error_toast(format!("Not saved: {e}"), Message::NotForMe(t))
+                Task::batch([self.ask_if_refused(&e), self.error_toast(format!("Not saved: {e}"), Message::NotForMe(t))])
             }
             Message::NotForMeUndo => {
                 let Some((t, liked)) = self.turn_back_up() else { return Task::none() };
@@ -4398,7 +4403,7 @@ impl App {
                         Task::none()
                     }
                     (Ok(_), None) => self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned()),
-                    (Err(e), _) => self.toast(format!("Couldn't make a pairing code: {e}")),
+                    (Err(e), _) => Task::batch([self.ask_if_refused(&e), self.toast(format!("Couldn't make a pairing code: {e}"))]),
                 }
             }
             Message::PairTick => {
@@ -5516,8 +5521,9 @@ impl App {
         if e.starts_with("network") {
             self.go_offline();
         }
+        let ask = self.ask_if_refused(&e);
         set(self, e);
-        Task::none()
+        ask
     }
 
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
@@ -7923,6 +7929,9 @@ mod tests {
         // Encrypted on the web while music plays here: the next play is refused, so the app asks what it may open.
         assert_eq!(app.update(Message::Reported(0, None, Ok(()))).units(), 0);
         assert_eq!(app.update(Message::Reported(0, None, Err("server said 403".into()))).units(), 1);
+        // A page is refused for the same reason.
+        assert_eq!(app.update(Message::HistoryLoaded(0, Err("server said 500".into()))).units(), 0);
+        assert_eq!(app.update(Message::HistoryLoaded(0, Err("server said 403".into()))).units(), 1);
         let _ = app.update(Message::WhoAmILoaded(0, Ok(who(true))));
         assert_eq!(app.route, Route::Login);
         assert!(app.login.3.as_deref().is_some_and(|e| e.contains("encrypted")), "it says why: {:?}", app.login.3);

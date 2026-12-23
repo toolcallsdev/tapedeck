@@ -3269,6 +3269,92 @@ mod tests {
         assert_eq!(current_build(&p).as_deref(), Some("b2-x86_64"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn exp_windows_task_facts() {
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = paths(&tmp("exp"));
+        let t0 = Instant::now();
+        let log = std::cell::RefCell::new(String::new());
+        let say = |m: String| log.borrow_mut().push_str(&format!("EXP {:6.1}s {m}\n", t0.elapsed().as_secs_f32()));
+        let out = |o: io::Result<std::process::Output>| match o {
+            Ok(o) => format!("exit {:?} out={:?} err={:?}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+            Err(e) => format!("could not run: {e}"),
+        };
+        let base = Command::new("python").args(["-c", "import sys; print(sys.base_prefix)"]).output().unwrap();
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_owned();
+        let server = |dir: &Path| {
+            let c = Command::new("robocopy")
+                .args([base.as_str(), dir.to_str().unwrap(), "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/XD", "test", "__pycache__", "tcl", "Doc"])
+                .output();
+            say(format!("robocopy {base} -> {}: {}", dir.display(), out(c)));
+            let pkg = dir.join("Lib").join("site-packages").join("tapedeck");
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("__init__.py"), "").unwrap();
+            fs::write(
+                pkg.join("cli.py"),
+                "import http.server\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        b = b'{\"ok\":true,\"name\":\"tapedeck\"}'\n        self.send_response(200)\n        self.send_header('Content-Length', str(len(b)))\n        self.end_headers()\n        self.wfile.write(b)\ndef main(a):\n    http.server.ThreadingHTTPServer(('0.0.0.0', int(a[-1])), H).serve_forever()\n",
+            )
+            .unwrap();
+        };
+        server(&runtime_root(&p).join("b1"));
+        fs::create_dir_all(p.log.parent().unwrap()).unwrap();
+        point_current(&p, "b1").unwrap();
+        save_port(&p, 4551).unwrap();
+        let n = port(&p);
+        let state = || host::powershell(&host::task_script("Get-ScheduledTask")).unwrap_or("no answer".into()).trim().to_owned();
+        let up = |secs: u64| {
+            let t = Instant::now();
+            let r = wait_healthy(n, secs);
+            format!("healthy within {secs}s: {r:?} after {:.1}s, pids {:?}, state {:?}", t.elapsed().as_secs_f32(), win::listening_pids(n), state())
+        };
+        let kill = || {
+            let pid = win::listening_pids(n).first().map(u32::to_string).unwrap_or_default();
+            out(Command::new("taskkill").args(["/F", "/PID", &pid]).output())
+        };
+        say(format!("before anything: {:?}", state()));
+        say(format!("bootstrap: {:?}", bootstrap(&p)));
+        say(up(60));
+        say(format!("log: {}", fs::read_to_string(&p.log).unwrap_or_default()));
+        say(format!("/Run while it runs: {}", out(Command::new("schtasks").args(["/Run", "/TN", TASK]).output())));
+        say(up(1));
+        std::thread::sleep(Duration::from_secs(65)); // a trigger fires while it runs
+        say(format!("65 s later: {}", up(1)));
+        say(format!("CRASH while running: {}", kill()));
+        say(format!("after the crash: {:?}", state()));
+        say(up(100));
+        say(format!("STOP while it runs: {:?}", bootout_and_wait(&p)));
+        say(format!("after the stop: healthy {} state {:?}", healthy(n), state()));
+        say(format!("must stay off: {}", up(70)));
+        say(out(Command::new("schtasks").args(["/Query", "/TN", TASK, "/XML"]).output()));
+        say(format!("bootstrap: {:?}", bootstrap(&p)));
+        say(up(60));
+        say(format!("CRASH, then STOP at once: {}", kill()));
+        say(format!("stop: {:?}", bootout_and_wait(&p)));
+        say(format!("must stay off: {}", up(70)));
+        say(format!("bootstrap: {:?}", bootstrap(&p)));
+        say(up(60));
+        server(&runtime_root(&p).join("b2.staged"));
+        say(format!("UPDATE of the running server: {:?}", activate_runtime(&p, &Staged { build: "b2".into(), dir: runtime_root(&p).join("b2.staged") })));
+        say(format!("bootstrap: {:?}", bootstrap(&p)));
+        say(format!("current {:?}: {}", current_build(&p), up(60)));
+        say(format!("restart: {:?}", host::restart()));
+        say(up(60));
+        say(format!("DISABLED by hand while it runs: {}", out(Command::new("schtasks").args(["/Change", "/TN", TASK, "/DISABLE"]).output())));
+        say(format!("state {:?}", state()));
+        say(format!("remove: {:?}", remove_service(&p)));
+        say(format!("removed: healthy {} state {:?}", healthy(n), state()));
+        // The task as 0.6.0 made it: does RestartOnFailure bring a killed server back?
+        fs::write(&p.service, utf16_with_bom(&task_xml(&p, &runtime_dir(&p), &host::user(), false))).unwrap();
+        say(out(Command::new("schtasks").args(["/Create", "/TN", TASK, "/XML", p.service.to_str().unwrap(), "/F"]).output()));
+        say(out(Command::new("schtasks").args(["/Run", "/TN", TASK]).output()));
+        say(up(60));
+        say(format!("CRASH of a 0.6.0 task: {}", kill()));
+        say(up(130));
+        say(format!("remove: {:?}", remove_service(&p)));
+        panic!("EXPERIMENT\n{}", log.borrow());
+    }
+
     #[test]
     fn lan_ip_is_not_loopback() {
         if let Some(ip) = lan_ip() {

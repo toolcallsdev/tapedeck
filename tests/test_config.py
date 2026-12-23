@@ -1,5 +1,6 @@
 import os
 import pwd
+import socket
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,13 @@ def test_these_tests_have_a_home_and_a_data_folder_of_their_own():
     """Not those of whoever runs them: their history and their sign-ins are in there."""
     assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir)
     assert config.data_dir().is_relative_to(Path.home()) and config.env_path().is_relative_to(Path.home())
+
+
+def test_these_tests_reach_only_this_computer():
+    for host in ("music.youtube.com", b"music.youtube.com", "192.0.2.1"):
+        with pytest.raises(socket.gaierror, match="these tests reach only this computer"):
+            socket.create_connection((host, 443), timeout=1)
+    assert socket.getaddrinfo("127.0.0.1", 80) and socket.getaddrinfo("localhost", 80) and socket.getaddrinfo(None, 80)
 
 
 def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):

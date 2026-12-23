@@ -2623,7 +2623,7 @@ function importProgress(job) {
 let importTimer = null;
 async function importView() {
   clearTimeout(importTimer);
-  const live = fresh();
+  const live = fresh(), asked = TOKEN;
   const status = h("div", { class: "imp-status" });
   const note = h("p", { class: "muted imp-note", hidden: true });  // what an upload left out; progress polls don't touch it
   const zipIn = h("input", { type: "file", accept: ".zip,.xml,.json,.csv,.txt,application/zip", hidden: true, onchange: () => go([...zipIn.files]) });
@@ -2671,12 +2671,18 @@ async function importView() {
   }
   const here = () => live() && location.hash.startsWith("#/import");
   function show(job) {
-    if (!here() || (importSending && !(job && job.state === "matching"))) return;  // keep "still uploading" up
-    drop.hidden = job && job.state === "matching";
+    const matching = job && job.state === "matching";
+    if (matching) importTimer = setTimeout(poll, here() ? 1500 : 5000);
+    else if (job && TOKEN === asked) { loadPlaylists(); loadLibrary(); }  // it is over: Your Library has what came over
+    if (!here() || (importSending && !matching)) return;  // keep "still uploading" up
+    drop.hidden = matching;
     status.replaceChildren(job ? importProgress(job) : "");
-    if (job && job.state === "matching") importTimer = setTimeout(poll, 1500);
   }
-  async function poll() { try { show(await api("/api/my/import")); } catch { if (here() && TOKEN) importTimer = setTimeout(poll, 5000); } }
+  // Goes on after the page is left, until the import is over, the person signs out, or a new visit asks for itself.
+  async function poll() {
+    if (TOKEN !== asked || (!live() && location.hash.startsWith("#/import"))) return;
+    try { show(await api("/api/my/import")); } catch { importTimer = setTimeout(poll, 5000); }
+  }
   const guide = h("div", { class: "imp-guide" }, IMPORT_GUIDE.map((g) => h("section", { class: "box pad" },
     h("h2", { text: g.name }),
     h("ol", {}, g.steps.map((t) => h("li", { text: t }))),
@@ -2852,7 +2858,6 @@ function route() {
   view.className = `view v-${name}`;
   view.scrollTop = 0;
   showField();
-  clearTimeout(importTimer);
   clearTimeout(adminTimer);
   clearTimeout(activityTimer);
   pollBusy();  // the badge must also show jobs started elsewhere (an agent, another device)

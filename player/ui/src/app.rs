@@ -494,6 +494,8 @@ pub enum Message {
     /// "Retry now" on the offline banner.
     RetryNow,
     HealthChecked(Result<Health, String>),
+    /// Does the server still answer by itself? Asked when a proxy in front of it may have answered for it (the session).
+    StillThere(u64, bool),
     // List pages
     OpenMenu(Option<Menu>),
     RowAction(usize, RowAct),
@@ -1823,10 +1825,15 @@ impl App {
     }
 
     /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now. Or the session is over,
-    /// which a song's stream only gives as a number.
+    /// which a song's stream only gives as a number. A proxy answers 502 and the like for a server that is gone, and so does Tapedeck
+    /// when YouTube fails (500 is only ever its own): ask which.
     fn ask_if_refused(&mut self, e: &str) -> Task<Message> {
         if signed_out(e) {
             return self.session_over(SIGNED_OUT);
+        }
+        if e.contains("server said 5") && !e.contains("server said 500") && self.offline.is_none() {
+            let (c, session) = (self.client.clone(), self.session_gen);
+            return Task::perform(async move { c.health().await.is_ok() }, move |up| Message::StillThere(session, up));
         }
         if e.contains("403") || e.contains("401") { self.load_whoami() } else { Task::none() }
     }
@@ -5041,6 +5048,12 @@ impl App {
                     Task::none()
                 }
             },
+            Message::StillThere(session, up) => {
+                if !up && session == self.session_gen {
+                    self.go_offline();
+                }
+                Task::none()
+            }
             Message::OpenMenu(m) => {
                 self.menu = m;
                 // A playlist picker asks which playlists already hold its song, to tick them.
@@ -9203,6 +9216,25 @@ mod tests {
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// Behind Tailscale Serve, Caddy or nginx a server that is not running answers 502: it is away, as without them. Tapedeck says 502
+    /// too, when YouTube refuses. Then it is there: no banner, and Play works.
+    #[test]
+    fn a_502_is_the_server_being_away_unless_it_still_answers() {
+        for (health, away) in [("502 Bad Gateway", true), ("200 OK", false)] {
+            let (mut app, _) = test_app();
+            app.client = answering(health, serde_json::json!({ "ok": true, "name": "tapedeck" })).0;
+            for failed in [lists(&app, Err("server said 502".into())), Message::Reported(0, Err("server said 502".into()))] {
+                app.offline = None;
+                let asks = app.update(failed.clone());
+                assert!(app.offline.is_none(), "not before it is known: Play would do nothing");
+                for m in run(asks, 1) {
+                    let _ = app.update(m);
+                }
+                assert_eq!(app.offline.is_some(), away, "{failed:?}, and /api/health says {health}");
+            }
+        }
     }
 
     /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.

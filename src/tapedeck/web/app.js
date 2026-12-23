@@ -1721,6 +1721,7 @@ async function loadLibrary() {
   if (me && Array.isArray(me.top_artists)) {
     LIB.artists = me.top_artists.filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
+  if (LIB.filter && LIB.filter !== "playlists" && !LIB[LIB.filter].length) LIB.filter = null;  // its chip is gone as well, and nothing else would bring the rest back
   swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists }, true);
   renderLibrary();
   drawTiles();

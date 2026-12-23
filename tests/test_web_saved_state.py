@@ -30,7 +30,7 @@ def const(name: str) -> str:
 
 # The server and the parts of the page that only draw. Timers run when a test says so.
 PAGE = """
-const server = { likes: new Set(), playlists: [], items: [], job: null, up: true, saves: true };
+const server = { likes: new Set(), playlists: [], artists: [], items: [], job: null, up: true, saves: true };
 const held = [];
 const hold = (path) => { let go; held.push([path, new Promise((r) => { go = r; })]); return go; };  // the next answer to `path` waits for go()
 const song = (id = "harbour0000", title = id[0].toUpperCase() + id.slice(1).replace(/0+$/, "")) => ({ kind: "song", video_id: id, title, artists: ["Juno Vale"], liked: server.likes.has(id) });
@@ -47,7 +47,7 @@ async function fetch(path, opts = {}) {
     "/api/likes": [...server.likes].map((id) => song(id)), "/api/my/playlists/td-1": { id: "td-1", name: "Road trip", items: server.items },
     "/api/social/playlists": { with_me: [] }, "/api/health": { name: "tapedeck", host: "mac" }, "/api/backrooms": { connected: true },
     "/api/whoami": { scope: "owner", role: "owner", account: "maya", display_name: "Maya" },
-    "/api/profile": { playlists: [], top_artists: [] } }[path.split("?")[0]];
+    "/api/profile": { playlists: [], top_artists: server.artists } }[path.split("?")[0]];
   return { ok: true, status: 200, json: async () => structuredClone(answer) };
 }
 const settle = async () => { for (let k = 0; k < 40; k++) await new Promise((r) => setImmediate(r)); };
@@ -96,7 +96,7 @@ CODE = "".join(map(const, (
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
     "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "askLikes", "setOffline", "health", "checkHealth",
-    "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu",
+    "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu", "dropFeedCache", "dropPlays",
 )))
 
 
@@ -439,6 +439,31 @@ def test_the_next_person_to_sign_in_sees_all_of_their_library_and_only_their_hea
     console.log(JSON.stringify([maya, [sidebar, hearts[0].on]]));
     """)
     assert got == [[[], True], [["Liked Songs", "Downloads", "Gym"], False]]
+
+
+def test_your_library_shows_everything_again_when_the_artists_it_was_down_to_are_gone():
+    got = page("""
+    server.artists = [{ name: "Juno Vale", artist_id: "UC1" }];
+    start(); await settle();
+    LIB.filter = "artists"; renderLibrary();  // the Artists chip; it goes away with the last artist
+    const before = sidebar;
+    server.artists = [];
+    dropPlays(); await settle();  // the listening history was cleared
+    console.log(JSON.stringify([before, sidebar]));
+    """)
+    assert got == [["Juno Vale"], ["Liked Songs", "Downloads"]]
+
+
+@pytest.mark.parametrize("chip", ["playlists", "artists"])
+def test_your_library_keeps_the_chosen_kind_while_it_has_something(chip):
+    got = page("""
+    server.artists = [{ name: "Juno Vale", artist_id: "UC1" }];
+    start(); await settle();
+    LIB.filter = """ + json.dumps(chip) + """;
+    dropPlays(); await settle();  // one song was removed from the history
+    console.log(JSON.stringify(sidebar));
+    """)
+    assert got == (["Juno Vale"] if chip == "artists" else ["Liked Songs", "Downloads"])
 
 
 # Signing out as it is, in a browser that keeps what is saved for every tab.

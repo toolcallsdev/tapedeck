@@ -319,6 +319,29 @@ fn a_song_can_be_turned_down_and_taken_back() {
     assert!(d.app.card_menu.is_none() && d.app.queue.current().is_none());
 }
 
+/// The menu of a cover opens under the pointer, however far the page and the shelf are scrolled.
+#[test]
+fn the_menu_of_a_cover_opens_under_the_pointer() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    d.move_to(Point::new(800.0, 700.0));
+    for _ in 0..6 {
+        d.wheel(0.0, -60.0);
+    }
+    let card = d.find("listen-again1")[0];
+    let over = Point::new(card.center_x(), card.y - d.app.discover_view.0 - 80.0);
+    d.move_to(over);
+    let mut off = Vec::new();
+    for sideways in [0.0, 2.0 * (th::COVER_SHELF + 2.0 * th::CARD_PAD)] {
+        d.wheel(-sideways, 0.0);
+        d.settle();
+        d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+        let at = d.app.card_menu.as_ref().expect("the menu opened").1;
+        off.push((at - over).x.abs().max((at - over).y.abs()));
+        let _ = d.app.update(Message::CardMenu(None));
+    }
+    assert!(off.iter().all(|&px| px < 1.0), "px from the pointer, before and after the shelf moved: {off:?}");
+}
+
 /// "Don't recommend this" on the only song of a shelf takes that shelf away and changes nothing else on Home; Undo brings it
 /// back, also when Home was laid out in between.
 #[test]

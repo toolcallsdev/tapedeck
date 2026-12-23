@@ -420,6 +420,8 @@ struct CardState {
     on_play: Ease,
     /// What was pressed: `Some(true)` the play button, `Some(false)` the card.
     down: Option<bool>,
+    /// From a point on the page to where it is in the window: how far the page and the shelf are scrolled.
+    scrolled: Vector,
     clock: Clock,
 }
 
@@ -481,7 +483,7 @@ impl Widget<Message, Theme, Renderer> for Card<'_> {
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if over => {
                     if let (Some(f), Some(at)) = (&self.on_right, cursor.position()) {
-                        shell.publish(f(at));
+                        shell.publish(f(at + st.scrolled));
                         shell.capture_event();
                     }
                 }
@@ -550,6 +552,18 @@ impl Widget<Message, Theme, Renderer> for Card<'_> {
         } else {
             mouse::Interaction::None
         }
+    }
+    /// No overlay of its own: iced asks for one before it hands out events, and only here says how far all is scrolled.
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        _: Layout<'b>,
+        _: &Renderer,
+        _: &Rectangle,
+        t: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        tree.state.downcast_mut::<CardState>().scrolled = t;
+        None
     }
 }
 

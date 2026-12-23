@@ -161,11 +161,13 @@ test("the end: following stops, the song plays on, and the reason is said once",
   await settle();
   assert.equal(w.over, "host_left");
   assert.deepEqual([jam.on, audio.paused, audio.playbackRate, w.second], [false, false, 1, null]);
-  const again = rig();
-  again.jam.enter(again.state());
-  again.w.answers[0].reject(Object.assign(new Error("no"), { status: 404 }));
-  await settle();
-  assert.equal(again.w.over, "lost");
+  for (const status of [404, 403]) {  // gone, or the owner of the server no longer lets them use jams
+    const again = rig();
+    again.jam.enter(again.state());
+    again.w.answers[0].reject(Object.assign(new Error("no"), { status }));
+    await settle();
+    assert.deepEqual([again.jam.on, again.w.over], [false, "lost"], `${status}`);
+  }
 });
 
 test("starting a jam from the song already playing leaves the sound alone", () => {

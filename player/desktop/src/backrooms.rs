@@ -1177,7 +1177,9 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
                 let status = if OLD.load(Ordering::SeqCst) && line.starts_with("PATCH ") { "405 Method Not Allowed" } else { "200 OK" };
-                log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                if line != "GET /api/whoami" {
+                    log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                }
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             }
         });
@@ -1240,7 +1242,7 @@ mod tests {
 
     #[test]
     fn a_stale_check_or_a_disconnect_sends_nothing() {
-        let mut app = signed_in("https://friend.example");
+        let mut app = signed_in(&both(|_| ("200 OK", "{}")).0);
         let mut bridge = Bridge::new(&mut app, false);
         bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
         let first = run(bridge.sync(&mut app, false, false));
@@ -1335,6 +1337,7 @@ mod tests {
     }
 
     /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks status and body by a request's first line.
+    /// Without a status it hangs up.
     fn both(answer: fn(&str) -> (&'static str, &'static str)) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -1351,6 +1354,9 @@ mod tests {
                 let Some(line) = head.lines().next().map(|l| l.trim_end_matches(" HTTP/1.1").to_owned()) else { continue };
                 let (status, body) = answer(&line);
                 log.lock().unwrap().push(line);
+                if status.is_empty() {
+                    continue;
+                }
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
@@ -1440,6 +1446,60 @@ mod tests {
         let _ = run(bridge.controls(&mut app, Message::DisconnectBackrooms));
         let forget: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE /api/backrooms")).cloned().collect();
         assert_eq!(forget, [format!("DELETE /api/backrooms?linked={}", link_id(&link_at(&origin)))]);
+    }
+
+    /// A server keeps the link of its owner's account only and refuses everybody else's: they are not asked for it, and it stays here.
+    #[test]
+    fn only_the_servers_owner_is_asked_for_the_link() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static OWNER: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match line {
+            "GET /api/whoami" if OWNER.load(Ordering::SeqCst) => ("200 OK", r#"{"scope":"owner","account":"owner","role":"owner"}"#),
+            "GET /api/whoami" => ("200 OK", r#"{"scope":"owner","account":"rowan","role":"person"}"#),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        for (owner, own_computer, asked, sent) in [(false, false, false, 0), (false, true, false, 0), (true, false, true, 0), (true, true, false, 1)] {
+            OWNER.store(owner, Ordering::SeqCst);
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            if own_computer {
+                bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+            }
+            bridge.attach(&mut app, link_at(&origin));
+            settle(&mut bridge, &mut app);
+            let puts = seen.lock().unwrap().drain(..).filter(|l| l.starts_with("PUT ")).count();
+            assert_eq!((app.backrooms.as_ref().unwrap().asking.is_some(), puts), (asked, sent), "owner: {owner}, on the server's computer: {own_computer}");
+        }
+    }
+
+    /// Pause sharing pressed while the server can't be reached: until it hears of it, it shares what the phone plays.
+    #[test]
+    fn a_pause_the_server_did_not_get_is_sent_again() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static HEARD: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match ASKED.fetch_add(1, Ordering::SeqCst) {
+            0 => ("", ""),
+            2 => ("502 Bad Gateway", ""),
+            _ => {
+                HEARD.fetch_or(line.starts_with("PATCH "), Ordering::SeqCst);
+                ("200 OK", "{}")
+            }
+        });
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
+        bridge.share = None; // the server has its copy
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        for _ in 0..3 {
+            settle(&mut bridge, &mut app);
+        }
+        assert!(app.backrooms.as_ref().unwrap().paused && HEARD.load(Ordering::SeqCst), "Settings says paused, the server heard {:?}", seen.lock().unwrap());
+        let asked = seen.lock().unwrap().len();
+        settle(&mut bridge, &mut app);
+        assert_eq!(seen.lock().unwrap().len(), asked, "once it has heard, nothing more goes");
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.

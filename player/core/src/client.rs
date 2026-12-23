@@ -906,6 +906,32 @@ mod tests {
         hold.join().unwrap();
     }
 
+    /// A long playlist over a slow line takes longer than a hung server gets, but it never stops arriving.
+    #[test]
+    fn a_long_playlist_opens_over_a_slow_line() {
+        use std::io::{Read, Write};
+        let items: Vec<_> = (0..400).map(|i| json!({ "id": i, "slot": i as f64, "track": { "title": format!("Song {i}"), "video_id": format!("{i:011}") } })).collect();
+        let body = json!({ "id": "td-1", "name": "Long", "state": "ready", "items": items }).to_string().into_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]);
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            for part in body.chunks(body.len() / 12) {
+                if s.write_all(part).is_err() {
+                    return; // the app hung up: the assert below says so
+                }
+                std::thread::sleep(POLL_TIMEOUT / 6);
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("t".into())).unwrap();
+        let got = rt.block_on(c.my_playlist("td-1"));
+        server.join().unwrap();
+        assert_eq!(got.map(|p| p.items.len()).map_err(|e| e.to_string()), Ok(400));
+    }
+
     /// Typed without `http://`, an address used to parse as a scheme-only URL and the first API call panicked.
     #[test]
     fn addresses_without_a_scheme_get_http() {

@@ -9205,6 +9205,25 @@ mod tests {
         assert_eq!(calls.borrow().loads, 1);
     }
 
+    /// Behind Tailscale Serve, Caddy or nginx a server that is not running answers 502: it is away, as without them. Tapedeck says 502
+    /// too, when YouTube refuses. Then it is there: no banner, and Play works.
+    #[test]
+    fn a_502_is_the_server_being_away_unless_it_still_answers() {
+        for (health, away) in [("502 Bad Gateway", true), ("200 OK", false)] {
+            let (mut app, _) = test_app();
+            app.client = answering(health, serde_json::json!({ "ok": true, "name": "tapedeck" })).0;
+            for failed in [lists(&app, Err("server said 502".into())), Message::Reported(0, Err("server said 502".into()))] {
+                app.offline = None;
+                let asks = app.update(failed.clone());
+                assert!(app.offline.is_none(), "not before it is known: Play would do nothing");
+                for m in run(asks, 1) {
+                    let _ = app.update(m);
+                }
+                assert_eq!(app.offline.is_some(), away, "{failed:?}, and /api/health says {health}");
+            }
+        }
+    }
+
     /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.
     #[test]
     fn signing_in_at_a_new_address_ends_offline() {

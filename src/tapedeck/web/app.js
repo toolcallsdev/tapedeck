@@ -2899,6 +2899,7 @@ function setOffline(off) {
   if (banner.hidden === !off) return;
   banner.hidden = !off;
   document.body.classList.toggle("offline-on", off);  // moves the page below the banner
+  if (!off && !$("#app").hidden && view.querySelector(".empty.err")) route();  // the page that failed loads again
   if (off || !TOKEN) return;
   if (!ME) loadMe();  // start() asked for all of this once: a page opened while the server slept has none of it yet
   loadPlaylists();
@@ -2949,8 +2950,7 @@ function playAgain(at) {
 async function checkHealth() {
   if (!(await reachable())) return;  // still unreachable
   setOffline(false);
-  if (!$("#app").hidden && view.querySelector(".empty.err")) route();
-  else if (!$("#login").hidden) checkSetup();
+  if (!$("#login").hidden) checkSetup();
 }
 window.addEventListener("offline", () => setOffline(true));
 window.addEventListener("online", checkHealth);

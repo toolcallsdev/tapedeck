@@ -251,12 +251,15 @@ def test_a_song_waits_for_a_server_that_restarts(engine, proxy):
     assert got == {"away": {"banner": True, "streams": 1}, "sounds": True, "at": 100}
 
 
+# The health check finds the server back, or any other request the page makes gets through first.
+@pytest.mark.parametrize("first", ["await comesBack();", 'server.up = true; await api("/api/jams"); await settle(); await fiveSeconds();'],
+                         ids=["health check", "another request"])
 @proxied
-def test_a_page_opened_during_a_restart_loads_once_the_server_is_back(proxy):
+def test_a_page_opened_during_a_restart_loads_once_the_server_is_back(proxy, first):
     got = page("chromium", f"server.proxy = {json.dumps(proxy)}; server.up = false;" + """
     await api("/api/feed").catch(() => { broken.on = true; }); await settle();
     const away = !banner.hidden;
-    await comesBack();
+    """ + first + """
     return { away, pages, banner: !banner.hidden };
     """)
     assert got == {"away": True, "pages": 1, "banner": False}

@@ -57,7 +57,7 @@ impl Default for Covers {
         // ~400 covers: at 2x 160 px each is ~400 KB, so this is ~160 MB worst case. A large one is ~2.8 MB: ~110 MB more.
         Self {
             ready: LruCache::new(NonZeroUsize::new(400).unwrap()),
-            large: RefCell::new(LruCache::new(NonZeroUsize::new(40).unwrap())),
+            large: RefCell::new(LruCache::new(NonZeroUsize::new(400).unwrap())),
             pending: VecDeque::new(),
             in_flight: HashSet::new(),
             disk_in_flight: HashSet::new(),

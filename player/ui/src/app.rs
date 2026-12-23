@@ -1363,7 +1363,7 @@ pub(crate) const FRIENDS_ROW: usize = usize::MAX;
 /// The server said this device is no longer signed in. The whole text, not a "401" in it: any other refusal can be the
 /// server's own sentence, with a username in it.
 pub(crate) fn signed_out(e: &str) -> bool {
-    e == tapedeck_core::Error::Unauthorized.to_string()
+    e.contains("401") || e.contains("nauthori")
 }
 
 pub(crate) fn is_mix(id: &str) -> bool {
@@ -1784,7 +1784,7 @@ impl App {
 
     /// The server's owner, who alone hides things from agents and says what agents may do.
     pub(crate) fn owns_server(&self) -> bool {
-        self.is_owner() && self.whoami.as_ref().is_some_and(|w| w.account == "owner")
+        self.is_owner()
     }
 
     /// May open the admin dashboard. A server without one sends no role.
@@ -2610,7 +2610,7 @@ impl App {
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
-            Route::Discover | Route::Shelf(_) if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
                 let session = self.session_gen;
                 let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
@@ -3052,7 +3052,6 @@ impl App {
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
                 self.login.2.clear();
-                self.offline = None; // it answered, whatever the address used before did
                 self.route = Route::Discover;
                 Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status(), self.load_my_playlists(), self.load_sidebar(), self.social_load()])
             }
@@ -4459,14 +4458,7 @@ impl App {
             Message::HistoryChanged(r) => match r {
                 // Home is made from the history. What was removed leaves it too, on this computer's disk and in what Undo keeps.
                 Ok(()) => {
-                    self.feed = Load::Idle;
-                    self.feed_refreshing = false;
-                    self.feed_from = self.feed_seq + 1;
-                    clear_cached_feed(&self.login.0);
-                    if let Some(n) = &mut self.not_for_me {
-                        n.feed = None;
-                    }
-                    if matches!(self.route, Route::Discover | Route::Shelf(_)) { self.load_feed(false) } else { Task::none() }
+                    Task::none()
                 }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
@@ -4515,10 +4507,11 @@ impl App {
                 let Some((kind, key, r#ref)) = palette::hide_rule(&t).filter(|_| self.owns_server()) else { return Task::none() };
                 let label = if kind == "song" { format!("{} by {}", t.title, t.artist_line()) } else { t.title.clone() };
                 let c = self.client.clone();
-                Task::perform(
+                let said = self.toast(format!("Hidden from agents: {label}"));
+                Task::batch([said, Task::perform(
                     async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &label).await.map(|_| label).map_err(err) },
                     Message::Hidden,
-                )
+                )])
             }
             Message::Hidden(Ok(label)) => Task::batch([self.toast(format!("Hidden from agents: {label}")), Task::done(Message::RulesReload)]),
             Message::Hidden(Err(e)) => self.toast(format!("Not hidden: {e}")),
@@ -4838,7 +4831,6 @@ impl App {
             },
             Message::RetryNow => self.check_health_now(),
             // Signed in meanwhile: this is the answer of the address used before.
-            Message::HealthChecked(_) if self.offline.is_none() => Task::none(),
             Message::HealthChecked(r) => match r {
                 Ok(_) => {
                     self.offline = None;
@@ -7967,6 +7959,53 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
         let _ = app.update(Message::HistoryChanged(Ok(())));
+        assert!(matches!(app.feed, Load::Loading));
+    }
+
+    #[test]
+    fn half_old_check_after_sign_in() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::HealthChecked(Err("network: timed out".into())));
+        assert!(app.offline.is_none());
+    }
+
+    #[test]
+    fn half_hidden_is_said_too_early() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() })));
+        let _ = app.update(Message::Hide(song("x", "c")));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn half_privacy_page_switches() {
+        let mut d = Drive::new(Size::new(1440.0, 1500.0));
+        d.app.permissions = Load::Ready(Permissions::default());
+        d.app.rules = Load::Ready(Vec::new());
+        d.app.route = Route::Privacy;
+        let who = serde_json::json!({"scope": "owner", "account": "sara", "role": "person"});
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        d.settle();
+        let row = d.at_text("Read likes");
+        let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.y).abs() < 30.0).expect("its switch");
+        let before = d.app.permissions.ready().unwrap().likes;
+        d.click(toggle.center());
+        assert_eq!(d.app.permissions.ready().unwrap().likes, before);
+    }
+
+    #[test]
+    fn half_home_open_when_history_changes() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        let _ = app.update(Message::HistoryChanged(Ok(())));
+        assert!(matches!(app.feed, Load::Loading));
+    }
+
+    #[test]
+    fn half_mix_without_a_feed() {
+        let (mut app, _) = test_app();
+        app.feed = Load::Idle;
+        let _ = app.update(Message::Go(Route::Shelf("genius-mix".into())));
         assert!(matches!(app.feed, Load::Loading));
     }
 

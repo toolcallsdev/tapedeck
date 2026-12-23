@@ -474,10 +474,23 @@ pub fn owner_token(env_text: &str) -> Option<String> {
     env_value(env_text, "TAPEDECK_OWNER_TOKEN").filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
+/// The env file's text, `None` when there is no file yet. One that can't be read still holds the person's tokens and
+/// folders, so it is an error, never "no settings"; the words for another encoding are the server's own.
+pub fn read_env(p: &Paths) -> Result<Option<String>, LocalError> {
+    match fs::read_to_string(&p.env) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            Err(LocalError::Io(format!("{} is not saved as UTF-8. Open it in a text editor and save it as UTF-8", p.env.display())))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Write the env file (0600, folder 0700 on unix; on Windows it inherits the user profile's private ACL) after
 /// merging in the library folder.
 pub fn write_env(p: &Paths, library: &Path) -> Result<(), LocalError> {
-    let existing = fs::read_to_string(&p.env).ok();
+    let existing = read_env(p)?;
     let text = merge_env(existing.as_deref(), library);
     if let Some(dir) = p.env.parent() {
         fs::create_dir_all(dir)?;
@@ -2120,7 +2133,7 @@ pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
 /// agent's working folder). Refused when it is, or holds, the home folder, or when it is, holds or sits inside
 /// the music library.
 fn data_to_trash(p: &Paths, home: &Path) -> Result<PathBuf, LocalError> {
-    let env = fs::read_to_string(&p.env).unwrap_or_default();
+    let env = read_env(p)?.unwrap_or_default();
     let from_env = |key| env_value(&env, key).filter(|v| !v.is_empty()).map(|v| p.support.join(expand_user(v, home)));
     let data = from_env("TAPEDECK_DATA").unwrap_or_else(|| p.data.clone());
     let library = from_env("TAPEDECK_LIBRARY");

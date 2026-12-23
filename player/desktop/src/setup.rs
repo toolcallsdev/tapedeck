@@ -480,7 +480,7 @@ fn prepare(
     unpack: Option<Arc<Unpack>>,
 ) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
-    let env_text = std::fs::read_to_string(&p.env).ok();
+    let env_text = local::read_env(&p).map_err(fail)?;
     let saved = env_text.as_deref().and_then(|t| local::library_of(t, &home));
     let lib = library.or_else(|| saved.clone()).unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);

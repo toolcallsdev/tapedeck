@@ -421,19 +421,24 @@ function enqueue(t, next = false) {
     if (current().video_id === t.video_id) return toast(`Already playing: ${t.title}`);
     return toast(addToQueue([t]) ? `Added to queue: ${t.title}` : `Already in the queue: ${t.title}`);
   }
+  P.auto.delete(t.video_id);
   P.queue.splice(P.i + 1, 0, t);
   renderQueue();
   toast(`Playing next: ${t.title}`);
 }
 // The songs on their way, the playing one included. With Repeat: all, the ones that were played come again too.
 const coming = () => new Set((REPEAT === "all" && !jam.on ? P.queue : P.queue.slice(P.i)).map((t) => t.video_id));
-// Add to queue never makes a second copy: a song on its way stays where it is, and one that was played moves. Says how many it added.
+// Where Autoplay's picks start, from `from` on (without any: the end). A pick that someone added or moved is theirs: it leaves P.auto.
+const picksFrom = (from) => { const k = P.queue.findIndex((t, i) => i >= from && P.auto.has(t.video_id)); return k < 0 ? P.queue.length : k; };
+// Add to queue: before Autoplay's picks, which nobody chose. It never makes a second copy: a song on its way stays where it
+// is, and one that was played moves. Says how many it added.
 function addToQueue(list) {
   const on = coming(), add = list.filter((t) => t.video_id && !on.has(t.video_id)), ids = new Set(add.map((t) => t.video_id));
   const played = P.queue.splice(0, P.i).filter((t) => !ids.has(t.video_id));
   P.queue.unshift(...played);
   P.i = played.length;
-  P.queue.push(...add);
+  ids.forEach((id) => P.auto.delete(id));
+  P.queue.splice(picksFrom(P.i + 1), 0, ...add);
   renderQueue();
   return add.length;
 }
@@ -442,6 +447,7 @@ function moveInQueue(from, to) {
   if (from === to || from < 0 || to < 0 || from >= P.queue.length || to >= P.queue.length) return;
   if (jam.on) return jamDo(jam.move(from, to));
   const [t] = P.queue.splice(from, 1);
+  P.auto.delete(t.video_id);
   P.queue.splice(to, 0, t);
   if (P.i === from) P.i = to;
   else if (from < P.i && to >= P.i) P.i--;
@@ -621,8 +627,7 @@ renderRepeat();
 const SHUFFLE_KEY = "tapedeck.shuffle";
 let SHUFFLE = (() => { try { return localStorage.getItem(SHUFFLE_KEY) === "1"; } catch (e) { return false; } })();
 function mixFrom(from) {
-  const auto = P.queue.findIndex((t, k) => k >= from && P.auto.has(t.video_id)), end = auto < 0 ? P.queue.length : auto;
-  for (let i = end - 1; i > from; i--) {
+  for (let i = picksFrom(from) - 1; i > from; i--) {
     const j = from + Math.floor(Math.random() * (i - from + 1));
     [P.queue[i], P.queue[j]] = [P.queue[j], P.queue[i]];
   }
@@ -630,7 +635,7 @@ function mixFrom(from) {
 function setShuffle(on) {
   SHUFFLE = on;
   try { localStorage.setItem(SHUFFLE_KEY, on ? "1" : "0"); } catch (e) { /* private mode */ }
-  if (on) { P.order = P.queue.map((t) => t.video_id); mixFrom(P.i + 1); }
+  if (on) { P.order = P.queue.map((t) => t.video_id).filter((id) => !P.auto.has(id)); mixFrom(P.i + 1); }
   else if (P.order) {
     const place = (t) => { const k = P.order.indexOf(t.video_id); return k < 0 ? Infinity : k; };
     const rest = P.queue.splice(P.i + 1);

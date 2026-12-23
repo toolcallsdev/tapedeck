@@ -419,8 +419,8 @@ const api = () => new Promise((r) => { land = () => { r(PICKS); return new Promi
 
 def queue(js: str) -> dict:
     functions = ("enqueue", "enqueueAll", "addToQueue", "moveInQueue", "playNext", "topUp", "mixFrom", "setShuffle")
-    return run(const("current") + "\n" + const("plural") + "\n" + const("coming") + "\n" + "\n".join(map(fn, functions)) + QUEUE + "(async () => {" + js + """
-    console.log(JSON.stringify({ next: P.queue.slice(P.i + 1).map((t) => t.title).join(" "), playing: current().title, said: toasts.at(-1) })); })();""")
+    return run(const("current") + "\n" + const("plural") + "\n" + const("coming") + "\n" + const("picksFrom") + "\n" + "\n".join(map(fn, functions)) + QUEUE + "(async () => {" + js + """
+    console.log(JSON.stringify({ next: P.queue.slice(P.i + 1).map((t) => t.title).join(" "), playing: current().title, said: toasts.at(-1), copies: P.queue.length - new Set(P.queue).size })); })();""")
 
 
 @pytest.mark.parametrize("add,next_up,said", [
@@ -432,4 +432,21 @@ def queue(js: str) -> dict:
     ("jam.on = true; enqueueAll([harbour, meadow]);", "", "for the jam: Harbour"),
 ])
 def test_add_to_queue_brings_back_a_song_that_was_played(add, next_up, said):
-    assert queue(add) == {"next": next_up, "playing": "Meadow", "said": said}
+    assert queue(add) == {"next": next_up, "playing": "Meadow", "said": said, "copies": 0}
+
+
+@pytest.mark.parametrize("add,next_up", [
+    ("enqueue(paper); enqueue(tundra);", "Paper Tundra Pick1 Pick2 Pick3"),
+    ("enqueueAll([paper, tundra]);", "Paper Tundra Pick1 Pick2 Pick3"),
+    ("enqueue(PICKS[2], true); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # a pick you moved up is yours now
+    ("moveInQueue(5, 3); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),
+    ("P.queue.pop(); enqueue(PICKS[2], true); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # also when you had removed it before
+    ("P.i = 4; enqueue(PICKS[0]); enqueue(paper);", "Pick1 Paper Pick3"),  # and so is one you heard and asked for again
+    ("setShuffle(true); enqueue(paper); setShuffle(false);", "Paper Pick1 Pick2 Pick3"),
+])
+def test_what_you_add_plays_before_the_songs_autoplay_picked(add, next_up):
+    assert queue("topUp(); await land();" + add)["next"] == next_up
+
+
+def test_autoplays_picks_land_after_what_you_added():
+    assert queue("topUp(); enqueue(paper); await land();")["next"] == "Paper Pick1 Pick2 Pick3"

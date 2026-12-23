@@ -82,5 +82,6 @@ Filename: "{app}\tapedeck-player.exe"; Parameters: "--remove-server --quiet"; Fl
 [UninstallDelete]
 ; What the app's self-updater (update.rs) leaves between an update and the next launch.
 Type: files; Name: "{app}\tapedeck-player.exe.previous"
+Type: files; Name: "{app}\tapedeck-player.exe.new"
 Type: filesandordirs; Name: "{app}\resources.previous"
 Type: filesandordirs; Name: "{app}.new"

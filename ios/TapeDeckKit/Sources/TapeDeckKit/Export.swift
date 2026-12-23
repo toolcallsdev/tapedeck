@@ -4,9 +4,9 @@ import Foundation
 // `player/core/src/export.rs` does it.
 //
 // A zip goes as it is, streamed from disk: the server opens it (zips inside included). A folder, a few chosen files
-// or a single `Library.xml` send only the library files among them, never play history or videos, so an unpacked
-// Takeout folder with gigabytes of videos still uploads in a moment. Sizes and counts are checked from the file
-// system before anything is read.
+// or a single `Library.xml` send only the library files among them (Spotify's listening history is one of them), never
+// another service's play history or videos, so an unpacked Takeout folder with gigabytes of videos still uploads in a
+// moment. Sizes and counts are checked from the file system before anything is read.
 
 public enum Upload: Equatable, Sendable {
     /// A zip, streamed from disk as it is.
@@ -48,8 +48,9 @@ public enum Export {
     /// Files and folders looked at, and how deep, before a folder is called "not an export".
     static let entriesMax = 20_000
     static let depthMax = 12
-    /// Play history, searches and comments are never sent (the same list as the Mac app and the web page).
-    static let skip = ["streaming_history", "streaminghistory", "watch-history", "search-history", "play activity", "container activity", "comments"]
+    /// Other services' play history, searches and comments are never sent (the same list as the Mac app). Spotify's
+    /// listening history is: it counts in Recap.
+    static let skip = ["watch-history", "search-history", "play activity", "container activity", "comments"]
 
     static let tooMany = "That folder has too many files to be a music export. Choose the folder your music service sent you."
 

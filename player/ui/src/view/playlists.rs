@@ -15,11 +15,19 @@ pub(crate) fn missed_line(n: usize) -> String {
     if n == 1 { "1 song wasn't found on YouTube Music".to_owned() } else { format!("{n} songs weren't found on YouTube Music") }
 }
 
-/// "Matching songs… n of total" (or "n so far" when the total is unknown).
+/// "Matching songs… n of total" (or "n so far" when the total is unknown). `n` counts songs the person added too.
 pub(crate) fn matching_line(n: usize, total: Option<u32>) -> String {
     match total {
-        Some(t) => format!("Matching songs\u{2026} {n} of {t}"),
+        Some(t) => format!("Matching songs\u{2026} {} of {t}", n.min(t as usize)),
         None => format!("Matching songs\u{2026} {n} so far"),
+    }
+}
+
+/// Why an import has fewer songs than its link: Spotify's own limit, or Tapedeck's (`IMPORT_LIMIT` on the server).
+pub(crate) fn truncated_line(source: Option<&str>) -> &'static str {
+    match source {
+        Some("spotify") => "Spotify shows only the first 100 songs to apps without an account.",
+        _ => "Tapedeck imports only the first 1,000 songs of a playlist.",
     }
 }
 
@@ -172,9 +180,7 @@ impl App {
             .spacing(th::S12)
             .align_y(iced::Center)
             .into(),
-            Note::Truncated => {
-                w::t("Spotify shows only the first 100 songs to apps without an account.", th::BODY_SM, th::TEXT_3).into()
-            }
+            Note::Truncated => w::t(truncated_line(p.source.as_deref()), th::BODY_SM, th::TEXT_3).into(),
             Note::Missed(k) => {
                 let caret = if self.pl_missed { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                 button(row![w::t(missed_line(k), th::BODY_SM, th::TEXT_3), w::ico(caret, th::ICON_PAGER, th::TEXT_3)].spacing(th::S6).align_y(iced::Center))
@@ -201,6 +207,7 @@ mod tests {
         assert_eq!(missed_line(1), "1 song wasn't found on YouTube Music");
         assert_eq!(missed_line(3), "3 songs weren't found on YouTube Music");
         assert_eq!(matching_line(12, Some(50)), "Matching songs\u{2026} 12 of 50");
+        assert_eq!(matching_line(60, Some(50)), "Matching songs\u{2026} 50 of 50", "ten were there before the import");
         assert_eq!(matching_line(4, None), "Matching songs\u{2026} 4 so far");
     }
 }

@@ -252,6 +252,11 @@ pub async fn info_async(text: String) {
     let _ = AsyncMessageDialog::new().set_level(MessageLevel::Info).set_title("Tapedeck").set_description(text).show().await;
 }
 
+pub async fn warn_async(text: String) {
+    let _ = AsyncMessageDialog::new().set_level(MessageLevel::Warning).set_title("Tapedeck").set_description(text).show().await;
+}
+
+/// This and `warn` hold the window, and the music with it, until they are answered: only for when nothing plays.
 pub fn info(text: &str) {
     MessageDialog::new().set_level(MessageLevel::Info).set_title("Tapedeck").set_description(text).show();
 }

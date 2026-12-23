@@ -299,6 +299,9 @@ pub struct WhoAmI {
     /// Only this person's password opens their listening history; `None`: the server can't do that.
     #[serde(default)]
     pub history_encrypted: Option<bool>,
+    /// It is encrypted and this token doesn't open it (the server's own owner token): plays and likes are refused.
+    #[serde(default)]
+    pub history_locked: bool,
 }
 
 /// What an account may do beyond listening.
@@ -698,7 +701,7 @@ pub struct ImportStarted {
     /// Songs the link listed (the page shows "n of total" while matching).
     #[serde(default)]
     pub total: u32,
-    /// Spotify shows only the first 100 songs to apps without an account.
+    /// Songs were left out: Spotify shows apps without an account only the first 100, and Tapedeck takes at most 1,000.
     #[serde(default)]
     pub truncated: bool,
 }

@@ -468,7 +468,7 @@ async def r_my_playlist(request):
 
 async def r_my_playlist_import(request):
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"))), 201)
+    return ok(await _thread(lambda: deck(request).import_playlist(data.get("link"), data.get("into"))), 201)
 
 
 IMPORT_MAX = 4 * 1024 ** 3  # a Takeout zip with videos left in can be gigabytes; the library files are megabytes
@@ -787,7 +787,7 @@ def r_whoami(request):
     d = deck(request)
     out = {"scope": request.state.scope, "account": request.state.account, "username": None,
            "permissions": d.permissions(), "may": d.may(), "server_name": d.store.server_name() or settings.NAME, "role": "agent",
-           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted}
+           "display_name": None, "avatar": None, "history_encrypted": d.store.encrypted, "history_locked": d.store.locked}
     if request.state.scope == "owner":
         out.update(username=d.store.login_for(d.account), role=d.store.role(d.account), display_name=d.store.shown_name(),
                    avatar=avatar.url(d.account, d.store.avatar_version()))

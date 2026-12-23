@@ -18,6 +18,9 @@ pub struct Shared {
     state: Mutex<State>,
     ready: Condvar,
     pub cancel: AtomicBool,
+    /// A newer seek is waiting: a read that would have to wait for the download fails instead, so that the seek gets its
+    /// turn. Set and cleared together with the seek (`NativePlayer::seek`, `decode_track`).
+    pub interrupt: AtomicBool,
 }
 
 impl Shared {
@@ -26,6 +29,7 @@ impl Shared {
             state: Mutex::new(State { data: Vec::new(), total: None, done: false, error: None }),
             ready: Condvar::new(),
             cancel: AtomicBool::new(false),
+            interrupt: AtomicBool::new(false),
         }
     }
 }
@@ -259,7 +263,8 @@ impl Read for HttpSource {
         let mut s = self.shared.state.lock().unwrap();
         loop {
             if self.shared.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                // Not `ErrorKind::Interrupted`: that means "try again", which symphonia's packet read does without end.
+                return Err(io::Error::other("cancelled"));
             }
             let have = s.data.len() as u64;
             if self.pos < have {
@@ -274,6 +279,9 @@ impl Read for HttpSource {
                     Some(e) => Err(io::Error::other(e.clone())),
                     None => Ok(0),
                 };
+            }
+            if self.shared.interrupt.load(Ordering::Relaxed) {
+                return Err(io::Error::other("interrupted by a seek"));
             }
             s = self.shared.ready.wait_timeout(s, Duration::from_millis(100)).unwrap().0;
         }

@@ -514,7 +514,7 @@ function load(i, autoplay = true) {
       if (err.name === "AbortError") return;  // a newer load, or the sleep timer, stopped it: not a failure
       toast(plainError(err), true);
     });
-  } else { setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
+  } else { P.quiet = true; setPlayIcon(false); reportNow(); }  // cued, not playing: no "playing" event will say so
   renderNow();
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
 }

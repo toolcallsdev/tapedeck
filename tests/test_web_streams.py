@@ -394,3 +394,15 @@ def test_a_pause_in_a_jam_holds_when_the_jam_is_over(engine, pause, over):
     return {{ after, sounds: audio.sounds }};
     """, jam=JAM)
     assert got == {"after": {"jam": False, "sounds": False}, "sounds": True}, "silent until Play"
+
+
+@engines
+def test_a_paused_jam_stays_silent_when_the_server_is_back(engine):
+    got = page(engine, START + """
+    server.up = false; jam.enter(say({ index: 1, paused: true })); await settle();  // your own music played until you joined
+    await comesBack();
+    const back = audio.sounds;
+    await news({ paused: false });
+    return { back, ...together() };
+    """, jam=JAM)
+    assert got == {"back": False, "sounds": True, "held": False, "off": 0}, "until the jam goes on"

@@ -198,6 +198,27 @@ struct CameraPreview: UIViewRepresentable {
     final class Preview: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var rotationObserver: NSKeyValueObservation?
+
+        /// The app turns with an iPad, the camera's picture doesn't by itself. The coordinator knows the angle that keeps it
+        /// upright, but only while the layer is on screen.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            rotationObserver = nil
+            rotation = nil
+            guard window != nil, let camera = preview.session?.inputs.first as? AVCaptureDeviceInput else { return }
+            let rotation = AVCaptureDevice.RotationCoordinator(device: camera.device, previewLayer: preview)
+            // It reports on the main thread.
+            rotationObserver = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: .initial) { [weak self] rotation, _ in
+                let angle = rotation.videoRotationAngleForHorizonLevelPreview
+                MainActor.assumeIsolated {
+                    guard let connection = self?.preview.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+                    connection.videoRotationAngle = angle
+                }
+            }
+            self.rotation = rotation
+        }
     }
 
     func makeUIView(context: Context) -> Preview {

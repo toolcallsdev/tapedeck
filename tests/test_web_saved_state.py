@@ -180,6 +180,16 @@ def test_two_presses_that_were_not_saved_end_where_they_began():
     assert (got["heart"], got["server"], got["said"][2:]) == (False, False, ["error"])
 
 
+def test_an_empty_heart_likes_the_song_after_it_was_unliked_in_the_player():
+    got = pressed(True, """
+    const row = song();  // the same song on the page of its album: another answer of the server, so another object
+    toggleLike(t); await settle();  // the heart in the player, and the row's goes empty too
+    toggleLike(row);
+    """)
+    assert got["said"] == ["Removed from Liked Songs", "Added to Liked Songs"]
+    assert (got["heart"], got["shown"], got["server"]) == (True, True, True)
+
+
 # The health check finds the server back, or any other request the page makes gets through first.
 @pytest.mark.parametrize("first", ["later()", "api('/api/jams')"], ids=["health check", "another request"])
 def test_opened_while_the_server_sleeps_everything_is_there_when_it_wakes(first):

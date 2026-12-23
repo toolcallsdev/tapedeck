@@ -500,8 +500,8 @@ slider($("#volume"));
 slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
 const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
-const PRESSED = new Map();  // video id -> liked or not, as changed on this page: a list the server read before that doesn't undo it
-const isLiked = (t) => !!(t && (t.liked || LIKED.has(t.video_id)));
+const PRESSED = new Map();  // video id -> liked or not, as changed on this page: what the server answered before that doesn't undo it
+const isLiked = (t) => !!(t && (PRESSED.get(t.video_id) ?? (t.liked || LIKED.has(t.video_id))));
 // A name that leads somewhere: the artist's page, the album's.
 const linked = (href, text, cls = "") => (href ? h("a", { class: `quiet ${cls}`, href, text }) : h("span", { class: cls, text }));
 const artistLink = (t) => linked(t.artist_id && `#/artist/${t.artist_id}`, artistsOf(t));

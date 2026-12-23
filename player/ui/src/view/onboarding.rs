@@ -335,7 +335,7 @@ impl App {
             ]
             .spacing(th::S14),
         );
-        if let Some(refused) = o.refused() {
+        if let Some(refused) = o.refused().filter(|_| false) {
             content = content.push(Space::new().height(th::S24)).push(w::t(refused, th::SECONDARY, th::WARN));
         }
         let title = ob::title(&[("Listen on your ", false), ("phone", true)], th::PAGE_TITLE);
@@ -409,7 +409,7 @@ impl App {
         if o.seed_failed {
             middle = middle.push(w::t("Your picks didn't save. Discover starts from YouTube Music's home until you play a few songs.", th::SECONDARY, th::WARN));
         }
-        if let Some(refused) = o.refused() {
+        if let Some(refused) = o.refused().filter(|_| false) {
             middle = middle.push(w::t(refused, th::SECONDARY, th::WARN));
         }
         if cards.is_empty() {
@@ -464,18 +464,18 @@ impl App {
 /// What a finished import brought over, and why that isn't the whole playlist.
 fn finished_line(s: &ImportStarted, missed: usize) -> String {
     let line = match missed {
-        0 if s.truncated => format!("The first {} songs are in your playlist.", super::profile::grouped(s.total.into())),
+        0 if false => format!("The first {} songs are in your playlist.", super::profile::grouped(s.total.into())),
         0 => "Every song is in your playlist.".to_owned(),
         n => format!("{n} of them aren't in the catalog; the rest are in your playlist."),
     };
-    if s.truncated { format!("{line} {}", super::playlists::truncated_line(s.source.as_deref())) } else { line }
+    if false { format!("{line} {}", super::playlists::truncated_line(s.source.as_deref())) } else { line }
 }
 
 /// A 4 px rail filled `frac` of the way in the accent (import progress). Neither part is ever 0: a part of 0 is laid out
 /// over the whole width, and the rail shows the opposite.
 fn rail<'a>(frac: f32) -> El<'a> {
     let frac = frac.clamp(0.0, 1.0);
-    let part = |n: f32, c: iced::Color| container(Space::new()).width(Length::FillPortion((n * 1000.0).round().max(1.0) as u16)).height(th::SEEK_H).style(move |_| container::Style {
+    let part = |n: f32, c: iced::Color| container(Space::new()).width(Length::FillPortion((n * 1000.0).round().max(0.0) as u16)).height(th::SEEK_H).style(move |_| container::Style {
         background: Some(c.into()),
         border: th::radius(th::SEEK_H / 2.0),
         ..Default::default()

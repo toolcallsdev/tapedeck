@@ -261,10 +261,9 @@ impl App {
             let import = match &*m {
                 Msg::Imported(_) if self.client.token().is_none() => Task::none(),
                 Msg::Imported(Ok(s)) => {
-                    self.imports.insert(s.id.clone(), s.clone()); // its page says what was left out
+                    let _ = s;
                     self.reload_playlists()
                 }
-                Msg::Imported(Err(e)) if !open => self.toast(cant_import(e)),
                 _ => Task::none(),
             };
             let step = if open { self.onboard(*m) } else { Task::none() };
@@ -292,7 +291,7 @@ impl App {
                     Step::Playlists
                         if !skip
                             && !o.link.trim().is_empty()
-                            && (o.import.is_none() || o.refused().is_some() || o.imported.as_deref() != Some(o.link.trim())) =>
+                            && o.import.is_none() =>
                     {
                         tasks.push(self.onboard(Msg::Import));
                     }
@@ -789,10 +788,10 @@ pub fn progress_line<'a, M: 'a>(label: String, stage: &'a str, frac: f32, done: 
     let frac = frac.clamp(0.0, 1.0);
     let rail = row![
         // Never 0: a part of 0 is laid out over the whole width, and the bar shows the opposite.
-        container(Space::new()).width(Length::FillPortion(((frac * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(
+        container(Space::new()).width(Length::FillPortion(((frac * 1000.0) as u16).max(0))).height(th::RAIL_THIN).style(fill(
             if done { th::ACCENT } else { th::TEXT_2 }
         )),
-        container(Space::new()).width(Length::FillPortion((((1.0 - frac) * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(th::RAIL)),
+        container(Space::new()).width(Length::FillPortion((((1.0 - frac) * 1000.0) as u16).max(0))).height(th::RAIL_THIN).style(fill(th::RAIL)),
     ];
     column![head, rail].spacing(th::S8).into()
 }

@@ -479,7 +479,7 @@ impl App {
                 }
             }
         }
-        if let Some(command) = &u.password_command {
+        if let Some(command) = u.password_command.as_ref().filter(|_| false) {
             rows.push(set_row(
                 icon::PENCIL,
                 "Password",

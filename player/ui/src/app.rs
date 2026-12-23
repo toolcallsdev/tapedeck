@@ -7189,6 +7189,46 @@ mod tests {
         assert!(app.social.jam.is_none() && app.route == Route::Login);
     }
 
+    /// End or Leave while the server can't be reached: the jam goes on, so the app must not say that it is over.
+    #[test]
+    fn a_jam_the_server_did_not_end_is_not_called_ended() {
+        use crate::social::Msg as So;
+        use iced::futures::StreamExt;
+        use std::io::{Read, Write};
+        // Send the request for real and hand the app its answer.
+        let leave = |app: &mut App| {
+            let mut asks = iced_runtime::task::into_stream(app.update(so(So::Leave))).expect("leaving asks the server");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let answer = rt.block_on(async {
+                loop {
+                    if let iced_runtime::Action::Output(m) = asks.next().await.expect("an answer") {
+                        return m;
+                    }
+                }
+            });
+            let _ = app.update(answer);
+        };
+        for (role, said) in [("host", "You ended the jam for everyone."), ("guest", "You left the jam.")] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = || tapedeck_core::JamState { role: role.into(), ..jam_state(1, 0, true, 0.0) };
+            let _ = app.update(so(So::Entered(false, Ok(state()))));
+            leave(&mut app);
+            assert!(!toast_is(&app, said), "{role}: the server knows nothing of it");
+            // Its answer that the jam is over already, or that this person is out of it, is as good.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            app.client = Client::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = server.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                let body = r#"{"error":"You are not in this jam"}"#;
+                write!(socket, "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let _ = app.update(so(So::Entered(false, Ok(state()))));
+            leave(&mut app);
+            assert!(toast_is(&app, said), "{role}");
+        }
+    }
+
     /// A link copied beside this computer's own server started with 127.0.0.1: it opened nothing for whoever got it.
     #[test]
     fn a_copied_link_opens_on_other_devices() {

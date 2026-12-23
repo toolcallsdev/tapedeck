@@ -10,7 +10,7 @@ use iced::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tapedeck_core::{Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
+use tapedeck_core::{Error, Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
 
 /// The friends list reloads this often while it can be seen.
 pub const POLL_MS: u64 = 10_000;
@@ -149,7 +149,7 @@ pub enum Msg {
     CopyInvite,
     InviteBackrooms,
     Leave,
-    Left(bool),
+    Left(bool, Result<(), String>),
 }
 
 fn words<E: std::fmt::Display>(e: E) -> String {
@@ -717,9 +717,20 @@ impl App {
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
                 self.social.left = Some(id.clone());
-                Task::perform(async move { c.leave_jam(&id).await.ok() }, move |_| back(s_, Msg::Left(host)))
+                let leave = async move {
+                    match c.leave_jam(&id).await {
+                        // 404: it is over, or this person is out of it, already.
+                        Ok(_) | Err(Error::NotFound | Error::Said(404, _)) => Ok(()),
+                        Err(e) => Err(words(e)),
+                    }
+                };
+                Task::perform(leave, move |r| back(s_, Msg::Left(host, r)))
             }
-            Msg::Left(host) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
+            Msg::Left(host, Ok(())) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
+            Msg::Left(_, Err(e)) => {
+                self.social.left = None; // so the next poll leads back to it
+                self.toast(format!("You are still in the jam: {e}"))
+            }
         }
     }
 

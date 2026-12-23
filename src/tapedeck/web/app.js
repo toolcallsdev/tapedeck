@@ -1545,8 +1545,7 @@ const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot
 const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
 function resetPlaylists() {  // a new session starts with nothing of the last one on screen
   MINE.list = []; MINE.off = false;
-  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), ...(swrRead("lib", true) || {}) });
-  LIB.covers = new Map(LIB.covers);
+  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], ...(swrRead("lib", true) || {}) });
   LIKED.clear();
   NO.clear();
   document.body.classList.remove("no-playlists");
@@ -1571,8 +1570,8 @@ async function loadPlaylists() {
 
 // ---------- Your Library ----------
 // What it lists besides playlists: likes and downloads for their counts, albums from what is downloaded, and Profile, which
-// has the playlists' covers and the artists played most. The last answer is kept, so a reload shows it at once.
-const LIB = { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null };
+// has the artists played most. The last answer is kept, so a reload shows it at once.
+const LIB = { likes: null, owned: null, albums: [], artists: [], filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
   const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=500", "/api/profile"].map((u) => api(u).catch(() => null)));
@@ -1584,11 +1583,10 @@ async function loadLibrary() {
     for (const t of owned) if (t.album_id && t.album && !albums.has(t.album_id)) albums.set(t.album_id, { kind: "album", title: t.album, album_id: t.album_id, artists: t.artists, cover: t.cover });
     LIB.albums = [...albums.values()].slice(0, 60);
   }
-  if (me && Array.isArray(me.playlists)) {
-    LIB.covers = new Map(me.playlists.map((p) => [p.id, p.covers]));
-    LIB.artists = (me.top_artists || []).filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
+  if (me && Array.isArray(me.top_artists)) {
+    LIB.artists = me.top_artists.filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
-  swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists, covers: [...LIB.covers] }, true);
+  swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists }, true);
   document.querySelectorAll("[data-like]").forEach((b) => { if (b.dataset.like) setHeart(b, LIKED.has(b.dataset.like)); });
   renderLibrary();
   drawTiles();
@@ -1600,7 +1598,7 @@ function libraryRows() {
   if (!f || f === "playlists") {
     rows.push({ href: "#/library/likes", art: tile("heart", "liked"), name: "Liked Songs", menu: likedMenu, sub: LIB.likes ? `Playlist · ${plural(LIB.likes, "song")}` : "Playlist" },
       { href: "#/library/downloaded", art: tile("download-simple", "downloads"), name: "Downloads", menu: ownedMenu, sub: LIB.owned ? `On your server · ${plural(LIB.owned, "song")}` : "On your server" });
-    if (!MINE.off) rows.push(...shownPlaylists().map((p) => ({ href: `#/my/${p.id}`, pid: p.id, art: playlistArt(p.id), name: p.name, menu: (a) => openListMenu(a, p.id), sub: p.state === "importing" ? "Playlist · importing…" : `Playlist · ${plural(p.count || 0, "song")}` })),
+    if (!MINE.off) rows.push(...shownPlaylists().map((p) => ({ href: `#/my/${p.id}`, pid: p.id, art: mosaic(p.covers), name: p.name, menu: (a) => openListMenu(a, p.id), sub: p.state === "importing" ? "Playlist · importing…" : `Playlist · ${plural(p.count || 0, "song")}` })),
       ...SOCIAL.withMe.map((p) => ({ href: withMeHref(p), pid: p.id || p.code, art: mosaic(p.covers), name: p.name, menu: p.id ? (a) => openListMenu(a, p.id) : null, sub: `Playlist · ${p.by.name}` })));
   }
   if (!f || f === "albums") rows.push(...LIB.albums.map((t) => ({ href: `#/album/${t.album_id}`, art: art(t, 120), name: t.title, menu: (a) => openMenu(a, t), sub: `Album · ${artistsOf(t)}` })));
@@ -1803,7 +1801,6 @@ function mosaic(covers = [], size = 160) {
   if (covers.length < 4) return art({ cover: covers[0] }, size);
   return h("span", { class: "art four" }, covers.slice(0, 4).map((c) => art({ cover: c }, Math.max(80, size / 2))));
 }
-const playlistArt = (id, size) => mosaic(LIB.covers.get(id), size);
 const heart = (t) => { const b = h("button", { type: "button", class: "ico small heart", "data-like": t.video_id || "", "aria-label": `Like ${t.title}`, onclick: (e) => { e.stopPropagation(); toggleLike(t, b); } }, icon("heart")); setHeart(b, isLiked(t)); return b; };
 const isNow = (t) => !!(current() && t.video_id && current().video_id === t.video_id);
 // A play button that shows Pause while `plays()` is true and the music runs.
@@ -2030,7 +2027,7 @@ function drawTiles() {
   if (!box) return;
   const feed = feedNow(), list = [{ href: "#/library/likes", name: "Liked Songs", art: tile("heart", "liked"), play: () => playUrl("/api/likes", "Liked Songs"), menu: likedMenu }];
   if (LIB.owned) list.push({ href: "#/library/downloaded", name: "Downloads", art: tile("download-simple", "downloads"), play: () => playUrl("/api/library?limit=500", "Downloads"), menu: ownedMenu });
-  list.push(...shownPlaylists().slice(0, 4).map((p) => ({ href: `#/my/${p.id}`, name: p.name, art: playlistArt(p.id, 160), play: () => playUrl(`/api/my/playlists/${encodeURIComponent(p.id)}`, p.name), menu: (a) => openListMenu(a, p.id) })));
+  list.push(...shownPlaylists().slice(0, 4).map((p) => ({ href: `#/my/${p.id}`, name: p.name, art: mosaic(p.covers, 160), play: () => playUrl(`/api/my/playlists/${encodeURIComponent(p.id)}`, p.name), menu: (a) => openListMenu(a, p.id) })));
   for (const s of feed ? feed.shelves.filter((x) => isMix(x) && x.items.length) : []) list.push({ href: `#/mix/${encodeURIComponent(s.id)}`, name: s.title, art: art(s.items[0], 160), play: () => playAll(wanted(s.items), s.title), menu: (a) => showMenu(a, mixItems(s)) });
   const most = PHONE() ? 6 : 8, per = PHONE() || view.clientWidth < 820 ? 2 : 4, n = Math.min(list.length, most);
   box.replaceChildren(...list.slice(0, n > per ? Math.floor(n / per) * per : n).map((x) => h("div", { class: "tile-row", "data-from": x.name, ...tap(() => { location.hash = x.href; }), oncontextmenu: onRight(x.menu) }, x.art, h("b", { text: x.name }), bars(),
@@ -2301,7 +2298,7 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
     if (TOKEN !== asked) return;
     const same = !quiet && old && JSON.stringify(old) === JSON.stringify(d);
     swrWrite(key, d);
-    if (old && old.state === "importing" && d.state !== "importing") { loadPlaylists(); loadLibrary(); }  // its count and cover
+    if (old && old.state === "importing" && d.state !== "importing") loadPlaylists();  // its count and cover
     if (!live() || same) return;
     if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
     else draw(d);

@@ -241,9 +241,12 @@ def test_profile_endpoint(client, deck_env):
     assert client.put("/api/profile", headers=h(OWNER), json={"display_name": "  "}).status_code == 400
 
 
-def test_profile_has_the_covers_of_every_playlist(client):  # Your Library in the web and desktop apps takes them from here
+def test_every_playlist_comes_with_its_covers(client):  # Your Library in the web app draws them
     st = Store()
     for n in range(30):
         st.add_playlist_items(st.create_playlist(f"Mix {n}"), [_song(f"song{n:07d}", "Nights", "Frank Ocean")])
+    rows = client.get("/api/my/playlists", headers=h(OWNER)).json()
+    assert {x["name"]: x["covers"] for x in rows} == {f"Mix {n}": [f"https://lh3.googleusercontent.com/song{n:07d}=w60-h60"] for n in range(30)}
+    # Profile keeps to a few: the desktop app 0.6.0 loads all of Profile's covers ahead of the ones on screen.
     p = client.get("/api/profile", headers=h(OWNER)).json()
-    assert {x["name"]: len(x["covers"]) for x in p["playlists"]} == {f"Mix {n}": 1 for n in range(30)}
+    assert (len(p["playlists"]), p["playlist_count"]) == (12, 30)

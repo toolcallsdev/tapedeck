@@ -82,7 +82,7 @@ function loadWrapped() {
   wrappedLib = wrappedLib || new Promise((resolve, reject) => document.head.append(h("script", { src: "wrapped.js", onload: resolve, onerror: () => { wrappedLib = null; reject(new Error("Could not load your Wrapped")); } })));
   return wrappedLib;
 }
-const PROFILE = { period: "", years: [] };
+const PROFILE = { period: "", years: [], lists: 0 };  // lists: how many playlists you have; the page shows the last ones
 // The month menu: this month, then this year's earlier months, newest first ([label, "2026-12"]).
 function recapMonths(now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth() + 1;
@@ -104,24 +104,26 @@ function drawProfile(p) {
     catch (err) { toast(plainError(err), true); }
     finally { pick.disabled = false; pick.classList.remove("busy"); file.value = ""; }
   });
+  PROFILE.lists = p.playlist_count - GONE.size;
   const s = p.stats, lists = p.playlists.filter((l) => !GONE.has(l.id)), facts = [s.downloads ? `${plural(s.downloads, "song")} downloaded` : null, s.streak_days > 1 ? `${s.streak_days} days in a row` : null];
   const items = () => [["camera", p.avatar ? "Change photo" : "Add photo", () => file.click()], ["pencil-simple", "Edit name", () => editTitle(view.querySelector(".band h1"), p.display_name, "Display name", async (v) => { await api("/api/profile", { method: "PUT", body: { display_name: v } }); toast("Name saved"); await again(); })],
     ...(p.avatar ? [["trash", "Remove photo", async () => { try { await api("/api/profile/avatar", { method: "DELETE" }); await again(); } catch (err) { toast(plainError(err), true); } }]] : []), "hr", ["gear", "Settings", () => { location.hash = "#/settings"; }], ["clock-counter-clockwise", "Listening history", () => { location.hash = "#/library/history"; }]];
   const wrapped = h("section", { id: "wrapped", class: "wrapped" }), tops = h("div", {});
-  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: [h("span", { id: "own-count", text: plural(lists.length, "playlist") }), ...facts.filter(Boolean).map((x) => ` · ${x}`)], controls: [moreButton(p.display_name, (a) => showMenu(a, items()))] }), file, wrapped, tops,
+  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: [h("span", { id: "own-count", text: plural(PROFILE.lists, "playlist") }), ...facts.filter(Boolean).map((x) => ` · ${x}`)], controls: [moreButton(p.display_name, (a) => showMenu(a, items()))] }), file, wrapped, tops,
     ...(lists.length ? [h("section", { class: "shelf" }, sectionHead("Your playlists"), carousel(lists.map((l) => card({ id: l.id, title: l.name }, [], l.name, { picture: mosaic(l.covers, 320), sub: plural(l.count, "song"), go: `#/my/${l.id}`, play: () => playUrl(`/api/my/playlists/${encodeURIComponent(l.id)}`, l.name), plays: () => !!current() && P.from === l.name, menu: (a) => openListMenu(a, l.id) }))))] : []),
     ...(p.recent && p.recent.length ? [h("section", { class: "listed" }, sectionHead("Recently played", "", h("a", { class: "more-link", href: "#/library/history" }, "Show all")), songs(p.recent.map((x) => x.track || x), { alone: true, from: "Recently played", head: false, end: (t, i) => h("span", { class: "time", text: ago(p.recent[i].ts) }) }))] : []));
   drawWrapped(wrapped, tops, PROFILE.period || recapMonths()[0][1]);
   const img = pick.querySelector("img");
   if (img) hueOf(img, p.avatar, (rgb) => { if (rgb) view.querySelectorAll(".band, .stick").forEach((el) => el.style.setProperty("--hue", css(rgb))); });
 }
-// A playlist deleted from its card on Profile: the card goes, and the number at the top follows.
+// A playlist deleted while Profile is open: its card goes, and the number at the top follows.
 function takeOffProfile(id) {
+  const count = $("#own-count");
+  if (count) count.textContent = plural(--PROFILE.lists, "playlist");
   const el = [...view.querySelectorAll(".card")].find((x) => x.track && x.track.id === id);
   if (!el) return;
   const row = el.parentNode;
   el.remove();
-  $("#own-count").textContent = plural(row.childElementCount, "playlist");
   if (!row.childElementCount) row.closest(".shelf").remove();
 }
 // Wrapped for one period: This week · This month ▾ · This year ▾ (a year menu only when there is more than one).

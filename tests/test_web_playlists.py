@@ -98,31 +98,13 @@ const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set
 const band = (b) => [b], songs = (tracks, more) => ({ tracks: tracks.map((t) => t.title), ...more }), empty = () => ({ tracks: [] });
 const moreButton = (label, open) => ({ open }), showMenu = (a, items) => items, pick = (items, label) => items.find((x) => x[1] === label)[2]();
 const editTitle = (title, now, label, fn) => { save = fn; }, loadingBand = () => [{ title: "loading" }], allowed = () => true, only = () => [];
-const [h, art, mosaic, byLine, songsAndTime, shuffleButton, roundButton, fillButton, backButton, failed, toast] = Array(11).fill(nothing);
-const asked = [], loadPlaylists = () => asked.push("playlists"), loadLibrary = () => asked.push("library");
+const [h, art, mosaic, byLine, songsAndTime, shuffleButton, roundButton, fillButton, backButton, failed, toast, loadPlaylists] = Array(12).fill(nothing);
 """
 
 
 def playlist_page(js: str):
     parts = [const("fresh"), const("RENAME"), const("openPlaylistId"), fn("listItems"), fn("vMyPlaylist"), fn("renameHere")]
     return run(PLAYLIST_PAGE + "\n".join(parts) + "\n(async () => {" + js + "\nprocess.exit(); })();")
-
-
-@needs_node
-def test_your_library_is_read_again_when_an_import_is_complete():  # or its row says "importing…" and has no cover
-    got = playlist_page("""
-    list.state = "importing";
-    await vMyPlaylist("td-1");
-    asked.length = 0;
-    await vMyPlaylist("td-1", true);
-    const during = [...asked];
-    list.state = "ready";
-    await vMyPlaylist("td-1", true);
-    const after = asked.splice(0);
-    await vMyPlaylist("td-1", true);
-    console.log(JSON.stringify({ during, after, later: asked }));
-    """)
-    assert got == {"during": [], "after": ["playlists", "library"], "later": []}
 
 
 @needs_node
@@ -175,3 +157,41 @@ def test_your_own_playlists_do_not_wait_for_the_backrooms():
     }, 20);
     """)
     assert got == {"first": ["Morning"], "then": ["New playlist", "Morning"], "hash": "#/my/td-2"}
+
+
+# Your Library while playlists come in. `answers` are the server's, one for each time it is asked (null: no answer);
+# later() runs the timers. rows() are the playlists as Your Library lists them.
+LIBRARY = """
+let TOKEN = "t", answers = [], timerId = 0;
+const timers = new Map();
+const LIB = { filter: "playlists" }, GONE = new Map(), SOCIAL = { withMe: [] }, asked = [];
+const document = { body: { classList: { toggle() {} } } }, drawTiles = () => {}, tile = () => null, mosaic = (covers) => covers, likedMenu = null, ownedMenu = null, withMeHref = (p) => p.id;
+const setTimeout = (f) => { timers.set(++timerId, f); return timerId; }, clearTimeout = (id) => timers.delete(id);
+const settle = async () => { for (let k = 0; k < 10; k++) await new Promise((r) => setImmediate(r)); };
+const later = async () => { const due = [...timers.values()]; timers.clear(); for (const f of due) f(); await settle(); };
+const loadWithMe = async () => { asked.push("shared"); };
+const api = async () => {
+  asked.push("yours");
+  const got = answers.shift();
+  if (!got) throw new Error("no answer");
+  return [{ id: "td-1", name: "Road trip", created: 1, ...got }];
+};
+let shown = null;
+const rows = () => libraryRows().slice(2).map((r) => [r.sub, r.art]), renderLibrary = () => { shown = rows(); };
+"""
+
+
+def library(js: str):
+    parts = [const("MINE"), const("shownPlaylists"), const("plural"), fn("loadPlaylists"), fn("libraryRows")]
+    return run(LIBRARY + "\n".join(parts) + "\n(async () => {" + js + "\nprocess.exit(); })();")
+
+
+@needs_node
+def test_a_playlist_has_its_cover_in_your_library_as_soon_as_it_is_read():  # a YouTube Music link is often in at the first look
+    got = library("""
+    answers = [{ state: "ready", count: 8, covers: ["a", "b"] }];
+    await loadPlaylists();
+    await settle();
+    console.log(JSON.stringify({ shown, again: timers.size }));
+    """)
+    assert got == {"shown": [["Playlist · 8 songs", ["a", "b"]]], "again": 0}

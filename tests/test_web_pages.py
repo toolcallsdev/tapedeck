@@ -173,7 +173,7 @@ const choose = (label) => view.querySelector(".more").items().find((x) => x[1] =
 const songs = (tracks) => h("div", {}, tracks.map((t) => h("p", { class: "song", text: t.title })));
 const rows = () => view.querySelectorAll(".song").map((x) => x.textContent);
 const [mosaic, art, songsAndTime, shuffleButton, roundButton, backButton, fillButton] = Array(7).fill(nothing);
-const [loadPlaylists, loadLibrary, toast, failed] = Array(4).fill(nothing);
+const [loadPlaylists, toast, failed] = Array(3).fill(nothing);
 """
 IMPORT_PAGE = [IMPORTING, const("openPlaylistId"), const("RENAME"), *map(fn, ("listItems", "vMyPlaylist", "renameHere", "editTitle", "askDelete"))]
 
@@ -214,11 +214,11 @@ def test_a_playlist_can_be_renamed_from_your_library_while_its_songs_come_in():
     assert got == ["Summer", ["Harbour", "Lantern"]]
 
 
-# Profile over a server with two playlists. later(): the 5 seconds of Undo are over, and the server is asked to delete.
+# Profile over a server with two playlists, and `more` that it only counts. later(): the 5 seconds of Undo are over, and the server is asked to delete.
 PROFILE = """
 const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set(k, v), $ = (sel) => view.querySelector(sel);
-let lists = [{ id: "td-2", name: "Quiet", count: 3 }, { id: "td-1", name: "Road trip", count: 8 }], refuses = false, timers = [];
-const api = async () => structuredClone({ display_name: "Maya", role: "person", stats: { downloads: 9 }, playlists: lists, recent: [] });
+let lists = [{ id: "td-2", name: "Quiet", count: 3 }, { id: "td-1", name: "Road trip", count: 8 }], refuses = false, timers = [], more = 0;
+const api = async () => structuredClone({ display_name: "Maya", role: "person", stats: { downloads: 9 }, playlist_count: lists.length + more, playlists: lists, recent: [] });
 const fetch = async (url) => {
   if (!refuses) lists = lists.filter((l) => !url.endsWith(l.id));
   return { ok: !refuses, json: async () => ({ error: "not now" }) };
@@ -252,9 +252,28 @@ def test_a_playlist_deleted_from_its_card_leaves_profile_at_once(refuses, after)
     const after = seen();
     const opened = vProfile(), remembered = seen()[1].includes("Road trip");  // before the server answers
     await opened;
-    deletePlaylist({{ id: "td-2", name: "Quiet" }});
-    deletePlaylist({{ id: "td-1", name: "Road trip" }});
+    for (const l of lists) deletePlaylist(l);
     console.log(JSON.stringify({{ during, back, after, remembered, none: seen() }}));
     """)
     left = ["1 playlist · 9 songs downloaded", ["Your playlists", "Quiet"]]
     assert got == {"during": left, "back": left, "after": after, "remembered": refuses, "none": ["0 playlists · 9 songs downloaded", []]}
+
+
+def test_profile_counts_every_playlist_though_it_shows_the_last_ones():
+    profile = [m[0] for m in re.finditer(r"^(?:async )?function \w*Profile\(.*?^}$", PEOPLE, re.MULTILINE | re.DOTALL)]
+    parts = [const(n) for n in ("GONE", "DELETE_UNDO_MS", "openPlaylistId", "deleteRequest", "tap", "hrefOf", "plural", "routeName")]
+    parts += [fn(n) for n in ("showing", "card", "sectionHead", "deletePlaylist", "sendDelete")]
+    got = page([PROFILE, *parts, *profile], """
+    more = 18;
+    await vProfile();
+    const counts = [seen()[0]];
+    deletePlaylist({ id: "td-1", name: "Road trip" });
+    counts.push(seen()[0]);
+    await later();
+    deletePlaylist({ id: "td-7", name: "One without a card here" });
+    counts.push(seen()[0]);
+    await vProfile();
+    counts.push(seen()[0]);
+    console.log(JSON.stringify(counts.map((x) => x.split(" ")[0])));
+    """)
+    assert got == ["20", "19", "18", "18"]

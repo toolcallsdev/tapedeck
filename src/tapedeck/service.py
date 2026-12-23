@@ -57,6 +57,7 @@ PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{22})$")
 LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen without its key
 RECENT_ROW = 20  # songs in Discover's Recently played
+PROFILE_PLAYLISTS = 12  # with covers; my_playlists has them all. The desktop app 0.6.0 loads these ahead of the covers on screen
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
 _visitor: Visitor | None = None
@@ -1201,7 +1202,9 @@ class Deck:
     # ---- Tapedeck's own playlists (owner and people, never agents) ---------------------------
     def my_playlists(self, has: str | None = None) -> list[dict]:
         self._owner_only("playlists")
-        return self.store.playlists(has)
+        lists = self.store.playlists(has)
+        covers = self.store.playlist_covers_many([p["id"] for p in lists])
+        return [{**p, "covers": covers[p["id"]]} for p in lists]
 
     def create_playlist(self, name) -> dict:
         self._owner_only("playlists")
@@ -1452,8 +1455,9 @@ class Deck:
         _fetch_portraits(self.ytm, top, pool=self.runtime.io_pool())
         # The owner's library is the whole library; a person counts only the songs their own downloads saved.
         downloads = self.log.count() if self.admin else self.log.count_for(self.account)
-        lists = s.playlists()  # all of them: Your Library has its covers from here
-        covers = s.playlist_covers_many([p["id"] for p in lists])
+        lists = s.playlists()
+        shown_lists = lists[:PROFILE_PLAYLISTS]
+        covers = s.playlist_covers_many([p["id"] for p in shown_lists])
         return {"account": self.account, "username": username,
                 "display_name": s.shown_name(), "owner": self.admin,
                 "role": s.role(self.account), "avatar": avatar.url(self.account, s.avatar_version()),
@@ -1463,7 +1467,7 @@ class Deck:
                 "top_songs": s.top_songs_since(now - 30 * 86400, 5),
                 "playlist_count": len(lists),
                 "playlists": [{"id": p["id"], "name": p["name"], "count": p["count"], "source": p["source"],
-                               "state": p["state"], "covers": covers.get(p["id"], [])} for p in lists],
+                               "state": p["state"], "covers": covers.get(p["id"], [])} for p in shown_lists],
                 "recent": s.recent_songs(5)}
 
     def set_profile(self, data) -> dict:

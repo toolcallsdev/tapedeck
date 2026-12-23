@@ -11,7 +11,7 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import server, service, stream
+from tapedeck import cli, server, service, stream
 from tapedeck.library import Log
 from tapedeck.server import create_app
 
@@ -58,6 +58,19 @@ def test_an_age_restricted_song_is_not_youtube_blocking_the_server(client, youtu
     r = client.get(f"/api/stream/{SONG}", headers=H)
     assert (r.status_code, r.json()["blocked"]) == (503, True)
     assert switches == [["switch-vpn", "now"]] and client.get("/api/status", headers=H).json()["youtube"]["youtube"] is False
+
+
+def test_the_youtube_check_reports_a_bot_check(client, youtube_refuses, monkeypatch, capsys):
+    switches = youtube_refuses(BOT)
+    with pytest.raises(SystemExit) as stop:
+        cli.cmd_check_stream(None)
+    assert (stop.value.code, capsys.readouterr().out) == (1, "BLOCKED: YouTube bot check\n")
+    assert switches == []  # the command only looks: the script that switches the VPN runs it
+
+    monkeypatch.setitem(service._health, "switch_requested", time.time() - 16 * 60)  # a bot check may switch again by now
+    r = client.post("/api/check-stream", headers=H)
+    assert (r.status_code, r.json()) == (200, {"youtube": False, "detail": "YouTube bot check"})
+    assert switches == [["switch-vpn", "now"]]
 
 
 def _refused():

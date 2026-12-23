@@ -29,6 +29,7 @@ VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 CHECK_VIDEO = "MX7FSAnRPug"  # a stable, ordinary song used to test that YouTube audio is reachable
 BLOCKED_TRIGGER_EVERY = 2 * 3600
 BOT_CHECK_TRIGGER_EVERY = 15 * 60  # a bot-flagged exit refuses every song, so don't wait two hours to move
+BOT_CHECK = "YouTube bot check"  # the health detail that says so
 PREFETCH_MAX = 32
 PREFETCH_WORKERS = 2  # each lookup takes YouTube ~2-3 s; two at a time keeps it gentle
 
@@ -179,14 +180,12 @@ class StreamManager:
         with self._health_lock:
             self._health.update(youtube=ok, at=time.time(), detail=detail or ("ok" if ok else "refused"))
         if not ok:
-            self._request_vpn_switch()
+            self._request_vpn_switch(every=BOT_CHECK_TRIGGER_EVERY if detail == BOT_CHECK else BLOCKED_TRIGGER_EVERY)
 
     def note_bot_check(self, video_id: str) -> None:
         """YouTube asked for a sign-in: the exit is flagged, so ask for another one now (at most every 15 minutes)."""
         logger.warning("YouTube bot check on %s; asking for another VPN exit", video_id)
-        with self._health_lock:
-            self._health.update(youtube=False, at=time.time(), detail="YouTube bot check")
-        self._request_vpn_switch(every=BOT_CHECK_TRIGGER_EVERY)
+        self.note_stream(False, BOT_CHECK)
 
     def _request_vpn_switch(self, every: float = BLOCKED_TRIGGER_EVERY) -> None:
         """Run TAPEDECK_ON_STREAM_BLOCKED (e.g. kick the VPN auto-switch job), at most once per `every` seconds."""
@@ -238,7 +237,9 @@ class StreamManager:
                              proxies=config.proxies())
                 codes.append(r.status_code)
             ok, detail = all(c == 206 for c in codes), f"audio fetch {codes}"
-        except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError, Unreachable) as e:
+        except stream.Blocked:
+            ok, detail = False, BOT_CHECK
+        except (requests.RequestException, yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError, Unreachable, stream.Gone) as e:
             ok, detail = False, f"{type(e).__name__}: {config.scrub_proxy_secrets(str(e))[:160]}"
         with self._health_lock:
             self._health.update(youtube=ok, at=time.time(), detail=detail)

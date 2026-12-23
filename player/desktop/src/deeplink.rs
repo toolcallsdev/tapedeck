@@ -81,9 +81,11 @@ fn primary(dir: &Path, raw: &str, tx: Sender) -> io::Result<bool> {
     file.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-    let mut f = file.open(endpoint)?;
-    f.write_all(&listener.local_addr()?.port().to_be_bytes())?;
-    f.write_all(&key)?;
+    let port = listener.local_addr()?.port().to_be_bytes();
+    // Without it (a full disk) only links from a second launch can't get here: no reason not to open.
+    if let Err(e) = file.open(endpoint).and_then(|mut f| f.write_all(&port).and_then(|()| f.write_all(&key))) {
+        eprintln!("tapedeck:// links can't reach this player: {e}");
+    }
     std::thread::spawn(move || {
         let _lock = lock;
         for mut socket in listener.incoming().flatten() {
@@ -265,6 +267,17 @@ mod tests {
         assert!(primary(&dir, "", tx.clone()).unwrap());
         assert!(!primary(&dir, "tapedeck://play/dQw4w9WgXcQ?t=42", tx).unwrap());
         assert!(matches!(iced::futures::executor::block_on(rx.next()), Some(Some(DeepLink::Play { seconds: 42, .. }))));
+    }
+
+    /// `player.ipc` only hands a second launch's link to the first one: on a full disk, where it can't be written, the app
+    /// still opens. (A folder in its place makes the same open fail.)
+    #[test]
+    fn the_app_opens_when_the_file_for_links_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("tapedeck-ipc-full-{}", std::process::id()));
+        fs::create_dir_all(dir.join("player.ipc")).unwrap();
+        let (tx, _rx) = unbounded();
+        let first = primary(&dir, "", tx);
+        assert!(matches!(first, Ok(true)), "the only player running did not open: {first:?}");
     }
 
     /// CI only (it writes this user's tapedeck:// handler): what registering the handler costs each start.

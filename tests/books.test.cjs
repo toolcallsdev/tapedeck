@@ -156,7 +156,7 @@ test("while the newer place is asked for, the old one is not told", () => {
 // ---- the page around the player: what it asks the server, and when (playBook, catchUp, keepPlace) ----
 function page() {
   const w = { calls: [], answers: {}, toasts: [], loads: [], timers: [] }, audio = { paused: true, error: null };
-  const P = { queue: [], i: -1 }, B = { on: false, book: null, moves: 0, sought: [], held: [], hold(v) { this.held.push(v); }, seek(s) { this.sought.push(s); }, flush() { w.flushed = (w.flushed || 0) + 1; } };
+  const P = { queue: [], i: -1, movedOn: 0 }, B = { on: false, book: null, moves: 0, sought: [], held: [], hold(v) { this.held.push(v); }, seek(s) { this.sought.push(s); }, flush() { w.flushed = (w.flushed || 0) + 1; } };
   const api = (url, opts = {}) => { w.calls.push([opts.method || "GET", url, opts.body]); const a = w.answers[`${opts.method || "GET"} ${url}`]; return typeof a === "function" ? a() : a instanceof Error ? Promise.reject(a) : Promise.resolve(a || {}); };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
@@ -258,6 +258,34 @@ for (const [first, second, waits] of [["no", "no", 550], ["no", "yes", null], ["
     });
   }
 }
+for (const taken of [false, true]) {
+  test(`a place sent again waits for a newer one under way (that is ${taken ? "taken" : "refused"} then)`, async () => {
+    const { w, box, P, book, places } = page(), ends = [];
+    w.answers["GET /api/books/b1"] = () => Promise.resolve(book(0));
+    await box.playBook("b1");
+    w.answers["POST /api/books/b1/place"] = () => new Promise((yes, no) => { ends.push({ yes: () => yes({}), no: () => no(down) }); });
+    const b = P.queue[0].book, both = [box.keepPlace(b, 320, 15, false), box.keepPlace(b, 550, 5, false)];
+    ends[0].no();
+    await later();
+    box.sendAgain();
+    await later();
+    assert.deepEqual(places().map((x) => x[1]), [320, 550]);  // not a third time
+    ends[1][taken ? "yes" : "no"]();
+    await Promise.all(both);
+    assert.equal(box.UNSENT.b ? box.UNSENT.at : null, taken ? null : 550);
+  });
+}
+test("a song that ends while a book is on its way does not cancel the book", async () => {
+  const r = page();
+  Object.assign(r.P, { queue: [{ video_id: "x" }, { video_id: "y" }], i: 0 });
+  let answer;
+  r.w.answers["GET /api/books/b1"] = () => new Promise((done) => { answer = done; });
+  const asked = r.box.playBook("b1");
+  Object.assign(r.P, { i: 1, movedOn: 1 });
+  answer(r.book(100));
+  await asked;
+  assert.deepEqual(r.w.loads, [["Alice", 100]]);
+});
 test("a chapter pressed on a paused book wins over the place another app went on to", async () => {
   const { w, box, B, audio, book } = page();
   w.answers["GET /api/books/b1"] = book(100);

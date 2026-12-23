@@ -242,7 +242,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn() };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, movedOn: 0, stopAtEnd: !autoplayOn() };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -411,7 +411,7 @@ function topUp(thenPlay = false) {
     const play = P.playWhenFetched;
     P.playWhenFetched = false;
     P.fetching = false;
-    if (play && atEnd && fresh.length) load(P.i + 1);
+    if (play && atEnd && fresh.length) { P.movedOn++; load(P.i + 1); }
     else if (play && !fresh.length) audio.pause();
   }).catch(() => {
     if (seq !== P.fetchSeq) return;
@@ -756,7 +756,9 @@ audio.addEventListener("ended", () => {
     audio.play().catch(() => {});
     return;
   }
+  const was = P.i;
   next();
+  P.movedOn += P.i - was;  // by itself: a book on its way is still what was chosen last (playBook)
 });
 // A stream that stops can mean YouTube refused it or that the server itself went away (its Mac went to sleep).
 // Ask the server first; when it doesn't answer, show the banner and pick the song up where it stopped once it does.

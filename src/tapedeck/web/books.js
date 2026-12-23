@@ -135,10 +135,10 @@ async function playBook(id, from = null) {
   // Play first, then the jump: a chapter chosen now wins over the place another app went on to (catchUp).
   if (bookPlays(id)) { if (audio.paused || audio.error) togglePlay(); if (from != null) books.seek(from); return; }
   handoff.detach();
-  const asked = TOKEN, mine = ++bookAsk, q = P.queue, i = P.i;
+  const asked = TOKEN, mine = ++bookAsk, q = P.queue, i = P.i - P.movedOn;
   try {
     const b = await api(`/api/books/${id}`);
-    if (TOKEN !== asked || mine !== bookAsk || P.queue !== q || P.i !== i || jam.on || handoff.following) return;  // something else was chosen meanwhile
+    if (TOKEN !== asked || mine !== bookAsk || P.queue !== q || P.i - P.movedOn !== i || jam.on || handoff.following) return;  // something else was chosen meanwhile
     if (!b.files.length) return toast(`${b.title} has no audio`, true);
     b.told = b.place ? b.place.at : 0;
     b.at = from ?? (started(b) ? b.place.at : 0);
@@ -202,10 +202,13 @@ function keepPlace(b, at, listened, last) {
 // A place the server did not take is kept and sent again, also after the book gave way to a song. Only the last one.
 const UNSENT = { b: null, at: 0, listened: 0, n: 0, timer: null };  // n: which report it was, of all
 let reports = 0;
+const TELLING = new Set();  // the reports under way: {id, n}
 const waits = (b) => !!UNSENT.b && UNSENT.b.id === b.id;
 const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened });
-async function tellPlace(b, at, listened, again = false) {
-  const asked = TOKEN, n = ++reports;
+// n: a report that is sent again keeps its number, for it is as old as it was.
+async function tellPlace(b, at, listened, again = 0) {
+  const asked = TOKEN, n = again || ++reports, mine = { id: b.id, n };
+  TELLING.add(mine);
   try {
     await api(`/api/books/${b.id}/place`, { method: "POST", body: placeBody(at, listened) });
     b.told = at;
@@ -217,16 +220,17 @@ async function tellPlace(b, at, listened, again = false) {
     Object.assign(UNSENT, { b, at, n, listened: listened + (waits(b) ? UNSENT.listened : 0) });
     clearTimeout(UNSENT.timer);
     UNSENT.timer = setTimeout(sendAgain, 20000);
-  }
+  } finally { TELLING.delete(mine); }
 }
 async function sendAgain() {
-  const { b, at, listened } = UNSENT, asked = TOKEN;
+  const { b, at, listened, n } = UNSENT, asked = TOKEN;
   if (!b) return;
+  if ([...TELLING].some((x) => x.id === b.id && x.n > n)) { UNSENT.timer = setTimeout(sendAgain, 20000); return; }  // sent now, it could get there after the newer one
   const d = await api(`/api/books/${b.id}`).catch(() => null);
   if (TOKEN !== asked || UNSENT.b !== b || UNSENT.at !== at) return;
   UNSENT.b = null;
   if (d && d.place && Math.abs(d.place.at - b.told) > 2) return;  // another app has gone on since: its place is the newer one
-  return tellPlace(b, at, listened, true);
+  return tellPlace(b, at, listened, n);
 }
 function forgetUnsent() { UNSENT.b = null; clearTimeout(UNSENT.timer); }  // never told for the next person at this browser, or for another Audiobookshelf name
 // As the page closes only a request marked keepalive still gets out.

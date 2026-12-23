@@ -399,6 +399,10 @@ class Store:
             with _STORE_LOCK:
                 init_key = _db_key(self._path)
                 if init_key not in _STORE_INITED:
+                    if os.name == "posix":  # tokens and everyone's history: never readable by others
+                        for end in ("", "-wal", "-shm"):  # the database first: SQLite gives the other two its mode
+                            with contextlib.suppress(OSError):  # not there, or on a drive without permissions
+                                os.chmod(f"{self._path}{end}", 0o600)
                     self.db.execute("PRAGMA journal_mode=WAL")
                     self._init_schema()
                     self._migrate()

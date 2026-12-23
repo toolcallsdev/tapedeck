@@ -636,6 +636,35 @@ def test_mcp_rejects_non_owner_person_account_with_403(deck_env):
         assert c.post("/mcp", headers=_mcp_headers(owner_sess), json=payload).status_code == 200
 
 
+@pytest.mark.parametrize("path", ["/api/login", "/api/setup", "/api/pair/claim", "/api/events"])
+def test_a_json_body_far_too_large_is_refused_while_it_arrives(deck_env, path):
+    import anyio
+
+    from tapedeck.server import create_app
+
+    app = create_app({"owner": _OWNER_TOK, "agent": _AGENT_TOK}, prewarm=False)
+    pieces = [b'{"username": "', *[b"x" * 65536] * 256, b'"}']  # 16 MB, without a Content-Length
+    read, status = 0, []
+
+    async def receive():
+        nonlocal read
+        read += 1
+        return {"type": "http.request", "body": pieces[read - 1], "more_body": read < len(pieces)}
+
+    async def send(msg):
+        if msg["type"] == "http.response.start":
+            status.append(msg["status"])
+
+    headers = [(b"content-type", b"application/json")]
+    if path == "/api/events":  # signed in: more room, but not without end
+        headers.append((b"authorization", f"Bearer {_OWNER_TOK}".encode()))
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "headers": headers, "client": ("192.168.1.20", 50000), "server": ("127.0.0.1", 4540)}
+    anyio.run(app, scope, receive, send)
+    assert status == [400]
+    assert read < (100 if path == "/api/events" else 5), f"{read} pieces of 64 KB were read"
+
+
 def test_stream_disconnect_closes_upstream_synchronously_under_asgi_2_3(deck_env, monkeypatch):
     import anyio
 

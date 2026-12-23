@@ -214,16 +214,17 @@ final class PlaylistsModel {
     // MARK: changes
 
     /// Make "New playlist", with `track` in it when given. `opening` shows its page with the name ready to type
-    /// over (the Playlists page does that); elsewhere a toast says the song was added.
-    func newPlaylist(with track: Track? = nil, opening: Bool = true) async {
+    /// over (the Playlists page does that); elsewhere a toast says the song was added. True when all of it worked.
+    @discardableResult
+    func newPlaylist(with track: Track? = nil, opening: Bool = true) async -> Bool {
         #if DEBUG
-        if demo { newDemoPlaylist(with: track, opening: opening); return }
+        if demo { newDemoPlaylist(with: track, opening: opening); return true }
         #endif
-        guard let client else { return }
+        guard let client else { return false }
         let made: NewPlaylist
         do { made = try await client.createPlaylist(name: PlaylistText.newPlaylist) } catch {
             if let words = failed(error) { show("Couldn't make a playlist: \(words)") }
-            return
+            return false
         }
         // The song goes in first, so the page opens with it.
         var addFailed: String?
@@ -234,7 +235,7 @@ final class PlaylistsModel {
                 signedOut = addFailed == nil
             }
         }
-        if signedOut { return }
+        if signedOut { return false }
         if let addFailed {
             show("Made the playlist, but the song wasn't added: \(addFailed)")
         } else if track != nil && !opening {
@@ -245,6 +246,7 @@ final class PlaylistsModel {
             await open(made.id)
         }
         await loadLists()
+        return addFailed == nil
     }
 
     func rename(to raw: String) async {
@@ -287,25 +289,28 @@ final class PlaylistsModel {
         await resync()
     }
 
-    /// Add a song to the end of playlist `pid`.
-    func add(_ track: Track, to pid: String) async {
+    /// Add a song to the end of playlist `pid`. True when the server took it.
+    @discardableResult
+    func add(_ track: Track, to pid: String) async -> Bool {
         let name = (lists.ready ?? []).first(where: { $0.id == pid })?.name ?? "playlist"
         if demo {
             updateRow(pid) { $0.count += 1 }
             show("Added to \(name)")
-            return
+            return true
         }
-        guard let client else { return }
+        guard let client else { return false }
         beginEdit()
+        defer { Task { await resync() } }   // the answer doesn't wait for it
         do {
             try await client.addToPlaylist(pid, track)
             endEdit()
             show("Added to \(name)")
+            return true
         } catch {
             endEdit()
             if let words = failed(error) { show("Not added to \(name): \(words)") }
+            return false
         }
-        await resync()
     }
 
     /// Take the song with item id `item` out of the playlist on screen.

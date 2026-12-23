@@ -240,11 +240,15 @@ class Log:
         return rows
 
     def have(self, video_id: str) -> Path | None:
-        row = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchone()
-        return Path(row[0]) if row and Path(row[0]).exists() else None
+        """The newest copy that is still there: a song can have one in an earlier music folder too."""
+        rows = self.db.execute("SELECT path FROM files WHERE video_id=? ORDER BY rowid DESC", (video_id,)).fetchall()
+        return next((Path(r[0]) for r in rows if Path(r[0]).exists()), None)
 
     def add(self, job: int, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
         m = meta or {}
+        copies = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchall()
+        self.db.executemany("DELETE FROM files WHERE path=?",  # this file takes the place of a lost one
+                            [(r[0],) for r in copies if not Path(r[0]).exists()])
         self.db.execute("""INSERT OR REPLACE INTO files (job, video_id, spotify_id, path, created, title, artist, album,
                            album_id, cover) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                         (job, video_id, spotify_id, str(path), datetime.now(UTC).isoformat(), m.get("title"),

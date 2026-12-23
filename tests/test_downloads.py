@@ -101,3 +101,25 @@ def test_two_recordings_with_the_same_names_are_both_saved(songs):
     assert [MP4(f)["\xa9cmt"] for f in (clean, explicit)] == [[f"ytm:{A}"], [f"ytm:{B}"]]
     assert [MP4(f)["\xa9nam"] for f in (clean, explicit)] == [["Song"], ["Song"]]
     assert clean.name == "Song.m4a" and set(config.library().rglob("*")) == {clean.parent.parent, clean.parent, clean, explicit}
+
+
+def test_a_song_downloaded_again_after_its_file_was_lost_plays_from_the_new_file(songs, monkeypatch, tmp_path):
+    deck = service.Deck("owner")
+    get(deck, A)
+    config.library().rename(tmp_path / "unplugged")  # the old drive is gone, and the owner picks a new folder
+    (tmp_path / "new").mkdir()
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "new"))
+    assert deck.stream_source(A)[0] == "url"
+    assert get(deck, A)["done"] == 1
+    copy, = (tmp_path / "new").rglob("*.m4a")
+    assert deck.stream_source(A) == ("file", copy)
+    assert [r["path"] for r in deck.library()] == [str(copy)], "one song, one entry in Downloads"
+
+
+def test_the_copy_that_is_there_is_played_when_an_older_one_is_gone(songs, tmp_path):
+    log, old, new = service.Deck("owner").log, tmp_path / "old.m4a", tmp_path / "new.m4a"
+    for path in (old, new):
+        path.write_bytes(m4a())
+        log.add(log.new_job(), A, None, path)
+    old.unlink()
+    assert log.have(A) == new

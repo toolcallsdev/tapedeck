@@ -418,13 +418,24 @@ function enqueue(t, next = false) {
     if (from >= 0) { playNext(from); return; }  // already queued: move it, never duplicate it
   }
   if (!next) {
-    // Add to queue never makes a second copy: if it is already queued (or playing), leave it where it is.
     if (current().video_id === t.video_id) return toast(`Already playing: ${t.title}`);
-    if (P.queue.some((x, k) => k !== P.i && x.video_id === t.video_id)) return toast(`Already in the queue: ${t.title}`);
+    return toast(addToQueue([t]) ? `Added to queue: ${t.title}` : `Already in the queue: ${t.title}`);
   }
-  P.queue.splice(next ? P.i + 1 : P.queue.length, 0, t);
+  P.queue.splice(P.i + 1, 0, t);
   renderQueue();
-  toast(next ? `Playing next: ${t.title}` : `Added to queue: ${t.title}`);
+  toast(`Playing next: ${t.title}`);
+}
+// The songs on their way, the playing one included. With Repeat: all, the ones that were played come again too.
+const coming = () => new Set((REPEAT === "all" && !jam.on ? P.queue : P.queue.slice(P.i)).map((t) => t.video_id));
+// Add to queue never makes a second copy: a song on its way stays where it is, and one that was played moves. Says how many it added.
+function addToQueue(list) {
+  const on = coming(), add = list.filter((t) => t.video_id && !on.has(t.video_id)), ids = new Set(add.map((t) => t.video_id));
+  const played = P.queue.splice(0, P.i).filter((t) => !ids.has(t.video_id));
+  P.queue.unshift(...played);
+  P.i = played.length;
+  P.queue.push(...add);
+  renderQueue();
+  return add.length;
 }
 // Queue editing. `to` is the final index after the move; P.i follows the track that is playing.
 function moveInQueue(from, to) {
@@ -2077,12 +2088,10 @@ function vMix(id) {
   askFeed().then((feed) => { if (TOKEN !== asked) return; swrWrite("feed", feed, true); if (live()) show(feed); }).catch((err) => { if (live()) view.replaceChildren(failed(err, () => vMix(id))); });
 }
 function enqueueAll(list) {
-  const have = new Set(P.queue.map((t) => t.video_id)), add = list.filter((t) => t.video_id && !have.has(t.video_id));
-  if (jam.on) return jamAdd(add);
+  if (jam.on) { const on = coming(); return jamAdd(list.filter((t) => !on.has(t.video_id))); }
   if (P.i < 0) return playList(list, 0);
-  P.queue.push(...add);
-  renderQueue();
-  toast(add.length ? `Added ${plural(add.length, "song")} to the queue` : "Already in the queue");
+  const n = addToQueue(list);
+  toast(n ? `Added ${plural(n, "song")} to the queue` : "Already in the queue");
 }
 function downloadAll(list, label) {
   const items = list.filter((t) => !t.owned && t.video_id).map(songItem);

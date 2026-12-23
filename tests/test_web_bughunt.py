@@ -403,3 +403,33 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+# An album of three: the first two were heard, the third plays. Autoplay's picks land when the test says so.
+QUEUE = """
+const toasts = [], toast = (m) => toasts.push(m), nothing = () => {}, renderQueue = nothing, renderNow = nothing, reportNow = nothing, renderShuffle = nothing, handoff = { following: false, detach() {} };
+let REPEAT = "off", SHUFFLE = false, land;
+const song = (title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") });
+const [harbour, lantern, meadow, paper, tundra] = ["Harbour", "Lantern", "Meadow", "Paper", "Tundra"].map(song), PICKS = [1, 2, 3].map((n) => song("Pick" + n));
+const jamAdd = (songs) => toast("for the jam: " + songs.map((t) => t.title));
+const P = { queue: [harbour, lantern, meadow], i: 2, auto: new Set(), fetching: false, fetchSeq: 0 };
+const api = () => new Promise((r) => { land = () => { r(PICKS); return new Promise((done) => setTimeout(done)); }; });
+"""
+
+
+def queue(js: str) -> dict:
+    functions = ("enqueue", "enqueueAll", "addToQueue", "moveInQueue", "playNext", "topUp", "mixFrom", "setShuffle")
+    return run(const("current") + "\n" + const("plural") + "\n" + const("coming") + "\n" + "\n".join(map(fn, functions)) + QUEUE + "(async () => {" + js + """
+    console.log(JSON.stringify({ next: P.queue.slice(P.i + 1).map((t) => t.title).join(" "), playing: current().title, said: toasts.at(-1) })); })();""")
+
+
+@pytest.mark.parametrize("add,next_up,said", [
+    ("enqueue(harbour);", "Harbour", "Added to queue: Harbour"),
+    ("enqueueAll([harbour, lantern, paper]);", "Harbour Lantern Paper", "Added 3 songs to the queue"),
+    ("enqueue(paper); enqueue(paper);", "Paper", "Already in the queue: Paper"),  # still to come: no second copy
+    ("enqueue(paper); enqueueAll([meadow, paper]);", "Paper", "Already in the queue"),
+    ("REPEAT = 'all'; enqueue(harbour);", "", "Already in the queue: Harbour"),  # the whole list comes again
+    ("jam.on = true; enqueueAll([harbour, meadow]);", "", "for the jam: Harbour"),
+])
+def test_add_to_queue_brings_back_a_song_that_was_played(add, next_up, said):
+    assert queue(add) == {"next": next_up, "playing": "Meadow", "said": said}

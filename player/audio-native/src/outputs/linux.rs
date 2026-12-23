@@ -51,8 +51,8 @@ fn outputs(sink: &Value) -> Vec<(Output, bool)> {
 }
 
 /// Outputs nobody takes away: a computer's own speakers, which leave the list when headphones go in where each of the two
-/// is a sink of its own (ALSA's UCM), and the sound server's dummy, which is there while no sink is. A USB headset calls
-/// its port a speaker too.
+/// is a sink of its own (ALSA's UCM), and the sound server's dummy, which stands in while there is no sink. (A USB
+/// headset can call its port a speaker too.)
 fn stays(o: &Output) -> bool {
     let Some((sink, port)) = o.key.rsplit_once('|') else { return false };
     let speaker = port == "analog-output-speaker" || port.starts_with("[Out] Speaker");

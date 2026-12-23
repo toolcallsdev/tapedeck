@@ -349,10 +349,11 @@ impl NativePlayer {
                     let picked = sp.picked.swap(false, Ordering::AcqRel);
                     // ALSA gives most cards to one stream at a time: the one that failed or is left has to let go of its
                     // card first, or that card looks unplugged and can't be opened again.
-                    if cfg!(target_os = "linux") && sp.reopen.load(Ordering::Relaxed) {
+                    let reopen = sp.reopen.load(Ordering::Relaxed);
+                    if cfg!(target_os = "linux") && reopen {
                         stream = None;
                     }
-                    let anyway = sp.reopen.load(Ordering::Relaxed) || tracker.unsettled(Instant::now());
+                    let anyway = reopen || tracker.unsettled(Instant::now());
                     if !picked && let Some(look) = watch.look(anyway) {
                         pause_if_gone(&mut tracker, look, &out_shared, &sp, Instant::now());
                     }

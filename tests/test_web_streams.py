@@ -236,6 +236,19 @@ def test_play_takes_up_a_song_that_was_paused_while_the_server_was_away(engine):
     assert got == {"sounds": True, "at": 60}
 
 
+@engines
+def test_a_song_paused_before_the_server_went_away_goes_on_when_what_was_loaded_runs_out(engine):
+    got = page(engine, START + """
+    togglePlay(); await settle(); await goesAway(20);
+    const silent = !audio.sounds;
+    await comesBack(); togglePlay(); await settle();
+    const loaded = { ...now(), streams: streams.length };
+    audio.currentTime = 40; audio.runDry(); await settle();
+    return { silent, loaded, later: { ...now(), streams: streams.length } };
+    """)
+    assert got == {"silent": True, "loaded": {"sounds": True, "at": 20, "streams": 1}, "later": {"sounds": True, "at": 40, "streams": 2}}
+
+
 proxied = pytest.mark.parametrize("proxy", [False, True], ids=["direct", "behind a proxy"])  # Tailscale Serve: it answers 502 for a server that is gone
 
 

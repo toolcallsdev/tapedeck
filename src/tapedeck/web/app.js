@@ -799,7 +799,7 @@ async function streamTrouble(isError) {
   setOffline(true);
 }
 audio.addEventListener("error", () => streamTrouble(true));
-audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
+audio.addEventListener("stalled", () => streamTrouble(false));  // also while paused: Safari says it once, and then waits for that connection for ever
 // It played on until the server was back, and only now has nothing left. (While the server is away, the health check looks after it.)
 audio.addEventListener("waiting", () => { if (P.resumeAt && !healthTimer) streamTrouble(false); });
 let seeking = false;

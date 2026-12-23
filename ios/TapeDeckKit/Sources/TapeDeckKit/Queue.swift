@@ -409,7 +409,7 @@ public struct Queue: Sendable {
     }
 
     public mutating func onProgress(position: Double, duration: Double) -> [QueueEffect] {
-        guard let t = current, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
+        guard let t = current, sentPlay, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
         sentFinish = true
         return [.report(t, .finish)]
     }

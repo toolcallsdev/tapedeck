@@ -90,6 +90,7 @@ final class QueueTests: XCTestCase {
     func testFinishReportedOnceAt90Percent() {
         var q = Queue()
         _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.onPlaying()
         XCTAssertTrue(q.onProgress(position: 80, duration: 100).isEmpty)
         XCTAssertEqual(q.onProgress(position: 91, duration: 100).count, 1)
         XCTAssertTrue(q.onProgress(position: 95, duration: 100).isEmpty)
@@ -99,6 +100,7 @@ final class QueueTests: XCTestCase {
     func testASongThatNeverPlayedIsNotReportedAsFinished() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d"].map(song), start: 0, position: 0)
+        XCTAssertTrue(q.onProgress(position: 95, duration: 100).isEmpty, "the seek bar was dragged to its end while paused")
         let refused = q.onEnded() // no onPlaying(): the stream of "a" never made a sound
         XCTAssertTrue(hasLoad(refused, index: 1, play: true), "the queue still moves on: \(refused)")
         XCTAssertFalse(refused.contains { if case .report = $0 { true } else { false } }, "\(refused)")

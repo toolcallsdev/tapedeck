@@ -189,9 +189,14 @@ pub fn port(p: &Paths) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
+/// Leaves a file alone that says it already: on a full disk even that can't be written again.
 pub fn save_port(p: &Paths, port: u16) -> std::io::Result<()> {
+    let text = format!("{port}\n");
+    if fs::read_to_string(port_file(p)).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
     fs::create_dir_all(&p.support)?;
-    fs::write(port_file(p), format!("{port}\n"))
+    fs::write(port_file(p), text)
 }
 
 /// The first port from `DEFAULT_PORT` to `LAST_PORT` that `state` reports free.
@@ -217,7 +222,11 @@ pub fn read_mode(p: &Paths) -> Option<Mode> {
     }
 }
 
+/// Like `save_port`, leaves a file alone that says it already.
 pub fn write_mode(p: &Paths, m: Mode) -> io::Result<()> {
+    if read_mode(p) == Some(m) {
+        return Ok(());
+    }
     fs::create_dir_all(&p.support)?;
     let s = match m {
         Mode::Local => "local",

@@ -86,8 +86,9 @@ final class Player {
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init)
             MainActor.assumeIsolated {
-                // Headphones unplugged: iOS already paused the player; keep our state honest.
-                if reason == .oldDeviceUnavailable, let self, self.isPlaying { self.pause() }
+                // Headphones unplugged: iOS already paused the player; keep our state honest. With the queue at its end, Autoplay's
+                // next song must not start out loud either.
+                if reason == .oldDeviceUnavailable, let self { self.isPlaying ? self.pause() : self.queue.paused() }
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
             }
         })
@@ -397,8 +398,10 @@ final class Player {
     /// A call or Siri pauses; when it ends and iOS says to, the song carries on.
     private func interrupted(_ type: AVAudioSession.InterruptionType?, _ options: AVAudioSession.InterruptionOptions) {
         guard current != nil else { return }
-        if type == .began { needsSessionActivation = true }
-        if type == .began, isPlaying { pause(); resumeAfterInterruption = true }
+        if type == .began {
+            needsSessionActivation = true
+            if isPlaying { pause(); resumeAfterInterruption = true } else { queue.paused() }
+        }
         if type == .ended, resumeAfterInterruption, options.contains(.shouldResume) { resume() }
         if type == .ended { resumeAfterInterruption = false }
     }

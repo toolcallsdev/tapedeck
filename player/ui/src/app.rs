@@ -1354,6 +1354,11 @@ pub(crate) fn signed_out(e: &str) -> bool {
     e.contains("401") || e.contains("nauthori")
 }
 
+/// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
+fn needs_update(e: &str, what: &str) -> Option<String> {
+    (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
+}
+
 pub(crate) fn is_mix(id: &str) -> bool {
     id.starts_with("mix-") || id == "moment"
 }
@@ -3369,8 +3374,7 @@ impl App {
             }
             Message::AvatarSaved(_, Err(e)) => {
                 self.avatar_busy = false;
-                let old = e.contains("not found") || e.contains("404") || e.contains("405");
-                self.toast(if old { "Update the server to use profile pictures.".to_owned() } else { format!("Couldn't save the picture: {e}") })
+                self.toast(needs_update(&e, "use profile pictures").unwrap_or_else(|| format!("Couldn't save the picture: {e}")))
             }
             Message::TourStart => {
                 self.tour = Some(0);
@@ -4115,7 +4119,7 @@ impl App {
                 match r {
                     Ok(path) => self.toast(format!("Exported to {path}")),
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
-                        let _ = a.toast(format!("Export failed: {e}"));
+                        let _ = a.toast(needs_update(&e, "download your data").unwrap_or_else(|| format!("Export failed: {e}")));
                     }),
                 }
             }
@@ -4147,7 +4151,7 @@ impl App {
                     self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed))
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
-                    let _ = a.toast(format!("Reset failed: {e}"));
+                    let _ = a.toast(needs_update(&e, "clear your taste").unwrap_or_else(|| format!("Reset failed: {e}")));
                 }),
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
@@ -7872,6 +7876,22 @@ mod tests {
         // An agent token gets 403 for the rules: the page still draws, read-only.
         let _ = app.update(Message::RulesLoaded(0, Err("server said 403".into())));
         let _ = app.view();
+    }
+
+    /// A server from before 0.6.0 can't clear the taste or hand out the data: the app says so, as it does for the picture.
+    #[test]
+    fn an_older_server_says_what_it_needs_an_update_for() {
+        let (mut app, _) = test_app();
+        for (answer, said) in [
+            (Message::AvatarSaved(0, Err("server said 405".into())), "Update the server to use profile pictures."),
+            (Message::TasteReset(0, Err("server said 405".into())), "Update the server to clear your taste."),
+            (Message::DataExported(0, Err("server said 404".into())), "Update the server to download your data."),
+            (Message::TasteReset(0, Err("server said 500".into())), "Reset failed: server said 500"),
+            (Message::DataExported(0, Err("server said 500".into())), "Export failed: server said 500"),
+        ] {
+            let _ = app.update(answer);
+            assert_eq!(app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some(said));
+        }
     }
 
     #[test]

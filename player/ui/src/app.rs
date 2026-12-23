@@ -7704,6 +7704,19 @@ mod tests {
         assert_eq!(app.focus, None);
     }
 
+    /// "Don't recommend this" in Quick picks: the song that moves up into the last place has its cover.
+    #[test]
+    fn the_song_that_moves_into_quick_picks_gets_its_cover() {
+        let (mut app, _) = test_app();
+        let items = (0..12).map(|i| song(&format!("p{i}"), &format!("cover{i}"))).collect();
+        let picks = tapedeck_core::Shelf { id: "genius-mix".into(), title: "Quick picks".into(), subtitle: None, items };
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(Feed { generated: 0.0, cold_start: false, shelves: vec![picks] })));
+        let asked = |app: &App, n: usize| app.covers.is_wanted(&(format!("cover{n}"), PX_SMALL));
+        assert!(asked(&app, 8) && !asked(&app, 9), "nine are on screen");
+        let _ = app.update(Message::NotForMe(Box::new(song("p0", "cover0"))));
+        assert!(asked(&app, 9), "the tenth is on screen now, without a cover");
+    }
+
     #[test]
     fn home_gathers_the_mixes_into_one_row() {
         let (mut app, _) = test_app();
@@ -8106,6 +8119,27 @@ mod tests {
         let _ = app.view();
         let _ = app.update(Message::PagePlay);
         assert_eq!((app.queue.tracks().len(), app.playing_from.as_deref()), (2, Some("Road trip")));
+    }
+
+    /// The card may hold an invite made days ago. The server starts its 7 days again each time it is asked for one, so
+    /// "Copy" asks before it says that. The link to listen never ends: that one is copied at once.
+    #[test]
+    fn an_invite_is_asked_for_again_before_it_is_copied() {
+        use crate::social::{Msg as So, Sharing};
+        use tapedeck_core::{Share, ShareLink};
+        const SAID: &str = "Invite copied. It works for 7 days.";
+        let link = |code: &str| Some(ShareLink { code: code.into(), path: format!("/#/shared/{code}") });
+        let share = || Share { link: link("AbC"), invite: link("c0de"), ..Default::default() };
+        let (mut app, _) = test_app();
+        app.set_lan_address(Some("http://192.168.1.20:4540".into()));
+        app.social.sharing = Some(Sharing { pid: "td-1".into(), name: "Road trip".into(), share: Load::Ready(share()), people: vec![], busy: false });
+        assert!(app.update(so(So::CopyShare(true))).units() > 0);
+        assert!(!toast_is(&app, SAID), "said before the server was asked");
+        // What it answers is copied, without asking once more.
+        let _ = app.update(so(So::CopyMade("td-1".into(), true, Ok(share()))));
+        assert!(toast_is(&app, SAID));
+        let _ = app.update(so(So::CopyShare(false)));
+        assert!(toast_is(&app, "Link copied"));
     }
 
     #[test]
@@ -8958,6 +8992,36 @@ mod tests {
         let _ = app.update(Message::FeedLoaded(0, 1, Ok(played("old"))));
         let _ = app.update(Message::HistoryChanged(Ok(())));
         assert!(matches!(app.feed, Load::Loading));
+    }
+
+    /// The artists played most are made from the history too: what clears it takes them out of Your Library. An answer from
+    /// before that, still on its way, does not bring the old Home back.
+    #[test]
+    fn artists_of_a_cleared_history_leave_your_library() {
+        for (cleared, asked_before) in [
+            (Message::HistoryChanged(Ok(())), false),
+            (Message::HistoryChanged(Ok(())), true),
+            (Message::TasteReset(0, Ok(Default::default())), false),
+            (Message::TasteReset(0, Ok(Default::default())), true),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
+            assert_eq!(app.side_artists.len(), 1);
+            // The server has nothing played any more: Home and Profile both read this.
+            let empty = serde_json::json!({ "account": "owner", "display_name": "rowan", "stats": {}, "generated": 0.0, "shelves": [] });
+            app.client = answering("200 OK", empty).0;
+            if asked_before {
+                let _ = app.update(Message::RefreshFeed);
+            }
+            let late = Message::FeedLoaded(0, app.feed_seq, Ok(feed()));
+            let work = app.update(cleared.clone());
+            let then = if asked_before { app.update(late) } else { Task::none() };
+            assert!(app.feed.ready().is_none(), "the Home from before is back: {cleared:?}");
+            for m in run(Task::batch([work, then]), 2) {
+                let _ = app.update(m);
+            }
+            assert!(app.side_artists.is_empty(), "SZA stays in Your Library: {cleared:?}, {asked_before}");
+        }
     }
 
     /// Delete held on Listening history takes many songs out one after the other. Home is asked for once at a time, not after

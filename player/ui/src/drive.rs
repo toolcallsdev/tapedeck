@@ -921,6 +921,24 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     assert!(d.app.queue.current().is_some() && !d.app.palette.open);
 }
 
+/// A search that failed says so in the command pane, also where "Paste a playlist link" is in the list.
+#[test]
+fn a_failed_search_says_so_in_the_pane() {
+    const SAID: &str = "Search failed: YouTube Music didn't answer";
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::CommandPalette(true));
+    let _ = d.app.update(Message::SearchInput("abba".into()));
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("YouTube Music didn't answer".into())));
+    d.settle();
+    d.shot("pane-failed");
+    assert!(!d.find("Paste a playlist link").is_empty());
+    assert_eq!(d.find(SAID).len(), 1);
+    // Not under a link that is pasted next: nothing is searched for then.
+    let _ = d.app.update(Message::SearchInput("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into()));
+    d.settle();
+    assert!(d.find(SAID).is_empty());
+}
+
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has
 /// closed and after Back, shows results or that there are none, never the grey rows of a search on its way.
 #[test]
@@ -946,6 +964,18 @@ fn the_search_page_does_not_wait_for_a_pasted_link() {
         let _ = d.app.update(Message::Back);
         assert_eq!(d.find("Search for music").len(), 1, "{link}, after Back");
     }
+}
+
+/// The server sends Profile twelve playlists and how many there are: that number is the one under the name.
+#[test]
+fn profile_says_how_many_playlists_there_are() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let cards: Vec<_> = (0..12).map(|n| serde_json::json!({ "id": format!("td-{n}"), "name": format!("Mix {n}"), "count": 1 })).collect();
+    let sent = serde_json::json!({ "account": "sara", "display_name": "Sara", "stats": {}, "playlist_count": 40, "playlists": cards });
+    d.app.route = Route::Profile;
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(serde_json::from_value(sent).unwrap())));
+    d.settle();
+    assert_eq!(d.find("40 playlists").len(), 1, "it says {} times 12 playlists", d.find("12 playlists").len());
 }
 
 /// Nothing on a resting page asks for another frame: an idle app costs no power.

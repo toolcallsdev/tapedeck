@@ -213,3 +213,13 @@ def test_every_build_step_runs_on_every_system_or_says_why():
     listed = {s["step"]: s for s in ledger()["workflow"]}
     assert set(skips) == set(listed), "steps that skip a system, and the ones platforms.toml explains"
     assert all(len(s["why"]) > 20 for s in listed.values())
+
+
+def test_the_screens_every_system_draws_do_not_call_the_computer_a_mac():
+    # "This Mac's current speaker" on Windows. onboard.rs has the right word for each system: THIS.
+    said = {}
+    for f in sorted((REPO / "player" / "ui" / "src").rglob("*.rs")):
+        shown = without_comments(f.read_text(encoding="utf-8")).split("#[cfg(test)]\nmod ")[0]
+        if texts := re.findall(r".*\b(?:this|the|your) Mac\b(?! app).*", shown, re.IGNORECASE):
+            said[f.relative_to(REPO).as_posix()] = texts
+    assert not said

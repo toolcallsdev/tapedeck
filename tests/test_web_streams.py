@@ -296,6 +296,7 @@ const together = () => ({ sounds: audio.sounds, held: jam.held, off: Math.round(
 """)
 JOIN = "jam.enter(say()); await settle();"
 REFUSED = "server.song = false;" + JOIN + "server.song = true;"  # YouTube refused the song for a moment
+AWAY = JOIN + "server.up = false; await news({ index: 1, position_ms: 0 });"  # the server goes away just as the next song has to load
 
 
 @engines
@@ -329,13 +330,24 @@ def test_a_song_that_failed_in_a_jam_waits_for_play_or_the_next_song(engine):
 
 
 @engines
+def test_a_song_that_broke_off_in_a_jam_stays_at_its_place_until_play(engine):
+    got = page(engine, JOIN + "const at = audio.currentTime; audio.fail(2); await settle(); ahead += 60e3; await fiveSeconds(); return audio.currentTime - at;", jam=JAM)
+    assert got == 0, "the bar does not run on without sound"
+
+
+@engines
+def test_play_after_a_pause_in_a_jam_asks_for_the_song_once(engine):
+    got = page(engine, AWAY + """did.pause(); await settle(); await comesBack();
+    const before = streams.length; togglePlay(); await settle();
+    return { asked: streams.length - before, ...together() };
+    """, jam=JAM)
+    assert got == {"asked": 1, "sounds": True, "held": False, "off": 0}
+
+
+@engines
 def test_a_song_that_failed_in_a_jam_plays_when_the_jam_goes_on_after_a_pause(engine):
     got = page(engine, REFUSED + "await news({ paused: true }); togglePlay(); await settle(); return { acts, ...together() };", jam=JAM)
     assert got == {"acts": ["resume"], "sounds": True, "held": False, "off": 0}
-
-
-# The server goes away just as the next song has to load.
-AWAY = JOIN + "server.up = false; await news({ index: 1, position_ms: 0 });"
 
 
 @engines

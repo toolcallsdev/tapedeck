@@ -422,6 +422,7 @@ function topUp(thenPlay = false) {
       if (play && P.i + 1 >= P.queue.length) load(0);
       return;
     }
+    if (P.stopAtEnd) { P.playWhenFetched = P.fetching = false; return; }  // Autoplay was switched off meanwhile: the same, and a song that plays goes on
     const have = new Set(P.queue.map((x) => x.video_id));
     const fresh = (more || []).filter((t) => t.video_id && !have.has(t.video_id));
     fresh.forEach((t) => P.auto.add(t.video_id));
@@ -435,7 +436,7 @@ function topUp(thenPlay = false) {
     else if (play && !fresh.length) audio.pause();
   }).catch(() => {
     if (seq !== P.fetchSeq) return;
-    if (P.playWhenFetched) audio.pause();
+    if (P.playWhenFetched && !P.stopAtEnd) audio.pause();
     P.playWhenFetched = false;
     P.fetching = false;
   });

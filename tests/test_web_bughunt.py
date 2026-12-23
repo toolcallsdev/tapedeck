@@ -783,6 +783,7 @@ const sent = [], api = (path, { body } = {}) => {
 };
 const land = async (picks) => { answer(picks); await new Promise((r) => setTimeout(r)); };
 const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video_id: title.toLowerCase().padEnd(11, "0") }));
+const AUTOPLAY_KEY = "", keep = nothing;
 """
 
 
@@ -790,7 +791,7 @@ def listens(js: str) -> list[str]:
     """What the server is told while someone hears `Harbour`."""
     functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
     state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
-    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
+    return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), fn("setAutoplay", "settings.js"), listeners("playing", "timeupdate", "ended")])
                + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
 
 
@@ -816,6 +817,16 @@ def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
 
 def test_repeat_one_counts_every_time():
     assert listens("REPEAT = 'one'; audio.at(200); audio.at(200);") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+@pytest.mark.parametrize("js,sent", [
+    ("setAutoplay(false); await land([lantern]); audio.at(200);", ["play Harbour", "finish Harbour"]),
+    ("audio.at(200); setAutoplay(false); await land([lantern]);", ["play Harbour", "finish Harbour"]),  # it had ended and waited for them
+    ("setAutoplay(false); setAutoplay(true); await land([lantern]); audio.at(200);", ["play Harbour", "finish Harbour", "play Lantern"]),
+    ("audio.at(10); next(); setAutoplay(false); await land(Promise.reject(new Error('no answer'))); sent.push(audio.paused);", ["play Harbour", "skip Harbour", False]),  # it plays on
+])
+def test_autoplay_switched_off_drops_the_songs_it_was_looking_for(js, sent):
+    assert listens(js) == sent
 
 
 # Lists that take the server a while: `answer(path)` is its answer. `started` is what began to play.

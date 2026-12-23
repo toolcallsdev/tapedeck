@@ -2129,7 +2129,8 @@ function searchFor(q, keep = true) {
   S.q = q.trim();
   clearTimeout(typing);
   if (keep) rememberSearch(S.q);
-  if (routeName() === "search") { field.value = S.q; showField(); runSearch(); } else location.hash = "#/search";
+  // keep is false while someone types: the field stays theirs, for a space at the end begins the next word.
+  if (routeName() === "search") { if (keep) field.value = S.q; showField(); runSearch(); } else location.hash = "#/search";
 }
 searchBar.addEventListener("submit", (e) => { e.preventDefault(); if (PHONE()) field.blur(); searchFor(field.value); });
 field.addEventListener("input", () => {

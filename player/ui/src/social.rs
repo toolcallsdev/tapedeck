@@ -39,6 +39,9 @@ pub struct Jam {
     ended: Option<(i64, Instant)>,
     /// The music was stopped here only (the sleep timer, headphones gone, Pause). The jam goes on without this app until Play.
     held: bool,
+    /// `held` by a Pause that was sent to everyone: it ends when the jam says that it is paused. A friend's server says so
+    /// later than the answer, or never.
+    pausing: bool,
     /// How far behind this player lands after a jump (it has to fill its buffer first), where it last jumped to, and
     /// how many corrections came in a row.
     lag: f64,
@@ -306,20 +309,28 @@ impl App {
 
     /// In a jam, a player action goes to the server and comes back to everyone. `None`: not one of those.
     pub(crate) fn jam_takes(&mut self, m: &Message) -> Option<Task<Message>> {
+        // A Pause still on its way to everyone: what is pressed after it is for everyone too.
+        let pausing = self.social.jam.as_ref().is_some_and(|j| j.pausing);
         if matches!(m, Message::TogglePlay) && self.social.jam.as_ref().is_some_and(|j| j.held) {
-            // Back from the sleep timer.
+            // Back from a pause on this device only.
             if self.audio_failed() {
                 return Some(self.update(Message::RetryPlay));
             }
             self.jam_join();
-            return Some(Task::none());
+            return Some(if pausing { self.jam_act(json!({ "type": "resume" })) } else { Task::none() });
         }
         let jam = self.social.jam.as_ref()?;
         if matches!(m, Message::TogglePlay) && !jam.state.paused {
             // It stops on this device at once. A guest who may not pause it for everyone leaves it at that.
             let asks = jam.state.can_control;
             let here = self.update(Message::Pause);
-            return Some(if asks { self.jam_ask(json!({ "type": "pause" }), Msg::Paused) } else { here });
+            if !asks {
+                return Some(here);
+            }
+            if let Some(j) = &mut self.social.jam {
+                j.pausing = true;
+            }
+            return Some(self.jam_ask(json!({ "type": "pause" }), Msg::Paused));
         }
         let (item, jam_held) = (jam.item(), jam.held);
         let id = |k: usize| jam.state.queue.get(k).map(|q| q.id);
@@ -330,7 +341,7 @@ impl App {
             Message::Seek(s) => {
                 let s = *s;
                 self.seek_here(s);
-                if jam_held {
+                if jam_held && !pausing {
                     return Some(Task::none());
                 }
                 return Some(self.jam_act(json!({ "type": "seek", "position_ms": (s * 1000.0) as i64 })));
@@ -391,10 +402,10 @@ impl App {
         self.jam_act(json!({ "type": "ended", "item": item }))
     }
 
-    /// Paused on this device only (sleep timer, headphones gone): it stays paused whatever the jam does, until Play.
+    /// Paused on this device only (sleep timer, headphones gone, Pause): it stays paused whatever the jam does, until Play.
     pub(crate) fn jam_hold(&mut self) {
         if let Some(j) = &mut self.social.jam {
-            j.held = true;
+            (j.held, j.pausing) = (true, false);
         }
     }
 
@@ -410,7 +421,7 @@ impl App {
     /// A song was chosen here: it is meant to be heard here.
     pub(crate) fn jam_unhold(&mut self) {
         if let Some(j) = &mut self.social.jam {
-            j.held = false;
+            (j.held, j.pausing) = (false, false);
         }
     }
 
@@ -442,6 +453,10 @@ impl App {
                 j.offset_ms = j.offset_ms.min(offset);
                 j.fails = 0;
                 j.state = s;
+                // Paused for everyone now, not only here: whoever presses Play starts it here too.
+                if j.state.paused && j.pausing {
+                    (j.held, j.pausing) = (false, false);
+                }
             }
             slot if new => {
                 *slot = Some(Jam {
@@ -452,6 +467,7 @@ impl App {
                     fails: 0,
                     ended: None,
                     held: false,
+                    pausing: false,
                     lag: 0.0,
                     sought: -1.0,
                     strikes: 0,
@@ -769,14 +785,14 @@ impl App {
             }
             Msg::Again(id) if self.social.jam.as_ref().is_some_and(|j| j.state.id == id) => self.jam_poll(),
             Msg::Again(_) => Task::none(),
-            Msg::Acted(Ok(s)) => self.jam_follow(s, false),
-            // Paused for everyone, not only here: whoever presses Play starts it here too.
-            Msg::Paused(Ok(s)) => {
-                let follow = self.jam_follow(s, false);
-                self.jam_join();
-                follow
+            Msg::Acted(Ok(s)) | Msg::Paused(Ok(s)) => self.jam_follow(s, false),
+            Msg::Paused(Err(e)) => {
+                if let Some(j) = &mut self.social.jam {
+                    j.pausing = false; // the others play on: this pause is only for here
+                }
+                self.toast(e)
             }
-            Msg::Acted(Err(e)) | Msg::Paused(Err(e)) => self.toast(e),
+            Msg::Acted(Err(e)) => self.toast(e),
             Msg::GuestControl(on) => self.jam_act(json!({ "type": "guest_control", "on": on })),
             Msg::Kick(p) => self.jam_act(json!({ "type": "kick", "person": p })),
             Msg::CopyInvite => {
@@ -880,7 +896,7 @@ mod tests {
     #[test]
     fn the_jams_clock_runs_from_the_fastest_answer() {
         let s = JamState { position_ms: 10_000.0, server_now_ms: 1_000_000.0, ..Default::default() };
-        let mut j = Jam { state: s, offset_ms: 500.0, turn: None, corrected: Instant::now(), fails: 0, ended: None, held: false, lag: 0.0, sought: 0.0, strikes: 0, poll: None };
+        let mut j = Jam { state: s, offset_ms: 500.0, turn: None, corrected: Instant::now(), fails: 0, ended: None, held: false, pausing: false, lag: 0.0, sought: 0.0, strikes: 0, poll: None };
         // 3 s after the server said 10 s, on a clock 500 ms ahead of it.
         assert_eq!(j.target(1_003_500.0), 13.0);
         j.state.paused = true;

@@ -521,7 +521,7 @@ impl App {
                 if !self.social.leaving {
                     self.social.left = None; // asked from here on, an answer with that jam means it was joined again elsewhere
                 }
-                if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
+                if self.social.polls % REST_EVERY == 0 { Task::batch([self.social_load(), self.follow_playlists()]) } else { self.jams_load() }
             }
             Msg::Friends(Ok(f)) => {
                 let songs: Vec<Track> = f.friends.iter().map(|x| x.track.clone()).collect();

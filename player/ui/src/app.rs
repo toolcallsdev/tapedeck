@@ -1651,6 +1651,16 @@ impl App {
         Task::perform(async move { c.my_playlists().await.map_err(err) }, move |r| Message::MyPlaylistsLoaded(seq, r))
     }
 
+    /// Ask again for the list, which may have changed on another device. Nobody waits for it: a hiccup keeps what is shown, and an
+    /// answer that a change made here or another fetch has overtaken is dropped.
+    pub(crate) fn follow_playlists(&self) -> Task<Message> {
+        if self.pl_sync.edits > 0 || PlSync::busy(self.pl_sync.list) {
+            return Task::none();
+        }
+        let (seq, c) = (self.pl_sync.list.0, self.client.clone());
+        Task::perform(async move { c.my_playlists().await }, move |r| r.map_or(Message::Ignore, |l| Message::MyPlaylistsLoaded(seq, Ok(l))))
+    }
+
     fn load_my_playlist(&mut self, id: String) -> Task<Message> {
         let seq = PlSync::start(&mut self.pl_sync.page);
         let c = self.client.clone();
@@ -5044,7 +5054,9 @@ impl App {
                     Some(Menu::NowAddTo(_)) => self.queue.current().cloned(),
                     _ => None,
                 };
-                self.playlists_with(song)
+                // The list too: one may have been made or renamed on another device.
+                let lists = if song.is_some() { self.load_my_playlists() } else { Task::none() };
+                Task::batch([lists, self.playlists_with(song)])
             }
             Message::PickerHas(vid, r) => {
                 // No ticks when the server can't say: the picker still adds.

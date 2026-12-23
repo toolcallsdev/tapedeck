@@ -170,7 +170,7 @@ def cmd_undo(a) -> None:
     from .library import Log
     try:
         service.undo_job(a.job, Log(), say=print)
-    except LookupError as e:
+    except (LookupError, service.Conflict) as e:
         raise SystemExit(str(e)) from e
 
 

@@ -125,6 +125,28 @@ def test_cli_get_enforces_agent_download_permission_and_honors_scan(deck_env, mo
     assert scanned == [True]
 
 
+@pytest.fixture
+def terminal(deck_env, tmp_path, monkeypatch):
+    """The owner at a terminal, with a home folder of their own and no pause between songs."""
+    from tapedeck import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(cli, "YTM", lambda: deck_env)
+    monkeypatch.setattr(config, "pause", lambda: None)
+
+
+def test_cli_undo_of_an_unfinished_download_is_one_sentence(terminal):
+    from tapedeck import cli
+    from tapedeck.library import Log
+
+    job = Log().new_job(label="Amber Album", status="running")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["undo", str(job)])
+    assert str(stopped.value) == f"job {job} is still running; undo it when it has finished"
+
+
 def test_cli_token_init_atomic_0600_and_recognizes_export_prefix(tmp_path, monkeypatch):
     import stat
 

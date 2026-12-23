@@ -788,10 +788,11 @@ pub fn progress_line<'a, M: 'a>(label: String, stage: &'a str, frac: f32, done: 
         .align_y(iced::Center);
     let frac = frac.clamp(0.0, 1.0);
     let rail = row![
-        container(Space::new()).width(Length::FillPortion((frac * 1000.0) as u16)).height(th::RAIL_THIN).style(fill(
+        // Never 0: a part of 0 is laid out over the whole width, and the bar shows the opposite.
+        container(Space::new()).width(Length::FillPortion(((frac * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(
             if done { th::ACCENT } else { th::TEXT_2 }
         )),
-        container(Space::new()).width(Length::FillPortion(((1.0 - frac) * 1000.0) as u16)).height(th::RAIL_THIN).style(fill(th::RAIL)),
+        container(Space::new()).width(Length::FillPortion((((1.0 - frac) * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(th::RAIL)),
     ];
     column![head, rail].spacing(th::S8).into()
 }

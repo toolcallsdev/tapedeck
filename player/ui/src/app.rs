@@ -1912,6 +1912,11 @@ impl App {
         self.queue.current()
     }
 
+    /// The sleep timer waits for the end of the song that plays.
+    pub fn sleeps_after_song(&self) -> bool {
+        self.sleep == Some(Timer::EndOfSong)
+    }
+
     /// Audio is playing (not paused).
     pub fn audio_playing(&self) -> bool {
         self.audio.is_playing()
@@ -3059,8 +3064,10 @@ impl App {
         self.playback_intent += 1;
     }
 
-    /// Quiet on this device only: others in a jam play on, and Play joins them again.
+    /// Quiet on this device only: others in a jam play on, and Play joins them again. Listening along ends: the friend's next
+    /// song would start the music again.
     fn pause_here(&mut self) {
+        self.take_control();
         self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
@@ -5687,7 +5694,6 @@ impl App {
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
         // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
         if let Some(name) = self.audio.take_lost_output() {
-            self.take_control();
             self.pause_here();
             return self.toast(format!("Paused: {name} disconnected"));
         }
@@ -6722,6 +6728,24 @@ mod tests {
         let _ = app.update(Message::SleepTimer(None));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    /// Its end is the end of listening along too, or the friend's next song would play to someone asleep.
+    #[test]
+    fn the_sleep_timer_ends_listening_along() {
+        for timer in [Timer::EndOfSong, Timer::At(Instant::now())] {
+            let (mut app, calls) = test_app();
+            app.following = Some("host".into());
+            let _ = app.handoff(Some(song("v1", "c")), Some(42.0), false);
+            calls.borrow_mut().pos = 42.0;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(app.following.is_some() && app.audio.is_playing());
+            app.sleep = Some(timer);
+            calls.borrow_mut().finished = timer == Timer::EndOfSong;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(!app.audio.is_playing() && app.sleep.is_none());
+            assert!(app.following.is_none(), "{timer:?}: the friend goes on moving this player");
+        }
     }
 
     fn lyrics_of(synced: bool) -> Lyrics {

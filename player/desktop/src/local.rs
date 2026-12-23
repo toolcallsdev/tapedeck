@@ -958,7 +958,7 @@ fn sweep_stale(root: &Path, build: &str) {
             None => stale_partial(&name),
         };
         if stale {
-            let _ = fs::remove_dir_all(e.path());
+            let _ = delete_copy(&e.path());
         }
     }
 }
@@ -1063,7 +1063,13 @@ fn fill_partial(archive: &Path, partial: &Path, progress: &AtomicU32, cancel: &A
 
 /// Deletes a staged runtime nobody will use (the person chose "Connect to a server").
 pub fn discard_staged(s: &Staged) -> Result<(), LocalError> {
-    Ok(fs::remove_dir_all(&s.dir)?)
+    Ok(delete_copy(&s.dir)?)
+}
+
+/// Deletes a runtime that was never in use. `CHECKED` goes first: the app may quit before the rest is gone.
+fn delete_copy(dir: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(dir.join(CHECKED));
+    fs::remove_dir_all(dir)
 }
 
 /// True when the bundle carries a runtime for this CPU that differs from the installed one.

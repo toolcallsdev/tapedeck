@@ -316,7 +316,7 @@ def resolve_stream(video_id: str, fresh: bool = False) -> str:
 
 
 # ---- downloads (shared with the CLI) ----------------------------------------------------------
-def _expand_spotify(link: str, ytm: YTM, say, lost: list | None) -> list[Track]:
+def _expand_spotify(link: str, ytm: YTM, say, lost: list | None) -> tuple[str, list[Track]]:
     name, wanted, truncated = spotify.fetch(link)
     say(f"Spotify: {name}, {len(wanted)} track(s)" + (" (first 100 only)" if truncated else ""))
     matched: list[Track] = []
@@ -334,32 +334,38 @@ def _expand_spotify(link: str, ytm: YTM, say, lost: list | None) -> list[Track]:
         say(f"  {'✓ ' + hit.video_id if hit else '✗ no confident match'}  {w.title} — {w.artist}")
         if hit:
             matched.append(hit)
-    return matched
+    return name, matched
 
 
 def expand(items: list[dict], ytm: YTM, say=lambda msg: None, lost: list | None = None) -> list[Track]:
     """{video_id} | {album_id} | {playlist_id} | {spotify: link} → tracks to download. With `lost`, songs of a Spotify
-    list whose search failed go there as (song, error) and the rest is still returned."""
+    list whose search failed go there as (song, error) and the rest is still returned. An item without a title gets the
+    one found, for the job's label."""
     out: list[Track] = []
     for it in items:
         if it.get("video_id"):
-            out.append(ytm.song(check_video_id(it["video_id"])))
+            t = ytm.song(check_video_id(it["video_id"]))
+            name, found = f"{t.title} — {t.artist}", [t]
         elif it.get("album_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["album_id"]))
             if m and m.group(1) == "album":
-                out += _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say, lost)
+                name, found = _expand_spotify(f"https://open.spotify.com/album/{m.group(2)}", ytm, say, lost)
             else:
-                out += ytm.album_tracks(it["album_id"])
+                found = ytm.album_tracks(it["album_id"])
+                name = found[0].album if found else None
         elif it.get("playlist_id"):
             m = SPOTIFY_BROWSE_ID.fullmatch(str(it["playlist_id"]))
             if m and m.group(1) == "playlist":
-                out += _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say, lost)
+                name, found = _expand_spotify(f"https://open.spotify.com/playlist/{m.group(2)}", ytm, say, lost)
             else:
-                out += ytm.playlist_tracks(it["playlist_id"], limit=None)[1]  # all of them, like Download all on Liked Songs
+                p, found = ytm.playlist_tracks(it["playlist_id"], limit=None)  # all of them, like Download all on Liked Songs
+                name = p.get("title")
         elif it.get("spotify"):
-            out += _expand_spotify(it["spotify"], ytm, say, lost)
+            name, found = _expand_spotify(it["spotify"], ytm, say, lost)
         else:
             raise ValueError(f"don't know how to download {it!r}")
+        out += found
+        it.setdefault("title", name)
     return out
 
 
@@ -514,7 +520,9 @@ def _work() -> None:
         try:
             log = Log()
             log.update_job(job, status="running")
-            actor = (log.job(job) or {}).get("actor") or "owner"
+            row = log.job(job) or {}
+            actor = row.get("actor") or "owner"
+            named = items[0].get("title") or row.get("label") != _label(items)  # else it is listed by an id
 
             def check(actor=actor):  # it can have waited in line for hours, and can run for hours
                 if actor != "agent":
@@ -530,6 +538,9 @@ def _work() -> None:
                 except Exception as e:
                     logger.exception("lookup failed for %s", it)
                     lost.append((it, e))
+                if not named and it.get("title"):
+                    log.update_job(job, label=_label([it, *items[1:]]))
+                    named = True
             log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
                            error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
             _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)

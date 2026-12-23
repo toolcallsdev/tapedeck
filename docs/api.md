@@ -142,7 +142,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/my/outside` | `{spotify: {plays, first, last}}`: how many plays an imported Spotify history holds and the times (seconds, UTC) of the first and last; `plays` is 0 and the times `null` when there is none. Owner scope only. |
 | GET | `/api/autoplay/{video_id}?exclude=id,id&limit=10` | what to play after this song when the queue ends: YouTube Music's Up Next re-ranked by your taste, with recent plays, skips, dislikes and `exclude` (your queue) removed, max 2 per artist, about 1 in 4 from a favourite's radio. Top 2 are prefetched. |
 | POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike"}`. |
-| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
+| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. Without a `label` the job is named after what is found for the first item; until then its label has the id. |
 | GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, added, created, finished}]`. `done` counts songs that were in the library already too; `added` is the files this job made, which undo deletes (not sent to agents) |
 | POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote; 404 when it wrote none. |
 | GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |

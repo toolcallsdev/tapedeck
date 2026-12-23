@@ -236,3 +236,30 @@ def test_undo_is_offered_only_where_a_download_added_files(songs):
     assert not any("added" in j for j in world.agent.ok("GET", "/api/jobs")), "it would tell an agent what the owner had"
     assert world.owner.ok("POST", f"/api/jobs/{mixed}/undo") == {"removed": 1}
     assert world.owner.refused("POST", f"/api/jobs/{nothing}/undo")[0] == 404
+
+
+def test_a_download_started_with_ids_only_is_listed_by_name(songs, deck_env, monkeypatch):
+    """The Mac, Windows, Linux and iPhone apps send no names."""
+    hits = [Track(title=t, artists=["Band"], video_id=i, album="Greatest Hits") for t, i in (("One", A), ("Two", B))]
+    songs.update({t.video_id: t for t in hits}, ddddddddddd=LookupError("gone"))
+    monkeypatch.setattr(deck_env, "album_tracks", lambda i: hits, raising=False)
+    monkeypatch.setattr(deck_env, "playlist_tracks", lambda i, limit=100: ({"title": "Road Trip"}, hits), raising=False)
+    monkeypatch.setattr(spotify, "fetch", lambda link: ("Today's Top Hits", [Track(title="One", artists=["Band"])], False))
+    monkeypatch.setattr(deck_env, "album", lambda i: {}, raising=False)
+    owner, spotify_id = World().owner, "4" * 22
+
+    def listed(*items, **label):
+        owner.ok("POST", "/api/downloads", {"items": items, **label})
+        work()
+        return owner.ok("GET", "/api/jobs?limit=1")[0]["label"]
+
+    assert listed({"video_id": A}) == "One — Band"
+    assert listed({"video_id": A}, {"video_id": B}) == "One — Band (+1)"
+    assert listed({"video_id": "ddddddddddd"}, {"video_id": B}) == "Two — Band (+1)", "the first one is gone"
+    assert listed({"album_id": "MPREb_1"}) == "Greatest Hits"
+    assert listed({"playlist_id": "PL1"}) == "Road Trip"
+    for item in ({"spotify": f"https://open.spotify.com/playlist/{spotify_id}"}, {"playlist_id": f"spotify:playlist:{spotify_id}"},
+                 {"album_id": f"spotify:album:{spotify_id}"}):
+        assert listed(item) == "Today's Top Hits"
+    assert listed({"album_id": "MPREb_1"}, label="Greatest Hits (Deluxe)") == "Greatest Hits (Deluxe)"
+    assert listed({"video_id": A, "title": "One (Live)"}, {"video_id": B}) == "One (Live) (+1)"

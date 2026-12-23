@@ -246,6 +246,15 @@ final class OfflineClientTests: XCTestCase {
         XCTAssertEqual(songs.map(\.videoId), ["abc"])
     }
 
+    /// The Downloads page prints it after "Couldn't download ...".
+    func testAnAlbumOrPlaylistThatCantBeListedShowsTheServersWords() async {
+        StubProtocol.answer = (502, #"{"error":"YouTube didn't answer. Try again in a moment."}"#)
+        for item in [Track(title: "Currents", albumId: "MPREb_1", kind: .album), Track(title: "Mix", playlistId: "PL1", kind: .playlist)] {
+            do { _ = try await client.songsToDownload(item); XCTFail("listed") }
+            catch { XCTAssertEqual(error, .rejected("YouTube didn't answer. Try again in a moment.")) }
+        }
+    }
+
     func testASongIsItselfAndAnArtistIsNothing() async throws {
         let s = Track(title: "S", videoId: "abc")
         let got = try await client.songsToDownload(s)

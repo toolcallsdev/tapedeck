@@ -10,11 +10,11 @@ extension Client {
             return [item]
         case .album:
             guard let id = item.albumId, !id.isEmpty else { return [] }
-            let album: Songs = try await send(request("GET", "api/album/\(id)"))
+            let album: Songs = try await send(request("GET", "api/album/\(id)"), explained: true)
             return album.tracks
         case .playlist:
             guard let id = item.playlistId, !id.isEmpty else { return [] }
-            let playlist: Songs = try await send(request("GET", "api/playlist/\(id)"))
+            let playlist: Songs = try await send(request("GET", "api/playlist/\(id)"), explained: true)
             return playlist.tracks
         case .artist:
             return []

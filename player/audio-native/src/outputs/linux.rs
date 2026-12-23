@@ -50,8 +50,17 @@ fn outputs(sink: &Value) -> Vec<(Output, bool)> {
     }
 }
 
-/// Where the sound server sends our sound, and what is connected. `inputs` and `default` find our sink: the one our
-/// own stream plays on, else the default.
+/// Outputs nobody takes away: a computer's own speakers, which leave the list when headphones go in where each of the two
+/// is a sink of its own (ALSA's UCM), and the sound server's dummy, which is there while no sink is. A USB headset calls
+/// its port a speaker too.
+fn stays(o: &Output) -> bool {
+    let Some((sink, port)) = o.key.rsplit_once('|') else { return false };
+    let speaker = port == "analog-output-speaker" || port.starts_with("[Out] Speaker");
+    sink == "auto_null" || speaker && sink.starts_with("alsa_output.") && !sink.contains("usb-")
+}
+
+/// Where the sound server sends our sound (`None` on an output that can't go away), and what is connected. `inputs` and
+/// `default` find our sink: the one our own stream plays on, else the default.
 fn look_at(sinks: &[Value], inputs: &[Value], default: &str, pid: u32) -> Look {
     let me = pid.to_string();
     let mine = inputs.iter().find(|i| i["properties"]["application.process.id"] == me.as_str()).and_then(|i| i["sink"].as_u64());
@@ -59,7 +68,7 @@ fn look_at(sinks: &[Value], inputs: &[Value], default: &str, pid: u32) -> Look {
         Some(n) => s["index"].as_u64() == Some(n),
         None => s["name"] == default,
     });
-    let ours = ours.map(outputs).unwrap_or_default().into_iter().find(|(_, active)| *active).map(|(o, _)| o);
+    let ours = ours.map(outputs).unwrap_or_default().into_iter().find(|(_, active)| *active).map(|(o, _)| o).filter(|o| !stays(o));
     Look { ours, here: sinks.iter().flat_map(outputs).map(|(o, _)| o).collect() }
 }
 

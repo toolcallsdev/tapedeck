@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
@@ -34,7 +35,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download, video_of
-from .live import music_folder
+from .live import music_drive_answers, music_folder
 from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -413,30 +414,33 @@ def _scan_async(say) -> None:
         logger.warning("could not start background navidrome scan")
 
 
-def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
+def run_job(tracks: Iterable[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
             actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
             lost=(), made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
-    is passed in. Files the library already had are never claimed, so undo can't delete them, but they count as
-    done: a request that's already satisfied must look the same as a fresh download (no ownership tell). `check` is
-    asked before every song; a PermissionError from it ends the job there. `lost`: (song, error) of what couldn't even be
-    looked up; it counts as failed. `made` is told the id of a job created here."""
+    is passed in. Files the library already had are never claimed, so undo can't delete them (Tapedeck's own from before
+    a new or older database is listed, as no job's), but they count as done: a request that's already satisfied must look
+    the same as a fresh download (no ownership tell). `check` is asked before every song; a PermissionError from it ends
+    the job there. `lost`: (song, error) of what couldn't even be looked up; it counts as failed. With a `job`, `tracks`
+    can still be looking songs up (_look_up), and `lost` grows. `made` is told the id of a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
-    done, created_count, fetched, failed = 0, 0, 0, [*lost]
-    if job and actor != OWNER:
-        log.ask(job, [t.video_id for t in tracks], actor)
+    done, created_count, fetched, failed = 0, 0, 0, []
 
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
 
-    stopped = None
-    for t in tracks:
+    stopped, songs = None, iter(tracks)
+    while True:
         try:
+            if (t := next(songs, None)) is None:
+                break
             check()
         except PermissionError as e:
             stopped = e
             break
+        if job and actor != OWNER:
+            log.ask(job, [t.video_id], actor)
         if (have := log.have(t.video_id)):
             done += 1
             say(f"= already have {where(have, t)}")
@@ -458,12 +462,14 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
                 note_stream(False, f"download refused: {str(e)[:120]}")
             say(f"✗ {t.title} — {t.artist}: {e}")
             if job:
-                log.update_job(job, failed=len(failed), error=str(e)[:300])
+                log.update_job(job, failed=len(lost) + len(failed), error=str(e)[:300])
             continue
         done += 1
+        about = {"title": t.title, "artist": t.artist, "album": meta.get("album"), "album_id": t.album_id, "cover": t.cover}
         if not created:
-            if video_of(path) == t.video_id:  # its own file, which the log knew elsewhere: the music folder was moved
-                log.moved(t.video_id, path)
+            # Its own file, which the log knew elsewhere (the music folder was moved) or not at all (a new or older database)
+            if video_of(path) == t.video_id and not log.moved(t.video_id, path):
+                log.add(None, t.video_id, t.spotify_id, path, about)
             say(f"= already in library {where(path, t)}")
             if job:
                 log.update_job(job, done=done)
@@ -475,15 +481,14 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             made(job)
             if actor == "agent":
                 log.ask(job, [x.video_id for x in tracks])
-        log.add(job, t.video_id, t.spotify_id, path, {"title": t.title, "artist": t.artist, "album": meta.get("album"),
-                                                       "album_id": t.album_id, "cover": t.cover})
+        log.add(job, t.video_id, t.spotify_id, path, about)
         log.update_job(job, done=done)
         say(f"✓ {where(path, t)}")
     if created_count > 0:
         _scan(say)
     if stopped:
         raise stopped
-    return job, done, failed
+    return job, done, [*lost, *failed]
 
 
 def undo_job(job: int, log: Log, say=lambda msg: None, scan=_scan_async) -> int:
@@ -542,6 +547,31 @@ def reconcile_jobs() -> None:
         log.close()
 
 
+def _look_up(items: list[dict], log: Log, job: int, lost: list, check, named: bool) -> Iterator[Track]:
+    """The songs of a download, each item looked up when the songs before it are saved: a long list starts saving at once,
+    and a restart loses none of it. One song that is gone doesn't keep the others from downloading: it goes to `lost`."""
+    total = 0
+    for n, it in enumerate(items, 1):
+        check()
+        found, before = [], len(lost)
+        try:
+            found = expand([it], shared_ytm(), lost=lost)
+        except Exception as e:
+            logger.exception("lookup failed for %s", it)
+            lost.append((it, e))
+            if n < len(items):
+                config.pause()  # without the internet each lookup fails at once: the whole list would be lost in minutes
+        if not named and it.get("title"):
+            log.update_job(job, label=_label([it, *items[1:]]))
+            named = True
+        if gone := len(lost) - before:
+            e = lost[-1][1]
+            log.update_job(job, failed=log.job(job)["failed"] + gone, error=(str(e) or type(e).__name__)[:300])
+        total += len(found) + gone
+        log.update_job(job, total=total + len(items) - n)  # an item still to be looked up counts as one song
+        yield from found
+
+
 def _work() -> None:
     while True:
         job, items = _jobs.get()
@@ -562,19 +592,8 @@ def _work() -> None:
                     if store.is_shut(actor):  # a deleted account would follow the server's rule, like someone new
                         raise PermissionError("This account was turned off or deleted")
                     store.check_may("download")
-            tracks, lost = [], []
-            for it in items:  # one song that is gone doesn't keep the others from downloading
-                check()
-                try:
-                    tracks += expand([it], shared_ytm(), lost=lost)
-                except Exception as e:
-                    logger.exception("lookup failed for %s", it)
-                    lost.append((it, e))
-                if not named and it.get("title"):
-                    log.update_job(job, label=_label([it, *items[1:]]))
-                    named = True
-            log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
-                           error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
+            lost: list = []
+            tracks = _look_up(items, log, job, lost, check, named)
             _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set
@@ -1397,7 +1416,7 @@ class Deck:
         """Read the link now (so a bad link fails here, with no empty playlist left), then match and fill in the
         background. The client polls `my_playlist` until `state` is "ready". `into` (Retry): this account's own
         playlist whose import stopped. It is filled up instead of making a new one, so its name, its sharing and the
-        songs added to it since stay."""
+        songs added to it since stay. Without `into`, a stopped import of the same link is filled up too (Store.restart_import)."""
         self._owner_only("playlists")
         self.store.check_may("import")
         if not isinstance(link, str) or not link.strip():
@@ -1427,6 +1446,8 @@ class Deck:
             if stopped:
                 pid = into
                 self.store.set_playlist_state(pid, "importing")
+            elif again := self.store.restart_import(link.strip()):
+                pid, name = again
             else:
                 pid = self.store.create_playlist(name, source=source, source_url=link.strip(), state="importing")
 
@@ -2088,10 +2109,10 @@ class Deck:
         return undo_job(job, self.log)
 
     def stream_source(self, video_id: str) -> tuple[str, str | Path]:
-        """('file', path) for songs you own, else ('url', googlevideo url). Agents always get the proxied stream,
+        """('file', path) for songs you own, unless their drive hangs, else ('url', googlevideo url). Agents always get the proxied stream,
         so the response never reveals whether (or when) a song was downloaded."""
         check_video_id(video_id)
-        if self.scope == "owner" and (p := self.log.have(video_id)):
+        if self.scope == "owner" and music_drive_answers() and (p := self.log.have(video_id)):
             return "file", p
         if self.runtime is _DEFAULT_RUNTIME:
             return "url", resolve_stream(video_id)

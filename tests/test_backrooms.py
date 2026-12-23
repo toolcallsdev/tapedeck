@@ -46,8 +46,11 @@ def client(wire):
         yield c
 
 
-def now(c, song):
-    return c.post("/api/backrooms/now", headers=H, json={"now": song})
+PHONE, LAPTOP, MAC_APP = ({**H, "User-Agent": device} for device in ("iPhone", "Laptop", "Mac app"))
+
+
+def now(c, song, device=PHONE, **page):
+    return c.post("/api/backrooms/now", headers=device, json={"now": song, **page})
 
 
 def app_pauses(c, link, paused=True):
@@ -327,14 +330,35 @@ def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client
     other = {**SONG, "video_id": "M7lc1UVf-VE", "title": "Other", "paused": True}
     client.put("/api/backrooms", headers=H, json=LINK)
     now(client, SONG)
-    assert now(client, other).json() == {"shared": False}
+    assert now(client, other, LAPTOP).json() == {"shared": False}
     assert [b["title"] for _, _, _, b in wire.calls] == ["Never Gonna"]
     assert backrooms.tick(clock=time.time() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
     now(client, {**SONG, "paused": True})
-    now(client, other)
+    now(client, other, LAPTOP)
     assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"
     now(client, {**SONG, "position_ms": 200000})
-    assert now(client, other).json() == {"shared": True}, "nor after the song has ended"
+    assert now(client, other, LAPTOP).json() == {"shared": True}, "nor after the song has ended"
+
+
+def test_two_tabs_of_one_browser_are_two_players(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG, LAPTOP, page=0.1)
+    assert now(client, {**SONG, "video_id": "M7lc1UVf-VE", "paused": True}, LAPTOP, page=0.2).json() == {"shared": False}
+    assert backrooms.tick(clock=time.time() + 101) == 1
+
+
+@pytest.mark.parametrize("cued", [SONG["video_id"], "M7lc1UVf-VE"], ids=["paused", "taken out of the queue"])
+@pytest.mark.parametrize("mac_app_plays", [False, True])
+def test_a_song_its_device_no_longer_plays_is_not_kept_alive(client, wire, cued, mac_app_plays):
+    """Taking the last song out of the queue while it plays leaves the one before it there, paused."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    client.put("/api/social/settings", headers=H, json={"share_listening": True})
+    now(client, SONG)
+    if mac_app_plays:  # it tells the Backrooms by itself
+        client.post("/api/social/now", headers=MAC_APP, json={"now": {**SONG, "video_id": "L_jWHffIx5E", "title": "Mine"}})
+    now(client, {**SONG, "video_id": cued, "paused": True})
+    assert [m for _, _, m, _ in wire.calls] == ["PUT"] * (1 if mac_app_plays else 2), "nothing in the place of the Mac app's song"
+    assert backrooms.tick(clock=time.time() + 101) == 0
 
 
 def test_a_link_that_has_ended_is_not_taken(client, wire):
@@ -355,6 +379,18 @@ def test_a_link_that_has_ended_is_not_taken(client, wire):
         vars(wire).update(no_answer)
         assert client.put("/api/backrooms", headers=H, json=new).status_code == 200, "no answer is no reason to refuse one"
         client.delete("/api/backrooms", headers=H)
+
+
+def test_disconnect_in_an_app_whose_own_link_has_ended_leaves_the_one_that_works(client, wire):
+    """Computer A connected, then B: the server has B's link, and Disconnect on A is about A's."""
+    new = {**LINK, "token": TOKEN[:-1] + "b"}
+
+    def disconnect(link):
+        return client.delete(f"/api/backrooms?linked={hashlib.sha256(link['token'].encode()).hexdigest()}", headers=H).json()["connected"]
+    client.put("/api/backrooms", headers=H, json=new)
+    assert disconnect(LINK) is True
+    assert now(client, SONG).json() == {"shared": True}, "phones go on showing in the Backrooms"
+    assert disconnect(new) is False
 
 
 def test_pause_in_an_app_whose_own_link_has_ended_still_stops_the_sharing(client, wire):

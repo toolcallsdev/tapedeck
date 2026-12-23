@@ -215,7 +215,7 @@ def close_all_thread_conns() -> None:
     """Run PRAGMA optimize and close the pooled SQLite connections at shutdown: this thread's, those of threads that have
     ended, and those of the threads that answer requests, which rest by then. A background thread (a feed, a download,
     an import) may still be reading: closed from here, its connection crashes the whole process inside SQLite. It keeps
-    it, and the end of the process closes it safely."""
+    it until the process ends, so the write-ahead log has to be emptied after this (sealed.empty_log)."""
     close_thread_conns()
     with _POOLS_LOCK:
         pools = list(_ALL_POOLS)
@@ -1189,7 +1189,7 @@ class Store:
             if slot_f >= PLAYLIST_END:  # an import numbers on from the last song, so it can be past that slot already
                 top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
                                  (self.account, playlist_id)).fetchone()[0]
-                slot_f = max(slot_f, top + 1)
+                slot_f = max(slot_f, top)  # not past it: the id decides between equal slots, and 0.6.0 adds at PLAYLIST_END
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",
@@ -1241,6 +1241,21 @@ class Store:
                         " VALUES (?,?,?,?,?,?,?,?)", (pid, self.account, name, source, source_url, state, now, now))
         self.db.commit()
         return pid
+
+    def restart_import(self, source_url: str) -> tuple[str, str] | None:
+        """(id, name) of the playlist whose import of this link stopped, "importing" again, for an app that didn't say it is
+        a Retry. Under a new id: the apps up to 0.6.0 take the answer for a new playlist and delete the stopped one, which
+        would take the songs added to it since, its name and its sharing along. None unless exactly one stopped."""
+        pid = "td-" + secrets.token_hex(6)
+        with self._write_tx() as db:
+            stopped = db.execute("SELECT id, name FROM playlists WHERE account=? AND source_url=? AND state='failed'",
+                                 (self.account, source_url)).fetchall()
+            if len(stopped) != 1:
+                return None
+            old, name = stopped[0]
+            db.execute("UPDATE playlists SET id=?, state='importing', missed=NULL, updated=? WHERE id=?", (pid, time.time(), old))
+            db.execute("UPDATE playlist_items SET playlist_id=? WHERE account=? AND playlist_id=?", (pid, self.account, old))
+        return pid, name
 
     def playlists(self, has: str | None = None) -> list[dict]:
         """has: a video id; each row then says whether that song is in it (the "Add to playlist" menu ticks those)."""
@@ -1545,9 +1560,10 @@ class Store:
             for (pid,) in db.execute(
                 "SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'", (iid,)
             ).fetchall():
+                # +seq: sorted here. By seq alone SQLite takes the primary key, and reads the whole import for every playlist.
                 missed = [_label(json.loads(r[0]), r[1]) for r in db.execute(
                     "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
-                    " ORDER BY seq", (iid, pid))]
+                    " ORDER BY +seq", (iid, pid))]
                 unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                        " state='pending'", (iid, pid)).fetchone()
                 db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
@@ -1808,10 +1824,11 @@ class Store:
         db = self.heard
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
+            # +ts: sorted here. By ts alone SQLite takes the index by time, and reads the whole history for every chunk.
             rows = db.execute(
                 "SELECT video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
                 f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))})"
-                " ORDER BY ts, rowid",
+                " ORDER BY +ts, rowid",
                 (self.account, *chunk),
             )
             for r in rows:

@@ -182,9 +182,9 @@ def _space(tag: str, keyboard_focus: bool, kind: str = "", then: tuple = (), hel
     """)
 
 
-@pytest.mark.parametrize(("own", "shared", "listed"), [(1, 1, (1, 1)), (12, 1, (7, 1)), (12, 12, (4, 4)), (2, 12, (2, 6))])
-def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared, listed):
-    # The menu holds 8. With 8 or more playlists of your own, one that somebody shared with you to edit was never in it.
+@pytest.mark.parametrize(("own", "shared"), [(1, 1), (30, 12)])
+def test_add_to_playlist_lists_every_playlist_that_takes_songs(own, shared):
+    # Yours and those somebody shared with you to edit. It listed 8, and there is no other way to add a song to the rest.
     got = run(f"const OWN = {own}, SHARED = {shared};" + fn("openAddMenu") + """
     const openPlaylistId = () => "open", api = () => new Promise(() => {}), $ = () => ({ dataset: {} });
     const shownPlaylists = () => ["open", ...Array(OWN).keys()].map((n) => ({ id: `${n}`, name: "own" }));
@@ -192,7 +192,7 @@ def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared
     const showMenu = (_, rows) => console.log(JSON.stringify(rows.slice(2).map((r) => r[1])));
     openAddMenu(null, { video_id: "aaaaaaaaaaa" });
     """)
-    assert got == ["own"] * listed[0] + ["shared"] * listed[1]
+    assert got == ["own"] * own + ["shared"] * shared
 
 
 def test_space_presses_a_button_reached_with_the_keyboard():
@@ -335,6 +335,21 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
     ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
+
+
+def test_two_tabs_say_what_they_play_as_two_players():
+    """They share the sign-in and the browser, and a paused song in one must not end what the other plays."""
+    first, second = (run(fn("reportNow") + const("PAGE_ID") + """
+    const TOKEN = "tok", handoff = { following: false }, audio = { paused: false, duration: 100, currentTime: 10, src: "x" };
+    const current = () => ({ video_id: "aaaaaaaaaaa", title: "S" }), artistsOf = () => "A", said = [];
+    const api = (url, opts) => { said.push(opts.body); return Promise.resolve(); };
+    reportNow();
+    audio.paused = true;
+    reportNow();
+    console.log(JSON.stringify(said));
+    """) for _ in range(2))
+    assert [s["now"]["paused"] for s in first] == [False, True]
+    assert first[0]["page"] == first[1]["page"] != second[0]["page"]
 
 
 def test_prev_and_load_clear_pending_autoplay_play():
@@ -731,7 +746,7 @@ const [harbour, lantern] = ["Harbour", "Lantern"].map((title) => ({ title, video
 
 def listens(js: str) -> list[str]:
     """What the server is told while someone hears `Harbour`."""
-    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next")
+    functions = ("event", "leaveCurrent", "recordSkip", "playList", "setList", "topUp", "load", "next", "prev")
     state = re.search(r"^const P = .*$", APP.read_text(), re.MULTILINE).group(0).replace("!autoplayOn()", "false")
     return run("\n".join([LISTENS, state, const("current"), const("togglePlay"), const("newChoice"), *map(fn, functions), listeners("playing", "timeupdate", "ended")])
                + "(async () => { playList([harbour]);" + js + "console.log(JSON.stringify(sent)); })();")
@@ -755,6 +770,14 @@ def test_the_last_song_played_again_counts_again(stops):
 def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
     got = listens("audio.at(10); next(); await land([]); togglePlay(); audio.at(200); await land([]); togglePlay(); audio.at(10); next();")
     assert got == ["play Harbour", "skip Harbour", "finish Harbour", "play Harbour", "skip Harbour"]
+
+
+@pytest.mark.parametrize("back", ["prev();", "audio.at(0);"], ids=["Previous starts it over", "the seek bar is dragged to the start"])
+def test_a_song_heard_for_two_minutes_and_started_over_is_no_skip(back):
+    # Previous again leaves it, here for itself: it is the only song.
+    heard = listens(f"audio.at(125); {back} audio.at(1); prev();")
+    assert heard == ["play Harbour", "play Harbour"]
+    assert listens(f"audio.at(125); {back} audio.at(1); prev(); audio.at(10); next();") == [*heard, "skip Harbour"]
 
 
 def test_repeat_one_counts_every_time():

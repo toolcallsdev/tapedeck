@@ -160,7 +160,8 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertEqual(jobs[0].title, "HARDSTONE PSYCHO")
         XCTAssertEqual(jobs[0].startedLine, "Started by owner · 20 songs")
         XCTAssertEqual(jobs[1].startedLine, "Started by an agent · 50 songs")
-        XCTAssertEqual(Job(id: 1, status: "done", actor: "sam", total: 1).startedLine, "Started by owner · 1 song")
+        XCTAssertEqual(Job(id: 1, status: "done", actor: "sam", total: 1).startedLine, "Started by sam · 1 song")
+        XCTAssertEqual(Job(id: 1, status: "done", total: 2).startedLine, "Started by owner · 2 songs", "the first servers named no one")
         XCTAssertEqual(Job(id: 1, status: "done").title, "Download")
         XCTAssertEqual(jobs[0].countLine, "7 / 20")
         XCTAssertNil(jobs[0].chip, "a running job shows its progress bar")
@@ -215,6 +216,9 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertEqual(LibraryText.ago(3 * 86_400 + 60), "3 days ago")
         XCTAssertEqual(LibraryText.total(seconds: 19 * 60 + 10), "19 min")
         XCTAssertEqual(LibraryText.total(seconds: 3600 + 4 * 60), "1 hr 4 min")
+        XCTAssertEqual(LibraryText.total(seconds: 3569), "59 min")
+        XCTAssertEqual(LibraryText.total(seconds: 3570), "1 hr 0 min")
+        XCTAssertEqual(LibraryText.total(seconds: 7199), "2 hr 0 min")
         XCTAssertEqual(LibraryText.removed(1), "Removed 1 file")
         XCTAssertEqual(LibraryText.removed(2), "Removed 2 files")
         XCTAssertEqual(LibraryText.removed(0), "Removed 0 files")
@@ -237,6 +241,13 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertTrue(LibraryText.filter(rows, "zzz").isEmpty)
         XCTAssertEqual(LibraryText.filter([Track(title: "No album")], "album").count, 1)
         XCTAssertTrue(LibraryText.filter([Track(title: "No album")], "currents").isEmpty)
+    }
+
+    func testSongsSortByTitleOrByFirstArtist() {
+        let rows = [Track(title: "Nangs", artists: ["Tame Impala"]), Track(title: "alone again", artists: ["beach house", "Zed"]),
+                    Track(title: "Let It Happen", artists: ["Tame Impala"]), Track(title: "Intro")]
+        XCTAssertEqual(LibraryText.alphabetical(rows).map(\.title), ["alone again", "Intro", "Let It Happen", "Nangs"])
+        XCTAssertEqual(LibraryText.alphabetical(rows, byArtist: true).map(\.title), ["Intro", "alone again", "Let It Happen", "Nangs"])
     }
 
     func testDownloadItemTakesOnlyTheId() throws {

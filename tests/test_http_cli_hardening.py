@@ -1035,8 +1035,8 @@ def test_r_setup_wrong_code_opens_zero_databases_when_code_file_exists(deck_env,
     with TestClient(app, client=("192.168.1.20", 50000)) as c:
         store_opens = 0  # ignore any startup lifespan Store calls
         r = c.post("/api/setup", json={"username": "me", "password": "secret123", "code": "AAAA-BBBB-CCCC"})
-    assert r.status_code == 403
-    assert store_opens == 0, f"wrong setup code opened Store {store_opens} time(s)"
+        assert r.status_code == 403
+        assert store_opens == 0, f"wrong setup code opened Store {store_opens} time(s)"  # in here: the stop opens it too
 
 
 def test_create_app_lazy_mcp_boots_under_400_modules_and_serves_mcp_on_first_hit(deck_env):

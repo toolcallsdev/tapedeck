@@ -3328,7 +3328,9 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(session, seq, _) if session != self.session_gen || seq < self.feed_from => Task::none(),
+            Message::FeedLoaded(session, ..) if session != self.session_gen => Task::none(),
+            // From before the last song was taken out of the history: Home is asked for once more, now that they are gone.
+            Message::FeedLoaded(_, seq, _) if seq < self.feed_from => if seq == self.feed_seq { self.load_feed(false) } else { Task::none() },
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
@@ -4632,15 +4634,16 @@ impl App {
             Message::HistoryChanged(r) => match r {
                 // Home is made from the history. What was removed leaves it too, on this computer's disk and in what Undo keeps.
                 Ok(()) => {
-                    self.feed = Load::Idle;
+                    self.feed = Load::Loading;
                     self.feed_refreshing = false;
                     self.feed_from = self.feed_seq + 1;
                     clear_cached_feed(&self.login.0);
                     if let Some(n) = &mut self.not_for_me {
                         n.feed = None;
                     }
-                    // On any page: "Don't recommend this" knows the mix that plays by it.
-                    self.load_feed(false)
+                    // On any page: "Don't recommend this" knows the mix that plays by it. One request at a time, however many songs
+                    // go: each waits in the server for a new Home. The answer to one from before asks again.
+                    if self.feed_out { Task::none() } else { self.load_feed(false) }
                 }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),

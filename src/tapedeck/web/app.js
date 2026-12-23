@@ -637,7 +637,8 @@ function setShuffle(on) {
   try { localStorage.setItem(SHUFFLE_KEY, on ? "1" : "0"); } catch (e) { /* private mode */ }
   if (on) { P.order = P.queue.map((t) => t.video_id).filter((id) => !P.auto.has(id)); mixFrom(P.i + 1); }
   else if (P.order) {
-    const place = (t) => { const k = P.order.indexOf(t.video_id); return k < 0 ? Infinity : k; };
+    // A search through the list per comparison froze the page with thousands of songs. Reversed: a song that is in it twice has its first place.
+    const at = new Map(P.order.map((id, k) => [id, k]).reverse()), place = (t) => at.get(t.video_id) ?? Infinity;
     const rest = P.queue.splice(P.i + 1);
     P.queue.push(...rest.sort((a, b) => (place(a) < place(b) ? -1 : place(a) > place(b) ? 1 : 0)));
     P.order = null;

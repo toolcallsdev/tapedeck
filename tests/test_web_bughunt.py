@@ -450,3 +450,20 @@ def test_what_you_add_plays_before_the_songs_autoplay_picked(add, next_up):
 
 def test_autoplays_picks_land_after_what_you_added():
     assert queue("topUp(); enqueue(paper); await land();")["next"] == "Paper Pick1 Pick2 Pick3"
+
+
+def test_shuffle_off_with_a_very_long_list_answers_at_once():
+    got = run(const("picksFrom") + "\n" + fn("mixFrom") + "\n" + fn("setShuffle") + """
+    const localStorage = { setItem() {} }, SHUFFLE_KEY = "", renderShuffle = () => {}, renderQueue = () => {};
+    let SHUFFLE = false;
+    const twice = { video_id: "twice" }, songs = Array.from({ length: 10000 }, (_, k) => ({ video_id: String(k * 7919) }));
+    songs.splice(5000, 0, twice), songs.push(twice);  // all of Liked Songs, and one song that is in the list twice
+    const P = { queue: [...songs], i: 0, auto: new Set() };
+    setShuffle(true);
+    const mixed = P.queue.some((t, k) => t !== songs[k]), from = process.cpuUsage();  // the work itself, however busy the machine is
+    setShuffle(false);
+    const { user, system } = process.cpuUsage(from), back = songs.slice(0, -1);
+    back.splice(5000, 0, twice);  // both copies come back at the first one's place
+    console.log(JSON.stringify({ mixed, restored: P.queue.every((t, k) => t === back[k]), quick: user + system < 1e6 }));
+    """)
+    assert got == {"mixed": True, "restored": True, "quick": True}

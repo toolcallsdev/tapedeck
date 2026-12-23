@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
@@ -412,31 +413,33 @@ def _scan_async(say) -> None:
         logger.warning("could not start background navidrome scan")
 
 
-def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
+def run_job(tracks: Iterable[Track], log: Log, ytm: YTM, job: int | None = None, say=lambda msg: None,
             actor: str = "owner", show_paths: bool = True, fetch=None, check=lambda: None,
             lost=(), made=lambda job: None) -> tuple[int | None, int, list]:
     """Download, tag and file each track. A job id is created lazily (only when a file is written) unless one
     is passed in. Files the library already had are never claimed, so undo can't delete them (Tapedeck's own from before
     a new or older database is listed, as no job's), but they count as done: a request that's already satisfied must look
     the same as a fresh download (no ownership tell). `check` is asked before every song; a PermissionError from it ends
-    the job there. `lost`: (song, error) of what couldn't even be looked up; it counts as failed. `made` is told the id of
-    a job created here."""
+    the job there. `lost`: (song, error) of what couldn't even be looked up; it counts as failed. With a `job`, `tracks`
+    can still be looking songs up (_look_up), and `lost` grows. `made` is told the id of a job created here."""
     fetch = fetch or download
     config.library()  # none set: say so before the first song
-    done, created_count, fetched, failed = 0, 0, 0, [*lost]
-    if job and actor != OWNER:
-        log.ask(job, [t.video_id for t in tracks], actor)
+    done, created_count, fetched, failed = 0, 0, 0, []
 
     def where(path, t):
         return str(path) if show_paths else f"{t.title} — {t.artist}"
 
-    stopped = None
-    for t in tracks:
+    stopped, songs = None, iter(tracks)
+    while True:
         try:
+            if (t := next(songs, None)) is None:
+                break
             check()
         except PermissionError as e:
             stopped = e
             break
+        if job and actor != OWNER:
+            log.ask(job, [t.video_id], actor)
         if (have := log.have(t.video_id)):
             done += 1
             say(f"= already have {where(have, t)}")
@@ -458,7 +461,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
                 note_stream(False, f"download refused: {str(e)[:120]}")
             say(f"✗ {t.title} — {t.artist}: {e}")
             if job:
-                log.update_job(job, failed=len(failed), error=str(e)[:300])
+                log.update_job(job, failed=len(lost) + len(failed), error=str(e)[:300])
             continue
         done += 1
         about = {"title": t.title, "artist": t.artist, "album": meta.get("album"), "album_id": t.album_id, "cover": t.cover}
@@ -484,7 +487,7 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
         _scan(say)
     if stopped:
         raise stopped
-    return job, done, failed
+    return job, done, [*lost, *failed]
 
 
 def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
@@ -543,6 +546,29 @@ def reconcile_jobs() -> None:
         log.close()
 
 
+def _look_up(items: list[dict], log: Log, job: int, lost: list, check, named: bool) -> Iterator[Track]:
+    """The songs of a download, each item looked up when the songs before it are saved: a long list starts saving at once,
+    and a restart loses none of it. One song that is gone doesn't keep the others from downloading: it goes to `lost`."""
+    total = 0
+    for n, it in enumerate(items, 1):
+        check()
+        found, before = [], len(lost)
+        try:
+            found = expand([it], shared_ytm(), lost=lost)
+        except Exception as e:
+            logger.exception("lookup failed for %s", it)
+            lost.append((it, e))
+        if not named and it.get("title"):
+            log.update_job(job, label=_label([it, *items[1:]]))
+            named = True
+        if gone := len(lost) - before:
+            e = lost[-1][1]
+            log.update_job(job, failed=log.job(job)["failed"] + gone, error=(str(e) or type(e).__name__)[:300])
+        total += len(found) + gone
+        log.update_job(job, total=total + len(items) - n)  # an item still to be looked up counts as one song
+        yield from found
+
+
 def _work() -> None:
     while True:
         job, items = _jobs.get()
@@ -563,19 +589,8 @@ def _work() -> None:
                     if store.is_shut(actor):  # a deleted account would follow the server's rule, like someone new
                         raise PermissionError("This account was turned off or deleted")
                     store.check_may("download")
-            tracks, lost = [], []
-            for it in items:  # one song that is gone doesn't keep the others from downloading
-                check()
-                try:
-                    tracks += expand([it], shared_ytm(), lost=lost)
-                except Exception as e:
-                    logger.exception("lookup failed for %s", it)
-                    lost.append((it, e))
-                if not named and it.get("title"):
-                    log.update_job(job, label=_label([it, *items[1:]]))
-                    named = True
-            log.update_job(job, total=len(tracks) + len(lost), failed=len(lost),
-                           error=(str(lost[-1][1]) or type(lost[-1][1]).__name__)[:300] if lost else None)
+            lost: list = []
+            tracks = _look_up(items, log, job, lost, check, named)
             _, done, failed = run_job(tracks, log, shared_ytm(), job=job, actor=actor, check=check, lost=lost)
             log.update_job(job, status="failed" if failed and not done else "done", done=done, failed=len(failed))
         except (Exception, SystemExit) as e:  # SystemExit: config.library() when the library isn't set

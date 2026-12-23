@@ -398,6 +398,8 @@ pub enum Message {
     SaveVolume(u64),
     ToggleMute,
     Like(Track),
+    /// What the server said to a like (`true`) or an unlike, tagged with the session.
+    LikeSaved(u64, Box<Track>, bool, Result<(), String>),
     Download(DownloadItem, String),
     /// Download several items as one job ("Download all" on Likes).
     DownloadMany(Vec<DownloadItem>, String),
@@ -1139,6 +1141,8 @@ pub struct App {
     pub(crate) drag: Option<Drag>,
     /// Like state changed in this session (video id → liked), over what the server sent.
     pub(crate) liked: HashMap<String, bool>,
+    /// Songs whose like or unlike is on its way.
+    liking: HashSet<String>,
     pub(crate) track_start: Instant,
     pub(crate) now: Instant,
     mods: Modifiers,
@@ -1518,6 +1522,7 @@ impl App {
             queue_focus: None,
             drag: None,
             liked: HashMap::new(),
+            liking: HashSet::new(),
             track_start: now,
             now,
             mods: Modifiers::default(),
@@ -3107,6 +3112,7 @@ impl App {
                 self.lyrics = None;
                 self.lyrics_retried.clear();
                 self.liked.clear();
+                self.liking.clear();
                 self.whoami = None;
                 self.turned_down = Load::Idle;
                 self.lock = None;
@@ -3753,22 +3759,11 @@ impl App {
                 Task::none()
             }
             Message::Like(t) => {
+                let Some(v) = t.video_id.clone() else { return Task::none() };
                 let was = self.is_liked(&t);
-                if let Some(v) = &t.video_id {
-                    self.liked.insert(v.clone(), !was);
-                }
-                // Unliked on the Likes page: the row fades out, then leaves the list.
-                let prune = match &t.video_id {
-                    Some(v) if was && self.route == Route::Likes => {
-                        self.unliked.insert(v.clone(), Instant::now());
-                        Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
-                    }
-                    _ => Task::none(),
-                };
-                let c = self.client.clone();
-                let ev = if was { tapedeck_core::Event::Unlike } else { tapedeck_core::Event::Like };
+                self.liked.insert(v, !was);
                 let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
-                Task::batch([Task::perform(async move { c.event(&t, ev).await.ok() }, |_| Message::Ignore), self.toast(msg), prune])
+                Task::batch([self.save_like(t), self.toast(msg)])
             }
             Message::CardMenu(m) => {
                 self.menu = None;
@@ -3798,6 +3793,7 @@ impl App {
                 if let Load::Ready(l) = &mut self.likes {
                     l.retain(|x| x.video_id.as_ref() != Some(&v));
                 }
+                self.liking.remove(&v);
                 self.liked.insert(v, false);
                 self.menu = None;
                 self.hover = None;
@@ -3817,9 +3813,30 @@ impl App {
                 ])
             }
             Message::TurnedDown(s, _, Err(e)) | Message::TakenBack(s, Err(e)) | Message::TurnedDownLoaded(s, Err(e)) | Message::LockDone(s, _, Err(e))
+            | Message::LikeSaved(s, _, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
                 self.update(Message::SignOut)
+            }
+            Message::LikeSaved(session, _, _, _) if session != self.session_gen => Task::none(),
+            Message::LikeSaved(_, t, on, r) => {
+                // Not on its way any more: "Don't recommend this" came after it, and that is what counts.
+                let Some(v) = t.video_id.clone().filter(|v| self.liking.remove(v)) else { return Task::none() };
+                let pressed_again = self.is_liked(&t) != on;
+                match r {
+                    Ok(()) if pressed_again => self.save_like(*t),
+                    // Unliked on the Likes page: the row fades out, then leaves the list.
+                    Ok(()) if !on && self.route == Route::Likes => {
+                        self.unliked.insert(v, Instant::now());
+                        Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
+                    }
+                    // It was not saved: the heart is as it was before, and the toast says so.
+                    Err(e) if !pressed_again => {
+                        self.liked.insert(v, !on);
+                        self.error_toast(format!("Not saved: {e}"), Message::Like(*t))
+                    }
+                    _ => Task::none(),
+                }
             }
             Message::TurnedDown(session, _, _) if session != self.session_gen => Task::none(),
             // Undone while it was on its way: the opinion that takes it back goes after it, never before.
@@ -5320,6 +5337,17 @@ impl App {
             self.liked.insert(v.clone(), was.liked);
         }
         Some((was.song, was.liked))
+    }
+
+    /// Send the heart as it shows now. One request a song at a time: pressed again before the answer, `LikeSaved` sends that.
+    fn save_like(&mut self, t: Track) -> Task<Message> {
+        if t.video_id.clone().is_none_or(|v| !self.liking.insert(v)) {
+            return Task::none();
+        }
+        let (c, session, on) = (self.client.clone(), self.session_gen, self.is_liked(&t));
+        let event = if on { tapedeck_core::Event::Like } else { tapedeck_core::Event::Unlike };
+        let song = t.clone();
+        Task::perform(async move { c.event(&song, event).await.map(|_| ()).map_err(err) }, move |r| Message::LikeSaved(session, Box::new(t), on, r))
     }
 
     fn take_back(&self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
@@ -7760,6 +7788,7 @@ mod tests {
         let _ = app.update(Message::Go(Route::Likes));
         let _ = app.update(Message::LikesLoaded(0, Ok(vec![liked("l1"), liked("l2")])));
         let _ = app.update(Message::Like(liked("l1")));
+        let _ = app.update(Message::LikeSaved(0, Box::new(liked("l1")), false, Ok(())));
         assert!(app.unliked.contains_key("l1"));
         let _ = app.view();
         // Still there while it fades.
@@ -7805,6 +7834,31 @@ mod tests {
             assert!(app.toast.as_ref().is_some_and(|(_, said, _)| said.starts_with("Not saved: ")), "{:?}", app.toast);
             assert!(app.unliked.is_empty(), "the row does not leave");
         }
+    }
+
+    /// One request a song at a time: a heart pressed again waits for the answer to the first, so the server ends with what
+    /// the heart shows.
+    #[test]
+    fn a_heart_pressed_again_is_saved_as_it_shows() {
+        let (mut app, _) = test_app();
+        let t = song("a", "c");
+        let press = |app: &mut App| app.update(Message::Like(t.clone())).units();
+        let answer = |app: &mut App, on, r| app.update(Message::LikeSaved(0, Box::new(t.clone()), on, r)).units();
+        assert_eq!((press(&mut app), press(&mut app)), (2, 1), "the request and the toast, then only the toast");
+        assert_eq!(answer(&mut app, true, Ok(())), 1, "now the unlike goes");
+        assert_eq!(answer(&mut app, false, Ok(())), 0);
+        // The first one refused: the server has what the heart shows, so there is nothing to send or to say.
+        let _ = (press(&mut app), press(&mut app));
+        assert_eq!(answer(&mut app, true, Err("server said 500".into())), 0);
+        assert!(!app.is_liked(&t));
+        // Turned down before the answer: nothing goes after that.
+        let _ = press(&mut app);
+        let _ = app.update(Message::NotForMe(Box::new(t.clone())));
+        assert_eq!(answer(&mut app, true, Ok(())), 0);
+        // The sign-in was ended elsewhere.
+        let _ = press(&mut app);
+        let _ = answer(&mut app, true, Err("signed out (401)".into()));
+        assert_eq!(app.route, Route::Login);
     }
 
     fn entry(id: i64, ts: f64) -> HistoryEntry {

@@ -318,4 +318,28 @@ final class OutboxTests: XCTestCase {
         XCTAssertNil(sent[1]["at"], "kept by an older version, which didn't write the time down")
         XCTAssertNil(sent[2]["at"])
     }
+
+    /// The wait counts up to the moment it is sent: a request that hangs holds up the ones behind it in the same flush.
+    func testAnEventBehindASlowOneSaysWhenItHappened() async throws {
+        struct Slow: EventSender {
+            let client: Client
+            func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try await client.event(track, event)
+            }
+            func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try await client.event(track, event, at: at) }
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
+        StubProtocol.seen = []
+        StubProtocol.answer = (200, #"{"ok":true}"#)
+        let ended = Date(timeIntervalSinceNow: -9.5)   // under the 10 seconds when the flush begins, over them when its turn comes
+        let box = makeBox(Slow(client: client), store: MemoryOutboxStore([PendingEvent(track: song("a"), event: .play, account: "me"),
+                                                                          PendingEvent(track: song("a"), event: .finish, account: "me", at: ended)]))
+        await box.flush()
+        let sent = StubProtocol.seen.compactMap { try? JSONSerialization.jsonObject(with: $0.httpBody ?? Data()) as? [String: Any] }
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(try XCTUnwrap(sent.last?["at"] as? Double), ended.timeIntervalSince1970, accuracy: 0.01)
+    }
 }

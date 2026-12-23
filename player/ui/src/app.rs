@@ -6129,7 +6129,7 @@ pub(crate) fn set_permission(p: &mut Permissions, which: Permission, on: bool) {
 pub(crate) fn history_track(e: &HistoryEntry) -> Track {
     Track {
         title: e.title.clone(),
-        artists: e.artist.clone().into_iter().collect(),
+        artists: if e.artists.is_empty() { e.artist.clone().into_iter().collect() } else { e.artists.clone() },
         album: e.album.clone(),
         video_id: e.video_id.clone(),
         cover: e.cover.clone(),
@@ -7760,6 +7760,7 @@ mod tests {
             video_id: Some(format!("h{id}")),
             title: format!("song {id}"),
             artist: Some("A".into()),
+            artists: vec!["A".into()],
             album: None,
             cover: Some(format!("c{id}")),
             event: "finish".into(),

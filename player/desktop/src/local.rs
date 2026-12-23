@@ -8,7 +8,7 @@
 //!   Linux:   ~/.local/share/tapedeck-app/{…same…}, ~/.config/systemd/user/tapedeck-server.service,
 //!            ~/.local/state/tapedeck-app/server.log
 //!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current is a folder and current.txt names its build…, server-task.xml},
-//!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
+//!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server" (`host::task`)
 //!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
 use crate::anywhere;
 use std::io::{self, Read, Write};
@@ -27,7 +27,8 @@ pub const LABEL: &str = "com.tapedeck.app.server";
 const COMPUTERS: &str = if cfg!(target_os = "macos") { "Macs" } else { "computers" };
 /// The systemd user unit on Linux.
 pub const UNIT: &str = "tapedeck-server.service";
-/// The Scheduled Task on Windows (in the root folder: a non-admin user may not be able to make a task folder).
+/// The Scheduled Task on Windows (in the root folder: a non-admin user may not be able to make a task folder). Another
+/// account of the computer may have it already: `host::task` says which name is this one's.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TASK: &str = "Tapedeck Server";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -188,9 +189,14 @@ pub fn port(p: &Paths) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
+/// Leaves a file alone that says it already: on a full disk even that can't be written again.
 pub fn save_port(p: &Paths, port: u16) -> std::io::Result<()> {
+    let text = format!("{port}\n");
+    if fs::read_to_string(port_file(p)).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
     fs::create_dir_all(&p.support)?;
-    fs::write(port_file(p), format!("{port}\n"))
+    fs::write(port_file(p), text)
 }
 
 /// The first port from `DEFAULT_PORT` to `LAST_PORT` that `state` reports free.
@@ -216,7 +222,11 @@ pub fn read_mode(p: &Paths) -> Option<Mode> {
     }
 }
 
+/// Like `save_port`, leaves a file alone that says it already.
 pub fn write_mode(p: &Paths, m: Mode) -> io::Result<()> {
+    if read_mode(p) == Some(m) {
+        return Ok(());
+    }
     fs::create_dir_all(&p.support)?;
     let s = match m {
         Mode::Local => "local",
@@ -379,7 +389,8 @@ pub fn utf16_with_bom(s: &str) -> Vec<u8> {
 }
 
 fn env_value<'a>(env_text: &'a str, key: &str) -> Option<&'a str> {
-    env_text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
+    // Windows editors can put a byte-order mark first; the server skips it too.
+    env_text.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
         let (k, v) = l.split_once('=')?;
         (k.trim().trim_start_matches("export ").trim() == key).then(|| v.trim().trim_matches(|c| c == '"' || c == '\''))
     })
@@ -473,10 +484,23 @@ pub fn owner_token(env_text: &str) -> Option<String> {
     env_value(env_text, "TAPEDECK_OWNER_TOKEN").filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
+/// The env file's text, `None` when there is no file yet. One that can't be read still holds the person's tokens and
+/// folders, so it is an error, never "no settings"; the words for another encoding are the server's own.
+pub fn read_env(p: &Paths) -> Result<Option<String>, LocalError> {
+    match fs::read_to_string(&p.env) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            Err(LocalError::Io(format!("{} is not saved as UTF-8. Open it in a text editor and save it as UTF-8", p.env.display())))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Write the env file (0600, folder 0700 on unix; on Windows it inherits the user profile's private ACL) after
 /// merging in the library folder.
 pub fn write_env(p: &Paths, library: &Path) -> Result<(), LocalError> {
-    let existing = fs::read_to_string(&p.env).ok();
+    let existing = read_env(p)?;
     let text = merge_env(existing.as_deref(), library);
     if let Some(dir) = p.env.parent() {
         fs::create_dir_all(dir)?;
@@ -1497,6 +1521,21 @@ mod host {
         output_within(c, Duration::from_secs(30))
     }
 
+    /// The XML of the task `name`; `None` when there is none, or none this account may see (another standard account's).
+    fn task_def(name: &str) -> Option<String> {
+        let o = schtasks(&["/Query", "/TN", name, "/XML"]).ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// The name of this account's task. All accounts of a computer share one list, so "Tapedeck Server" may be another
+    /// one's; this account's has its SID in the name then. (Windows writes the account a task runs as as a SID.)
+    fn task() -> String {
+        let Some(sid) = win::account_sid() else { return TASK.into() };
+        let own = format!("{TASK} {sid}");
+        let theirs = |xml: String| xml.contains("<UserId>S-1-") && !xml.contains(&format!("<UserId>{sid}</UserId>"));
+        if task_def(&own).is_some() || task_def(TASK).is_some_and(theirs) { own } else { TASK.into() }
+    }
+
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
     /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
     /// Every error stops the script, even one PowerShell would step past (a command or module that can't load, a
@@ -1524,7 +1563,8 @@ mod host {
     /// whose root folder is empty.
     pub(super) fn task_script(list: &str) -> String {
         format!(
-            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{TASK}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\""
+            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\"",
+            task()
         )
     }
 
@@ -1570,14 +1610,20 @@ mod host {
         if let Err(e) = register(p, false) {
             eprintln!("setup: the stopped server may start again: {e}");
         }
-        let _ = schtasks(&["/End", "/TN", TASK]);
+        let _ = schtasks(&["/End", "/TN", &task()]);
     }
 
     /// Makes the task, or replaces it.
-    fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
+    pub(super) fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
         fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user(), keep_alive)))?;
         let file = p.service.to_string_lossy().into_owned();
-        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
+        let create = |name: &str| schtasks(&["/Create", "/TN", name, "/XML", &file, "/F"]);
+        let name = task();
+        let mut o = create(&name)?;
+        // Refused, and there is no such task to be seen: another account has one of that name.
+        if !o.status.success() && task_def(&name).is_none() && let Some(sid) = win::account_sid() {
+            o = create(&format!("{TASK} {sid}"))?;
+        }
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Create")) }
     }
 
@@ -1586,20 +1632,20 @@ mod host {
     /// launchd refuses a job switched off in Login Items.
     pub fn install(p: &Paths) -> Result<(), LocalError> {
         if is_disabled() {
-            return Err(LocalError::Service { disabled: true, msg: format!("the task \"{TASK}\" is disabled") });
+            return Err(LocalError::Service { disabled: true, msg: format!("the task \"{}\" is disabled", task()) });
         }
         register(p, true)?;
         run() // nothing to end first: `bootstrap` stopped the server, and the task may already be starting it again
     }
 
     pub fn unregister(_: &Paths) -> Result<(), LocalError> {
-        let o = schtasks(&["/Delete", "/TN", TASK, "/F"])?;
+        let o = schtasks(&["/Delete", "/TN", &task(), "/F"])?;
         if o.status.success() || state().is_none() { Ok(()) } else { Err(service_error(&o, "schtasks /Delete")) }
     }
 
     /// `/End` returns before the process has gone; a new instance started at once could find the port still held.
     pub fn restart() -> Result<(), LocalError> {
-        let _ = schtasks(&["/End", "/TN", TASK]);
+        let _ = schtasks(&["/End", "/TN", &task()]);
         let start = Instant::now();
         while is_loaded() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(250));
@@ -1608,7 +1654,7 @@ mod host {
     }
 
     fn run() -> Result<(), LocalError> {
-        let o = schtasks(&["/Run", "/TN", TASK])?;
+        let o = schtasks(&["/Run", "/TN", &task()])?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
     }
 
@@ -1710,10 +1756,11 @@ mod win {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
     };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1779,6 +1826,23 @@ mod win {
         // SAFETY: `token` came from OpenProcessToken and is closed once.
         unsafe { CloseHandle(token) };
         ok.then_some(buf)
+    }
+
+    /// This account's SID as text ("S-1-5-21-…"), which no other account has and a rename doesn't change.
+    pub fn account_sid() -> Option<String> {
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let user = token_user(unsafe { GetCurrentProcess() })?;
+        let mut text = null_mut();
+        // SAFETY: `user` holds a TOKEN_USER whose SID points inside it; `text` is then a NUL-ended string, freed once.
+        unsafe {
+            if ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+                return None;
+            }
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            Some(sid)
+        }
     }
 
     /// For `pid`: does it run as this user, and its program. `None` when Windows won't open it (another user's
@@ -1894,6 +1958,12 @@ pub fn listener_is_ours(found: &[Listener], job: Option<i32>) -> bool {
 /// systemctl, or runs netstat/tasklist).
 pub fn token_target_ok(port: u16) -> bool {
     listener_is_ours(&host::listeners(port), host::job_pid())
+}
+
+/// The same for the session the app opens with. A service of ours that can't get its port has no process most of the time,
+/// so once it is installed only its own process counts, not any program of this user's.
+fn session_target_ok(port: u16) -> bool {
+    if paths(&home()).service.is_file() { managed_listener(port) } else { token_target_ok(port) }
 }
 
 /// The app's own managed server holds `port`: Local mode, the saved port, and every listener is the service's process.
@@ -2079,7 +2149,7 @@ pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
 /// agent's working folder). Refused when it is, or holds, the home folder, or when it is, holds or sits inside
 /// the music library.
 fn data_to_trash(p: &Paths, home: &Path) -> Result<PathBuf, LocalError> {
-    let env = fs::read_to_string(&p.env).unwrap_or_default();
+    let env = read_env(p)?.unwrap_or_default();
     let from_env = |key| env_value(&env, key).filter(|v| !v.is_empty()).map(|v| p.support.join(expand_user(v, home)));
     let data = from_env("TAPEDECK_DATA").unwrap_or_else(|| p.data.clone());
     let library = from_env("TAPEDECK_LIBRARY");
@@ -2228,8 +2298,8 @@ pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
 
 /// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
 /// keep it). Local mode: `own_session`; the env file's token is never copied into the Keychain, and signing out forgets
-/// it for this run only. No session is handed out while port 4540 is held by a process that fails `token_target_ok`;
-/// setup then shows the port-busy screen.
+/// it for this run only. No session is handed out while our port is held by a process that fails `session_target_ok`;
+/// setup then runs, and moves the server to a free port when it has to.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,
     paths: Paths,
@@ -2239,7 +2309,7 @@ pub struct DesktopStore {
 
 impl DesktopStore {
     pub fn new(inner: Box<dyn SessionStore>) -> Self {
-        Self { inner, paths: paths(&home()), signed_out: AtomicBool::new(false), owner_ok: token_target_ok }
+        Self { inner, paths: paths(&home()), signed_out: AtomicBool::new(false), owner_ok: session_target_ok }
     }
 
     fn local(&self) -> bool {
@@ -2455,6 +2525,9 @@ mod tests {
         // The library written with ~ is expanded too.
         fs::write(&p.env, "TAPEDECK_LIBRARY=~/Music/Tapedeck\nTAPEDECK_DATA=~/Music/Tapedeck/x\n").unwrap();
         assert!(data_to_trash(&p, &home).is_err(), "data inside a ~ library was accepted");
+        // Which folder a file in another encoding names, nobody can tell: the usual one isn't taken in its place.
+        fs::write(&p.env, b"TAPEDECK_LIBRARY=/m/M\xfasica\nTAPEDECK_DATA=/srv/tapedeck\n").unwrap();
+        assert!(data_to_trash(&p, &home).is_err(), "a settings file that can't be read was taken for an empty one");
     }
 
     /// Only the home clause can refuse these: the library is outside home, so no library check matches.
@@ -2640,6 +2713,18 @@ mod tests {
         assert_eq!(owner_token(env).as_deref(), Some("owner-token-abcdefgh"));
         assert_eq!(owner_token("# TAPEDECK_OWNER_TOKEN=x\n"), None);
         assert_eq!(owner_token("TAPEDECK_OWNER_TOKEN='quoted-owner-token'\n").as_deref(), Some("quoted-owner-token"));
+    }
+
+    /// Notepad and PowerShell can put a byte-order mark in front of a UTF-8 file. The server skips it, so the app has to as
+    /// well: otherwise it finds no owner token and setup never ends, or it takes a later one the server doesn't use.
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_setting() {
+        let env = "\u{feff}TAPEDECK_OWNER_TOKEN=owner-token-0123456789\nTAPEDECK_AGENT_TOKEN=agent-token-0123456789\n";
+        assert!(tokens_complete(env));
+        let twice = format!("{env}TAPEDECK_OWNER_TOKEN=a-later-token-0123456789\n");
+        assert_eq!(owner_token(&twice).as_deref(), Some("owner-token-0123456789"));
+        let library = "\u{feff}TAPEDECK_LIBRARY=/srv/music\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n";
+        assert_eq!(merge_env(Some(library), Path::new("/m")), library, "the file stays as it is");
     }
 
     /// A JSON endpoint on a free loopback port. It hands every request it reads to the test.
@@ -3354,6 +3439,67 @@ mod tests {
         assert!(died.starts_with("101 "), "the stand-in ended with an error: {died}");
         assert_ne!(again, died, "nobody started the server again");
         assert_eq!(triggers.as_deref().map(str::trim), Some("1"), "only the next sign-in starts a server the app stopped");
+    }
+
+    /// All accounts of a computer share one list of tasks, and a standard account can neither see nor replace a task another
+    /// one made. The second person to set up Tapedeck gets a task with a name of their own. So does an administrator who
+    /// could replace the first person's (UAC is off, as on the CI machine): that one stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_account_on_the_computer_gets_a_task_of_its_own() {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            // One of the two accounts made below.
+            let p = paths(&home());
+            fs::create_dir_all(&p.support).unwrap();
+            assert_eq!(host::register(&p, false), Ok(()));
+            assert!(host::is_armed(), "the account finds its task");
+            if host::user().ends_with("second") {
+                assert_eq!(host::unregister(&p), Ok(()));
+                assert!(!host::is_armed(), "its task is gone");
+            }
+            return;
+        }
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it makes accounts and registers real tasks
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let ps = |script: &str| {
+            let o = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        };
+        // Every account can read this folder and make files in it.
+        let shared = PathBuf::from(std::env::var_os("PUBLIC").unwrap()).join("tapedeck-accounts");
+        fs::create_dir_all(&shared).unwrap();
+        let exe = shared.join("test.exe");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        // Makes a standard account that runs this test in a process of its own, and returns what it said.
+        let set_up = |name: &str| {
+            let home = shared.join(name);
+            fs::create_dir_all(&home).unwrap();
+            let (h, exe) = (home.display(), exe.display());
+            let run = format!(
+                "/c \"set USERNAME={name}&&set USERPROFILE={h}&&set TMP={h}&&set {MARK}=1&&{exe} --exact \
+                 local::tests::a_second_account_on_the_computer_gets_a_task_of_its_own --nocapture >{h}\\log.txt 2>&1\""
+            );
+            let said = ps(&format!(
+                "$pass = ConvertTo-SecureString 'Td-4540-accounts' -AsPlainText -Force; \
+                 New-LocalUser '{name}' -Password $pass | Out-Null; Add-LocalGroupMember -SID S-1-5-32-545 -Member '{name}'; \
+                 $who = [PSCredential]::new('{name}', $pass); \
+                 Start-Process cmd.exe '{run}' -Credential $who -LoadUserProfile -WorkingDirectory '{h}' -Wait"
+            ));
+            format!("{said}{}", fs::read_to_string(home.join("log.txt")).unwrap_or_default())
+        };
+        let (first, second) = (set_up("tapedeck-first"), set_up("tapedeck-second"));
+        let p = paths(&tmp("accounts"));
+        fs::create_dir_all(&p.support).unwrap();
+        let third = host::register(&p, false).and_then(|()| host::unregister(&p));
+        let left = ps("Get-ScheduledTask 'Tapedeck Server*' | ForEach-Object { $_.TaskName + '=' + $_.Principal.UserId }");
+        ps("Unregister-ScheduledTask 'Tapedeck Server*' -Confirm:$false; Remove-LocalUser 'tapedeck-first'; Remove-LocalUser 'tapedeck-second'");
+        assert!(first.contains("1 passed"), "the first account: {first}");
+        assert!(second.contains("1 passed"), "the second account: {second}");
+        assert_eq!(third, Ok(()));
+        assert_eq!(left.trim(), "Tapedeck Server=tapedeck-first", "the first account's task stays as it was");
     }
 
     /// An antivirus scan that still reads one of the new files doesn't fail the update: by then the old server is

@@ -491,7 +491,7 @@ fn prepare(
     unpack: Option<Arc<Unpack>>,
 ) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
-    let env_text = std::fs::read_to_string(&p.env).ok();
+    let env_text = local::read_env(&p).map_err(fail)?;
     let saved = env_text.as_deref().and_then(|t| local::library_of(t, &home));
     let lib = library.or_else(|| saved.clone()).unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
@@ -2585,15 +2585,72 @@ mod tests {
         assert_ne!(local::port(&p), theirs.port, "every try would end in the same \"port in use\" card");
     }
 
+    /// A settings file that isn't UTF-8 (written by hand on Windows, in its own code page) is not "no settings yet": it
+    /// holds the person's tokens, folders and proxy. Setup says what is wrong with it before it changes anything, the port
+    /// included: Try Again would install a second server next to theirs.
+    #[cfg(unix)] // uses `other_server`
+    #[test]
+    fn a_settings_file_that_is_not_utf8_is_never_replaced() {
+        if local::is_loaded() {
+            return; // a developer's computer that runs the real service
+        }
+        let (p, home) = home_with_env("code-page", "");
+        let env = b"TAPEDECK_LIBRARY=/m/M\xfasica\nTAPEDECK_OWNER_TOKEN=owner-token-0123456789\nTAPEDECK_PROXY=socks5h://127.0.0.1:1080\n";
+        std::fs::write(&p.env, env).unwrap();
+        let theirs = other_server(4541..=4543, true);
+        local::save_port(&p, theirs.port).unwrap();
+        let r = prepare(p.clone(), home.clone(), None, None, None);
+        let written = local::write_env(&p, &home);
+        assert_eq!(std::fs::read(&p.env).unwrap(), env, "their settings are gone");
+        assert!(matches!(&r, Err(Fault::Failed(m)) if m.contains("UTF-8")), "setup has to say why it stops: {r:?}");
+        assert!(written.is_err());
+        assert_eq!(local::port(&p), theirs.port);
+    }
+
+    /// Another program of this person's took our port before our service started, which then has no process, only a new
+    /// try every 10 s. That program is not our server: it gets no token, and the app goes through setup, which moves the
+    /// server to a free port, instead of opening and saying "server stopped" for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_on_our_port_is_not_our_server_while_ours_cannot_start() {
+        let test = "a_program_on_our_port_is_not_our_server_while_ours_cannot_start";
+        let home = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{test}", std::process::id()));
+        if !in_own_process(test, "HOME", home.as_os_str()) || local::is_loaded() {
+            return; // (loaded: a developer's computer that runs the real service)
+        }
+        let home = local::home();
+        let p = local::paths(&home);
+        write_tokens(&p);
+        installed_runtime(&p, "t1");
+        local::write_mode(&p, Mode::Local).unwrap();
+        mark_account_ok(&p);
+        std::fs::create_dir_all(p.service.parent().unwrap()).unwrap();
+        std::fs::write(&p.service, "").unwrap();
+        // It accepts and hangs up, so it isn't a Tapedeck.
+        let other = (4541..=4543u16).find_map(|n| std::net::TcpListener::bind(("127.0.0.1", n)).ok()).expect("a free port");
+        local::save_port(&p, other.local_addr().unwrap().port()).unwrap();
+        std::thread::spawn(move || other.incoming().for_each(drop));
+        let elsewhere = tapedeck_ui::Session { base: "http://nas.example:4540".into(), token: "nas-session".into() };
+        let session = local::DesktopStore::new(Box::new(crate::EnvSession(elsewhere))).load();
+        let (s, _) = Setup::boot_at(home, None, false, session.is_some());
+        assert!(matches!(s.stage, Stage::Working(_)), "setup is skipped, so the server never leaves the taken port");
+    }
+
     /// The new version's server can't be unpacked (a full disk, an archive that can't be read). The old one is still
     /// installed, so the app opens with it and says so, as it does when the new one fails its check (F8).
     #[cfg(unix)]
     #[test]
     fn an_update_that_cannot_unpack_keeps_the_server_that_works() {
+        use std::os::unix::fs::PermissionsExt;
         let (home, _) = fake_bundle_build("full-disk-old", "t1");
         let p = local::paths(&home);
         installed_runtime(&p, "t1");
         local::save_port(&p, 4560).unwrap(); // not the default: a developer's own server may answer there
+        local::write_mode(&p, Mode::Local).unwrap();
+        // With no space at all even these can't be written again, and needn't be: they say it already. (Read-only stands in.)
+        for f in ["port", "mode.json"] {
+            std::fs::set_permissions(p.support.join(f), std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
         let (_, res) = fake_bundle_build("full-disk-new", "t2");
         let (archive, _) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
         std::fs::write(archive, vec![7u8; 1000]).unwrap(); // the unpack fails with the kind of error a full disk gives

@@ -758,6 +758,13 @@ impl Setup {
         self.mode == Some(Mode::Local) || self.dev_server.is_some()
     }
 
+    /// The music comes over this computer's own way to YouTube: its server runs here (or is being set up) without a proxy.
+    /// A server elsewhere, or one with a proxy, can reach YouTube when this computer can't.
+    fn needs_internet(&self) -> bool {
+        let env = std::fs::read_to_string(&self.p.env).unwrap_or_default();
+        (self.local() || !self.stage_is_off()) && !local::has_proxy(&env)
+    }
+
     /// Hold or release the power assertion to match the setting and the server, then update the menu's status row.
     fn sync_awake(&mut self) {
         let want = awake::want(self.keep_on, self.local(), self.serving == Some(true));
@@ -1150,12 +1157,13 @@ impl Setup {
                 let dev = self.dev_server.is_some();
                 let read_power = cfg!(target_os = "macos") && (self.panel || self.polls.is_multiple_of(4)); // polls are 15 s apart: about once a minute
                 self.polls = self.polls.wrapping_add(1);
+                let ask = self.needs_internet(); // where YouTube is blocked the answer takes 3 s and more
                 blocking(move || {
                     let healthy = watch.then(|| local::healthy(port));
                     let disabled = !dev && healthy == Some(false) && local::is_disabled();
                     let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
                     let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t, dev));
-                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
+                    Msg::Polled { healthy, online: !ask || local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
                 .map(|m| {
                     m.unwrap_or(Msg::Polled {
@@ -1170,7 +1178,7 @@ impl Setup {
             }
             Msg::Polled { healthy, online, disabled, lan, devices, power } => {
                 self.polling = false;
-                self.offline = !online;
+                self.offline = !online && self.needs_internet();
                 // The onboarding's phone step and its QR code use the same address.
                 app.set_lan_address(if self.mode == Some(Mode::Local) { lan.clone() } else { None });
                 self.lan = lan;

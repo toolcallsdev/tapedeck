@@ -413,6 +413,11 @@ pub fn library_of(env_text: &str) -> Option<PathBuf> {
     env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// The server goes to YouTube through a proxy (Settings, or `TAPEDECK_PROXY` set by hand).
+pub fn has_proxy(env_text: &str) -> bool {
+    env_value(env_text, "TAPEDECK_PROXY").is_some_and(|v| !v.is_empty())
+}
+
 /// The runtime archive and its runtime.json in the app's resources for a CPU (`std::env::consts::ARCH`).
 /// The universal Mac app carries one runtime per CPU; build-dmg.sh names them `runtime-arm64.*` and
 /// `runtime-x86_64.*`. Linux and Windows carry `runtime-x86_64.tar.gz` (build-runtime.sh), unpacked in-process.
@@ -2127,7 +2132,7 @@ fn within(inner: &Path, outer: &Path) -> bool {
     lower(inner).starts_with(&lower(outer))
 }
 
-/// Can this Mac reach YouTube Music? (TCP to music.youtube.com:443, 3 s.) Blocking.
+/// Can this computer itself reach YouTube Music, without the server's proxy? (TCP to music.youtube.com:443, 3 s.) Blocking.
 pub fn online() -> bool {
     let Ok(addrs) = ("music.youtube.com", 443).to_socket_addrs() else { return false };
     addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())

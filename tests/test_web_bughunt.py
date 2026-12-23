@@ -112,7 +112,7 @@ def test_sign_out_stops_the_music():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     const fetch = () => Promise.resolve();
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
@@ -287,18 +287,26 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
       return Promise.resolve();
     };
     const P = { queue: [{ video_id: "aaaaaaaaaaa", title: "S" }], i: 0, resumeAt: null, playWhenFetched: false };
+    reportNow.said = true;  // when the song began
     const current = () => P.queue[P.i];
     const artistsOf = () => "A";
     const audio = { paused: false, duration: 100, currentTime: 10, src: "/api/stream/aaaaaaaaaaa",
                     pause() { this.paused = true; reportNow(); },
                     removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
     signOut();
-    setTimeout(() => console.log(JSON.stringify(calls)), 0);
+    setTimeout(() => {
+      const first = calls.splice(0);
+      // The next person here plays nothing: their song on another device stays up when they come back to this tab and sign out.
+      TOKEN = "next";
+      reportNow();
+      signOut();
+      setTimeout(() => console.log(JSON.stringify([first, calls])), 0);
+    }, 0);
     """)
-    assert got == [
+    assert got == [[
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
-    ]
+    ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
 
 
 def test_prev_and_load_clear_pending_autoplay_play():
@@ -329,7 +337,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const handoff = { detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
     let menuClosed = false, sleepEnded = false, played = 0, toasts = 0;
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => { menuClosed = true; }, endSleep = () => { sleepEnded = true; };
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
@@ -363,7 +371,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const REPEAT = "off";
     const handoff = { following: false, detach() {} };
     const sendDeletes = () => Promise.resolve();  // no playlist deletes waiting on Undo here
-    const busyTimer = null, S = {};
+    const busyTimer = null, S = {}, reportNow = () => {};
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };

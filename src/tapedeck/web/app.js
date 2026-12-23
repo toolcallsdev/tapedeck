@@ -163,12 +163,14 @@ function signOut() {
   if (tok) {
     // A playlist deleted with Undo still showing goes now, while the token still works; logout waits for it.
     const deletes = sendDeletes(tok);
-    // Clear Backrooms "Listening to…" while the token is still valid, then end the session on the server.
-    const now = fetch("/api/backrooms/now", {
+    // Clear Backrooms "Listening to…" while the token is still valid, if this page set it (see reportNow), then end the
+    // session on the server.
+    const now = reportNow.said && fetch("/api/backrooms/now", {
       method: "POST",
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
+    reportNow.said = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });

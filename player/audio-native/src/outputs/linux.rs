@@ -227,6 +227,29 @@ mod tests {
         assert_eq!((w.look(false), w.look(true)), (None, None));
     }
 
+    /// A sound card picked by ALSA's name is plugged in again while the sound server's headphones play: the song moves to it and
+    /// goes on. That the card goes away is still noticed.
+    #[test]
+    fn a_picked_card_that_comes_back_does_not_pause_the_song() {
+        use crate::{Speakers, back_on_picked, speaker_check};
+        let card = "plughw:CARD=Unplugged,DEV=0".to_owned();
+        let headphones = [json!({"index": 45, "name": "bluez_output.AirPods", "description": "AirPods Pro", "active_port": "headset-output",
+                                 "ports": [{"name": "headset-output", "availability": "available"}]})];
+        let (mut t, now) = (super::super::Tracker::default(), Instant::now());
+        assert_eq!(t.step(look_at(&headphones, &[], "bluez_output.AirPods", 1), now), None);
+        // As the output thread does it.
+        let sp = Speakers { want: Some(card.clone()).into(), open: Some("default".to_owned()).into(), ..Speakers::new() };
+        assert!(speaker_check(&sp, std::slice::from_ref(&card), Some("default"), &mut Some(()), |_| Some(()), Ok));
+        if back_on_picked(&sp, Some("default")) {
+            t.picked();
+        }
+        let mut w = Watch { changed: Arc::new(AtomicBool::new(true)), server: Arc::default(), opened: Some(named(card.clone())) };
+        assert_eq!(w.look(false).and_then(|l| t.step(l, now)).map(|o| o.name), None);
+        // Opened again after a dropout it is the same speaker, not one that came back.
+        assert!(!back_on_picked(&sp, Some(&card)));
+        assert_eq!(w.look(true).and_then(|l| t.step(l, now)).map(|o| o.name), Some(card));
+    }
+
     /// ALSA's own names for a sound card (`hw:`, `hdmi:`) mostly take whole-number samples only, and we send floats: what
     /// the menu offers has to open. The cards here are ALSA's plugins with nothing behind them, set up by a file that
     /// only this test's own process reads.

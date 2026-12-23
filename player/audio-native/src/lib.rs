@@ -417,9 +417,10 @@ impl NativePlayer {
                         continue;
                     }
                     moved_at = None;
-                    let open = sp.open.lock().unwrap().clone().filter(|_| stream.is_some());
+                    let before = sp.open.lock().unwrap().clone();
+                    let open = before.as_deref().filter(|_| stream.is_some());
                     // Listing speakers can be slow; only a pick needs the list.
-                    let available = if want.is_some() { outputs::names(open.as_deref()) } else { Vec::new() };
+                    let available = if want.is_some() { outputs::names(open) } else { Vec::new() };
                     let switched = speaker_check(
                         &sp,
                         &available,
@@ -447,7 +448,7 @@ impl NativePlayer {
                     if switched {
                         rest = Rest::default();
                     }
-                    if picked {
+                    if picked || switched && back_on_picked(&sp, before.as_deref()) {
                         tracker.picked();
                     }
                     if let Some(st) = &stream
@@ -536,6 +537,14 @@ fn speaker_check<D, S>(
             false
         }
     }
+}
+
+/// After a switch from `before`: whether the picked speaker is connected again and took over from the one that filled in. That
+/// one is left by choice, like at a pick by hand: it did not go away. (On Linux it would look so: ALSA lists the picked one
+/// only, and the sound server has other names.)
+fn back_on_picked(sp: &Speakers, before: Option<&str>) -> bool {
+    let want = sp.want.lock().unwrap().clone();
+    before.is_some() && before != want.as_deref() && *sp.open.lock().unwrap() == want
 }
 
 /// Open `device` and start it. When its rate differs, the old-rate audio is dropped before the new stream

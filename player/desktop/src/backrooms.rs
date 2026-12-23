@@ -1244,6 +1244,7 @@ mod tests {
             settle(&mut bridge, &mut app);
             assert_eq!(requests(), [patch(paused)]);
             assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+            assert!(bridge.checking.is_none(), "the server has heard: a link that ends now is dropped at once");
         }
         // A server from before 0.6.0 can't be told: its copy is taken down, and resuming asks again.
         OLD.store(true, Ordering::SeqCst);
@@ -1471,6 +1472,7 @@ mod tests {
         // Or the server refuses the link, at the next start of the app.
         bridge.attach(&mut app, link_at(&origin));
         settle(&mut bridge, &mut app);
+        let _ = bridge.sync(&mut app, false, false);
         assert!(!connected(&app), "refused by the server: {:?}", seen.lock().unwrap());
         assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/backrooms")));
         // Disconnect before the app noticed: it says whose link it is about.
@@ -1532,6 +1534,63 @@ mod tests {
         let asked = seen.lock().unwrap().len();
         settle(&mut bridge, &mut app);
         assert_eq!(seen.lock().unwrap().len(), asked, "once it has heard, nothing more goes");
+    }
+
+    /// The pause itself can show that this app's link has ended, before a server that is slow or away has heard of it. That server
+    /// shares what the phone plays through the link of another computer until it does. Its own computer's sends the link along.
+    #[test]
+    fn a_pause_on_its_way_to_the_server_outlives_the_link_that_ended() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize};
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static ENDED: AtomicBool = AtomicBool::new(false);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let (origin, seen) = both(|line| match line {
+            l if l.starts_with("GET /api/private/check") => ("200 OK", r#"{"private":false}"#),
+            "DELETE /api/integrations/activity" if ENDED.load(Ordering::SeqCst) => ("401 Unauthorized", "{}"),
+            l if l.contains(" /api/integrations/") => ("200 OK", "{}"),
+            // Away when it is asked who is signed in, and once more when it gets the pause.
+            _ => match ASKED.fetch_add(1, Ordering::SeqCst) {
+                0 => ("", ""),
+                2 => ("502 Bad Gateway", ""),
+                _ if line == "PUT /api/backrooms" && ENDED.load(Ordering::SeqCst) => ("409 Conflict", "{}"),
+                _ => ("200 OK", "{}"),
+            },
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        let mut got = Vec::new();
+        for (own_computer, ended) in [(false, true), (true, true), (true, false)] {
+            ENDED.store(ended, Ordering::SeqCst);
+            ASKED.store(0, Ordering::SeqCst);
+            seen.lock().unwrap().clear();
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            if own_computer {
+                bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+            }
+            bridge.attach(&mut app, link_at(&origin));
+            bridge.share = None; // the server has a link
+            let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
+            let now = Now { track: Some(&track), position: 1., duration: Some(120.), playing: true };
+            bridge.publish(&now, false);
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            let mut events = run(bridge.sync(&mut app, false, false));
+            bridge.publish(&now, false);
+            let started = Instant::now();
+            while ended && !bridge.writer.as_ref().unwrap().over.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(5), "the Backrooms heard {:?}", seen.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // As in the app: every message, the clock's too, is followed by a sync.
+            events.extend(run(bridge.sync(&mut app, false, false)));
+            while let Some(event) = events.pop() {
+                events.extend(run(bridge.update(&mut app, event)));
+                events.extend(run(bridge.sync(&mut app, false, false)));
+            }
+            let pause = if own_computer { "PUT /api/backrooms" } else { "PATCH /api/backrooms?" };
+            let said = seen.lock().unwrap().iter().filter(|l| l.starts_with(pause)).count();
+            got.push((said, app.backrooms.as_ref().unwrap().username.is_some()));
+        }
+        assert_eq!(got, [(2, false), (2, false), (2, true)], "how often the pause was sent until it was heard, and is the link still here");
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.

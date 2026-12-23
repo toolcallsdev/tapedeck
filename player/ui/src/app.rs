@@ -1404,6 +1404,8 @@ pub(crate) fn signed_out(e: &str) -> bool {
     e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
+pub(crate) const SIGNED_OUT: &str = "You were signed out. Sign in again.";
+
 /// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
 fn needs_update(e: &str, what: &str) -> Option<String> {
     (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
@@ -1816,9 +1818,20 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
-    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-    fn ask_if_refused(&self, e: &str) -> Task<Message> {
-        if e.contains("403") { self.load_whoami() } else { Task::none() }
+    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now. Or the session is over,
+    /// which a song's stream only gives as a number.
+    fn ask_if_refused(&mut self, e: &str) -> Task<Message> {
+        if signed_out(e) {
+            return self.session_over(SIGNED_OUT);
+        }
+        if e.contains("403") || e.contains("401") { self.load_whoami() } else { Task::none() }
+    }
+
+    /// The server ended this session, nobody here did: the sign-in page says why.
+    pub(crate) fn session_over(&mut self, why: &str) -> Task<Message> {
+        let out = self.update(Message::SignOut);
+        self.login.3 = Some(why.to_owned());
+        out
     }
 
     /// What this account may do here; a server without such a setting allows everything.
@@ -3564,10 +3577,9 @@ impl App {
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
             // Playing on would lose every play and like without a word.
             Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
-                let out = self.update(Message::SignOut);
-                self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
-                out
+                self.session_over("Your listening history is encrypted. Sign in with your username and password to open it.")
             }
+            Message::WhoAmILoaded(_, Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),
             Message::WhoAmILoaded(session, r) => {
                 let mut ask = Task::none();
                 if let Ok(w) = &r {
@@ -4008,7 +4020,7 @@ impl App {
             | Message::LikeSaved(s, _, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
-                self.update(Message::SignOut)
+                self.session_over(SIGNED_OUT)
             }
             Message::LikeSaved(session, _, _, _) if session != self.session_gen => Task::none(),
             Message::LikeSaved(_, t, on, r) => {
@@ -5671,7 +5683,7 @@ impl App {
     /// has to run.
     fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
-            return self.update(Message::SignOut);
+            return self.session_over(SIGNED_OUT);
         }
         // No answer at all: the server is unreachable, not this page.
         if e.starts_with("network") {
@@ -5792,7 +5804,7 @@ impl App {
                 if failed_to_start && self.social.jam.is_none() {
                     self.audio.pause();
                 }
-                return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
+                return Task::batch([self.run(fx), tip, self.ask_if_refused(&e), self.error_toast(msg, Message::RetryPlay)]);
             }
         }
         Task::batch([self.run(fx), tip])
@@ -8745,6 +8757,37 @@ mod tests {
         assert_eq!(app.route, Route::Login);
         assert!(app.login.3.as_deref().is_some_and(|e| e.contains("encrypted")), "it says why: {:?}", app.login.3);
         assert!(app.queue.current().is_none() && calls.borrow().paused);
+    }
+
+    /// A new password, encryption or an admin ended this session from another device. What the app asks by itself while a page
+    /// just stays open is enough to say so, instead of one song after the other that "could not be loaded".
+    #[test]
+    fn a_session_ended_elsewhere_leads_to_the_sign_in_page_and_says_why() {
+        for (e, out) in [("signed out (401)", true), ("server said 500", false)] {
+            for k in 0..4 {
+                let (mut app, calls) = test_app();
+                let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+                let _ = app.update(match k {
+                    0 => Message::Reported(0, Err(e.into())),
+                    1 => so(crate::social::Msg::Jams(Err(e.into()))),
+                    2 => Message::WhoAmILoaded(0, Err(e.into())),
+                    _ => Message::HistoryLoaded(0, Err(e.into())),
+                });
+                assert_eq!((app.route == Route::Login, app.login.3.is_some()), (out, out), "answer {k}: {e}");
+                assert_eq!(app.queue.current().is_none() && calls.borrow().paused, out, "answer {k}: {e}");
+            }
+        }
+        // A song's stream only gives a number, and nothing else may be asked for a while: the app asks who this is.
+        let asks = |e: &str| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            {
+                let mut c = calls.borrow_mut();
+                (c.error, c.finished) = (Some(e.into()), true);
+            }
+            app.update(Message::Tick(Instant::now())).units()
+        };
+        assert_eq!(asks("server said 401"), asks("server said 500") + 1);
     }
 
     fn entry(id: i64, ts: f64) -> HistoryEntry {

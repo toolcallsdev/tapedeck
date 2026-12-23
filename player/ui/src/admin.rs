@@ -377,7 +377,7 @@ impl App {
             Msg::Overview(Err(e)) | Msg::Users(Err(e)) | Msg::Done(_, Err(e)) | Msg::Settings(Err(e)) | Msg::Saved(_, _, Err(e)) | Msg::NavSaid(Err(e))
                 if crate::app::signed_out(&e) =>
             {
-                self.update(Message::SignOut)
+                self.session_over(crate::app::SIGNED_OUT)
             }
             Msg::Tab(t) => {
                 self.admin.forget_typed();

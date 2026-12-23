@@ -249,7 +249,7 @@ Only Tapedeck's own playlists (`td-…`), only by their owner.
 | Call | Does |
 |---|---|
 | `POST …/share {"role": "viewer"}` | Makes (or returns) the link: open, play, save a copy. Lives until you stop sharing |
-| `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule) |
+| `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule), counted from the last time it was asked for |
 | `POST …/share {"to": "backrooms", "friends": ["alice"]\|null}` | Sends a copy of the list to Backrooms. `null`: anyone in your Backrooms with the link. The server sends the new version when the list changes. 409 not linked, 502 not supported yet or no answer |
 | `PUT …/people/{id} {"role": …}` / `DELETE …/people/{id}` | Share with, change or remove one person on this server |
 | `DELETE …/share` | **Stop sharing**: every link dies, everyone loses it, the Backrooms copy is deleted. Copies people saved stay theirs |

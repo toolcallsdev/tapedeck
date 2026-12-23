@@ -2346,7 +2346,7 @@ async function vHistory() {
   const live = fresh();
   const clear = pillButton("Clear history", async () => {
     if (!await ask("Clear your listening history?", "Likes stay, and Genius rebuilds from what is left.", "Clear history")) return;
-    try { const r = await api("/api/history", { method: "DELETE" }); toast(`Cleared ${plural(r.removed || 0, "play")}`); if (live()) vHistory(); }
+    try { await api("/api/history", { method: "DELETE" }); toast("Listening history cleared"); if (live()) vHistory(); }
     catch (err) { toast(err.message, true); }
   }, "ghost");
   const head = pageHead("Listening history", { sub: "Genius learns from what you play", tools: [clear] });

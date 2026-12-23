@@ -56,7 +56,7 @@ async function vAllSettings() {
       isOwner() ? later(pref("Hidden songs, artists and albums"), api("/api/private"), (rules, row) => { say(row, rules.length ? `${rules.length.toLocaleString()} hidden from AI agents and friends` : "Nothing is hidden from AI agents and friends"); return pillLink("View", "#/settings/hidden", "ghost"); }) : null,
       isOwner() ? pref("What AI agents may do", "What they can read, and what they can start", pillLink("View", "#/settings/agents", "ghost")) : null,
       pref("Clear listening history", "Likes, playlists and downloads stay", twoClickButton("Clear", "Click again to clear", "pill small danger", "trash", async () => {
-        try { const r = await api("/api/history", { method: "DELETE" }); dropFeedCache(); toast(`Cleared ${plural(r.removed || 0, "play")}`); } catch (err) { toast(plainError(err), true); }
+        try { await api("/api/history", { method: "DELETE" }); dropFeedCache(); toast("Listening history cleared"); } catch (err) { toast(plainError(err), true); }
       })),
       pref("Export my data", "Your history, likes, playlists and rules in one JSON file", pillButton("Export", downloadExport, "ghost"))),
     prefs("Phone and library", ...pairRows(),

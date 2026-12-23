@@ -9,14 +9,15 @@ from pathlib import Path
 import pytest
 
 APP = Path(__file__).parents[1] / "src/tapedeck/web/app.js"
+SETTINGS = APP.with_name("settings.js")
 NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(not NODE, reason="node is not installed")
 
 
-def fn(name: str) -> str:
+def fn(name: str, file: Path = APP) -> str:
     """The source of top-level `function name(...) {...}` in app.js (it ends at the first line that is just `}`)."""
-    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", APP.read_text(), re.MULTILINE | re.DOTALL)
-    assert m, f"app.js has no function {name}"
+    m = re.search(rf"^(?:async )?function {name}\(.*?^}}$", file.read_text(), re.MULTILINE | re.DOTALL)
+    assert m, f"{file.name} has no function {name}"
     return m.group(0)
 
 
@@ -416,3 +417,41 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
         "loads": [1],
         "queued": ["bbbbbbbbbbb", "ccccccccccc"],
     }
+
+
+# The buttons that take plays out of the history, on their two pages.
+FORGET = {"clear history": 'buttons["Clear history"]()', "remove one song": 'menus["Remove from history"]()',
+          "clear in settings": "buttons.Clear()", "reset taste": "buttons.Reset()"}
+
+
+def _forget(button: str) -> dict:
+    """One song heard to its end (the server keeps a play and a finish), then `button`, as written on its page."""
+    in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
+    assert len(in_settings) == 2, "settings.js has no Clear and Reset"
+    return run(fn("vHistory") + fn("dropFeedCache", SETTINGS) + const("plural") + """
+    const SWR = new Map(), said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {} }), view = el();
+    globalThis.localStorage = { removeItem() {} };
+    const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
+    let events = [{ ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
+    const api = async (url, { method = "GET" } = {}) => {
+      if (method === "GET") return url.startsWith("/api/history") ? events : [];
+      const removed = events.length;
+      events = [];
+      return { removed };
+    };
+    const pillButton = (label, press) => { buttons[label] = press; return el(); }, twoClickButton = (label, again, cls, ic, press) => { buttons[label] = press; };
+    const songs = (tracks, { extra }) => { tracks.forEach((t, i) => extra(t, i).forEach(([, label, press]) => { menus[label] = press; })); return el(); };
+    const toast = (words) => said.push(words), ask = async () => true, live = () => true, fresh = () => live, vAllSettings = () => {};
+    const dayOf = () => 0, dayLabel = () => "Today", loadingRows = () => [], pageHead = el, empty = el, fillButton = el, h = el, failed = (err) => { throw err; };
+    """ + ";\n".join(in_settings) + """;
+    (async () => {
+      await vHistory();
+      await """ + FORGET[button] + """;
+      console.log(JSON.stringify({ left: events.length, said }));
+    })();
+    """)
+
+
+@pytest.mark.parametrize("button", ["clear history", "clear in settings"])
+def test_clearing_the_history_does_not_call_every_event_a_play(button):
+    assert _forget(button) == {"left": 0, "said": ["Listening history cleared"]}

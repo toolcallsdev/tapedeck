@@ -202,6 +202,7 @@ final class QueueDeck: MusicDeck {
     }
 
     func load(_ song: DeckSong) {
+        servicesWereReset = false
         manualChange = true
         player.pause()
         player.removeAllItems()

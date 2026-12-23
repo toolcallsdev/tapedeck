@@ -318,6 +318,18 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(q.current?.videoId, "b")
     }
 
+    func testALateAutoplayAnswerLeavesTheSongYouWentBackTo() throws {
+        var q = Queue()
+        let g = try XCTUnwrap(fetchGen(q.playList([song("a"), song("b")], start: 1, position: 0)))
+        _ = q.next(position: 10)   // waits for Autoplay
+        _ = q.prev(position: 1)
+        _ = q.next(position: 1)
+        XCTAssertEqual(q.current?.videoId, "b")
+        let fx = q.autoplayArrived(generation: g, tracks: [song("c")])
+        XCTAssertEqual(fx, [])
+        XCTAssertEqual(q.current?.videoId, "b")
+    }
+
     func testAutoplayOffStopsAtTheEndAndOnAsksAgain() {
         var q = Queue()
         _ = q.setAutoplay(false)

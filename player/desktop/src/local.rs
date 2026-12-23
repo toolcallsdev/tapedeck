@@ -8,7 +8,7 @@
 //!   Linux:   ~/.local/share/tapedeck-app/{…same…}, ~/.config/systemd/user/tapedeck-server.service,
 //!            ~/.local/state/tapedeck-app/server.log
 //!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current is a folder and current.txt names its build…, server-task.xml},
-//!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
+//!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server" (`host::task`)
 //!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
 use crate::anywhere;
 use std::io::{self, Read, Write};
@@ -27,7 +27,8 @@ pub const LABEL: &str = "com.tapedeck.app.server";
 const COMPUTERS: &str = if cfg!(target_os = "macos") { "Macs" } else { "computers" };
 /// The systemd user unit on Linux.
 pub const UNIT: &str = "tapedeck-server.service";
-/// The Scheduled Task on Windows (in the root folder: a non-admin user may not be able to make a task folder).
+/// The Scheduled Task on Windows (in the root folder: a non-admin user may not be able to make a task folder). Another
+/// account of the computer may have it already: `host::task` says which name is this one's.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TASK: &str = "Tapedeck Server";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1497,6 +1498,21 @@ mod host {
         output_within(c, Duration::from_secs(30))
     }
 
+    /// The XML of the task `name`; `None` when there is none, or none this account may see (another standard account's).
+    fn task_def(name: &str) -> Option<String> {
+        let o = schtasks(&["/Query", "/TN", name, "/XML"]).ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// The name of this account's task. All accounts of a computer share one list, so "Tapedeck Server" may be another
+    /// one's; this account's has its SID in the name then. (Windows writes the account a task runs as as a SID.)
+    fn task() -> String {
+        let Some(sid) = win::account_sid() else { return TASK.into() };
+        let own = format!("{TASK} {sid}");
+        let theirs = |xml: String| xml.contains("<UserId>S-1-") && !xml.contains(&format!("<UserId>{sid}</UserId>"));
+        if task_def(&own).is_some() || task_def(TASK).is_some_and(theirs) { own } else { TASK.into() }
+    }
+
     /// PowerShell for what must not depend on the display language: `schtasks` and `netstat` print translated
     /// words ("Wird ausgeführt", "ABHÖREN"); ScheduledTask.State and NetTCPConnection.State are enum names.
     /// Every error stops the script, even one PowerShell would step past (a command or module that can't load, a
@@ -1524,7 +1540,8 @@ mod host {
     /// whose root folder is empty.
     pub(super) fn task_script(list: &str) -> String {
         format!(
-            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{TASK}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\""
+            "$t = {list} | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq '{}' }}; \"task`t$(if ($t) {{ [string]$t.State }})\"",
+            task()
         )
     }
 
@@ -1570,14 +1587,20 @@ mod host {
         if let Err(e) = register(p, false) {
             eprintln!("setup: the stopped server may start again: {e}");
         }
-        let _ = schtasks(&["/End", "/TN", TASK]);
+        let _ = schtasks(&["/End", "/TN", &task()]);
     }
 
     /// Makes the task, or replaces it.
     pub(super) fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
         fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user(), keep_alive)))?;
         let file = p.service.to_string_lossy().into_owned();
-        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
+        let create = |name: &str| schtasks(&["/Create", "/TN", name, "/XML", &file, "/F"]);
+        let name = task();
+        let mut o = create(&name)?;
+        // Refused, and there is no such task to be seen: another account has one of that name.
+        if !o.status.success() && task_def(&name).is_none() && let Some(sid) = win::account_sid() {
+            o = create(&format!("{TASK} {sid}"))?;
+        }
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Create")) }
     }
 
@@ -1586,20 +1609,20 @@ mod host {
     /// launchd refuses a job switched off in Login Items.
     pub fn install(p: &Paths) -> Result<(), LocalError> {
         if is_disabled() {
-            return Err(LocalError::Service { disabled: true, msg: format!("the task \"{TASK}\" is disabled") });
+            return Err(LocalError::Service { disabled: true, msg: format!("the task \"{}\" is disabled", task()) });
         }
         register(p, true)?;
         run() // nothing to end first: `bootstrap` stopped the server, and the task may already be starting it again
     }
 
     pub fn unregister(_: &Paths) -> Result<(), LocalError> {
-        let o = schtasks(&["/Delete", "/TN", TASK, "/F"])?;
+        let o = schtasks(&["/Delete", "/TN", &task(), "/F"])?;
         if o.status.success() || state().is_none() { Ok(()) } else { Err(service_error(&o, "schtasks /Delete")) }
     }
 
     /// `/End` returns before the process has gone; a new instance started at once could find the port still held.
     pub fn restart() -> Result<(), LocalError> {
-        let _ = schtasks(&["/End", "/TN", TASK]);
+        let _ = schtasks(&["/End", "/TN", &task()]);
         let start = Instant::now();
         while is_loaded() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(250));
@@ -1608,7 +1631,7 @@ mod host {
     }
 
     fn run() -> Result<(), LocalError> {
-        let o = schtasks(&["/Run", "/TN", TASK])?;
+        let o = schtasks(&["/Run", "/TN", &task()])?;
         if o.status.success() { Ok(()) } else { Err(service_error(&o, "schtasks /Run")) }
     }
 
@@ -1710,10 +1733,11 @@ mod win {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
     };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1779,6 +1803,23 @@ mod win {
         // SAFETY: `token` came from OpenProcessToken and is closed once.
         unsafe { CloseHandle(token) };
         ok.then_some(buf)
+    }
+
+    /// This account's SID as text ("S-1-5-21-…"), which no other account has and a rename doesn't change.
+    pub fn account_sid() -> Option<String> {
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let user = token_user(unsafe { GetCurrentProcess() })?;
+        let mut text = null_mut();
+        // SAFETY: `user` holds a TOKEN_USER whose SID points inside it; `text` is then a NUL-ended string, freed once.
+        unsafe {
+            if ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+                return None;
+            }
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            Some(sid)
+        }
     }
 
     /// For `pid`: does it run as this user, and its program. `None` when Windows won't open it (another user's

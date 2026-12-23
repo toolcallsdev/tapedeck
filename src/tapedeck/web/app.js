@@ -1618,7 +1618,7 @@ async function startRadio(t) {
 // ---------- your playlists ----------
 // Tapedeck's own playlists (/api/my/playlists). An agent or limited token gets 403 from them: then the sidebar's playlists
 // and every "Add to playlist" item and + button stay hidden (body.no-playlists) instead of showing errors.
-const MINE = { list: [], off: false };
+const MINE = { list: [], off: false, timer: null };
 const GONE = new Map();  // id -> timer: deleted playlists waiting out their 5 seconds of Undo before the server hears of it
 const DELETE_UNDO_MS = 5000, DELETE_HOLD_MS = 1000;
 const shownPlaylists = () => MINE.list.filter((p) => !GONE.has(p.id));
@@ -1626,24 +1626,34 @@ const PLAYLIST_END = 1e9;  // a slot past any real one: the server sorts by slot
 const openPlaylistId = () => (location.hash.startsWith("#/my/") ? location.hash.split("/")[2] : null);
 function resetPlaylists() {  // a new session starts with nothing of the last one on screen
   MINE.list = []; MINE.off = false;
-  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null, ...(swrRead("lib", true) || {}) });
-  LIB.covers = new Map(LIB.covers);
+  Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], filter: null, ...(swrRead("lib", true) || {}) });
   LIKED.clear();
   PRESSED.clear();
   NO.clear();
   document.body.classList.remove("no-playlists");
   renderLibrary();
 }
-async function loadPlaylists() {
+// look: only to see how far an import is; the lists friends shared are not asked for again.
+async function loadPlaylists(look = false) {
   const asked = TOKEN;
+  if (!look) loadWithMe().then(() => { if (TOKEN === asked) renderLibrary(); });  // may wait for the Backrooms; your own playlists don't
   try {
-    const [list] = await Promise.all([api("/api/my/playlists"), loadWithMe()]);
+    const list = await api("/api/my/playlists");
     if (TOKEN !== asked) return;
-    MINE.list = list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
+    list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
+    // Drawn again only when a row changes: it blinks every cover and drops a press. While songs come in, a row doesn't say how many.
+    const inRows = (l) => JSON.stringify(l.map((p) => [p.id, p.name, p.state, p.covers, p.state === "importing" || p.count]));
+    if (look && inRows(list) === inRows(MINE.list)) return;
+    MINE.list = list;
     MINE.off = false;
   } catch (err) {
     if (err.status !== 403 || TOKEN !== asked) return;  // unreachable: keep what is on screen
     MINE.list = []; MINE.off = true;
+  } finally {
+    if (TOKEN === asked) {
+      clearTimeout(MINE.timer);  // while songs still come in, its row follows on every page
+      if (MINE.list.some((p) => p.state === "importing")) MINE.timer = setTimeout(() => { if (TOKEN === asked) loadPlaylists(true); }, 4000);
+    }
   }
   document.body.classList.toggle("no-playlists", MINE.off);
   renderLibrary();
@@ -1652,8 +1662,8 @@ async function loadPlaylists() {
 
 // ---------- Your Library ----------
 // What it lists besides playlists: likes and downloads for their counts, albums from what is downloaded, and Profile, which
-// has the playlists' covers and the artists played most. The last answer is kept, so a reload shows it at once.
-const LIB = { likes: null, owned: null, albums: [], artists: [], covers: new Map(), filter: null };
+// has the artists played most. The last answer is kept, so a reload shows it at once.
+const LIB = { likes: null, owned: null, albums: [], artists: [], filter: null };
 async function loadLibrary() {
   const asked = TOKEN;
   const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=5000", "/api/profile"].map((u) => api(u).catch(() => null)));
@@ -1673,11 +1683,10 @@ async function loadLibrary() {
     for (const t of owned) if (t.album_id && t.album && !albums.has(t.album_id)) albums.set(t.album_id, { kind: "album", title: t.album, album_id: t.album_id, artists: t.artists, cover: t.cover });
     LIB.albums = [...albums.values()].slice(0, 60);
   }
-  if (me && Array.isArray(me.playlists)) {
-    LIB.covers = new Map(me.playlists.map((p) => [p.id, p.covers]));
-    LIB.artists = (me.top_artists || []).filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
+  if (me && Array.isArray(me.top_artists)) {
+    LIB.artists = me.top_artists.filter((a) => a.artist_id).map((a) => ({ kind: "artist", title: a.name, artist_id: a.artist_id, cover: a.cover }));
   }
-  swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists, covers: [...LIB.covers] }, true);
+  swrWrite("lib", { likes: LIB.likes, owned: LIB.owned, albums: LIB.albums, artists: LIB.artists }, true);
   renderLibrary();
   drawTiles();
 }
@@ -1688,7 +1697,7 @@ function libraryRows() {
   if (!f || f === "playlists") {
     rows.push({ href: "#/library/likes", art: tile("heart", "liked"), name: "Liked Songs", menu: likedMenu, sub: LIB.likes ? `Playlist · ${plural(LIB.likes, "song")}` : "Playlist" },
       { href: "#/library/downloaded", art: tile("download-simple", "downloads"), name: "Downloads", menu: ownedMenu, sub: LIB.owned ? `On your server · ${plural(LIB.owned, "song")}` : "On your server" });
-    if (!MINE.off) rows.push(...shownPlaylists().map((p) => ({ href: `#/my/${p.id}`, pid: p.id, art: playlistArt(p.id), name: p.name, menu: (a) => openListMenu(a, p.id), sub: p.state === "importing" ? "Playlist · importing…" : `Playlist · ${plural(p.count || 0, "song")}` })),
+    if (!MINE.off) rows.push(...shownPlaylists().map((p) => ({ href: `#/my/${p.id}`, pid: p.id, art: mosaic(p.covers), name: p.name, menu: (a) => openListMenu(a, p.id), sub: p.state === "importing" ? "Playlist · importing…" : `Playlist · ${plural(p.count || 0, "song")}` })),
       ...SOCIAL.withMe.map((p) => ({ href: withMeHref(p), pid: p.id || p.code, art: mosaic(p.covers), name: p.name, menu: p.id ? (a) => openListMenu(a, p.id) : null, sub: `Playlist · ${p.by.name}` })));
   }
   if (!f || f === "albums") rows.push(...LIB.albums.map((t) => ({ href: `#/album/${t.album_id}`, art: art(t, 120), name: t.title, menu: (a) => openMenu(a, t), sub: `Album · ${artistsOf(t)}` })));
@@ -1740,13 +1749,32 @@ function setRail(on) {
 }
 setRail((() => { try { return localStorage.getItem(RAIL_KEY) === "1"; } catch (e) { return false; } })());
 $("#lib-fold").addEventListener("click", () => setRail(!$("#app").classList.contains("rail")));
-const createItems = () => [["playlist", "New playlist", () => newPlaylist()], ...only("import", ["link", "Import from a link", importLink], ["download-simple", "Bring your library", () => { location.hash = "#/import"; }])];
+const createItems = () => [["playlist", "New playlist", () => newPlaylist()], ...only("import", ["link", "Import from a link", () => importLink()], ["download-simple", "Bring your library", () => { location.hash = "#/import"; }])];
 $("#lib-add").addEventListener("click", (e) => { e.stopPropagation(); showMenu(e.currentTarget, createItems()); });
-function importLink() {
+// The link becomes a playlist of yours. look: only list its songs, to download them (the empty Downloads page).
+function importLink(look = false) {
+  const asked = TOKEN;
   const field = h("input", { type: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
-  openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: (e) => { e.preventDefault(); const v = field.value.trim(); closeSheet(); if (v) searchFor(v); } },
-    h("p", { class: "muted", text: "Paste a YouTube Music playlist, or a public Spotify playlist, album or song." }), field,
-    h("div", { class: "sheet-end answers" }, h("button", { type: "submit", class: "pill primary" }, "Open"))));
+  const wrong = h("p", { class: "sheet-bad", role: "alert", hidden: true }), go = h("button", { type: "submit", class: "pill primary" }, look ? "Open" : "Import");
+  openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: async (e) => {
+    e.preventDefault();
+    const link = field.value.trim();
+    if (look || !link) { closeSheet(); if (link) searchFor(link); return; }
+    go.disabled = wrong.hidden = true;
+    go.textContent = "Reading the link…";
+    try {
+      const p = await api("/api/my/playlists/import", { method: "POST", body: { link } });
+      if (TOKEN !== asked) return;
+      toast(`Importing ${p.truncated ? `the first ${p.total} songs of ` : ""}${p.name}`);
+      if (!field.isConnected) return loadPlaylists();  // closed while the link was read: they are elsewhere by now
+      closeSheet();
+      location.hash = `#/my/${p.id}`;
+    } catch (err) {
+      if (!field.isConnected) { if (TOKEN === asked) toast(plainError(err), true); return; }
+      wrong.textContent = plainError(err); go.textContent = "Import"; wrong.hidden = go.disabled = false; field.select();
+    }
+  } }, h("p", { class: "muted", text: look ? "Paste a YouTube Music playlist, or a public Spotify playlist, album or song." : "Paste a link to a public YouTube Music, Spotify or Apple Music playlist." }), field, wrong,
+  h("div", { class: "sheet-end answers" }, go)));
   field.focus();
 }
 
@@ -1794,6 +1822,7 @@ function deletePlaylist(p) {
   GONE.set(p.id, setTimeout(() => sendDelete(p.id, tok), DELETE_UNDO_MS));
   renderLibrary();
   drawTiles();
+  takeOffProfile(p.id);
   if (openPlaylistId() === p.id) location.hash = PHONE() ? "#/library" : "#/discover";
   toast(`Deleted ${p.name}`, false, { label: "Undo", fn: () => {
     clearTimeout(GONE.get(p.id)); GONE.delete(p.id);  // nothing was sent: it is simply back
@@ -1808,11 +1837,11 @@ async function sendDelete(id, tok) {
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
   } catch (err) {
     GONE.delete(id);  // it is still there: show it again
-    if (TOKEN === tok) { toast(err.message, true); loadPlaylists(); }
+    if (TOKEN === tok) { toast(err.message, true); loadPlaylists(); if (["profile", "recap"].includes(routeName())) vProfile(); }
     return;
   }
   GONE.delete(id);
-  if (TOKEN === tok) loadPlaylists();
+  if (TOKEN === tok) { SWR.delete("profile"); loadPlaylists(); }  // Profile as it is remembered still has it
 }
 // The tab is closing with Undo still running: they did confirm, so send it now.
 function sendDeletes(tok = TOKEN) {
@@ -1873,7 +1902,6 @@ function mosaic(covers = [], size = 160) {
   if (covers.length < 4) return art({ cover: covers[0] }, size);
   return h("span", { class: "art four" }, covers.slice(0, 4).map((c) => art({ cover: c }, Math.max(80, size / 2))));
 }
-const playlistArt = (id, size) => mosaic(LIB.covers.get(id), size);
 const heart = (t) => { const b = h("button", { type: "button", class: "ico small heart", "data-like": t.video_id || "", "aria-label": `Like ${t.title}`, onclick: (e) => { e.stopPropagation(); toggleLike(t, b); } }, icon("heart")); setHeart(b, isLiked(t)); return b; };
 const isNow = (t) => !!(current() && t.video_id && current().video_id === t.video_id);
 // A play button that shows Pause while `plays()` is true and the music runs.
@@ -2005,7 +2033,7 @@ async function playMix() {
 const FILL = {
   mix: ["play", "Play a mix", playMix],
   search: ["magnifying-glass", "Search music", () => { focusSearch(); }],
-  link: ["link", "Paste a playlist link", () => importLink()],
+  link: ["link", "Paste a playlist link", () => importLink(true)],
 };
 const fillButton = (kind) => { const [ic, label, fn] = FILL[kind]; return h("button", { type: "button", class: "pill primary", onclick: fn }, icon(ic), label); };
 const bone = (cls) => h("i", { class: `bone ${cls}` });
@@ -2061,11 +2089,13 @@ function greeting(hour = new Date().getHours()) { return hour >= 5 && hour < 12 
 const feedNow = () => swrRead("feed", true);
 const feedUrl = (refresh = false) => `/api/feed?tz=${new Date().getTimezoneOffset()}${refresh ? "&refresh=1" : ""}`;  // tz: "Tonight" follows this clock
 async function vHome(refresh = false) {
+  const pressed = refresh && view.querySelector('.home-top [aria-label="Refresh"]');
+  if (pressed && pressed.disabled) return;  // a new Home is on its way; it brings its own button
+  if (pressed) pressed.disabled = true;
   const live = fresh();
   const again = roundButton("arrow-clockwise", "Refresh", () => vHome(true));
   again.classList.replace("big", "small");
   const draw = (feed) => {
-    again.disabled = false;
     const mixes = feed.shelves.filter((s) => isMix(s) && s.items.length), rest = feed.shelves.filter((s) => !isMix(s) && s.items.length);
     const picks = rest.filter((s) => s.id === "genius-mix"), others = rest.filter((s) => s.id !== "genius-mix");
     view.replaceChildren(...[h("div", { class: "home-top" }, homeHead(again), h("div", { id: "tiles", class: "tiles" })),
@@ -2079,7 +2109,6 @@ async function vHome(refresh = false) {
   const cached = !refresh ? feedNow() : null;
   if (cached) draw(cached);
   else if (!refresh) view.replaceChildren(...loadingHome());
-  again.disabled = refresh;
   try {
     const asked = TOKEN;
     const feed = await askFeed(refresh);
@@ -2100,7 +2129,7 @@ function drawTiles() {
   if (!box) return;
   const feed = feedNow(), list = [{ href: "#/library/likes", name: "Liked Songs", art: tile("heart", "liked"), play: () => playUrl("/api/likes", "Liked Songs"), menu: likedMenu }];
   if (LIB.owned) list.push({ href: "#/library/downloaded", name: "Downloads", art: tile("download-simple", "downloads"), play: () => playUrl("/api/library?limit=5000", "Downloads"), menu: ownedMenu });
-  list.push(...shownPlaylists().slice(0, 4).map((p) => ({ href: `#/my/${p.id}`, name: p.name, art: playlistArt(p.id, 160), play: () => playUrl(`/api/my/playlists/${encodeURIComponent(p.id)}`, p.name), menu: (a) => openListMenu(a, p.id) })));
+  list.push(...shownPlaylists().slice(0, 4).map((p) => ({ href: `#/my/${p.id}`, name: p.name, art: mosaic(p.covers, 160), play: () => playUrl(`/api/my/playlists/${encodeURIComponent(p.id)}`, p.name), menu: (a) => openListMenu(a, p.id) })));
   for (const s of feed ? feed.shelves.filter((x) => isMix(x) && x.items.length) : []) list.push({ href: `#/mix/${encodeURIComponent(s.id)}`, name: s.title, art: art(s.items[0], 160), play: () => playAll(wanted(s.items), s.title), menu: (a) => showMenu(a, mixItems(s)) });
   const most = PHONE() ? 6 : 8, per = PHONE() || view.clientWidth < 820 ? 2 : 4, n = Math.min(list.length, most);
   box.replaceChildren(...list.slice(0, n > per ? Math.floor(n / per) * per : n).map((x) => h("div", { class: "tile-row", "data-from": x.name, ...tap(() => { location.hash = x.href; }), oncontextmenu: onRight(x.menu) }, x.art, h("b", { text: x.name }), bars(),
@@ -2271,9 +2300,8 @@ async function runSearch() {
     const none = () => empty("magnifying-glass", `No results found for “${q}”`, "Check the spelling, or use fewer or different words.");
     if (S.kind === "all") out.replaceChildren(...(Object.values(got || {}).some((l) => l && l.length) ? allResults(got, q) : [none()]));
     else out.replaceChildren(!got.length ? none() : S.kind === "songs" ? songs(got, { alone: true, from: q }) : grid(got.map((t) => card(t, got))));
-    out.addEventListener("click", () => rememberSearch(q), { once: true });
   } catch (err) { if (live() && (!err || err.name !== "AbortError")) out.replaceChildren(failed(err, runSearch)); }
-  finally { if (!signal.aborted) out.classList.remove("stale"); }
+  finally { if (!signal.aborted) { out.classList.remove("stale"); out.onclick = () => rememberSearch(q); } }  // of what is on screen now
 }
 // The best match: the artist, unless the words are exactly a song's or an album's name.
 function topResult({ songs: ss = [], albums = [], artists = [], playlists = [] }, q) {
@@ -2294,6 +2322,7 @@ function allResults(got, q) {
 // Nothing typed yet: what you looked for lately, and the artists you play most.
 function searchStart(out) {
   out.classList.remove("stale");
+  out.onclick = null;
   const r = recentSearches();
   out.replaceChildren(h("div", { class: "search-start" }, ...[
     r.length ? h("section", {}, sectionHead("Recent searches", "", h("button", { type: "button", class: "more-link", onclick: () => { saveRecent([]); searchStart(out); } }, "Clear")),
@@ -2344,9 +2373,12 @@ async function openListMenu(anchor, id) {
 }
 
 // One of your own playlists, or one shared with you. quiet: redraw in place (after a remove or a rename).
-async function vMyPlaylist(id, quiet = false) {
+// look: nothing was changed here, so the redraw can wait.
+async function vMyPlaylist(id, quiet = false, look = !quiet) {
+  if (quiet && openPlaylistId() !== id) return;  // they went to another page while the change was saved
   const live = fresh(), asked = TOKEN, key = `my:${id}`, old = swrRead(key);
   const again = () => { loadPlaylists(); vMyPlaylist(id, true); };
+  const lookAgain = () => setTimeout(() => { if (live()) vMyPlaylist(id, true, true); }, 1500);
   const draw = (d) => {
     const tracks = d.items.map((i) => i.track), mine = !d.role || d.role === "owner", canEdit = d.role !== "viewer";
     const dropItem = (item) => async () => {
@@ -2359,7 +2391,7 @@ async function vMyPlaylist(id, quiet = false) {
       notes: ["importing", "failed"].includes(d.state) ? [h("p", { class: "note muted", text: d.state === "failed" ? "Import stopped." : "Still bringing in songs…" })] : [] }),
     tracks.length ? songs(tracks, { from: d.name, extra: (t, i) => (canEdit ? [["trash", "Remove from this playlist", dropItem(d.items[i])]] : []), by: d.shared ? (i) => d.items[i].added_by || d.by : null })
       : empty("music-notes", "No songs yet", canEdit ? "Press + on any song, or right-click it, to add it here." : "", canEdit ? fillButton("search") : null));
-    if (d.state === "importing") setTimeout(() => { if (live()) vMyPlaylist(id, true); }, 1500);
+    if (d.state === "importing") lookAgain();
     if (RENAME.id === id && mine) { RENAME.id = null; renameHere(id, d.name, again); }
   };
   if (!quiet) { if (old) draw(old); else view.replaceChildren(...loadingBand()); loadPlaylists(); }
@@ -2368,7 +2400,9 @@ async function vMyPlaylist(id, quiet = false) {
     if (TOKEN !== asked) return;
     const same = !quiet && old && JSON.stringify(old) === JSON.stringify(d);
     swrWrite(key, d);
-    if (live() && !same) draw(d);
+    if (!live() || same) return;
+    if (look && view.querySelector(".title-edit, .del-pill")) lookAgain();  // the name is being typed, or Delete held
+    else draw(d);
   } catch (err) { if (live() && (!old || quiet || err.status === 404)) view.replaceChildren(backButton("#/library"), failed(err, () => vMyPlaylist(id))); }
 }
 // The name turns into a field in its own place: Enter saves, Escape leaves it as it was.
@@ -2468,7 +2502,7 @@ async function vActivity() {
   const head = pageHead("Activity", { sub: "Downloads into your music folder", tools: [pillButton("Refresh", () => vActivity(), "ghost")] });
   if (!view.querySelector(".jobs")) view.replaceChildren(...loadingRows(head));
   try {
-    const jobs = await api("/api/jobs?limit=50");
+    const [jobs] = await Promise.all([api("/api/jobs?limit=50"), ME || loadMe()]);  // the rows say which downloads are yours
     if (!live()) return;
     const run = running(jobs), rest = jobs.filter((j) => !run.includes(j));
     view.replaceChildren(head, h("div", { class: "jobs" }, ...(jobs.length ? [...(run.length ? [sect("Running", "", box(...run.map(jobRow)))] : []), ...(rest.length ? [sect("Finished", "Undo removes exactly the files a download added.", box(...rest.map(jobRow)))] : [])]
@@ -2479,7 +2513,7 @@ async function vActivity() {
 function jobRow(j) {
   const run = j.status === "queued" || j.status === "running", ic = run ? "download-simple" : j.status === "failed" ? "warning" : j.status === "undone" ? "arrow-counter-clockwise" : "check-circle";
   const done = run ? (j.total ? `${j.done || 0} of ${j.total} songs` : j.status === "queued" ? "waiting" : "starting") : `${plural(j.done || 0, "song")}${j.failed ? `, ${j.failed} failed` : j.status === "undone" ? ", undone" : ""}`;
-  const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : "You", when(j.created), done].filter(Boolean).join(" · "),
+  const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : ME && j.actor && j.actor !== ME.account ? j.actor : "You", when(j.created), done].filter(Boolean).join(" · "),
     run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.added ? pillButton("Undo", () => undo(j), "ghost") : null);
   row.title = j.error || "";
   row.classList.add(j.status);
@@ -2634,6 +2668,7 @@ function planExport(files) {
   if (files.length > IMPORT_FILES_MAX) throw new Error("That folder has too many files to be a music export. Choose the folder your music service sent you.");
   const picked = files.filter(wantedFile);
   const skipped = files.filter((f) => libraryLike(f) && f.size > IMPORT_FILE_MAX).map((f) => f.webkitRelativePath || f.name);
+  if (!picked.length && skipped.length) throw new Error(`${skipped.join(", ")}: too large to send like this. Choose the zip your music service sent you, or zip the file and choose that.`);
   if (!picked.length) throw new Error("No library files in that folder. Choose the folder or zip your music service sent you.");
   const size = picked.reduce((a, f) => a + f.size, 0);
   if (size > IMPORT_SEND_MAX) throw new Error("Those files are too large to be a music library. Choose the zip your music service sent you instead.");

@@ -232,7 +232,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
     const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
     const h = (tag, attrs = {}) => attrs.text || tag;
     const pageHead = (t) => t, pillButton = () => "b", loadingRows = () => ["loading"], failed = () => "failed", empty = () => "empty", fillButton = () => "fill";
-    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row";
+    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row", ME = {};
     view.querySelector = () => ({});
     let resolveJobs, rejectJobs;
     let call = 0;
@@ -677,7 +677,7 @@ def test_the_last_thing_chosen_is_what_plays(js, started):
 def test_a_playlist_whose_import_stopped_says_so(state, note):
     got = run(f"const STATE = {json.dumps(state)};" + fn("vMyPlaylist") + """
     let notes;
-    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} };
+    const TOKEN = "t", RENAME = { id: null }, view = { replaceChildren() {} }, openPlaylistId = () => "td-1";
     const h = (tag, attrs) => attrs.text, band = (b) => { notes = b.notes; return []; };
     const fresh = () => () => true, swrRead = () => null, swrWrite = () => {}, loadPlaylists = () => {}, allowed = () => true;
     const art = () => null, songsAndTime = () => "", roundButton = () => null, moreButton = () => null, empty = () => null, fillButton = () => null;
@@ -704,7 +704,7 @@ def test_activity_offers_undo_for_the_files_a_download_added():
     # `done` counts songs that were in the library already too; Undo deletes only what the download added.
     got = run(fn("jobRow") + fn("undo") + const("when") + const("plural") + """
     const setRow = (ic, title, line, ...end) => ({ classList: { add() {} }, end: end.filter(Boolean) });
-    const pillButton = (label, press) => ({ label, press });
+    const pillButton = (label, press) => ({ label, press }), ME = {};
     const questions = [];
     const ask = async (title, text) => { questions.push(text); return false; };  // read it, then Cancel
     (async () => {

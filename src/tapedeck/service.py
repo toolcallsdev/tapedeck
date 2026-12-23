@@ -67,7 +67,7 @@ PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{22})$")
 LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen without its key
 RECENT_ROW = 20  # songs in Discover's Recently played
-PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
+PROFILE_PLAYLISTS = 12  # with covers; my_playlists has them all. The desktop app 0.6.0 loads these ahead of the covers on screen
 PORTRAIT_WAIT = 3.0  # seconds a page waits for the next artist picture before it goes without the rest
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
@@ -1336,7 +1336,9 @@ class Deck:
     # ---- Tapedeck's own playlists (owner and people, never agents) ---------------------------
     def my_playlists(self, has: str | None = None) -> list[dict]:
         self._owner_only("playlists")
-        return self.store.playlists(has)
+        lists = self.store.playlists(has)
+        covers = self.store.playlist_covers_many([p["id"] for p in lists])
+        return [{**p, "covers": covers[p["id"]]} for p in lists]
 
     def create_playlist(self, name) -> dict:
         self._owner_only("playlists")

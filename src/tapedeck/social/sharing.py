@@ -239,10 +239,11 @@ class Sharing:
             return self._from_abroad(account, code)
         owner, pid, role = self._opened(code)
         tracks = [i["track"] for i in visible(owner, owner.playlist_items(pid))]
-        mine = owner.account == account
-        return {"code": code, "playlist_id": pid if mine or _role(open_store(account), pid) else None,
+        mine, have = owner.account == account, _role(open_store(account), pid)
+        return {"code": code, "playlist_id": pid if mine or have else None,
                 "name": owner.playlist_meta(pid)["name"], "by": people.person(owner.account), "role": role, "mine": mine,
-                "joined": bool(_role(open_store(account), pid)), "count": len(tracks), "tracks": tracks, "source": "server"}
+                # An invite to edit is not joined yet by someone who only listens to the list.
+                "joined": have in (role, "editor"), "count": len(tracks), "tracks": tracks, "source": "server"}
 
     def copy_code(self, account: str, code: str) -> dict:
         got = self.open(account, code)

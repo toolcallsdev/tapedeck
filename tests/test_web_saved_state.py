@@ -73,7 +73,7 @@ const goTo = async (hash) => { location.hash = hash; route(); await settle(); };
 let sidebar = [];  // Your Library, as it was last drawn
 const renderLibrary = () => { sidebar = libraryRows().map((r) => r.name); }, setHeart = (b, on) => { b.on = on; };
 for (const name of ["signOut", "resumeStopped", "checkSetup", "startSocial", "pollBusy", "updateIn", "current", "takeOffPage",
-  "drawMe", "drawTiles", "showField", "markLibrary", "icon", "tile", "mosaic", "playlistArt", "art", "withMeHref", "pageHead", "moved",
+  "drawMe", "drawTiles", "showField", "markLibrary", "icon", "tile", "mosaic", "art", "withMeHref", "pageHead", "moved",
   "songs", "songsAndTime", "roundButton", "moreButton",
   "offlineBannerText", "unreachableText", "vHome", "vSearch", "vActivity", "vAnywhere", "vFriends", "vHistory", "vLibrary", "vCollection",
 ]) globalThis[name] = () => null;

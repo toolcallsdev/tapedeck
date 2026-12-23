@@ -15,8 +15,8 @@ use tapedeck_core::{ImportStarted, MyPlaylist, Pick, TasteSuggest, Track};
 
 /// Steps in the progress dots.
 pub const STEPS: usize = 6;
-/// What the welcome calls the computer Tapedeck runs on.
-const THIS: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+/// What the app calls the computer it runs on.
+pub(crate) const THIS: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 /// How often the playlists step re-reads an import that is still matching songs.
 pub const IMPORT_POLL_MS: u64 = 1500;
 /// Reads of an import before the step stops watching it (about ten minutes); it keeps filling on the server.
@@ -673,7 +673,7 @@ pub fn field_style(_: &Theme, status: text_input::Status) -> text_input::Style {
 }
 
 /// A field label (12.5 / 500, text-2) with the field under it.
-pub fn labeled<'a, M: 'a>(label: &'a str, field: impl Into<Element<'a, M>>) -> Element<'a, M> {
+pub fn labeled<'a, M: 'a>(label: impl iced::widget::text::IntoFragment<'a>, field: impl Into<Element<'a, M>>) -> Element<'a, M> {
     column![t(label, th::LABEL, th::TEXT_2), field.into()].spacing(th::LABEL_GAP).into()
 }
 
@@ -753,7 +753,7 @@ pub fn account_art<'a, M: 'a>(username: &str) -> Element<'a, M> {
         ..Default::default()
     });
     let shown = if name.is_empty() { "Your username".to_owned() } else { name };
-    let device = |glyph: char, title: &'a str, sub: &'a str| -> Element<'a, M> {
+    let device = |glyph: char, title: String, sub: &'a str| -> Element<'a, M> {
         row![ico(glyph, th::ICON, th::TEXT_2), column![t(title, th::TITLE, th::TEXT), t(sub, th::SECONDARY, th::TEXT_2)]]
             .spacing(th::S12)
             .align_y(iced::Center)
@@ -761,9 +761,9 @@ pub fn account_art<'a, M: 'a>(username: &str) -> Element<'a, M> {
             .into()
     };
     let card = container(column![
-        device(icon::LAPTOP, "This Mac", "Signs in by itself"),
+        device(icon::LAPTOP, format!("This {THIS}"), "Signs in by itself"),
         container(line(Length::Fill, Length::Fixed(th::LINE_W))).padding([0.0, th::S16]),
-        device(icon::DEVICE_MOBILE, "Your phone, other computers", "Sign in with this username"),
+        device(icon::DEVICE_MOBILE, "Your phone, other computers".into(), "Sign in with this username"),
     ])
     .width(th::ACCOUNT_CARD_W)
     .style(|_| container::Style { background: Some(th::PANEL.into()), border: th::border(th::LINE, th::R_BOX), ..Default::default() });

@@ -2,6 +2,7 @@
 //! depends on how a screen looks beyond the fixed row heights lists scroll by.
 
 use crate::covers::{self, Covers, Key, PX_LARGE, PX_SHELF, PX_SMALL, PX_TINT};
+use crate::onboard::THIS;
 use crate::palette::{self, Action, Filter, PItem, YtLink};
 use crate::sleep::{Sleep, Step, Timer};
 use crate::theme::{self as th, motion};
@@ -1033,6 +1034,8 @@ pub struct App {
     /// Monotonic feed request counter and the sequence of the active manual refresh.
     feed_seq: u64,
     feed_refresh_seq: u64,
+    /// The latest feed request has no answer yet.
+    feed_out: bool,
     /// The first feed request that knows of the last change to the listening history: older answers still hold what was removed.
     feed_from: u64,
     /// Bumped on sign-out and sign-in so late feed/page/cover responses from a previous account are dropped.
@@ -1474,6 +1477,7 @@ impl App {
             health_seq: 0,
             feed: Load::Idle,
             feed_refreshing: false,
+            feed_out: false,
             feed_seq: 0,
             feed_refresh_seq: 0,
             feed_from: 0,
@@ -1662,6 +1666,16 @@ impl App {
         let seq = PlSync::start(&mut self.pl_sync.list);
         let c = self.client.clone();
         Task::perform(async move { c.my_playlists().await.map_err(err) }, move |r| Message::MyPlaylistsLoaded(seq, r))
+    }
+
+    /// Ask again for the list, which may have changed on another device. Nobody waits for it: a hiccup keeps what is shown, and an
+    /// answer that a change made here or another fetch has overtaken is dropped.
+    pub(crate) fn follow_playlists(&self) -> Task<Message> {
+        if self.pl_sync.edits > 0 || PlSync::busy(self.pl_sync.list) {
+            return Task::none();
+        }
+        let (seq, c) = (self.pl_sync.list.0, self.client.clone());
+        Task::perform(async move { c.my_playlists().await }, move |r| r.map_or(Message::Ignore, |l| Message::MyPlaylistsLoaded(seq, Ok(l))))
     }
 
     fn load_my_playlist(&mut self, id: String) -> Task<Message> {
@@ -2114,12 +2128,22 @@ impl App {
     /// the playlists' covers and the artists played most.
     fn load_sidebar(&mut self) -> Task<Message> {
         let session = self.session_gen;
-        let (a, c) = (self.client.clone(), self.client.clone());
+        let a = self.client.clone();
         Task::batch([
             Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             self.load_likes(),
-            Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
+            self.load_profile(),
         ])
+    }
+
+    fn load_profile(&self) -> Task<Message> {
+        let (session, c) = (self.session_gen, self.client.clone());
+        Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r))
+    }
+
+    /// What is made from the listening history: Home, and the artists played most in Your Library.
+    fn load_from_history(&mut self) -> Task<Message> {
+        Task::batch([self.load_feed(false), self.load_profile()])
     }
 
     /// The liked songs. What the answer says about a heart counts unless that heart changes from now on, or its press is
@@ -2163,9 +2187,11 @@ impl App {
         self.want_side_covers()
     }
 
-    /// The covers of one of the person's playlists (Profile has them).
+    /// The covers of one of the person's playlists. An older server sends none with the list, only Profile's for the newest ones.
     pub(crate) fn playlist_covers(&self, id: &str) -> &[String] {
-        self.profile.ready().and_then(|p| p.playlists.iter().find(|c| c.id == id)).map_or(&[], |c| c.covers.as_slice())
+        let listed = self.my_playlists.ready().and_then(|l| l.iter().find(|r| r.id == id)?.covers.as_deref());
+        let profile = || self.profile.ready().and_then(|p| p.playlists.iter().find(|c| c.id == id)).map(|c| c.covers.as_slice());
+        listed.or_else(profile).unwrap_or(&[])
     }
 
     pub(crate) fn side_filters(&self) -> Vec<SideFilter> {
@@ -2247,6 +2273,7 @@ impl App {
             return Task::none();
         }
         self.feed_seq += 1;
+        self.feed_out = true;
         let seq = self.feed_seq;
         if refresh {
             self.feed_refreshing = true;
@@ -2411,13 +2438,13 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Covers of the Your Library rows in (and just around) its window.
+    /// Covers of the Your Library rows in (and just around) its window, and of the playlists among Home's shortcuts.
     fn want_side_covers(&mut self) -> Task<Message> {
         let (top, h) = self.side_view;
         let first = ((top / th::SIDE_ITEM) as usize).saturating_sub(4);
         let n = (h / th::SIDE_ITEM) as usize + 9;
         let mut covers: Vec<String> = Vec::new();
-        for r in self.side_routes().into_iter().skip(first).take(n) {
+        for r in self.side_routes().into_iter().skip(first).take(n).chain(self.home_tiles()) {
             match &r {
                 Route::MyPlaylist(id) => {
                     covers.extend(self.playlist_covers(id).iter().take(4).cloned());
@@ -2753,7 +2780,10 @@ impl App {
         let c = self.client.clone();
         let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
         let load = match route {
-            Route::Discover | Route::Shelf(_) if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            // The server answers an old Home at once and makes the new one behind it, for the next time it is asked. So Home asks
+            // each time it is opened, and shows what it has meanwhile.
+            Route::Discover if !self.feed_out => self.load_feed(false),
+            Route::Shelf(_) if !self.feed_out && !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
             Route::Album(id) => {
                 let session = self.session_gen;
                 let cached = if let Some(a) = self.album_cache.get(&id).cloned() {
@@ -2964,8 +2994,8 @@ impl App {
         }
         // A link they may do nothing with is searched for, like any other text.
         if let Some(link) = palette::spotify_link(&q).filter(|_| self.palette.import.is_some() || self.may().download) {
-            if matches!(self.search, Load::Loading) {
-                self.search = Load::Idle; // the answer to what was typed before is dropped
+            if matches!(self.search, Load::Loading | Load::Failed(_)) {
+                self.search = Load::Idle; // what was typed before: its answer is dropped, and that it failed is not about this link
             }
             if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
                 self.palette.spotify = Some((link.clone(), Load::Loading));
@@ -3268,6 +3298,7 @@ impl App {
                 self.route = Route::Login;
                 self.feed = Load::Idle;
                 self.feed_refreshing = false;
+                self.feed_out = false;
                 clear_cached_feed(&base);
                 self.shelf_y = (Vec::new(), 0.0);
                 self.focus = None;
@@ -3375,14 +3406,26 @@ impl App {
                 None => Task::none(),
             },
             Message::RefreshFeed => self.load_feed(true),
-            Message::FeedLoaded(session, seq, _) if session != self.session_gen || seq < self.feed_from => Task::none(),
+            Message::FeedLoaded(session, ..) if session != self.session_gen => Task::none(),
+            // From before the last song was taken out of the history: Home is asked for once more, now that they are gone.
+            Message::FeedLoaded(_, seq, _) if seq < self.feed_from => if seq == self.feed_seq { self.load_from_history() } else { Task::none() },
             Message::FeedLoaded(_, seq, Ok(f)) => {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
-                save_cached_feed(&self.login.0, &f);
+                self.feed_out &= seq < self.feed_seq;
                 let waited = !matches!(self.feed, Load::Ready(_));
+                // An open menu goes by its song's place on Home, and an open mix may have other songs in the new one, or be gone.
+                // Unless Refresh was pressed they stay as they are: Home asks again when it is opened.
+                if !waited && seq != self.feed_refresh_seq && (matches!(self.route, Route::Shelf(_)) || self.menu.is_some()) {
+                    return Task::none();
+                }
+                save_cached_feed(&self.login.0, &f);
+                let outlined = self.outlined();
                 self.feed = Load::Ready(f);
+                if outlined.is_none() || self.outlined() != outlined {
+                    self.focus = None;
+                }
                 self.layout_shelves();
                 self.layout_quick_cols();
                 // A mix that was opened without a feed asks for its covers now.
@@ -3393,6 +3436,7 @@ impl App {
                 if seq >= self.feed_refresh_seq {
                     self.feed_refreshing = false;
                 }
+                self.feed_out &= seq < self.feed_seq;
                 self.failed_or_signed_out(e, |a, e| {
                     if !matches!(a.feed, Load::Ready(_)) {
                         a.feed = Load::Failed(e);
@@ -3938,7 +3982,7 @@ impl App {
                 self.store.save_output_device(name.as_deref());
                 self.toast(match name {
                     Some(n) => format!("Playing on {n}"),
-                    None => "Playing on the Mac's current speaker".into(),
+                    None => format!("Playing on the {THIS}'s current speaker"),
                 })
             }
             Message::SleepMenu(open) => {
@@ -4050,6 +4094,8 @@ impl App {
                 self.not_for_me = Some(before);
                 let said = self.toast_for("We won't recommend this again".into(), motion::ERROR_TOAST_STAY);
                 self.toast_action = Some(("Undo", Message::NotForMeUndo));
+                // The songs after it moved up: one of them is on screen for the first time.
+                let said = Task::batch([said, self.want_discover_covers()]);
                 // Said, undone and said again before the first answer: the one on its way does it.
                 if t.video_id.clone().is_some_and(|v| self.turning.insert(v, None).is_some()) {
                     return said;
@@ -4381,6 +4427,7 @@ impl App {
                     self.history_list = Load::Ready(Vec::new());
                     self.layout_history();
                     self.feed = Load::Idle;
+                    self.feed_from = self.feed_seq + 1;
                     self.not_for_me = None;
                     if let Load::Ready(l) = &mut self.turned_down {
                         l.clear();
@@ -4392,7 +4439,7 @@ impl App {
                         p.has_visitor_id = false;
                     }
                     let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
-                    Task::batch([said, self.load_feed(false)])
+                    Task::batch([said, self.load_from_history()])
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
                     a.toast(needs_update(&e, "clear your taste").unwrap_or_else(|| format!("Reset failed: {e}")))
@@ -4590,7 +4637,7 @@ impl App {
                     return Task::none();
                 }
                 if self.phone_address().is_none() {
-                    return self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned());
+                    return self.toast(format!("No address a phone can reach yet. Connect this {THIS} to Wi-Fi and try again."));
                 }
                 self.pairing_busy = true;
                 let (c, session) = (self.client.clone(), self.session_gen);
@@ -4604,7 +4651,7 @@ impl App {
                         self.pairing = Pairing::new(&server, p, crate::when::now_secs());
                         Task::none()
                     }
-                    (Ok(_), None) => self.toast("No address a phone can reach yet. Connect this Mac to Wi-Fi and try again.".to_owned()),
+                    (Ok(_), None) => self.toast(format!("No address a phone can reach yet. Connect this {THIS} to Wi-Fi and try again.")),
                     (Err(e), _) => Task::batch([self.ask_if_refused(&e), self.toast(format!("Couldn't make a pairing code: {e}"))]),
                 }
             }
@@ -4671,15 +4718,16 @@ impl App {
             Message::HistoryChanged(r) => match r {
                 // Home is made from the history. What was removed leaves it too, on this computer's disk and in what Undo keeps.
                 Ok(()) => {
-                    self.feed = Load::Idle;
+                    self.feed = Load::Loading;
                     self.feed_refreshing = false;
                     self.feed_from = self.feed_seq + 1;
                     clear_cached_feed(&self.login.0);
                     if let Some(n) = &mut self.not_for_me {
                         n.feed = None;
                     }
-                    // On any page: "Don't recommend this" knows the mix that plays by it.
-                    self.load_feed(false)
+                    // On any page: "Don't recommend this" knows the mix that plays by it. One request at a time, however many songs
+                    // go: each waits in the server for a new Home. The answer to one from before asks again.
+                    if self.feed_out { Task::none() } else { self.load_from_history() }
                 }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
@@ -5056,6 +5104,7 @@ impl App {
                 Ok(_) => {
                     self.offline = None;
                     self.covers.retry();
+                    self.feed_out = false; // what was asked before may never be answered
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());
@@ -5085,7 +5134,9 @@ impl App {
                     Some(Menu::NowAddTo(_)) => self.queue.current().cloned(),
                     _ => None,
                 };
-                self.playlists_with(song)
+                // The list too: one may have been made or renamed on another device.
+                let lists = if song.is_some() { self.load_my_playlists() } else { Task::none() };
+                Task::batch([lists, self.playlists_with(song)])
             }
             Message::PickerHas(vid, r) => {
                 // No ticks when the server can't say: the picker still adds.
@@ -5149,7 +5200,7 @@ impl App {
                         }
                         self.my_playlists = Load::Ready(l);
                         self.layout_shelves();
-                        Task::none()
+                        self.want_side_covers()
                     }
                     // An agent token's 403 hides the section; any other failure keeps a list already shown.
                     Err(e) => self.playlist_fetch_failed(e, |a, e| {
@@ -5177,6 +5228,9 @@ impl App {
                         self.my_rows = p.items.iter().map(|i| i.track.clone()).collect();
                         let hero = p.items.first().and_then(|i| i.track.cover.clone());
                         let shown: Vec<Track> = self.my_rows.iter().take(40).cloned().collect();
+                        // Its row may be out of sight in Your Library.
+                        let four: Vec<Key> = self.playlist_covers(&p.id).iter().take(4).map(|c| (c.clone(), PX_SHELF)).collect();
+                        self.covers.want(four, true);
                         self.my_playlist = Load::Ready(p);
                         let mut tasks = vec![self.want_cover(hero, PX_LARGE), self.want_covers(shown.iter(), PX_SMALL, true)];
                         if std::mem::take(&mut self.pl_focus) {
@@ -5484,7 +5538,7 @@ impl App {
         };
         let row = row.unwrap_or_else(|| {
             let state = "ready".to_owned();
-            (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None }, 0)
+            (MyPlaylistRow { id: id.clone(), name: name.clone(), source: None, state, count: 0, created: None, updated: None, covers: None }, 0)
         });
         self.pl_undo = Some(row);
         let toast = self.toast_for(format!("Deleted {name}"), motion::UNDO_STAY);
@@ -6201,6 +6255,19 @@ impl App {
         let (si, ii) = self.focus?;
         let shelf = self.feed.ready()?.shelves.get(si)?;
         if is_mix(&shelf.id) { None } else { shelf.items.get(ii).cloned() } // in the row of mixes the outline is on a mix
+    }
+
+    /// What the outline on Home is on, whatever page is open: the shelf and its song, or in the row of mixes the mix.
+    fn outlined(&self) -> Option<(String, Option<Track>)> {
+        let (si, ii) = self.focus?;
+        let shelves = &self.feed.ready()?.shelves;
+        let shelf = shelves.get(si)?;
+        if !is_mix(&shelf.id) {
+            return Some((shelf.id.clone(), Some(shelf.items.get(ii)?.clone())));
+        }
+        // The first mix stands for the row; no outline is drawn at the place of another.
+        let first = !shelves[..si].iter().any(|s| is_mix(&s.id));
+        shelves.iter().filter(|s| first && is_mix(&s.id)).nth(ii).map(|s| (s.id.clone(), None))
     }
 
     fn move_focused(&mut self, dir: i32) -> Task<Message> {
@@ -7749,6 +7816,110 @@ mod tests {
         }
     }
 
+    /// The server answers an old Home at once and makes the new one behind it, for whoever asks next. So Home asks each time
+    /// it is opened, and when the server is back, and shows what it has meanwhile.
+    #[test]
+    fn home_asks_again_when_it_is_opened_and_when_the_server_is_back() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        let asked = app.feed_seq;
+        for r in [Route::Search, Route::Discover, Route::Search, Route::Discover] {
+            let _ = app.update(Message::Go(r));
+        }
+        assert_eq!(app.feed_seq, asked + 1, "asked when it is opened, and not again before the answer");
+        assert!(app.feed.ready().is_some(), "what is there stays on screen meanwhile");
+        // Home came from the copy on disk because the server was away, and a request is still waiting for it.
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Err("network: connection refused".into())));
+        assert!(app.offline.is_some());
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert_eq!(app.feed_seq, asked + 3, "the server is back and Home is still the old copy");
+        assert!(app.feed.ready().is_some());
+    }
+
+    /// A new Home that comes by itself would change or empty the page of an open mix, or put another song under an open menu.
+    #[test]
+    fn a_new_home_leaves_an_open_mix_and_an_open_menu_alone() {
+        let mix = || Route::Shelf("moment".into());
+        // `left`: how many of the mix's 8 songs the new Home has. None: the mix is gone.
+        for (page, menu, left) in [(mix(), None, 0), (mix(), None, 3), (Route::Discover, Some(Menu::Shelf(0, 2)), 0)] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+            let songs = |app: &App| app.feed.ready().map(|f| f.shelves.iter().map(|s| s.items.len()).collect::<Vec<_>>());
+            let newer = || {
+                let mut f = feed();
+                f.shelves[1].items.truncate(left);
+                f.shelves.retain(|s| !s.items.is_empty());
+                f
+            };
+            for m in [Message::Go(Route::Discover), Message::Go(page.clone()), Message::OpenMenu(menu)] {
+                let _ = app.update(m);
+            }
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer())));
+            assert_eq!(songs(&app), Some(vec![9, 8]), "{page:?}");
+            // Refresh is pressed for a new one.
+            let _ = app.update(Message::RefreshFeed);
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer())));
+            assert_eq!(songs(&app), Some(if left > 0 { vec![9, left] } else { vec![9] }), "{page:?}");
+        }
+    }
+
+    /// The keyboard's outline is a place on Home. With a new Home it must not end up on another song, which Return would play.
+    #[test]
+    fn a_new_home_does_not_move_the_outline_to_another_song() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        let _ = app.update(Message::Focus(Some((0, 2))));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        assert_eq!(app.focus, Some((0, 2)), "it is where it was");
+        let mut newer = feed();
+        newer.shelves[0].items.remove(0);
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(newer)));
+        assert_eq!(app.focus, None);
+    }
+
+    /// In the row of mixes the outline is on a mix. Return must not play another one, or one while nothing is outlined.
+    #[test]
+    fn a_new_home_does_not_move_the_outline_to_another_mix() {
+        let shelf = |id: &&str| tapedeck_core::Shelf { id: (*id).into(), title: (*id).into(), subtitle: None, items: vec![song(id, "c")] };
+        let home = |ids: &[&str]| Feed { generated: 0.0, cold_start: false, shelves: ids.iter().map(shelf).collect() };
+        let outlined = |page: Route, cleared: bool, newer: &[&str]| {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(home(&["genius-mix", "listen-again", "mix-a", "mix-b"]))));
+            let _ = app.update(Message::Focus(Some((2, 1)))); // mix-b
+            for r in [Route::Discover, page] {
+                let _ = app.update(Message::Go(r));
+            }
+            if cleared {
+                let _ = app.update(Message::TasteReset(0, Ok(Default::default())));
+            }
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(home(newer))));
+            app.focus
+        };
+        // The answer can also come when the queue is open, which has an outline of its own.
+        for page in [Route::Discover, Route::Queue] {
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "listen-again", "mix-a", "mix-b", "moment"]), Some((2, 1)), "it is where it was");
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "listen-again", "mix-b", "mix-a"]), None, "the mixes changed places");
+            assert_eq!(outlined(page.clone(), false, &["genius-mix", "mix-a", "mix-b"]), None, "a row before them is gone");
+            assert_eq!(outlined(page, true, &["genius-mix", "mix-a", "mix-b"]), None, "Home was empty in between");
+        }
+    }
+
+    /// "Don't recommend this" in Quick picks: the song that moves up into the last place has its cover.
+    #[test]
+    fn the_song_that_moves_into_quick_picks_gets_its_cover() {
+        let (mut app, _) = test_app();
+        let items = (0..12).map(|i| song(&format!("p{i}"), &format!("cover{i}"))).collect();
+        let picks = tapedeck_core::Shelf { id: "genius-mix".into(), title: "Quick picks".into(), subtitle: None, items };
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(Feed { generated: 0.0, cold_start: false, shelves: vec![picks] })));
+        let asked = |app: &App, n: usize| app.covers.is_wanted(&(format!("cover{n}"), PX_SMALL));
+        assert!(asked(&app, 8) && !asked(&app, 9), "nine are on screen");
+        let _ = app.update(Message::NotForMe(Box::new(song("p0", "cover0"))));
+        assert!(asked(&app, 9), "the tenth is on screen now, without a cover");
+    }
+
     #[test]
     fn home_gathers_the_mixes_into_one_row() {
         let (mut app, _) = test_app();
@@ -8151,6 +8322,27 @@ mod tests {
         let _ = app.view();
         let _ = app.update(Message::PagePlay);
         assert_eq!((app.queue.tracks().len(), app.playing_from.as_deref()), (2, Some("Road trip")));
+    }
+
+    /// The card may hold an invite made days ago. The server starts its 7 days again each time it is asked for one, so
+    /// "Copy" asks before it says that. The link to listen never ends: that one is copied at once.
+    #[test]
+    fn an_invite_is_asked_for_again_before_it_is_copied() {
+        use crate::social::{Msg as So, Sharing};
+        use tapedeck_core::{Share, ShareLink};
+        const SAID: &str = "Invite copied. It works for 7 days.";
+        let link = |code: &str| Some(ShareLink { code: code.into(), path: format!("/#/shared/{code}") });
+        let share = || Share { link: link("AbC"), invite: link("c0de"), ..Default::default() };
+        let (mut app, _) = test_app();
+        app.set_lan_address(Some("http://192.168.1.20:4540".into()));
+        app.social.sharing = Some(Sharing { pid: "td-1".into(), name: "Road trip".into(), share: Load::Ready(share()), people: vec![], busy: false });
+        assert!(app.update(so(So::CopyShare(true))).units() > 0);
+        assert!(!toast_is(&app, SAID), "said before the server was asked");
+        // What it answers is copied, without asking once more.
+        let _ = app.update(so(So::CopyMade("td-1".into(), true, Ok(share()))));
+        assert!(toast_is(&app, SAID));
+        let _ = app.update(so(So::CopyShare(false)));
+        assert!(toast_is(&app, "Link copied"));
     }
 
     #[test]
@@ -9059,6 +9251,60 @@ mod tests {
         assert!(matches!(app.feed, Load::Loading));
     }
 
+    /// The artists played most are made from the history too: what clears it takes them out of Your Library. An answer from
+    /// before that, still on its way, does not bring the old Home back.
+    #[test]
+    fn artists_of_a_cleared_history_leave_your_library() {
+        for (cleared, asked_before) in [
+            (Message::HistoryChanged(Ok(())), false),
+            (Message::HistoryChanged(Ok(())), true),
+            (Message::TasteReset(0, Ok(Default::default())), false),
+            (Message::TasteReset(0, Ok(Default::default())), true),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+            let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
+            assert_eq!(app.side_artists.len(), 1);
+            // The server has nothing played any more: Home and Profile both read this.
+            let empty = serde_json::json!({ "account": "owner", "display_name": "rowan", "stats": {}, "generated": 0.0, "shelves": [] });
+            app.client = answering("200 OK", empty).0;
+            if asked_before {
+                let _ = app.update(Message::RefreshFeed);
+            }
+            let late = Message::FeedLoaded(0, app.feed_seq, Ok(feed()));
+            let work = app.update(cleared.clone());
+            let then = if asked_before { app.update(late) } else { Task::none() };
+            assert!(app.feed.ready().is_none(), "the Home from before is back: {cleared:?}");
+            for m in run(Task::batch([work, then]), 2) {
+                let _ = app.update(m);
+            }
+            assert!(app.side_artists.is_empty(), "SZA stays in Your Library: {cleared:?}, {asked_before}");
+        }
+    }
+
+    /// Delete held on Listening history takes many songs out one after the other. Home is asked for once at a time, not after
+    /// each of them: every request waits in the server for a new Home, and forty waiting ones leave it no thread for anybody.
+    #[test]
+    fn many_songs_taken_out_of_the_history_do_not_ask_for_home_each_time() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        let _ = app.update(Message::Go(Route::History));
+        let now = crate::when::now_secs();
+        let _ = app.update(Message::HistoryLoaded(0, Ok((1..=50).map(|i| entry(i, now - i as f64)).collect())));
+        let asked = app.feed_seq;
+        for id in 1..=50 {
+            let _ = app.update(Message::HistoryRemove(id));
+            let _ = app.update(Message::HistoryChanged(Ok(())));
+        }
+        assert_eq!(app.feed_seq, asked + 1, "requests for Home, all waiting at once");
+        // The answer is from before the last song went: once more, and that one counts.
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        assert!(matches!(app.feed, Load::Loading), "Home still holds them");
+        assert_eq!(app.feed_seq, asked + 2);
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(feed())));
+        assert!(app.feed.ready().is_some());
+    }
+
     fn jobs() -> Vec<Job> {
         let job = |id: i64, status: &str, done: u32, failed: u32, actor: &str| Job {
             id,
@@ -9775,7 +10021,7 @@ mod tests {
     }
 
     fn my_row(id: &str, name: &str, state: &str, count: u32) -> MyPlaylistRow {
-        MyPlaylistRow { id: id.into(), name: name.into(), source: Some("spotify".into()), state: state.into(), count, created: None, updated: None }
+        MyPlaylistRow { id: id.into(), name: name.into(), source: Some("spotify".into()), state: state.into(), count, created: None, updated: None, covers: None }
     }
 
     fn my_list(id: &str, state: &str, n: usize, missed: usize) -> MyPlaylist {
@@ -10154,6 +10400,66 @@ mod tests {
         }
         let _ = app.update(Message::Go(Route::NowPlaying));
         let _ = app.view();
+    }
+
+    /// Every playlist shows its covers, not only the twelve that Profile lists: in Your Library, and large on its own page.
+    #[test]
+    fn a_playlist_profile_does_not_list_has_its_covers() {
+        let row = |id: &str| -> MyPlaylistRow {
+            let covers: Vec<String> = (0..4).map(|k| format!("https://x/{id}-{k}")).collect();
+            serde_json::from_value(serde_json::json!({ "id": id, "name": id, "state": "ready", "count": 4, "covers": covers })).unwrap()
+        };
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::ProfileLoaded(0, Ok(profile())));
+        let older = (0..60).map(|i| row(&format!("old-{i}")));
+        let _ = app.update(lists(&app, Ok([my_row("td-1", "Late drive", "ready", 24), row("td-13")].into_iter().chain(older).collect())));
+        assert_eq!(app.playlist_covers("td-13").len(), 4, "it shows a grey note");
+        assert_eq!(app.playlist_covers("td-1").len(), 4, "an older server sends none with the list: then Profile's are used");
+        assert!(app.covers.is_wanted(&("https://x/td-13-3".into(), PX_SHELF)));
+        // Far down in Your Library, and opened from the command pane.
+        let far: Key = ("https://x/old-59-3".into(), PX_SHELF);
+        assert!(!app.covers.is_wanted(&far));
+        let _ = app.update(Message::Go(Route::MyPlaylist("old-59".into())));
+        let _ = app.update(page(&app, "old-59", Ok(my_list("old-59", "ready", 4, 0))));
+        assert!(app.covers.is_wanted(&far));
+    }
+
+    /// The server has "Phone mix", made on the phone after this app started with no playlist at all.
+    fn with_phone_mix() -> App {
+        let (mut app, _) = test_app();
+        let (client, _) = answering("200 OK", serde_json::json!([{ "id": "td-9", "name": "Phone mix", "source": null, "state": "ready", "count": 2 }]));
+        app.client = client;
+        let _ = app.update(lists(&app, Ok(Vec::new())));
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(0, Ok(vec![song("r0", "c")])));
+        app
+    }
+
+    fn list_names(app: &App) -> Vec<&str> {
+        app.my_playlists.ready().unwrap().iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn add_to_playlist_offers_a_playlist_made_on_another_device() {
+        let mut app = with_phone_mix();
+        let opened = app.update(Message::OpenMenu(Some(Menu::AddTo(0))));
+        for m in run(opened, 2) {
+            let _ = app.update(m);
+        }
+        assert_eq!(list_names(&app), ["Phone mix"]);
+    }
+
+    #[test]
+    fn your_library_follows_playlists_made_on_another_device() {
+        let mut app = with_phone_mix();
+        for _ in 0..3 {
+            // Jams, and every third time friends, shared lists and the own playlists too.
+            let polled = app.update(so(crate::social::Msg::Poll));
+            for m in run(polled, 4) {
+                let _ = app.update(m);
+            }
+        }
+        assert_eq!(list_names(&app), ["Phone mix"]);
     }
 
     #[test]
@@ -10732,6 +11038,7 @@ mod tests {
             stats: ProfileStats { minutes_week: 812, streak_days: 9, plays_week: 214, downloads: 63 },
             top_artists: vec![TopArtist { name: "SZA".into(), artist_id: Some("UCsza".into()), cover: Some("https://x/a".into()), plays: 97 }],
             top_songs: vec![PlayedTrack { track: snooze.clone(), plays: 27, ts: 0.0 }],
+            playlist_count: 1,
             playlists: vec![PlaylistCard {
                 id: "td-1".into(),
                 name: "Late drive".into(),

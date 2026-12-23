@@ -621,7 +621,7 @@ fn a_song_turned_down_leaves_what_is_still_to_come() {
     let made_again = d.app.feed.ready().cloned().unwrap();
     let _ = d.app.update(Message::PlayShelf(0, 0));
     let _ = d.app.update(Message::Go(Route::History));
-    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 1, "the server is asked for Home at once");
+    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 2, "the server is asked for Home and Profile at once");
     let _ = d.app.update(Message::FeedLoaded(0, d.app.feed_seq, Ok(made_again)));
     no(&mut d, "genius-mix2");
     assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
@@ -763,10 +763,32 @@ fn a_playlist_shared_for_editing_is_in_the_add_menu() {
         let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
         assert!(in_menu("Road trip"), "beside {own} of their own");
         assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
-        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own);
         let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
         assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
     }
+}
+
+/// The "Add to playlist" menu holds every playlist. It gets no taller for that: the older ones are a scroll away.
+#[test]
+fn an_older_playlist_is_a_scroll_away_in_the_add_menu() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let mine = lists(&d.app, Ok((0..30).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+    let _ = d.app.update(mine);
+    let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+    let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+    d.settle();
+    d.shot("add-menu-30");
+    let _ = d.app.update(Message::PickerHas("more1".into(), Ok(vec!["td-29".into()])));
+    // Home and the sidebar have these names too: below and right of where the menu opened are only its own.
+    let mut row = |what: &str| d.find(what).into_iter().find(|r| r.x > 400.0 && r.y > 400.0).unwrap_or_else(|| panic!("{what} can't get a song")).center();
+    let (newest, oldest) = (row("Mine 0"), row("Mine 29"));
+    d.move_to(newest);
+    d.wheel(0.0, -5000.0);
+    d.shot("add-menu-30-end");
+    // At its end the last row is where the menu ends.
+    d.click(Point::new(oldest.x, 400.0 + (th::ADD_MENU_ROWS as f32 + 1.0) * th::MENU_ROW));
+    assert_eq!(d.app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some("Already in Mine 29"));
 }
 
 /// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
@@ -995,6 +1017,24 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     assert!(d.app.queue.current().is_some() && !d.app.palette.open);
 }
 
+/// A search that failed says so in the command pane, also where "Paste a playlist link" is in the list.
+#[test]
+fn a_failed_search_says_so_in_the_pane() {
+    const SAID: &str = "Search failed: YouTube Music didn't answer";
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::CommandPalette(true));
+    let _ = d.app.update(Message::SearchInput("abba".into()));
+    let _ = d.app.update(Message::SearchDone(d.app.search_seq, Err("YouTube Music didn't answer".into())));
+    d.settle();
+    d.shot("pane-failed");
+    assert!(!d.find("Paste a playlist link").is_empty());
+    assert_eq!(d.find(SAID).len(), 1);
+    // Not under a link that is pasted next: nothing is searched for then.
+    let _ = d.app.update(Message::SearchInput("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into()));
+    d.settle();
+    assert!(d.find(SAID).is_empty());
+}
+
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has
 /// closed and after Back, shows results or that there are none, never the grey rows of a search on its way.
 #[test]
@@ -1020,6 +1060,18 @@ fn the_search_page_does_not_wait_for_a_pasted_link() {
         let _ = d.app.update(Message::Back);
         assert_eq!(d.find("Search for music").len(), 1, "{link}, after Back");
     }
+}
+
+/// The server sends Profile twelve playlists and how many there are: that number is the one under the name.
+#[test]
+fn profile_says_how_many_playlists_there_are() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let cards: Vec<_> = (0..12).map(|n| serde_json::json!({ "id": format!("td-{n}"), "name": format!("Mix {n}"), "count": 1 })).collect();
+    let sent = serde_json::json!({ "account": "sara", "display_name": "Sara", "stats": {}, "playlist_count": 40, "playlists": cards });
+    d.app.route = Route::Profile;
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(serde_json::from_value(sent).unwrap())));
+    d.settle();
+    assert_eq!(d.find("40 playlists").len(), 1, "it says {} times 12 playlists", d.find("12 playlists").len());
 }
 
 /// Nothing on a resting page asks for another frame: an idle app costs no power.

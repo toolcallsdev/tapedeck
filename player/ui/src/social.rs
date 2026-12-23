@@ -555,7 +555,7 @@ impl App {
                 if !self.social.leaving {
                     self.social.left = None; // asked from here on, an answer with that jam means it was joined again elsewhere
                 }
-                if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
+                if self.social.polls % REST_EVERY == 0 { Task::batch([self.social_load(), self.follow_playlists()]) } else { self.jams_load() }
             }
             Msg::Friends(Ok(f)) => {
                 let songs: Vec<Track> = f.friends.iter().map(|x| x.track.clone()).collect();
@@ -637,9 +637,10 @@ impl App {
             }
             Msg::CopyShare(edit) => {
                 let Some(s) = &self.social.sharing else { return Task::none() };
-                let have = s.share.ready().and_then(|v| if edit { v.invite.as_ref() } else { v.link.as_ref() });
+                // An invite is asked for each time: that starts its 7 days again.
+                let have = s.share.ready().and_then(|v| v.link.as_ref()).filter(|_| !edit);
                 if let Some(l) = have {
-                    return self.copy_link(&l.path.clone(), if edit { "Invite copied. It works for 7 days." } else { "Link copied" });
+                    return self.copy_link(&l.path.clone(), "Link copied");
                 }
                 let pid = s.pid.clone();
                 let role = if edit { "editor" } else { "viewer" };
@@ -649,9 +650,10 @@ impl App {
             Msg::CopyMade(pid, edit, Ok(v)) => {
                 // Its card was closed: the clipboard is not for a link nobody waits for.
                 let Some(s) = self.social.sharing.as_mut().filter(|s| s.pid == pid) else { return Task::none() };
-                let made = if edit { v.invite.is_some() } else { v.link.is_some() };
+                let made = if edit { v.invite.clone() } else { v.link.clone() };
                 s.share = Load::Ready(v);
-                if made { self.social_update(Msg::CopyShare(edit)) } else { Task::none() }
+                let said = if edit { "Invite copied. It works for 7 days." } else { "Link copied" };
+                made.map_or_else(Task::none, |l| self.copy_link(&l.path, said))
             }
             Msg::CopyMade(_, _, Err(e)) => self.toast(e),
             Msg::SetPerson(who, role) => self.share_change(|c, pid| async move { c.share_person(&pid, &who, role).await }),

@@ -3,7 +3,7 @@
 use super::El;
 use crate::app::{App, Load, Message};
 use crate::covers::PX_SHELF;
-use crate::onboard::{self as ob, Msg, Onboarding, Pane, Step};
+use crate::onboard::{self as ob, Msg, Onboarding, Pane, Step, THIS};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, button, column, container, qr_code, row, text_input};
@@ -305,11 +305,11 @@ impl App {
                     .center_y(th::FIELD_H)
                     .padding(Padding { top: 0.0, right: th::S6, bottom: 0.0, left: th::S12 })
                     .style(|_| container::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE_2, th::R_FIELD), ..Default::default() });
-                content = content.push(ob::labeled("This Mac's address on your Wi-Fi", field));
+                content = content.push(ob::labeled(format!("This {THIS}'s address on your Wi-Fi"), field));
             }
             None => {
                 content = content.push(w::t(
-                    "This Mac isn't on a Wi-Fi network right now. Join one, then open this tour again from your Profile page.",
+                    format!("This {THIS} isn't on a Wi-Fi network right now. Join one, then open this tour again from your Profile page."),
                     th::BODY,
                     th::TEXT_2,
                 ));
@@ -329,7 +329,7 @@ impl App {
         };
         content = content.push(Space::new().height(th::S24)).push(
             column![
-                step("1", w::t("Join the same Wi-Fi as this Mac.", th::BODY, th::TEXT).into()),
+                step("1", w::t(format!("Join the same Wi-Fi as this {THIS}."), th::BODY, th::TEXT).into()),
                 step("2", w::t("Point your phone's camera at the code.", th::BODY, th::TEXT).into()),
                 step("3", sign_in),
             ]

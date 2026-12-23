@@ -323,7 +323,7 @@ impl App {
                 let owner = self.whoami.as_ref().and_then(|w| w.role.as_deref()) == Some("owner");
                 let mut form = column![
                     w::t("Add a person", th::PANEL_TITLE, th::TEXT),
-                    w::t("They sign in with this username and password on the web, the Mac app or their phone.", th::SECONDARY, th::TEXT_2),
+                    w::t("They sign in with this username and password on the web, in the desktop app or on their phone.", th::SECONDARY, th::TEXT_2),
                     row![
                         field("Username", &n.username, |v| go(Msg::Typed(Field::Username, v)), false, go(Msg::Create)),
                         field("Name (optional)", &n.name, |v| go(Msg::Typed(Field::Name, v)), false, go(Msg::Create)),

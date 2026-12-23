@@ -651,6 +651,9 @@ pub struct MyPlaylistRow {
     pub created: Option<f64>,
     #[serde(default)]
     pub updated: Option<f64>,
+    /// Covers of its songs, at most four (`None` from 0.6.0 and older).
+    #[serde(default)]
+    pub covers: Option<Vec<String>>,
 }
 
 /// One song in a playlist; `id` is what `DELETE /api/playlists/{pid}/items/{id}` takes.
@@ -736,6 +739,9 @@ pub struct Profile {
     pub top_artists: Vec<TopArtist>,
     #[serde(default)]
     pub top_songs: Vec<PlayedTrack>,
+    /// How many playlists there are: `playlists` holds only the newest of them.
+    #[serde(default)]
+    pub playlist_count: u32,
     #[serde(default)]
     pub playlists: Vec<PlaylistCard>,
     #[serde(default)]

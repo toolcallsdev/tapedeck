@@ -11,7 +11,8 @@ import TapeDeckKit
 /// - Listen Along uses the bearer that comes inside its own link, in memory, for as long as the stream is open.
 @MainActor @Observable
 final class BackroomsLink {
-    /// nil: this server has no account link (an older server), or this sign-in isn't the owner's.
+    /// nil: this server has no account link (an older server), or this sign-in is an agent's. A person who isn't the
+    /// server's owner is only ever "not connected": the server takes no link from them.
     private(set) var status: BackroomsStatus?
     /// The pairing code being typed.
     var code = ""

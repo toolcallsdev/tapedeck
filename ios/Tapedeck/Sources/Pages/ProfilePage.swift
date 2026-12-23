@@ -52,7 +52,8 @@ struct ProfilePage: View {
             if let notice {
                 ProfileUI.Notice(message: notice).padding(.top, DS.inset).padding(.horizontal, DS.inset)
             }
-            if let backrooms, backrooms.status != nil {
+            // Only the server's owner may link: whoever runs the server can read the link it keeps.
+            if p.owner, let backrooms, backrooms.status != nil {
                 BackroomsSection(link: backrooms)
                     .padding(.top, 28)
                     .padding(.horizontal, DS.inset)

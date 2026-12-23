@@ -70,6 +70,18 @@ final class ParseTests: XCTestCase {
         XCTAssertEqual(h.version, "0.2.0")
     }
 
+    /// Scope "owner" only says that a person signed in; the server's owner is the account called "owner".
+    func testWhoamiTellsTheServersOwnerFromTheOthers() throws {
+        func role(_ json: String) throws -> String { try Client.decoder.decode(WhoAmI.self, from: Data(json.utf8)).role }
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "owner", "role": "owner"}"#), "owner")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "omar", "role": "admin"}"#), "admin")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "sara", "role": "person"}"#), "person")
+        // A server from before roles doesn't send one.
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "owner"}"#), "owner")
+        XCTAssertEqual(try role(#"{"scope": "owner", "account": "sara"}"#), "person")
+        XCTAssertEqual(try role(#"{"scope": "agent", "account": "owner"}"#), "agent")
+    }
+
     func testQuickPicksShelfIsRows() {
         XCTAssertTrue(Shelf(id: "genius-mix", title: "", subtitle: nil, items: []).isRows)
         XCTAssertFalse(Shelf(id: "songs", title: "", subtitle: nil, items: []).isRows)

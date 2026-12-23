@@ -7,8 +7,10 @@ import TapeDeckKit
 struct PrivacyPage: View {
     @Environment(Session.self) private var session
     @Environment(Router.self) private var router
-    /// Owner scope: privacy changes are offered.
+    /// Owner scope (any person, not an agent): changes to one's own data are offered.
     @State private var owner = true
+    /// The server's owner, who alone changes what agents may do.
+    @State private var serverOwner = true
     /// Counts pulls to refresh: the agent permissions read the server again on each.
     @State private var reloads = 0
     @State private var rules: [PrivateRule]?
@@ -42,7 +44,7 @@ struct PrivacyPage: View {
                     if let st = proxyStatus, let configured = st.proxyConfigured {
                         networkProxySection(configured: configured, url: st.proxyUrl)
                     }
-                    AgentPermissions(owner: owner, reload: reloads, demo: demoPermissions) { notice = $0 }
+                    AgentPermissions(owner: serverOwner, reload: reloads, demo: demoPermissions) { notice = $0 }
                     SettingsSection(title: "Hidden from agents", line: "Agents never see these in your library, home shelves, likes, taste or downloads.") {
                         ruleRows
                     }
@@ -252,7 +254,9 @@ struct PrivacyPage: View {
         #endif
         guard let client = session.client else { return }
         do {
-            owner = try await client.whoami().scope == "owner"
+            let who = try await client.whoami()
+            owner = who.scope == "owner"
+            serverOwner = who.role == "owner"
         } catch ClientError.unauthorized {
             session.signedOut()
             return

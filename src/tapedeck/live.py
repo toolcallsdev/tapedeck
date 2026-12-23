@@ -58,6 +58,18 @@ class SlowFact:
         done.set()
 
 
+def music_folder(ok: Callable[[Path], bool] = Path.is_dir) -> dict:
+    """{library: where it is, None when none is set; library_ok: whether it is `ok`}. A drive that hangs must not hang the
+    page: after 2 seconds it counts as not there."""
+    def look() -> dict | None:
+        try:
+            folder = config.library()
+        except SystemExit:  # none is set
+            return None
+        return {"library": str(folder), "library_ok": ok(folder)}
+    return SlowFact(look, ttl=0).get(wait=2)[0] or {"library": os.environ.get("TAPEDECK_LIBRARY") or None, "library_ok": False}
+
+
 def _folder() -> dict | None:
     """Bytes and files in the music folder (hidden files left out), and downloads whose file is gone."""
     root = config.library()
@@ -94,11 +106,13 @@ def _disks() -> dict:
         except OSError:
             return None, None
     try:
-        library, a = space(config.library())
+        folder = config.library()
+        library, a = space(folder)
     except SystemExit:  # no library is set
-        library, a = None, None
+        folder = library = a = None
     data, b = space(config.data_dir())
-    return {"library_disk": library, "data_disk": data, "same_disk": a is not None and a == b}
+    return {"library_path": folder and str(folder), "library_disk": library, "data_disk": data,
+            "same_disk": a is not None and a == b}
 
 
 def _navidrome() -> dict:

@@ -267,6 +267,20 @@ def test_a_drive_that_hangs_does_not_hang_the_settings(world, monkeypatch):
         back.set()
 
 
+@pytest.mark.parametrize("path, folder", [("/api/admin/overview", lambda o: o["storage"]["library_path"]), ("/api/status", lambda s: s["library"])])
+def test_a_drive_that_hangs_does_not_hang_the_dashboard_or_the_status(world, monkeypatch, path, folder):
+    back = threading.Event()
+    monkeypatch.setattr(config, "library", lambda: back.wait(60) and world.music)
+    late = threading.Timer(20, back.set)
+    late.start()
+    try:
+        assert folder(world.owner.ok("GET", path)) == str(world.music)
+        assert not back.is_set(), "it answered only when the drive did"
+    finally:
+        late.cancel()
+        back.set()
+
+
 def test_a_settings_file_that_is_a_link_stays_one(world):
     shared = world.tmp / "shared"
     shared.mkdir()

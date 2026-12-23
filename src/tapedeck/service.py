@@ -34,6 +34,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download
+from .live import music_folder
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -1894,12 +1895,12 @@ class Deck:
             return "url", resolve_stream(video_id)
         return "url", self.runtime.streams.resolve(video_id)
 
-    def _sources(self, downloads: int) -> list[dict]:
+    def _sources(self, downloads: int, library_ok: bool) -> list[dict]:
         """Everything the feed is built from and whether it answers (health.py), for the owner."""
         st = self.store
         return [*self.runtime.source_health(),
                 local_source("history", st.count_events(("play",))), local_source("likes", len(st.liked())),
-                local_source("library", downloads, None if config.library().is_dir() or not downloads
+                local_source("library", downloads, None if library_ok or not downloads
                              else "the music folder is not there"), local_source("taste-picks", len(st.picks())),
                 local_source("spotify-history", st.outside_stats("spotify")["plays"])]
 
@@ -1916,14 +1917,15 @@ class Deck:
              "account": self.account,
              "permissions": self.perms}
         if self.scope == "owner":
+            folder = music_folder()
             s.update(downloads=self.log.count(), private_rules=len(self.rules_list),
                      events=self.store.count_events(),
-                     library=str(config.library()), vpn_switch_requested=health["switch_requested"])
+                     library=folder["library"], vpn_switch_requested=health["switch_requested"])
             if self.admin:
                 pinfo = config.proxy_info()
                 s["proxy_configured"] = pinfo["configured"]
                 s["proxy_url"] = pinfo["url"]
-                s["sources"] = self._sources(s["downloads"])
+                s["sources"] = self._sources(s["downloads"], folder["library_ok"])
         else:
             s["downloads"] = len(self._library_rows()) if self.perms.get("library") else None
         return s

@@ -2866,6 +2866,24 @@ mod tests {
         for answer in [kept(), own_server(), unknown()] {
             assert_eq!(setup(&[], false, answer), None, "nothing was typed");
         }
+
+        // Saved, and setup runs again later (Try Again on a card about the server): nothing was lost, so nothing is said.
+        let (mut s, _) = Setup::boot_at(home, None, false, false);
+        let mut app = test_app();
+        s.keep_on = Some(false);
+        s.stage = Stage::Account;
+        for (f, v) in whole {
+            let _ = s.update(Msg::AccountField(f, v.into()), &mut app);
+        }
+        let _ = s.update(Msg::CreateAccount, &mut app);
+        assert!(s.form.saving);
+        let _ = s.update(Msg::AccountSaved(Ok("rowan".into())), &mut app);
+        for answer in [Msg::LoginChecked(Ok(Some("rowan".into()))), unknown()] {
+            let _ = s.update(Msg::TryAgain, &mut app);
+            let _ = s.update(answer, &mut app);
+            assert!(!s.busy());
+            assert_eq!(s.fault, None, "rowan's password was saved");
+        }
     }
 
     /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish

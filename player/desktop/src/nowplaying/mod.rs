@@ -151,9 +151,14 @@ impl NowPlaying {
         Self { shown: Shown::default(), at: None, art: None, art_asked: None, sys }
     }
 
-    /// The song id whose artwork should be fetched now, once per song.
+    /// The song id whose artwork should be fetched now, once each time the song comes up.
     pub fn want_art(&mut self, track: Option<&Track>) -> Option<String> {
-        let id = track?.video_id.clone()?;
+        let id = track.and_then(|t| t.video_id.clone());
+        // Another song (or none): a cover still on its way is dropped when it lands, so its song asks again.
+        if self.art_asked != id {
+            self.art_asked = None;
+        }
+        let id = id?;
         track?.cover.as_ref()?;
         // Back to a song whose cover the system still has: a second copy would only replace the one it shows.
         if self.art_asked.as_deref() == Some(id.as_str()) || self.art.as_deref() == Some(id.as_str()) {
@@ -163,14 +168,10 @@ impl NowPlaying {
         Some(id)
     }
 
-    /// The cover arrived (no bytes: its request failed): decode it once for this song (not on every pause or seek).
+    /// The cover arrived: decode it once for this song (not on every pause or seek).
     pub fn set_art(&mut self, id: String, bytes: &[u8]) {
-        // A cover that lands after the song changed is an old song's: it must not replace the current one, and is asked
-        // for again when its song comes back.
+        // A cover that lands after the song changed is an old song's: it must not replace the current one.
         if self.shown.id.as_deref() != Some(id.as_str()) {
-            if self.art_asked.as_ref() == Some(&id) {
-                self.art_asked = None;
-            }
             return;
         }
         // Asked for twice: the system has this cover already.

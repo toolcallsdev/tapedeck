@@ -154,3 +154,43 @@ def test_the_word_about_a_failure_does_not_stop_a_second_try():
     return now();
     """)
     assert got == {"sounds": True, "at": 0}
+
+
+# The server goes away half way through a song, and the song breaks off.
+BREAKS_OFF = START + "await goesAway(100); audio.fail(2); await settle();"
+
+
+@engines
+def test_a_song_that_broke_off_goes_on_by_itself_when_the_server_is_back(engine):
+    assert page(engine, BREAKS_OFF + "await comesBack(); return now();") == {"sounds": True, "at": 100}
+
+
+PAUSES = {
+    "button": BREAKS_OFF + 'if (button === "Pause") togglePlay(); else did.pause();',  # Chromium's button says Play by then
+    "lock screen": BREAKS_OFF + "did.pause();",
+    "headphones": BREAKS_OFF + "did.stop();",
+    "a song that never started": "server.up = false;" + START + "did.pause();",
+    "while asking for the server": START + """
+        let answer;
+        healthInFlight = new Promise((r) => { answer = r; }).finally(() => { healthInFlight = null; });
+        await goesAway(100); audio.fail(2); did.pause(); answer(null);""",
+    "paused before, and the next song was only put ready": START + "togglePlay(); await settle(); server.up = false; load(1, false);",
+}
+
+
+@engines
+@pytest.mark.parametrize("how", PAUSES)
+def test_a_song_the_person_paused_stays_paused_when_the_server_is_back(engine, how):
+    got = page(engine, PAUSES[how] + "await settle(); ahead += 3600e3; await comesBack(); const silent = !audio.sounds; togglePlay(); await settle(); return { silent, ...now() };")
+    assert got["silent"], "nothing may start by itself"
+    assert got["sounds"], "and Play brings it back"
+
+
+@engines
+def test_a_sleep_timer_that_ends_while_the_server_is_away_keeps_the_song_stopped(engine):
+    got = page(engine, "SLEEP.at = Date.now() + 15 * 60000;" + BREAKS_OFF + """
+    ahead += 3600e3; await comesBack();
+    audio.tell("timeupdate"); await settle();
+    return { ...now(), timer: SLEEP.at, button };
+    """)
+    assert got == {"sounds": False, "at": 100, "timer": 0, "button": "Play"}

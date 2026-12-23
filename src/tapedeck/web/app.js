@@ -239,7 +239,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn() };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -657,9 +657,12 @@ function markFrom() {
 // How long after a song ended a starting song still counts as the player moving on by itself (Autoplay's
 // picks can take a few seconds to arrive).
 const AUTO_ADVANCE_MS = 15000;
+// P.quiet: nothing may start by itself, because the person paused, the sleep timer did, or nothing was started yet.
+// audio.paused can't tell: when a stream fails, Chrome pauses the song itself and Safari goes on calling it playing.
 // Lock screen, Control Center and car displays show play or pause from this, not from the <audio> element.
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
 audio.addEventListener("play", () => {
+  P.quiet = false;
   setPlaybackState("playing");
   if (!SLEEP.at || Date.now() < SLEEP.at) return;
   // The timer ran out while nothing was playing. The next song starting on its own after one ended (now, or
@@ -668,7 +671,7 @@ audio.addEventListener("play", () => {
   if (Date.now() - P.endedAt < AUTO_ADVANCE_MS) sleepNow();
   else endSleep();
 });
-audio.addEventListener("pause", () => setPlaybackState("paused"));
+audio.addEventListener("pause", () => { if (!audio.error) P.quiet = true; setPlaybackState("paused"); });
 audio.addEventListener("loadstart", () => { if (current()) setPlayIcon(!audio.paused, true); });
 audio.addEventListener("waiting", () => { if (current()) setPlayIcon(!audio.paused, true); });  // still playing: Pause stays
 audio.addEventListener("error", () => setPlayIcon(!audio.paused, false));
@@ -758,7 +761,7 @@ for (const id of ["#seek", "#fs-seek"]) {
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
+const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; P.quiet = true; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
 document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", togglePlay));
 for (const id of ["#next", "#fs-next"]) $(id).addEventListener("click", next);
 for (const id of ["#prev", "#fs-prev"]) $(id).addEventListener("click", prev);
@@ -814,10 +817,10 @@ if ("mediaSession" in navigator) {
   set("play", () => { if (audio.paused) togglePlay(); });
   // Also when the song already ended and Autoplay's pick is still on its way: Pause means nothing starts. In a jam only
   // this device stops: the others play on, and Play joins them again.
-  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } audio.pause(); });
+  set("pause", () => { if (!jam.on) { handoff.detach(); P.playWhenFetched = false; } P.quiet = true; audio.pause(); });
   set("seekto", (d) => { if (jam.on) { if (d && Number.isFinite(d.seekTime)) jamDo(jam.seek(d.seekTime)); return; } handoff.detach(); if (d && Number.isFinite(d.seekTime)) { audio.currentTime = d.seekTime; syncPosition(); } });
   // Headphones and car stereos send "stop". No seekbackward/seekforward: on iPhone they replace next/previous.
-  set("stop", () => { if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
+  set("stop", () => { P.quiet = true; if (jam.on) return audio.pause(); handoff.detach(); P.playWhenFetched = false; audio.pause(); audio.currentTime = 0; syncPosition(); });
 }
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click.
@@ -1497,7 +1500,7 @@ function endSleep() {
   SLEEP.at = 0; SLEEP.endOfSong = false; SLEEP.from = null;
   for (const b of document.querySelectorAll("[data-sleep]")) b.classList.remove("on");
 }
-function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; audio.pause(); endSleep(); }
+function sleepNow() { handoff.detach(); P.endedAt = 0; P.playWhenFetched = false; P.quiet = true; audio.pause(); endSleep(); }
 function setSleep(min) {
   endSleep();
   SLEEP.at = typeof min === "number" ? Date.now() + min * 60000 : 0;
@@ -2738,15 +2741,15 @@ const reachable = async () => {
   healthInFlight = healthInFlight || health().finally(() => { healthInFlight = null; });
   return (await healthInFlight) !== null;
 };
-// The song that stopped when the server went away carries on from there, unless the person paused it meanwhile
-// (paused with no error), started another song, or signed out. Runs whenever the server answers again
+// The song that stopped when the server went away carries on from there, unless the person paused it, started another
+// song, or signed out, or the sleep timer ran out meanwhile. Runs whenever the server answers again
 // (`setOffline(false)`: the health retry, or any API call that got through first).
 function resumeStopped() {
   const r = P.resumeAt;
   P.resumeAt = null;
   const t = current();
-  const stopped = audio.error || !audio.paused;
-  if (!(r && t && t.video_id === r.vid && TOKEN && stopped)) return;
+  if (!(r && t && t.video_id === r.vid && TOKEN && !P.quiet)) return;
+  if (SLEEP.at && Date.now() >= SLEEP.at) return sleepNow();
   playAgain(r.at);
 }
 // The playing song from `at`, loaded anew: an <audio> whose stream failed never plays again without that.

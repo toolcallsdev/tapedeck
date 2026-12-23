@@ -78,6 +78,16 @@ final class QueueTests: XCTestCase {
         XCTAssertFalse(q.onEnded().contains { if case .report(_, .finish) = $0 { true } else { false } })
     }
 
+    func testASongThatNeverPlayedIsNotReportedAsFinished() {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c", "d"].map(song), start: 0, position: 0)
+        let refused = q.onEnded() // no onPlaying(): the stream of "a" never made a sound
+        XCTAssertTrue(hasLoad(refused, index: 1, play: true), "the queue still moves on: \(refused)")
+        XCTAssertFalse(refused.contains { if case .report = $0 { true } else { false } }, "\(refused)")
+        _ = q.onPlaying()
+        XCTAssertTrue(q.onEnded().contains(.report(song("b"), .finish)))
+    }
+
     func testALengthThatCameLateGoesToEveryCopyWithoutOne() {
         var q = Queue()
         var known = song("a")

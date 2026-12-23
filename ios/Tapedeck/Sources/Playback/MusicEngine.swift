@@ -285,6 +285,8 @@ final class MusicEngine {
     @ObservationIgnored private var awaitingTick: (from: String, to: String, kind: TransitionKind, hostAtEnd: Double)?
     /// Songs that failed while queued; reported if they become current.
     @ObservationIgnored private var failedIDs: Set<String> = []
+    /// The current song has made a sound. Until then, leaving the deck means it failed, not that it ended.
+    @ObservationIgnored private var started = false
 
     init(decks: [MusicDeck]? = nil, scheduleFadeTimer: Bool = true,
          clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
@@ -319,6 +321,7 @@ final class MusicEngine {
         deck.setBoundary(at: nil)
         plan = nil
         failedIDs = []
+        started = false
         gain = song.gain
         deck.load(song)
         deck.pausesAtEnd = true
@@ -463,6 +466,7 @@ final class MusicEngine {
         incoming.volume = 0
         incoming.play()
         plan = nil
+        started = false
         active = 1 - active
         currentID = p.id
         currentURL = p.song.url
@@ -526,6 +530,7 @@ final class MusicEngine {
             deckEnded(index, id)
             return
         }
+        if t > 0, deck.isReady { started = true }   // not ready: a late tick of the song before this one
         if let a = awaitingTick, a.to == id, !log.isEmpty {
             let gap = 1000 * ((clock() - a.hostAtEnd) - t)
             let done = TransitionRecord(from: a.from, to: a.to, kind: a.kind, gapMs: gap, overlapMs: nil)
@@ -549,6 +554,7 @@ final class MusicEngine {
 
     private func deckEnded(_ index: Int, _ ended: String) {
         guard index == active, ended == currentID else { return }
+        guard started else { failedToStart(ended); return }
         guard let next = plan, next.queued else {
             pendingEnd = (ended, clock())
             onEvent?(.ended(id: ended))
@@ -556,6 +562,7 @@ final class MusicEngine {
             return
         }
         plan = nil
+        started = false
         currentID = next.id
         currentURL = next.song.url
         gain = next.song.gain
@@ -567,13 +574,19 @@ final class MusicEngine {
     }
 
     private func deckFailed(_ index: Int, _ id: String) {
+        guard index == active, id == currentID else { failedIDs.insert(id); return }
+        guard started else { failedToStart(id); return }
         // A stream that runs out short of the length its header claims can be reported as failing at its end, while the queue
         // player moves on to the queued song anyway. That is the song's end.
-        if index == active, id == currentID, let next = plan, next.queued, decks[index].currentID == next.id {
-            deckEnded(index, id)
-            return
-        }
-        if index == active, id == currentID { onEvent?(.failed(id: id)) } else { failedIDs.insert(id) }
+        if let next = plan, next.queued, decks[index].currentID == next.id { deckEnded(index, id) } else { onEvent?(.failed(id: id)) }
+    }
+
+    /// The current song failed before it made a sound. The deck is emptied: the queue player would play the queued song by itself
+    /// while the player still asks what went wrong.
+    private func failedToStart(_ id: String) {
+        plan = nil
+        deck.clear()
+        onEvent?(.failed(id: id))
     }
 
     private func deckReachedBoundary(_ index: Int) {

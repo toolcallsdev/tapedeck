@@ -187,7 +187,7 @@ final class Player {
     private func prepareNext() {
         askLength(queue.current)
         askLength(queue.next)
-        guard music.currentID != nil else { return }
+        guard music.currentID != nil, !loadFailed else { return }
         let crossfade = PlaybackSettings.crossfade(defaults)
         guard crossfade > 0 || PlaybackSettings.isGapless(defaults), let next = queue.next, let song = deckSong(next, playing: false) else {
             music.prepare(next: nil, overlap: 0)

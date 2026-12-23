@@ -382,7 +382,8 @@ public struct Queue: Sendable {
 
     public mutating func onEnded() -> [QueueEffect] {
         var out: [QueueEffect] = []
-        if let t = current, !sentFinish {
+        // A song that never made a sound was not listened to: leaving it is no finish.
+        if let t = current, sentPlay, !sentFinish {
             sentFinish = true
             out.append(.report(t, .finish))
         }

@@ -231,6 +231,17 @@ def _event(row) -> dict:
     return out
 
 
+def fits(value) -> bool:
+    """Whether a column can hold it. SQLite says so itself for a plain row; a sealed one is JSON, which holds anything."""
+    return value is None or isinstance(value, (str, float)) or (isinstance(value, int) and -2**63 <= value < 2**63)
+
+
+def _values(event: dict) -> list:
+    """An opened event for the columns of `_EVENT`. An earlier version sealed a play as it was sent: what no column can
+    hold (an album as an object) is left out, or the whole history could not be opened."""
+    return [v if fits(v) else None for v in map(event.get, _EVENT)]
+
+
 def put_event(db: sqlite3.Connection, key: Key, event: dict) -> None:
     db.execute("INSERT INTO events (ts, video_id, event, account, imported, enc_payload) VALUES (0,'','enc',?,0,?)",
                (key.account, crypto.encrypt_event(key.dek, key.account, _event(event))))
@@ -368,7 +379,7 @@ def turn_off(store, password: str, stamp: str | None) -> None:
         db.execute("DELETE FROM sealed_plays WHERE account=?", (account,))
         db.execute("DELETE FROM account_keys WHERE account=?", (account,))  # before the plays: the triggers refuse them until then
         db.executemany(f"UPDATE events SET {', '.join(f'{k}=?' for k in _EVENT)}, enc_payload=NULL WHERE rowid=?",
-                       [(*(e.get(k) for k in _EVENT), i) for e, i in events])
+                       [(*_values(e), i) for e, i in events])
         db.executemany(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",
                        [(account, *p) for p in plays])
         db.executemany("UPDATE import_items SET want=? WHERE rowid=?", wants)
@@ -612,7 +623,7 @@ class _Opened:
 
     def _add_events(self, key: Key, rows: list[sqlite3.Row]) -> None:
         self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   [(r["id"], key.account, *(e.get(k) for k in _EVENT)) for r in rows if (e := self._read(key, r))])
+                   [(r["id"], key.account, *_values(e)) for r in rows if (e := self._read(key, r))])
 
     def _add_plays(self, key: Key, rows: list[sqlite3.Row]) -> None:
         self.db.add(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",

@@ -345,6 +345,42 @@ def test_one_damaged_row_costs_one_row(client):
     assert [r["event"] for r in get(client, "/api/history", sara)] == ["dislike", "like"]
 
 
+ODD = [{"album": {"name": "Private Album", "id": "MPREsecretalbumA"}}, {"cover": [A["cover"]]}, {"album_id": 2 ** 63}]
+
+
+@pytest.mark.parametrize("encrypted", [True, False], ids=["encrypted", "plain"])
+def test_a_play_with_something_no_column_holds_is_refused(client, encrypted):
+    person()
+    sara = sign_in(client)
+    play(client, sara, A)
+    if encrypted:
+        lock(client, sara)
+    for odd in ODD:
+        r = client.post("/api/events", headers=h(sara), json={"track": {**B, **odd}, "event": "play"})
+        assert r.status_code == 400 and "must be text" in r.json()["error"], (odd, r.text)
+    assert [r["title"] for r in get(client, "/api/history", sara)] == [A["title"]]
+
+
+def test_a_play_an_earlier_version_sealed_as_it_came_costs_only_that_field(client):
+    person()
+    sara = sign_in(client)
+    play(client, sara, A)
+    lock(client, sara)
+    s = Store(account="sara")
+    with s._write_tx() as db:
+        for ts, odd in enumerate(ODD, 1):
+            sealed.put_event(db, sealed.unlock(db, "sara", PW), dict.fromkeys(sealed._EVENT) | {
+                "ts": ts, "video_id": B["video_id"], "title": B["title"], "event": "play", "imported": 0, **odd})
+    for path in ("/api/likes", "/api/profile", "/api/feed", "/api/recap?period=week", "/api/export"):
+        get(client, path, sara)
+    heard = get(client, "/api/history", sara)
+    assert [(r["title"], r["album"], r["album_id"], r["cover"]) for r in heard] == [
+        (A["title"], A["album"], A["album_id"], A["cover"]), *[(B["title"], None, None, None)] * 3]
+    lock(client, sara, on=False)
+    assert get(client, "/api/history", sara) == heard
+    assert client.delete("/api/history", headers=h(sara)).json() == {"removed": 4}
+
+
 def test_a_damaged_import_costs_only_its_own_line(client):
     person()
     sara = sign_in(client)

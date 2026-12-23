@@ -1593,6 +1593,8 @@ class Store:
                 "imported": 0, "artists_json": artists_json, "via": via})
 
     def _put_event(self, db: sqlite3.Connection, e: dict) -> None:
+        if odd := [k for k, v in e.items() if not sealed.fits(v)]:
+            raise ValueError(f"{', '.join(odd)} must be text")
         if key_ := self._writing_key():
             sealed.put_event(db, key_, e)
         else:

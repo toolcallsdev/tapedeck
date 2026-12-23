@@ -516,10 +516,25 @@ pub(crate) fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStre
         .ok_or_else(|| "no usable output format".to_owned())
 }
 
+/// One stereo frame on an output with any number of channels: left and right on the first two and silence on the others
+/// (centre, subwoofer, rears), or the mix of both on a single one.
+#[inline]
+fn write_frame(out: &mut [f32], [l, r]: [f32; CHANNELS]) {
+    match out {
+        [one] => *one = (l + r) / 2.0,
+        [left, right, others @ ..] => {
+            *left = l;
+            *right = r;
+            others.fill(0.0);
+        }
+        [] => {}
+    }
+}
+
 /// Real-time audio callback state: no locks, no allocations, smooth gain ramps and de-click tails.
 struct CallbackState {
     gain: f32,
-    /// Last output sample emitted per channel, decayed smoothly to 0 on flush or underrun.
+    /// Last stereo frame emitted, decayed smoothly to 0 on flush or underrun.
     last: [f32; CHANNELS],
     /// Remaining decay factor in `0.0..=1.0` for `last` after an abrupt stop.
     declick: f32,
@@ -536,9 +551,7 @@ impl CallbackState {
             let decay_step = 1.0 / DECLICK_FRAMES;
             self.declick = (self.declick - decay_step).max(0.0);
             let scale = self.declick;
-            for (i, o) in chunk.iter_mut().enumerate() {
-                *o = self.last[i.min(CHANNELS - 1)] * scale;
-            }
+            write_frame(chunk, self.last.map(|s| s * scale));
             if self.declick == 0.0 {
                 self.last = [0.0; CHANNELS];
             }
@@ -600,9 +613,7 @@ impl CallbackState {
                 let l = frame[0] * self.gain;
                 let r = frame[1] * self.gain;
                 self.last = [l, r];
-                for (i, o) in chunk.iter_mut().enumerate() {
-                    *o = if i == 0 { l } else { r };
-                }
+                write_frame(chunk, self.last);
             } else {
                 // Mid-song underrun (not EOF): decay the last sample smoothly to zero and rebuffer
                 // ~250 ms before ramping back in, eliminating hard-zero click/stutter loops.

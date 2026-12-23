@@ -32,6 +32,14 @@ class _ThreadLocalSession(requests.Session):
         kwargs.setdefault("timeout", self._default_timeout)
         return thread_session(self._pool_name, cookies=False).request(method, url, **kwargs)
 
+    def post(self, url, *args, **kwargs):
+        """ytmusicapi parses the body before it looks at the status, so the web page YouTube refuses a server with
+        would come out as a JSON parser's error. An outage is raised here instead, like any other request's."""
+        r = super().post(url, *args, **kwargs)
+        if r.status_code == 429 or r.status_code >= 500 or r.content.startswith(b"<"):
+            r.raise_for_status()
+        return r
+
 
 def _ytmusic(pool_name: str = "ytm", **kw):
     global YTMusic

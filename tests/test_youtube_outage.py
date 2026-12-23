@@ -11,7 +11,7 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import cli, server, service, stream
+from tapedeck import cli, config, server, service, stream, ytm
 from tapedeck.library import Log
 from tapedeck.server import create_app
 
@@ -136,3 +136,42 @@ def test_covers_that_wait_for_youtube_hold_up_nothing_else(client, tmp_path, mon
         finally:
             back.set()
     assert {f.result().status_code for f in others.values()} == {200} and {f.result().status_code for f in covers} == {502}
+
+
+@pytest.fixture
+def youtube_music_answers(monkeypatch):
+    """Call it with a status and a body: the real YouTube Music client then gets that for every request."""
+    def answer_with(status, reason, body):
+        def send(self, request, **kw):
+            r = requests.Response()
+            r.status_code, r.reason, r.url, r._content = status, reason, request.url, body.encode()
+            return r
+        real = ytm.YTM(gap=0)
+        real._api = ytm._ytmusic()
+        ytm._set_visitor_id(real._api, "someone")
+        monkeypatch.setattr(requests.Session, "send", send)
+        monkeypatch.setattr(service, "_ytm", real)
+        monkeypatch.setattr(cli, "_make_ytm", lambda: real)
+    return answer_with
+
+
+@pytest.mark.parametrize("answer", [(429, "Too Many Requests", "<html>Our systems have detected unusual traffic</html>"),
+                                    (403, "Forbidden", "<!DOCTYPE html><title>Error 403</title>"),
+                                    (503, "Service Unavailable", '{"error": {"message": "Try again later."}}')],
+                         ids=["rate-limit-page", "refusal-page", "server-error"])
+def test_youtube_music_refusing_the_server_reads_as_no_answer(client, youtube_music_answers, monkeypatch, tmp_path, answer):
+    youtube_music_answers(*answer)
+    paths = ("/api/search?q=hello", "/api/search?q=hello&kind=all", "/api/album/MPREb_one", "/api/artist/UCone",
+             "/api/playlist/PLone", f"/api/radio/{SONG}", f"/api/autoplay/{SONG}", f"/api/track/{SONG}")
+    said = {p: (r.status_code, r.text) for p in paths for r in [client.get(p, headers=H)]}
+    assert said == dict.fromkeys(paths, (502, '{"error":"YouTube didn\'t answer. Try again in a moment."}'))
+    monkeypatch.setattr(config, "env_path", lambda: tmp_path / "env")
+    with pytest.raises(SystemExit, match=str(answer[0])):
+        cli.main(["search", "hello"])
+
+
+@pytest.mark.parametrize("path", ["/api/album/MPREb_one", "/api/playlist/PLone"])
+def test_what_youtube_music_no_longer_has_is_not_found(client, youtube_music_answers, path):
+    youtube_music_answers(404, "Not Found", '{"error": {"message": "Requested entity was not found."}}')
+    r = client.get(path, headers=H)
+    assert (r.status_code, r.json()) == (404, {"error": "YouTube Music doesn't have this anymore."})

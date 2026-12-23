@@ -71,6 +71,7 @@ from .store import (
     close_all_thread_conns,
     close_thread_conns,
 )
+from .ytm import _is_upstream_error
 
 logger = logging.getLogger("tapedeck")
 
@@ -101,7 +102,8 @@ _DEFAULT_COVERS._failed_ref = lambda: _cover_failed
 
 
 class _YtDlpErrorMiddleware:
-    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+    """Translate yt_dlp DownloadError/ExtractorError to 502, and ytmusicapi's YTMusicServerError to 502 or 404, without
+    importing either at startup."""
 
     def __init__(self, app):
         self.app = app
@@ -113,11 +115,14 @@ class _YtDlpErrorMiddleware:
         try:
             await self.app(scope, receive, send)
         except Exception as exc:
-            if _is_ytdlp_error(exc):
+            refused = any(c.__name__ == "YTMusicServerError" for c in type(exc).__mro__)
+            if _is_ytdlp_error(exc) or (refused and _is_upstream_error(exc)):
                 resp = _upstream(Request(scope, receive), exc)
-                await resp(scope, receive, send)
-                return
-            raise
+            elif refused:
+                resp = JSONResponse({"error": "YouTube Music doesn't have this anymore."}, 404)
+            else:
+                raise
+            await resp(scope, receive, send)
 
 
 def _is_ytdlp_error(exc: BaseException) -> bool:
@@ -1604,7 +1609,7 @@ def _refused_picture(request, exc):
 def _upstream(request, exc):
     """Never a class name: people read this in an alert (owner saw "upstream: DownloadError" and read "download")."""
     logger.warning("upstream failure on %s: %s", request.url.path, config.scrub_proxy_secrets(str(exc))[:300])
-    return JSONResponse({"error": "YouTube didn't answer for this song. Try again in a moment."}, 502)
+    return JSONResponse({"error": "YouTube didn't answer. Try again in a moment."}, 502)
 
 
 def _blocked(request, exc):

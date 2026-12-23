@@ -419,5 +419,5 @@ def main(argv: list[str] | None = None) -> None:
         p.error("search needs a query or --spotify LINK")
     try:
         a.fn(a)
-    except (LookupError, PermissionError, ValueError) as e:
+    except (LookupError, OSError, ValueError) as e:  # OSError: no permission, or YouTube Music didn't answer
         raise SystemExit(str(e)) from e

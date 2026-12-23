@@ -166,9 +166,11 @@ impl Queue {
             (false, true) => self.draw(),
             (true, false) => {
                 let from = self.current.map_or(0, |i| i + 1);
-                let place = |t: &Track| vid(t).and_then(|v| self.unshuffled.iter().position(|u| u == v)).unwrap_or(usize::MAX);
+                let place = |t: &Track| {
+                    vid(t).filter(|v| !self.auto.contains(*v)).and_then(|v| self.unshuffled.iter().position(|u| u == v)).unwrap_or(usize::MAX)
+                };
                 let mut rest: Vec<(usize, Track)> = self.tracks.split_off(from).into_iter().map(|t| (place(&t), t)).collect();
-                // Stable: songs added while shuffled keep their order after the list's own.
+                // Stable: songs added while shuffled keep their order after the list's own, and Autoplay's picks stay last.
                 rest.sort_by_key(|(p, _)| *p);
                 self.tracks.extend(rest.into_iter().map(|(_, t)| t));
                 self.unshuffled.clear();
@@ -396,13 +398,17 @@ impl Queue {
             return vec![Effect::Toast(format!("Already playing: {}", t.title))];
         }
         let found = self.tracks.iter().enumerate().position(|(k, x)| k != i && vid(x) == Some(id));
-        if let Some(from) = found {
-            if next {
-                return self.play_next(from);
-            }
+        if found.is_some() && !next {
             return vec![Effect::Toast(format!("Already in the queue: {}", t.title))];
         }
-        let at = if next { i + 1 } else { self.tracks.len() };
+        // Chosen by hand, so it is the listener's from now on, also when Autoplay had picked it.
+        self.auto.remove(id);
+        if let Some(from) = found {
+            return self.play_next(from);
+        }
+        // Behind the listener's own songs and before Autoplay's picks, which are for when the queue ends.
+        let own = self.tracks.iter().rposition(|t| vid(t).is_none_or(|v| !self.auto.contains(v))).map_or(0, |k| k + 1);
+        let at = if next { i + 1 } else { own.max(i + 1) };
         self.tracks.insert(at, t.clone());
         vec![Effect::Toast(if next { format!("Playing next: {}", t.title) } else { format!("Added to queue: {}", t.title) })]
     }

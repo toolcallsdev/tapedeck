@@ -667,10 +667,32 @@ fn a_playlist_shared_for_editing_is_in_the_add_menu() {
         let mut in_menu = |what: &str| d.find(what).iter().any(|r| r.x > 400.0 && r.x < 400.0 + th::MENU_W && r.y > 400.0);
         assert!(in_menu("Road trip"), "beside {own} of their own");
         assert!(!in_menu("Look only"), "the server refuses songs from someone who may only listen");
-        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own.min(th::ADD_MENU_ROWS - 1));
+        assert_eq!((0..own).filter(|i| in_menu(&format!("Mine {i}"))).count(), own);
         let added = run(d.app.update(Message::AddToPlaylist("td-s".into(), song("more1", "c"))), 1);
         assert!(matches!(&added[..], [Message::AddedToPlaylist(_, name, _)] if name == "Road trip"), "{added:?}");
     }
+}
+
+/// The "Add to playlist" menu holds every playlist. It gets no taller for that: the older ones are a scroll away.
+#[test]
+fn an_older_playlist_is_a_scroll_away_in_the_add_menu() {
+    let mut d = home(Size::new(1440.0, 900.0));
+    let mine = lists(&d.app, Ok((0..30).map(|i| my_row(&format!("td-{i}"), &format!("Mine {i}"), "ready", 4)).collect()));
+    let _ = d.app.update(mine);
+    let _ = d.app.update(Message::CardMenu(Some(Box::new((song("more1", "c"), Point::new(400.0, 400.0))))));
+    let _ = d.app.update(Message::CardAction(RowAct::AddTo));
+    d.settle();
+    d.shot("add-menu-30");
+    let _ = d.app.update(Message::PickerHas("more1".into(), Ok(vec!["td-29".into()])));
+    // Home and the sidebar have these names too: below and right of where the menu opened are only its own.
+    let mut row = |what: &str| d.find(what).into_iter().find(|r| r.x > 400.0 && r.y > 400.0).unwrap_or_else(|| panic!("{what} can't get a song")).center();
+    let (newest, oldest) = (row("Mine 0"), row("Mine 29"));
+    d.move_to(newest);
+    d.wheel(0.0, -5000.0);
+    d.shot("add-menu-30-end");
+    // At its end the last row is where the menu ends.
+    d.click(Point::new(oldest.x, 400.0 + (th::ADD_MENU_ROWS as f32 + 1.0) * th::MENU_ROW));
+    assert_eq!(d.app.toast.as_ref().map(|(_, t, _)| t.as_str()), Some("Already in Mine 29"));
 }
 
 /// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.

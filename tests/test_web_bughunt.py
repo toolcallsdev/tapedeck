@@ -182,9 +182,9 @@ def _space(tag: str, keyboard_focus: bool, kind: str = "", then: tuple = (), hel
     """)
 
 
-@pytest.mark.parametrize(("own", "shared", "listed"), [(1, 1, (1, 1)), (12, 1, (7, 1)), (12, 12, (4, 4)), (2, 12, (2, 6))])
-def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared, listed):
-    # The menu holds 8. With 8 or more playlists of your own, one that somebody shared with you to edit was never in it.
+@pytest.mark.parametrize(("own", "shared"), [(1, 1), (30, 12)])
+def test_add_to_playlist_lists_every_playlist_that_takes_songs(own, shared):
+    # Yours and those somebody shared with you to edit. It listed 8, and there is no other way to add a song to the rest.
     got = run(f"const OWN = {own}, SHARED = {shared};" + fn("openAddMenu") + """
     const openPlaylistId = () => "open", api = () => new Promise(() => {}), $ = () => ({ dataset: {} });
     const shownPlaylists = () => ["open", ...Array(OWN).keys()].map((n) => ({ id: `${n}`, name: "own" }));
@@ -192,7 +192,7 @@ def test_add_to_playlist_always_has_room_for_the_ones_shared_to_edit(own, shared
     const showMenu = (_, rows) => console.log(JSON.stringify(rows.slice(2).map((r) => r[1])));
     openAddMenu(null, { video_id: "aaaaaaaaaaa" });
     """)
-    assert got == ["own"] * listed[0] + ["shared"] * listed[1]
+    assert got == ["own"] * own + ["shared"] * shared
 
 
 def test_space_presses_a_button_reached_with_the_keyboard():

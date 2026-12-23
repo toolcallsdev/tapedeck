@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -135,6 +135,8 @@ struct Writer {
     local: Client,
     tx: mpsc::Sender<(u64, Option<Snapshot>)>,
     revision: Arc<AtomicU64>,
+    /// The Backrooms answered that this link has ended, here or to the server.
+    over: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     observed: Publisher,
     active: bool,
@@ -149,6 +151,8 @@ impl Writer {
         let (tx, rx) = mpsc::channel::<(u64, Option<Snapshot>)>();
         let revision = Arc::new(AtomicU64::new(0));
         let latest = revision.clone();
+        let over = Arc::new(AtomicBool::new(false));
+        let ended = over.clone();
         let start = Instant::now();
         #[cfg(target_os = "macos")]
         let done = quit::register(tx.clone());
@@ -166,17 +170,21 @@ impl Writer {
                 if !current() {
                     continue;
                 }
-                if let Some(snap) = snap {
-                    if publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current).is_err() {
-                        state = Publisher::default();
-                    }
+                let sent = if let Some(snap) = snap {
+                    publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current)
                 } else {
                     state = Publisher::default();
-                    let _ = delete(&http, &cred, "activity");
+                    delete(&http, &cred, "activity")
+                };
+                if let Err(e) = sent {
+                    state = Publisher::default();
+                    if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED) {
+                        ended.store(true, Ordering::Release);
+                    }
                 }
             }
         });
-        Self { connection, local, tx, revision, handle: Some(handle), observed: Publisher::default(), active: false, checked: None, start }
+        Self { connection, local, tx, revision, over, handle: Some(handle), observed: Publisher::default(), active: false, checked: None, start }
     }
 
     fn send(&self, snapshot: Option<Snapshot>) {
@@ -254,7 +262,7 @@ async fn pair(origin: String, code: String) -> Option<Connection> {
     if !token.starts_with("br_app_") || username.is_empty() {
         return None;
     }
-    Some(Connection { credentials: Session { base: origin, token }, username, paused: false, server_share: None })
+    Some(Connection { credentials: Session { base: origin, token }, username, paused: false, server_share: None, account: None })
 }
 
 fn revoke(connection: Connection) -> Task<Msg> {
@@ -309,6 +317,15 @@ async fn pause_request(mut url: url::Url, local_token: String, linked: String, p
     Some(http.patch(url).json(&json!({"paused": paused})).bearer_auth(local_token).send().await.ok()?.status().as_u16())
 }
 
+/// Does this server keep the link of whoever is signed in? It does so for its owner's account only (`/api/whoami`), and refuses
+/// everybody else's. `None`: no answer.
+async fn takes_link(url: url::Url, local_token: String) -> Option<bool> {
+    let http = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
+    let answer = http.get(url).bearer_auth(local_token).send().await.ok().filter(|r| r.status().as_u16() < 500)?;
+    let who: Value = serde_json::from_slice(&answer.bytes().await.ok()?).unwrap_or_default();
+    Some(who["account"].as_str().is_none_or(|account| account == "owner"))
+}
+
 /// Where the Backrooms link may go. Whoever runs the signed-in server can read the copy it keeps, and act as you
 /// on Backrooms with it.
 #[derive(Clone, Debug, PartialEq)]
@@ -323,8 +340,8 @@ pub enum Scope {
     /// A loopback server this check can't vouch for (another port, or another account's process): ask every time.
     /// Who holds a local port can change, so no answer is kept for it.
     AskEachTime(String),
-    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), or any other
-    /// scheme. Never sent.
+    /// Plain HTTP to any other machine, a hostname included (anyone on the way could read the token), any other
+    /// scheme, or a server that doesn't keep this account's (`takes_link`). Never sent.
     Refuse,
 }
 
@@ -428,6 +445,13 @@ impl Default for Gate {
     }
 }
 
+/// How long a server that gave no answer is left alone before the queued link is handled again.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+
+fn later(seq: u64) -> Task<Msg> {
+    crate::setup::blocking(|| std::thread::sleep(AGAIN)).map(move |_| Msg::Backrooms(Event::Again(seq)))
+}
+
 /// `scope` reads the port file and runs lsof (or reads /proc, or the TCP table): off the UI thread.
 async fn scope_off_thread(server: url::Url, gate: Gate) -> Scope {
     let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -442,9 +466,19 @@ fn same_account(a: &Client, b: &Client) -> bool {
     a.url("", &[]) == b.url("", &[]) && a.token() == b.token()
 }
 
-fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
+/// Hand the server this link. 409: the Backrooms told it that the link has ended, noted in `over` (`Writer`).
+async fn share(url: url::Url, local_token: String, link: Connection, over: Arc<AtomicBool>) -> Option<u16> {
+    let said = share_request(url, local_token, Some(link)).await;
+    if said == Some(409) {
+        over.store(true, Ordering::Release);
+    }
+    said
+}
+
+/// Take this link off the server. By now it may hold that of another computer, which stays.
+fn unshare(local: &Client, link: &Connection) -> Task<Msg> {
     let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
-    Task::future(share_request(local.url("api/backrooms", &[]), token, connection)).discard()
+    Task::future(share_request(local.url("api/backrooms", &[("linked", &link_id(link))]), token, None)).discard()
 }
 
 #[derive(Clone, Debug)]
@@ -457,6 +491,10 @@ pub enum Event {
     Loaded(u64, String, Option<Track>),
     /// Where the queued link `.0` may go.
     Scoped(u64, Scope),
+    /// The server has heard of the queued link `.0`.
+    Told(u64),
+    /// The server gave no answer about the queued link `.0` a while ago.
+    Again(u64),
 }
 
 fn follow_stream(origin: String, host: String, token: String, generation: u64) -> impl iced::futures::Stream<Item = Event> {
@@ -505,7 +543,9 @@ enum Question {
 #[derive(Default)]
 pub struct Bridge {
     writer: Option<Writer>,
-    restore: Option<fn(&Client) -> Option<Connection>>,
+    restore: Option<fn(&Client) -> Option<(Connection, bool)>>,
+    /// The link of a session that the server ended. It goes on when the same account signs in again.
+    waiting: Option<Connection>,
     persist: bool,
     pending: Option<DeepLink>,
     generation: u64,
@@ -521,7 +561,7 @@ pub struct Bridge {
     /// That link was queued by Resume.
     resumed: bool,
     gate: Gate,
-    /// The queued link while `scope` runs, numbered so a newer one (or a disconnect) makes its answer stale.
+    /// The queued link until the server has heard of it, numbered so a newer one (or a disconnect) makes its answer stale.
     checking: Option<(u64, Client, Connection)>,
     check_seq: u64,
     /// The link waiting for the Profile page's answer, and whether that answer is kept.
@@ -541,13 +581,34 @@ impl Bridge {
     fn restore_after_login(&mut self, app: &mut App) {
         if app.client().token().is_some()
             && let Some(load) = self.restore.take()
-            && let Some(connection) = load(app.client())
+            && let Some((connection, ours)) = load(app.client())
         {
-            self.attach(app, connection);
+            if ours { self.attach(app, connection) } else { self.waiting = Some(connection) }
+        }
+    }
+
+    /// Once the server has said who is signed in, that is saved with the link: a waiting one goes on when it is the same account.
+    fn settle_account(&mut self, app: &mut App) {
+        let unnamed = self.writer.as_ref().is_some_and(|w| w.connection.account.is_none());
+        if !unnamed && self.waiting.is_none() {
+            return;
+        }
+        let Some(who) = app.account_id().and_then(|id| session::person(app.client(), id)) else { return };
+        if let Some(link) = self.waiting.take_if(|c| c.account.as_ref() == Some(&who)) {
+            self.attach(app, link);
+        } else if !unnamed {
+            return;
+        }
+        if let Some(writer) = &mut self.writer {
+            writer.connection.account = Some(who);
+            if self.persist {
+                session::save_connection(&writer.local, Some(&writer.connection));
+            }
         }
     }
 
     fn attach(&mut self, app: &mut App, c: Connection) {
+        self.waiting = None;
         app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
         self.share = Some((app.client().clone(), c.clone()));
         self.resumed = false;
@@ -608,8 +669,10 @@ impl Bridge {
                         session::save_connection(&writer.local, Some(&writer.connection));
                     }
                 }
-                if answer {
-                    return share(&server, Some(writer.connection.clone()));
+                if answer && let Some(token) = server.token().map(str::to_owned) {
+                    let url = server.url("api/backrooms", &[]);
+                    let (seq, said) = (self.check_seq, share(url, token, writer.connection.clone(), writer.over.clone()));
+                    return Task::future(said).map(move |_| Msg::Backrooms(Event::Told(seq)));
                 }
             }
             _ => (),
@@ -630,10 +693,24 @@ impl Bridge {
                 session::save_connection(app.client(), None);
             }
             // The server the link was shared with: after a sign-in change app.client() is someone else's.
-            let unshare = share(&writer.local, None);
+            let unshare = unshare(&writer.local, &writer.connection);
             return Task::batch([unanswered, part(writer), unshare]);
         }
         unanswered
+    }
+
+    /// The link was ended in the Backrooms or in the web page, or another computer connected since.
+    fn ended(&mut self, app: &mut App) -> Task<Msg> {
+        let Some(writer) = self.writer.take() else { return Task::none() };
+        self.asking = None;
+        if self.persist {
+            session::save_connection(&writer.local, None);
+        }
+        if let Some(p) = &mut app.backrooms {
+            (p.username, p.paused, p.asking) = (None, false, None); // a new link that is pairing goes on
+        }
+        let stopped = crate::setup::blocking(move || drop(writer)).discard();
+        Task::batch([stopped, notice(app, "Backrooms disconnected this computer. Connect again in Settings.")])
     }
 
     pub fn sync(&mut self, app: &mut App, ready: bool, rules_changed: bool) -> Task<Msg> {
@@ -642,12 +719,24 @@ impl Bridge {
         }
         let account = self.writer.as_ref().map(|w| &w.local).or(self.question.as_ref().map(|(asked, _)| asked));
         if account.is_some_and(|a| !same_account(a, app.client())) {
-            return self.disconnect(app);
+            let Some(writer) = self.writer.take_if(|_| app.session_ended.is_some()) else { return self.disconnect(app) };
+            // Nobody pressed Sign out, and every device of the account uses this link: it waits, and is not given back.
+            let mut link = writer.connection.clone();
+            link.account = app.session_ended.as_deref().and_then(|id| session::person(&writer.local, id)).or(link.account);
+            self.waiting = Some(link);
+            let rest = self.disconnect(app); // what belongs to the session alone, such as a question that is up
+            return Task::batch([rest, crate::setup::blocking(move || drop(writer)).discard()]);
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
             return self.disconnect(app);
         }
+        // A pause goes out first: the server shares what the phone plays, through the link that took the place of this one too.
+        let on_its_way = self.share.is_some() || self.checking.is_some();
+        if !on_its_way && self.writer.as_ref().is_some_and(|w| w.over.load(Ordering::Acquire)) {
+            return self.ended(app);
+        }
         self.restore_after_login(app);
+        self.settle_account(app);
         if rules_changed && let Some(writer) = &mut self.writer {
             writer.checked = None;
         }
@@ -658,10 +747,12 @@ impl Bridge {
     /// Find out off the UI thread where the queued link may go; `Event::Scoped` acts on it.
     fn check(&mut self, server: Client, c: Connection) -> Task<Msg> {
         self.check_seq += 1;
-        let seq = self.check_seq;
+        let (seq, gate) = (self.check_seq, self.gate);
         let url = server.url("", &[]);
+        let takes = takes_link(server.url("api/whoami", &[]), server.token().unwrap_or_default().to_owned());
         self.checking = Some((seq, server, c));
-        Task::perform(scope_off_thread(url, self.gate), move |scope| Msg::Backrooms(Event::Scoped(seq, scope)))
+        Task::future(async move { Some(if takes.await? { scope_off_thread(url, gate).await } else { Scope::Refuse }) })
+            .then(move |scope| scope.map_or_else(|| later(seq), |scope| Task::done(Msg::Backrooms(Event::Scoped(seq, scope)))))
     }
 
     fn scoped(&mut self, app: &mut App, seq: u64, scope: Scope) -> Task<Msg> {
@@ -669,9 +760,8 @@ impl Bridge {
             return Task::none();
         }
         let Some((_, server, c)) = self.checking.take() else { return Task::none() };
-        if !self.writer.as_ref().is_some_and(|w| same_account(&w.local, &server)) {
-            return Task::none();
-        }
+        let Some(writer) = self.writer.as_ref().filter(|w| same_account(&w.local, &server)) else { return Task::none() };
+        let over = writer.over.clone();
         let Some(token) = server.token().map(str::to_owned) else { return Task::none() };
         let url = server.url("api/backrooms", &[]);
         let linked = link_id(&c);
@@ -683,18 +773,24 @@ impl Bridge {
                 self.checking = Some((seq, server, c));
                 Task::future(async move {
                     let goes_on = matches!(pause_request(url, token, linked, false).await, Some(200..=299));
-                    (!goes_on).then_some(Event::Scoped(seq, scope))
+                    Msg::Backrooms(if goes_on { Event::Told(seq) } else { Event::Scoped(seq, scope) })
                 })
-                .and_then(|new| Task::done(Msg::Backrooms(new)))
             }
-            Step::Put => share(&server, Some(c)),
-            Step::Pause => Task::future(async move {
-                if pause_request(url.clone(), token.clone(), linked, true).await == Some(405) {
-                    share_request(url, token, None).await;
-                }
-            })
-            .discard(),
-            Step::Delete => share(&server, None),
+            // The server shares what the phone plays until it has heard of the pause: said again while it gives no answer.
+            way @ (Step::Put | Step::Pause | Step::Delete) => {
+                self.checking = Some((seq, server, c.clone()));
+                Task::future(async move {
+                    if way == Step::Put {
+                        return share(url, token, c, over).await;
+                    }
+                    let mut said = if way == Step::Pause { pause_request(url.clone(), token.clone(), linked, true).await } else { Some(405) };
+                    if said == Some(405) {
+                        said = share_request(url, token, None).await;
+                    }
+                    said
+                })
+                .then(move |said| if said.is_some_and(|s| s < 500) { Task::done(Msg::Backrooms(Event::Told(seq))) } else { later(seq) })
+            }
             Step::Nothing => Task::none(),
             Step::Ask { question, keep } => {
                 self.asking = Some((server, keep));
@@ -791,6 +887,15 @@ impl Bridge {
             }
             Event::Answer(yes) => self.answer(app, yes),
             Event::Scoped(seq, scope) => self.scoped(app, seq, scope),
+            // Unless a newer press is queued or on its way: a late pause must not undo a Resume.
+            Event::Again(seq) if seq == self.check_seq && self.share.is_none() => {
+                self.share = self.writer.as_ref().map(|w| (w.local.clone(), w.connection.clone()));
+                Task::none()
+            }
+            Event::Told(seq) => {
+                self.checking.take_if(|(at, ..)| *at == seq);
+                Task::none()
+            }
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
                 let FollowEvent::Activity(frame) = event else {
@@ -801,7 +906,13 @@ impl Bridge {
                     return Task::none();
                 }
                 let id = frame.item_id.clone();
-                let current = app.current_track().and_then(|t| t.video_id.as_ref()) == Some(&id);
+                let playing = app.current_track().and_then(|t| t.video_id.as_ref());
+                let current = playing == Some(&id);
+                // "Sleep at the end of this song": the friend is mostly a moment ahead. This one plays to its end, without them.
+                if !current && app.sleeps_after_song() && self.frame.as_ref().is_some_and(|(old, _)| playing == Some(&old.item_id)) {
+                    self.detach(app);
+                    return Task::none();
+                }
                 self.frame = Some((frame, received));
                 if !current {
                     return self.lookup(app, id);
@@ -902,6 +1013,7 @@ mod tests {
             username: "alice".into(),
             paused: true,
             server_share: None,
+            account: None,
         };
         let url = url::Url::parse(&format!("{origin}/api/backrooms")).unwrap();
         let runtime = iced::executor::Default::new().unwrap();
@@ -922,8 +1034,7 @@ mod tests {
         let store = crate::EnvSession(Session { base: base.into(), token: "fixture".into() });
         let (mut app, _) = App::new(base, Box::new(store), Box::new(crate::NoAudio(String::new())));
         let mut bridge = Bridge::new(&mut app, false);
-        let connection =
-            Connection { credentials: Session { base: base.into(), token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
+        let connection = Connection { credentials: Session { base: base.into(), token: "fixture".into() }, ..fixture_link() };
         bridge.attach(&mut app, connection);
         assert!(bridge.share.as_ref().is_some_and(|(_, c)| !c.paused));
         let _ = bridge.sync(&mut app, false, false);
@@ -1007,6 +1118,7 @@ mod tests {
             username: "alice".into(),
             paused: false,
             server_share: None,
+            account: None,
         }
     }
 
@@ -1108,7 +1220,9 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
                 let status = if OLD.load(Ordering::SeqCst) && line.starts_with("PATCH ") { "405 Method Not Allowed" } else { "200 OK" };
-                log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                if line != "GET /api/whoami" {
+                    log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+                }
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             }
         });
@@ -1146,6 +1260,7 @@ mod tests {
             settle(&mut bridge, &mut app);
             assert_eq!(requests(), [patch(paused)]);
             assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+            assert!(bridge.checking.is_none(), "the server has heard: a link that ends now is dropped at once");
         }
         // A server from before 0.6.0 can't be told: its copy is taken down, and resuming asks again.
         OLD.store(true, Ordering::SeqCst);
@@ -1171,7 +1286,7 @@ mod tests {
 
     #[test]
     fn a_stale_check_or_a_disconnect_sends_nothing() {
-        let mut app = signed_in("https://friend.example");
+        let mut app = signed_in(&both(|_| ("200 OK", "{}")).0);
         let mut bridge = Bridge::new(&mut app, false);
         bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
         let first = run(bridge.sync(&mut app, false, false));
@@ -1182,8 +1297,13 @@ mod tests {
             assert!(run(bridge.update(&mut app, event)).is_empty());
         }
         assert!(bridge.checking.is_some());
+        // Nor is it handled again after a server that gave no answer.
+        let _ = bridge.update(&mut app, Event::Again(1));
+        assert!(bridge.share.is_none());
         let _ = bridge.controls(&mut app, Message::DisconnectBackrooms);
         assert!(bridge.checking.is_none() && bridge.asking.is_none());
+        let _ = bridge.update(&mut app, Event::Again(2));
+        assert!(bridge.share.is_none());
     }
 
     #[test]
@@ -1227,12 +1347,7 @@ mod tests {
         bridge.persist = false;
         bridge.restore = Some(|client| {
             assert_eq!(client.token(), Some("fixture"));
-            Some(Connection {
-                credentials: Session { base: "http://127.0.0.1:9".into(), token: "fixture".into() },
-                username: "alice".into(),
-                paused: true,
-                server_share: None,
-            })
+            Some((Connection { paused: true, ..fixture_link() }, true))
         });
         let _ = bridge.sync(&mut app, false, false);
         assert!(bridge.writer.is_none());
@@ -1268,6 +1383,255 @@ mod tests {
         let _ = bridge.update(&mut app, Event::Loaded(seq, id, Some(t)));
         assert!(app.current_track().is_none());
         assert!(app.following.is_none());
+    }
+
+    /// "Sleep at the end of this song" while listening along: the friend's next song is mostly known here before this one is
+    /// over, and the timer would wait for the end of that one, and so on all night.
+    #[test]
+    fn the_friends_next_song_waits_when_the_sleep_timer_is_set_to_this_one() {
+        use tapedeck_ui::sleep::Sleep;
+        let song = |id: &str| Track { title: id.into(), video_id: Some(id.into()), ..Default::default() };
+        let frame = |id: &str, at| Frame { item_id: id.into(), server_now_ms: at, duration_ms: None, position_ms: 9000, paused: false };
+        let (this, next) = ("aaaaaaaaaaa", "bbbbbbbbbbb");
+        for timer in [None, Some(Sleep::EndOfSong)] {
+            let mut app = signed_in("http://127.0.0.1:9");
+            let mut bridge = Bridge::new(&mut app, false);
+            bridge.enqueue(DeepLink::Follow { origin: "http://127.0.0.1:9".into(), host: "alice".into(), token: "fixture".into() });
+            let _stream = bridge.sync(&mut app, true, false);
+            let seq = bridge.generation;
+            for (at, id) in [(1, this), (2, next)] {
+                let _ = bridge.update(&mut app, Event::Follow(seq, FollowEvent::Activity(frame(id, at)), Instant::now()));
+                let _ = bridge.update(&mut app, Event::Loaded(seq, id.into(), Some(song(id))));
+                let _ = app.update(Message::SleepTimer(timer));
+            }
+            let playing = app.current_track().and_then(|t| t.video_id.as_deref());
+            assert_eq!(playing, Some(if timer.is_some() { this } else { next }));
+            assert_eq!(app.following.is_none() && bridge.stream.is_none(), timer.is_some());
+        }
+    }
+
+    /// One listener stands for the signed-in Tapedeck and for the Backrooms: `answer` picks status and body by a request's first line.
+    /// Without a status it hangs up.
+    fn both(answer: fn(&str) -> (&'static str, &'static str)) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                reader.read_exact(&mut vec![0; length.unwrap_or(0)]).unwrap();
+                let Some(line) = head.lines().next().map(|l| l.trim_end_matches(" HTTP/1.1").to_owned()) else { continue };
+                let (status, body) = answer(&line);
+                log.lock().unwrap().push(line);
+                if status.is_empty() {
+                    continue;
+                }
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (origin, seen)
+    }
+
+    fn link_at(origin: &str) -> Connection {
+        Connection { credentials: Session { base: origin.into(), token: "br_app_fixture".into() }, ..fixture_link() }
+    }
+
+    /// The owner encrypted their history on the web, or set a new password there, and this app asks for the password again. Nobody
+    /// ended the link that every device of the account uses, nor the jam that goes on on their phone.
+    #[test]
+    fn a_session_the_server_ended_keeps_the_backrooms_link_and_the_jam() {
+        use tapedeck_core::{JamState, WhoAmI};
+        use tapedeck_ui::social::Msg as So;
+        let who = |account: &str, locked: bool| -> WhoAmI {
+            let v = json!({"scope": "owner", "account": account, "role": "owner", "history_encrypted": true, "history_locked": locked});
+            serde_json::from_value(v).unwrap()
+        };
+        for (locked, next) in [(true, "owner"), (false, "owner"), (true, "sara")] {
+            let (origin, seen) = both(|_| ("200 OK", "{}"));
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            bridge.attach(&mut app, link_at(&origin));
+            bridge.share = None;
+            let jam = JamState { id: "jam-1".into(), state: "live".into(), role: "host".into(), ..Default::default() };
+            let _ = app.update(Message::Social(Box::new(So::Entered(false, Ok(jam)))));
+            let out = if locked {
+                app.update(Message::WhoAmILoaded(0, Ok(who("owner", true))))
+            } else {
+                let _ = app.update(Message::WhoAmILoaded(0, Ok(who("owner", false))));
+                let _ = bridge.sync(&mut app, true, false);
+                app.update(Message::Reported(0, Err("signed out (401)".into())))
+            };
+            let _ = run(out.map(Msg::App));
+            assert!(app.client().token().is_none(), "it asks for the password");
+            let _ = run(bridge.sync(&mut app, true, false));
+            let sent = seen.lock().unwrap().clone();
+            let ended = |l: &String| l == "DELETE /api/integrations/pair" || l.starts_with("DELETE /api/backrooms") || l.ends_with("/leave");
+            assert!(!sent.iter().any(ended), "{sent:?}");
+            // The same account signs in and has it again, with its new session. Nobody else gets it.
+            let _ = app.update(Message::LoginDone(Ok(Session { base: origin, token: "password-session".into() })));
+            let _ = bridge.sync(&mut app, true, false);
+            assert!(bridge.writer.is_none(), "the server has not said who this is");
+            let _ = app.update(Message::WhoAmILoaded(2, Ok(who(next, false))));
+            let _ = bridge.sync(&mut app, true, false);
+            assert_eq!(app.backrooms.as_ref().unwrap().username.as_deref(), (next == "owner").then_some("alice"));
+        }
+    }
+
+    /// Disconnect in the web page ends the link, and so does connecting another computer: the Backrooms keeps one per person. The app
+    /// says so instead of "Connected" for good, and never takes the other computer's link off the server.
+    #[test]
+    fn a_link_that_has_ended_is_dropped_here_and_the_servers_stays() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let (origin, seen) = both(|line| match line {
+            l if l.starts_with("GET /api/private/check") => ("200 OK", r#"{"private":false}"#),
+            l if l.contains(" /api/integrations/") => ("401 Unauthorized", "{}"),
+            "PUT /api/backrooms" => ("409 Conflict", "{}"),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+        let connected = |app: &App| app.backrooms.as_ref().unwrap().username.is_some();
+        // The Backrooms refuses the song that plays.
+        bridge.attach(&mut app, link_at(&origin));
+        bridge.share = None;
+        let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
+        bridge.publish(&Now { track: Some(&track), position: 1., duration: Some(120.), playing: true, book: None }, false);
+        let started = Instant::now();
+        while connected(&app) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = bridge.sync(&mut app, false, false);
+        }
+        assert!(!connected(&app), "refused by the Backrooms: {:?}", seen.lock().unwrap());
+        // Or the server refuses the link, at the next start of the app.
+        bridge.attach(&mut app, link_at(&origin));
+        settle(&mut bridge, &mut app);
+        let _ = bridge.sync(&mut app, false, false);
+        assert!(!connected(&app), "refused by the server: {:?}", seen.lock().unwrap());
+        assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/backrooms")));
+        // Disconnect before the app noticed: it says whose link it is about.
+        bridge.attach(&mut app, link_at(&origin));
+        let _ = run(bridge.controls(&mut app, Message::DisconnectBackrooms));
+        let forget: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE /api/backrooms")).cloned().collect();
+        assert_eq!(forget, [format!("DELETE /api/backrooms?linked={}", link_id(&link_at(&origin)))]);
+    }
+
+    /// A server keeps the link of its owner's account only and refuses everybody else's: they are not asked for it, and it stays here.
+    #[test]
+    fn only_the_servers_owner_is_asked_for_the_link() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static OWNER: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match line {
+            "GET /api/whoami" if OWNER.load(Ordering::SeqCst) => ("200 OK", r#"{"scope":"owner","account":"owner","role":"owner"}"#),
+            "GET /api/whoami" => ("200 OK", r#"{"scope":"owner","account":"rowan","role":"person"}"#),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        for (owner, own_computer, asked, sent) in [(false, false, false, 0), (false, true, false, 0), (true, false, true, 0), (true, true, false, 1)] {
+            OWNER.store(owner, Ordering::SeqCst);
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            if own_computer {
+                bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+            }
+            bridge.attach(&mut app, link_at(&origin));
+            settle(&mut bridge, &mut app);
+            let puts = seen.lock().unwrap().drain(..).filter(|l| l.starts_with("PUT ")).count();
+            assert_eq!((app.backrooms.as_ref().unwrap().asking.is_some(), puts), (asked, sent), "owner: {owner}, on the server's computer: {own_computer}");
+        }
+    }
+
+    /// Pause sharing pressed while the server can't be reached: until it hears of it, it shares what the phone plays.
+    #[test]
+    fn a_pause_the_server_did_not_get_is_sent_again() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static HEARD: AtomicBool = AtomicBool::new(false);
+        let (origin, seen) = both(|line| match ASKED.fetch_add(1, Ordering::SeqCst) {
+            0 => ("", ""),
+            2 => ("502 Bad Gateway", ""),
+            _ => {
+                HEARD.fetch_or(line.starts_with("PATCH "), Ordering::SeqCst);
+                ("200 OK", "{}")
+            }
+        });
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.attach(&mut app, Connection { server_share: Some(true), ..fixture_link() });
+        bridge.share = None; // the server has its copy
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        for _ in 0..3 {
+            settle(&mut bridge, &mut app);
+        }
+        assert!(app.backrooms.as_ref().unwrap().paused && HEARD.load(Ordering::SeqCst), "Settings says paused, the server heard {:?}", seen.lock().unwrap());
+        let asked = seen.lock().unwrap().len();
+        settle(&mut bridge, &mut app);
+        assert_eq!(seen.lock().unwrap().len(), asked, "once it has heard, nothing more goes");
+    }
+
+    /// The pause itself can show that this app's link has ended, before a server that is slow or away has heard of it. That server
+    /// shares what the phone plays through the link of another computer until it does. Its own computer's sends the link along.
+    #[test]
+    fn a_pause_on_its_way_to_the_server_outlives_the_link_that_ended() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize};
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        static ENDED: AtomicBool = AtomicBool::new(false);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let (origin, seen) = both(|line| match line {
+            l if l.starts_with("GET /api/private/check") => ("200 OK", r#"{"private":false}"#),
+            "DELETE /api/integrations/activity" if ENDED.load(Ordering::SeqCst) => ("401 Unauthorized", "{}"),
+            l if l.contains(" /api/integrations/") => ("200 OK", "{}"),
+            // Away when it is asked who is signed in, and once more when it gets the pause.
+            _ => match ASKED.fetch_add(1, Ordering::SeqCst) {
+                0 => ("", ""),
+                2 => ("502 Bad Gateway", ""),
+                _ if line == "PUT /api/backrooms" && ENDED.load(Ordering::SeqCst) => ("409 Conflict", "{}"),
+                _ => ("200 OK", "{}"),
+            },
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        let mut got = Vec::new();
+        for (own_computer, ended) in [(false, true), (true, true), (true, false)] {
+            ENDED.store(ended, Ordering::SeqCst);
+            ASKED.store(0, Ordering::SeqCst);
+            seen.lock().unwrap().clear();
+            let mut app = signed_in(&origin);
+            let mut bridge = Bridge::new(&mut app, false);
+            if own_computer {
+                bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+            }
+            bridge.attach(&mut app, link_at(&origin));
+            bridge.share = None; // the server has a link
+            let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
+            let now = Now { track: Some(&track), position: 1., duration: Some(120.), playing: true, book: None };
+            bridge.publish(&now, false);
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            let mut events = run(bridge.sync(&mut app, false, false));
+            bridge.publish(&now, false);
+            let started = Instant::now();
+            while ended && !bridge.writer.as_ref().unwrap().over.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(5), "the Backrooms heard {:?}", seen.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // As in the app: every message, the clock's too, is followed by a sync.
+            events.extend(run(bridge.sync(&mut app, false, false)));
+            while let Some(event) = events.pop() {
+                events.extend(run(bridge.update(&mut app, event)));
+                events.extend(run(bridge.sync(&mut app, false, false)));
+            }
+            let pause = if own_computer { "PUT /api/backrooms" } else { "PATCH /api/backrooms?" };
+            let said = seen.lock().unwrap().iter().filter(|l| l.starts_with(pause)).count();
+            got.push((said, app.backrooms.as_ref().unwrap().username.is_some()));
+        }
+        assert_eq!(got, [(2, false), (2, false), (2, true)], "how often the pause was sent until it was heard, and is the link still here");
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.
@@ -1371,8 +1735,7 @@ mod tests {
             request
         });
         let client = Client::new(&origin, Some("local-only".into())).unwrap();
-        let connection =
-            Connection { credentials: Session { base: origin, token: "fixture".into() }, username: "alice".into(), paused: false, server_share: None };
+        let connection = Connection { credentials: Session { base: origin, token: "fixture".into() }, ..fixture_link() };
         let mut writer = Writer::new(connection, client);
         let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "hidden".into(), ..Default::default() };
         let now = Now { track: Some(&track), position: 42., duration: Some(120.), playing: true, book: None };

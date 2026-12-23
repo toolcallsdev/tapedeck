@@ -30,12 +30,13 @@ pub(crate) mod tour;
 use crate::app::{App, DesktopAction, Hover, Load, Menu, Message, NowPlace, Route};
 use crate::sleep::Sleep;
 use crate::fx;
+use crate::onboard::THIS;
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Pill};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
 use iced::widget::text::Wrapping;
 use iced::{Background, Color, Element, Length, Padding};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tapedeck_core::{Repeat, Track};
 
 pub(crate) type El<'a> = Element<'a, Message>;
@@ -304,7 +305,7 @@ impl App {
         let menu = self.speakers.as_ref().map(|names| {
             let picked = self.audio.output_device();
             let mark = |on: bool| if on { icon::CHECK } else { icon::SPEAKER_HIFI };
-            let mut rows = vec![w::menu_row(mark(picked.is_none()), "This Mac's current speaker", th::TEXT, Message::PickSpeaker(None))];
+            let mut rows = vec![w::menu_row(mark(picked.is_none()), format!("This {THIS}'s current speaker"), th::TEXT, Message::PickSpeaker(None))];
             for n in names {
                 let on = picked.as_deref() == Some(n.as_str());
                 rows.push(w::menu_row(mark(on), n.clone(), th::TEXT, Message::PickSpeaker(Some(n.clone()))));
@@ -324,7 +325,7 @@ impl App {
     fn sleep_rows(&self, close: Message) -> Vec<El<'_>> {
         let mut rows = Vec::new();
         if let Some(t) = self.sleep {
-            rows.push(w::menu_row(icon::TIMER, t.label(Instant::now(), self.played_unit()), th::ACCENT, close));
+            rows.push(w::menu_row(icon::TIMER, t.label(SystemTime::now(), self.played_unit()), th::ACCENT, close));
             rows.push(w::menu_row(icon::CLOSE, "Turn off sleep timer", th::TEXT, Message::SleepTimer(None)));
         } else {
             for m in [15, 30, 45, 60] {

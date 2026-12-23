@@ -1,5 +1,7 @@
 """What friends are listening to: people on this server who allow it."""
 import json
+import threading
+import time
 
 import pytest
 from social_kit import World, now, song
@@ -129,6 +131,28 @@ def test_a_song_that_cannot_be_checked_is_private(world, deck_env):
     assert friends(world.sara) == []
 
 
+def test_the_list_does_not_wait_for_a_youtube_music_that_gives_no_answer(world, catalog, deck_env):
+    answers, asked, song_row = threading.Event(), [], deck_env.song_row
+
+    def silent(vid):
+        asked.append(vid)
+        answers.wait(15)  # half the client's own time limit
+        return song_row(vid)
+    deck_env.song_row = silent
+    share(world.owner)
+    world.clock.tick(100)
+    played(world, "owner", B, 50)
+    played(world, "owner", A, 1)
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Someone else", "label": "x"})
+    began = time.monotonic()
+    seen = friends(world.sara)
+    assert time.monotonic() - began < 10
+    assert seen == friends(world.sara) == [], "a song that is still being checked is private"
+    assert sorted(asked) == [A["video_id"], B["video_id"]], "the next poll waits for the same lookups and starts none"
+    answers.set()
+    assert friends(world.sara)[0]["track"]["title"] == "Song A"
+
+
 def _pause(world, link, how, on):
     """Both ways to pause: the Mac app hands the link over again, any other app only says so."""
     world.owner.ok(how, "/api/backrooms", {**link, "paused": on} if how == "PUT" else {"paused": on})
@@ -226,8 +250,10 @@ def test_what_played_while_paused_stays_private_when_the_link_ends(world, monkey
 def test_a_second_device_pausing_another_song_does_not_take_the_playing_one_down(world):
     share(world.sara)
     world.sara.ok("POST", "/api/social/now", now(A))
-    world.sara.ok("POST", "/api/social/now", now(B, 20, paused=True))
+    world.sara.ok("POST", "/api/social/now", {**now(B, 20, paused=True), "page": 2})
     assert friends(world.omar)[0]["track"]["title"] == "Song A"
+    world.sara.ok("POST", "/api/social/now", now(B, 0, paused=True))
+    assert friends(world.omar) == [], "the first one plays it no more: it has another song up"
 
 
 def test_pictures_show_and_a_turned_off_account_does_not(world):

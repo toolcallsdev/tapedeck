@@ -8,6 +8,7 @@ use super::field_style;
 use super::parts::{page, page_head};
 use super::settings::{act, boxed, opt, sect, set_row, two_columns};
 use crate::app::{App, Load, Message, Pairing, Route};
+use crate::onboard::THIS;
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Pill, Tone};
 use iced::widget::{Space, column, container, qr_code, row, text_input};
@@ -209,7 +210,7 @@ impl App {
         };
         let status_line = match &self.proxy {
             Load::Ready(p) if p.configured => p.url.clone(),
-            _ => Some("Using Proton VPN or another VPN on this Mac? Tapedeck routes through it automatically — leave Proxy blank.".to_owned()),
+            _ => Some(format!("Using Proton VPN or another VPN on this {THIS}? Tapedeck routes through it automatically — leave Proxy blank.")),
         };
         let field = text_input("socks5://127.0.0.1:1080 or http://host:8080", &self.proxy_input)
             .on_input(Message::ProxyInput)

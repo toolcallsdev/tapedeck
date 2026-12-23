@@ -504,6 +504,8 @@ pub const PROGRESS_W: f32 = 180.0;
 pub const LIST_HEAD: f32 = 34.0;
 pub const TOP_RESULT_H: f32 = 4.0 * ROW;
 pub const TOP_RESULT_PHOTO: f32 = 92.0;
+/// Songs stand beside the top result from this page width on; in a narrower one there is too little room for their titles.
+pub const TOP_RESULT_BESIDE: f32 = 700.0;
 /// Library filter field, settings fields and chips.
 pub const FILTER_W: f32 = 220.0;
 pub const FIELD_H: f32 = 40.0;
@@ -561,7 +563,7 @@ pub const SKEL_ROWS: usize = 6;
 /// A line under a playlist's hero (importing, failed, missed songs), and one missed song's line.
 pub const NOTE_H: f32 = 28.0;
 pub const NOTE_LINE: f32 = 20.0;
-/// Playlists the "Add to playlist" menu lists before "New playlist".
+/// Playlists the "Add to playlist" menu shows at once, under "New playlist"; the rest scroll.
 pub const ADD_MENU_ROWS: usize = 8;
 /// How often a playlist reloads while its import runs.
 pub const PLAYLIST_POLL_MS: u64 = 1500;

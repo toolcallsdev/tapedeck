@@ -5,7 +5,8 @@
 //! Smoothness rules this file keeps:
 //! - One output stream at a time. Tracks change by swapping what feeds the ring
 //!   buffer, never by reopening the device; only a speaker change (picked, or the
-//!   system default moving while "System default" is picked) reopens it.
+//!   system default moving while "System default" is picked, or headphones back in
+//!   full quality after a call) reopens it.
 //! - A paused player lets the output go after a second (macOS, Windows): AirPods move to the phone only from a silent
 //!   Mac, and a Windows PC goes to sleep only when no output runs.
 //! - Headphones that go away pause the song (`outputs`); it never goes on by itself on the speakers.
@@ -42,6 +43,8 @@ use symphonia::core::units::Time;
 use tapedeck_core::AudioBackend;
 
 const CHANNELS: usize = 2;
+/// Left and right on most outputs: the first two channels.
+const FRONT: [usize; CHANNELS] = [0, 1];
 /// About 4 s of audio at 48 kHz: generous headroom over decode bursts or brief network blips.
 const RING_SAMPLES: usize = 48_000 * CHANNELS * 4;
 /// Gain ramp length in output frames (~6 ms): long enough to avoid clicks, short enough to feel instant.
@@ -448,12 +451,10 @@ impl NativePlayer {
                     }
                     let want = sp.want.lock().unwrap().clone();
                     let default = watch.default(&host);
-                    let moved = want.is_none()
-                        && stream.is_some()
-                        && !sp.reopen.load(Ordering::Relaxed)
-                        && default.is_some()
-                        && default.as_ref().map(|d| &d.key) != watch.opened().map(|o| &o.key);
-                    if moved {
+                    let moved = want.is_none() && default.is_some() && default.as_ref().map(|d| &d.key) != watch.opened().map(|o| &o.key);
+                    // Paused, this waits for Play: a new output starts, and would take AirPods from the phone.
+                    let outgrown = || out_shared.playing.load(Ordering::Acquire) && watch.outgrown();
+                    if stream.is_some() && !sp.reopen.load(Ordering::Relaxed) && (moved || outgrown()) {
                         let left = SETTLE.saturating_sub(moved_at.get_or_insert_with(Instant::now).elapsed());
                         if !left.is_zero() {
                             std::thread::park_timeout(left);
@@ -465,22 +466,23 @@ impl NativePlayer {
                         continue;
                     }
                     moved_at = None;
-                    let open = sp.open.lock().unwrap().clone().filter(|_| stream.is_some());
+                    let before = sp.open.lock().unwrap().clone();
+                    let open = before.as_deref().filter(|_| stream.is_some());
                     // Listing speakers can be slow; only a pick needs the list.
-                    let available = if want.is_some() { outputs::names(open.as_deref()) } else { Vec::new() };
+                    let available = if want.is_some() { outputs::names(open) } else { Vec::new() };
                     let switched = speaker_check(
                         &sp,
                         &available,
                         default.as_ref().map(|d| d.name.as_str()),
                         &mut stream,
                         |target| {
-                            let (device, config) = watch.device(&host, target, want.is_none())?;
+                            let (device, config, pair) = watch.device(&host, target, want.is_none())?;
                             let on = sp.spatial.load(Ordering::Relaxed);
                             let may = |o: &&outputs::Output| on && sp.no_spatial.lock().unwrap().as_ref() != Some(&o.key);
                             let spatial = watch.opened().filter(may).and_then(|o| Some((o.key.clone(), spatial_uid(o)?)));
-                            Some((device, config, spatial))
+                            Some((device, config, pair, spatial))
                         },
-                        |(device, config, spatial)| switch_to(&device, config, spatial, &consumer, &out_shared, &sp, &me),
+                        |(device, config, pair, spatial)| switch_to(&device, config, pair, spatial, &consumer, &out_shared, &sp, &me),
                     );
                     if stream.is_none() {
                         sp.reopen.store(true, Ordering::Relaxed);
@@ -495,7 +497,7 @@ impl NativePlayer {
                     if switched {
                         rest = Rest::default();
                     }
-                    if picked {
+                    if picked || switched && back_on_picked(&sp, before.as_deref()) {
                         tracker.picked();
                     }
                     if let Some(st) = &stream
@@ -586,35 +588,47 @@ fn speaker_check<D, S>(
     }
 }
 
+/// After a switch from `before`: whether the picked speaker is connected again and took over from the one that filled in. That
+/// one is left by choice, like at a pick by hand: it did not go away. (On Linux it would look so: ALSA lists the picked one
+/// only, and the sound server has other names.)
+fn back_on_picked(sp: &Speakers, before: Option<&str>) -> bool {
+    let want = sp.want.lock().unwrap().clone();
+    before.is_some() && before != want.as_deref() && *sp.open.lock().unwrap() == want
+}
+
 /// Open `device` and start it. When its rate differs, the old-rate audio is dropped before the new stream
 /// plays a sample, and the decoder starts again from where the music is, resampled for the new rate.
+#[allow(clippy::too_many_arguments)]
 fn switch_to(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
+    pair: [usize; CHANNELS],
     spatial: Option<(String, String)>,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
     out: &Thread,
 ) -> Result<OpenStream, String> {
-    // Snapshot track generation and position at the old rate before blocking on CoreAudio open.
-    let gen_before = shared.track_gen.load(Ordering::Acquire);
-    let pos = shared.position();
-    let before = shared.out_rate.load(Ordering::Relaxed);
-    let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
-    let (stream, rate) = match spatial {
+    let open = || open_stream(device, &config, pair, cons.clone(), shared.clone(), sp.clone(), out.clone());
+    let stream = at_its_rate(shared, cons, || match spatial {
         // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
         Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
             eprintln!("{e}: playing plain stereo");
             open()
         }),
         None => open(),
-    }?;
+    })?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Open a speaker and go over to its sample rate.
+fn at_its_rate<S>(shared: &Shared, cons: &Mutex<HeapCons<f32>>, open: impl FnOnce() -> Result<(S, u32), String>) -> Result<S, String> {
+    let before = shared.out_rate.load(Ordering::Relaxed);
+    let (stream, rate) = open()?;
     if rate != before {
-        // If a new track loaded while `open_stream` blocked, never seek the new track to the old
-        // track's timestamp; start it cleanly where it was to start instead (nothing of it has played yet).
-        let target_pos =
-            if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { shared.position() };
+        // Asked only now, still at the old rate: opening can take seconds, and a seek or another song may have come meanwhile.
+        let target_pos = shared.position();
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
         // over yet, and the re-seek decodes the ending again. Under end_lock until `rate_epoch` is bumped, so
         // the decoder can't mark the end in between (see `Shared::end_lock`).
@@ -626,7 +640,6 @@ fn switch_to(
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
@@ -658,23 +671,26 @@ pub(crate) fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStre
         .ok_or_else(|| "no usable output format".to_owned())
 }
 
-/// One stereo frame on an output with any number of channels: left and right on the first two and silence on the others
+/// One stereo frame on an output with any number of channels: left and right on its `pair` and silence on the others
 /// (centre, subwoofer, rears), or the mix of both on a single one.
 #[inline]
-fn write_frame(out: &mut [f32], [l, r]: [f32; CHANNELS]) {
-    match out {
-        [one] => *one = (l + r) / 2.0,
-        [left, right, others @ ..] => {
-            *left = l;
-            *right = r;
-            others.fill(0.0);
+fn write_frame(out: &mut [f32], pair: [usize; CHANNELS], [l, r]: [f32; CHANNELS]) {
+    if let [one] = out {
+        *one = (l + r) / 2.0;
+        return;
+    }
+    out.fill(0.0);
+    for (channel, sample) in pair.into_iter().zip([l, r]) {
+        if let Some(o) = out.get_mut(channel) {
+            *o = sample;
         }
-        [] => {}
     }
 }
 
 /// Real-time audio callback state: no locks, no allocations, smooth gain ramps and de-click tails.
 struct CallbackState {
+    /// The output's channels that are left and right.
+    pair: [usize; CHANNELS],
     gain: f32,
     /// Last stereo frame emitted, decayed smoothly to 0 on flush or underrun.
     last: [f32; CHANNELS],
@@ -684,7 +700,7 @@ struct CallbackState {
 
 impl CallbackState {
     fn new() -> Self {
-        Self { gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
+        Self { pair: FRONT, gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
     }
 
     #[inline]
@@ -693,7 +709,7 @@ impl CallbackState {
             let decay_step = 1.0 / DECLICK_FRAMES;
             self.declick = (self.declick - decay_step).max(0.0);
             let scale = self.declick;
-            write_frame(chunk, self.last.map(|s| s * scale));
+            write_frame(chunk, self.pair, self.last.map(|s| s * scale));
             if self.declick == 0.0 {
                 self.last = [0.0; CHANNELS];
             }
@@ -755,7 +771,7 @@ impl CallbackState {
                 let l = frame[0] * self.gain;
                 let r = frame[1] * self.gain;
                 self.last = [l, r];
-                write_frame(chunk, self.last);
+                write_frame(chunk, self.pair, self.last);
             } else {
                 // Mid-song underrun (not EOF): decay the last sample smoothly to zero and rebuffer
                 // ~250 ms before ramping back in, eliminating hard-zero click/stutter loops.
@@ -786,6 +802,7 @@ impl CallbackState {
 fn open_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
+    pair: [usize; CHANNELS],
     cons: Arc<Mutex<HeapCons<f32>>>,
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
@@ -795,7 +812,7 @@ fn open_stream(
     let rate = config.sample_rate().0;
     let s = shared.clone();
     let me = speakers.stream.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut state = CallbackState::new();
+    let mut state = CallbackState { pair, ..CallbackState::new() };
     let stream = device
         .build_output_stream(
             &config.config(),
@@ -1987,31 +2004,30 @@ mod tests {
         assert_eq!(s.position(), 11.5, "the new speed is handed over and not heard yet");
     }
 
-    /// A 7.1 receiver or an audio interface plays stereo on its first two outputs only; a one-channel output (a
-    /// speakerphone) gets both sides.
+    /// A 7.1 receiver or an audio interface plays stereo on two of its outputs only, the first two unless its owner chose
+    /// others; a one-channel output (a speakerphone) gets both sides.
     #[test]
-    fn stereo_plays_on_the_front_pair_and_mono_gets_both_sides() {
+    fn stereo_plays_on_one_pair_and_mono_gets_both_sides() {
         // One frame of sound, then one of the decay after it.
-        let two_frames = |channels: usize| {
+        let two_frames = |channels: usize, pair: [usize; CHANNELS]| {
             let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
             let s = Shared::new(48_000);
             s.playing.store(true, Ordering::Relaxed);
-            let mut cb = CallbackState::new();
-            cb.gain = 1.0;
+            let mut cb = CallbackState { pair, gain: 1.0, ..CallbackState::new() };
             prod.push_slice(&[0.5, -0.25]);
             let mut out = vec![9.0f32; channels * 2];
             cb.render(&mut out, channels, &mut cons, &s);
             out
         };
-        let stereo = two_frames(2);
+        let stereo = two_frames(2, FRONT);
         assert_eq!(stereo[..2], [0.5, -0.25]);
-        for channels in [4, 6, 8] {
-            for (frame, pair) in two_frames(channels).chunks(channels).zip(stereo.chunks(2)) {
-                assert_eq!(&frame[..2], pair, "front pair of {channels}");
-                assert!(frame[2..].iter().all(|&v| v == 0.0), "the other speakers of {channels}: {frame:?}");
+        for (channels, at) in [(4, 0), (6, 0), (8, 0), (8, 2)] {
+            for (frame, pair) in two_frames(channels, [at, at + 1]).chunks(channels).zip(stereo.chunks(2)) {
+                assert_eq!(&frame[at..at + 2], pair, "the pair at {at} of {channels}: {frame:?}");
+                assert_eq!(frame.iter().filter(|&&v| v != 0.0).count(), 2, "the other speakers of {channels}: {frame:?}");
             }
         }
-        for (one, pair) in two_frames(1).iter().zip(stereo.chunks(2)) {
+        for (one, pair) in two_frames(1, FRONT).iter().zip(stereo.chunks(2)) {
             assert!((one - (pair[0] + pair[1]) / 2.0).abs() < 1e-6, "one channel got {one} of {pair:?}");
         }
     }
@@ -2294,6 +2310,37 @@ mod tests {
         assert_eq!(shown, 7.0, "the position while the first seek waited");
     }
 
+    /// Headphones with another sample rate are still connecting, and in that silence the person moves the seek bar, or a song
+    /// starts in its middle (a jam, Listen Along): the music goes on from there once they are open.
+    #[test]
+    fn a_place_asked_for_while_a_speaker_with_another_rate_opens_is_kept() {
+        for new_song in [false, true] {
+            let (mut p, mut speaker) = player_and_speaker();
+            p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+            wait("sound", 5.0, || {
+                speaker();
+                p.position() > 0.5
+            });
+            // The speaker's own ring is emptied by its next call.
+            let (shared, (_, ring)) = (p.shared.clone(), HeapRb::<f32>::new(64).split());
+            at_its_rate(&shared, &Mutex::new(ring), || {
+                if new_song {
+                    p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+                }
+                p.seek(5.0);
+                wait("the seek", 5.0, || (p.position() - 5.0).abs() < 0.1);
+                Ok(((), 48_000))
+            })
+            .unwrap();
+            let from = p.position();
+            wait("sound", 5.0, || {
+                speaker();
+                p.position() > from + 0.2
+            });
+            assert!((5.1..6.0).contains(&p.position()), "asked for 5.0, went on from {from} (new song: {new_song})");
+        }
+    }
+
     /// Paused, or nothing played yet: the output stops after a second, or a Windows PC never goes to sleep and headphones
     /// stay with this computer. A seek meanwhile lands, and Play starts the output again.
     #[cfg(not(target_os = "linux"))]
@@ -2399,6 +2446,45 @@ mod tests {
         on.disconnect();
     }
 
+    /// Headphones run in telephone quality while a call uses their microphone. Opened then, the song plays in full quality
+    /// once the call is over, without a pause, and goes on through the next call. (Changes the sample rate of this Mac's own
+    /// output for a moment.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opens this computer's real output (silently)"]
+    fn headphones_back_from_a_call_are_opened_again() {
+        let name = "Tapedeck Call Headphones";
+        let on = real::TestHeadphones::connect(name);
+        {
+            let back = real::PutBack(&on, on.rate());
+            let other = [44_100, 48_000, 88_200, 96_000].into_iter().find(|&r| r != back.1 && on.set_rate(r)).expect("a second sample rate");
+            let (call, music) = (back.1.min(other), back.1.max(other));
+            let runs_at = |rate: u32| {
+                on.set_rate(rate);
+                wait("the headphones' new rate", 5.0, || on.rate() == rate);
+            };
+            runs_at(call);
+            let mut p = NativePlayer::new().unwrap();
+            p.set_volume(0.0);
+            p.set_output_device(Some(name.into()));
+            wait("the headphones to open", 5.0, || p.speakers.open.lock().unwrap().as_deref() == Some(name));
+            assert_eq!(p.output_rate(), call);
+            p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+            wait("sound", 5.0, || p.position() > 0.5);
+            runs_at(music);
+            let took = wait("full quality", 3.0, || p.output_rate() == music);
+            println!("in full quality {} ms after the call", took.as_millis());
+            let at = p.position();
+            wait("the song to go on", 5.0, || p.position() > at + 0.5);
+            runs_at(call);
+            let at = p.position();
+            wait("the song to go on through the next call", 5.0, || p.position() > at + 1.0);
+            assert_eq!(p.output_rate(), music);
+            assert!(p.is_playing() && p.take_lost_output().is_none());
+        }
+        on.disconnect();
+    }
+
     /// Nothing picked: the system's own speaker opens and plays.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -2452,10 +2538,21 @@ mod tests {
 
         pub struct TestHeadphones(AudioObjectID);
 
+        const RATE: AudioObjectPropertyAddress =
+            AudioObjectPropertyAddress { mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0 };
+
         /// Picked in Tapedeck's menu, so the test leaves a Mac's own sound settings alone. A build machine sets
         /// `TAPEDECK_TEST_SYSTEM_DEFAULT` and gets the other way in: the headphones become the system's output.
         pub fn picks() -> bool {
             std::env::var_os("TAPEDECK_TEST_SYSTEM_DEFAULT").is_none()
+        }
+
+        /// Gives the headphones (and the output they are made of) this rate again, also when the test fails.
+        pub struct PutBack<'a>(pub &'a TestHeadphones, pub u32);
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set_rate(self.1);
+            }
         }
 
         impl TestHeadphones {
@@ -2493,6 +2590,18 @@ mod tests {
                 // SAFETY: `on` is the four bytes the property has.
                 assert_eq!(unsafe { AudioObjectGetPropertyData(self.0, &a, 0, std::ptr::null(), &mut size, (&raw mut on).cast()) }, 0);
                 on != 0
+            }
+            pub fn rate(&self) -> u32 {
+                let (mut rate, mut size) = (0f64, 8);
+                // SAFETY: `rate` is the eight bytes the property has.
+                assert_eq!(unsafe { AudioObjectGetPropertyData(self.0, &RATE, 0, std::ptr::null(), &mut size, (&raw mut rate).cast()) }, 0);
+                rate as u32
+            }
+            /// False when it has no such rate.
+            pub fn set_rate(&self, rate: u32) -> bool {
+                let rate = f64::from(rate);
+                // SAFETY: the property's type.
+                unsafe { AudioObjectSetPropertyData(self.0, &RATE, 0, std::ptr::null(), 8, (&raw const rate).cast()) == 0 }
             }
             pub fn disconnect(self) {
                 // SAFETY: the id this test created.

@@ -120,6 +120,25 @@ def test_sharing_with_a_person_changing_their_role_and_removing_them(world, mix)
     assert world.sara.refused("PUT", path, {"role": "boss"})[0] == 400
 
 
+@pytest.mark.parametrize("off", [False, True])
+def test_an_invite_sent_before_does_not_give_editing_back(world, mix, off):
+    code, play = link(world.sara, mix, "editor")["code"], link(world.sara, mix)["code"]
+    for friend in (world.omar, world.owner):
+        friend.ok("POST", f"/api/social/shared/{code}/join")
+    path = f"/api/social/playlists/{mix}/people/omar"
+    got = world.sara.ok("DELETE", path) if off else world.sara.ok("PUT", path, {"role": "viewer"})
+    assert world.omar("POST", f"/api/social/shared/{code}/join").status_code == 404
+    assert got["invite"] is None and got["link"]["code"] == play, "the link to play stays"
+    assert world.omar.ok("POST", f"/api/social/shared/{play}/join")["role"] == "viewer"
+    assert world.omar.refused("POST", f"/api/playlists/{mix}/items", {"track": C, "slot": 1})[0] == 403
+    world.owner.ok("POST", f"/api/playlists/{mix}/items", {"track": C, "slot": 9})  # the others go on editing
+    again = link(world.sara, mix, "editor")["code"]
+    assert again != code
+    world.sara.ok("PUT", path, {"role": "viewer"})
+    assert link(world.sara, mix, "editor")["code"] == again, "nothing was taken away: the invite stays"
+    assert world.omar.ok("POST", f"/api/social/shared/{again}/join")["role"] == "editor", "a new invite is the owner's word"
+
+
 def test_stop_sharing_ends_everything_but_saved_copies(world, mix):
     code = link(world.sara, mix)["code"]
     edit = link(world.sara, mix, "editor")["code"]
@@ -221,6 +240,18 @@ def test_a_viewer_code_never_takes_editing_away(world, mix):
     world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix, 'editor')['code']}/join")
     assert world.omar.ok("POST", f"/api/social/shared/{link(world.sara, mix)['code']}/join")["role"] == "editor"
     assert world.sara.refused("POST", f"/api/social/shared/{link(world.sara, mix)['code']}/join")[0] == 409
+
+
+def test_an_edit_invite_is_still_to_be_joined_by_someone_who_only_listens(world, mix):
+    play, edit = link(world.sara, mix)["code"], link(world.sara, mix, "editor")["code"]
+
+    def joined(code):  # true: the page of that link offers no Join
+        return world.omar.ok("GET", f"/api/social/shared/{code}")["joined"]
+
+    world.omar.ok("POST", f"/api/social/shared/{play}/join")
+    assert (joined(play), joined(edit)) == (True, False)
+    world.omar.ok("POST", f"/api/social/shared/{edit}/join")
+    assert (joined(play), joined(edit)) == (True, True)
 
 
 def test_only_your_own_tapedeck_playlists_and_never_an_agent(world, mix):

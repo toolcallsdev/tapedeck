@@ -15,7 +15,7 @@ async function loadMe() {
     ME = me;
     drawMe();
     if (me.may && Object.values(me.may).includes(false)) route();  // drawn before it was known what they may do
-  } catch { /* the server is away: the next start asks again */ }
+  } catch { /* the server is away: asked again once it answers */ }
 }
 // The account button, in the top bar and at the head of the phone's pages.
 function drawMe() {
@@ -82,7 +82,7 @@ function loadWrapped() {
   wrappedLib = wrappedLib || new Promise((resolve, reject) => document.head.append(h("script", { src: "wrapped.js", onload: resolve, onerror: () => { wrappedLib = null; reject(new Error("Could not load your Wrapped")); } })));
   return wrappedLib;
 }
-const PROFILE = { period: "", years: [] };
+const PROFILE = { period: "", years: [], lists: 0 };  // lists: how many playlists you have; the page shows the last ones
 // The month menu: this month, then this year's earlier months, newest first ([label, "2026-12"]).
 function recapMonths(now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth() + 1;
@@ -104,16 +104,27 @@ function drawProfile(p) {
     catch (err) { toast(plainError(err), true); }
     finally { pick.disabled = false; pick.classList.remove("busy"); file.value = ""; }
   });
-  const s = p.stats, facts = [plural(p.playlists.length, "playlist"), s.downloads ? `${plural(s.downloads, "song")} downloaded` : null, s.streak_days > 1 ? `${s.streak_days} days in a row` : null];
+  PROFILE.lists = p.playlist_count - GONE.size;
+  const s = p.stats, lists = p.playlists.filter((l) => !GONE.has(l.id)), facts = [s.downloads ? `${plural(s.downloads, "song")} downloaded` : null, s.streak_days > 1 ? `${s.streak_days} days in a row` : null];
   const items = () => [["camera", p.avatar ? "Change photo" : "Add photo", () => file.click()], ["pencil-simple", "Edit name", () => editTitle(view.querySelector(".band h1"), p.display_name, "Display name", async (v) => { await api("/api/profile", { method: "PUT", body: { display_name: v } }); toast("Name saved"); await again(); })],
     ...(p.avatar ? [["trash", "Remove photo", async () => { try { await api("/api/profile/avatar", { method: "DELETE" }); await again(); } catch (err) { toast(plainError(err), true); } }]] : []), "hr", ["gear", "Settings", () => { location.hash = "#/settings"; }], ["clock-counter-clockwise", "Listening history", () => { location.hash = "#/library/history"; }]];
   const wrapped = h("section", { id: "wrapped", class: "wrapped" }), tops = h("div", {});
-  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: facts.filter(Boolean).join(" · "), controls: [moreButton(p.display_name, (a) => showMenu(a, items()))] }), file, wrapped, tops,
-    ...(p.playlists.length ? [h("section", { class: "shelf" }, sectionHead("Your playlists"), carousel(p.playlists.map((l) => card({ title: l.name }, [], l.name, { picture: mosaic(l.covers, 320), sub: plural(l.count, "song"), go: `#/my/${l.id}`, play: () => playUrl(`/api/my/playlists/${encodeURIComponent(l.id)}`, l.name), plays: () => !!current() && P.from === l.name, menu: (a) => openListMenu(a, l.id) }))))] : []),
+  view.replaceChildren(...band({ kind: ["Profile", p.role !== "person" ? ROLE[p.role] : null].filter(Boolean).join(" · "), title: p.display_name, picture: pick, tint: "#1d5c48", cls: "person", meta: [h("span", { id: "own-count", text: plural(PROFILE.lists, "playlist") }), ...facts.filter(Boolean).map((x) => ` · ${x}`)], controls: [moreButton(p.display_name, (a) => showMenu(a, items()))] }), file, wrapped, tops,
+    ...(lists.length ? [h("section", { class: "shelf" }, sectionHead("Your playlists"), carousel(lists.map((l) => card({ id: l.id, title: l.name }, [], l.name, { picture: mosaic(l.covers, 320), sub: plural(l.count, "song"), go: `#/my/${l.id}`, play: () => playUrl(`/api/my/playlists/${encodeURIComponent(l.id)}`, l.name), plays: () => !!current() && P.from === l.name, menu: (a) => openListMenu(a, l.id) }))))] : []),
     ...(p.recent && p.recent.length ? [h("section", { class: "listed" }, sectionHead("Recently played", "", h("a", { class: "more-link", href: "#/library/history" }, "Show all")), songs(p.recent.map((x) => x.track || x), { alone: true, from: "Recently played", head: false, end: (t, i) => h("span", { class: "time", text: ago(p.recent[i].ts) }) }))] : []));
   drawWrapped(wrapped, tops, PROFILE.period || recapMonths()[0][1]);
   const img = pick.querySelector("img");
   if (img) hueOf(img, p.avatar, (rgb) => { if (rgb) view.querySelectorAll(".band, .stick").forEach((el) => el.style.setProperty("--hue", css(rgb))); });
+}
+// A playlist deleted while Profile is open: its card goes, and the number at the top follows.
+function takeOffProfile(id) {
+  const count = $("#own-count");
+  if (count) count.textContent = plural(--PROFILE.lists, "playlist");
+  const el = [...view.querySelectorAll(".card")].find((x) => x.track && x.track.id === id);
+  if (!el) return;
+  const row = el.parentNode;
+  el.remove();
+  if (!row.childElementCount) row.closest(".shelf").remove();
 }
 // Wrapped for one period: This week · This month ▾ · This year ▾ (a year menu only when there is more than one).
 async function drawWrapped(host, tops, period) {
@@ -335,7 +346,7 @@ function vAdminUser(account) {
           toast(r.signed_out ? `Password changed. ${plural(r.signed_out, "device")} signed out.` : "Password changed");
           await refresh();
         }) }, h("div", { class: "form-2" }, labelled("Password", pw), h("button", { type: "submit", class: "pill" }, "Set password"))))
-          : u.you ? sect("Password", "", h("p", { class: "muted" }, "To change your own password, run this on the server: ", h("code", { text: `tapedeck account password ${u.account}` }))) : null,
+          : u.you ? sect("Password", "", h("p", { class: "muted" }, "To change your own password, run this in a terminal on the server: ", h("code", { text: u.password_command }))) : null,
       ], [mayBox(u, path, refresh), access.length ? sect("Access", "", box(...access)) : null, sessions ? devicesBox(u, sessions, path, refresh) : null]),
     ];
   }, { old: "" });
@@ -390,7 +401,7 @@ function vAdminDownloads() {
     const row = setRow({ failed: "warning", undone: "arrow-counter-clockwise", done: "check-circle" }[j.status] || "download-simple", j.label || "Private download", [j.by, done, ago(j.created), j.error].filter(Boolean).join(" · "),
       busy && j.total ? meter(j.done / j.total) : chip(j.status, { done: "ok", failed: "bad" }[j.status] || ""),
       j.can_undo ? twoClickButton("Undo", `Delete ${plural(j.added, "file")}`, "pill small danger", "arrow-counter-clockwise", async () => {
-        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); refresh(); } catch (err) { toast(plainError(err), true); }
+        try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); loadLibrary(); refresh(); } catch (err) { toast(plainError(err), true); }
       }) : null);
     row.classList.add(j.status);
     return row;

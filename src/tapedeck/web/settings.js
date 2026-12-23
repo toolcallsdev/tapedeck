@@ -39,14 +39,14 @@ async function vAllSettings() {
     prefs("Account", who,
       pref("Signed in as", null, value([me.username ? `@${me.username}` : null, ROLE[me.role]].filter(Boolean).join(" · ") || "Owner")),
       pref(me.server_name || "Server", null, value(location.origin, "mono")),
-      pref("Sign out of this browser", null, pillButton("Sign out", signOut, "ghost"))),
+      pref("Sign out of this browser", null, pillButton("Sign out", signOutHere, "ghost"))),
     prefs("Playback",
       pref("Autoplay", "When your music ends, keep playing songs like it", toggle(autoplayOn(), "Autoplay", setAutoplay)),
       pref("Show video songs in search", "Uploads and unreleased songs from YouTube, next to official ones", toggle(includeVideos(), "Show video songs in search", setIncludeVideos))),
     prefs("Recommendations",
       blockedRow(), plays, visitor,
       pref("Reset taste", "Forgets what you played, the songs you don't want and your first picks. Likes, playlists and downloads stay", twoClickButton("Reset", "Click again to reset", "pill small danger", "arrow-counter-clockwise", async () => {
-        try { const r = await api("/api/privacy/reset-taste", { method: "POST" }); dropFeedCache(); toast(`Reset your taste (${plural(r.removed || 0, "item")} removed)`); if (live()) vAllSettings(); } catch (err) { toast(plainError(err), true); }
+        try { const r = await api("/api/privacy/reset-taste", { method: "POST" }); dropPlays(); toast(`Reset your taste (${plural(r.removed || 0, "item")} removed)`); if (live()) vAllSettings(); } catch (err) { toast(plainError(err), true); }
       }))),
     audiobooksSection(),
     allowed("social") || isOwner() ? prefs("Friends",
@@ -57,7 +57,7 @@ async function vAllSettings() {
       isOwner() ? later(pref("Hidden songs, artists and albums"), api("/api/private"), (rules, row) => { say(row, rules.length ? `${rules.length.toLocaleString()} hidden from AI agents and friends` : "Nothing is hidden from AI agents and friends"); return pillLink("View", "#/settings/hidden", "ghost"); }) : null,
       isOwner() ? pref("What AI agents may do", "What they can read, and what they can start", pillLink("View", "#/settings/agents", "ghost")) : null,
       pref("Clear listening history", "Likes, playlists and downloads stay", twoClickButton("Clear", "Click again to clear", "pill small danger", "trash", async () => {
-        try { const r = await api("/api/history", { method: "DELETE" }); dropFeedCache(); toast(`Cleared ${plural(r.removed || 0, "play")}`); } catch (err) { toast(plainError(err), true); }
+        try { await api("/api/history", { method: "DELETE" }); dropPlays(); toast("Listening history cleared"); } catch (err) { toast(plainError(err), true); }
       })),
       pref("Export my data", "Your history, likes, playlists and rules in one JSON file", pillButton("Export", downloadExport, "ghost"))),
     prefs("Phone and library", ...pairRows(),
@@ -71,6 +71,12 @@ async function setVisitor(on) {
 function dropFeedCache() {
   SWR.delete("feed");
   try { localStorage.removeItem("tapedeck.swr.feed"); } catch { /* private mode */ }
+}
+// Plays left the history: so do they on Home, on Profile and in "Your top artists", which were made from them.
+function dropPlays() {
+  dropFeedCache();
+  SWR.delete("profile");
+  loadLibrary();
 }
 const INCLUDE_VIDEOS_KEY = "tapedeck_include_videos", AUTOPLAY_KEY = "tapedeck.autoplay";
 const saved = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
@@ -278,7 +284,7 @@ function navidromeSection(n, change) {
 function proxySection(p) {
   const state = (x) => (x.configured ? "In use for the catalog, covers and audio" : "Not set. A VPN that runs on the server is used by itself");
   const put = async (url) => { const r = await api("/api/proxy", { method: "PUT", body: { url } }); dropFeedCache(); toast(r.configured ? "Proxy saved and in use" : "Proxy cleared"); say(row, state(r)); };
-  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
+  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { locked: p.locked, mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
   const said = h("p", { class: "pref-said", role: "status", hidden: true }), input = row.querySelector("input");
   row.querySelector(".pref-e").append(act("", "Test", async () => { said.hidden = true; const r = await api("/api/proxy/test", { method: "POST", body: { url: input.value.trim() || null } }); said.textContent = r.detail; said.className = `pref-said ${r.ok ? "ok" : "bad"}`; said.hidden = false; }, "ghost"));
   return prefs("Proxy and VPN", row, said);
@@ -308,7 +314,7 @@ function pairRows() {
       const [made, qrcode] = await Promise.all([api("/api/pair", { method: "POST" }), loadQr()]);
       if (TOKEN !== asked) return;
       const ends = Date.now() + made.expires_in * 1000, left = h("span");
-      area.replaceChildren(qrSvg(qrcode, pairLink(made.code)), h("div", { class: "pair-side" }, h("p", { text: "Scan this in the phone app, or type the code:" }), h("p", { class: "mono pair-code", text: made.code.match(/.{1,4}/g).join("-") }), h("p", { class: "pair-left" }, icon("timer"), " ", left)));
+      area.replaceChildren(qrSvg(qrcode, pairLink(made.code)), h("div", { class: "pair-side" }, h("p", { text: "Scan this in the phone app" }), h("p", { class: "mono pair-code", text: made.code.match(/.{1,4}/g).join("-") }), h("p", { class: "pair-left" }, icon("timer"), " ", left)));
       const tick = () => {
         const s = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
         if (!area.isConnected || !s) clearInterval(timer);

@@ -84,13 +84,13 @@ async function setSharing(on) {
   } catch (err) { toast(err.message, true); return false; }
 }
 async function listenAlong(f) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const t = await api("/api/social/follow", { method: "POST", body: { id: f.id } });
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     if (jam.on) return toast("Leave the jam first", true);
     handoff.open(`#/listen-along/${t.host}?${new URLSearchParams({ token: t.token, origin: t.origin })}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // Friends and jams: the right panel on a wide window, a page on a phone. The jam (or how to start one) is on top.
 function friendsPanel() {
@@ -119,7 +119,7 @@ function friendRow(f) {
 }
 function vFriends() {
   fresh();
-  if (!PHONE()) { openRight("friends"); location.replace("#/discover"); return; }
+  if (!PHONE()) { openRight("friends"); moveOn("#/discover"); return; }
   view.replaceChildren(pageHead("Friends", { back: "#/discover" }), h("div", { id: "friends-page", class: "right-b friends-page" }));
   drawFriends();
   loadFriends();
@@ -136,12 +136,12 @@ const pageLink = (path) => location.origin + path;
 const localNote = () => isLocalHost() ? h("p", { class: "sheet-note" }, icon("warning"), "You opened Tapedeck at a local address, so these links only work on this computer. Open it at your server's network address first.") : null;
 const canBackrooms = () => !!SOCIAL.friends && SOCIAL.friends.backrooms === "ok";
 async function loadWithMe() {
-  const asked = TOKEN;
+  const asked = TOKEN, ask = SOCIAL.asking = api("/api/social/playlists");  // only the newest answer counts: an older one can come after it
   try {
-    const got = await api("/api/social/playlists");
-    if (TOKEN !== asked) return;
+    const got = await ask;
+    if (TOKEN !== asked || SOCIAL.asking !== ask) return;
     SOCIAL.withMe = got.with_me || [];
-  } catch { SOCIAL.withMe = []; }
+  } catch { if (SOCIAL.asking === ask) SOCIAL.withMe = []; }
 }
 const withMeHref = (p) => (p.id ? `#/my/${p.id}` : `#/shared/${encodeURIComponent(p.code)}`);
 
@@ -160,7 +160,11 @@ async function openShare(pid, name) {
   const what = [["none", "Off"], ["viewer", "Can play"], ["editor", "Can edit"]];
   function row(p) {
     const now = (s.people.find((x) => x.id === p.id) || {}).role || "none";
-    return personRow(p, null, choose(what, now, (v) => change(`/people/${encodeURIComponent(p.id)}`, v === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: v } }), `What ${p.name} can do`));
+    const pick = (v) => {
+      const invited = s.invite;  // taking editing away ends it, for the others who have it too
+      change(`/people/${encodeURIComponent(p.id)}`, v === "none" ? { method: "DELETE" } : { method: "PUT", body: { role: v } }, () => { if (invited && !s.invite) toast("The old invite to edit no longer works. Copy a new one for others"); });
+    };
+    return personRow(p, null, choose(what, now, pick, `What ${p.name} can do`));
   }
   function draw() {
     const shared = s.link || s.invite || s.people.length || s.backrooms.url;
@@ -193,13 +197,13 @@ const byLine = (p) => h("span", { class: "by" }, face(p, "small", ""), h("span",
 
 // #/shared/<code>: what a link opens. #/shared alone: everything shared with you is in Your Library.
 async function vShared(code) {
-  if (!code) { location.replace("#/library"); return; }
+  if (!code) { moveOn("#/library"); return; }
   const live = fresh(), at = `/api/social/shared/${encodeURIComponent(code)}`;
   view.replaceChildren(...loadingBand());
   try {
     const d = await api(at);
     if (!live()) return;
-    if (d.mine && d.playlist_id) { location.replace(`#/my/${d.playlist_id}`); return; }
+    if (d.mine && d.playlist_id) { moveOn(`#/my/${d.playlist_id}`); return; }
     const save = () => saveCopy(`${at}/copy`), covers = [...new Set(d.tracks.map((t) => t.cover).filter(Boolean))];
     const keep = async () => {
       try { const j = await api(`${at}/join`, { method: "POST" }); await loadPlaylists(); location.hash = `#/my/${j.playlist_id}`; } catch (err) { toast(err.message, true); }
@@ -214,6 +218,7 @@ const copyJoined = (d) => saveCopy(`/api/social/playlists/${encodeURIComponent(d
 async function leavePlaylist(d) {
   try {
     await api(`/api/social/playlists/${encodeURIComponent(d.id)}/membership`, { method: "DELETE" });
+    SOCIAL.withMe = SOCIAL.withMe.filter((p) => p.id !== d.id);
     await loadPlaylists();
     location.hash = PHONE() ? "#/library" : "#/discover";
     toast(`${d.name} is out of your library`);
@@ -236,6 +241,7 @@ function jamPlay(tracks, i) {
 function enterJam(state) {
   SOCIAL.elsewhere = null;
   handoff.detach();
+  newChoice();
   if (P.fetching) { P.fetchSeq += 1; P.fetching = P.playWhenFetched = false; }
   jam.enter(state);
 }
@@ -268,7 +274,7 @@ async function joinJam(code) {
     const state = await api("/api/jams/join", { method: "POST", body: { code } });
     if (TOKEN !== asked) return;
     SOCIAL.invites = SOCIAL.invites.filter((i) => i.code !== code);
-    if (location.hash.startsWith("#/jam/")) location.replace("#/discover");
+    if (location.hash.startsWith("#/jam/")) moveOn("#/discover");
     enterJam(state);
     toast(`You joined ${state.name}`);
     if (!PHONE()) openRight("queue");
@@ -358,20 +364,21 @@ async function openJamSheet() {
 function vJam(code) {
   fresh();
   const known = SOCIAL.invites.find((i) => i.code === code);
-  if (jam.on && jam.state.invite.code === code) { location.replace("#/discover"); return; }
+  if (jam.on && jam.state.invite.code === code) { moveOn("#/discover"); return; }
   view.replaceChildren(empty("users-three", known ? `Join ${known.name}?` : "Join this jam?", "One queue for everyone, and everyone hears the same second of the same song.", h("button", { type: "button", class: "pill primary", onclick: () => joinJam(code) }, "Join")));
 }
 
 // ---------- once a session ----------
 async function loadJams(first = false) {
-  const asked = TOKEN;
+  const asked = TOKEN, news = () => JSON.stringify([SOCIAL.invites, SOCIAL.elsewhere && [SOCIAL.elsewhere.id, SOCIAL.elsewhere.name]]);  // not the jam's clock
   try {
     const got = await api("/api/jams");
     if (TOKEN !== asked) return;
+    const was = news();
     SOCIAL.invites = got.invites || [];
-    // Back after a reload: straight in. With something else on, or a jam begun on another device: ask first.
-    if (!jam.on) { if (got.jam && first && P.i < 0) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
-    jamChanged();
+    // Back after a reload: straight in. With something else on, or on its way (a link was opened), or a jam begun on another device: ask first.
+    if (!jam.on) { if (got.jam && first && P.i < 0 && !handoff.on) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
+    if (first || news() !== was) jamChanged();  // asked every 10 s: with nothing new, the page is left alone
   } catch { /* an older server: no jams */ }
 }
 function startSocial() {

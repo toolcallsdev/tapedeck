@@ -4,7 +4,7 @@
 //! system's panel need no second version. How a book plays is `tapedeck_core::books`, the web player's rules.
 
 use crate::admin::Secret;
-use crate::app::{App, Load, Message, RightPanel, Route, SideFilter, signed_out, sleep};
+use crate::app::{App, Load, Message, RightPanel, Route, SideFilter, SIGNED_OUT, signed_out, sleep};
 use crate::covers::{PX_LARGE, PX_SHELF};
 use crate::sleep::Timer;
 use crate::theme as th;
@@ -632,7 +632,7 @@ impl App {
                 self.want_covers(covers.iter(), PX_SHELF, false)
             }
             // Audiobookshelf is off or slow, or this server is older: what is known so far stays.
-            Msg::Shelves(Err(e)) => if signed_out(&e) { self.update(Message::SignOut) } else { Task::none() },
+            Msg::Shelves(Err(e)) => if signed_out(&e) { self.session_over(SIGNED_OUT) } else { Task::none() },
             Msg::Page(id, r) => {
                 if self.route != Route::Book(id) {
                     return Task::none();
@@ -767,7 +767,7 @@ impl App {
             }
             Msg::Kept(mut r, Err((code, e))) => {
                 if signed_out(&e) {
-                    return self.update(Message::SignOut);
+                    return self.session_over(SIGNED_OUT);
                 }
                 // The book is gone, or a newer place was taken.
                 if code == 404 || self.books.known.get(&r.id).is_some_and(|k| k.taken > r.n) {

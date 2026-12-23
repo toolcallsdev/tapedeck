@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from starlette.testclient import TestClient
@@ -37,6 +38,39 @@ def test_agent_cannot_touch_privacy_history_events_or_undo(client):
     assert client.post("/api/events", headers=h(AGENT), json=ev).status_code == 403
     assert client.post("/api/jobs/1/undo", headers=h(AGENT)).status_code == 403
     assert client.post("/api/events", headers=h(OWNER), json=ev).status_code == 200
+
+
+def _report(client, song, event, **when):
+    track = {"video_id": song, "title": song, "artists": ["Band"], "duration": 240}
+    assert client.post("/api/events", headers=h(OWNER), json={"track": track, "event": event, **when}).status_code == 200
+
+
+def test_listens_that_waited_in_an_app_keep_the_time_they_happened(client):
+    """The iPhone app plays downloaded songs without a connection and hands everything in within a second once it has one."""
+    songs, start = [f"flightsong{n}" for n in range(5)], time.time() - 2 * 86400
+    for n, song in enumerate(songs):
+        _report(client, song, "play", at=start + n * 240)
+        _report(client, song, "finish", at=start + n * 240 + 216)
+    past = client.get("/api/history", headers=h(OWNER)).json()
+    assert [(e["video_id"], e["event"]) for e in past] == [(s, e) for s in reversed(songs) for e in ("finish", "play")]
+    assert past[-1]["ts"] == start and past[0]["ts"] == start + 4 * 240 + 216
+    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 20
+    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 20
+
+    def playing():
+        return client.get("/api/admin/now-playing", headers=h(OWNER)).json()["now_playing"]
+    assert playing() == [], "that flight is over"
+    began = time.time() - 100
+    _report(client, "stillplayin", "play", at=began)
+    assert [(p["track"]["video_id"], p["started"]) for p in playing()] == [("stillplayin", began)]
+
+
+def test_a_time_that_cannot_be_right_counts_as_now(client):
+    before = time.time()
+    for at in (before + 3600, 0, -5, before * 1000, 10**400, True, "yesterday", [before], None):
+        _report(client, "aaaaaaaaaaa", "play", at=at)
+    times = [e["ts"] for e in client.get("/api/history", headers=h(OWNER)).json()]
+    assert len(times) == 9 and all(before <= t <= time.time() for t in times)
 
 
 def test_private_artist_vanishes_from_agent_library_but_not_owner(client, tmp_path):

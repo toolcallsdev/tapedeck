@@ -3,12 +3,12 @@
 //! and the key-hint footer. Opens on a scrim over any screen.
 
 use super::{El, bare_field};
-use crate::app::{App, Load, Message, palette_input_id};
+use crate::app::{App, Load, Message, palette_input_id, pane_list_id};
 use crate::covers::{PX_LARGE, PX_SMALL};
 use crate::palette::{self, PItem, SearchSource};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
-use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
+use iced::widget::{Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text_input};
 use iced::{Background, Color, Length, Padding};
 use std::time::Instant;
 
@@ -176,7 +176,7 @@ impl App {
             }
             list = list.push(self.pane_row(i, it, i == sel, a));
         }
-        if items.is_empty() || matches!(self.search, Load::Loading) && items.len() <= 1 {
+        if items.is_empty() || matches!(self.search, Load::Failed(_)) || matches!(self.search, Load::Loading) && items.len() <= 1 {
             let msg = match &self.search {
                 Load::Loading => "Searching…".to_owned(),
                 Load::Failed(e) => format!("Search failed: {e}"),
@@ -184,6 +184,10 @@ impl App {
             };
             list = list.push(container(w::t(msg, th::BODY_SM, th::fade(th::TEXT_3, a))).padding([th::S12, th::ROW_PAD_X]));
         }
+        let list = scrollable(list)
+            .id(pane_list_id())
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden()))
+            .height(Length::Fill);
         if self.narrow() {
             return container(list).width(Length::Fill).height(Length::Fill).clip(true).into();
         }

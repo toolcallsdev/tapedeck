@@ -147,9 +147,15 @@ def cmd_get(a) -> None:
             scanned = True
         print(m, file=sys.stderr if m.startswith(("✗", "navidrome")) else sys.stdout)
 
-    job, done, failed = service.run_job(
-        tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, lost=lost,
-    )
+    made: list[int] = []
+    try:
+        job, done, failed = service.run_job(
+            tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, lost=lost, made=made.append,
+        )
+    except BaseException:  # Ctrl-C: nothing else would close the job, and a running one can't be undone
+        for job in made:
+            deck.log.update_job(job, status="failed", total=len(tracks) + len(lost), error="stopped before it finished")
+        raise
     if job:
         deck.log.update_job(
             job, status="failed" if failed and not done else "done", total=len(tracks) + len(lost), failed=len(failed),
@@ -168,7 +174,7 @@ def cmd_status(a) -> None:
     print(f"{deck.log.count() if deck.filter.owner else len(rows)} file(s) downloaded")
     for r in rows:
         if deck.filter.owner:
-            print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {r['path']}")
+            print(f"  job {r['job'] or '-'}  {(r.get('created') or '')[:19]}  {r['path']}")
         else:  # an agent isn't told the job, the time or the path
             print(f"  {r['title']} — {', '.join(r['artists'])}")
 
@@ -179,8 +185,8 @@ def cmd_undo(a) -> None:
     from . import service
     from .library import Log
     try:
-        service.undo_job(a.job, Log(), say=print)
-    except LookupError as e:
+        service.undo_job(a.job, Log(), say=print, scan=service._scan)  # a scan in the background would end with this process
+    except (LookupError, service.Conflict) as e:
         raise SystemExit(str(e)) from e
 
 
@@ -225,13 +231,15 @@ def cmd_token(a) -> None:
     if a.init:
         if scope() != "owner":
             raise SystemExit("token setup is owner-only")
-        text = path.read_text() if path.exists() else ""
+        text = before = path.read_text(encoding="utf-8-sig") if path.exists() else ""
         added = []
         for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
+            # An empty one is not set, and must not stay above the real one: the desktop app reads the first.
+            text = re.sub(rf"^(?:export\s+)?{name}=[ \t\"']*(?:\n|\Z)", "", text, flags=re.MULTILINE)
             if not re.search(rf"^(?:export\s+)?{name}=\S", text, re.MULTILINE):
                 text = text.rstrip("\n") + f"\n{name}={secrets.token_urlsafe(24)}\n"
                 added.append(name)
-        if added or not path.exists():
+        if text != before or not path.exists():
             _write_env_atomic(path, text.lstrip("\n"))
         else:
             os.chmod(path, 0o600)
@@ -316,6 +324,14 @@ def cmd_account(a) -> None:
 
     def encrypted(name: str) -> bool:
         return Store(account=name).encrypted
+    if a.name and a.action in ("password", "remove"):
+        # NAME is the username, or the account's own name: that one stays when the username changes, and someone new can
+        # have the old username since.
+        name = a.name.strip().lower()
+        a.name = store.account_for_username(name) or name
+        if a.name != name and name in ("owner", *(r["name"] for r in store.accounts())):
+            raise SystemExit(f"{name!r} is two people: {name} (login: {store.login_for(name) or 'none'}) and {a.name} (login: {name}). "
+                             "Use the name only one of them has. Nothing was changed")
     if a.action == "add":
         if not a.name:
             raise SystemExit("usage: tapedeck account add NAME")
@@ -349,9 +365,12 @@ def cmd_account(a) -> None:
         store.set_login(a.name, user, pw, current, a.forget_history)
         print(f"{a.name} signs in as {user!r}; their other devices were signed out")
     elif a.action == "remove":
+        if a.name == "owner":
+            raise SystemExit("the owner can't be removed")
+        login = store.login_for(a.name) if a.name else None
         if not a.name or not store.remove_account(a.name):
             raise SystemExit(f"no account {a.name!r}")
-        print(f"{a.name} removed; their login and devices no longer work")
+        print(f"{a.name}{f' (login: {login})' if login not in (None, a.name) else ''} removed; their login and devices no longer work")
     else:
         print(f"  owner  (login: {store.login_for('owner') or 'none yet: tapedeck account password owner'}"
               f"{', encrypted history' if encrypted('owner') else ''})")
@@ -429,5 +448,5 @@ def main(argv: list[str] | None = None) -> None:
         p.error("search needs a query or --spotify LINK")
     try:
         a.fn(a)
-    except (LookupError, PermissionError, ValueError) as e:
+    except (LookupError, OSError, ValueError) as e:  # OSError: no permission, or YouTube Music didn't answer
         raise SystemExit(str(e)) from e

@@ -1,6 +1,6 @@
 // TapeDeck Service Worker: network-first app shell (cache when offline or slow), bounded cache-first covers.
 // v2: v1 served a stale shell after updates and kept covers under URLs that held the session token.
-const SHELL_CACHE = "tapedeck-shell-v5";
+const SHELL_CACHE = "tapedeck-shell-v6";
 const COVER_CACHE = "tapedeck-covers-v2";
 const SHELL_WAIT_MS = 2500;
 const COVER_MAX = 150;
@@ -8,16 +8,16 @@ let page = "";  // where the page open now came from: "net", "cache", or not kno
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/style.css",
-  "/icons.css",
+  "/style.css?v=2",
+  "/icons.css?v=2",
   "/ui.js",
-  "/handoff.js",
+  "/handoff.js?v=2",
   "/people.js",
   "/jam.js",
   "/social.js",
   "/settings.js",
   "/books.js",
-  "/app.js",
+  "/app.js?v=2",
   "/wrapped.js",
   "/manifest.webmanifest",
   "/Geist-Regular.woff2",
@@ -91,7 +91,10 @@ self.addEventListener("fetch", (event) => {
   // app.js. If the server is slow (bad Wi-Fi) or unreachable, the cached copy answers after SHELL_WAIT_MS.
   let saved = Promise.resolve();
   const net = fetch(req).then((resp) => {
-    if (resp.ok) saved = caches.open(SHELL_CACHE).then((c) => c.put(req, resp.clone())).catch(() => {});
+    if (resp.ok) {
+      const copy = resp.clone();  // before the page takes the answer: after that it can't be cloned
+      saved = caches.open(SHELL_CACHE).then((c) => c.put(req, copy)).catch(() => {});
+    }
     return resp;
   });
   event.waitUntil(net.then(() => saved, () => {}));

@@ -169,7 +169,7 @@ def test_proxy_config_validation_masking_persistence_and_hot_reload(client, tmp_
     # Initially unconfigured
     r = client.get("/api/proxy", headers=h(OWNER))
     assert r.status_code == 200
-    assert r.json() == {"configured": False, "url": None, "has_password": False, "scheme": None}
+    assert r.json() == {"configured": False, "url": None, "has_password": False, "scheme": None, "locked": False}
     st = client.get("/api/status", headers=h(OWNER)).json()
     assert st["proxy_configured"] is False
     assert st["proxy_url"] is None
@@ -218,7 +218,7 @@ def test_a_saved_proxy_reaches_an_import_or_download_that_is_already_running(cli
     used = []
 
     class Net:
-        status_code, reason, text = 200, "OK", "{}"
+        status_code, reason, text, content = 200, "OK", "{}", b"{}"
 
         def request(self, method, url, **kw):
             used.append((kw["proxies"] or {}).get("https"))

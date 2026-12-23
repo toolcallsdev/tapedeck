@@ -310,7 +310,18 @@ esac
         except ProcessLookupError:
             pass
 
-        # 3. Uninstall stops server, removes integration files, keeps user data & desktop app unit
+        # 3. An update while the drive with the music folder is not connected (nothing can be created there) still ends
+        # with a running server, and keeps the folder.
+        (tmp_path / "usb").write_text("")
+        away = first_env.replace(f"TAPEDECK_LIBRARY={home / 'Music' / 'Tapedeck'}\n", f"TAPEDECK_LIBRARY={tmp_path / 'usb' / 'Music'}\n")
+        assert away != first_env
+        env_file.write_text(away, encoding="utf-8")
+        r3 = subprocess.run(["/bin/sh", str(SCRIPT)], env=env_update, capture_output=True, text=True, check=False, timeout=45)
+        assert _health_ok(port), f"the update left the server off (exit {r3.returncode}):\n{r3.stderr}"
+        assert r3.returncode == 0 and str(tmp_path / "usb" / "Music") in r3.stderr
+        assert env_file.read_text(encoding="utf-8") == away
+
+        # 4. Uninstall stops server, removes integration files, keeps user data & desktop app unit
         u = subprocess.run(
             ["/bin/sh", str(SCRIPT), "--uninstall"], env=env, capture_output=True, text=True, check=False, timeout=20,
         )
@@ -1209,6 +1220,7 @@ const books = { on: false };
 const current = () => null;
 const sleepTick = () => {};
 const resumeStopped = () => {};
+const TOKEN = "";  // nobody is signed in: nothing of theirs to ask for again
 const reachable = async () => true;
 const route = () => (++routed);
 const checkSetup = () => (++setupChecked);
@@ -1228,6 +1240,12 @@ const nodes = {
   "#fs": { hidden: true },
 };
 const $ = (sel) => nodes[sel];
+let failEl = null;  // the error on the page, once it has failed
+const view = {
+  querySelector(sel) {
+    return sel.includes(".empty.err") ? failEl : null;
+  },
+};
 const document = { body: { classList: { toggle() {} } } };
 const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, writable: true, configurable: true });
 const setHost = (hostname) => Object.defineProperty(globalThis, "location", { value: { hostname }, writable: true, configurable: true });
@@ -1283,13 +1301,8 @@ const desktopTimerStarted = intervals > beforeDesktop;
 const desktopMsg = nodes["#offline-msg"].textContent;
 
 // Desktop failed() adds .err to .empty and checkHealth() re-routes desktop failed views
-const failEl = failed(new Error("Failed to fetch"), () => {});
+failEl = failed(new Error("Failed to fetch"), () => {});
 const failedHasErrClass = failEl.classList.has("empty") && failEl.classList.has("err");
-const view = {
-  querySelector(sel) {
-    return sel.includes(".empty.err") ? failEl : null;
-  },
-};
 (async () => {
   await checkHealth();
   const desktopAutoRouted = routed === 1 && nodes["#offline"].hidden === true;

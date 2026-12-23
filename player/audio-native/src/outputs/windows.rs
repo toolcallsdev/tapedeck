@@ -1,6 +1,7 @@
 //! Windows: WASAPI ends the stream with an error the moment its device goes, and that error wakes the output thread
 //! (`open_stream`). Then the list of connected outputs says whether the device is gone or only changed its format.
 use super::{Look, Output};
+use crate::{CHANNELS, FRONT};
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::thread::Thread;
 
@@ -40,7 +41,12 @@ impl Watch {
         self.opened.as_ref()
     }
 
-    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
+    /// WASAPI ends the stream itself when the device changes its format.
+    pub fn outgrown(&self) -> bool {
+        false
+    }
+
+    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig, [usize; CHANNELS])> {
         let is = |d: &cpal::Device| d.name().is_ok_and(|n| n == name);
         let default = || host.default_output_device().filter(is);
         let listed = || host.output_devices().ok()?.find(is);
@@ -48,6 +54,6 @@ impl Watch {
         let config = crate::output_config(&device).inspect_err(|e| eprintln!("can't open the speaker {name}: {e}")).ok()?;
         self.opened = Some(named(name.to_owned()));
         self.changed = true;
-        Some((device, config))
+        Some((device, config, FRONT))
     }
 }

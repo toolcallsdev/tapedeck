@@ -33,8 +33,8 @@ class NotThere(Exception):
 
 def _transient(e: BaseException | None) -> bool:
     """A failure that says nothing about the song: no connection, a timeout, a rate limit or server error (429, 5xx),
-    or an HTML error page where JSON was expected (ytmusicapi parses the body before it checks the status, so those
-    arrive as JSONDecodeError). ytmusicapi raises YTMusicServerError for every status from 400; 400 and 404 mean the
+    or a web page where JSON was expected (sent as a refusal it arrives as requests.HTTPError, see ytm.py; sent with a
+    200, as JSONDecodeError). ytmusicapi raises YTMusicServerError for every status from 400; 400 and 404 mean the
     thing isn't there."""
     import json
 

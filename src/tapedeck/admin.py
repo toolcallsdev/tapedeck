@@ -7,13 +7,16 @@ below your own rank, and give only a role below your own.
 import importlib.metadata
 import logging
 import math
+import os
 import platform
 import re
+import shlex
+import sys
 from datetime import datetime
 from functools import cached_property
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
-from . import __version__, avatar, config, live, navidrome, sealed
+from . import __version__, avatar, live, navidrome, sealed
 from .models import UNTITLED
 from .privacy import Filter
 from .service import BadRequest, Deck, NotFound, clamp
@@ -43,6 +46,20 @@ def device_name(ua: str) -> str | None:
     return m[0] if m else None
 
 
+def password_command(account: str) -> str:
+    """What sets someone's own password, for a terminal on this computer. The desktop app keeps its server in a folder of its
+    own (with a RUNTIME.json) and puts no `tapedeck` on the PATH, so there it is that folder's Python."""
+    args = ["account", "password", account]
+    if not Path(sys.prefix, "RUNTIME.json").is_file():
+        return shlex.join(["tapedeck", *args])
+    args = [sys.executable, "-I", "-c", "from tapedeck.cli import main; main()", *args]
+    if sys.platform != "win32":
+        return shlex.join(args)
+    # The server runs as pythonw, which can't ask anything. In this form it works in PowerShell and in the old Command Prompt.
+    args[0] = args[0].replace("pythonw.exe", "python.exe")
+    return 'powershell -Command "& ' + " ".join("'" + a.replace("'", "''") + "'" for a in args) + '"'
+
+
 class Admin:
     """What the owner or an admin can see and do. Raises PermissionError for everyone else."""
 
@@ -65,6 +82,8 @@ class Admin:
                 "can": self._can(u)} for u in self.store.people()]
         for u in out:
             del u["avatar_version"]
+            if u["you"]:
+                u["password_command"] = password_command(u["account"])
         return sorted(out, key=lambda u: (-RANK[u["role"]], u["display_name"].lower(), u["account"]))
 
     def create(self, data: dict) -> dict:
@@ -230,7 +249,8 @@ class Admin:
     def overview(self) -> dict:
         """The dashboard in one answer. Slow things are looked up in the background and waited for only briefly."""
         now = live.now()
-        disks = self._live.disks.get(wait=1)[0] or {"library_disk": None, "data_disk": None, "same_disk": False}
+        disks = self._live.disks.get(wait=1)[0] or {"library_path": os.environ.get("TAPEDECK_LIBRARY") or None,
+                                                    "library_disk": None, "data_disk": None, "same_disk": False}
         folder, measured, measuring = self._live.folder.get()
         nd = {"reachable": None, "version": None, "scanning": None, "songs": None, "last_scan": None, "error": None}
         if configured := navidrome.configured():
@@ -238,17 +258,13 @@ class Admin:
         folders = [PurePath(p).parent for p in self.deck.log.paths()]  # <music>/Album artist/Album/Song.m4a
         totals, busy = self.store.totals(now), self.deck.log.busy(now - 86400)
         busy["running"] += totals.pop("importing")
-        try:
-            path = str(config.library())
-        except SystemExit:  # no library is set
-            path = None
         health = self.deck.runtime.streams.health_snapshot()
         return {
             "server": {"version": __version__, "yt_dlp": importlib.metadata.version("yt-dlp"),
                        "python": platform.python_version(),
                        "system": {"Darwin": "macOS"}.get(platform.system(), platform.system()),
                        "started": self._live.started, "uptime": max(0, int(now - self._live.started))},
-            "storage": {"library_path": path, **disks, "database_bytes": self.store.database_bytes(),
+            "storage": {**disks, "database_bytes": self.store.database_bytes(),
                         **(folder or {"library_bytes": None, "library_files": None, "missing": None}),
                         "measured": measured, "measuring": measuring},
             "counts": {"songs": len(folders), "albums": len(set(folders)), "artists": len({f.parent for f in folders}),

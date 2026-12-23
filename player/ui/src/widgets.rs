@@ -785,7 +785,7 @@ impl iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> for PopupO
     ) {
         let b = layout.bounds();
         self.pop.step(event, shell);
-        if let iced::Event::Mouse(mouse::Event::ButtonPressed(_)) = event
+        if let iced::Event::Mouse(mouse::Event::ButtonPressed(_)) | iced::Event::Touch(iced::touch::Event::FingerPressed { .. }) = event
             && !cursor.is_over(b)
         {
             shell.publish(self.dismiss.clone());
@@ -898,7 +898,8 @@ pub fn fmt_time(s: f64) -> String {
 
 /// `1 hr 4 min` / `19 min`, as the Queue header shows it.
 pub fn fmt_total(secs: u64) -> String {
-    let (h, m) = (secs / 3600, ((secs % 3600) as f64 / 60.0).round() as u64);
+    let mins = (secs as f64 / 60.0).round() as u64;
+    let (h, m) = (mins / 60, mins % 60);
     if h > 0 { format!("{h} hr {m} min") } else { format!("{m} min") }
 }
 
@@ -937,6 +938,8 @@ mod tests {
         assert_eq!(fmt_time(-3.0), "0:00");
         assert_eq!(fmt_total(19 * 60 + 10), "19 min");
         assert_eq!(fmt_total(3600 + 4 * 60), "1 hr 4 min");
+        assert_eq!(fmt_total(3570), "1 hr 0 min");
+        assert_eq!(fmt_total(7199), "2 hr 0 min");
     }
 
     #[test]

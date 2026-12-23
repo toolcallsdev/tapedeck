@@ -143,10 +143,10 @@ async function playBook(id, from = null) {
   // Play first, then the jump: a chapter chosen now wins over the place another app went on to (catchUp).
   if (bookPlays(id)) { if (audio.paused || audio.error) togglePlay(); if (from != null) books.seek(from); return; }
   handoff.detach();
-  const asked = TOKEN, mine = ++bookAsk, q = P.queue, i = P.i - P.movedOn;
+  const asked = TOKEN, last = newChoice(), mine = ++bookAsk, q = P.queue, i = P.i - P.movedOn;
   try {
     const b = await api(`/api/books/${id}`);
-    if (TOKEN !== asked || mine !== bookAsk || P.queue !== q || P.i - P.movedOn !== i || jam.on || handoff.following) return;  // something else was chosen meanwhile
+    if (!last() || mine !== bookAsk || P.queue !== q || P.i - P.movedOn !== i || jam.on || handoff.following) return;  // something else was chosen meanwhile
     if (!b.files.length) return toast(`${b.title} has no audio`, true);
     b.told = b.place ? b.place.at : 0;
     b.fresh = true;  // the server was asked just now (openBook)

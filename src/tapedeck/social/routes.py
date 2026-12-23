@@ -50,7 +50,7 @@ async def settings(request):
 
 async def now(request):
     data = await _body(request)
-    return await _answer(request, lambda s, me: s.listening.report(me, data.get("now")))
+    return await _answer(request, lambda s, me: s.listening.report(me, data.get("now"), server._player(request, data)))
 
 
 # ---- shared playlists ------------------------------------------------------------------------

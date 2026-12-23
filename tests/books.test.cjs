@@ -159,7 +159,7 @@ function page() {
   const P = { queue: [], i: -1, movedOn: 0 }, B = { on: false, book: null, moves: 0, sought: [], held: [], hold(v) { this.held.push(v); }, seek(s) { this.sought.push(s); }, flush() { w.flushed = (w.flushed || 0) + 1; } };
   const api = (url, opts = {}) => { w.calls.push([opts.method || "GET", url, opts.body]); const a = w.answers[`${opts.method || "GET"} ${url}`]; return typeof a === "function" ? a() : a instanceof Error ? Promise.reject(a) : Promise.resolve(a || {}); };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
-    toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
+    toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
     fetch: (url, o) => { w.calls.push(["CLOSE", url, JSON.parse(o.body)]); return Promise.resolve(); }, setTimeout: (fn) => (w.timers.push(fn), w.timers.length), clearTimeout() {} };
   vm.runInNewContext(`${code}\nObject.assign(this, { playBook, catchUp, keepPlace, sendAgain, tellPlace, forgetUnsent, closeBooks, UNSENT });`, box);
   const book = (at, more = {}) => ({ id: "b1", title: "Alice", duration: 250, files: [{ start: 0, duration: 250 }], chapters: [], place: at == null ? null : { at, finished: false, updated: 1 }, ...more });
@@ -346,10 +346,10 @@ function deck() {
   };
   const P = { queue: [], i: -1, movedOn: 0 };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, navigator: {}, console, queueMicrotask, audio, P, api, REPEAT: "off", TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
-    toast() {}, plainError: (e) => e.message, recordSkip() {}, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
+    toast() {}, plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
     current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { s.at = JSON.parse(o.body).at; return {}; } };
   const toggle = app.match(/^const togglePlay = .*$/m)[0];
-  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${toggle}
+  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
     const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
     Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
   const settle = async () => { for (let k = 0; k < 8; k++) await later(); };

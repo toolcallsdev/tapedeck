@@ -1153,7 +1153,7 @@ fn the_sleep_timer_stops_at_the_end_of_the_chapter() {
     r.say(Message::TogglePlay);
     assert!(r.d.app.audio_playing() && r.d.app.book_on().is_some());
     // A timed one fades and stops as it does for a song.
-    r.d.app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+    r.d.app.sleep = Some(Timer::At(SystemTime::now() - Duration::from_millis(1)));
     r.listen(0.25);
     assert!(!r.d.app.audio_playing() && r.d.app.sleep.is_none());
     // An episode without chapters stops at its own end.

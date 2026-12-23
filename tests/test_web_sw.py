@@ -1,4 +1,4 @@
-"""The service worker: a page and its scripts come from the same place (tests/sw.test.cjs)."""
+"""The service worker: a page and its scripts come from the same place, and the kept copy is the last one used (tests/sw.test.cjs)."""
 import shutil
 import subprocess
 from pathlib import Path

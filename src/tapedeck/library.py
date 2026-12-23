@@ -263,31 +263,34 @@ class Log:
     def have(self, video_id: str) -> Path | None:
         """The newest copy that is still there: a song can have one in an earlier music folder too."""
         rows = self.db.execute("SELECT path FROM files WHERE video_id=? ORDER BY rowid DESC", (video_id,)).fetchall()
-        return next((Path(r[0]) for r in rows if Path(r[0]).exists()), None)
+        return next((Path(r[0]) for r in rows if os.path.exists(r[0])), None)  # Path.exists raises for a folder we can't open
 
-    def add(self, job: int, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
+    def add(self, job: int | None, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
         m = meta or {}
         copies = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchall()
         self.db.executemany("DELETE FROM files WHERE path=?",  # this file takes the place of a lost one
-                            [(r[0],) for r in copies if not Path(r[0]).exists()])
+                            [(r[0],) for r in copies if not os.path.exists(r[0])])
         self.db.execute("""INSERT OR REPLACE INTO files (job, video_id, spotify_id, path, created, title, artist, album,
                            album_id, cover) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                         (job, video_id, spotify_id, str(path), datetime.now(UTC).isoformat(), m.get("title"),
                          m.get("artist"), m.get("album"), m.get("album_id"), m.get("cover")))
         self.db.commit()
 
-    def moved(self, video_id: str, path: Path) -> None:
-        """The file recorded for this song, if there is one, is at `path` now. It still belongs to the job that made it."""
-        self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
-                        (str(path), video_id))
+    def moved(self, video_id: str, path: Path) -> bool:
+        """The file recorded for this song is at `path` now. It still belongs to the job that made it. False when none is."""
+        cur = self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
+                              (str(path), video_id))
         self.db.commit()
+        return cur.rowcount > 0
 
     def job_files(self, job: int) -> list[Path]:
         return [Path(r[0]) for r in self.db.execute("SELECT path FROM files WHERE job=?", (job,))]
 
-    def forget_job(self, job: int) -> None:
-        self.db.execute("DELETE FROM files WHERE job=?", (job,))
-        self.db.execute("UPDATE jobs SET status='undone' WHERE id=?", (job,))
+    def forget_job(self, job: int, keep: list[Path] | tuple = ()) -> None:
+        """It is undone, but for the files in `keep`: with those it can be undone again."""
+        self.db.execute(f"DELETE FROM files WHERE job=? AND path NOT IN ({','.join('?' * len(keep))})", (job, *map(str, keep)))
+        if not keep:
+            self.db.execute("UPDATE jobs SET status='undone' WHERE id=?", (job,))
         self.db.commit()
 
     def recent(self, n: int = 10) -> list[tuple]:

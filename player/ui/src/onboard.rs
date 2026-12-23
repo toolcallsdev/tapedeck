@@ -15,8 +15,8 @@ use tapedeck_core::{ImportStarted, MyPlaylist, Pick, TasteSuggest, Track};
 
 /// Steps in the progress dots.
 pub const STEPS: usize = 6;
-/// What the welcome calls the computer Tapedeck runs on.
-const THIS: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+/// What the app calls the computer it runs on.
+pub(crate) const THIS: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 /// How often the playlists step re-reads an import that is still matching songs.
 pub const IMPORT_POLL_MS: u64 = 1500;
 /// Reads of an import before the step stops watching it (about ten minutes); it keeps filling on the server.
@@ -218,6 +218,14 @@ impl Onboarding {
             && self.polls < IMPORT_POLL_MAX
     }
 
+    /// The server refused the link (nothing was ever read of a playlist): the steps after the playlists step say so.
+    pub fn refused(&self) -> Option<String> {
+        match &self.import {
+            Some(Load::Failed(e)) if self.polls == 0 => Some(cant_import(e)),
+            _ => None,
+        }
+    }
+
     /// The line under the taste field.
     pub fn picks_line(&self) -> String {
         match self.picks.len() {
@@ -232,6 +240,10 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn cant_import(why: &str) -> String {
+    format!("Can't import that link: {why}")
+}
+
 impl App {
     /// The onboarding's own messages (steps 3 to 6, and a replay).
     pub(crate) fn onboard(&mut self, m: Msg) -> Task<Message> {
@@ -243,11 +255,20 @@ impl App {
             return self.enter_step(step);
         }
         if let Msg::Answer(from, m) = m {
-            // An import goes on without the welcome, which may have closed by now: its playlist is in Your Library either way.
-            let made = matches!(*m, Msg::Imported(Ok(_))) && self.client.token().is_some();
-            let list = if made { self.reload_playlists() } else { Task::none() };
-            let step = if self.onboarding.as_ref().is_some_and(|o| o.id == from) { self.onboard(*m) } else { Task::none() };
-            return Task::batch([step, list]);
+            // An import goes on without the welcome, which may have closed by now: its playlist is in Your Library either way,
+            // and why a link was refused is said either way.
+            let open = self.onboarding.as_ref().is_some_and(|o| o.id == from);
+            let import = match &*m {
+                Msg::Imported(_) if self.client.token().is_none() => Task::none(),
+                Msg::Imported(Ok(s)) => {
+                    self.imports.insert(s.id.clone(), s.clone()); // its page says what was left out
+                    self.reload_playlists()
+                }
+                Msg::Imported(Err(e)) if !open => self.toast(cant_import(e)),
+                _ => Task::none(),
+            };
+            let step = if open { self.onboard(*m) } else { Task::none() };
+            return Task::batch([step, import]);
         }
         let Some(o) = self.onboarding.as_mut() else { return Task::none() };
         let c = self.client.clone();
@@ -267,8 +288,13 @@ impl App {
                             answer(Msg::Seeded(r))
                         }));
                     }
-                    // Continue with a pasted link starts the import; it keeps going on the next steps.
-                    Step::Playlists if !skip && o.import.is_none() && !o.link.trim().is_empty() => {
+                    // Continue with a pasted link starts its import, unless that one is running, done, or broke off half way (Return in the
+                    // field tries that again); it keeps going on the next steps.
+                    Step::Playlists
+                        if !skip
+                            && !o.link.trim().is_empty()
+                            && (o.import.is_none() || o.refused().is_some() || o.imported.as_deref() != Some(o.link.trim())) =>
+                    {
                         tasks.push(self.onboard(Msg::Import));
                     }
                     Step::Done => return self.onboard(Msg::Finish),
@@ -374,7 +400,7 @@ impl App {
                     c.import_playlist(&link, None).await.map_err(|e| match e {
                         // The server allows one import per person at a time (and a few on the server).
                         tapedeck_core::Error::Said(409, _) => {
-                            "Another playlist is still importing. Wait for it to finish, then press Return again.".to_owned()
+                            "Another playlist is still importing. Wait for it to finish, then try this link again.".to_owned()
                         }
                         e => err(e),
                     })
@@ -647,7 +673,7 @@ pub fn field_style(_: &Theme, status: text_input::Status) -> text_input::Style {
 }
 
 /// A field label (12.5 / 500, text-2) with the field under it.
-pub fn labeled<'a, M: 'a>(label: &'a str, field: impl Into<Element<'a, M>>) -> Element<'a, M> {
+pub fn labeled<'a, M: 'a>(label: impl iced::widget::text::IntoFragment<'a>, field: impl Into<Element<'a, M>>) -> Element<'a, M> {
     column![t(label, th::LABEL, th::TEXT_2), field.into()].spacing(th::LABEL_GAP).into()
 }
 
@@ -727,7 +753,7 @@ pub fn account_art<'a, M: 'a>(username: &str) -> Element<'a, M> {
         ..Default::default()
     });
     let shown = if name.is_empty() { "Your username".to_owned() } else { name };
-    let device = |glyph: char, title: &'a str, sub: &'a str| -> Element<'a, M> {
+    let device = |glyph: char, title: String, sub: &'a str| -> Element<'a, M> {
         row![ico(glyph, th::ICON, th::TEXT_2), column![t(title, th::TITLE, th::TEXT), t(sub, th::SECONDARY, th::TEXT_2)]]
             .spacing(th::S12)
             .align_y(iced::Center)
@@ -735,9 +761,9 @@ pub fn account_art<'a, M: 'a>(username: &str) -> Element<'a, M> {
             .into()
     };
     let card = container(column![
-        device(icon::LAPTOP, "This Mac", "Signs in by itself"),
+        device(icon::LAPTOP, format!("This {THIS}"), "Signs in by itself"),
         container(line(Length::Fill, Length::Fixed(th::LINE_W))).padding([0.0, th::S16]),
-        device(icon::DEVICE_MOBILE, "Your phone, other computers", "Sign in with this username"),
+        device(icon::DEVICE_MOBILE, "Your phone, other computers".into(), "Sign in with this username"),
     ])
     .width(th::ACCOUNT_CARD_W)
     .style(|_| container::Style { background: Some(th::PANEL.into()), border: th::border(th::LINE, th::R_BOX), ..Default::default() });
@@ -763,10 +789,11 @@ pub fn progress_line<'a, M: 'a>(label: String, stage: &'a str, frac: f32, done: 
         .align_y(iced::Center);
     let frac = frac.clamp(0.0, 1.0);
     let rail = row![
-        container(Space::new()).width(Length::FillPortion((frac * 1000.0) as u16)).height(th::RAIL_THIN).style(fill(
+        // Never 0: a part of 0 is laid out over the whole width, and the bar shows the opposite.
+        container(Space::new()).width(Length::FillPortion(((frac * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(
             if done { th::ACCENT } else { th::TEXT_2 }
         )),
-        container(Space::new()).width(Length::FillPortion(((1.0 - frac) * 1000.0) as u16)).height(th::RAIL_THIN).style(fill(th::RAIL)),
+        container(Space::new()).width(Length::FillPortion((((1.0 - frac) * 1000.0) as u16).max(1))).height(th::RAIL_THIN).style(fill(th::RAIL)),
     ];
     column![head, rail].spacing(th::S8).into()
 }

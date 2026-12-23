@@ -5,6 +5,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 (agents). /mcp always runs in agent scope, whichever token is used. Media players can't set headers, so
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
+import asyncio
 import base64
 import contextlib
 import hmac
@@ -61,7 +62,7 @@ from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     COVERS_KEPT,
 )
 from .covers import cover_url as _cover_url
-from .live import Live
+from .live import Live, music_drive_answers
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .social import Social
@@ -73,6 +74,7 @@ from .store import (
     close_all_thread_conns,
     close_thread_conns,
 )
+from .ytm import _is_upstream_error
 
 logger = logging.getLogger("tapedeck")
 
@@ -103,7 +105,8 @@ _DEFAULT_COVERS._failed_ref = lambda: _cover_failed
 
 
 class _YtDlpErrorMiddleware:
-    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+    """Translate yt_dlp DownloadError/ExtractorError to 502, and ytmusicapi's YTMusicServerError to 502 or 404, without
+    importing either at startup."""
 
     def __init__(self, app):
         self.app = app
@@ -115,11 +118,14 @@ class _YtDlpErrorMiddleware:
         try:
             await self.app(scope, receive, send)
         except Exception as exc:
-            if _is_ytdlp_error(exc):
+            refused = any(c.__name__ == "YTMusicServerError" for c in type(exc).__mro__)
+            if _is_ytdlp_error(exc) or (refused and _is_upstream_error(exc)):
                 resp = _upstream(Request(scope, receive), exc)
-                await resp(scope, receive, send)
-                return
-            raise
+            elif refused:
+                resp = JSONResponse({"error": "YouTube Music doesn't have this anymore."}, 404)
+            else:
+                raise
+            await resp(scope, receive, send)
 
 
 def _is_ytdlp_error(exc: BaseException) -> bool:
@@ -142,6 +148,7 @@ class _CachedStaticFiles(StaticFiles):
                 resp.headers["Cache-Control"] = "no-cache"
             elif p.endswith((".js", ".css")):
                 # Not versioned in their URLs: revalidate (a cheap 304) so a new index.html never meets an old app.js.
+                # (The ?v=2 on some is only for the service worker of 0.5.2; releases don't raise it.)
                 resp.headers["Cache-Control"] = "no-cache"
         return resp
 
@@ -627,13 +634,24 @@ def r_autoplay(request):
     return ok(deck(request).autoplay(request.path_params["id"], exclude[:200], q.get("limit", 10)))
 
 
+EVENT_MAX_AGE = 90 * 86400
+
+
+def _happened(at) -> float | None:
+    """When an event was, from the `at` an app sends with one that had to wait. None is now: for one without it, and for a
+    time that can't be right (a phone's clock can be wrong)."""
+    now, number = time.time(), isinstance(at, (int, float)) and not isinstance(at, bool)
+    return at if number and now - EVENT_MAX_AGE <= at <= now else None
+
+
 async def r_event(request):
     data = await body(request)
     _note(request)
-    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
+    at = _happened(data.get("at"))
+    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", ""), at))
     request.app.state.live.heard(Store.session_key(_extract_token(request.headers, request.query_params)),
                                  request.state.account, device_name(request.headers.get("user-agent", "")), track,
-                                 data["event"])
+                                 data["event"], at)
     return ok({"ok": True})
 
 
@@ -653,7 +671,7 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account, end=request.query_params.get("end") == "1")
+            return backrooms.forget(account, end=request.query_params.get("end") == "1", linked=request.query_params.get("linked"))
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
@@ -670,17 +688,24 @@ async def r_backrooms(request):
     return ok(await _thread(apply))
 
 
+def _player(request, data: dict) -> int:
+    """Stands for the one player a report comes from: its sign-in, its device (several can use one token), and in a browser
+    the page, as two tabs share both."""
+    return hash((_extract_token(request.headers, request.query_params), request.headers.get("user-agent"), str(data.get("page"))))
+
+
 async def r_backrooms_now(request):
     account = _owner_scope(request)
     data = await body(request)
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        listening = request.app.state.social.listening
-        listening.report(account, data.get("now"))
+        listening, player = request.app.state.social.listening, _player(request, data)
+        listening.report(account, data.get("now"), player)
         if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+            backrooms.let_go(account, player)
             return {"shared": False}
-        return backrooms.report(account, data.get("now"))
+        return backrooms.report(account, data.get("now"), player=player)
     return ok(await _thread(report))
 
 
@@ -1497,17 +1522,45 @@ def _relay(up, status: int, media_type: str, headers: dict, decode: bool = False
     return _ClosingStreamingResponse(_read_on(chunks(), limiter) if limiter else chunks(), close_up, status_code=status, media_type=media_type, headers=headers)
 
 
-def r_stream(request):
-    rt = _rt(request)
-    is_default = rt is service.default_runtime()
+STREAM_SLOTS = 40  # songs being opened at a time
+
+
+async def r_stream(request):
+    import anyio
+
+    # That can wait for YouTube, or for a network drive that hangs, so songs have threads of their own like covers (r_cover).
+    return await anyio.to_thread.run_sync(_open_stream, request, limiter=request.app.state.stream_slots)
+
+
+def _open_stream(request):
     vid = request.path_params["id"]
     _note(request)
-    kind, src = deck(request).stream_source(vid)
+    d, streams = deck(request), _rt(request).streams
+    player = hash((_extract_token(request.headers, request.query_params), vid))
+    start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
+    if not start and not streams.reading(player) and d.scope == "owner" and not music_drive_answers() and vid in d.log.owned():
+        raise Unreachable("The drive with the music doesn't answer")  # this player has that file: YouTube's is another one
+    kind, src = d.stream_source(vid)
+    if kind == "file" and streams.reading(player):
+        # The download landed while this player has the song from YouTube. The library's file is laid out differently, so
+        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails
+        # or its address has run out: a song that is on this disk waits for no lookup.
+        if not start or streams.cached(vid):
+            try:
+                r = _from_youtube(request, vid, player, quick=start)
+            except Exception:
+                if not start:
+                    raise
+            else:
+                if r.status_code < 400 or not start:
+                    return r
+        streams.note_reading(player, False)
     if kind == "file":
         try:
-            st = os.stat(src)
-        except FileNotFoundError:
-            kind, src = "url", (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
+            with open(src, "rb") as f:  # FileResponse opens it only after it has promised the song
+                st = os.fstat(f.fileno())
+        except OSError:
+            src = None
         else:
             r = FileResponse(src, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"},
                              stat_result=st)  # stat now, so the headers below exist to be removed
@@ -1515,6 +1568,15 @@ def r_stream(request):
                 if h in r.headers:
                     del r.headers[h]
             return r
+    return _from_youtube(request, vid, player, src)
+
+
+def _from_youtube(request, vid: str, player: int, src: str | None = None, quick: bool = False):
+    """The song's bytes from YouTube, from the address `src` when it is known already. `quick`: give up on a YouTube that
+    is silent after a few seconds, there is a file to play instead."""
+    rt = _rt(request)
+    is_default = rt is service.default_runtime()
+    src = src or (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
     # YouTube throttles a request with no Range header to playback speed (2.7 MB in 300 s, measured on a home server)
     # but serves `bytes=0-` at full speed (4.2 MB in 4 s). So always ask for a range; a whole-file request from
     # the client still gets a plain 200 back when upstream returns the complete range.
@@ -1524,8 +1586,14 @@ def r_stream(request):
     http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
     up = None
     for attempt in (0, 1):
-        up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
-        if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
+        try:
+            up = http_get(src, headers=headers, stream=True, timeout=(3, 5) if quick else 20, proxies=config.proxies())
+        except (requests.ConnectionError, requests.Timeout):  # its host is gone: a new address can name another one
+            if attempt == 1 or quick:
+                raise
+            src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
+            continue
+        if up.status_code >= 400 and up.status_code != 416 and attempt == 0:  # expired, bound elsewhere or broken: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue
@@ -1553,6 +1621,7 @@ def r_stream(request):
         service.note_stream(True)
     else:
         rt.streams.note_stream(True)
+    rt.streams.note_reading(player)
     # Compressed anyway: requests decodes it, so the wire's lengths and ranges no longer describe the bytes we send.
     # A part of a compressed body can't be decoded on its own, so only a whole-file request can use one.
     encoded = (_header(up.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity")
@@ -1623,11 +1692,22 @@ def _cover_for(rt, account: str) -> Callable[[str], tuple[bytes, str, str] | str
                    keep=lambda: not Store(account=account).encrypted)
 
 
-def r_cover(request):
+COVER_SLOTS = 24  # covers fetched from YouTube at a time: as many as the iPhone loads ahead when it opens Home
+
+
+async def r_cover(request):
     """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    import anyio
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
+    # A cover that isn't here yet can wait 15 s and more for YouTube. Those get threads of their own: every other
+    # request but a song's shares AnyIO's 40 and must not run out of them.
+    slots = None if await _thread(lambda: rt.covers.has(u)) else request.app.state.cover_slots
+    return await anyio.to_thread.run_sync(_cover_response, request, rt, u, limiter=slots)
+
+
+def _cover_response(request, rt, u):
     got = _cover_for(rt, request.state.account)(u)
     if isinstance(got, str):
         return ok({"error": got}, 502)
@@ -1671,7 +1751,7 @@ def _refused_picture(request, exc):
 def _upstream(request, exc):
     """Never a class name: people read this in an alert (owner saw "upstream: DownloadError" and read "download")."""
     logger.warning("upstream failure on %s: %s", request.url.path, config.scrub_proxy_secrets(str(exc))[:300])
-    return JSONResponse({"error": "YouTube didn't answer for this song. Try again in a moment."}, 502)
+    return JSONResponse({"error": "YouTube didn't answer. Try again in a moment."}, 502)
 
 
 def _blocked(request, exc):
@@ -1774,6 +1854,8 @@ class _LazyMCP:
 
 def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                runtime: service.Runtime | None = None, social: Social | None = None) -> Auth:
+    import anyio
+
     from .social.routes import ROUTES as social_routes  # it uses this module's helpers
     toks = toks or tokens()
     rt = runtime if runtime is not None else service.default_runtime()
@@ -1781,7 +1863,6 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
@@ -1824,6 +1905,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()
+            # Into tapedeck.db, for whoever copies that file. SQLite does it at the last close, but resting threads keep theirs open.
+            sealed.empty_log(Store())
+            close_thread_conns()
 
     get = ["GET"]
     routes = [
@@ -1922,6 +2006,8 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         SignedOut: _signed_out, sealed.Refused: _err(409), sealed.NeedsForget: _needs_forget, TooManyTries: _err(429), avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.state.runtime = rt
+    app.state.cover_slots = anyio.CapacityLimiter(COVER_SLOTS)
+    app.state.stream_slots = anyio.CapacityLimiter(STREAM_SLOTS)
     app.state.live = Live()
     app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")
@@ -1935,9 +2021,21 @@ def _quiet(fn):
         logger.exception("feed prewarm failed")
 
 
+def _check_port(host: str, port: int) -> None:
+    """Stop here when the port is taken. uvicorn asks for it only after the app has started, and starting closes the
+    downloads and imports a stopped server left behind: a server that still runs would lose the ones it is busy with."""
+    async def bind():
+        (await asyncio.get_running_loop().create_server(asyncio.Protocol, host, port, start_serving=False)).close()
+    try:
+        asyncio.run(bind())
+    except OSError as e:
+        raise SystemExit(f"Tapedeck can't use port {port}: {e}") from None
+
+
 def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     import uvicorn
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
+    _check_port(host, port)
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # SIGTERM (systemd, launchd) waits at most this long for open streams; without it a playing song kept the

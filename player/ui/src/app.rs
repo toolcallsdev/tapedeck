@@ -407,6 +407,8 @@ pub enum Message {
     Radio(String),
     RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
+    /// The server's answer to `Hide`: what is hidden now, or why it isn't.
+    Hidden(Result<String, String>),
     AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
     Tick(Instant),
     Frame(Instant),
@@ -1762,7 +1764,6 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
-    /// Owner scope: hide-from-agents, privacy changes, history and undo are offered.
     /// What this account may do here; a server without such a setting allows everything.
     pub(crate) fn may(&self) -> tapedeck_core::May {
         self.whoami.as_ref().and_then(|w| w.may).unwrap_or_default()
@@ -1773,8 +1774,14 @@ impl App {
         self.may().download.then(|| download_item(t)).flatten()
     }
 
+    /// Owner scope, which every person has and an agent doesn't: their own history and data are offered.
     pub(crate) fn is_owner(&self) -> bool {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
+    }
+
+    /// The server's owner, who alone hides things from agents and says what agents may do.
+    pub(crate) fn owns_server(&self) -> bool {
+        self.is_owner() && self.whoami.as_ref().is_some_and(|w| w.account == "owner")
     }
 
     /// May open the admin dashboard. A server without one sends no role.
@@ -4489,22 +4496,16 @@ impl App {
                 Err(e) => self.toast(format!("Radio failed: {e}")),
             },
             Message::Hide(t) => {
-                let Some((kind, key, r#ref)) = palette::hide_rule(&t) else { return Task::none() };
+                let Some((kind, key, r#ref)) = palette::hide_rule(&t).filter(|_| self.owns_server()) else { return Task::none() };
                 let label = if kind == "song" { format!("{} by {}", t.title, t.artist_line()) } else { t.title.clone() };
                 let c = self.client.clone();
-                let l2 = label.clone();
-                let toast = self.toast(format!("Hidden from agents: {label}"));
-                Task::batch([
-                    toast,
-                    Task::perform(
-                        async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &l2).await.map_err(err) },
-                        |r| match r {
-                            Ok(_) => Message::RulesReload,
-                            Err(e) => Message::Downloaded(Err(format!("hide: {e}"))),
-                        },
-                    ),
-                ])
+                Task::perform(
+                    async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &label).await.map(|_| label).map_err(err) },
+                    Message::Hidden,
+                )
             }
+            Message::Hidden(Ok(label)) => Task::batch([self.toast(format!("Hidden from agents: {label}")), Task::done(Message::RulesReload)]),
+            Message::Hidden(Err(e)) => self.toast(format!("Not hidden: {e}")),
             Message::AutoplayLoaded(session, _, _) if session != self.session_gen => Task::none(),
             Message::AutoplayLoaded(_, g, r) => {
                 let fx = match r {
@@ -7508,8 +7509,9 @@ mod tests {
         assert_eq!(app.route, Route::Album("MPREb_a".into()));
         let _ = app.update(press("g", cs));
         assert_eq!(app.route, Route::Artist("UCx".into()));
-        let _ = app.update(press("p", cs));
-        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("Hidden from agents")));
+        let who = WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who)));
+        assert!(app.update(press("p", cs)).units() > 0);
     }
 
     #[test]

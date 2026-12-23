@@ -301,7 +301,7 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         v.push(row(icon::EYE_SLASH, "Hide from agents", &[Cap::Shift, Cap::Cmd, Cap::K("P")], Action::Hide));
         v
     };
-    match item {
+    let mut rows = match item {
         PItem::Song(_) | PItem::Queued(_) => song(item.track(app)),
         PItem::Album(_) => {
             let t = item.track(app);
@@ -355,7 +355,9 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
             Some(p) => vec![row(icon::PLAYLIST, "Open playlist", RET, Action::Go(Route::MyPlaylist(p.id.clone())))],
             None => Vec::new(),
         },
-    }
+    };
+    rows.retain(|a| a.action != Action::Hide || app.owns_server());
+    rows
 }
 
 const IMPORT: &str = "Import as playlist";

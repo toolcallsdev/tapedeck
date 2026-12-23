@@ -201,7 +201,7 @@ def _write_env(changes: dict[str, str | None], path: Path | None = None) -> None
     lines_for = {k: None if v is None else _env_line(k, v) for k, v in changes.items()}
     where = path or env_path()
     target = where.resolve()  # the file itself, where env is a link to it
-    lines = target.read_text().splitlines() if target.exists() else []
+    lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
     kept: list[str] = []
     placed: set[str] = set()
     for line in lines:
@@ -285,7 +285,7 @@ def load_env_file(path: Path | None = None) -> None:
     path = path or env_path()
     if not path.exists():
         return
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):
             continue

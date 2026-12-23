@@ -64,6 +64,27 @@ def test_load_env_file_strips_only_matching_quote_pairs_and_ignores_empty_keys(t
             os.environ.pop(k, None)
 
 
+def test_the_settings_file_is_read_in_the_encoding_it_is_written_in(tmp_path):
+    """On Windows Python reads a file in the computer's own code page unless told otherwise, and tapedeck started by hand
+    isn't told. Python itself says when a file is opened without naming its encoding, so this fails on every system."""
+    import subprocess
+    import sys
+
+    env_file = tmp_path / ".config" / "tapedeck" / "env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text("TAPEDECK_LIBRARY=/srv/Música\n", encoding="utf-8")
+    code = ("import os, warnings; from tapedeck import cli, config; warnings.simplefilter('error', EncodingWarning); "
+            "config.load_env_file(); config.save({'TAPEDECK_SLEEP': '5-9'}); cli.main(['token', '--init']); "
+            "print(ascii(os.environ['TAPEDECK_LIBRARY']))")
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT") and not k.startswith(("TAPEDECK_", "PYTHON"))}
+    r = subprocess.run([sys.executable, "-X", "warn_default_encoding", "-c", code], capture_output=True, text=True, encoding="utf-8",
+                       env={**env, "PYTHONPATH": src, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == ascii("/srv/Música")
+    assert "TAPEDECK_LIBRARY=/srv/Música\n" in env_file.read_text(encoding="utf-8")
+
+
 # ---- Slice 2: cli.py ----------------------------------------------------------------------------
 def test_cli_lazy_import_loads_under_120_modules():
     import pathlib

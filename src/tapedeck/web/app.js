@@ -435,11 +435,14 @@ const coming = () => new Set((REPEAT === "all" && !jam.on ? P.queue : P.queue.sl
 // Where Autoplay's picks start, from `from` on (without any: the end). A pick that someone added or moved is theirs: it leaves P.auto.
 const picksFrom = (from) => { const k = P.queue.findIndex((t, i) => i >= from && P.auto.has(t.video_id)); return k < 0 ? P.queue.length : k; };
 // Add to queue: before Autoplay's picks, which nobody chose. It never makes a second copy: a song on its way stays where it
-// is, and one that was played moves. Says how many it added.
+// is, and one that was played, or that only Autoplay picked, moves. Says how many it added.
 function addToQueue(list) {
-  const on = coming(), add = list.filter((t) => t.video_id && !on.has(t.video_id)), ids = new Set(add.map((t) => t.video_id));
-  const played = P.queue.splice(0, P.i).filter((t) => !ids.has(t.video_id));
+  const on = coming();
+  P.queue.slice(P.i + 1).forEach((t) => { if (P.auto.has(t.video_id)) on.delete(t.video_id); });
+  const add = list.filter((t) => t.video_id && !on.has(t.video_id)), ids = new Set(add.map((t) => t.video_id)), others = (t) => !ids.has(t.video_id);
+  const played = P.queue.splice(0, P.i).filter(others), later = P.queue.splice(1).filter(others);
   P.queue.unshift(...played);
+  P.queue.push(...later);
   P.i = played.length;
   ids.forEach((id) => P.auto.delete(id));
   P.queue.splice(picksFrom(P.i + 1), 0, ...add);
@@ -467,6 +470,7 @@ function playAt(k) {
 function playNext(from) {
   if (from === P.i || from < 0 || from >= P.queue.length) return;
   const t = P.queue[from];
+  P.auto.delete(t.video_id);  // also when it is next already and nothing moves
   moveInQueue(from, from < P.i ? P.i : P.i + 1);
   toast(`Playing next: ${t.title}`);
 }

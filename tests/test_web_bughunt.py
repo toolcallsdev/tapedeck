@@ -448,6 +448,10 @@ def test_add_to_queue_brings_back_a_song_that_was_played(add, next_up, said):
     ("moveInQueue(5, 3); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),
     ("P.queue.pop(); enqueue(PICKS[2], true); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # also when you had removed it before
     ("P.i = 4; enqueue(PICKS[0]); enqueue(paper);", "Pick1 Paper Pick3"),  # and so is one you heard and asked for again
+    ("playNext(P.i + 1); enqueue(paper);", "Pick1 Paper Pick2 Pick3"),  # also when it was next already
+    ("enqueue(PICKS[2]); enqueue(paper);", "Pick3 Paper Pick1 Pick2"),  # and one you add although it was on its way
+    ("enqueueAll([PICKS[1], paper]); enqueueAll([PICKS[1]]);", "Pick2 Paper Pick1 Pick3"),
+    ("P.i = 3; enqueueAll([PICKS[0], PICKS[2]]);", "Pick3 Pick2"),  # the first pick plays: it stays
     ("setShuffle(true); enqueue(paper); setShuffle(false);", "Paper Pick1 Pick2 Pick3"),
 ])
 def test_what_you_add_plays_before_the_songs_autoplay_picked(add, next_up):

@@ -451,6 +451,12 @@ fn onboarded_marker(p: &Paths) -> PathBuf {
     p.support.join("onboarded.v1")
 }
 
+/// Written while the app uses a server the person runs themselves (F4), so the next launch waits for that one to answer
+/// before it installs ours.
+fn own_server_marker(p: &Paths) -> PathBuf {
+    p.support.join("own-server")
+}
+
 /// Written on "Get started" and removed when steps 3 to 6 open: a first run that quit in between (during the account
 /// step, or before the server answered) picks the onboarding up again on the next launch. An install that never
 /// started an onboarding has none, so it is never sent through one.
@@ -477,28 +483,30 @@ fn prepare(
         .or_else(|| env_text.as_deref().and_then(local::library_of))
         .unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
-    // Health first: on Windows the service's state comes from PowerShell, which costs seconds.
-    if !(local::healthy(port) && local::is_loaded()) {
-        match local::port_state(port) {
-            PortState::Free => {}
-            // Another program holds the port: move to the next free one instead of asking the user to quit it.
-            PortState::Other => port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?,
-            PortState::Tapedeck => {
-                // F4: a hand-made server for the same env file: use it and install nothing.
-                let token = env_text.as_deref().and_then(local::owner_token);
-                if !local::is_loaded() && token.is_some_and(|t| local::token_works(port, &t)) {
-                    local::save_port(&p, port).map_err(|e| fail(e.into()))?;
-                    local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
-                    // Nothing of ours will run: stop the unpack instead of leaving its runtime staged.
-                    if let Some(u) = &unpack {
-                        u.discard();
-                    }
-                    return Ok(Prepared { reused: true, ..Default::default() });
+    // The person's own server may still be starting: the app reopened at login, or the server is being upgraded.
+    if own_server_marker(&p).exists() {
+        let _ = local::wait_healthy(port, HEALTH_BUDGET);
+    }
+    match local::port_state(port) {
+        PortState::Free => {}
+        // Our service's own process has it. That the service is loaded is not enough: it stays loaded while it fails to
+        // start every 10 s because someone else's server has the port.
+        _ if local::managed_listener(port) => {}
+        // Another program holds the port: move to the next free one instead of asking the user to quit it.
+        PortState::Other => port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?,
+        PortState::Tapedeck => {
+            local::bootout_and_wait(&p).map_err(fail)?;
+            // F4: a hand-made server for the same env file: use it and install nothing.
+            if local::hand_made(&p) {
+                local::save_port(&p, port).map_err(|e| fail(e.into()))?;
+                local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
+                // Nothing of ours will run: stop the unpack instead of leaving its runtime staged.
+                if let Some(u) = &unpack {
+                    u.discard();
                 }
-                if !local::is_loaded() {
-                    port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
-                }
+                return Ok(Prepared { reused: true, ..Default::default() });
             }
+            port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
         }
     }
     local::save_port(&p, port).map_err(|e| fail(e.into()))?;
@@ -537,35 +545,54 @@ fn prepare(
 /// when this user's process (our launchd job, when it runs) is the one listening; otherwise F3.
 fn start(p: Paths, prep: Prepared) -> Result<Prepared, Fault> {
     let port = local::port(&p);
-    let prep = start_server(p, prep)?;
+    let prep = start_server(&p, prep)?;
+    let marker = own_server_marker(&p);
+    if prep.reused {
+        let _ = std::fs::write(marker, "");
+        // A service of ours from an earlier launch would fight theirs over the port at the next login.
+        if p.service.is_file()
+            && let Err(e) = local::remove_service(&p)
+        {
+            eprintln!("setup: couldn't remove the unused service: {e}");
+        }
+    } else {
+        let _ = std::fs::remove_file(marker);
+    }
     if local::token_target_ok(port) { Ok(prep) } else { Err(Fault::PortBusy) }
 }
 
 /// Rolls back to the previous runtime when a fresh upgrade never answers (F8).
-fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
+fn start_server(p: &Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     if prep.reused {
         return Ok(prep);
     }
-    local::init_tokens(&p).map_err(|e| Fault::Failed(e.to_string()))?;
-    let launch = |p: &Paths| -> Result<(), Fault> {
-        if local::healthy(local::port(p)) && local::is_loaded() {
-            return Ok(());
+    local::init_tokens(p).map_err(|e| Fault::Failed(e.to_string()))?;
+    // Ok(true): the person's own server came back while the runtime unpacked (F4).
+    let launch = || -> Result<bool, Fault> {
+        let port = local::port(p);
+        if local::healthy(port) && local::managed_listener(port) {
+            return Ok(false);
         }
         match local::bootstrap(p) {
             Ok(()) => {}
+            Err(LocalError::HandMade) => return Ok(true),
             Err(LocalError::Service { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
-        local::wait_healthy(local::port(p), HEALTH_BUDGET)
+        local::wait_healthy(port, HEALTH_BUDGET)
+            .map(|()| false)
             .map_err(|_| if local::is_disabled() { Fault::SwitchedOff } else { Fault::Stopped })
     };
-    match launch(&p) {
-        Ok(()) => Ok(prep),
+    match launch() {
+        Ok(reused) => {
+            prep.reused = reused;
+            Ok(prep)
+        }
         Err(Fault::Stopped) if prep.previous.is_some() => {
             let prev = prep.previous.take().unwrap_or_default();
-            local::point_current(&p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
-            local::bootout_and_wait(&p).map_err(|e| Fault::Failed(e.to_string()))?;
-            launch(&p)?;
+            local::point_current(p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
+            local::bootout_and_wait(p).map_err(|e| Fault::Failed(e.to_string()))?;
+            prep.reused = launch()?;
             prep.upgrade_failed = true;
             Ok(prep)
         }

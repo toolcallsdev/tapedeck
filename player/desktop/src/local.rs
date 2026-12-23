@@ -66,6 +66,8 @@ pub enum LocalError {
     UnsafeData(String),
     /// The runtime unpack was stopped (the person chose "Connect to a server", or a server was already running).
     Cancelled,
+    /// A server the person started themselves answers already (`hand_made`), so ours was not installed.
+    HandMade,
 }
 
 impl fmt::Display for LocalError {
@@ -80,6 +82,9 @@ impl fmt::Display for LocalError {
                 write!(f, "its data folder {d} is or holds your home folder or music folder, so nothing was removed")
             }
             LocalError::Cancelled => write!(f, "the server unpack was stopped"),
+            LocalError::HandMade => {
+                write!(f, "this computer's Tapedeck server wasn't started by the app; restart it the way you started it")
+            }
         }
     }
 }
@@ -1235,6 +1240,10 @@ pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
 
 /// Writes the service definition for this OS and starts it (the launchd `bootstrap`).
 pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
+    // Next to a server that answers, ours could only fail to get the port, again every 10 s.
+    if hand_made(p) {
+        return Err(LocalError::HandMade);
+    }
     // After a removal (the runtime is in the Trash) a service would only crash and restart forever.
     if !python_exe(Os::CURRENT, &runtime_dir(p)).exists() {
         return Err(LocalError::Runtime("Tapedeck's server isn't installed; set it up again from the first screen".into()));
@@ -1249,7 +1258,7 @@ pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
 pub use host::{is_disabled, is_loaded, restart};
 
 /// Turns the service off for good and removes its definition (uninstall).
-fn remove_service(p: &Paths) -> Result<(), LocalError> {
+pub fn remove_service(p: &Paths) -> Result<(), LocalError> {
     bootout_and_wait(p)?;
     host::unregister(p)?;
     to_trash(&p.service)
@@ -1811,7 +1820,7 @@ pub fn own_server(port: u16) -> bool {
 
 /// launchd and systemd name the job's PID: every listener must be that process, run by this user.
 #[cfg(not(windows))]
-fn managed_listener(port: u16) -> bool {
+pub fn managed_listener(port: u16) -> bool {
     job_owns(&host::listeners(port), host::job_pid())
 }
 
@@ -1822,7 +1831,7 @@ fn job_owns(found: &[Listener], job: Option<i32>) -> bool {
 
 /// Task Scheduler names no PID: every listener must be our runtime's pythonw, run by this user.
 #[cfg(windows)]
-fn managed_listener(port: u16) -> bool {
+pub fn managed_listener(port: u16) -> bool {
     let ours = runtime_dir(&paths(&home())).join("pythonw.exe");
     let pids = win::listening_pids(port);
     !pids.is_empty()
@@ -1855,6 +1864,15 @@ pub fn owner_get(port: u16, path: &str, token: &str, trusted: bool) -> Option<(u
 
 pub fn healthy(port: u16) -> bool {
     is_tapedeck_health(port)
+}
+
+/// F4: a Tapedeck that isn't our service answers on the saved port and takes this env file's owner token, so the person
+/// runs it themselves.
+pub fn hand_made(p: &Paths) -> bool {
+    let port = port(p);
+    healthy(port)
+        && !managed_listener(port)
+        && fs::read_to_string(&p.env).ok().as_deref().and_then(owner_token).is_some_and(|t| token_works(port, &t))
 }
 
 /// Other devices that played from the server in the last 10 minutes (`/api/listeners`, owner token). Blocking.

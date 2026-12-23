@@ -346,6 +346,12 @@ impl Queue {
             }
             return out;
         }
+        if self.autoplay_off {
+            // Autoplay was switched off while this was in flight: the picks are dropped, and the music stops after the queue.
+            self.fetching = false;
+            self.play_when_fetched = false;
+            return out;
+        }
         let have: HashSet<String> = self.tracks.iter().filter_map(vid).map(str::to_owned).collect();
         let mut seen = HashSet::new();
         let fresh: Vec<Track> = more

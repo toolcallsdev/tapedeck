@@ -2901,6 +2901,11 @@ impl App {
         Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true), self.want_selected_cover()])
     }
 
+    /// Back to the top of the command pane's list: the first rows show, whichever is selected.
+    fn pane_top(&self) -> Task<Message> {
+        operation::scroll_to(pane_list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
     /// Scrolls the command pane's list so that the selected row shows: a third of the way down, or where the list ends.
     fn show_selected(&self) -> Task<Message> {
         let (mut bottom, mut last) = (0.0, "");
@@ -3366,7 +3371,7 @@ impl App {
             }
             Message::SearchInput(q) => {
                 self.search_q = q;
-                self.search()
+                Task::batch([self.pane_top(), self.search()])
             }
             Message::SearchSource(src) => {
                 if self.search_source == src {
@@ -3428,7 +3433,7 @@ impl App {
                         let items = palette::items(self);
                         self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
                         let page = if self.route == Route::Search { Task::batch([self.list_top(), self.want_search_covers()]) } else { Task::none() };
-                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.show_selected()])
+                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.pane_top()])
                     }
                     Err(e) => {
                         self.search = Load::Failed(e);

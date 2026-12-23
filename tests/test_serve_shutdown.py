@@ -1,15 +1,18 @@
 """`tapedeck serve` stops on SIGTERM even while a song is still streaming to someone (systemd and launchd
-send SIGTERM; without a time limit uvicorn waited for the stream forever and had to be killed), and a second one
-that can't have the port leaves the first one's work alone."""
+send SIGTERM; without a time limit uvicorn waited for the stream forever and had to be killed), leaves everything in the
+database file, and a second one that can't have the port leaves the first one's work alone."""
 import os
+import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from starlette.testclient import TestClient
 
 from tapedeck import config, server
 from tapedeck.library import Log
@@ -87,3 +90,20 @@ def test_a_second_serve_on_a_taken_port_leaves_the_running_servers_work_alone(de
     state = Store().db.execute("SELECT state FROM playlists WHERE id=?", (playlist,)).fetchone()[0]
     assert (Log().job(job)["status"], state, upload.exists()) == ("running", "importing", True)
     assert f"port {port}" in str(stopped.value) and "already in use" in str(stopped.value)
+
+
+def test_after_a_stop_the_database_file_has_everything(deck_env, tmp_path):
+    """People copy tapedeck.db alone, for a backup or to another computer, and put such a copy back."""
+    owner = {"Authorization": "Bearer owner-token-0123456789"}
+    with TestClient(server.create_app({"owner": "owner-token-0123456789", "agent": "agent-token-0123456789"}, prewarm=False)) as c:
+        play = {"event": "play", "track": {"video_id": "aaaaaaaaaaa", "title": "Harbour", "artists": ["Juno Vale"], "duration": 200}}
+        assert c.post("/api/events", headers=owner, json=play).status_code == 200  # also starts the thread that tells YouTube
+        assert c.post("/api/my/playlists", headers=owner, json={"name": "Road trip"}).status_code == 201
+    data = config.data_dir()
+    copy = sqlite3.connect(shutil.copy(data / "tapedeck.db", tmp_path / "copy.db"))
+    try:
+        kept = [copy.execute(f"SELECT {what}").fetchall() for what in ("title FROM events", "name FROM playlists")]
+    finally:
+        copy.close()
+    log = data / "tapedeck.db-wal"
+    assert (kept, log.stat().st_size if log.exists() else 0) == ([[("Harbour",)], [("Road trip",)]], 0)

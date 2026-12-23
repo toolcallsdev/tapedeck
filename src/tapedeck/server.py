@@ -1806,6 +1806,9 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
             for thread in upkeep:
                 thread.join(2)  # one that waits for the Backrooms keeps its connection and ends with the process
             close_all_thread_conns()
+            # Into tapedeck.db, for whoever copies that file. SQLite does it at the last close, but resting threads keep theirs open.
+            sealed.empty_log(Store())
+            close_thread_conns()
 
     get = ["GET"]
     routes = [

@@ -215,7 +215,7 @@ def close_all_thread_conns() -> None:
     """Run PRAGMA optimize and close the pooled SQLite connections at shutdown: this thread's, those of threads that have
     ended, and those of the threads that answer requests, which rest by then. A background thread (a feed, a download,
     an import) may still be reading: closed from here, its connection crashes the whole process inside SQLite. It keeps
-    it, and the end of the process closes it safely."""
+    it until the process ends, so the write-ahead log has to be emptied after this (sealed.empty_log)."""
     close_thread_conns()
     with _POOLS_LOCK:
         pools = list(_ALL_POOLS)

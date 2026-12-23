@@ -176,5 +176,5 @@ function createHandoff({ audio, api, cue, status, notify }) {
     load(s, id);
   }
 
-  return { open, detach, get following() { return !!active?.host; } };
+  return { open, detach, get on() { return !!active; }, get following() { return !!active?.host; } };
 }

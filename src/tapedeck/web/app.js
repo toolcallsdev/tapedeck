@@ -1026,7 +1026,7 @@ function openFs(tab = null) {
   updateProgressDisplay();
   fsTab(FS.tab);
   drawQueue($("#fs-next-up"));
-  loadLyrics(current());
+  loadLyrics(current(), true);
   focusIn(fs, $("#fs-close"));
 }
 function closeFs(from = 0) {
@@ -1142,10 +1142,13 @@ function swipeDown(zone, sheet, close) {
 const LY = { vid: null, data: null, k: -1, look: 0, timer: null };  // data: null while loading, false when there are none
 const lyrBox = $("#fs-lyrics"), lyrY = new Spring(0, 90, 18);
 const wantsLyrics = () => fsOpen() || R.what === "now";
-async function loadLyrics(t) {
-  if (!t || LY.vid === t.video_id) return;
-  Object.assign(LY, { vid: t.video_id, data: null, k: -1, look: 0 });
-  drawLyrics();
+// again: the player was just opened. "None" can also mean that nobody answered, so then the song is asked about once more.
+async function loadLyrics(t, again = false) {
+  if (!t || (LY.vid === t.video_id && !(again && LY.data === false))) return;
+  if (LY.vid !== t.video_id) {
+    Object.assign(LY, { vid: t.video_id, data: null, k: -1, look: 0 });
+    drawLyrics();
+  }
   let data = false;
   try {
     const d = await api(`/api/lyrics/${encodeURIComponent(t.video_id)}`);

@@ -501,3 +501,25 @@ def test_the_update_window_waits_until_nobody_is_typing():
     })();
     """)
     assert got == {"typed": [0, 60000], "opened": 1}
+
+
+def test_lyrics_that_could_not_be_fetched_are_asked_for_again_when_the_player_opens_again():
+    got = run(const("LY") + "\n" + fn("openFs") + fn("loadLyrics") + """
+    globalThis.document = { activeElement: null };
+    const fs = { hidden: true, classList: { toggle() {} } }, FS = { tab: "lyrics" }, fsOpen = () => !fs.hidden, calm = { matches: true }, $ = () => ({});
+    const nothing = () => {}, [closeMenu, hold, showFsSong, updateProgressDisplay, fsTab, drawQueue, focusIn] = Array(7).fill(nothing);
+    let fsReturn, asked = 0;
+    const P = { i: 0 }, current = () => ({ video_id: "aaaaaaaaaaa" });
+    const api = async () => { if (++asked < 2) throw Object.assign(new Error("YouTube Music didn't answer"), { status: 502 }); return { lines: [{ t: null, text: "Fold the paper" }] }; };
+    const drawn = [], drawLyrics = () => drawn.push(LY.data && LY.data.lines[0].text);
+    (async () => {
+      for (let k = 0; k < 3; k++) {
+        openFs("lyrics");
+        await new Promise((r) => setTimeout(r, 0));
+        fs.hidden = true;
+      }
+      console.log(JSON.stringify({ asked, drawn }));
+    })();
+    """)
+    # "None" stands until the second answer, and lyrics that came are not asked for again.
+    assert got == {"asked": 2, "drawn": [None, False, "Fold the paper"]}

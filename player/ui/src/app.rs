@@ -3077,7 +3077,6 @@ impl App {
                 self.import_session += 1;
                 self.session_gen += 1;
                 self.search_seq += 1;
-                self.play_seq += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();

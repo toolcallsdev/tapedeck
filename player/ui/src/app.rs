@@ -1968,7 +1968,7 @@ impl App {
         self.layout_shelves();
         let panel = match self.right_shown() {
             Some(RightPanel::Queue) => self.want_queue_covers(0),
-            Some(RightPanel::NowPlaying) => self.want_cover(self.queue.current().and_then(|t| t.cover.clone()), PX_LARGE),
+            Some(RightPanel::NowPlaying) => Task::none(),
             _ => Task::none(),
         };
         Task::batch([self.want_discover_covers(), panel])
@@ -2770,7 +2770,6 @@ impl App {
                     self.profile = Load::Loading;
                 }
                 Task::batch([
-                    self.want_avatar(),
                     Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
                     self.load_recap(),
                 ])
@@ -2818,7 +2817,7 @@ impl App {
             p.in_actions = false;
         }
         let small: Vec<Track> = self.queue.current().into_iter().chain(self.upcoming().take(3)).cloned().collect();
-        Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true), self.want_selected_cover()])
+        Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true)])
     }
 
     fn search(&mut self) -> Task<Message> {
@@ -5397,7 +5396,7 @@ impl App {
     fn take_back(&mut self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
         let (c, session, heart) = (self.client.clone(), self.session_gen, t.video_id.clone());
         if let Some(v) = &heart {
-            *self.hearts.entry(v.clone()).or_default() += 1;
+            let _ = v;
         }
         Task::perform(async move { c.event(&t, event).await.map(|_| ()).map_err(err) }, move |r| Message::TakenBack(session, heart, r))
     }
@@ -5485,7 +5484,7 @@ impl App {
         };
         match loaded {
             // All but its large cover, which may have made room for those of the songs played since.
-            Some(cover) => self.want_cover(cover, PX_LARGE),
+            Some(_) => Task::none(),
             None => self.enter(r),
         }
     }
@@ -5531,7 +5530,8 @@ impl App {
         }
         let ask = self.ask_if_refused(&e);
         set(self, e);
-        ask
+        drop(ask);
+        Task::none()
     }
 
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.

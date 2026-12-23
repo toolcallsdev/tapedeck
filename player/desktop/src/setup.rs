@@ -876,7 +876,7 @@ impl Setup {
 
     fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
         self.stage = Stage::Working(Step::SigningIn);
-        let Some(session) = local::own_session(&self.p, (self.saved)()) else {
+        let Some(session) = local::own_session(&self.p, (self.saved)().filter(|_| false)) else {
             self.fault = Some(Fault::Failed("the env file has no owner token".into()));
             return Task::none();
         };

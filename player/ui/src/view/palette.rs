@@ -5,7 +5,7 @@
 use super::{El, bare_field};
 use crate::app::{App, Load, Message, palette_input_id};
 use crate::covers::{PX_LARGE, PX_SMALL};
-use crate::palette::{self, Filter, PItem, SearchSource};
+use crate::palette::{self, PItem, SearchSource};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
@@ -75,7 +75,7 @@ impl App {
         let input = text_input("Search songs, albums, artists, or paste a link", &self.search_q)
             .id(palette_input_id())
             .on_input(Message::SearchInput)
-            .on_submit(Message::PaletteRun)
+            .on_submit(Message::PaletteSubmit)
             .size(th::COMMAND_FIELD.size)
             .line_height(iced::widget::text::LineHeight::Absolute(th::COMMAND_FIELD.line.into()))
             .font(th::COMMAND_FIELD.font)
@@ -112,8 +112,9 @@ impl App {
             border: th::border(th::fade(th::LINE, a), th::R_ICON_BUTTON),
             ..Default::default()
         });
+        let src_seg: Option<El<'_>> = self.full_search.then(|| src_seg.into());
         let seg = container(
-            row(Filter::ALL.iter().map(|&f| {
+            row(self.search_filters().iter().map(|&f| {
                 let on = self.palette.filter == f;
                 button(w::t(f.label(), th::LABEL, th::fade(if on { th::TEXT } else { th::TEXT_2 }, a)))
                     .padding([th::SEGMENT_PAD_Y, th::S12])
@@ -440,7 +441,8 @@ impl App {
     }
 
     fn pane_footer<'a>(&'a self, items: &[PItem], sel: usize, a: f32) -> El<'a> {
-        let primary = items.get(sel).and_then(|&it| palette::actions(self, it).into_iter().next()).map_or("Run", |r| r.label);
+        let run = items.get(sel).filter(|_| self.pane_item().is_some());
+        let primary = run.and_then(|&it| palette::actions(self, it).into_iter().next());
         let hint = move |label: &'a str, caps: &[Cap]| -> El<'a> {
             row![w::t(label, th::LABEL, th::fade(th::TEXT_2, a)), w::keys_on(caps, th::fade(th::KEYCAP, a), th::fade(th::TEXT_2, a))]
                 .spacing(th::HINT_GAP)
@@ -453,7 +455,7 @@ impl App {
                 hint("Actions", &[Cap::Right]),
                 hint("Filter", &[Cap::K("Tab")]),
                 Space::new().width(Length::Fill),
-                hint(primary, &[Cap::Ret]),
+                primary.map(|r| hint(r.label, &[Cap::Ret])),
                 hint("Close", &[Cap::K("esc")]),
             ]
             .spacing(th::S16)

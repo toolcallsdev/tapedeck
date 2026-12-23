@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -131,7 +132,8 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
     `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
     the import goes on. When YouTube Music stops answering, or no answer can be read, the playlist ends as "failed"
-    with what was found so far, and a song whose lookup failed is not called missing.
+    with what was found so far, and a song whose lookup failed is not called missing. A song the playlist held before
+    (Retry of a stopped import) is not added again.
     If the playlist is deleted meanwhile, the import stops."""
     if resolve is None:
         def resolve(y, _store, t):
@@ -157,12 +159,23 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
             logger.exception("couldn't match %r for playlist %s", t.title, pid)
             return NO_ANSWER if _transient(e) else BROKEN
 
+    def not_held(found: list[dict]) -> list[dict]:
+        """`found` without what is there already, counted: a song the source has twice still comes in twice."""
+        out = []
+        for t in found:
+            if held[t["video_id"]] > 0:
+                held[t["video_id"]] -= 1
+            else:
+                out.append(t)
+        return out
+
     store = None
     fallback = None
     missed: list[str] = []
     unsure: list[str] = []  # those of `missed` whose lookup failed
     try:
         store = open_store()
+        held = Counter(i["track"]["video_id"] for i in store.playlist_items(pid))
         if all(t.video_id for t in wanted):
             if not store.playlist_meta(pid):
                 logger.info("playlist %s was deleted during its import; stopping", pid)
@@ -170,7 +183,7 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
             if wanted:
                 found = [{**t.to_dict(), "kind": "song"} for t in wanted]
                 try:
-                    store.add_playlist_items(pid, found)
+                    store.add_playlist_items(pid, not_held(found))
                 except LookupError:
                     logger.info("playlist %s was deleted during its import; stopping", pid)
                     return missed
@@ -202,7 +215,7 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                         unsure.append(_label(want))
                 if found:
                     try:
-                        store.add_playlist_items(pid, found)
+                        store.add_playlist_items(pid, not_held(found))
                     except LookupError:  # deleted between the check above and this insert
                         logger.info("playlist %s was deleted during its import; stopping", pid)
                         return missed

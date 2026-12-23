@@ -100,7 +100,7 @@ public struct ImportStarted: Decodable, Equatable, Sendable {
     public var state: String
     /// Songs the link listed (the page shows "n of total" while matching).
     public var total: Int
-    /// Spotify shows only the first 100 songs to apps without an account.
+    /// Songs were left out: Spotify shows apps without an account only the first 100, and Tapedeck takes at most 1,000.
     public var truncated: Bool
 
     public init(id: String, name: String, source: String? = nil, state: String = "importing", total: Int = 0, truncated: Bool = false) {
@@ -255,16 +255,21 @@ public enum PlaylistText {
     public static let newPlaylist = "New playlist"
     /// Missed songs listed on the import page; the rest is a count.
     public static let missedShown = 40
-    public static let truncated = "Spotify shows only the first 100 songs to apps without an account."
+
+    /// Why an import has fewer songs than its link: Spotify's own limit, or Tapedeck's.
+    public static func truncated(_ source: String?) -> String {
+        source == "spotify" ? "Spotify shows only the first 100 songs to apps without an account."
+            : "Tapedeck imports only the first 1,000 songs of a playlist."
+    }
 
     /// "1 song wasn't found on YouTube Music" / "n songs weren't …".
     public static func missedLine(_ n: Int) -> String {
         n == 1 ? "1 song wasn't found on YouTube Music" : "\(n) songs weren't found on YouTube Music"
     }
 
-    /// "Matching songs… n of total" (or "n so far" when the total is unknown).
+    /// "Matching songs… n of total" (or "n so far" when the total is unknown). `n` counts songs the person added too.
     public static func matchingLine(_ n: Int, total: Int?) -> String {
-        if let total { return "Matching songs\u{2026} \(n) of \(total)" }
+        if let total { return "Matching songs\u{2026} \(min(n, total)) of \(total)" }
         return "Matching songs\u{2026} \(n) so far"
     }
 

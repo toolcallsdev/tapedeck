@@ -98,13 +98,17 @@ Time-Launch 'warm'
 
 # 4. "Remove Tapedeck Server" while the app runs: the app holds player.lock inside the folder being removed. A
 # normal start (not quiet) takes the single-instance lock; --remove-server from a second process meets that lock as
-# the menu item does.
+# the menu item does. A normal start also writes the app's version in Settings > Apps (an update doesn't run Setup).
+$version = (Get-ItemProperty $uninstallKey).DisplayVersion
+Set-ItemProperty $uninstallKey -Name DisplayVersion -Value '0.0.1'
 $running = Start-Process -FilePath $exe -WorkingDirectory $app -PassThru
 $null = $running.Handle
 $ipc = Join-Path $support 'player.ipc'
 $deadline = (Get-Date).AddSeconds(60)
 while (-not (Test-Path $ipc) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
 Check (Test-Path $ipc) 'the running app holds its single-instance files'
+while ((Get-ItemProperty $uninstallKey).DisplayVersion -ne $version -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+Check ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) "Settings > Apps shows the running app's version $version"
 $r = Start-Process -FilePath $exe -ArgumentList '--remove-server', '--quiet' -Wait -PassThru -RedirectStandardError (Join-Path $Out 'remove-while-running.stderr.txt') -RedirectStandardOutput (Join-Path $Out 'remove-while-running.stdout.txt')
 Get-Content (Join-Path $Out 'remove-while-running.stdout.txt'), (Join-Path $Out 'remove-while-running.stderr.txt') -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "remove while running: $_" }
 Check ($r.ExitCode -eq 0) "--remove-server while the app runs exited with $($r.ExitCode)"

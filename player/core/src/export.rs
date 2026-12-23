@@ -1,9 +1,9 @@
 //! What a chosen account export becomes before it goes to the server (`POST /api/my/import`).
 //!
 //! A zip goes as it is, streamed from disk: the server opens it (zips inside included). A folder, a few dropped files
-//! or a single `Library.xml` send only the library files among them, never play history or videos, so an unpacked
-//! Takeout folder with gigabytes of videos still uploads in a moment. Sizes and counts are checked from the file
-//! system before anything is read.
+//! or a single `Library.xml` send only the library files among them (Spotify's listening history is one of them), never
+//! another service's play history or videos, so an unpacked Takeout folder with gigabytes of videos still uploads in a
+//! moment. Sizes and counts are checked from the file system before anything is read.
 use std::path::{Path, PathBuf};
 
 /// Larger than this is a Takeout export with videos left in; the person is told to export again without them.
@@ -15,9 +15,8 @@ const SEND_MAX: u64 = 140 * 1024 * 1024;
 /// Files and folders looked at, and how deep, before a folder is called "not an export".
 const ENTRIES_MAX: usize = 20_000;
 const DEPTH_MAX: usize = 12;
-/// Play history, searches and comments are never sent (the same list as the web page).
-const SKIP: [&str; 7] =
-    ["streaming_history", "streaminghistory", "watch-history", "search-history", "play activity", "container activity", "comments"];
+/// Other services' play history, searches and comments are never sent. Spotify's listening history is: it counts in Recap.
+const SKIP: [&str; 5] = ["watch-history", "search-history", "play activity", "container activity", "comments"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Upload {
@@ -207,15 +206,27 @@ mod tests {
     }
 
     #[test]
-    fn folder_sends_library_files_and_never_history_or_videos() {
+    fn folder_sends_library_files_with_spotifys_history_and_never_other_history_or_videos() {
         let d = tmp("folder");
         std::fs::create_dir_all(d.join("Spotify Account Data")).unwrap();
         std::fs::write(d.join("Spotify Account Data/Playlist1.json"), r#"{"playlists":[]}"#).unwrap();
         std::fs::write(d.join("Spotify Account Data/StreamingHistory_music_0.json"), "[]").unwrap();
+        std::fs::write(d.join("Spotify Account Data/watch-history.json"), "[]").unwrap();
         std::fs::write(d.join("Spotify Account Data/clip.mp4"), "x").unwrap();
         let Upload::Files { files, zips, skipped } = read(&d).unwrap() else { panic!("a folder is sent as files") };
-        assert_eq!(files, vec![("Spotify Account Data/Playlist1.json".to_owned(), r#"{"playlists":[]}"#.to_owned())]);
+        assert_eq!(
+            files,
+            vec![
+                ("Spotify Account Data/Playlist1.json".to_owned(), r#"{"playlists":[]}"#.to_owned()),
+                ("Spotify Account Data/StreamingHistory_music_0.json".to_owned(), "[]".to_owned())
+            ]
+        );
         assert!(zips.is_empty() && skipped.is_empty());
+        // The lifetime history comes in a download of its own.
+        let only = tmp("history");
+        std::fs::write(only.join("Streaming_History_Audio_2020_0.json"), "[]").unwrap();
+        let Upload::Files { files, .. } = read(&only).unwrap() else { panic!("a folder is sent as files") };
+        assert_eq!(files, vec![("Streaming_History_Audio_2020_0.json".to_owned(), "[]".to_owned())]);
     }
 
     #[test]

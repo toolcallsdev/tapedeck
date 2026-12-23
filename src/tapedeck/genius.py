@@ -42,6 +42,7 @@ OUTSIDE_BUDGET = 35.0        # seconds a cold feed build may spend on other serv
 FIRST_BUDGET = 4.0           # ...and the very first build, which someone is waiting for; the full one follows it
 RECENT_WINDOW = 7 * 86400    # artists played in the last 7 days get a recency boost in _Ranker
 VIA_PRIOR = 8                # songs of one kind it takes to believe half of what they say about that kind (trust)
+RADIO_FAILURES = 3           # radios in a row YouTube Music may fail to give before a feed stops asking for more
 WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
 
@@ -141,7 +142,7 @@ def pick_seeds(scores: dict[str, dict], rng: random.Random, n: int = SEEDS, pool
     """Weighted pick from the top of your history, one song per lead artist, so each refresh leans on different
     favourites and one artist can't take over the page."""
     ranked = sorted((e for e in scores.values() if e["score"] > 0 and e["track"].get("title")),
-                    key=lambda e: -e["score"])
+                    key=lambda e: (-e["score"], rng.random()))  # imported likes all score the same: a new order each time
     # Deduplicate by lead artist before slicing [:pool], so listening to one 12-track album can't crowd out other artists.
     top, seen_artists = [], set()
     for e in ranked:
@@ -390,7 +391,10 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}))]
     for a in followed:
         _add_affinity(affinity, a["name"], FOLLOW_AFFINITY)
-    known_artists = (set(affinity) | set(hist["artists"])) - {""}
+    known_artists = set(affinity) | set(hist["artists"])
+    if hasattr(store, "outside_artists"):  # listening brought over from Spotify is listening
+        known_artists |= {_lead(t) for t in store.outside_artists() if not (exclude and exclude(t))}
+    known_artists -= {""}
     played_albums = {norm(e["track"].get("album") or "") for e in scores.values()} - {""}
 
     seeds = pick_seeds(scores, rng)
@@ -461,13 +465,19 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         # YouTube Music calls whose need is known early run side by side (YTM still paces them): radios and pages.
         ahead = ThreadPoolExecutor(max_workers=6, thread_name_prefix="genius-ytm")
         radio_jobs: dict[str, object] = {}
+        failures = 0
 
         def radio_for(entry: dict, source: str, *, resolved_seed: dict | None = None) -> list[dict]:
+            nonlocal failures
+            if resolved_seed is None and failures >= RADIO_FAILURES:  # the seeds' radios are on their way already
+                return []
             seed = resolved_seed if resolved_seed is not None else _song_seed(ytm, entry["track"], exclude)
             try:
                 job = radio_jobs.pop(seed["video_id"], None)
                 tracks = [_d(t) for t in (job.result() if job else ytm.radio(seed["video_id"]))]
+                failures = 0
             except Exception:
+                failures += 1
                 logger.exception("radio for seed %s failed; skipping it", seed.get("video_id"))
                 return []
             tracks = [t for t in tracks if t.get("video_id") not in (seed["video_id"], entry["track"]["video_id"])]

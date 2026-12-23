@@ -109,6 +109,8 @@ function createHandoff({ audio, api, cue, status, notify }) {
       if (!audio.paused) audio.pause();
       if (s.blocked) status(s.host, null);
       s.blocked = false;
+    } else if (audio.ended && seconds > audio.duration - 2.5) {
+      // Over here, and the host's next song is on its way: play() would begin this one again.
     } else if (audio.paused && !s.blocked) play(s);
   }
 

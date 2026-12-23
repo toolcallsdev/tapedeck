@@ -177,3 +177,18 @@ def test_liking_another_upload_lets_the_first_one_come_back_too(client):
     assert not unwanted(A) and not unwanted({**A, "video_id": "OtherUpload"})
     say(client, "dislike", {**A, "video_id": "OtherUpload"})
     assert Store().unwanted()(A)
+
+
+def test_a_song_liked_while_recommendations_are_put_together_is_no_error(client, monkeypatch):
+    say(client, "dislike", A)
+    real, liked = Store.titles, []
+
+    def titles(self, ids):  # asked between the two looks at what this person thinks of songs
+        if not liked:
+            liked.append(B)
+            Store().add_event({**B, "artists": A["artists"]}, "like")
+        return real(self, ids)
+    monkeypatch.setattr(Store, "titles", titles)
+    r = call(client, "GET", "/api/radio/ccccccccccc")
+    assert r.status_code == 200, r.text
+    assert liked, "the like came in between"

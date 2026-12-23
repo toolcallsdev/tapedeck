@@ -84,13 +84,13 @@ async function setSharing(on) {
   } catch (err) { toast(err.message, true); return false; }
 }
 async function listenAlong(f) {
-  const asked = TOKEN;
+  const last = newChoice();
   try {
     const t = await api("/api/social/follow", { method: "POST", body: { id: f.id } });
-    if (TOKEN !== asked) return;
+    if (!last()) return;
     if (jam.on) return toast("Leave the jam first", true);
     handoff.open(`#/listen-along/${t.host}?${new URLSearchParams({ token: t.token, origin: t.origin })}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { if (last()) toast(err.message, true); }
 }
 // Friends and jams: the right panel on a wide window, a page on a phone. The jam (or how to start one) is on top.
 function friendsPanel() {
@@ -236,6 +236,7 @@ function jamPlay(tracks, i) {
 function enterJam(state) {
   SOCIAL.elsewhere = null;
   handoff.detach();
+  newChoice();
   if (P.fetching) { P.fetchSeq += 1; P.fetching = P.playWhenFetched = false; }
   jam.enter(state);
 }

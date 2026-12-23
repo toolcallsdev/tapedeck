@@ -201,7 +201,7 @@ def _write_env(changes: dict[str, str | None], path: Path | None = None) -> None
     lines_for = {k: None if v is None else _env_line(k, v) for k, v in changes.items()}
     where = path or env_path()
     target = where.resolve()  # the file itself, where env is a link to it
-    lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    lines = target.read_text(encoding="utf-8-sig").splitlines() if target.exists() else []
     kept: list[str] = []
     placed: set[str] = set()
     for line in lines:
@@ -286,7 +286,7 @@ def load_env_file(path: Path | None = None) -> None:
     if not path.exists():
         return
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:  # written by hand on Windows, in its own code page
         raise SystemExit(f"{path} is not saved as UTF-8. Open it in a text editor and save it as UTF-8") from None
     for line in text.splitlines():

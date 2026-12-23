@@ -221,7 +221,7 @@ def cmd_token(a) -> None:
     if a.init:
         if scope() != "owner":
             raise SystemExit("token setup is owner-only")
-        text = before = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = before = path.read_text(encoding="utf-8-sig") if path.exists() else ""
         added = []
         for name in ("TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
             # An empty one is not set, and must not stay above the real one: the desktop app reads the first.

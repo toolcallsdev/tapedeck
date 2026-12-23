@@ -32,6 +32,23 @@ def test_a_settings_file_in_another_encoding_is_named(tmp_path):
     assert str(f) in str(e.value)
 
 
+def test_the_mark_notepad_puts_in_front_of_utf8_does_not_hide_the_first_setting(tmp_path, monkeypatch):
+    from tapedeck import cli
+    f = tmp_path / ".config" / "tapedeck" / "env"
+    f.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE", "TAPEDECK_LIBRARY", "TAPEDECK_OWNER_TOKEN"):
+        monkeypatch.setenv(v, "")
+    f.write_text("TAPEDECK_LIBRARY=/srv/Música\n", encoding="utf-8-sig")
+    config.load_env_file(f)
+    assert config.os.environ["TAPEDECK_LIBRARY"] == "/srv/Música"
+    config.save_env_key("TAPEDECK_LIBRARY", "/srv/new", path=f)
+    assert f.read_text(encoding="utf-8") == "TAPEDECK_LIBRARY=/srv/new\n"
+    f.write_text("TAPEDECK_OWNER_TOKEN=mine\n", encoding="utf-8-sig")
+    cli.main(["token", "--init"])
+    assert f.read_text(encoding="utf-8").count("TAPEDECK_OWNER_TOKEN=") == 1
+
+
 def test_js_runtime_prefers_deno_then_node(tmp_path, monkeypatch):
     # Point sys.executable at an empty bin dir so host venv binaries cannot interfere.
     fake_py = tmp_path / "empty-venv" / "bin" / "python"

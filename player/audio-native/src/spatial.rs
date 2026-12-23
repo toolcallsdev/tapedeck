@@ -276,8 +276,8 @@ mod tests {
     fn it_plays_in_time_holds_still_on_pause_and_lets_go_of_the_ring() {
         let Some(uid) = crate::outputs::any_uid() else { return };
         let rate = 48_000u32;
-        let (mut ring, cons) = HeapRb::<f32>::new(rate as usize * CHANNELS * 4).split();
-        ring.push_slice(&vec![0.1; rate as usize * CHANNELS * 3]);
+        let (mut ring, cons) = HeapRb::<f32>::new(rate as usize * CHANNELS * 8).split();
+        ring.push_slice(&vec![0.1; rate as usize * CHANNELS * 7]);
         let (cons, shared) = (Arc::new(Mutex::new(cons)), Arc::new(Shared::new(rate)));
         crate::store_f32(&shared.volume, 0.0);
         shared.playing.store(true, Ordering::Relaxed);
@@ -291,9 +291,10 @@ mod tests {
             wait(0.005);
         }
         let (t1, p1) = (Instant::now(), shared.position());
-        wait(1.0);
+        wait(4.0);
         let off = (shared.position() - p1) - t1.elapsed().as_secs_f64();
-        assert!(off.abs() < 0.08, "a second of music takes a second: {off:+.3} s off");
+        // Over four seconds a wrong rate (44.1 for 48 kHz) is 0.33 s off; a busy Mac reads the clock up to 0.1 s late.
+        assert!(off.abs() < 0.2, "four seconds of music take four seconds: {off:+.3} s off");
         out.set_playing(false);
         wait(0.1);
         let held = shared.position();

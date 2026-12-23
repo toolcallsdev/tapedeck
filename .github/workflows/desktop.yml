@@ -33,6 +33,7 @@ jobs:
     # A PR from a branch of this repository was already built by its push.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       build: ${{ steps.build.outputs.id }}
     steps:
@@ -63,6 +64,8 @@ jobs:
           # Not windows-2022: that one has no Now Playing service, so its media panel can't be tested.
           - { os: windows-2025, target: windows }
     runs-on: ${{ matrix.os }}
+    # A stuck build stops by itself (GitHub's own limit is 6 hours); the slowest good one, a Mac without its cache, took 69.
+    timeout-minutes: 90
     env:
       TAPEDECK_BUILD_ID: ${{ needs.wheels.outputs.build }}
     defaults:

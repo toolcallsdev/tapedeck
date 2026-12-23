@@ -2659,26 +2659,32 @@ function qrSvg(qrcode, text) {
   return svg;
 }
 // ---------- Listen anywhere (help) ----------
-// The Mac app does the setup (Tapedeck menu › Listen Anywhere…); this page explains it to the phone in hand.
-// A *.ts.net address means the page came through Tailscale Serve, which works away from home.
+// The Mac app does the setup (Tapedeck menu › Listen Anywhere…); this page explains it to the phone in hand. For any other
+// server it says how to set up Tailscale by hand.
+// A *.ts.net address (Tailscale Serve) and one in 100.64.0.0/10 (Tailscale's own) work away from home. A name can lead anywhere.
 function anywhereParts() {
-  const viaTs = location.hostname.endsWith(".ts.net");
+  const at = location.hostname, mac = HOST === "mac", computer = mac ? "Mac" : "computer";
+  const port = location.protocol === "http:" && location.port || 4540;  // of an https address it is a proxy's, not Tapedeck's
+  const viaTs = /\.ts\.net$|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d+){2}$/.test(at);
+  const home = /\.local$|^(10|172\.(1[6-9]|2\d|3[01])|192\.168)(\.\d+)+$/.test(at);
   const status = viaTs
     ? h("p", { class: "aw-ok" }, icon("check-circle"), " You're connected through Tailscale. This address works anywhere your phone has internet.")
-    : h("p", { class: "aw-home" }, icon("wifi-high"), " You're on your home network. This address only works at home.");
+    : home ? h("p", { class: "aw-home" }, icon("wifi-high"), " You're on your home network. This address only works at home.") : null;
   const steps = (items) => h("ol", { class: "aw-steps" }, items.map((t) => h("li", { text: t })));
   return [
     status,
-    h("p", { text: "Tapedeck runs on your own Mac, not on our servers. That's why there are no ads and no Tapedeck account. To play it away from home (at work, in the car, on cellular), your phone needs a private line to that Mac. An app called Tailscale makes that line. You sign in to Tailscale, not to us." }),
-    h("h3", { text: "On your Mac" }),
-    steps(["Open Tapedeck.", "In the menu bar, choose Tapedeck › Listen Anywhere…", "Follow the steps. It shows a code for your phone at the end."]),
+    h("p", { text: `Tapedeck runs on your own ${computer}, not on our servers. That's why there are no ads and no Tapedeck account. To play it away from home (at work, in the car, on cellular), your phone needs a private line to that ${computer}. An app called Tailscale makes that line. You sign in to Tailscale, not to us.` }),
+    h("h3", { text: mac ? "On your Mac" : "On the computer that runs Tapedeck" }),
+    steps(mac ? ["Open Tapedeck.", "In the menu bar, choose Tapedeck › Listen Anywhere…", "Follow the steps. It shows a code for your phone at the end."]
+      : ["Install Tailscale from tailscale.com/download and sign in.", "Write down the address Tailscale gives the computer. It starts with 100."]),
     h("h3", { text: "On your phone" }),
     h("ol", { class: "aw-steps" },
       h("li", {}, "Install Tailscale from the ", h("a", { href: "https://apps.apple.com/us/app/tailscale/id1470499037", target: "_blank", rel: "noopener", text: "App Store" }),
         " or ", h("a", { href: "https://play.google.com/store/apps/details?id=com.tailscale.ipn", target: "_blank", rel: "noopener", text: "Google Play" }), "."),
-      ["Sign in with the same account as on your Mac.", "Scan the code the Mac shows, or open the https:// address it gives you.", "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
+      [`Sign in with the same account as on your ${computer}.`, mac ? "Scan the code the Mac shows, or open the https:// address it gives you."
+        : `Open http://100.101.102.103:${port}, with your computer's address in place of 100.101.102.103.`, "Add it to your Home Screen: in Safari tap Share › Add to Home Screen. Tapedeck then opens like an app."].map((t) => h("li", { text: t }))),
     h("h3", { text: "If it stops working" }),
-    h("p", { text: "Your Mac has to be on and awake, and Tailscale has to be on, both on the Mac and on your phone. On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." }),
+    h("p", { text: `Your ${computer} has to be on and awake, and Tailscale has to be on, both on the ${computer} and on your phone.${mac ? " On the Mac, Listen Anywhere › Check shows what's wrong, with one button to fix each thing." : ""}` }),
   ];
 }
 function vAnywhere() {

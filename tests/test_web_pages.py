@@ -285,6 +285,36 @@ def test_an_import_that_stopped_offers_no_retry_the_server_would_refuse(link, ma
     assert got == ["Import stopped."]
 
 
+def away_from_home(address: str, server: str) -> str:
+    """The page about listening away from home, open at `address`. server: "mac", or "" for any other (/api/health tells)."""
+    here = f"const HOST = {json.dumps(server)}, location = new URL({json.dumps(address)});"
+    return page([here, fn("anywhereParts")], """
+    view.append(h("div", {}, ...anywhereParts()));
+    console.log(JSON.stringify(view.textContent));
+    """)
+
+
+@pytest.mark.parametrize(("server", "address", "says", "never"), [
+    ("mac", "http://192.168.1.20:4540", ["On your Mac", "Listen Anywhere"], "computer"),
+    ("", "http://192.168.1.20:8080", ["On the computer that runs Tapedeck", "tailscale.com/download", "http://100.101.102.103:8080,"], "Mac"),
+    ("", "https://music.example.com:8443", ["http://100.101.102.103:4540,"], "Mac"),
+], ids=["a Mac", "Docker, Linux, Windows or a Chromebook", "behind a proxy"])
+def test_the_way_to_listen_away_from_home_fits_the_server(server, address, says, never):
+    text = away_from_home(address, server)
+    assert all(words in text for words in says)
+    assert never not in text
+
+
+@pytest.mark.parametrize(("address", "says"), [
+    ("http://192.168.1.20:4540", "This address only works at home."), ("http://172.20.0.5:4540", "This address only works at home."), ("http://nas.local:4540", "This address only works at home."),
+    ("https://mini.tail1234.ts.net", "This address works anywhere"), ("http://100.101.102.103:4540", "This address works anywhere"),
+    ("https://music.example.com", None), ("http://172.40.0.5:4540", None), ("http://nas:4540", None), ("http://localhost:4540", None),
+], ids=lambda x: x and x.split("//")[-1])
+def test_an_address_is_called_home_only_when_it_is(address, says):  # "nas" may be its Tailscale name
+    text = away_from_home(address, "")
+    assert (says in text) if says else "This address" not in text
+
+
 # Profile over a server with two playlists, and `more` that it only counts. later(): the 5 seconds of Undo are over, and the server is asked to delete.
 PROFILE = """
 const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set(k, v), $ = (sel) => view.querySelector(sel);

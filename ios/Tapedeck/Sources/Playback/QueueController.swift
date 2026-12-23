@@ -114,7 +114,7 @@ final class QueueController: PlayQueue {
         onUpcoming?()
     }
 
-    /// "Play next" (`next`) or "Add to queue": the song goes right after the playing one, or to the end. A song already
+    /// "Play next" (`next`) or "Add to queue": the song goes right after the playing one, or before Autoplay's picks. A song already
     /// queued moves (Play next) or stays where it is; the toast says which. Never a second copy (the Mac's `Enqueue`).
     func enqueue(_ track: Track, next: Bool) {
         if let play = run(state.enqueue(track, next: next, position: position)) { onMoved?(play) } else { onUpcoming?() }

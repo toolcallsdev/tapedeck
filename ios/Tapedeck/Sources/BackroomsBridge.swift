@@ -63,7 +63,7 @@ final class BackroomsLink {
     /// The song the player should hold while following. Another one means you picked something else.
     @ObservationIgnored private var expected: String?
     @ObservationIgnored private var playAt = 0
-    /// The queue's `choice` when a song link was opened.
+    /// The queue's `choice` when a song link was opened, or when Listen Along last moved the player.
     @ObservationIgnored private var playChoice: Int?
 
     private var demo: Bool {
@@ -196,7 +196,7 @@ final class BackroomsLink {
         case .follow(let origin, let host, let token):
             detach()
             following = host
-            _ = player?.queue.newChoice()     // a radio still loading was asked for before this
+            playChoice = player?.queue.newChoice()   // a radio still loading was asked for before this
             player?.queue.holdsAtEnd = true   // Autoplay moving on by itself would look like you picked something else
             expected = player?.current?.videoId
             report()   // a follower shares nothing
@@ -330,9 +330,9 @@ final class BackroomsLink {
     }
 
     private func playerChanged() {
-        // The Mac app leaves Listen Along when you pick something else to play. Here that shows as a song Listen
-        // Along didn't put on.
-        if stream != nil, player?.current?.videoId != expected { detach() }
+        // The Mac app leaves Listen Along when you pause or pick something else to play. Here Next shows only as a song
+        // Listen Along didn't put on.
+        if stream != nil, player?.current?.videoId != expected || takenOver() { detach() }
         report()
     }
 
@@ -411,6 +411,13 @@ final class BackroomsLink {
         }
     }
 
+    /// Something else was chosen, or the music was stopped, on this phone since the link was opened or the friend last moved the
+    /// player: nothing may start by itself then. A call or Siri doesn't end Listen Along when the song goes on after it.
+    private func takenOver() -> Bool {
+        if following != nil, player?.resumeAfterInterruption == true { playChoice = player?.queue.choice }
+        return player?.queue.choice != playChoice
+    }
+
     private func followed(_ gen: Int, _ update: FollowUpdate) {
         guard gen == generation, stream != nil else { return }
         guard case .activity(let next) = update.event else {
@@ -418,6 +425,8 @@ final class BackroomsLink {
             say("Listen Along ended.")
             return
         }
+        // Headphones that went away between two songs changed nothing that `watchPlayer` sees.
+        guard !takenOver() else { detach(); return }
         if let old = frame, old.frame.serverNowMs > next.serverNowMs { return }
         frame = (next, update.at)
         // A song you put on yourself has your own queue behind it, so Listen Along starts it again by itself.
@@ -442,8 +451,8 @@ final class BackroomsLink {
     private func loaded(_ gen: Int, _ id: String, _ track: Track?) {
         guard gen == generation, loading == id else { return }
         loading = nil
-        // A link's song comes too late when something else was chosen, or paused, meanwhile.
-        if following == nil, player?.queue.choice != playChoice { return }
+        // The song comes too late when something else was chosen, or paused, meanwhile.
+        guard !takenOver() else { detach(); return }
         guard let track, ShelfQueue.playable(track) else {
             detach()
             say("Could not load this song.")
@@ -483,6 +492,7 @@ final class BackroomsLink {
         } else if !player.isPlaying {
             player.resume()
         }
+        playChoice = player.queue.choice   // its own songs and pauses count too
     }
 
     private static func ms(_ seconds: Double) -> UInt64 {

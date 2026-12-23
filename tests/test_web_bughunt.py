@@ -458,6 +458,11 @@ def test_what_you_add_plays_before_the_songs_autoplay_picked(add, next_up):
     assert queue("topUp(); await land();" + add)["next"] == next_up
 
 
+def test_a_song_added_again_stays_where_you_added_it_when_shuffle_is_turned_off():
+    got = queue("P.queue.push(paper, tundra); setShuffle(true); enqueue(harbour); setShuffle(false);")
+    assert got["next"] == "Paper Tundra Harbour"
+
+
 def test_autoplays_picks_land_after_what_you_added():
     assert queue("topUp(); enqueue(paper); await land();")["next"] == "Paper Pick1 Pick2 Pick3"
 

@@ -445,6 +445,7 @@ function addToQueue(list) {
   P.queue.push(...later);
   P.i = played.length;
   ids.forEach((id) => P.auto.delete(id));
+  if (P.order) P.order = P.order.filter((id) => !ids.has(id));  // its old place is gone: with Shuffle off it stays where it was added
   P.queue.splice(picksFrom(P.i + 1), 0, ...add);
   renderQueue();
   return add.length;

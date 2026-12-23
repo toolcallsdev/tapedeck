@@ -2798,6 +2798,9 @@ impl App {
             return Task::none();
         }
         if let Some(link) = palette::spotify_link(&q) {
+            if matches!(self.search, Load::Loading) {
+                self.search = Load::Idle; // the answer to what was typed before is dropped
+            }
             if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
                 self.palette.spotify = Some((link.clone(), Load::Loading));
                 let c = self.client.clone();

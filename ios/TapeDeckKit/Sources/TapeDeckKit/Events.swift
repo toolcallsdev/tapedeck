@@ -145,6 +145,10 @@ public final class Outbox: @unchecked Sendable {
         }
     }
 
+    public func send(_ track: Track, _ event: PlayEvent, through sender: EventSender) async throws(ClientError) {
+        try await sender.event(track, event)
+    }
+
     /// Whether an event that failed this way may be accepted on a later try. Any other 4xx never will.
     static func retries(_ e: ClientError) -> Bool {
         switch e {

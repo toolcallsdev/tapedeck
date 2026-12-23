@@ -3356,7 +3356,11 @@ impl App {
                     return Task::none();
                 }
                 save_cached_feed(&self.login.0, &f);
+                let outlined = self.focused_track();
                 self.feed = Load::Ready(f);
+                if self.focused_track() != outlined {
+                    self.focus = None;
+                }
                 self.layout_shelves();
                 self.layout_quick_cols();
                 // A mix that was opened without a feed asks for its covers now.

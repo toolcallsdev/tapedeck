@@ -329,6 +329,7 @@ final class Player {
     func pause() {
         music.pause()
         isPlaying = false
+        resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
         lastTick = nil
         updateNowPlaying()
     }

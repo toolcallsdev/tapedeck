@@ -271,7 +271,7 @@ impl App {
         if self.can_turn_down(t) {
             rows.push(item(icon::PROHIBIT, "Don't recommend this", RowAct::NotForMe));
         }
-        if self.is_owner() {
+        if self.owns_server() {
             rows.push(item(icon::EYE_SLASH, "Hide from agents", RowAct::Hide));
         }
         if let Some(job) = t.job.filter(|_| self.is_owner()) {

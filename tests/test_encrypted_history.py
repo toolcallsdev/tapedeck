@@ -412,7 +412,10 @@ def test_the_servers_own_tokens_read_nothing_of_an_encrypted_owner(client, token
     listen(client, me)
     assert get(client, "/api/feed", token)["cold_start"] is False  # both could, until now
     mine = get(client, "/api/feed", me)
+    assert get(client, "/api/whoami", token)["history_locked"] is False
     lock(client, me)
+    # an app that has only this token can tell, and ask for the password
+    assert [get(client, "/api/whoami", t)["history_locked"] for t in (token, me)] == [True, False]
     for path in LISTENING_ROUTES:
         r = client.get(path, headers=h(token))
         assert r.status_code == 403 and not any(s in r.text for s in SECRETS), f"{path}: {r.status_code} {r.text}"

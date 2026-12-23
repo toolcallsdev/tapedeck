@@ -90,6 +90,23 @@ impl Keychain {
     }
 }
 
+/// A setting kept as a file with "1" or "0" in it.
+fn switched_on(name: &str) -> bool {
+    support_file(name).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| matches!(s.trim(), "1" | "true"))
+}
+
+fn save_switch(name: &str, on: bool) {
+    if quiet_mode() {
+        return;
+    }
+    if let Some(f) = support_file(name) {
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
         let file = support_file("session")?;
@@ -160,20 +177,22 @@ impl SessionStore for Keychain {
         shortcuts_file().is_some_and(|f| f.exists())
     }
     fn include_videos(&self) -> bool {
-        support_file("include_videos")
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .is_some_and(|s| matches!(s.trim(), "1" | "true"))
+        switched_on("include_videos")
     }
     fn save_include_videos(&self, on: bool) {
-        if quiet_mode() {
-            return;
-        }
-        if let Some(f) = support_file("include_videos") {
-            if let Some(dir) = f.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(f, if on { "1" } else { "0" });
-        }
+        save_switch("include_videos", on);
+    }
+    fn spatial(&self) -> bool {
+        switched_on("spatial_audio")
+    }
+    fn save_spatial(&self, on: bool) {
+        save_switch("spatial_audio", on);
+    }
+    fn autoplay(&self) -> bool {
+        support_file("autoplay").and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0")
+    }
+    fn save_autoplay(&self, on: bool) {
+        save_switch("autoplay", on);
     }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
@@ -224,6 +243,10 @@ fn remove_server(delete_data: bool, quiet: bool) -> ! {
     if local::read_mode(&p) != Some(local::Mode::Local) && !p.service.exists() {
         say(true, menu::NOTHING_HERE);
         std::process::exit(0);
+    }
+    if local::read_mode(&p) == Some(local::Mode::Local) {
+        // The sign-in kept for this server would make the next start look for it.
+        Keychain.clear();
     }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
@@ -283,6 +306,7 @@ mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+mod parting;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
 mod session;
@@ -708,13 +732,14 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
     let card_was_up = card_up(d);
     let mut t = update_inner(d, m);
-    if !card_was_up && card_up(d) {
-        t = Task::batch([t, dialog::unfocus_underneath()]);
-    }
     if ui_only {
         return t;
     }
+    parting::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
 
@@ -830,10 +855,11 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 None => Task::none(),
             }
         }
-        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        // A card (move, question, update) is over the player: its keys stay with the card (see `dialog::card_key`).
         Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
             match dialog::card_key(&e) {
                 dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape if d.backrooms.showing() => d.backrooms.update(&mut d.app, backrooms::Event::Answer(false)),
                 dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
                 _ => Task::none(),
             }
@@ -912,6 +938,18 @@ fn begin_pick(picking: &mut bool) -> bool {
     !std::mem::replace(picking, true)
 }
 
+/// Explorer splits its command line at `=` and `,` outside double quotes, and then opens a folder instead of the browser.
+/// Rust quotes only an argument with a space in it.
+#[cfg(windows)]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    std::os::windows::process::CommandExt::raw_arg(c, format!("\"{url}\""));
+}
+
+#[cfg(not(windows))]
+fn add_address(c: &mut std::process::Command, url: &str) {
+    c.arg(url);
+}
+
 /// Open a static https guide URL in the default browser on macOS, Windows, and Linux.
 fn open_browser(url: &str) -> std::io::Result<()> {
     if !url.starts_with("https://") {
@@ -926,7 +964,8 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         local::Os::Windows => std::process::Command::new("explorer"),
         local::Os::Linux => std::process::Command::new("xdg-open"),
     };
-    let mut child = c.arg(url).spawn()?;
+    add_address(&mut c, url);
+    let mut child = c.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -994,13 +1033,15 @@ fn window_size() -> (f32, f32) {
 
 /// A card shows over the player (the same test `view` uses).
 fn card_up(d: &Desktop) -> bool {
-    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
+    !d.setup.busy() && (d.mover.showing() || d.backrooms.showing() || d.updater.showing())
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
-    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run. Then the
+    // question about a link somebody just opened.
+    let card = d.mover.view().map(|c| c.map(Msg::Place));
+    let card = card.or_else(|| d.backrooms.view().map(|c| c.map(Msg::Backrooms))).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
     dialog::over(frame, card.filter(|_| !d.setup.busy()))
 }
 
@@ -1365,7 +1406,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ended = a.run();
+    parting::send();
+    ended
 }
 
 #[cfg(test)]
@@ -1452,6 +1495,17 @@ mod tests {
         assert!(!begin_pick(&mut picking), "a second click while it is up opens nothing");
         picking = false; // the panel closed (Msg::Picked)
         assert!(begin_pick(&mut picking));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_an_address_with_an_equals_sign_in_quotes() {
+        // `echo` shows its command line as it is.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "echo"]);
+        add_address(&mut c, "https://example.com/page?story=card");
+        let said = String::from_utf8(c.output().unwrap().stdout).unwrap();
+        assert_eq!(said.trim(), "\"https://example.com/page?story=card\"");
     }
 
     #[test]

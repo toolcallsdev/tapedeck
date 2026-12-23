@@ -4083,9 +4083,7 @@ impl App {
                     if let (Some(old), Load::Ready(p)) = (prev, &mut self.privacy_settings) {
                         p.visitor_reporting = old;
                     }
-                    self.failed_or_signed_out(e, |a, e| {
-                        let _ = a.toast(format!("Not changed: {e}"));
-                    })
+                    self.failed_or_signed_out(e, |a, e| a.toast(format!("Not changed: {e}")))
                 }
             },
             Message::ExportData => {
@@ -4135,9 +4133,7 @@ impl App {
                 self.exporting_data = false;
                 match r {
                     Ok(path) => self.toast(format!("Exported to {path}")),
-                    Err(e) => self.failed_or_signed_out(e, |a, e| {
-                        let _ = a.toast(format!("Export failed: {e}"));
-                    }),
+                    Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Export failed: {e}"))),
                 }
             }
             Message::ResetTaste => {
@@ -4168,9 +4164,7 @@ impl App {
                     let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
                     Task::batch([said, self.load_feed(false)])
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| {
-                    let _ = a.toast(format!("Reset failed: {e}"));
-                }),
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Reset failed: {e}"))),
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
             Message::ImportPath(p) => self.send_export(vec![p]),
@@ -4300,7 +4294,7 @@ impl App {
                     }
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
                         a.proxy_note = Some((false, e.clone()));
-                        let _ = a.toast(format!("Proxy test failed: {e}"));
+                        a.toast(format!("Proxy test failed: {e}"))
                     }),
                 }
             }
@@ -4355,7 +4349,7 @@ impl App {
                     }
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
                         a.proxy_note = Some((false, e.clone()));
-                        let _ = a.toast(format!("Proxy not saved: {e}"));
+                        a.toast(format!("Proxy not saved: {e}"))
                     }),
                 }
             }
@@ -5505,8 +5499,9 @@ impl App {
         }
     }
 
-    /// A 401 anywhere means the token was revoked: go back to sign in.
-    fn failed_or_signed_out(&mut self, e: String, set: impl FnOnce(&mut Self, String)) -> Task<Message> {
+    /// A 401 anywhere means the token was revoked: go back to sign in. A toast that `set` shows is what it returns: its timer
+    /// has to run.
+    fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
             return self.update(Message::SignOut);
         }
@@ -5514,8 +5509,7 @@ impl App {
         if e.starts_with("network") {
             self.go_offline();
         }
-        set(self, e);
-        Task::none()
+        set(self, e).into()
     }
 
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.

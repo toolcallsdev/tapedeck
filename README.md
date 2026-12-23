@@ -72,7 +72,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
   </tr>
 </table>
 
-Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.0](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.0)
+Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.1](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.1)
 
 On any phone, open your server's address in Safari or Chrome and add it to your Home Screen. To listen away from home, use [Tailscale](https://tailscale.com/); the Mac app walks you through it.
 
@@ -122,7 +122,7 @@ Each desktop app brings its own server and offers updates itself, so you install
 ```sh
 docker run -d --name tapedeck --restart unless-stopped -p 4540:4540 \
   -v tapedeck-data:/data -v /path/to/your/music:/music \
-  ghcr.io/toolcallsdev/tapedeck:0.6.0
+  ghcr.io/toolcallsdev/tapedeck:0.6.1
 ```
 
 The container runs as uid `1000`, so make `/path/to/your/music` writable by that user. Use the folder Navidrome reads: Tapedeck saves songs there as `Artist/Album/NN Title.m4a`, never overwrites a file, and lists only the songs it saved itself. On first start, it generates random owner and agent tokens inside `/data` and prints a one-time setup code in the logs:

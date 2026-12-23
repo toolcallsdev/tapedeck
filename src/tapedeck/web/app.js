@@ -2349,7 +2349,7 @@ async function vHistory() {
   const live = fresh();
   const clear = pillButton("Clear history", async () => {
     if (!await ask("Clear your listening history?", "Likes stay, and Genius rebuilds from what is left.", "Clear history")) return;
-    try { await api("/api/history", { method: "DELETE" }); toast("Listening history cleared"); if (live()) vHistory(); }
+    try { await api("/api/history", { method: "DELETE" }); dropPlays(); toast("Listening history cleared"); if (live()) vHistory(); }
     catch (err) { toast(err.message, true); }
   }, "ghost");
   const head = pageHead("Listening history", { sub: "Genius learns from what you play", tools: [clear] });
@@ -2370,7 +2370,7 @@ async function vHistory() {
     for (const r of rows) { const k = dayLabel(new Date(r.ts * 1000)); if (!days.has(k)) days.set(k, []); days.get(k).push(r); }
     const time = (r) => { const d = new Date(r.ts * 1000); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; };
     const forget = (r) => async () => {
-      try { for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" }); toast(`Removed ${r.title} from history`); if (live()) vHistory(); } catch (err) { toast(err.message, true); }
+      try { for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" }); dropPlays(); toast(`Removed ${r.title} from history`); if (live()) vHistory(); } catch (err) { toast(err.message, true); }
     };
     view.replaceChildren(head, ...[...days].map(([day, list]) => {
       const tracks = list.map((r) => ({ title: r.title, artists: r.artist ? [r.artist] : [], album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));

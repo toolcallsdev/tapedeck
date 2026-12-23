@@ -436,16 +436,21 @@ def _forget(button: str) -> dict:
     """One song heard to its end (the server keeps a play and a finish), then `button`, as written on its page."""
     in_settings = re.findall(r'^.*?(twoClickButton\("(?:Clear|Reset)", .*?^      \}\))', SETTINGS.read_text(), re.MULTILINE | re.DOTALL)
     assert len(in_settings) == 2, "settings.js has no Clear and Reset"
-    return run(fn("vHistory") + fn("dropFeedCache", SETTINGS) + const("plural") + """
-    const SWR = new Map(), said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {} }), view = el();
-    globalThis.localStorage = { removeItem() {} };
+    return run(fn("vHistory") + fn("loadLibrary") + fn("dropFeedCache", SETTINGS) + fn("dropPlays", SETTINGS) + const("plural") + """
+    const said = [], buttons = {}, menus = {}, el = () => ({ replaceChildren() {} }), view = el();
+    // What the page remembers of that play, in memory and in this browser.
+    const SWR = new Map([["feed", {}], ["profile", {}]]), saved = new Set(["tapedeck.swr.feed"]), LIB = { artists: [{ title: "Ada Lane" }] };
+    globalThis.localStorage = { removeItem: (k) => saved.delete(k) };
+    globalThis.document = { querySelectorAll: () => [] };
+    const TOKEN = "tok", LIKED = new Set(), swrWrite = () => {}, renderLibrary = () => {}, drawTiles = () => {}, setHeart = () => {};
     const song = { video_id: "aaaaaaaaaaa", title: "First Snow", artist: "Ada Lane", artist_id: "UC1", ts: 1 };
     let events = [{ ...song, id: 2, event: "finish" }, { ...song, id: 1, event: "play" }];
     const api = async (url, { method = "GET" } = {}) => {
+      if (url === "/api/profile") return { playlists: [], top_artists: events.some((e) => e.event === "play") ? [{ name: "Ada Lane", artist_id: "UC1" }] : [] };
       if (method === "GET") return url.startsWith("/api/history") ? events : [];
-      const removed = events.length;
-      events = [];
-      return { removed };
+      const before = events.length, id = Number(url.split("/api/history/")[1]);
+      events = events.filter((e) => id && e.id !== id);
+      return { removed: before - events.length };
     };
     const pillButton = (label, press) => { buttons[label] = press; return el(); }, twoClickButton = (label, again, cls, ic, press) => { buttons[label] = press; };
     const songs = (tracks, { extra }) => { tracks.forEach((t, i) => extra(t, i).forEach(([, label, press]) => { menus[label] = press; })); return el(); };
@@ -455,14 +460,19 @@ def _forget(button: str) -> dict:
     (async () => {
       await vHistory();
       await """ + FORGET[button] + """;
-      console.log(JSON.stringify({ left: events.length, said }));
+      setTimeout(() => console.log(JSON.stringify({ said, kept: [...SWR.keys(), ...saved, ...LIB.artists.map((a) => a.title)] })), 0);
     })();
     """)
 
 
 @pytest.mark.parametrize("button", ["clear history", "clear in settings"])
 def test_clearing_the_history_does_not_call_every_event_a_play(button):
-    assert _forget(button) == {"left": 0, "said": ["Listening history cleared"]}
+    assert _forget(button)["said"] == ["Listening history cleared"]
+
+
+@pytest.mark.parametrize("button", FORGET)
+def test_songs_taken_out_of_the_history_leave_home_profile_and_top_artists(button):
+    assert _forget(button)["kept"] == []
 
 
 def test_the_update_window_waits_until_nobody_is_typing():

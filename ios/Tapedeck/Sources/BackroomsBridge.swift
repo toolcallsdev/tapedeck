@@ -62,6 +62,8 @@ final class BackroomsLink {
     /// The song the player should hold while following. Another one means you picked something else.
     @ObservationIgnored private var expected: String?
     @ObservationIgnored private var playAt = 0
+    /// The queue's `choice` when a song link was opened.
+    @ObservationIgnored private var playChoice: Int?
 
     private var demo: Bool {
         #if DEBUG
@@ -188,10 +190,13 @@ final class BackroomsLink {
         case .play(let id, let seconds):
             detach()
             playAt = seconds
+            playChoice = player?.queue.newChoice()
             lookup(id)
         case .follow(let origin, let host, let token):
             detach()
             following = host
+            _ = player?.queue.newChoice()     // a radio still loading was asked for before this
+            player?.queue.holdsAtEnd = true   // Autoplay moving on by itself would look like you picked something else
             expected = player?.current?.videoId
             report()   // a follower shares nothing
             let gen = generation
@@ -400,6 +405,7 @@ final class BackroomsLink {
         expected = nil
         if following != nil {
             following = nil
+            player?.queue.holdsAtEnd = false
             report()
         }
     }
@@ -435,6 +441,8 @@ final class BackroomsLink {
     private func loaded(_ gen: Int, _ id: String, _ track: Track?) {
         guard gen == generation, loading == id else { return }
         loading = nil
+        // A link's song comes too late when something else was chosen, or paused, meanwhile.
+        if following == nil, player?.queue.choice != playChoice { return }
         guard let track, ShelfQueue.playable(track) else {
             detach()
             say("Could not load this song.")

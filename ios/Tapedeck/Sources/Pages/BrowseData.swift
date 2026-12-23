@@ -114,11 +114,14 @@ final class BrowseActions {
         for t in (next ? list.reversed() : list) { player.enqueue(t, next: next, client: client) }
     }
 
-    /// "Start radio": asks the server for songs that follow from this one and plays them.
+    /// "Start radio": asks the server for songs that follow from this one and plays them, unless something else was chosen, or
+    /// paused, before the answer came.
     func radio(from videoId: String, session: Session, player: Player) {
+        let choice = player.queue.newChoice()
         Task {
             do {
                 let list = try await Browse(session: session).radio(videoId)
+                guard player.queue.choice == choice else { return }
                 guard let first = list.firstIndex(where: ShelfQueue.playable) else {
                     notice = "No radio for this song"
                     return
@@ -127,7 +130,7 @@ final class BrowseActions {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                notice = "Radio failed: \(Browse.message(error))"
+                if player.queue.choice == choice { notice = "Radio failed: \(Browse.message(error))" }
             }
         }
     }

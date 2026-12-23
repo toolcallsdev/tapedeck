@@ -4,8 +4,7 @@ import TapeDeckKit
 import UIKit
 
 /// What the Now Playing page keeps while it is closed, as the Mac app keeps it in `App` (`player/ui/src/app.rs`):
-/// the chosen panel, the playing song's lyrics, the background colours from its cover, hearts tapped here, and the sleep
-/// timer.
+/// the chosen panel, the playing song's lyrics, the background colours from its cover, and the sleep timer.
 @MainActor @Observable
 final class NowPlayingModel {
     static let shared = NowPlayingModel()
@@ -29,8 +28,6 @@ final class NowPlayingModel {
     /// The background mesh: 3 x 3 colours sampled from the cover where they sit on it, darkened and desaturated.
     private(set) var palette = NowPlayingModel.fallbackPalette
     private(set) var sleep: SleepTimer?
-    /// Hearts changed here, by video id; they win over the song's own `liked` (the Mac app's `liked` map).
-    private var likes: [String: Bool] = [:]
 
     /// The cover the palette belongs to, so a late answer for an old song is dropped.
     @ObservationIgnored private var tintCover: String?
@@ -101,7 +98,6 @@ final class NowPlayingModel {
             // Another sign-in: nothing kept here belongs to it.
             token = session.client?.token
             retryWait?.cancel()
-            likes = [:]
             lyrics = nil
             retried = []
         }
@@ -251,22 +247,6 @@ final class NowPlayingModel {
         guard let id = lyricsWorthRetry else { return }
         retried.insert(id)
         askLyrics(id)
-    }
-
-    // MARK: Likes
-
-    func isLiked(_ track: Track) -> Bool {
-        track.videoId.flatMap { likes[$0] } ?? track.liked
-    }
-
-    /// Flips the heart at once and tells the server (`POST api/events`, "like" or "unlike") through the outbox, which keeps
-    /// it while there is no connection, as it keeps the plays.
-    func toggleLike(_ track: Track) {
-        let was = isLiked(track)
-        if let id = track.videoId { likes[id] = !was }
-        guard let session, session.demoFeed == nil else { return }
-        Outbox.app.append(track, was ? .unlike : .like)
-        Task { await Outbox.app.flush() }
     }
 
     // MARK: Sleep timer

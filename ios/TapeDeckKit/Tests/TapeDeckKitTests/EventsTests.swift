@@ -338,3 +338,35 @@ final class OutboxTests: XCTestCase {
         XCTAssertTrue(box.pending.isEmpty)
     }
 }
+
+final class HeartsTests: XCTestCase {
+    /// A page's copy of the song stays as it was loaded: the tap has to be known without it.
+    func testATappedHeartHoldsOnEveryCopyOfTheSong() {
+        let loaded = Track(title: "A", videoId: "a"), other = Track(title: "B", videoId: "b", liked: true)
+        var hearts = Hearts()
+        hearts.set(loaded, true)
+        XCTAssertTrue(hearts.isLiked(loaded))
+        hearts.set(loaded, false)
+        XCTAssertFalse(hearts.isLiked(Track(title: "A", videoId: "a", liked: true)))
+        XCTAssertTrue(hearts.isLiked(other), "never tapped: as it was loaded")
+    }
+
+    /// The song was liked here and unliked on the computer: the next list from the server says so.
+    func testAFreshListSettlesAHeartUnlessTheTapIsNewer() {
+        let song = Track(title: "A", videoId: "a"), fresh = Track(title: "A", videoId: "a", liked: false)
+        var hearts = Hearts()
+        hearts.set(song, true)
+        let waiting = PendingEvent(track: song, event: .like, account: "me")
+        hearts.hear([fresh], asked: hearts.sent(waiting: [waiting]))
+        XCTAssertTrue(hearts.isLiked(song), "the server hadn't heard of the like when the list was asked for")
+
+        let before = hearts.sent(waiting: [])
+        hearts.set(song, false)
+        hearts.hear([Track(title: "A", videoId: "a", liked: true)], asked: before)
+        XCTAssertFalse(hearts.isLiked(song), "tapped after the list was asked for")
+
+        hearts.set(song, true)
+        hearts.hear([fresh], asked: hearts.sent(waiting: []))
+        XCTAssertFalse(hearts.isLiked(song))
+    }
+}

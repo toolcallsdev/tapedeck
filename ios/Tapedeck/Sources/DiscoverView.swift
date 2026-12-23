@@ -84,7 +84,9 @@ struct DiscoverView: View {
         guard let client = session.client else { return }
         if !refresh, feed != nil, let at = loadedAt, Date().timeIntervalSince(at) < 60 { return }
         do {
+            let asked = session.hearts.sent(waiting: Outbox.app.pending)
             let loaded = try await client.feed(refresh: refresh)
+            session.hearts.hear(loaded.shelves.flatMap(\.items), asked: asked)
             feed = loaded
             loadedAt = Date()
             error = nil

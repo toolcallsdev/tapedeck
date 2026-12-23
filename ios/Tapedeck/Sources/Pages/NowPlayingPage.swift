@@ -233,8 +233,8 @@ struct NowPlayingPage: View {
     }
 
     private func likeButton(_ track: Track) -> some View {
-        let liked = model.isLiked(track)
-        return Button { Haptic.light(); model.toggleLike(track) } label: {
+        let liked = session.hearts.isLiked(track)
+        return Button { Haptic.light(); session.toggleLike(track) } label: {
             Image(systemName: liked ? "heart.fill" : "heart")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(liked ? DS.accent : .white)
@@ -252,10 +252,10 @@ struct NowPlayingPage: View {
     /// "…": Like, add to a playlist, download, Start radio, the album and artist pages, and Copy link.
     private func moreMenu(_ track: Track) -> some View {
         Menu {
-            let liked = model.isLiked(track)
+            let liked = session.hearts.isLiked(track)
             Button(liked ? "Remove from Likes" : "Like", systemImage: liked ? "heart.slash" : "heart") {
                 Haptic.light()
-                model.toggleLike(track)
+                session.toggleLike(track)
             }
             AddToPlaylistMenu(track: track)
             downloadItem(track)

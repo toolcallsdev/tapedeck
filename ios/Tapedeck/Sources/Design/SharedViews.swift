@@ -9,7 +9,6 @@ struct SongSheet: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     let track: Track
-    @State private var liked: Bool?
     @State private var turning = false
     @State private var addingToPlaylist = false
 
@@ -29,7 +28,7 @@ struct SongSheet: View {
     }
 
     private var actions: some View {
-        let isLiked = liked ?? track.liked
+        let isLiked = session.hearts.isLiked(track)
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
@@ -50,10 +49,7 @@ struct SongSheet: View {
                     row(isLiked ? "heart.fill" : "heart", isLiked ? "Remove from Liked Songs" : "Add to Liked Songs",
                         tint: isLiked ? DS.accent : DS.text, id: "song-like", stays: true) {
                         Haptic.light()
-                        liked = !isLiked
-                        guard session.demoFeed == nil else { return }
-                        Outbox.app.append(track, isLiked ? .unlike : .like)   // kept while there is no connection
-                        Task { await Outbox.app.flush() }
+                        session.toggleLike(track)
                     }
                     if ShelfQueue.playable(track) && !PlaylistsModel.shared.forbidden {
                         row("plus.circle", "Add to playlist", id: "song-add-to-playlist", stays: true) {
@@ -78,19 +74,20 @@ struct SongSheet: View {
                         Haptic.light()
                         guard !turning else { return }  // one at a time: the last tap has the last word
                         let before = session.turnedDown[id], wasLiked = isLiked
+                        let likes = before == true || isLiked  // liked before it was turned down, or since
                         session.turnedDown[id] = away ? nil : wasLiked
-                        liked = away ? before : false
+                        session.hearts.set(track, away && likes)
                         player.showNotice(away ? "We can recommend this again" : "We won't recommend this again", seconds: 3)
                         guard session.demoFeed == nil, let client = session.client else { return }
                         turning = true
                         Task {
                             defer { turning = false }
                             do {
-                                try await Outbox.app.send(track, away ? (before == true ? .like : .unlike) : .dislike, through: client)
+                                try await Outbox.app.send(track, away ? (likes ? .like : .unlike) : .dislike, through: client)
                             } catch {
                                 guard session.client?.token == client.token else { return }  // someone else is signed in now
                                 session.turnedDown[id] = before
-                                liked = wasLiked
+                                session.hearts.set(track, wasLiked)
                                 player.showNotice("That wasn't saved. Try again", seconds: 3)
                             }
                         }

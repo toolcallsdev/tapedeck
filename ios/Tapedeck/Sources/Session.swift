@@ -12,6 +12,8 @@ final class Session {
     /// Songs turned down on this phone since it opened ("Don't recommend this"): Home drops them at once.
     /// Each with whether it was liked before, so taking it back gives the like back too.
     var turnedDown: [String: Bool] = [:]
+    /// Hearts tapped on this phone, the same on every page.
+    var hearts = Hearts()
 
     static let addressKey = "server-address"
     static let accountKey = "account"
@@ -111,6 +113,7 @@ final class Session {
         client = nil
         account = nil
         turnedDown = [:]
+        hearts = Hearts()
         await Outbox.app.flush()   // what this account played, while its token still works
         _ = try? await old.reportNow(nil)   // Backrooms stops showing this phone's song
         try? await old.logout()
@@ -123,7 +126,18 @@ final class Session {
         Keychain.delete()
         client = nil
         turnedDown = [:]
+        hearts = Hearts()
         Outbox.app.setAccount(nil, sender: nil)
+    }
+
+    /// Flips a song's heart at once and tells the server (`POST api/events`, "like" or "unlike") through the outbox, which
+    /// keeps it while there is no connection, as it keeps the plays.
+    func toggleLike(_ track: Track) {
+        let was = hearts.isLiked(track)
+        hearts.set(track, !was)
+        guard demoFeed == nil else { return }
+        Outbox.app.append(track, was ? .unlike : .like)
+        Task { await Outbox.app.flush() }
     }
 
     var lastAddress: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }

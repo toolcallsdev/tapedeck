@@ -326,6 +326,7 @@ struct SearchPage: View {
                 // The last results stay up while more words are typed or the chip changes; the dots show only when
                 // there is nothing to show.
                 if results.value == nil { results = .loading }
+                let asked = session.hearts.sent(waiting: Outbox.app.pending)
                 var found = try await fetch(ask, source: .youtube)
                 var spotifyUsed = false
                 if found.isEmpty, let alt = try? await fetch(ask, source: .spotify), !alt.isEmpty {
@@ -333,6 +334,7 @@ struct SearchPage: View {
                     spotifyUsed = true
                 }
                 if !Task.isCancelled {
+                    session.hearts.hear(found.songs, asked: asked)
                     results = .ready(found)
                     viaSpotify = spotifyUsed
                     shown = ask

@@ -44,6 +44,37 @@ extension Client: EventSender {
     }
 }
 
+/// The hearts tapped on this phone since it opened, by video id. Every page asks here: a page's own copy of a song keeps the
+/// `liked` it was loaded with.
+public struct Hearts: Sendable {
+    private var tapped: [String: Bool] = [:]
+
+    public init() {}
+
+    public func isLiked(_ track: Track) -> Bool {
+        track.videoId.flatMap { tapped[$0] } ?? track.liked
+    }
+
+    public mutating func set(_ track: Track, _ liked: Bool) {
+        if let id = track.videoId { tapped[id] = liked }
+    }
+
+    /// The hearts the server knows of: a list asked for now may be older than the ones still waiting to be sent.
+    public func sent(waiting: [PendingEvent]) -> Hearts {
+        var known = self
+        for e in waiting { if let id = e.track.videoId { known.tapped[id] = nil } }
+        return known
+    }
+
+    /// Songs the server just sent. What they say counts, since another device may have changed a like; not for a heart that
+    /// changed after they were asked for (`asked`: what `sent` gave then).
+    public mutating func hear(_ songs: [Track], asked: Hearts) {
+        for t in songs {
+            if let id = t.videoId, let was = asked.tapped[id], tapped[id] == was { tapped[id] = t.liked }
+        }
+    }
+}
+
 /// One event waiting to be sent, and the account it belongs to.
 public struct PendingEvent: Codable, Equatable, Sendable {
     public var id: UUID

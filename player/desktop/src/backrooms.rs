@@ -2,7 +2,7 @@
 //! only, `share_request`, and only after `scope` allows that server.
 //! A single writer orders activity updates and the final clear on shutdown.
 use crate::nowplaying::Now;
-use iced::{Task, futures::SinkExt};
+use iced::{Element, Task, futures::SinkExt};
 use reqwest::{blocking::Client as Http, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
@@ -93,7 +93,7 @@ fn publish(
 }
 
 use crate::{
-    Msg,
+    Msg, dialog,
     session::{self, Connection},
 };
 
@@ -434,6 +434,8 @@ fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
 #[derive(Clone, Debug)]
 pub enum Event {
     Paired(u64, Option<Connection>),
+    /// Yes or No on the card (`Question`).
+    Answer(bool),
     Revoked(bool),
     Follow(u64, FollowEvent, Instant),
     Loaded(u64, String, Option<Track>),
@@ -475,6 +477,15 @@ fn follow_stream(origin: String, host: String, token: String, generation: u64) -
     })
 }
 
+/// Asked on a card in the window: a system message box would open behind the browser on Windows, and a Linux desktop may
+/// have no program to show one.
+enum Question {
+    /// A website may launch a pairing URL. Show the identity before sharing any listening history.
+    Connect(Connection),
+    /// Any website can open a jam's link, and joining shows its host who you are and plays their music. Holds its code.
+    Jam(String),
+}
+
 #[derive(Default)]
 pub struct Bridge {
     writer: Option<Writer>,
@@ -499,6 +510,8 @@ pub struct Bridge {
     check_seq: u64,
     /// The link waiting for the Profile page's answer, and whether that answer is kept.
     asking: Option<(Client, bool)>,
+    /// The card that is up, and the account it was asked for.
+    question: Option<(Client, Question)>,
 }
 
 impl Bridge {
@@ -589,6 +602,7 @@ impl Bridge {
     }
 
     fn disconnect(&mut self, app: &mut App) -> Task<Msg> {
+        let unanswered = self.answer(app, false);
         self.restore = None;
         self.pair_seq += 1;
         app.backrooms = Some(BackroomsProfile::default());
@@ -600,16 +614,17 @@ impl Bridge {
                 session::save_connection(app.client(), None);
             }
             // The server the link was shared with: after a sign-in change app.client() is someone else's.
-            return Task::batch([revoke(writer.connection.clone()), share(&writer.local, None)]);
+            return Task::batch([unanswered, revoke(writer.connection.clone()), share(&writer.local, None)]);
         }
-        Task::none()
+        unanswered
     }
 
     pub fn sync(&mut self, app: &mut App, ready: bool, rules_changed: bool) -> Task<Msg> {
         if self.intent != app.playback_intent || (self.stream.is_some() && app.following.is_none()) {
             self.detach(app);
         }
-        if self.writer.as_ref().is_some_and(|w| !same_account(&w.local, app.client())) {
+        let account = self.writer.as_ref().map(|w| &w.local).or(self.question.as_ref().map(|(asked, _)| asked));
+        if account.is_some_and(|a| !same_account(a, app.client())) {
             return self.disconnect(app);
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
@@ -677,6 +692,11 @@ impl Bridge {
         if !ready || !app.ready_for_handoff() {
             return Task::none();
         }
+        // One question at a time. While a new link pairs, its question is on the way.
+        let pairing = app.backrooms.as_ref().is_some_and(|p| p.pairing);
+        if self.question.is_some() || (pairing && matches!(self.pending, Some(DeepLink::Jam { .. }))) {
+            return Task::none();
+        }
         let Some(link) = self.pending.take() else { return Task::none() };
         if app.in_jam() && matches!(link, DeepLink::Play { .. } | DeepLink::Follow { .. }) {
             return notice(app, "Leave the jam first.");
@@ -705,17 +725,11 @@ impl Bridge {
                 self.stream = Some(handle.abort_on_drop());
                 task
             }
-            // As if its link was pasted: `br-` says that it came through the Backrooms.
             DeepLink::Jam { code } => {
-                // Any website can open this link, and joining shows its host who you are and plays their music.
-                let yes = rfd::MessageDialog::new()
-                    .set_title("Join this jam?")
-                    .set_description("You hear what the jam plays, and the people in it see your Backrooms name.")
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    == rfd::MessageDialogResult::Yes;
-                if yes { app.update(Message::TopSearch(format!("#/jam/br-{code}"))).map(Msg::App) } else { Task::none() }
+                self.question = Some((app.client().clone(), Question::Jam(code)));
+                Task::none()
             }
+            // As if its link was pasted: `br-` says that it came through the Backrooms.
             DeepLink::Shared { code } => app.update(Message::TopSearch(format!("#/shared/br-{code}"))).map(Msg::App),
         }
     }
@@ -754,23 +768,10 @@ impl Bridge {
                 let Some(c) = result else {
                     return notice(app, "Could not connect. Get a fresh Backrooms code.");
                 };
-                // A website may launch a pairing URL. Show the identity before sharing any listening history.
-                let confirmed = rfd::MessageDialog::new()
-                    .set_title("Connect Backrooms")
-                    .set_description(format!("Share your public listening activity with @{} on {}?", c.username, c.credentials.base))
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    == rfd::MessageDialogResult::Yes;
-                if !confirmed {
-                    return revoke(c);
-                }
-                if self.persist && !session::save_connection(app.client(), Some(&c)) {
-                    return Task::batch([revoke(c), notice(app, "Could not save this connection.")]);
-                }
-                let previous = self.writer.take().map(|writer| revoke(writer.connection.clone()));
-                self.attach(app, c);
-                Task::batch([previous.unwrap_or_else(Task::none), notice(app, "Connected to Backrooms.")])
+                self.question = Some((app.client().clone(), Question::Connect(c)));
+                Task::none()
             }
+            Event::Answer(yes) => self.answer(app, yes),
             Event::Scoped(seq, scope) => self.scoped(app, seq, scope),
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
@@ -800,6 +801,38 @@ impl Bridge {
             }
             _ => Task::none(),
         }
+    }
+
+    fn answer(&mut self, app: &mut App, yes: bool) -> Task<Msg> {
+        match self.question.take() {
+            Some((_, Question::Connect(c))) if yes => {
+                if self.persist && !session::save_connection(app.client(), Some(&c)) {
+                    return Task::batch([revoke(c), notice(app, "Could not save this connection.")]);
+                }
+                let previous = self.writer.take().map(|writer| revoke(writer.connection.clone()));
+                self.attach(app, c);
+                Task::batch([previous.unwrap_or_else(Task::none), notice(app, "Connected to Backrooms.")])
+            }
+            Some((_, Question::Connect(c))) => revoke(c),
+            Some((_, Question::Jam(code))) if yes => app.update(Message::TopSearch(format!("#/jam/br-{code}"))).map(Msg::App),
+            Some((_, Question::Jam(_))) | None => Task::none(),
+        }
+    }
+
+    /// A question is up.
+    pub fn showing(&self) -> bool {
+        self.question.is_some()
+    }
+
+    pub fn view(&self) -> Option<Element<'_, Event>> {
+        let (title, line) = match &self.question.as_ref()?.1 {
+            Question::Connect(c) => {
+                ("Connect Backrooms", format!("Share your public listening activity with @{} on {}?", c.username, c.credentials.base))
+            }
+            Question::Jam(_) => ("Join this jam?", "You hear what the jam plays, and the people in it see your Backrooms name.".to_owned()),
+        };
+        let answers = vec![dialog::button_("No", false, Some(Event::Answer(false))), dialog::button_("Yes", true, Some(Event::Answer(true)))];
+        Some(dialog::modal(dialog::heading(title, line).into(), Some(dialog::buttons(vec![], answers))))
     }
 
     fn apply(&self, app: &mut App, track: Option<Track>) -> Task<Msg> {
@@ -1239,6 +1272,39 @@ mod tests {
         bridge.enqueue(DeepLink::Follow { origin: "http://127.0.0.1:9".into(), host: "alice".into(), token: "fixture".into() });
         let _ = bridge.sync(&mut app, true, false);
         assert!(app.following.is_none() && bridge.stream.is_none(), "nor does the app listen along to someone meanwhile");
+    }
+
+    /// Nothing waits for the answer, no other program has to be there to ask, and only a yes connects or joins.
+    #[test]
+    fn a_new_link_and_a_jam_are_asked_about_on_the_card_one_at_a_time() {
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        for yes in [false, true] {
+            let paired = Event::Paired(bridge.pair_seq, Some(fixture_link()));
+            assert!(run(bridge.update(&mut app, paired)).is_empty(), "the link is given back only after a no");
+            assert!(bridge.view().is_some() && bridge.writer.is_none());
+            // A jam's link opened meanwhile waits for its turn.
+            bridge.enqueue(DeepLink::Jam { code: "K7QMZ2XH4PNA".into() });
+            let _ = bridge.sync(&mut app, true, false);
+            assert!(matches!(bridge.question, Some((_, Question::Connect(_)))));
+            let answered = bridge.update(&mut app, Event::Answer(yes));
+            assert_eq!(bridge.writer.is_some(), yes);
+            assert!(yes || matches!(run(answered)[..], [Event::Revoked(_)]));
+            let _ = bridge.sync(&mut app, true, false);
+            assert!(matches!(bridge.question, Some((_, Question::Jam(_)))) && bridge.view().is_some());
+            assert_eq!(bridge.update(&mut app, Event::Answer(yes)).units() > 0, yes, "only a yes asks the server to join");
+            assert!(bridge.view().is_none());
+        }
+    }
+
+    #[test]
+    fn signing_out_takes_the_question_away_and_gives_the_link_back() {
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        let _ = bridge.update(&mut app, Event::Paired(0, Some(fixture_link())));
+        let _ = app.update(Message::SignOut);
+        assert!(matches!(run(bridge.sync(&mut app, true, false))[..], [Event::Revoked(_)]));
+        assert!(bridge.view().is_none());
     }
 
     #[test]

@@ -709,13 +709,13 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     let rules_changed = matches!(m, Msg::App(Message::RulesReload | Message::RuleRemoved(Ok(()))));
     let card_was_up = card_up(d);
     let mut t = update_inner(d, m);
-    if !card_was_up && card_up(d) {
-        t = Task::batch([t, dialog::unfocus_underneath()]);
-    }
     if ui_only {
         return t;
     }
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
+    if !card_was_up && card_up(d) {
+        t = Task::batch([t, dialog::unfocus_underneath()]);
+    }
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
 
@@ -831,10 +831,11 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
                 None => Task::none(),
             }
         }
-        // A card (move, update) is over the player: its keys stay with the card (see `dialog::card_key`).
+        // A card (move, question, update) is over the player: its keys stay with the card (see `dialog::card_key`).
         Msg::App(Message::Key(e, _)) if card_up(d) && dialog::card_key(&e) != dialog::CardKey::Pass => {
             match dialog::card_key(&e) {
                 dialog::CardKey::Escape if d.mover.showing() => d.mover.escape().map(Msg::Place),
+                dialog::CardKey::Escape if d.backrooms.showing() => d.backrooms.update(&mut d.app, backrooms::Event::Answer(false)),
                 dialog::CardKey::Escape => d.updater.escape().map(Msg::Update),
                 _ => Task::none(),
             }
@@ -995,13 +996,15 @@ fn window_size() -> (f32, f32) {
 
 /// A card shows over the player (the same test `view` uses).
 fn card_up(d: &Desktop) -> bool {
-    !d.setup.busy() && (d.mover.showing() || d.updater.showing())
+    !d.setup.busy() && (d.mover.showing() || d.backrooms.showing() || d.updater.showing())
 }
 
 fn view(d: &Desktop) -> Element<'_, Msg> {
     let frame = setup::frame(&d.setup, || d.app.view().map(Msg::App), Msg::Setup);
-    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run.
-    let card = d.mover.view().map(|c| c.map(Msg::Place)).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
+    // Not over setup's own screens (it may be unpacking the server). The move comes first: it ends this run. Then the
+    // question about a link somebody just opened.
+    let card = d.mover.view().map(|c| c.map(Msg::Place));
+    let card = card.or_else(|| d.backrooms.view().map(|c| c.map(Msg::Backrooms))).or_else(|| d.updater.view().map(|c| c.map(Msg::Update)));
     dialog::over(frame, card.filter(|_| !d.setup.busy()))
 }
 

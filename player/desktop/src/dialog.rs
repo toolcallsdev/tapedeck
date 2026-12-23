@@ -1,6 +1,7 @@
-//! The app's own modal card: the update window and the Move to Applications prompt. Laid out like the standard
-//! macOS update window (app icon on the left, a bold title, a sentence, then the buttons along the bottom with the
-//! default one on the right), drawn with the player's tokens so it sits calmly over the dimmed window on every OS.
+//! The app's own modal card: the update window, the Move to Applications prompt and the Backrooms questions. Laid out
+//! like the standard macOS update window (app icon on the left, a bold title, a sentence, then the buttons along the
+//! bottom with the default one on the right), drawn with the player's tokens so it sits calmly over the dimmed window
+//! on every OS.
 use iced::keyboard::{self, key::Named};
 use iced::widget::{Space, button, column, container, image, opaque, row, stack, text};
 use iced::{Background, Element, Length, Padding};

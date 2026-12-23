@@ -3,7 +3,8 @@
 //! Smoothness rules this file keeps:
 //! - One output stream at a time. Tracks change by swapping what feeds the ring
 //!   buffer, never by reopening the device; only a speaker change (picked, or the
-//!   system default moving while "System default" is picked) reopens it.
+//!   system default moving while "System default" is picked, or headphones back in
+//!   full quality after a call) reopens it.
 //! - A paused player lets the output go after a second (macOS, Windows): AirPods move to the phone only from a silent
 //!   Mac, and a Windows PC goes to sleep only when no output runs.
 //! - Headphones that go away pause the song (`outputs`); it never goes on by itself on the speakers.
@@ -399,12 +400,10 @@ impl NativePlayer {
                     }
                     let want = sp.want.lock().unwrap().clone();
                     let default = watch.default(&host);
-                    let moved = want.is_none()
-                        && stream.is_some()
-                        && !sp.reopen.load(Ordering::Relaxed)
-                        && default.is_some()
-                        && default.as_ref().map(|d| &d.key) != watch.opened().map(|o| &o.key);
-                    if moved {
+                    let moved = want.is_none() && default.is_some() && default.as_ref().map(|d| &d.key) != watch.opened().map(|o| &o.key);
+                    // Paused, this waits for Play: a new output starts, and would take AirPods from the phone.
+                    let outgrown = || out_shared.playing.load(Ordering::Acquire) && watch.outgrown();
+                    if stream.is_some() && !sp.reopen.load(Ordering::Relaxed) && (moved || outgrown()) {
                         let left = SETTLE.saturating_sub(moved_at.get_or_insert_with(Instant::now).elapsed());
                         if !left.is_zero() {
                             std::thread::park_timeout(left);
@@ -2146,6 +2145,45 @@ mod tests {
         on.disconnect();
     }
 
+    /// Headphones run in telephone quality while a call uses their microphone. Opened then, the song plays in full quality
+    /// once the call is over, without a pause, and goes on through the next call. (Changes the sample rate of this Mac's own
+    /// output for a moment.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opens this computer's real output (silently)"]
+    fn headphones_back_from_a_call_are_opened_again() {
+        let name = "Tapedeck Call Headphones";
+        let on = real::TestHeadphones::connect(name);
+        {
+            let back = real::PutBack(&on, on.rate());
+            let other = [44_100, 48_000, 88_200, 96_000].into_iter().find(|&r| r != back.1 && on.set_rate(r)).expect("a second sample rate");
+            let (call, music) = (back.1.min(other), back.1.max(other));
+            let runs_at = |rate: u32| {
+                on.set_rate(rate);
+                wait("the headphones' new rate", 5.0, || on.rate() == rate);
+            };
+            runs_at(call);
+            let mut p = NativePlayer::new().unwrap();
+            p.set_volume(0.0);
+            p.set_output_device(Some(name.into()));
+            wait("the headphones to open", 5.0, || p.speakers.open.lock().unwrap().as_deref() == Some(name));
+            assert_eq!(p.output_rate(), call);
+            p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+            wait("sound", 5.0, || p.position() > 0.5);
+            runs_at(music);
+            let took = wait("full quality", 3.0, || p.output_rate() == music);
+            println!("in full quality {} ms after the call", took.as_millis());
+            let at = p.position();
+            wait("the song to go on", 5.0, || p.position() > at + 0.5);
+            runs_at(call);
+            let at = p.position();
+            wait("the song to go on through the next call", 5.0, || p.position() > at + 1.0);
+            assert_eq!(p.output_rate(), music);
+            assert!(p.is_playing() && p.take_lost_output().is_none());
+        }
+        on.disconnect();
+    }
+
     /// Nothing picked: the system's own speaker opens and plays.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -2199,10 +2237,21 @@ mod tests {
 
         pub struct TestHeadphones(AudioObjectID);
 
+        const RATE: AudioObjectPropertyAddress =
+            AudioObjectPropertyAddress { mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0 };
+
         /// Picked in Tapedeck's menu, so the test leaves a Mac's own sound settings alone. A build machine sets
         /// `TAPEDECK_TEST_SYSTEM_DEFAULT` and gets the other way in: the headphones become the system's output.
         pub fn picks() -> bool {
             std::env::var_os("TAPEDECK_TEST_SYSTEM_DEFAULT").is_none()
+        }
+
+        /// Gives the headphones (and the output they are made of) this rate again, also when the test fails.
+        pub struct PutBack<'a>(pub &'a TestHeadphones, pub u32);
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set_rate(self.1);
+            }
         }
 
         impl TestHeadphones {
@@ -2240,6 +2289,18 @@ mod tests {
                 // SAFETY: `on` is the four bytes the property has.
                 assert_eq!(unsafe { AudioObjectGetPropertyData(self.0, &a, 0, std::ptr::null(), &mut size, (&raw mut on).cast()) }, 0);
                 on != 0
+            }
+            pub fn rate(&self) -> u32 {
+                let (mut rate, mut size) = (0f64, 8);
+                // SAFETY: `rate` is the eight bytes the property has.
+                assert_eq!(unsafe { AudioObjectGetPropertyData(self.0, &RATE, 0, std::ptr::null(), &mut size, (&raw mut rate).cast()) }, 0);
+                rate as u32
+            }
+            /// False when it has no such rate.
+            pub fn set_rate(&self, rate: u32) -> bool {
+                let rate = f64::from(rate);
+                // SAFETY: the property's type.
+                unsafe { AudioObjectSetPropertyData(self.0, &RATE, 0, std::ptr::null(), 8, (&raw const rate).cast()) == 0 }
             }
             pub fn disconnect(self) {
                 // SAFETY: the id this test created.

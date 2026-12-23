@@ -175,6 +175,11 @@ impl Watch {
         self.opened.as_ref()
     }
 
+    /// The sound server takes what we send and converts it for the headphones, whatever they run at.
+    pub fn outgrown(&self) -> bool {
+        false
+    }
+
     pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
         let is = |d: &cpal::Device| d.name().is_ok_and(|n| n == name);
         let default = || host.default_output_device().filter(is);

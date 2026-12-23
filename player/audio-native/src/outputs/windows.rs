@@ -40,6 +40,11 @@ impl Watch {
         self.opened.as_ref()
     }
 
+    /// WASAPI ends the stream itself when the device changes its format.
+    pub fn outgrown(&self) -> bool {
+        false
+    }
+
     pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
         let is = |d: &cpal::Device| d.name().is_ok_and(|n| n == name);
         let default = || host.default_output_device().filter(is);

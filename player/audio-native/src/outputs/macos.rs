@@ -32,6 +32,8 @@ pub(crate) struct Watch {
     bell: &'static Bell,
     /// The device the stream was last opened on.
     opened: Option<Output>,
+    /// What it ran at then.
+    format: Option<cpal::SupportedStreamConfig>,
 }
 
 fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
@@ -169,7 +171,7 @@ impl Watch {
                 }
             }
         }
-        Self { bell, opened: None }
+        Self { bell, opened: None, format: None }
     }
 
     /// The outputs now, when something may have changed since the last look (or `anyway`).
@@ -191,6 +193,14 @@ impl Watch {
         self.opened.as_ref()
     }
 
+    /// The device takes more than the stream was made for: headphones run in telephone quality while a call uses their
+    /// microphone, and in full again after it, as the same device. (Less needs nothing: macOS converts for it.)
+    pub fn outgrown(&self) -> bool {
+        let now = self.opened.as_ref().and_then(|o| format(o.key.parse().ok()?));
+        let Some((then, now)) = self.format.as_ref().zip(now) else { return false };
+        now.sample_rate() > then.sample_rate() || now.channels() > then.channels()
+    }
+
     /// The device to open for `name`; the default itself when `follow` (two outputs can have the same name).
     pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
         let ids = devices();
@@ -203,6 +213,7 @@ impl Watch {
         let device = host.devices().ok()?.nth(at).filter(|d| d.name().is_ok_and(|n| n == name))?;
         let config = format(ids[at])?;
         self.opened = Some(found);
+        self.format = Some(config.clone());
         self.bell.changed.store(true, Ordering::Release);
         Some((device, config))
     }

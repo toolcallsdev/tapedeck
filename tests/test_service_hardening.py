@@ -851,6 +851,26 @@ def test_undo_while_the_music_drive_is_away_changes_nothing(deck_env, monkeypatc
     assert not songs[1].exists() and log.job_files(job) == [] and log.job(job)["status"] == "undone"
 
 
+def test_undo_takes_the_songs_that_are_there_and_keeps_those_on_a_drive_that_is_away(deck_env, tmp_path):
+    from tapedeck import config, service
+    from tapedeck.library import Log
+
+    drive, now = config.library(), tmp_path / "new folder"  # changed while it was downloading, or since
+    away, here = (root / "Artist" / "Album" / f"0{i} Song.m4a" for i, root in enumerate((drive, now), 1))
+    log = Log()
+    job = log.new_job(label="Album", status="done")
+    for vid, song in (("aaaaaaaaaaa", away), ("bbbbbbbbbbb", here)):
+        song.parent.mkdir(parents=True)
+        song.write_bytes(b"audio")
+        log.add(job, vid, None, song, {"title": "Song", "artist": "Artist", "album": "Album"})
+    drive.rename(tmp_path / "in a drawer")
+    assert service.Deck("owner").undo(job) == 1
+    assert not here.exists() and log.job_files(job) == [away] and log.job(job)["status"] == "done"
+    (tmp_path / "in a drawer").rename(drive)
+    assert service.Deck("owner").undo(job) == 1
+    assert not away.exists() and log.job_files(job) == [] and log.job(job)["status"] == "undone"
+
+
 # ---- Slice 6: privacy/data bugs, visitor/imports locks, smoothness wins ------------------------
 def test_event_enriches_partial_payload_for_album_and_artist_id_privacy_rules(deck_env, monkeypatch):
     from tapedeck import service

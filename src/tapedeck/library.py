@@ -285,9 +285,11 @@ class Log:
     def job_files(self, job: int) -> list[Path]:
         return [Path(r[0]) for r in self.db.execute("SELECT path FROM files WHERE job=?", (job,))]
 
-    def forget_job(self, job: int) -> None:
-        self.db.execute("DELETE FROM files WHERE job=?", (job,))
-        self.db.execute("UPDATE jobs SET status='undone' WHERE id=?", (job,))
+    def forget_job(self, job: int, keep: list[Path] | tuple = ()) -> None:
+        """It is undone, but for the files in `keep`: with those it can be undone again."""
+        self.db.execute(f"DELETE FROM files WHERE job=? AND path NOT IN ({','.join('?' * len(keep))})", (job, *map(str, keep)))
+        if not keep:
+            self.db.execute("UPDATE jobs SET status='undone' WHERE id=?", (job,))
         self.db.commit()
 
     def recent(self, n: int = 10) -> list[tuple]:

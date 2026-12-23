@@ -62,7 +62,9 @@ let timerId = 0, ahead = 0;
 const setInterval = (f) => { timers.set(++timerId, f); return timerId; }, clearInterval = (id) => timers.delete(id);
 const fiveSeconds = async () => { for (const f of [...timers.values()]) f(); await settle(); };
 Date.now = () => realNow() + ahead;
+let healths = 0;
 const fetch = async (path, { body } = {}) => {
+  if (path === "/api/health") healths += 1;
   if (path.startsWith("/api/jams/")) return askJam(path, body);
   if (server.refuses && path !== "/api/health") return { ok: false, status: 502, json: async () => ({ error: "YouTube refused" }) };
   if (server.up) return { ok: true, status: 200, json: async () => (path === "/api/health" ? { name: "tapedeck", host: "mac" } : []) };
@@ -215,8 +217,12 @@ def test_a_song_that_plays_on_through_a_short_drop_is_left_alone(engine):
 
 @engines
 def test_a_song_that_ran_dry_while_the_server_was_away_goes_on_from_there(engine):
-    got = page(engine, START + "await goesAway(60); audio.currentTime = 85; audio.runDry(); await settle(); await comesBack(); return now();")
-    assert got == {"sounds": True, "at": 85}
+    got = page(engine, START + """
+    await goesAway(60); audio.currentTime = 85;
+    const before = healths; audio.runDry(); await settle(); const asked = healths - before;
+    await comesBack(); return { asked, ...now() };""")
+    # The check every 5 seconds runs already: only an error asks at once, to say what happened.
+    assert got == {"asked": 1 if engine == "chromium" else 0, "sounds": True, "at": 85}
 
 
 @engines

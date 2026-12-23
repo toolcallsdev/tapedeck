@@ -2014,7 +2014,10 @@ class Store:
         out: dict[str, dict] = {}
         for r in self._plays_since(since):
             artists = _row_artists(r)
-            name = artists[0] if len(artists) > 1 else (r["artist"] or "").split(",")[0].strip()
+            # One name with a comma is one artist when the catalog knows it ("Earth, Wind & Fire" has an id); without an
+            # id it can be several joined into one text (a song from an outside jam), and the first leads.
+            whole = len(artists) > 1 or r["artist_id"]
+            name = next(iter(artists), "") if whole else (r["artist"] or "").split(",")[0].strip()
             if not name:
                 continue
             a = out.setdefault(artist_key(name), {"name": name, "artist_id": None, "cover": None, "plays": 0, "last": 0.0})

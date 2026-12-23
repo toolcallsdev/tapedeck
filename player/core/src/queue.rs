@@ -727,8 +727,10 @@ mod tests {
         let mut fx = q.next(5.0);
         fx.extend(q.autoplay_failed(g));
         assert_eq!(fx, [Effect::Pause]);
-        // Autoplay is off and nothing follows: the song plays on.
+        // Autoplay is off and nothing follows: the song plays on, also when it was switched off while Next waited for it.
+        assert_eq!(fetch_gen(&q.next(5.0)), Some(g));
         q.set_autoplay(false);
+        assert!(q.autoplay_failed(g).is_empty(), "the song was paused in the middle");
         assert!(q.next(6.0).is_empty());
         // Repeat All, switched on while Next waits, goes on to the first song: this one is left then.
         for failed in [false, true] {

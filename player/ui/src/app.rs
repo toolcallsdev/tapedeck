@@ -6620,6 +6620,34 @@ mod tests {
         assert!(!calls.borrow().paused);
     }
 
+    /// The same when Autoplay was not asked yet, as after Clear queue: Play asks it and goes on to its pick, also on the page of
+    /// the list. The song starts again only when no pick came.
+    #[test]
+    fn play_after_a_sleep_on_the_last_song_asks_autoplay() {
+        for (button, found) in [(Message::TogglePlay, true), (Message::PagePlay, true), (Message::TogglePlay, false)] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+            let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+            let _ = app.update(Message::PagePlay);
+            let _ = app.update(Message::QueueClear);
+            let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+            play_to_the_end(&mut app, &calls);
+            assert!(calls.borrow().paused && !app.queue.is_fetching());
+            let loads = calls.borrow().loads;
+            let _ = app.update(button.clone());
+            assert!(calls.borrow().loads == loads && app.queue.is_fetching(), "{button:?} did not ask Autoplay");
+            let g = app.queue.generation();
+            let answer = if found { Ok(vec![song("auto1", "c")]) } else { Err("server said 502".into()) };
+            let _ = app.update(Message::AutoplayLoaded(0, g, answer));
+            if !found {
+                assert!(calls.borrow().paused);
+                let _ = app.update(button.clone());
+            }
+            assert_eq!((calls.borrow().loads, app.queue.current_index()), (loads + 1, Some(usize::from(found))), "{button:?}");
+            assert!(!calls.borrow().paused);
+        }
+    }
+
     /// A Library, Likes, History or Profile answer asked for before Sign Out lands after it: it belongs to the
     /// account that left and must not show (or be cached) for whoever signs in next.
     #[test]
@@ -8482,6 +8510,30 @@ mod tests {
             sent
         };
         assert_eq!(sent(Some("stream error: connection lost: server said 502")) + 1, sent(None));
+    }
+
+    /// Retry on a last song that broke off is a new listen, with its own "play" and "finish".
+    #[test]
+    fn retry_of_a_song_that_broke_off_is_a_new_listen() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().pos = 40.0; // of 200
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection lost: server said 502".into());
+            c.finished = true;
+        }
+        // The first tick ends the queue, the next one says why it is silent.
+        for _ in 0..2 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(matches!(app.toast_retry, Some(Message::RetryPlay)));
+        let _ = app.update(Message::RetryPlay);
+        assert_eq!((calls.borrow().loads, calls.borrow().paused), (2, false));
+        assert!(matches!(app.queue.on_playing()[..], [Effect::Report(_, tapedeck_core::Event::Play)]));
+        assert!(matches!(app.queue.on_progress(190.0, 200.0)[..], [Effect::Report(_, tapedeck_core::Event::Finish)]));
     }
 
     #[test]
